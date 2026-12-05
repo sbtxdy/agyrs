@@ -7,7 +7,7 @@ use crate::session::foreground_result::{
     BatchRefitContext, DeferredScreenLog, MIN_FIT_BUDGET, active_streams, build_hint_for_log,
     captured_streams, render_head_tail_streams, stream_channel,
 };
-use crate::session::outcomes::{BatchOutcome, BatchSuccessLogRow, ExecOutcome};
+use crate::session::outcomes::{BatchFailureRow, BatchOutcome, BatchSuccessLogRow, ExecOutcome};
 use crate::shared::present::{
     binary_search_budget, compact_wire_len, estimate_fit_probe, exceeds_screen_budget,
 };
@@ -339,7 +339,8 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
         return;
     }
 
-    // Phase 3b: Drop stdout/stdout_tail on items that also have stderr/stderr_tail (largest first).
+    // Phase 3b: Drop stdout/stdout_tail on items that also have stderr/stderr_tail (largest first),
+    // unless stdout carries failure/assertion signals or verify_summary is present.
     let mut with_both: Vec<(usize, usize)> = outcome
         .results
         .iter()
@@ -349,7 +350,9 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
                 non_empty_str_len(item, "stderr") > 0 || non_empty_str_len(item, "stderr_tail") > 0;
             let stdout_len =
                 non_empty_str_len(item, "stdout") + non_empty_str_len(item, "stdout_tail");
-            (has_stderr && stdout_len > 0).then_some((i, stdout_len))
+            let protect_stdout = non_empty_str_len(item, "verify_summary") > 0
+                || has_failure_signal(item, ["stdout_tail", "stdout"]);
+            (has_stderr && stdout_len > 0 && !protect_stdout).then_some((i, stdout_len))
         })
         .collect();
     with_both.sort_by_key(|a| std::cmp::Reverse(a.1));
@@ -368,21 +371,34 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
 
     // Phase 3c: Measure skeleton (without inline stream text); drop redundant per-item `read_hint`
     // when items already have `log_id` and skeleton leaves too little room for inline tails.
-    let active_slots = collect_primary_text_slots(&outcome.results);
+    let mut active_slots = collect_text_slots(&outcome.results, true);
     let mut skeleton_len = measure_skeleton_len(outcome);
     if skeleton_len + active_slots.len() * 48 > budget {
-        for item in &mut outcome.results {
-            if let Some(obj) = item.as_object_mut()
-                && obj.get("log_id").and_then(Value::as_str).is_some()
-            {
-                obj.remove("read_hint");
-            }
-        }
+        strip_log_read_hints(outcome);
         skeleton_len = measure_skeleton_len(outcome);
     }
 
+    let slot_overhead = |results: &[Value], slots: &[(usize, &str, usize)]| -> usize {
+        let (mut total, mut last) = (0usize, None);
+        for &(i, k, _) in slots {
+            total += k.len() + 6;
+            if last != Some(i) {
+                last = Some(i);
+                total += 17
+                    * usize::from(
+                        results[i].get("truncated").and_then(Value::as_bool) != Some(true),
+                    );
+            }
+        }
+        total
+    };
     let avail = budget.saturating_sub(skeleton_len);
-    if active_slots.is_empty() || avail < active_slots.len() * 24 {
+    let mut overhead = slot_overhead(&outcome.results, &active_slots);
+    if !active_slots.is_empty() && avail < overhead + active_slots.len() * 8 {
+        active_slots = collect_text_slots(&outcome.results, false);
+        overhead = slot_overhead(&outcome.results, &active_slots);
+    }
+    if active_slots.is_empty() || avail < overhead + active_slots.len() * 8 {
         for item in &mut outcome.results {
             clear_inline_streams(item);
         }
@@ -390,45 +406,52 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
         return;
     }
 
-    let usable = avail.saturating_sub(active_slots.len() * 20);
+    let usable = avail.saturating_sub(overhead);
     let slot_budgets = water_fill_budgets(&active_slots, usable);
-    for ((idx, key, _), slot_cap) in active_slots.iter().zip(slot_budgets) {
-        if let Some(obj) = outcome.results[*idx].as_object_mut() {
-            let mut dropped_other = false;
-            for other in INLINE_STREAM_KEYS {
-                if other != *key
-                    && obj
-                        .remove(other)
-                        .and_then(|v| v.as_str().map(|s| !s.is_empty()))
-                        .unwrap_or(false)
-                {
-                    dropped_other = true;
-                }
+    for (idx, item) in outcome.results.iter_mut().enumerate() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let mut invalidated = false;
+        for key in INLINE_STREAM_KEYS {
+            if !active_slots
+                .iter()
+                .any(|(si, sk, _)| *si == idx && *sk == key)
+                && obj
+                    .remove(key)
+                    .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+                    .unwrap_or(false)
+            {
+                invalidated = true;
             }
-            obj.remove("previewOverlap");
-            let mut invalidated = dropped_other;
-            if let Some(text) = obj.get(*key).and_then(Value::as_str) {
-                let (clipped, did_clip) = clip_batch_slot_text(key, text, slot_cap);
+        }
+        obj.remove("previewOverlap");
+        for ((si, key, _), &cap) in active_slots.iter().zip(&slot_budgets) {
+            if *si == idx
+                && let Some(text) = obj.get(*key).and_then(Value::as_str)
+            {
+                let (clipped, did_clip) = clip_batch_slot_text(key, text, cap);
                 if did_clip {
                     obj.insert((*key).to_string(), json!(clipped));
                     invalidated = true;
                 }
             }
-            if invalidated {
-                obj.insert("truncated".to_string(), json!(true));
-                drop_stale_log_read_hint(obj);
-            }
+        }
+        if invalidated {
+            obj.insert("truncated".to_string(), json!(true));
+            drop_stale_log_read_hint(obj);
         }
     }
 
-    // Final bounded safety pass in case key deltas slightly overshoot `budget`.
-    for _ in 0..4 {
+    // Final bounded safety pass: reclaim any remaining inline stream overshoot before touching skeleton.
+    let max_passes = active_slots.len().saturating_mul(2).saturating_add(4);
+    for _ in 0..max_passes {
         let cur = compact_wire_len(&serialize_outcome(outcome), false);
         if cur <= budget {
             break;
         }
         let overshoot = cur - budget;
-        let Some((idx, key, len)) = collect_primary_text_slots(&outcome.results)
+        let Some((idx, key, len)) = collect_text_slots(&outcome.results, true)
             .into_iter()
             .max_by_key(|(_, _, l)| *l)
         else {
@@ -446,6 +469,11 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
             drop_stale_log_read_hint(obj);
         }
     }
+    if compact_wire_len(&serialize_outcome(outcome), false) > budget {
+        for item in &mut outcome.results {
+            clear_inline_streams(item);
+        }
+    }
     shrink_skeleton_to_budget(outcome, budget);
 }
 
@@ -457,13 +485,7 @@ fn shrink_skeleton_to_budget(outcome: &mut BatchOutcome, budget: usize) {
     if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
         return;
     }
-    for item in &mut outcome.results {
-        if let Some(obj) = item.as_object_mut()
-            && obj.get("log_id").and_then(Value::as_str).is_some()
-        {
-            obj.remove("read_hint");
-        }
-    }
+    strip_log_read_hints(outcome);
     if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
         return;
     }
@@ -501,68 +523,52 @@ fn shrink_skeleton_to_budget(outcome: &mut BatchOutcome, budget: usize) {
     if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
         return;
     }
+    shrink_failure_summary_field(outcome, budget, 16, |r| &mut r.diagnostic);
+    // Step 5: Extreme low-budget floor (e.g., 16 long CJK names under the compact screen floor):
+    // tighten `failure_summary[].name` while keeping `index`, `exit_code`, and `log_id` intact.
+    shrink_failure_summary_field(outcome, budget, 12, |r| &mut r.name);
+}
+
+fn shrink_failure_summary_field<F>(
+    outcome: &mut BatchOutcome,
+    budget: usize,
+    min_cap: usize,
+    mut field_mut: F,
+) where
+    F: FnMut(&mut BatchFailureRow) -> &mut Option<String>,
+{
     for _ in 0..4 {
         let cur = compact_wire_len(&serialize_outcome(outcome), false);
         if cur <= budget {
             return;
         }
         let overshoot = cur - budget;
-        let active_rows = outcome
+        let (active, total_len) = outcome
             .failure_summary
-            .iter()
-            .filter(|r| r.diagnostic.is_some())
-            .count();
-        if active_rows == 0 {
-            break;
+            .iter_mut()
+            .fold((0, 0), |(c, t), row| match field_mut(row).as_deref() {
+                Some(val) => (c + 1, t + json_content_len(val)),
+                None => (c, t),
+            });
+        if active == 0 {
+            return;
         }
-        let total_diag: usize = outcome
-            .failure_summary
-            .iter()
-            .filter_map(|r| r.diagnostic.as_deref())
-            .map(json_content_len)
-            .sum();
-        let target_total = total_diag.saturating_sub(overshoot + active_rows * 8);
-        let per_row_cap = target_total / active_rows;
+        let per_row_cap = total_len.saturating_sub(overshoot + active * 8) / active;
         for row in &mut outcome.failure_summary {
-            if let Some(diag) = row.diagnostic.take()
-                && per_row_cap >= 16
+            let slot = field_mut(row);
+            if let Some(val) = slot.take()
+                && per_row_cap >= min_cap
             {
-                let (clipped, _) = clip_json_utf8_bytes(&diag, per_row_cap);
-                row.diagnostic = Some(clipped);
+                *slot = Some(clip_json_utf8_bytes(&val, per_row_cap).0);
             }
         }
     }
-    // Step 5: Extreme low-budget floor (e.g., 16 long CJK names under 4 KiB): tighten
-    // `failure_summary[].name` while keeping `index`, `exit_code`, and `log_id` intact.
-    for _ in 0..4 {
-        let cur = compact_wire_len(&serialize_outcome(outcome), false);
-        if cur <= budget {
-            return;
-        }
-        let overshoot = cur - budget;
-        let active_names = outcome
-            .failure_summary
-            .iter()
-            .filter(|r| r.name.is_some())
-            .count();
-        if active_names == 0 {
-            break;
-        }
-        let total_name: usize = outcome
-            .failure_summary
-            .iter()
-            .filter_map(|r| r.name.as_deref())
-            .map(json_content_len)
-            .sum();
-        let target_total = total_name.saturating_sub(overshoot + active_names * 8);
-        let per_row_cap = target_total / active_names;
-        for row in &mut outcome.failure_summary {
-            if let Some(name) = row.name.take()
-                && per_row_cap >= 12
-            {
-                let (clipped, _) = clip_json_utf8_bytes(&name, per_row_cap);
-                row.name = Some(clipped);
-            }
+}
+
+fn strip_log_read_hints(outcome: &mut BatchOutcome) {
+    for item in &mut outcome.results {
+        if let Some(obj) = item.as_object_mut() {
+            drop_stale_log_read_hint(obj);
         }
     }
 }
@@ -574,14 +580,14 @@ fn drop_stale_log_read_hint(obj: &mut Map<String, Value>) {
 }
 
 fn drop_overlap_stream(obj: &mut serde_json::Map<String, Value>, stream: &str) {
-    let empty_after = if let Some(ov) = obj.get_mut("previewOverlap").and_then(Value::as_object_mut)
+    if obj
+        .get_mut("previewOverlap")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|ov| {
+            ov.remove(stream);
+            ov.is_empty()
+        })
     {
-        ov.remove(stream);
-        ov.is_empty()
-    } else {
-        false
-    };
-    if empty_after {
         obj.remove("previewOverlap");
     }
 }
@@ -590,16 +596,12 @@ fn clear_inline_streams(item: &mut Value) {
     let Some(obj) = item.as_object_mut() else {
         return;
     };
-    let mut cleared = false;
-    for key in INLINE_STREAM_KEYS {
-        if obj
-            .remove(key)
-            .and_then(|v| v.as_str().map(|s| !s.is_empty()))
-            .unwrap_or(false)
-        {
-            cleared = true;
-        }
-    }
+    let cleared = INLINE_STREAM_KEYS.iter().fold(false, |acc, key| {
+        let had = obj
+            .remove(*key)
+            .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+        acc || had
+    });
     obj.remove("previewOverlap");
     if cleared {
         obj.insert("truncated".to_string(), json!(true));
@@ -615,22 +617,55 @@ fn clip_batch_slot_text(key: &str, text: &str, cap: usize) -> (String, bool) {
     }
 }
 
-fn collect_primary_text_slots(results: &[Value]) -> Vec<(usize, &'static str, usize)> {
-    const PRIORITY: [&str; 5] = [
-        "verify_summary",
-        "stderr_tail",
-        "stderr",
-        "stdout_tail",
-        "stdout",
+fn has_failure_signal(item: &Value, keys: [&str; 2]) -> bool {
+    const MARKERS: [&str; 7] = [
+        "failed",
+        "fail ",
+        "fail:",
+        "assertion",
+        "panic",
+        "error",
+        "traceback",
     ];
+    keys.iter().any(|k| {
+        item.get(*k).and_then(Value::as_str).is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            MARKERS.iter().any(|m| lower.contains(m))
+        })
+    })
+}
+
+fn preferred_stream_slot(item: &Value, keys: [&'static str; 2]) -> Option<(&'static str, usize)> {
+    keys.into_iter()
+        .find_map(|k| Some((k, non_empty_str_len(item, k))).filter(|(_, l)| *l > 0))
+}
+
+fn collect_text_slots(results: &[Value], allow_dual: bool) -> Vec<(usize, &'static str, usize)> {
     let mut slots = Vec::new();
     for (idx, item) in results.iter().enumerate() {
-        for key in PRIORITY {
-            let len = non_empty_str_len(item, key);
-            if len > 0 {
-                slots.push((idx, key, len));
-                break;
+        let verify_len = non_empty_str_len(item, "verify_summary");
+        if verify_len > 0 {
+            slots.push((idx, "verify_summary", verify_len));
+            continue;
+        }
+        match (
+            preferred_stream_slot(item, ["stderr_tail", "stderr"]),
+            preferred_stream_slot(item, ["stdout_tail", "stdout"]),
+        ) {
+            (Some((ek, el)), Some((ok, ol))) if allow_dual => {
+                slots.extend([(idx, ek, el), (idx, ok, ol)]);
             }
+            (Some((ek, el)), Some((ok, ol))) => {
+                let prefer_out = has_failure_signal(item, ["stdout_tail", "stdout"])
+                    && !has_failure_signal(item, ["stderr_tail", "stderr"]);
+                slots.push(if prefer_out {
+                    (idx, ok, ol)
+                } else {
+                    (idx, ek, el)
+                });
+            }
+            (Some((k, l)), None) | (None, Some((k, l))) => slots.push((idx, k, l)),
+            (None, None) => {}
         }
     }
     slots
@@ -650,23 +685,14 @@ fn measure_skeleton_len(outcome: &BatchOutcome) -> usize {
 }
 
 fn water_fill_budgets(slots: &[(usize, &'static str, usize)], total_budget: usize) -> Vec<usize> {
-    let n = slots.len();
+    let (n, mut remaining) = (slots.len(), total_budget);
     let mut caps = vec![0usize; n];
-    let mut remaining_budget = total_budget;
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| slots[i].2);
-
     for (pos, &idx) in order.iter().enumerate() {
-        let left = n - pos;
-        let share = remaining_budget / left;
-        let want = slots[idx].2;
-        if want <= share {
-            caps[idx] = want;
-            remaining_budget = remaining_budget.saturating_sub(want);
-        } else {
-            caps[idx] = share;
-            remaining_budget = remaining_budget.saturating_sub(share);
-        }
+        let take = slots[idx].2.min(remaining / (n - pos));
+        caps[idx] = take;
+        remaining = remaining.saturating_sub(take);
     }
     caps
 }
@@ -897,5 +923,99 @@ mod tests {
                 assert!(item.get("log_id").and_then(Value::as_str).is_some());
             }
         }
+    }
+
+    #[test]
+    fn shrink_phase3_preserves_stdout_test_assertions_when_stderr_has_only_warnings() {
+        let stdout_body = format!(
+            "{}test auth::checks_token ... FAILED\nassertion `left == right` failed\n  left: 401\n right: 200\n",
+            "test ok::case_passed ... ok\n".repeat(160)
+        );
+        let stderr_body = "warning: unused variable `tmp` in src/lib.rs:42\n".repeat(45);
+        let mut outcome = BatchOutcome {
+            ok: false,
+            total: 1,
+            succeeded: 0,
+            failed: 1,
+            handed_off: 0,
+            not_started: 0,
+            duration_ms: 42,
+            handoff_summary: Vec::new(),
+            not_started_summary: Vec::new(),
+            failure_summary: Vec::new(),
+            success_log_summary: Vec::new(),
+            results: vec![json!({
+                "index": 0,
+                "exit_code": 101,
+                "still_running": false,
+                "log_id": "log-stdout-assertion",
+                "stdout": stdout_body,
+                "stderr": stderr_body,
+            })],
+        };
+
+        shrink_remaining_items_to_budget(&mut outcome, COMPACT_SCREEN_BYTES);
+        let wire = compact_wire_len(&serialize_outcome(&outcome), false);
+        assert!(
+            wire <= COMPACT_SCREEN_BYTES,
+            "shrunk batch exceeded budget: {wire}"
+        );
+        let stdout = outcome.results[0]["stdout"]
+            .as_str()
+            .expect("stdout assertion failure must not be wiped when stderr has only warnings");
+        assert!(
+            stdout.contains("FAILED") && stdout.contains("assertion `left == right` failed"),
+            "stdout tail lost failure assertion: {stdout}"
+        );
+        assert!(outcome.results[0]["stderr"].as_str().is_some());
+    }
+
+    #[test]
+    fn shrink_phase3c_accounts_for_truncated_key_overhead_without_exceeding_budget() {
+        use crate::session::batch::summarize_failure_row;
+        use crate::shared::limits::MAX_BATCH_COMMANDS;
+
+        let results: Vec<Value> = (0..MAX_BATCH_COMMANDS)
+            .map(|idx| {
+                json!({
+                    "index": idx,
+                    "exit_code": 1,
+                    "still_running": false,
+                    "log_id": format!("log-0123456789abcdef012345{idx:02x}"),
+                    "verify_summary": format!("FAILED step_{idx}: {}", "x".repeat(120)),
+                })
+            })
+            .collect();
+        let failure_summary = results.iter().map(summarize_failure_row).collect();
+        let mut outcome = BatchOutcome {
+            ok: false,
+            total: MAX_BATCH_COMMANDS,
+            succeeded: 0,
+            failed: MAX_BATCH_COMMANDS,
+            handed_off: 0,
+            not_started: 0,
+            duration_ms: 88,
+            handoff_summary: Vec::new(),
+            not_started_summary: Vec::new(),
+            failure_summary,
+            success_log_summary: Vec::new(),
+            results,
+        };
+        let skel = measure_skeleton_len(&outcome);
+        // Tight headroom just above old `16 * 24 = 384 B` threshold so key + `"truncated":true` delta triggers.
+        let tight_budget = skel + 420;
+        shrink_remaining_items_to_budget(&mut outcome, tight_budget);
+        let wire = compact_wire_len(&serialize_outcome(&outcome), false);
+        assert!(
+            wire <= tight_budget,
+            "16-item tight budget overshot: {wire} > {tight_budget}"
+        );
+        assert!(
+            outcome
+                .failure_summary
+                .iter()
+                .all(|row| row.diagnostic.is_some()),
+            "failure_summary diagnostics must not be sacrificed for inline stream crumbs"
+        );
     }
 }

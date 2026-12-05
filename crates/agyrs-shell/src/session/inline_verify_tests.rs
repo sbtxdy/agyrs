@@ -18,6 +18,11 @@ fn test_service(dir: &Path) -> Arc<ExecutionService> {
     })
 }
 
+fn assert_no_retained_handles(svc: &ExecutionService) {
+    let snap = svc.jobs().list_snapshot(true);
+    assert!(snap.jobs.is_empty() && snap.logs.is_empty());
+}
+
 fn request(dir: &Path, command: &str, timeout: Duration) -> InlineVerifyRequest {
     InlineVerifyRequest {
         command: command.to_owned(),
@@ -51,7 +56,7 @@ async fn verify_bypasses_foreground_queue_and_pages_original_failure_once() {
     assert!(out.capture_truncated && !out.timed_out);
     assert_eq!(out.stderr, "ROOT CAUSE");
     assert!(out.stdout.contains("...[truncated 8388480 bytes]..."));
-    assert!(svc.list_resource_log_handles().is_empty());
+    assert_no_retained_handles(&svc);
     let log_id = out.retain_log().expect("retained log");
     let end = svc
         .read_resource_log(&log_id, StreamSelection::Stdout, 8388608 - 65, 70)
@@ -142,7 +147,7 @@ async fn verify_queue_deadline_and_cancellation_stop_the_owned_tree() {
     );
     assert!(timed.pending_log.is_some());
     drop(timed);
-    assert!(svc.list_resource_log_handles().is_empty());
+    assert_no_retained_handles(&svc);
     svc.close().await;
     assert!(svc.running_pids().is_empty());
     std::fs::remove_dir_all(dir).expect("remove test directory");
@@ -163,7 +168,7 @@ async fn standalone_verify_records_its_own_audit_source_without_retaining_an_unr
     assert_eq!(out.exit_code, Some(0), "{out:?}");
     assert_eq!(out.stdout.trim(), "passed");
     assert!(out.pending_log.is_none());
-    assert!(svc.list_resource_log_handles().is_empty());
+    assert_no_retained_handles(&svc);
     svc.close().await;
     let rows = std::fs::read_to_string(dir.join("audit.jsonl")).expect("flushed audit");
     let phases = rows

@@ -1802,3 +1802,194 @@ async fn forward_filter_regex_omits_completed_companion_stream_from_read_hint() 
         "stderr continuation must advance to next_stderr_offset={next_err}: {hint}"
     );
 }
+
+#[tokio::test]
+async fn paging_log_read_without_tail_bytes_defaults_within_screen_budget_for_single_and_dual_streams()
+ {
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+
+    let reg = test_registry();
+    let out_line = "2026-12-05 INFO paging-stdout-row 0123456789abcdef\n";
+    let err_line = "2026-12-05 WARN paging-stderr-row 0123456789abcdef\n";
+
+    // 1. Single active stream (20 KiB stdout, empty stderr): first page fits <= 9216 B with no read_hint.
+    let single_out = OutputChannel::new(StreamEncoding::Auto, true);
+    single_out.push(out_line.repeat(400).as_bytes());
+    single_out.finish();
+    let single_log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-page-default-single".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: single_out,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+    let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    let p_single = read_job(
+        &ReadJobRequest {
+            log_id: Some(single_log.log_id.clone()),
+            offset_bytes: Some(0),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(budget),
+    )
+    .await
+    .unwrap();
+    let single_wire = compact_wire_len(&p_single, false);
+    assert!(
+        single_wire <= budget,
+        "single-stream default paging exceeded {budget} B: got {single_wire} B"
+    );
+    assert!(
+        p_single.get("read_hint").is_none(),
+        "fitted single-stream first page should not force a re-read hint: {p_single}"
+    );
+    assert!(p_single["next_offset"].as_u64().unwrap() > 4_096);
+
+    // 2. Dual active streams (20 KiB stdout + 20 KiB stderr): split safely within <= 9216 B.
+    let dual_out = OutputChannel::new(StreamEncoding::Auto, true);
+    dual_out.push(out_line.repeat(400).as_bytes());
+    dual_out.finish();
+    let dual_err = OutputChannel::new(StreamEncoding::Auto, true);
+    dual_err.push(err_line.repeat(400).as_bytes());
+    dual_err.finish();
+    let dual_log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-page-default-dual".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: dual_out,
+        stderr: dual_err,
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+    let p_dual = read_job(
+        &ReadJobRequest {
+            log_id: Some(dual_log.log_id.clone()),
+            offset_bytes: Some(0),
+            stderr_offset_bytes: Some(0),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(budget),
+    )
+    .await
+    .unwrap();
+    let dual_wire = compact_wire_len(&p_dual, false);
+    assert!(
+        dual_wire <= budget,
+        "dual-stream default paging exceeded {budget} B: got {dual_wire} B"
+    );
+    assert!(p_dual.get("read_hint").is_none());
+    assert!(!p_dual["stdout"].as_str().unwrap_or("").is_empty());
+    assert!(!p_dual["stderr"].as_str().unwrap_or("").is_empty());
+}
+
+#[tokio::test]
+async fn verify_compact_falls_back_to_raw_preview_when_compactor_returns_none() {
+    use crate::output::{BuildOutputCompactor, CompactCommandInput};
+
+    struct NoneCompactor;
+    impl BuildOutputCompactor for NoneCompactor {
+        fn compact(&self, _input: &CompactCommandInput<'_>) -> Option<String> {
+            None
+        }
+    }
+
+    let reg = test_registry();
+    let out = OutputChannel::new(StreamEncoding::Auto, true);
+    out.push(b"RAW_STDOUT_FALLBACK\n");
+    out.finish();
+    let err = OutputChannel::new(StreamEncoding::Auto, true);
+    err.push(b"RAW_STDERR_FALLBACK\n");
+    err.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-vc-none".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: out,
+        stderr: err,
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let res = read_job_with_compactor(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            compact: Some(true),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+        Some(&NoneCompactor),
+    )
+    .await
+    .unwrap();
+    assert!(res.get("verify_summary").is_none());
+    assert_eq!(res["stdout"].as_str(), Some("RAW_STDOUT_FALLBACK\n"));
+    assert_eq!(res["stderr"].as_str(), Some("RAW_STDERR_FALLBACK\n"));
+
+    // Paged verify_compact fallback preserves fitted page_tail_bytes so dual streams stay <= budget.
+    let out_big = OutputChannel::new(StreamEncoding::Auto, true);
+    out_big.push("MATCH_OUT_LINE_0123456789abcdef\n".repeat(400).as_bytes());
+    out_big.finish();
+    let err_big = OutputChannel::new(StreamEncoding::Auto, true);
+    err_big.push("MATCH_ERR_LINE_0123456789abcdef\n".repeat(400).as_bytes());
+    err_big.finish();
+    let paged_log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-vc-none-paged".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: out_big,
+        stderr: err_big,
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+    let budget = crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    let paged_res = read_job_with_compactor(
+        &ReadJobRequest {
+            log_id: Some(paged_log.log_id.clone()),
+            compact: Some(true),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(budget),
+        Some(&NoneCompactor),
+    )
+    .await
+    .unwrap();
+    let paged_wire = compact_wire_len(&paged_res, false);
+    assert!(
+        paged_wire <= budget,
+        "verify_compact fallback on oversized dual-stream log exceeded {budget}B: got {paged_wire}B"
+    );
+}

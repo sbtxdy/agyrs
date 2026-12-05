@@ -383,6 +383,7 @@ pub(super) fn attach_job_read_hint(
     let caller_budget = req
         .options
         .tail_bytes
+        .or(body.render_opts.tail_bytes)
         .unwrap_or_else(configured_preview_bytes);
     let effective_page = if paging && scalable_page && page_bytes >= caller_budget {
         if caller_budget <= 64 {

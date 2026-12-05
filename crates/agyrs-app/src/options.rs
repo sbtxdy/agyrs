@@ -22,14 +22,45 @@ pub struct Options {
     pub args: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotReloadEnv {
+    Unset,
+    Enabled,
+    Disabled,
+}
+
+fn parse_hot_reload_env(raw: Option<&str>) -> HotReloadEnv {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "yes" | "on") => HotReloadEnv::Enabled,
+        Some("0" | "false" | "no" | "off") => HotReloadEnv::Disabled,
+        _ => HotReloadEnv::Unset,
+    }
+}
+
 impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
-        let mut options = Self {
-            ipc: env_flag_enabled(ENV_SESSION_IPC),
-            hot_reload: env_flag_enabled("AGYRS_HOT_RELOAD"),
-            workspace: std::env::var_os("AGYRS_WORKSPACE")
+        let hot_reload_raw = std::env::var("AGYRS_HOT_RELOAD").ok();
+        Self::parse_with_env(
+            args,
+            env_flag_enabled(ENV_SESSION_IPC),
+            hot_reload_raw.as_deref(),
+            std::env::var_os("AGYRS_WORKSPACE")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
+        )
+    }
+
+    fn parse_with_env(
+        args: Vec<String>,
+        ipc: bool,
+        hot_reload_raw: Option<&str>,
+        workspace: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let hot_reload_env = parse_hot_reload_env(hot_reload_raw);
+        let mut options = Self {
+            ipc,
+            hot_reload: matches!(hot_reload_env, HotReloadEnv::Enabled),
+            workspace,
             ..Self::default()
         };
         let mut iter = args.into_iter();
@@ -80,7 +111,10 @@ impl Options {
                 "--eager-tools" => options.eager = Some(take()?),
                 "--read-only" if inline.is_none() => options.read_only = true,
                 "--ipc" if server && inline.is_none() => options.ipc = true,
-                "--hot-reload" if server && inline.is_none() => options.hot_reload = true,
+                "--hot-reload" if server && inline.is_none() => match hot_reload_env {
+                    HotReloadEnv::Unset | HotReloadEnv::Enabled => options.hot_reload = true,
+                    HotReloadEnv::Disabled => {}
+                },
                 "--hot-reload-worker" if server && inline.is_none() => {
                     options.hot_reload_worker = true;
                 }
@@ -212,5 +246,64 @@ mod tests {
             reload.args,
             ["--plugin-dir", r"C:\plugins\agyrs", "--force", "--json"]
         );
+    }
+
+    #[test]
+    fn hot_reload_env_explicit_disable_overrides_flag_without_affecting_worker() {
+        let parse_env = |args: &[&str], hot_reload_raw: Option<&str>| {
+            Options::parse_with_env(
+                args.iter().map(|s| (*s).to_owned()).collect(),
+                false,
+                hot_reload_raw,
+                None,
+            )
+            .expect("valid")
+        };
+
+        assert_eq!(parse_hot_reload_env(None), HotReloadEnv::Unset);
+        assert_eq!(parse_hot_reload_env(Some("")), HotReloadEnv::Unset);
+        assert_eq!(parse_hot_reload_env(Some("invalid")), HotReloadEnv::Unset);
+        for enabled in ["1", "true", " TRUE ", "yes", "On"] {
+            assert_eq!(parse_hot_reload_env(Some(enabled)), HotReloadEnv::Enabled);
+        }
+        for disabled in ["0", "false", " FALSE ", "no", "Off"] {
+            assert_eq!(parse_hot_reload_env(Some(disabled)), HotReloadEnv::Disabled);
+        }
+
+        let unset_plain = parse_env(&["mcp", "--ipc"], None);
+        assert!(!unset_plain.hot_reload);
+        assert!(!unset_plain.hot_reload_worker);
+
+        let unset_flag = parse_env(&["mcp", "--hot-reload", "--ipc"], None);
+        assert!(unset_flag.hot_reload);
+        assert!(!unset_flag.hot_reload_worker);
+
+        let env_enabled = parse_env(&["mcp", "--ipc"], Some("1"));
+        assert!(env_enabled.hot_reload);
+        assert!(!env_enabled.hot_reload_worker);
+
+        let env_enabled_worker = parse_env(&["mcp", "--hot-reload-worker"], Some("1"));
+        assert!(!env_enabled_worker.hot_reload);
+        assert!(env_enabled_worker.hot_reload_worker);
+
+        for disabled in ["0", "false", "FALSE", " no ", "off"] {
+            let opted_out = parse_env(&["mcp", "--hot-reload", "--ipc"], Some(disabled));
+            assert!(opted_out.ipc);
+            assert!(
+                !opted_out.hot_reload,
+                "AGYRS_HOT_RELOAD={disabled} must disable --hot-reload"
+            );
+            assert!(!opted_out.hot_reload_worker);
+
+            let worker = parse_env(
+                &["mcp", "--hot-reload", "--hot-reload-worker"],
+                Some(disabled),
+            );
+            assert!(!worker.hot_reload);
+            assert!(
+                worker.hot_reload_worker,
+                "AGYRS_HOT_RELOAD={disabled} must not suppress --hot-reload-worker"
+            );
+        }
     }
 }

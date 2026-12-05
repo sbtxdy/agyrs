@@ -5,9 +5,10 @@
 mod lifecycle;
 mod record;
 mod resources;
+mod resources_tail;
 
 pub use record::{JobMode, JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
-pub use resources::{ResourceLogHandle, ResourceLogReadResult};
+pub use resources::ResourceLogReadResult;
 
 use crate::exec::{KillReason, ProcessHandle, Runtime};
 use crate::jobs::service::StreamSelection;
@@ -401,11 +402,6 @@ impl JobRegistry {
             .collect()
     }
 
-    /// List read-only resource handles for all registered jobs and retained logs (zero disk scan).
-    pub fn list_resource_handles(&self) -> Vec<ResourceLogHandle> {
-        resources::list_resource_handles(self)
-    }
-
     /// Read a bounded UTF-8 slice from a registered job or retained log handle.
     /// Returns `None` if `id` is not registered in this session (never reads arbitrary disk paths).
     pub fn read_resource_log(
@@ -436,6 +432,17 @@ impl JobRegistry {
             limit,
             append_notice_on_cap,
         )
+    }
+
+    /// Read a bounded UTF-8 tail slice from a registered job or retained log handle.
+    pub fn read_resource_log_tail(
+        &self,
+        id: &str,
+        stream: StreamSelection,
+        limit: usize,
+        append_notice_on_cap: bool,
+    ) -> Option<ResourceLogReadResult> {
+        resources::read_resource_log_tail(self, id, stream, limit, append_notice_on_cap)
     }
 
     /// Stop all running jobs, finished history jobs with live managed descendants, and all

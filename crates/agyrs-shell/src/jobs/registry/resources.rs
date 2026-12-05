@@ -1,28 +1,16 @@
-//! Controlled read-only session log enumeration and bounded UTF-8 slicing for MCP `resources`.
+//! Controlled read-only bounded UTF-8 slicing for MCP `resources`.
 
 use super::JobRegistry;
+use super::resources_tail::{read_both_streams_tail_result, read_single_stream_tail_result};
 use crate::jobs::service::StreamSelection;
 use crate::output::{OutputChannel, read_window};
-use crate::shared::limits::{MAX_RESOURCE_LOG_BYTES, OUTPUT_CAP_BYTES};
-use crate::shared::preview::clip_utf16;
+use crate::shared::limits::{
+    MAX_RESOURCE_LOG_BYTES, OUTPUT_CAP_BYTES, RESOURCE_LOG_NOTICE_RESERVE_BYTES,
+};
 
-const COMMAND_PREVIEW_UTF16: usize = 80;
-const CWD_PREVIEW_UTF16: usize = 64;
-const NOTICE_RESERVE_BYTES: usize = 160;
-const STDOUT_HEADER: &str = "=== stdout ===\n";
-const STDERR_HEADER: &str = "=== stderr ===\n";
-
-/// Read-only descriptor for a session job or retained log exposed via `resources/list`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResourceLogHandle {
-    pub id: String,
-    pub kind: &'static str,
-    pub command_preview: String,
-    pub status: String,
-    pub stdout_bytes: u64,
-    pub stderr_bytes: u64,
-    pub merged: bool,
-}
+pub(super) const NOTICE_RESERVE_BYTES: usize = RESOURCE_LOG_NOTICE_RESERVE_BYTES;
+pub(super) const STDOUT_HEADER: &str = "=== stdout ===\n";
+pub(super) const STDERR_HEADER: &str = "=== stderr ===\n";
 
 /// Bounded UTF-8 log slice returned for `agyrs-shell://logs/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,17 +21,6 @@ pub struct ResourceLogReadResult {
     pub total_bytes: u64,
 }
 
-fn single_line_preview(raw: &str, max_utf16: usize) -> String {
-    let collapsed: String = raw
-        .chars()
-        .map(|c| match c {
-            '\r' | '\n' | '\t' => ' ',
-            other => other,
-        })
-        .collect();
-    clip_utf16(collapsed.trim(), max_utf16).0
-}
-
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     let mut idx = max_bytes.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
@@ -52,11 +29,65 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-struct ChannelSlice {
-    text: String,
-    next_offset: u64,
-    total_bytes: u64,
-    truncated: bool,
+pub(super) fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    let mut idx = min_bytes.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+pub(super) struct FittedWindow {
+    pub(super) text: String,
+    pub(super) offset: u64,
+    pub(super) next_offset: u64,
+    pub(super) readable_bytes: u64,
+    pub(super) log_truncated: bool,
+}
+
+fn fit_forward_window(
+    channel: &OutputChannel,
+    pos: u64,
+    page_offset: u64,
+    page_next_offset: u64,
+    remaining: usize,
+    strip_ansi: bool,
+) -> Option<FittedWindow> {
+    let page_span = page_next_offset.saturating_sub(page_offset) as usize;
+    let mut best: Option<FittedWindow> = None;
+    let mut lo = 1usize;
+    let mut hi = page_span.saturating_sub(1);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = read_window(channel, Some(page_offset), mid, false, strip_ansi);
+        if cand.next_offset <= pos {
+            lo = mid + 1;
+        } else if cand.text.len() <= remaining {
+            if best
+                .as_ref()
+                .is_none_or(|b| cand.next_offset > b.next_offset)
+            {
+                best = Some(FittedWindow {
+                    text: cand.text,
+                    offset: cand.offset,
+                    next_offset: cand.next_offset,
+                    readable_bytes: cand.readable_bytes,
+                    log_truncated: cand.log_truncated,
+                });
+            }
+            lo = mid + 1;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    best
+}
+
+pub(super) struct ChannelSlice {
+    pub(super) text: String,
+    pub(super) next_offset: u64,
+    pub(super) total_bytes: u64,
+    pub(super) truncated: bool,
 }
 
 fn read_channel_bounded(
@@ -99,18 +130,23 @@ fn read_channel_bounded(
                 break;
             }
         } else {
-            let cut = floor_char_boundary(&page.text, remaining);
-            if cut > 0 {
-                out.push_str(&page.text[..cut]);
-                let page_span = page.next_offset.saturating_sub(pos);
-                let advance = if page.text.len() == page_span as usize {
-                    cut as u64
-                } else {
-                    ((cut as u128).saturating_mul(u128::from(page_span))
-                        / (page.text.len().max(1) as u128))
-                        .max(1) as u64
-                };
-                pos = pos.saturating_add(advance.min(page_span));
+            if let Some(fitted) = fit_forward_window(
+                channel,
+                pos,
+                page.offset,
+                page.next_offset,
+                remaining,
+                strip_ansi,
+            ) {
+                readable_bytes = fitted.readable_bytes;
+                any_log_truncated |= fitted.log_truncated;
+                out.push_str(&fitted.text);
+                pos = fitted.next_offset;
+            } else if out.is_empty() {
+                let cut = floor_char_boundary(&page.text, remaining);
+                if cut > 0 {
+                    out.push_str(&page.text[..cut]);
+                }
             }
             hit_limit = true;
             break;
@@ -365,55 +401,12 @@ fn read_both_streams_result(
     }
 }
 
-pub(super) fn list_resource_handles(registry: &JobRegistry) -> Vec<ResourceLogHandle> {
-    let snap = registry.list_snapshot(true);
-    let mut rows: Vec<(u64, ResourceLogHandle)> =
-        Vec::with_capacity(snap.jobs.len() + snap.logs.len());
-
-    for job in snap.jobs {
-        rows.push((
-            job.seq,
-            ResourceLogHandle {
-                id: job.job_id.clone(),
-                kind: "job",
-                command_preview: single_line_preview(&job.command, COMMAND_PREVIEW_UTF16),
-                status: job.status().as_str().to_string(),
-                stdout_bytes: job.handle.stdout().total_bytes(),
-                stderr_bytes: job.handle.stderr().total_bytes(),
-                merged: job.handle.merge_stderr(),
-            },
-        ));
-    }
-
-    for log in snap.logs {
-        let status = if log.timed_out {
-            "timeout".to_string()
-        } else if log.killed_by.is_some() {
-            "killed".to_string()
-        } else {
-            format!("exited({})", log.exit_code)
-        };
-        let preview = format!(
-            "{} ({})",
-            log.runtime.as_str(),
-            single_line_preview(&log.cwd, CWD_PREVIEW_UTF16)
-        );
-        rows.push((
-            log.seq,
-            ResourceLogHandle {
-                id: log.log_id.clone(),
-                kind: "log",
-                command_preview: preview,
-                status,
-                stdout_bytes: log.stdout.total_bytes(),
-                stderr_bytes: log.stderr.total_bytes(),
-                merged: log.merge_stderr,
-            },
-        ));
-    }
-
-    rows.sort_by_key(|(seq, _)| *seq);
-    rows.into_iter().map(|(_, handle)| handle).collect()
+struct StreamReadSpec {
+    stream: StreamSelection,
+    start_offset: u64,
+    effective_limit: usize,
+    from_tail: bool,
+    append_notice_on_cap: bool,
 }
 
 pub(super) fn read_resource_log(
@@ -441,22 +434,50 @@ pub(super) fn read_resource_log_with_notice(
     limit: usize,
     append_notice_on_cap: bool,
 ) -> Option<ResourceLogReadResult> {
-    let effective_limit = limit.clamp(1, MAX_RESOURCE_LOG_BYTES);
-    let append_notice_on_cap = append_notice_on_cap || limit >= MAX_RESOURCE_LOG_BYTES;
-    let start_offset = offset as u64;
+    read_resource_log_inner(
+        registry,
+        id,
+        stream,
+        offset,
+        limit,
+        false,
+        append_notice_on_cap,
+    )
+}
+
+pub(super) fn read_resource_log_tail(
+    registry: &JobRegistry,
+    id: &str,
+    stream: StreamSelection,
+    limit: usize,
+    append_notice_on_cap: bool,
+) -> Option<ResourceLogReadResult> {
+    read_resource_log_inner(registry, id, stream, 0, limit, true, append_notice_on_cap)
+}
+
+fn read_resource_log_inner(
+    registry: &JobRegistry,
+    id: &str,
+    stream: StreamSelection,
+    offset: usize,
+    limit: usize,
+    from_tail: bool,
+    append_notice_on_cap: bool,
+) -> Option<ResourceLogReadResult> {
+    let spec = StreamReadSpec {
+        stream,
+        start_offset: offset as u64,
+        effective_limit: limit.clamp(1, MAX_RESOURCE_LOG_BYTES),
+        from_tail,
+        append_notice_on_cap: append_notice_on_cap || limit >= MAX_RESOURCE_LOG_BYTES,
+    };
 
     if let Some(job) = registry.get_job(id) {
-        let stdout = job.handle.stdout();
-        let stderr = job.handle.stderr();
-        let merged = job.handle.merge_stderr();
         return Some(dispatch_stream_read(
-            stdout,
-            stderr,
-            merged,
-            stream,
-            start_offset,
-            effective_limit,
-            append_notice_on_cap,
+            job.handle.stdout(),
+            job.handle.stderr(),
+            job.handle.merge_stderr(),
+            &spec,
         ));
     }
 
@@ -465,10 +486,7 @@ pub(super) fn read_resource_log_with_notice(
             &log.stdout,
             &log.stderr,
             log.merge_stderr,
-            stream,
-            start_offset,
-            effective_limit,
-            append_notice_on_cap,
+            &spec,
         ));
     }
 
@@ -479,24 +497,32 @@ fn dispatch_stream_read(
     stdout: &OutputChannel,
     stderr: &OutputChannel,
     merged: bool,
-    stream: StreamSelection,
-    start_offset: u64,
-    effective_limit: usize,
-    append_notice_on_cap: bool,
+    spec: &StreamReadSpec,
 ) -> ResourceLogReadResult {
-    match stream {
-        StreamSelection::Stdout => read_single_stream_result(
-            stdout,
-            "stdout",
-            start_offset,
-            effective_limit,
-            append_notice_on_cap,
-        ),
+    match spec.stream {
+        StreamSelection::Stdout => {
+            if spec.from_tail {
+                read_single_stream_tail_result(
+                    stdout,
+                    "stdout",
+                    spec.effective_limit,
+                    spec.append_notice_on_cap,
+                )
+            } else {
+                read_single_stream_result(
+                    stdout,
+                    "stdout",
+                    spec.start_offset,
+                    spec.effective_limit,
+                    spec.append_notice_on_cap,
+                )
+            }
+        }
         StreamSelection::Stderr => {
             if merged {
                 let notice = "Stderr was merged into stdout for this handle; read ?stream=stdout or ?stream=both instead.";
-                let text = if effective_limit < notice.len() {
-                    let cut = floor_char_boundary(notice, effective_limit);
+                let text = if spec.effective_limit < notice.len() {
+                    let cut = floor_char_boundary(notice, spec.effective_limit);
                     notice[..cut].to_string()
                 } else {
                     notice.to_string()
@@ -507,24 +533,43 @@ fn dispatch_stream_read(
                     next_offset: None,
                     total_bytes: stdout.total_bytes(),
                 }
+            } else if spec.from_tail {
+                read_single_stream_tail_result(
+                    stderr,
+                    "stderr",
+                    spec.effective_limit,
+                    spec.append_notice_on_cap,
+                )
             } else {
                 read_single_stream_result(
                     stderr,
                     "stderr",
-                    start_offset,
-                    effective_limit,
-                    append_notice_on_cap,
+                    spec.start_offset,
+                    spec.effective_limit,
+                    spec.append_notice_on_cap,
                 )
             }
         }
-        StreamSelection::Both => read_both_streams_result(
-            stdout,
-            stderr,
-            merged,
-            start_offset,
-            effective_limit,
-            append_notice_on_cap,
-        ),
+        StreamSelection::Both => {
+            if spec.from_tail {
+                read_both_streams_tail_result(
+                    stdout,
+                    stderr,
+                    merged,
+                    spec.effective_limit,
+                    spec.append_notice_on_cap,
+                )
+            } else {
+                read_both_streams_result(
+                    stdout,
+                    stderr,
+                    merged,
+                    spec.start_offset,
+                    spec.effective_limit,
+                    spec.append_notice_on_cap,
+                )
+            }
+        }
     }
 }
 
@@ -543,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_and_reads_retained_logs_with_stream_offset_limit_and_1mib_cap() {
+    fn reads_retained_logs_with_stream_offset_limit_and_1mib_cap() {
         let reg = test_registry();
 
         let out_ch = OutputChannel::new(StreamEncoding::Auto, true);
@@ -565,13 +610,6 @@ mod tests {
             timed_out: false,
             killed_by: None,
         });
-
-        let handles = reg.list_resource_handles();
-        assert_eq!(handles.len(), 1);
-        assert_eq!(handles[0].id, log.log_id);
-        assert_eq!(handles[0].kind, "log");
-        assert_eq!(handles[0].stdout_bytes, 16);
-        assert_eq!(handles[0].stderr_bytes, 8);
 
         // Stream slicing + paging.
         let p1 = reg
@@ -682,5 +720,259 @@ mod tests {
             .unwrap();
         assert!(!p2.truncated, "second page should finish cleanly: {p2:?}");
         assert_eq!(format!("{body1}{}", p2.text), text);
+    }
+
+    fn reconstruct_all_pages(
+        reg: &JobRegistry,
+        log_id: &str,
+        page_limit: usize,
+        append_notice: bool,
+    ) -> String {
+        let mut offset = 0usize;
+        let mut out = String::new();
+        for step in 0..128 {
+            let page = reg
+                .read_resource_log_with_notice(
+                    log_id,
+                    StreamSelection::Stdout,
+                    offset,
+                    page_limit,
+                    append_notice,
+                )
+                .unwrap();
+            assert!(
+                page.text.len() <= page_limit,
+                "step={step} exceeded limit {page_limit}: len={}",
+                page.text.len()
+            );
+            let body = if append_notice && page.truncated {
+                page.text.split("\n[truncated").next().unwrap()
+            } else {
+                page.text.as_str()
+            };
+            out.push_str(body);
+            if !page.truncated {
+                return out;
+            }
+            let next = page.next_offset.unwrap() as usize;
+            assert!(
+                next > offset,
+                "step={step} failed to advance past offset={offset}: {page:?}"
+            );
+            offset = next;
+        }
+        panic!("paging did not finish within 128 steps");
+    }
+
+    #[test]
+    fn binary_search_resource_paging_reconstructs_mixed_gb18030_utf16le_and_ansi_losslessly() {
+        let reg = test_registry();
+
+        // 1. GB18030 CJK-then-ASCII and ASCII-then-CJK (non-uniform UTF-8 expansion).
+        let cjk_then_ascii = format!(
+            "{}{}",
+            "中文日志".repeat(45),
+            "ascii-tail-0123456789\n".repeat(15)
+        );
+        let ascii_then_cjk = format!(
+            "{}{}",
+            "ascii-head-0123456789\n".repeat(15),
+            "中文日志".repeat(45)
+        );
+        for (label, expected) in [
+            ("cjk_then_ascii", cjk_then_ascii),
+            ("ascii_then_cjk", ascii_then_cjk),
+        ] {
+            let (encoded, _, _) = encoding_rs::GB18030.encode(&expected);
+            let ch = OutputChannel::new(StreamEncoding::Gb18030, true);
+            ch.push(&encoded);
+            ch.finish();
+            let log = reg.register_log(RetainedLogRegistration {
+                audit_id: None,
+                runtime: Runtime::Bash,
+                cwd: r"D:\agyrs".to_string(),
+                merge_stderr: true,
+                stdout: ch,
+                stderr: OutputChannel::new(StreamEncoding::Auto, true),
+                exit_code: 0,
+                failed: false,
+                timed_out: false,
+                killed_by: None,
+            });
+            assert_eq!(
+                reconstruct_all_pages(&reg, &log.log_id, 97, false),
+                expected,
+                "GB18030 raw paging drifted for {label}"
+            );
+            assert_eq!(
+                reconstruct_all_pages(&reg, &log.log_id, 300, true),
+                expected,
+                "GB18030 notice paging drifted for {label}"
+            );
+        }
+
+        // 2. UTF-16LE mixed CJK + ASCII (odd-offset & expansion hazard for linear interpolation).
+        let utf16_expected = format!(
+            "{}{}{}",
+            "标题：构建开始\n".repeat(25),
+            "step=compile ok=true\n".repeat(25),
+            "完成状态🚀\n".repeat(25)
+        );
+        let raw_utf16: Vec<u8> = utf16_expected
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let ch_utf16 = OutputChannel::new(StreamEncoding::Utf16Le, true);
+        ch_utf16.push(&raw_utf16);
+        ch_utf16.finish();
+        let log_utf16 = reg.register_log(RetainedLogRegistration {
+            audit_id: None,
+            runtime: Runtime::Pwsh,
+            cwd: r"D:\agyrs".to_string(),
+            merge_stderr: true,
+            stdout: ch_utf16,
+            stderr: OutputChannel::new(StreamEncoding::Auto, true),
+            exit_code: 0,
+            failed: false,
+            timed_out: false,
+            killed_by: None,
+        });
+        assert_eq!(
+            reconstruct_all_pages(&reg, &log_utf16.log_id, 83, false),
+            utf16_expected
+        );
+        assert_eq!(
+            reconstruct_all_pages(&reg, &log_utf16.log_id, 320, true),
+            utf16_expected
+        );
+
+        // 3. ANSI color escape sequences stripped across tight page boundaries.
+        let mut raw_ansi = String::new();
+        let mut expected_ansi = String::new();
+        for i in 0..40 {
+            raw_ansi.push_str(&format!("\x1b[31mERR-{i:02}\x1b[0m \x1b[32m测试\x1b[0m\n"));
+            expected_ansi.push_str(&format!("ERR-{i:02} 测试\n"));
+        }
+        let ch_ansi = OutputChannel::new(StreamEncoding::Auto, true);
+        ch_ansi.push(raw_ansi.as_bytes());
+        ch_ansi.finish();
+        let log_ansi = reg.register_log(RetainedLogRegistration {
+            audit_id: None,
+            runtime: Runtime::Bash,
+            cwd: r"D:\agyrs".to_string(),
+            merge_stderr: true,
+            stdout: ch_ansi,
+            stderr: OutputChannel::new(StreamEncoding::Auto, true),
+            exit_code: 0,
+            failed: false,
+            timed_out: false,
+            killed_by: None,
+        });
+        assert_eq!(
+            reconstruct_all_pages(&reg, &log_ansi.log_id, 29, false),
+            expected_ansi
+        );
+    }
+
+    #[test]
+    fn resource_tail_reads_bounded_single_dual_and_multibyte_streams() {
+        let reg = test_registry();
+        let out_ch = OutputChannel::new(StreamEncoding::Auto, true);
+        out_ch.push(format!("{}TAIL_OUT_END\n", "A".repeat(2_000)).as_bytes());
+        out_ch.finish();
+        let err_ch = OutputChannel::new(StreamEncoding::Auto, true);
+        err_ch.push(format!("{}TAIL_ERR_END\n", "E".repeat(2_000)).as_bytes());
+        err_ch.finish();
+        let log = reg.register_log(RetainedLogRegistration {
+            audit_id: None,
+            runtime: Runtime::Bash,
+            cwd: r"D:\agyrs".to_string(),
+            merge_stderr: false,
+            stdout: out_ch,
+            stderr: err_ch,
+            exit_code: 1,
+            failed: true,
+            timed_out: false,
+            killed_by: None,
+        });
+
+        let small_tail = reg
+            .read_resource_log_tail(&log.log_id, StreamSelection::Stdout, 64, false)
+            .unwrap();
+        assert!(small_tail.truncated);
+        assert_eq!(small_tail.text.len(), 64);
+        assert!(small_tail.text.ends_with("TAIL_OUT_END\n"));
+
+        let noticed_tail = reg
+            .read_resource_log_tail(&log.log_id, StreamSelection::Stdout, 512, true)
+            .unwrap();
+        assert!(noticed_tail.truncated);
+        assert!(noticed_tail.text.len() <= 512);
+        assert!(noticed_tail.text.contains("TAIL_OUT_END\n"));
+        assert!(noticed_tail.text.contains("truncated tail"));
+
+        let both_tail = reg
+            .read_resource_log_tail(&log.log_id, StreamSelection::Both, 512, true)
+            .unwrap();
+        assert!(both_tail.truncated);
+        assert!(both_tail.text.len() <= 512);
+        assert!(both_tail.text.contains("=== stdout ===\n"));
+        assert!(both_tail.text.contains("TAIL_OUT_END\n"));
+        assert!(both_tail.text.contains("=== stderr ===\n"));
+        assert!(both_tail.text.contains("TAIL_ERR_END\n"));
+        assert!(both_tail.text.contains("truncated tail"));
+
+        // GB18030 tail respects UTF-8 byte budget without splitting characters.
+        let gb_text = format!("{}尾部标记", "汉".repeat(200));
+        let (gb_raw, _, _) = encoding_rs::GB18030.encode(&gb_text);
+        let gb_ch = OutputChannel::new(StreamEncoding::Gb18030, true);
+        gb_ch.push(&gb_raw);
+        gb_ch.finish();
+        let gb_log = reg.register_log(RetainedLogRegistration {
+            audit_id: None,
+            runtime: Runtime::Bash,
+            cwd: r"D:\agyrs".to_string(),
+            merge_stderr: true,
+            stdout: gb_ch,
+            stderr: OutputChannel::new(StreamEncoding::Auto, true),
+            exit_code: 0,
+            failed: false,
+            timed_out: false,
+            killed_by: None,
+        });
+        let gb_tail = reg
+            .read_resource_log_tail(&gb_log.log_id, StreamSelection::Stdout, 64, false)
+            .unwrap();
+        assert!(gb_tail.truncated);
+        assert!(gb_tail.text.len() <= 64);
+        assert!(gb_tail.text.ends_with("尾部标记"));
+
+        // UTF-16LE tail with 32 KiB < limit <= 64 KiB must use chunked path instead of capping at 32 KiB.
+        let utf16_body = format!("{}UTF16_TAIL_END", "A".repeat(49_986));
+        let utf16_raw: Vec<u8> = utf16_body
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let u16_ch = OutputChannel::new(StreamEncoding::Utf16Le, true);
+        u16_ch.push(&utf16_raw);
+        u16_ch.finish();
+        let u16_log = reg.register_log(RetainedLogRegistration {
+            audit_id: None,
+            runtime: Runtime::Pwsh,
+            cwd: r"D:\agyrs".to_string(),
+            merge_stderr: true,
+            stdout: u16_ch,
+            stderr: OutputChannel::new(StreamEncoding::Auto, true),
+            exit_code: 0,
+            failed: false,
+            timed_out: false,
+            killed_by: None,
+        });
+        let u16_tail = reg
+            .read_resource_log_tail(&u16_log.log_id, StreamSelection::Stdout, 45_000, false)
+            .unwrap();
+        assert!(u16_tail.truncated);
+        assert_eq!(u16_tail.text.len(), 45_000);
+        assert!(u16_tail.text.ends_with("UTF16_TAIL_END"));
     }
 }

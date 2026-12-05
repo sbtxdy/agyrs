@@ -184,15 +184,6 @@ pub fn screen_page_bytes_for_budget(
     per_stream_for_ratio(max_num, max_den)
 }
 
-/// Estimate a practical per-stream page size for a 4 KiB compact screen (`COMPACT_SCREEN_BYTES`).
-pub fn screen_page_bytes_for_channels(
-    channels: &[&OutputChannel],
-    settled: bool,
-    metadata_bytes: usize,
-) -> usize {
-    screen_page_bytes_for_budget(channels, settled, metadata_bytes, COMPACT_SCREEN_BYTES)
-}
-
 /// Build an executable `log_read {...}` hint string prioritizing `clipped_line_start`
 /// and preserving `strip_ansi: false` caller settings.
 pub fn build_read_hint(args: &ReadHintArgs) -> String {
@@ -257,6 +248,14 @@ pub fn build_read_hint(args: &ReadHintArgs) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen_page_bytes_for_channels(
+        channels: &[&OutputChannel],
+        settled: bool,
+        metadata_bytes: usize,
+    ) -> usize {
+        screen_page_bytes_for_budget(channels, settled, metadata_bytes, COMPACT_SCREEN_BYTES)
+    }
 
     #[test]
     fn estimates_page_bytes_for_plain_escaped_live_and_metadata() {

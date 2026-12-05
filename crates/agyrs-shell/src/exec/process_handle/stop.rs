@@ -37,6 +37,19 @@ impl ProcessHandle {
         false
     }
 
+    /// Returns `true` while pipe drain must not give up on `idle_budget` (either a pipe reader
+    /// thread has not started yet, or the Windows Job Object confirms zero live processes remain
+    /// so the kernel has already closed the pipe write ends and EOF is guaranteed).
+    pub(super) fn should_keep_draining(&self) -> bool {
+        self.readers_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.active_processes().is_ok_and(|count| count == 0))
+    }
+
     /// Formats a bounded single-line summary of live processes inside this handle's Windows
     /// Job Object (up to 5 entries) to aid stall and handoff diagnosis.
     pub fn active_process_tree_summary(&self) -> Option<String> {

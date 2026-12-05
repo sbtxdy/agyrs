@@ -10,7 +10,7 @@ use crate::jobs::read_pages::{
 use crate::jobs::registry::{JobRegistry, wait_for_job_event};
 use crate::jobs::service::{
     PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, StreamSelection, UNKNOWN_JOB_HINT,
-    build_target_payload,
+    build_target_payload, suggested_log_page_bytes,
 };
 use crate::jobs::text_wait::WaitOptions;
 use crate::jobs::wait::{
@@ -285,6 +285,7 @@ pub async fn read_prepared_job(
         "running"
     };
 
+    let has_compactor = compactor.is_some();
     let mut body = match &prepared.target {
         ReadTarget::Missing => ReadBody::missing(missing_handle_payload(req, registry)),
         ReadTarget::Log(_) => {
@@ -294,6 +295,7 @@ pub async fn read_prepared_job(
                 &prepared,
                 cancel,
                 compact_screen_budget,
+                has_compactor,
             )
             .await
         }
@@ -304,6 +306,7 @@ pub async fn read_prepared_job(
                 &prepared,
                 cancel,
                 compact_screen_budget,
+                has_compactor,
             );
             with_heartbeat(fut, &job.handle, phase, heartbeat).await
         }
@@ -318,6 +321,17 @@ pub async fn read_prepared_job(
             compactor,
         );
         if !used_verify_compact {
+            if body.raw_window_skipped {
+                let page_tail_bytes = body.page_tail_bytes;
+                populate_raw_window(
+                    &prepared.target,
+                    req,
+                    &prepared,
+                    &mut body,
+                    page_tail_bytes,
+                    compact_screen_budget,
+                );
+            }
             attach_job_read_hint(
                 &prepared.target,
                 req,
@@ -337,6 +351,8 @@ pub(super) struct ReadBody {
     pub(super) render_opts: PayloadRenderOptions,
     pub(super) observation: Map<String, Value>,
     pub(super) pages_snapshot: Option<SelectedPagesSnapshot>,
+    pub(super) page_tail_bytes: Option<usize>,
+    pub(super) raw_window_skipped: bool,
 }
 
 impl ReadBody {
@@ -347,6 +363,8 @@ impl ReadBody {
             render_opts: PayloadRenderOptions::default(),
             observation: Map::new(),
             pages_snapshot: None,
+            page_tail_bytes: None,
+            raw_window_skipped: false,
         }
     }
 }
@@ -382,12 +400,85 @@ fn missing_handle_payload(req: &ReadJobRequest, registry: &JobRegistry) -> Value
     MissingHandleOutcome::job_not_found(job_id, hint).into_value()
 }
 
+fn active_paging_streams(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    eff_offset: Option<u64>,
+    eff_stderr_offset: Option<u64>,
+) -> Vec<&'static str> {
+    let Some((stdout, stderr)) = target.channels() else {
+        return Vec::new();
+    };
+    let sel = req.stream.unwrap_or(StreamSelection::Both);
+    let mut streams = Vec::with_capacity(2);
+    if sel.includes_stdout() && eff_offset.unwrap_or(0) < stdout.readable_bytes() {
+        streams.push("stdout");
+    }
+    if sel.includes_stderr()
+        && !target.merge_stderr()
+        && eff_stderr_offset.unwrap_or(0) < stderr.readable_bytes()
+    {
+        streams.push("stderr");
+    }
+    streams
+}
+
+fn populate_raw_window(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    prepared: &PreparedRead,
+    body: &mut ReadBody,
+    page_tail_bytes: Option<usize>,
+    compact_screen_budget: Option<usize>,
+) {
+    let eff_offset = body.render_opts.offset_bytes;
+    let eff_stderr_offset = body.render_opts.stderr_offset_bytes;
+    let capture_snapshot = compact_screen_budget.is_some()
+        && !body.render_opts.summary
+        && req.compact != Some(false)
+        && eff_offset.is_none()
+        && eff_stderr_offset.is_none();
+    let (pages, pages_snapshot) = if body.render_opts.summary {
+        (None, None)
+    } else {
+        select_pages_with_snapshot(
+            target,
+            req,
+            prepared.filter_pattern.as_ref(),
+            (eff_offset, eff_stderr_offset),
+            page_tail_bytes,
+            body.render_opts.strip_ansi,
+            capture_snapshot,
+        )
+    };
+
+    let mut clipped_starts = ClippedLineStarts::default();
+    if let Some(ref selected) = pages {
+        if let Some(ref out) = selected.stdout {
+            clipped_starts.stdout = out.clipped_line_start;
+        }
+        if let Some(ref err) = selected.stderr {
+            clipped_starts.stderr = err.clipped_line_start;
+        }
+    }
+
+    let mut map = build_target_payload(target, &body.render_opts, pages.as_ref());
+    for (k, v) in &body.observation {
+        map.insert(k.clone(), v.clone());
+    }
+    body.payload = Value::Object(map);
+    body.clipped_starts = clipped_starts;
+    body.pages_snapshot = pages_snapshot;
+    body.raw_window_skipped = false;
+}
+
 async fn read_target_body(
     req: &ReadJobRequest,
     target: &ReadTarget,
     prepared: &PreparedRead,
     cancel: CancellationToken,
     compact_screen_budget: Option<usize>,
+    has_compactor: bool,
 ) -> ReadBody {
     let readiness = req.ready.is_some();
     let include_output = req.include_output.unwrap_or(!readiness);
@@ -474,47 +565,63 @@ async fn read_target_body(
         }
     }
 
-    let capture_snapshot = compact_screen_budget.is_some()
+    if paging
         && !render_opts.summary
+        && req.options.tail_bytes.is_none()
         && req.compact != Some(false)
-        && eff_offset.is_none()
-        && eff_stderr_offset.is_none();
-    let (pages, pages_snapshot) = if render_opts.summary {
-        (None, None)
-    } else {
-        select_pages_with_snapshot(
-            target,
-            req,
-            prepared.filter_pattern.as_ref(),
-            (eff_offset, eff_stderr_offset),
+        && let Some(budget) = compact_screen_budget
+    {
+        let active_streams = active_paging_streams(target, req, eff_offset, eff_stderr_offset);
+        if !active_streams.is_empty() {
+            let page_bytes = suggested_log_page_bytes(target, &active_streams, budget);
+            render_opts.tail_bytes = Some(page_bytes);
+            page_tail_bytes = Some(page_bytes);
+        }
+    }
+
+    if crate::jobs::verify_compact::will_attempt_verify_compact(
+        target,
+        req,
+        render_opts.summary,
+        has_compactor,
+    ) {
+        let skeleton_opts = PayloadRenderOptions {
+            summary: true,
+            ..render_opts.clone()
+        };
+        let mut map = build_target_payload(target, &skeleton_opts, None);
+        for (k, v) in &observation {
+            map.insert(k.clone(), v.clone());
+        }
+        return ReadBody {
+            payload: Value::Object(map),
+            clipped_starts: ClippedLineStarts::default(),
+            render_opts,
+            observation,
+            pages_snapshot: None,
             page_tail_bytes,
-            strip_ansi,
-            capture_snapshot,
-        )
-    };
-
-    let mut clipped_starts = ClippedLineStarts::default();
-    if let Some(ref selected) = pages {
-        if let Some(ref out) = selected.stdout {
-            clipped_starts.stdout = out.clipped_line_start;
-        }
-        if let Some(ref err) = selected.stderr {
-            clipped_starts.stderr = err.clipped_line_start;
-        }
+            raw_window_skipped: true,
+        };
     }
 
-    let mut map = build_target_payload(target, &render_opts, pages.as_ref());
-    for (k, v) in &observation {
-        map.insert(k.clone(), v.clone());
-    }
-
-    ReadBody {
-        payload: Value::Object(map),
-        clipped_starts,
+    let mut body = ReadBody {
+        payload: Value::Null,
+        clipped_starts: ClippedLineStarts::default(),
         render_opts,
         observation,
-        pages_snapshot,
-    }
+        pages_snapshot: None,
+        page_tail_bytes,
+        raw_window_skipped: false,
+    };
+    populate_raw_window(
+        target,
+        req,
+        prepared,
+        &mut body,
+        page_tail_bytes,
+        compact_screen_budget,
+    );
+    body
 }
 
 #[cfg(test)]

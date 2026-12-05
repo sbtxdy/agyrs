@@ -13,8 +13,8 @@ use crate::exec::{
 };
 use crate::jobs::{
     AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead,
-    ReadJobRequest, ResourceLogHandle, ResourceLogReadResult, StopJobRequest, StopJobsRequest,
-    StreamSelection, list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs,
+    ReadJobRequest, ResourceLogReadResult, StopJobRequest, StopJobsRequest, StreamSelection,
+    list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs,
 };
 use crate::output::BuildOutputCompactor;
 use crate::output::RawByteTap;
@@ -292,11 +292,6 @@ impl ExecutionService {
         list_job_summaries(&self.jobs, req, compact_screen_budget)
     }
 
-    /// List read-only descriptors for all jobs and retained logs held in this session.
-    pub fn list_resource_log_handles(&self) -> Vec<ResourceLogHandle> {
-        self.jobs.list_resource_handles()
-    }
-
     /// Read a bounded UTF-8 slice from a registered session job or retained log handle.
     pub fn read_resource_log(
         &self,
@@ -320,6 +315,18 @@ impl ExecutionService {
     ) -> Option<ResourceLogReadResult> {
         self.jobs
             .read_resource_log_with_notice(id, stream, offset, limit, append_notice_on_cap)
+    }
+
+    /// Read a bounded UTF-8 tail slice from a registered session job or retained log handle.
+    pub fn read_resource_log_tail(
+        &self,
+        id: &str,
+        stream: StreamSelection,
+        limit: usize,
+        append_notice_on_cap: bool,
+    ) -> Option<ResourceLogReadResult> {
+        self.jobs
+            .read_resource_log_tail(id, stream, limit, append_notice_on_cap)
     }
 
     /// Stop one job's owned process tree in this session.

@@ -492,12 +492,7 @@ async fn diagnose_host_pipeline(
     ))
 }
 
-/// Compact a healthy `doctor` JSON payload:
-/// - Preserves `available_tools`, `legacy_fallback_encoding`, `server`, `warnings`, and all anomalies.
-/// - Omits `search_path`, `native_tools`, complete `candidates` & `incomplete: false`,
-///   `probe_exit_code: 0`, empty `scrubbed_credentials`, and healthy `audit_directory`,
-///   `home_encoding`, and `windows` sub-objects.
-/// - Leaves failed reports (`ok != true`) untouched so callers retain full diagnostic detail.
+/// Project a healthy `doctor` JSON payload to its compact wire form while leaving failed reports intact.
 pub fn compact_doctor_value(val: Value) -> Value {
     crate::shared::present::compact_doctor_json(val)
 }

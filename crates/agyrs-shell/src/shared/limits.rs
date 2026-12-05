@@ -54,6 +54,7 @@ pub const ROOTS_LIST_CHANGED_CACHE_TTL_MS: u64 = 60_000;
 pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
 pub const MAX_CLI_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RESOURCE_LOG_BYTES: usize = 1_048_576;
+pub const RESOURCE_LOG_NOTICE_RESERVE_BYTES: usize = 160;
 pub const MAX_TAIL_LINES: usize = 1_000;
 pub const MAX_CONTEXT_LINES: usize = 20;
 pub const MAX_PATTERN_LENGTH: usize = 4_096;

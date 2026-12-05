@@ -1131,6 +1131,38 @@ async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_er
                 "missing truncation notice on explicit max read"
             );
 
+            // Explicit large `?limit=` (> NOTICE_RESERVE_BYTES) also attaches a truncation notice,
+            // and `?tail=1` reads the end of the stream within the requested budget.
+            let explicit_16k_uri = format!("agyrs-shell://logs/{}?limit=16384", big_log.log_id);
+            let read_16k = client
+                .request("resources/read", json!({ "uri": explicit_16k_uri }))
+                .await;
+            let text_16k = read_16k["result"]["contents"][0]["text"].as_str().unwrap();
+            assert!(text_16k.len() <= 16_384);
+            assert!(
+                text_16k.contains("truncated") && text_16k.contains("log_read"),
+                "expected truncation notice on explicit ?limit=16384"
+            );
+
+            let tail_uri = format!("agyrs-shell://logs/{job_id}?stream=stdout&tail=1&limit=11");
+            let read_tail = client
+                .request("resources/read", json!({ "uri": tail_uri }))
+                .await;
+            assert_eq!(
+                read_tail["result"]["contents"][0]["text"],
+                json!("0123456789\n")
+            );
+
+            let big_tail_uri = format!("agyrs-shell://logs/{}?tail=true&limit=1024", big_log.log_id);
+            let read_big_tail = client
+                .request("resources/read", json!({ "uri": big_tail_uri }))
+                .await;
+            let big_tail_text = read_big_tail["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(big_tail_text.len() <= 1_024);
+            assert!(big_tail_text.contains("truncated tail"));
+
             // 6. Invalid params (-32602): missing uri, invalid query values / unknown keys.
             let missing_uri = client.request("resources/read", json!({})).await;
             assert_eq!(missing_uri["error"]["code"], json!(-32602));
@@ -1140,6 +1172,8 @@ async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_er
                 format!("agyrs-shell://logs/{job_id}?limit=notanumber"),
                 format!("agyrs-shell://logs/{job_id}?offset=-1"),
                 format!("agyrs-shell://logs/{job_id}?stream=bogus"),
+                format!("agyrs-shell://logs/{job_id}?tail=maybe"),
+                format!("agyrs-shell://logs/{job_id}?tail=1&offset=4"),
                 format!("agyrs-shell://logs/{job_id}?unknown_key=1"),
             ] {
                 let resp = client

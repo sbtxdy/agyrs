@@ -60,6 +60,48 @@ fn build_verify_payload(base: &Value, read_hint: Option<&str>, summary: Option<&
     Value::Object(obj)
 }
 
+fn matches_verify_compact_request(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    is_running: bool,
+) -> bool {
+    let explicit = req.options.verify_compact == Some(true);
+    let inherited = req.options.verify_compact.is_none()
+        && matches!(
+            target,
+            ReadTarget::Job(job) if job.default_verify_compact() && !is_running
+        )
+        && !req.wait_for_output
+        && req.offset_bytes.is_none()
+        && req.stderr_offset_bytes.is_none()
+        && req.options.filter_regex.is_none()
+        && req.options.tail_bytes.is_none()
+        && req.options.tail_lines.is_none()
+        && req.options.context_lines.is_none()
+        && req.options.max_matches.is_none();
+    explicit || inherited
+}
+
+/// Returns `true` when `read_target_body` can safely skip redundant raw window decoding
+/// because `maybe_apply_verify_compact` is eligible to compact the already-settled target.
+pub(super) fn will_attempt_verify_compact(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    summary: bool,
+    has_compactor: bool,
+) -> bool {
+    if !has_compactor || summary || req.ready.is_some() || req.options.verify_compact == Some(false)
+    {
+        return false;
+    }
+    let settled = match target {
+        ReadTarget::Log(_) => true,
+        ReadTarget::Job(job) => !job.is_running(),
+        ReadTarget::Missing => false,
+    };
+    settled && matches_verify_compact_request(target, req, false)
+}
+
 /// Apply `verify_compact` to `body.payload` when explicitly requested on `log_read` / `job_wait`
 /// or inherited from a foreground handoff once that job finishes.
 ///
@@ -76,25 +118,9 @@ pub(super) fn maybe_apply_verify_compact(
         return false;
     }
     let explicit = req.options.verify_compact == Some(true);
-    let inherited = req.options.verify_compact.is_none()
-        && matches!(
-            target,
-            ReadTarget::Job(job) if job.default_verify_compact() && !job.is_running()
-        )
-        && !req.wait_for_output
-        && req.offset_bytes.is_none()
-        && req.stderr_offset_bytes.is_none()
-        && req.options.filter_regex.is_none()
-        && req.options.tail_bytes.is_none()
-        && req.options.tail_lines.is_none()
-        && req.options.context_lines.is_none()
-        && req.options.max_matches.is_none();
-    if !explicit && !inherited {
-        return false;
-    }
-    if body.payload.get("still_running").and_then(Value::as_bool) == Some(true)
-        || matches!(target, ReadTarget::Job(job) if job.is_running())
-    {
+    let is_running = body.payload.get("still_running").and_then(Value::as_bool) == Some(true)
+        || matches!(target, ReadTarget::Job(job) if job.is_running());
+    if !matches_verify_compact_request(target, req, is_running) || is_running {
         return false;
     }
 

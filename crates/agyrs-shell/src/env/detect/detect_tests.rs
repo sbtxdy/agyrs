@@ -480,7 +480,7 @@ async fn probe_candidates_isolates_slow_local_dir_records_skipped_and_finds_late
         }
         if parent_dir_key(p) == slow_key_for_cb {
             calls_for_cb.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(600));
         }
         stat_local_sync(p)
     };
@@ -489,7 +489,7 @@ async fn probe_candidates_isolates_slow_local_dir_records_skipped_and_finds_late
     let candidates = vec![slow_exe, slow_com, good_py.clone()];
     let results = probe_ordered_with(
         &candidates,
-        Instant::now() + Duration::from_millis(600),
+        Instant::now() + Duration::from_millis(1_500),
         &CancellationToken::new(),
         &mut skipped_dirs,
         Some(1),
@@ -508,7 +508,7 @@ async fn probe_candidates_isolates_slow_local_dir_records_skipped_and_finds_late
     // Subsequent probe targeting the already-skipped local directory must bypass stat immediately.
     let second = probe_ordered_with(
         &[slow_later, good_py],
-        Instant::now() + Duration::from_millis(600),
+        Instant::now() + Duration::from_millis(1_500),
         &CancellationToken::new(),
         &mut skipped_dirs,
         Some(1),

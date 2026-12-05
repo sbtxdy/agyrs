@@ -35,10 +35,7 @@ pub use log_lines::{
     LineSelectParams, TailSelectionSnapshot, compile_log_pattern, select_log_lines,
     select_log_lines_with_snapshot,
 };
-pub use read_hint::{
-    ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget,
-    screen_page_bytes_for_channels,
-};
+pub use read_hint::{ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget};
 pub use sanitize::{
     BinaryStreamReport, collapse_bare_cr, detect_binary_decoded_text, detect_binary_stream,
     format_binary_placeholder, has_bare_cr,

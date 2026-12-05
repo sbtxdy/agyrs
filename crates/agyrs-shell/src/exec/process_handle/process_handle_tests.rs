@@ -97,6 +97,15 @@ async fn handle_stops_long_running_tree_and_records_kill_reason() {
 
 #[cfg(windows)]
 fn make_drain_test_handle(streams: usize) -> Arc<ProcessHandle> {
+    make_drain_test_handle_with(streams, None, 0)
+}
+
+#[cfg(windows)]
+fn make_drain_test_handle_with(
+    streams: usize,
+    job: Option<CommandJob>,
+    readers_pending: usize,
+) -> Arc<ProcessHandle> {
     let (done_tx, done_rx) = watch::channel(None);
     let (kill_fail_tx, kill_fail_rx) = watch::channel(0);
     let (stop_in_flight_tx, stop_in_flight_rx) = watch::channel(false);
@@ -109,7 +118,7 @@ fn make_drain_test_handle(streams: usize) -> Arc<ProcessHandle> {
         stderr: OutputChannel::new(StreamEncoding::Auto, true),
         started_at: Utc::now(),
         started_instant: Instant::now(),
-        job: None,
+        job,
         wsl: None,
         temp_script: Mutex::new(None),
         state: Mutex::new(HandleState {
@@ -129,6 +138,7 @@ fn make_drain_test_handle(streams: usize) -> Arc<ProcessHandle> {
         }),
         timeout_task: Mutex::new(None),
         streams_remaining: AtomicUsize::new(streams),
+        readers_pending: AtomicUsize::new(readers_pending),
         streams_done_notify: Notify::new(),
         done_tx,
         done_rx,
@@ -227,4 +237,51 @@ async fn wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup() {
         cap_elapsed >= Duration::from_millis(140) && cap_elapsed < Duration::from_millis(450),
         "hard cap must bound continuous pipe activity cleanly: {cap_elapsed:?}"
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_reader_unstarted() {
+    // 1. Empty CommandJob (active_processes == 0) guarantees pipe write end is closed; even if
+    //    the pipe reader is delayed beyond `idle_budget`, drain waits for EOF up to `hard_cap`.
+    let empty_job = CommandJob::create().expect("empty CommandJob");
+    assert_eq!(empty_job.active_processes().unwrap(), 0);
+    let h_empty = make_drain_test_handle_with(1, Some(empty_job), 0);
+    let h_writer = Arc::clone(&h_empty);
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        h_writer.stdout().push(b"DELAYED_STDOUT_EMPTY_JOB\n");
+        h_writer.stdout().finish();
+        h_writer.note_stream_eof();
+    });
+    let started = Instant::now();
+    h_empty
+        .wait_for_streams_drain(Duration::from_millis(40), Duration::from_millis(1_000))
+        .await;
+    let elapsed = started.elapsed();
+    writer.await.unwrap();
+    let captured = String::from_utf8_lossy(&h_empty.stdout().memory_head()).into_owned();
+    assert_eq!(captured, "DELAYED_STDOUT_EMPTY_JOB\n");
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "empty-job drain should finish promptly on EOF, took {elapsed:?}"
+    );
+
+    // 2. Without a Job Object, an unstarted reader thread still delays idle cutoff until it starts.
+    let h_unstarted = make_drain_test_handle_with(1, None, 1);
+    let h_reader = Arc::clone(&h_unstarted);
+    let reader = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        h_reader.note_reader_started();
+        h_reader.stdout().push(b"DELAYED_READER_START\n");
+        h_reader.stdout().finish();
+        h_reader.note_stream_eof();
+    });
+    h_unstarted
+        .wait_for_streams_drain(Duration::from_millis(40), Duration::from_millis(1_000))
+        .await;
+    reader.await.unwrap();
+    let captured_unstarted =
+        String::from_utf8_lossy(&h_unstarted.stdout().memory_head()).into_owned();
+    assert_eq!(captured_unstarted, "DELAYED_READER_START\n");
 }

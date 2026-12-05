@@ -146,6 +146,7 @@ pub struct ProcessHandle {
     state: Mutex<HandleState>,
     timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     streams_remaining: AtomicUsize,
+    readers_pending: AtomicUsize,
     streams_done_notify: Notify,
     done_tx: watch::Sender<Option<ExitSnapshot>>,
     done_rx: watch::Receiver<Option<ExitSnapshot>>,
@@ -257,6 +258,7 @@ impl ProcessHandle {
             }),
             timeout_task: Mutex::new(None),
             streams_remaining: AtomicUsize::new(initial_streams),
+            readers_pending: AtomicUsize::new(initial_streams),
             streams_done_notify: Notify::new(),
             done_tx,
             done_rx,
@@ -532,6 +534,12 @@ impl ProcessHandle {
             .saturating_add(self.stderr.total_bytes())
     }
 
+    fn note_reader_started(&self) {
+        let _ = self
+            .readers_pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
     fn note_stream_eof(&self) {
         if self.streams_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.streams_done_notify.notify_waiters();
@@ -563,7 +571,7 @@ impl ProcessHandle {
                 () = tokio::time::sleep_until(tick_until) => {
                     let cur_bytes = self.total_output_bytes();
                     let now = tokio::time::Instant::now();
-                    if cur_bytes > last_bytes && now < hard_deadline {
+                    if (cur_bytes > last_bytes || self.should_keep_draining()) && now < hard_deadline {
                         last_bytes = cur_bytes;
                         idle_deadline = (now + idle_budget).min(hard_deadline);
                     } else {
@@ -669,6 +677,7 @@ fn write_stdin_and_close(mut file: File, bytes: Vec<u8>) {
 }
 
 fn pump_pipe_to_channel(mut file: File, channel: &OutputChannel, handle: &ProcessHandle) {
+    handle.note_reader_started();
     let mut buf = vec![0u8; PIPE_READ_CHUNK_BYTES];
     loop {
         match file.read(&mut buf) {
