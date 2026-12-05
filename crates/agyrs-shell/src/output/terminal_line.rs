@@ -126,11 +126,17 @@ pub fn render_terminal_line_streaming<'a>(input: &'a str, state: &mut AnsiState)
         } else {
             render_single_cursor_line(line, state, &mut out);
         }
-        // Advance ANSI state across any newline that fell inside an unclosed OSC sequence.
-        if !eol.is_empty() && !state.is_normal() {
-            let _ = strip_ansi_streaming(eol, state);
+        // Advance ANSI state across any newline that fell inside an unclosed OSC sequence
+        // without leaking the hidden payload newline into visible output.
+        if !eol.is_empty() {
+            let in_osc = matches!(state.mode, AnsiMode::Osc | AnsiMode::OscEscape);
+            if !state.is_normal() {
+                let _ = strip_ansi_streaming(eol, state);
+            }
+            if !in_osc {
+                out.push_str(eol);
+            }
         }
-        out.push_str(eol);
         start = line_end + eol.len();
     }
     Cow::Owned(out)
@@ -432,5 +438,11 @@ mod tests {
             "eOK\n"
         );
         assert_eq!(st.mode, AnsiMode::Normal);
+
+        // Unclosed OSC spanning a newline on a Tier-2 line must not leak the payload newline.
+        assert_eq!(
+            render_terminal_line("\x1b]0;title\npart2\x07ok\x08!\n"),
+            "o!\n"
+        );
     }
 }

@@ -597,6 +597,10 @@ impl RepoHandle {
                             &due_unreadable_attempts,
                         );
                         if need_full {
+                            #[cfg(target_os = "linux")]
+                            if let Some(ref mut lease) = *self.watcher.lock() {
+                                lease.refresh_dirs();
+                            }
                             let load = want_content || content_loaded;
                             self.full_catalog_sync_with_retries(
                                 true,

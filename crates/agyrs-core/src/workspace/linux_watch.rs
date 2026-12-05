@@ -30,6 +30,18 @@ pub(super) fn should_prune_watch_dir_name(name: &str) -> bool {
     name == ".git" || DEFAULT_IGNORE_DIRS.contains(&name)
 }
 
+/// Returns `true` when `err` reflects a transient non-root subdirectory disappearing or
+/// becoming unreadable between directory collection and `inotify_add_watch`.
+pub(super) fn is_transient_subdir_watch_error(err: &notify::Error) -> bool {
+    match &err.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        ),
+        _ => false,
+    }
+}
 /// Returns `true` when `err` indicates OS `inotify` watch or file-descriptor exhaustion
 /// (`ENOSPC`, `EMFILE`, `ENFILE`, or `notify::ErrorKind::MaxFilesWatch`).
 pub(super) fn is_watch_limit_error(err: &notify::Error) -> bool {
@@ -174,7 +186,8 @@ fn collect_dir_tree_capped(
 mod linux_impl {
     use super::{
         LinuxWatchMode, MAX_LINUX_WATCH_DIRS_PER_REPO, collect_pruned_watch_dirs,
-        collect_pruned_watch_dirs_best_effort, is_watch_limit_error,
+        collect_pruned_watch_dirs_best_effort, is_transient_subdir_watch_error,
+        is_watch_limit_error,
     };
     use crate::workspace::repo::{DirtyState, handle_notify_event};
     use notify::{Event, INotifyWatcher, RecursiveMode, Watcher};
@@ -221,6 +234,25 @@ mod linux_impl {
             Ok(())
         }
 
+        fn rollback_added(
+            watcher: &mut INotifyWatcher,
+            dir_refcounts: &mut HashMap<PathBuf, usize>,
+            newly_added_globally: &[PathBuf],
+            added_to_repo: &[PathBuf],
+        ) {
+            for added in newly_added_globally {
+                let _ = watcher.unwatch(added);
+                dir_refcounts.remove(added);
+            }
+            for kept in added_to_repo {
+                if !newly_added_globally.contains(kept)
+                    && let Some(c) = dir_refcounts.get_mut(kept)
+                {
+                    *c = c.saturating_sub(1);
+                }
+            }
+        }
+
         fn register(
             &mut self,
             id: u64,
@@ -239,27 +271,25 @@ mod linux_impl {
                 .as_mut()
                 .ok_or_else(|| notify::Error::generic("shared inotify watcher unavailable"))?;
             let mut newly_added_globally = Vec::new();
+            let mut added_to_repo = Vec::new();
             let mut repo_set = HashSet::with_capacity(dirs.len());
 
             for dir in dirs {
-                if !repo_set.insert(dir.clone()) {
+                if repo_set.contains(dir) {
                     continue;
                 }
                 let count = dir_refcounts.get(dir).copied().unwrap_or(0);
                 if count == 0 {
                     if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
-                        for added in &newly_added_globally {
-                            let _ = watcher.unwatch(added);
-                            dir_refcounts.remove(added);
+                        if dir != &root && is_transient_subdir_watch_error(&err) {
+                            continue;
                         }
-                        for kept in &repo_set {
-                            if kept != dir
-                                && !newly_added_globally.contains(kept)
-                                && let Some(c) = dir_refcounts.get_mut(kept)
-                            {
-                                *c = c.saturating_sub(1);
-                            }
-                        }
+                        Self::rollback_added(
+                            watcher,
+                            dir_refcounts,
+                            &newly_added_globally,
+                            &added_to_repo,
+                        );
                         return Err(err);
                     }
                     dir_refcounts.insert(dir.clone(), 1);
@@ -267,6 +297,8 @@ mod linux_impl {
                 } else {
                     dir_refcounts.insert(dir.clone(), count + 1);
                 }
+                added_to_repo.push(dir.clone());
+                repo_set.insert(dir.clone());
             }
 
             repo_dirs.insert(id, repo_set);
@@ -274,17 +306,19 @@ mod linux_impl {
             Ok(())
         }
 
-        fn refresh_dirs(&mut self, id: u64, dirs: &[PathBuf]) -> Result<(), notify::Error> {
+        fn refresh_dirs(
+            &mut self,
+            id: u64,
+            root: &Path,
+            dirs: &[PathBuf],
+        ) -> Result<(), notify::Error> {
             let Some(existing) = self.repo_dirs.get(&id).cloned() else {
                 return Ok(());
             };
             let desired: HashSet<PathBuf> = dirs.iter().cloned().collect();
             let to_add: Vec<PathBuf> = desired.difference(&existing).cloned().collect();
             let to_remove: Vec<PathBuf> = existing.difference(&desired).cloned().collect();
-
-            if to_add.is_empty() && to_remove.is_empty() {
-                return Ok(());
-            }
+            let retained: Vec<PathBuf> = desired.intersection(&existing).cloned().collect();
 
             self.init_watcher_if_needed()?;
             let Self {
@@ -303,17 +337,15 @@ mod linux_impl {
                 let count = dir_refcounts.get(dir).copied().unwrap_or(0);
                 if count == 0 {
                     if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
-                        for added in &newly_added_globally {
-                            let _ = watcher.unwatch(added);
-                            dir_refcounts.remove(added);
+                        if dir != root && is_transient_subdir_watch_error(&err) {
+                            continue;
                         }
-                        for kept in &added_to_repo {
-                            if !newly_added_globally.contains(kept)
-                                && let Some(c) = dir_refcounts.get_mut(kept)
-                            {
-                                *c = c.saturating_sub(1);
-                            }
-                        }
+                        Self::rollback_added(
+                            watcher,
+                            dir_refcounts,
+                            &newly_added_globally,
+                            &added_to_repo,
+                        );
                         return Err(err);
                     }
                     dir_refcounts.insert(dir.clone(), 1);
@@ -322,6 +354,25 @@ mod linux_impl {
                     dir_refcounts.insert(dir.clone(), count + 1);
                 }
                 added_to_repo.push(dir.clone());
+            }
+
+            // Re-bind retained paths so directories replaced in place (`rm -rf d && mkdir d`
+            // or atomic directory swap) get an inotify watch on their new inode.
+            for dir in &retained {
+                if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+                    if is_watch_limit_error(&err) {
+                        Self::rollback_added(
+                            watcher,
+                            dir_refcounts,
+                            &newly_added_globally,
+                            &added_to_repo,
+                        );
+                        return Err(err);
+                    }
+                    if dir != root && is_transient_subdir_watch_error(&err) {
+                        continue;
+                    }
+                }
             }
 
             for dir in &to_remove {
@@ -653,7 +704,7 @@ mod linux_impl {
             match collect_pruned_watch_dirs(&self.root, self.max_dirs) {
                 Ok(dirs) => {
                     let mut hub = shared_inotify_hub().lock();
-                    if let Err(err) = hub.refresh_dirs(self.id, &dirs)
+                    if let Err(err) = hub.refresh_dirs(self.id, &self.root, &dirs)
                         && is_watch_limit_error(&err)
                     {
                         hub.unregister(self.id);
@@ -772,6 +823,15 @@ mod tests {
         )));
         assert!(!is_watch_limit_error(&notify::Error::io(
             std::io::Error::new(std::io::ErrorKind::NotFound, "missing")
+        )));
+        assert!(is_transient_subdir_watch_error(&notify::Error::new(
+            notify::ErrorKind::PathNotFound
+        )));
+        assert!(is_transient_subdir_watch_error(&notify::Error::io(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
+        )));
+        assert!(!is_transient_subdir_watch_error(&notify::Error::new(
+            notify::ErrorKind::MaxFilesWatch
         )));
     }
 
