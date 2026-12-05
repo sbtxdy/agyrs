@@ -566,9 +566,9 @@ fn shrink_failure_summary_field<F>(
 }
 
 fn strip_log_read_hints(outcome: &mut BatchOutcome) {
-    for item in &mut outcome.results {
-        if let Some(obj) = item.as_object_mut() {
-            drop_stale_log_read_hint(obj);
+    for obj in outcome.results.iter_mut().filter_map(Value::as_object_mut) {
+        if obj.contains_key("log_id") || obj.contains_key("job_id") {
+            obj.remove("read_hint");
         }
     }
 }

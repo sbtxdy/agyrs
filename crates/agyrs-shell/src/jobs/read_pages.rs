@@ -4,7 +4,7 @@
 use crate::jobs::read::{PreparedRead, ReadBody, ReadJobRequest};
 use crate::jobs::service::{
     PayloadRenderOptions, ReadTarget, SelectedPages, SelectedStreamPage, StreamSelection,
-    build_target_payload, suggested_log_page_bytes,
+    build_target_payload, suggested_log_page_bytes_with_encoding,
 };
 use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, TailSelectionSnapshot,
@@ -94,6 +94,7 @@ pub(crate) fn select_pages_with_snapshot(
             max_matches: req.options.max_matches.unwrap_or(DEFAULT_MAX_MATCHES),
             offset,
             strip_ansi,
+            encoding: req.options.output_encoding,
         };
         let (res, tail_snap) = if capture_snapshot {
             select_log_lines_with_snapshot(ch, &params)
@@ -267,7 +268,8 @@ pub(super) fn attach_job_read_hint(
                 req.options.case_insensitive,
                 req.options.context_lines,
                 req.options.max_matches,
-            ),
+            )
+            .with_output_encoding(req.options.output_encoding),
         );
         if let Some(obj) = result.as_object_mut() {
             obj.insert("read_hint".to_string(), json!(hint));
@@ -284,7 +286,12 @@ pub(super) fn attach_job_read_hint(
             clipped_streams.push("stderr");
         }
         let page_bytes = compact_screen_budget.map(|screen_budget| {
-            let suggested = suggested_log_page_bytes(target, &clipped_streams, screen_budget);
+            let suggested = suggested_log_page_bytes_with_encoding(
+                target,
+                &clipped_streams,
+                screen_budget,
+                req.options.output_encoding,
+            );
             cached_page_bytes = Some((clipped_streams.clone(), suggested));
             suggested
         });
@@ -308,7 +315,12 @@ pub(super) fn attach_job_read_hint(
                         cached
                     }
                     _ => {
-                        let s = suggested_log_page_bytes(target, &trunc.streams, screen_budget);
+                        let s = suggested_log_page_bytes_with_encoding(
+                            target,
+                            &trunc.streams,
+                            screen_budget,
+                            req.options.output_encoding,
+                        );
                         cached_page_bytes = Some((trunc.streams.clone(), s));
                         s
                     }
@@ -337,10 +349,17 @@ pub(super) fn attach_job_read_hint(
 
     let diagnostic_tail = req.ready.is_some()
         && req.include_output.is_none()
+        && req.offset_bytes.is_none()
+        && req.stderr_offset_bytes.is_none()
         && result
             .get("wait_reason")
             .and_then(Value::as_str)
-            .is_some_and(|r| matches!(r, "exited" | "aborted_on_text" | "aborted_on_error"));
+            .is_some_and(|r| {
+                matches!(
+                    r,
+                    "exited" | "aborted_on_text" | "aborted_on_error" | "timeout"
+                )
+            });
     let paging = !diagnostic_tail
         && (req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some());
     let forward_filter = is_forward_default_filter(req, diagnostic_tail);
@@ -374,7 +393,12 @@ pub(super) fn attach_job_read_hint(
 
     let page_bytes = match cached_page_bytes {
         Some((ref cached_streams, cached)) if *cached_streams == streams => cached,
-        _ => suggested_log_page_bytes(target, &streams, screen_budget),
+        _ => suggested_log_page_bytes_with_encoding(
+            target,
+            &streams,
+            screen_budget,
+            req.options.output_encoding,
+        ),
     };
     let scalable_page = req.ready.is_none()
         && !req.wait_for_output
@@ -530,7 +554,8 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
                 ctx.req.options.case_insensitive,
                 ctx.req.options.context_lines,
                 ctx.req.options.max_matches,
-            ),
+            )
+            .with_output_encoding(ctx.req.options.output_encoding),
         );
         map.insert("read_hint".to_string(), json!(hint));
     }

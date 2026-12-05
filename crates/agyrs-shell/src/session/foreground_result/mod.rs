@@ -281,6 +281,7 @@ pub(crate) fn assemble_completed_result(
                     max_matches: 0,
                     offset: None,
                     strip_ansi: strip_ansi_out,
+                    encoding: None,
                 },
             );
             let stream_trunc = sel.selection_truncated
@@ -607,6 +608,7 @@ pub(crate) fn assemble_handoff_result(
                 case_insensitive: None,
                 context_lines: None,
                 max_matches: None,
+                output_encoding: None,
             }));
         }
     }

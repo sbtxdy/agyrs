@@ -257,7 +257,7 @@ async fn probe_single_host_fallback(
     let mut reported_first = false;
 
     loop {
-        if job.handle.is_exited() || !job.is_running() {
+        if !job.is_running() {
             return ProbeResult::Exited;
         }
 
@@ -280,7 +280,7 @@ async fn probe_single_host_fallback(
                 *slot = Some(owner);
             }
 
-            if job.handle.is_exited() || !job.is_running() {
+            if !job.is_running() {
                 return ProbeResult::Exited;
             }
             if owner.owned_by_job == Some(true) {
@@ -319,7 +319,7 @@ async fn probe_dual_stack(
     let mut foreign_backoff_ms = FOREIGN_BACKOFF_MIN_MS;
 
     loop {
-        if job.handle.is_exited() || !job.is_running() {
+        if !job.is_running() {
             return ProbeResult::Exited;
         }
 
@@ -331,7 +331,7 @@ async fn probe_dual_stack(
         .await
         .unwrap_or(DualProbeStep::TableUnavailable);
 
-        if job.handle.is_exited() || !job.is_running() {
+        if !job.is_running() {
             return ProbeResult::Exited;
         }
 
@@ -398,7 +398,7 @@ async fn wait_for_port_only(
     if cancel.is_cancelled() {
         return PortWaitOutcome::status("cancelled", port);
     }
-    if !job.is_running() || job.handle.is_exited() {
+    if !job.is_running() {
         return PortWaitOutcome::status("exited", port);
     }
 
@@ -469,6 +469,56 @@ mod buffered_abort_tests {
     use crate::output::StreamEncoding;
     use crate::win32::{SpawnSpec, spawn_process};
 
+    fn spawn_bg_job(
+        reg: &JobRegistry,
+        executable: std::path::PathBuf,
+        args: Vec<String>,
+        command: &str,
+        timeout_ms: u64,
+    ) -> Arc<JobRecord> {
+        let cwd = std::env::temp_dir();
+        let spawned = spawn_process(&SpawnSpec {
+            executable,
+            args,
+            cwd: cwd.clone(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        })
+        .expect("spawn test process");
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Pwsh,
+            cwd: cwd.clone(),
+            merge_stderr: false,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .expect("wrap handle");
+        reg.register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: None,
+            runtime: Runtime::Pwsh,
+            distro: None,
+            command: command.to_string(),
+            cwd: cwd.display().to_string(),
+            handle,
+            requested_timeout_ms: timeout_ms,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .expect("register job")
+    }
+
     #[tokio::test]
     async fn listening_port_drains_buffered_abort_on_text_deterministically() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -489,56 +539,22 @@ mod buffered_abort_tests {
              $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, {port}); \
              $l.Start(); Start-Sleep -Seconds 15; $l.Stop()"
         );
-        let spawned = spawn_process(&SpawnSpec {
-            executable: ps_exe,
-            args: vec![
+        let reg = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+        let job = spawn_bg_job(
+            &reg,
+            ps_exe,
+            vec![
                 "-NoProfile".to_string(),
                 "-NonInteractive".to_string(),
                 "-Command".to_string(),
                 script,
             ],
-            cwd: std::env::temp_dir(),
-            env: Vec::new(),
-            has_stdin: false,
-            merge_stderr: false,
-            use_job: true,
-        })
-        .expect("spawn powershell listener");
-        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-            spawned,
-            runtime: Runtime::Pwsh,
-            cwd: std::env::temp_dir(),
-            merge_stderr: false,
-            stdout_encoding: StreamEncoding::Auto,
-            stderr_encoding: StreamEncoding::Auto,
-            strip_ansi: true,
-            spill_dir: None,
-            stdout_tap: None,
-            stderr_tap: None,
-            stdin_bytes: None,
-            temp_script: None,
-            wsl: None,
-        })
-        .unwrap();
-        let reg = JobRegistry::with_limits(RegistryLimits {
-            audit_target: AuditTarget::Disabled,
-            ..RegistryLimits::default()
-        });
-        let job = reg
-            .register_job(JobRegistration {
-                mode: JobMode::Background,
-                audit_id: None,
-                runtime: Runtime::Pwsh,
-                distro: None,
-                command: "port buffered abort test".to_string(),
-                cwd: r"C:\Temp".to_string(),
-                handle,
-                requested_timeout_ms: 0,
-                queued_ms: 0,
-                warnings: Vec::new(),
-                spawn_error: None,
-            })
-            .unwrap();
+            "port buffered abort test",
+            0,
+        );
 
         // Wait until BOTH the port is accepting connections AND all >300 KiB stdout bytes are buffered.
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -600,6 +616,69 @@ mod buffered_abort_tests {
         assert_eq!(outcome2.wait_reason, "aborted_on_text");
         assert_eq!(outcome2.matched.unwrap().stream, "stderr");
 
+        reg.kill_all_jobs().await;
+    }
+
+    #[tokio::test]
+    async fn port_wait_waits_for_job_finalization_on_fast_crash() {
+        use crate::jobs::registry::JobStatus;
+        use crate::jobs::service::{PayloadRenderOptions, job_payload};
+
+        let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+        assert!(cmd_exe.is_file(), "cmd.exe must exist");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        let reg = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+        for attempt in 0..3 {
+            let job = spawn_bg_job(
+                &reg,
+                cmd_exe.clone(),
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    format!("echo CRASH_STDERR_LINE_{attempt} 1>&2 & exit /b 42"),
+                ],
+                "fast crash",
+                10_000,
+            );
+
+            let spec = ReadyPortSpec {
+                port,
+                abort_on_text: Vec::new(),
+                abort_on_error: false,
+                abort_stream: StreamSelection::Both,
+                case_insensitive: false,
+            };
+            let outcome = wait_for_port(
+                &job,
+                &spec,
+                &WaitOptions {
+                    wait_ms: 5_000,
+                    ..WaitOptions::default()
+                },
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(outcome.wait_reason, "exited", "attempt={attempt}");
+            assert!(!job.is_running(), "job must be finalized before exited");
+            assert_eq!(job.state_snapshot().status, JobStatus::Exited);
+            assert_eq!(job.exit_code(), Some(42));
+            let payload = job_payload(&job, &PayloadRenderOptions::default());
+            assert_eq!(payload["still_running"], false);
+            assert_eq!(payload["exit_code"], 42);
+            assert!(
+                payload["stderr"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(&format!("CRASH_STDERR_LINE_{attempt}")),
+                "fast crash stderr must be drained before port_wait returns: {payload:?}"
+            );
+        }
         reg.kill_all_jobs().await;
     }
 }

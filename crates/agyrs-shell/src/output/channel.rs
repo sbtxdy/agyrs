@@ -341,6 +341,24 @@ impl OutputChannel {
         self.lock().head_truncated
     }
 
+    #[cfg(test)]
+    pub(crate) fn saturate_without_spill_for_test(&self, data: &[u8]) {
+        let mut spill = self.lock_spill();
+        *spill = None;
+        let mut inner = self.lock();
+        inner.memory.clear();
+        inner.memory.extend_from_slice(data);
+        inner.tail_ring.push(data);
+        inner.total_bytes = data.len() as u64;
+        inner.head_truncated = true;
+        self.shared
+            .total_bytes
+            .store(inner.total_bytes, Ordering::Release);
+        drop(inner);
+        drop(spill);
+        self.shared.notify.notify_waiters();
+    }
+
     pub fn log_truncated(&self) -> bool {
         let inner = self.lock();
         if inner.spill_read_error.is_some() || inner.spill_write_error.is_some() {

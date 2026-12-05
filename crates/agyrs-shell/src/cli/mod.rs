@@ -84,7 +84,7 @@ enum CliCommand {
     /// Print MCP JSON Schema for all tools or one tool
     Schema(SchemaArgs),
 
-    /// Diagnose local host Bash/PowerShell/WSL/ports/file locks
+    /// Diagnose local host Bash/PowerShell environment
     Doctor(DoctorArgs),
 
     /// Diagnose WSL 2 distribution, Linux tools, mounts and systemd job control (alias: wsl_doctor)
@@ -149,24 +149,23 @@ fn raw_wants_json(args: &[String]) -> bool {
         .any(|a| a == "--json")
 }
 
-fn is_audit_query_json(args: &[String]) -> bool {
-    args.first().map(String::as_str) == Some("audit")
-        && args.get(1).map(String::as_str) != Some("clean")
-        && raw_wants_json(args)
+fn format_cli_error(args: &[String], message: &str) -> (String, String, i32) {
+    if raw_wants_json(args) {
+        (error_json(message), String::new(), 1)
+    } else {
+        (String::new(), message.to_string(), 1)
+    }
 }
 
 fn emit_cli_error(args: &[String], message: &str) -> i32 {
-    if raw_wants_json(args) {
-        let payload = error_json(message);
-        if is_audit_query_json(args) {
-            eprintln!("{payload}");
-        } else {
-            println!("{payload}");
-        }
-    } else {
-        eprintln!("{message}");
+    let (stdout, stderr, code) = format_cli_error(args, message);
+    if !stdout.is_empty() {
+        println!("{stdout}");
     }
-    1
+    if !stderr.is_empty() {
+        eprintln!("{stderr}");
+    }
+    code
 }
 
 fn canonicalize_workspace_dir(ws: &Path) -> Result<PathBuf, String> {
@@ -451,7 +450,7 @@ mod tests {
             other => panic!("unexpected for schema wsl-doctor: {other:?}"),
         }
 
-        // doctor local flags (removed --target / --probe rejected)
+        // doctor local flags (removed --target / --probe and legacy composite flags rejected)
         let c5 = parse(&["doctor", "--which", "git", "--json"]).unwrap();
         assert!(matches!(
             c5.command,
@@ -459,6 +458,10 @@ mod tests {
         ));
         assert!(parse(&["doctor", "--target", "all"]).is_err());
         assert!(parse(&["doctor", "--probe"]).is_err());
+        assert!(parse(&["doctor", "--check-wsl"]).is_err());
+        assert!(parse(&["doctor", "--port", "8080"]).is_err());
+        assert!(parse(&["doctor", "--check-excluded"]).is_err());
+        assert!(parse(&["doctor", "--file-locks", r"C:\demo.txt"]).is_err());
 
         // wsl-doctor & alias wsl_doctor
         for cmd in ["wsl-doctor", "wsl_doctor"] {
@@ -626,5 +629,31 @@ mod tests {
             .await,
             CliAction::Exit(1)
         ));
+    }
+
+    #[test]
+    fn audit_json_errors_route_to_stdout_like_other_json_subcommands() {
+        for raw_args in [
+            vec!["audit", "--json"],
+            vec!["audit", "--id", "aud-1", "--errors", "--json"],
+            vec!["doctor", "--json"],
+        ] {
+            let args: Vec<String> = raw_args.into_iter().map(str::to_string).collect();
+            let (stdout, stderr, code) = format_cli_error(&args, "bad audit flag");
+            assert_eq!(code, 1);
+            assert!(
+                stderr.is_empty(),
+                "expected JSON error on stdout for {args:?}, got stderr={stderr:?}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(parsed["ok"], json!(false));
+            assert_eq!(parsed["error"], json!("bad audit flag"));
+        }
+
+        let plain_args = vec!["audit".to_string(), "--errors".to_string()];
+        let (stdout, stderr, code) = format_cli_error(&plain_args, "plain error");
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, "plain error");
     }
 }

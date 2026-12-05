@@ -13,8 +13,8 @@ use crate::exec::{
 };
 use crate::jobs::{
     AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead,
-    ReadJobRequest, ResourceLogReadResult, StopJobRequest, StopJobsRequest, StreamSelection,
-    list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs,
+    ReadJobRequest, StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read,
+    read_prepared_job, stop_job, stop_jobs,
 };
 use crate::output::BuildOutputCompactor;
 use crate::output::RawByteTap;
@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
@@ -186,6 +186,8 @@ impl Default for ExecutionServiceConfig {
 pub struct ExecutionService {
     pub(super) session_id: u64,
     pub(super) verify_slots: FifoSemaphore,
+    pub(super) verify_in_flight: AtomicUsize,
+    pub(super) verify_tracked_in_flight: AtomicUsize,
     pub(super) jobs: Arc<JobRegistry>,
     pub(super) semaphore: Arc<FifoSemaphore>,
     pub(super) shutdown: CancellationToken,
@@ -205,6 +207,7 @@ impl fmt::Debug for ExecutionService {
         f.debug_struct("ExecutionService")
             .field("session_id", &self.session_id)
             .field("in_flight", &self.in_flight_count())
+            .field("verify_in_flight", &self.verify_in_flight_count())
             .field("jobs", &self.jobs)
             .field("semaphore", &self.semaphore)
             .finish()
@@ -231,6 +234,8 @@ impl ExecutionService {
         Arc::new(Self {
             session_id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
             verify_slots: FifoSemaphore::new(INLINE_VERIFY_CONCURRENCY),
+            verify_in_flight: AtomicUsize::new(0),
+            verify_tracked_in_flight: AtomicUsize::new(0),
             jobs: cfg.jobs,
             semaphore: cfg.semaphore,
             shutdown: CancellationToken::new(),
@@ -292,49 +297,12 @@ impl ExecutionService {
         list_job_summaries(&self.jobs, req, compact_screen_budget)
     }
 
-    /// Read a bounded UTF-8 slice from a registered session job or retained log handle.
-    pub fn read_resource_log(
-        &self,
-        id: &str,
-        stream: StreamSelection,
-        offset: usize,
-        limit: usize,
-    ) -> Option<ResourceLogReadResult> {
-        self.jobs.read_resource_log(id, stream, offset, limit)
-    }
-
-    /// Read a bounded UTF-8 slice from a registered session job or retained log handle,
-    /// controlling whether truncation appends a continuation notice.
-    pub fn read_resource_log_with_notice(
-        &self,
-        id: &str,
-        stream: StreamSelection,
-        offset: usize,
-        limit: usize,
-        append_notice_on_cap: bool,
-    ) -> Option<ResourceLogReadResult> {
-        self.jobs
-            .read_resource_log_with_notice(id, stream, offset, limit, append_notice_on_cap)
-    }
-
-    /// Read a bounded UTF-8 tail slice from a registered session job or retained log handle.
-    pub fn read_resource_log_tail(
-        &self,
-        id: &str,
-        stream: StreamSelection,
-        limit: usize,
-        append_notice_on_cap: bool,
-    ) -> Option<ResourceLogReadResult> {
-        self.jobs
-            .read_resource_log_tail(id, stream, limit, append_notice_on_cap)
-    }
-
     /// Stop one job's owned process tree in this session.
     pub async fn stop_job(&self, req: &StopJobRequest) -> Value {
         stop_job(req, &self.jobs).await
     }
 
-    /// Stop 1–8 jobs concurrently in this session.
+    /// Stop 1–16 jobs concurrently in this session.
     pub async fn stop_jobs(&self, req: &StopJobsRequest) -> Value {
         stop_jobs(req, &self.jobs).await
     }
@@ -342,6 +310,20 @@ impl ExecutionService {
     /// Number of currently running foreground handles not yet handed off or settled.
     pub fn in_flight_count(&self) -> usize {
         self.tracked_handles.in_flight_count()
+    }
+
+    /// Number of currently active inline `apply_edits --verify` runs (including slot waiters).
+    pub fn verify_in_flight_count(&self) -> usize {
+        self.verify_in_flight.load(Ordering::Acquire)
+    }
+
+    /// Active inline `apply_edits --verify` runs not yet registered in `tracked_handles`, so
+    /// callers summing `in_flight_count() + verify_untracked_in_flight_count()` do not double-count
+    /// a running verify child process.
+    pub fn verify_untracked_in_flight_count(&self) -> usize {
+        self.verify_in_flight
+            .load(Ordering::Acquire)
+            .saturating_sub(self.verify_tracked_in_flight.load(Ordering::Acquire))
     }
 
     /// Live PIDs across both in-flight foreground commands and registered running jobs.
@@ -405,7 +387,7 @@ impl ExecutionService {
         Ok(val)
     }
 
-    /// Validate and execute a batch of 1–8 independent foreground commands within one shared budget.
+    /// Validate and execute a batch of 1–16 independent foreground commands within one shared budget.
     pub async fn execute_batch(
         self: &Arc<Self>,
         req: BatchRequest,

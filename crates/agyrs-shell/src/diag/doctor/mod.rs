@@ -238,7 +238,13 @@ impl DoctorReport {
         let hint =
             "Working directory lookup timed out. Pass an absolute Windows drive path or check the mapped drive."
                 .to_string();
-        let mut report = Self::minimal_error(None, Some(hint.clone()), cwd, warnings, hint);
+        let mut report = Self::minimal_error(
+            Some(ErrorCode::CwdProbeTimeout),
+            Some(hint.clone()),
+            cwd,
+            warnings,
+            hint,
+        );
         report.cwd_timed_out = true;
         report
     }
@@ -497,6 +503,29 @@ async fn diagnose_host_pipeline(
 /// Project a healthy `doctor` JSON payload to its compact wire form while leaving failed reports intact.
 pub fn compact_doctor_value(val: Value) -> Value {
     crate::shared::present::compact_doctor_json(val)
+}
+
+#[cfg(test)]
+mod cwd_timeout_tests {
+    use super::{DoctorReport, ErrorCode};
+
+    #[test]
+    fn cwd_timeout_report_sets_error_code_and_serializes_for_json() {
+        let report = DoctorReport::cwd_timeout(r"Z:\offline".to_string(), Vec::new());
+        assert!(!report.ok);
+        assert!(report.cwd_timed_out);
+        assert_eq!(report.error_code, Some(ErrorCode::CwdProbeTimeout));
+        assert!(
+            report
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("timed out"))
+        );
+
+        let val = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["ok"], serde_json::json!(false));
+        assert_eq!(val["error_code"], serde_json::json!("CWD_PROBE_TIMEOUT"));
+    }
 }
 
 #[cfg(test)]

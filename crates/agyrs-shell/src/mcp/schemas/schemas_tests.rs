@@ -64,14 +64,7 @@ fn removed_tool_arguments_are_absent_and_rejected() {
         base.insert("compact".into(), json!(true));
         assert!(parse_tool_canonical(name, Value::Object(base)).is_err());
     }
-    for key in [
-        "options",
-        "stream",
-        "include_command",
-        "offset_bytes",
-        "stderr_offset_bytes",
-        "search_resume",
-    ] {
+    for key in ["options", "stream", "include_command", "search_resume"] {
         assert!(
             parse_job_wait_args(json!({"job_id":"x", key: null})).is_err(),
             "{key}"
@@ -100,7 +93,7 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
     assert!(parse_log_read_args(json!({ "job_id": "a", "log_id": "b" })).is_err());
     assert!(parse_log_read_args(json!({ "job_id": "a", "wait_ms": 10 })).is_err());
     assert!(
-        parse_log_read_args(json!({ "job_id": "a", "options": { "output_encoding": "auto" } }))
+        parse_log_read_args(json!({ "job_id": "a", "options": { "output_encoding": "latin1" } }))
             .is_err()
     );
     assert!(
@@ -421,4 +414,71 @@ fn job_wait_accepts_verify_compact_and_forwards_to_read_options() {
         filter_desc.contains("forward") && filter_desc.contains("tail_"),
         "expected forward/tail_* clarification in log_read filter_regex desc, got: {filter_desc}"
     );
+}
+
+#[test]
+fn log_read_schema_and_parser_accept_output_encoding_override() {
+    use crate::output::StreamEncoding;
+
+    let def = tool_definition_by_name("log_read").expect("log_read schema");
+    let enc_schema = &def["inputSchema"]["properties"]["options"]["properties"]["output_encoding"];
+    assert_eq!(enc_schema["enum"], json!(["auto", "utf-16le", "gb18030"]));
+
+    for (raw, expected) in [
+        ("auto", StreamEncoding::Auto),
+        ("utf-16le", StreamEncoding::Utf16Le),
+        ("gb18030", StreamEncoding::Gb18030),
+    ] {
+        let parsed = parse_log_read_args(json!({
+            "log_id": "log-enc",
+            "options": { "output_encoding": raw },
+        }))
+        .expect("valid output_encoding must parse");
+        assert_eq!(parsed.options.output_encoding, Some(expected));
+    }
+
+    let null_enc = parse_log_read_args(json!({
+        "log_id": "log-enc",
+        "options": { "output_encoding": null },
+    }))
+    .expect("null output_encoding must parse as None");
+    assert_eq!(null_enc.options.output_encoding, None);
+
+    assert!(
+        parse_log_read_args(json!({
+            "log_id": "log-enc",
+            "options": { "output_encoding": "utf-8", "unknown_field": true },
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn job_wait_schema_and_parser_expose_incremental_cursors_and_shell_default_clarification() {
+    let wait_def = tool_definition_by_name("job_wait").expect("job_wait schema");
+    let props = &wait_def["inputSchema"]["properties"];
+    assert_eq!(props["offset_bytes"]["type"], json!("integer"));
+    assert_eq!(props["stderr_offset_bytes"]["type"], json!("integer"));
+
+    let parsed = parse_job_wait_args(json!({
+        "job_id": "job-cur",
+        "offset_bytes": 128,
+        "stderr_offset_bytes": 64,
+    }))
+    .expect("job_wait cursors must parse");
+    assert_eq!(parsed.offset_bytes, Some(128));
+    assert_eq!(parsed.stderr_offset_bytes, Some(64));
+
+    assert!(parse_job_wait_args(json!({ "job_id": "job-cur", "offset_bytes": -1 })).is_err());
+
+    for tool_name in ["exec", "exec_batch", "job_start"] {
+        let def = tool_definition_by_name(tool_name).expect("tool schema");
+        let desc = def["inputSchema"]["properties"]["shell"]["description"]
+            .as_str()
+            .expect("shell description");
+        assert!(
+            desc.contains("bash (default)"),
+            "{tool_name}.shell description must clarify bash default, got: {desc}"
+        );
+    }
 }

@@ -558,7 +558,7 @@ fn parse_guest_probe_json_with_drives(
     ))
 }
 
-/// Probe the configured (or default) WSL 2 distribution for execution or `wsl_doctor`.
+/// Probe the configured (or default) WSL 2 distribution for execution or `wsl-doctor`.
 pub async fn probe_wsl(
     requested_cwd: &str,
     detail_doctor: bool,

@@ -344,7 +344,7 @@ impl McpHandler for McpSession {
     }
 
     fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
-        read_resource(&self.execution, uri)
+        read_resource(uri)
     }
 }
 

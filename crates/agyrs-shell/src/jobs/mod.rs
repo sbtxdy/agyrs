@@ -23,12 +23,12 @@ pub use read::{
 };
 pub use registry::{
     AuditTarget, EXITED_KILL_FAILED_HINT, JobMode, JobRecord, JobRegistration, JobRegistry,
-    JobStateSnapshot, JobStatus, OutputSnapshot, RegistryLimits, ResourceLogReadResult,
-    RetainedLogRecord, RetainedLogRegistration, wait_for_job_event, wait_for_job_event_since,
+    JobStateSnapshot, JobStatus, OutputSnapshot, RegistryLimits, RetainedLogRecord,
+    RetainedLogRegistration, wait_for_job_event, wait_for_job_event_since,
 };
 pub use service::{
     ReadOptions, ReadTarget, ReadySpec, StreamSelection, directory_key, job_payload,
-    suggested_log_page_bytes,
+    suggested_log_page_bytes, suggested_log_page_bytes_with_encoding,
 };
 pub use text_wait::{
     ReadyTextSpec, SearchResume, TextMatch, TextWaitOutcome, WaitOptions, wait_for_text,

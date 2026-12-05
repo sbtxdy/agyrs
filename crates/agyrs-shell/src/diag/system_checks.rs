@@ -11,7 +11,6 @@ use crate::shared::win_path::collapse_windows_path;
 use crate::win32::{CREATE_NO_WINDOW, enumerate_tcp_listeners, query_file_locks};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -20,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 
 const DIAG_COMMAND_LINE_MAX_CHARS: usize = 256;
 const NETSH_TIMEOUT: Duration = Duration::from_millis(4_000);
-const MAX_PID_SUMMARY: usize = 16;
 
 static WIN_ABS_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)")
@@ -64,11 +62,11 @@ pub const fn host_error_hint(code: ErrorCode) -> Option<&'static str> {
     }
 }
 
-/// Validate a single program name for `doctor.which` / `doctor --which`.
+/// Validate a single program name for `agyrs doctor --which`.
 ///
 /// Rejects empty or whitespace-only strings, names over 255 UTF-16 code units, leading `-`,
 /// path/drive separators (`/`, `\`, `:`), NUL bytes, and C0 control characters (`0x00..=0x1F`).
-/// The returned error message always names `field` for MCP `-32602` parameter errors.
+/// The returned error message always names `field`.
 pub fn check_program_name(name: &str, field: &str) -> Result<String, String> {
     let has_disallowed_char = name
         .chars()
@@ -97,7 +95,7 @@ fn normalize_windows_file_path(raw: &str) -> PathBuf {
     PathBuf::from(format!("{root}{collapsed}"))
 }
 
-/// Validate a Windows absolute file path for `file_locks.path` / `doctor --file-locks`.
+/// Validate a Windows absolute file path for `agyrs file-locks <PATH>`.
 ///
 /// Rejects relative paths, NUL bytes, and C0 control characters (`0x00..=0x1F`).
 /// The error message names `field`.
@@ -232,33 +230,6 @@ impl FileLocksDiagnosis {
             report: "File lookup cancelled.".to_string(),
             ..Self::default()
         }
-    }
-}
-
-/// Compact first-screen PID summary used when `file_locks` or `port_listeners` exceeds the dynamic screen budget (`1024..=9800` B, default `9216` B).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PidSummary {
-    pub total: usize,
-    pub pids: Vec<u32>,
-}
-
-/// Build a deduplicated PID summary (up to 16 PIDs) preserving discovery order.
-pub fn build_pid_summary(
-    pids: impl IntoIterator<Item = u32>,
-    total_override: Option<usize>,
-) -> PidSummary {
-    let mut seen = HashSet::new();
-    let mut unique = Vec::new();
-    for pid in pids {
-        if pid != 0 && seen.insert(pid) {
-            unique.push(pid);
-        }
-    }
-    let total = total_override.unwrap_or(unique.len());
-    unique.truncate(MAX_PID_SUMMARY);
-    PidSummary {
-        total,
-        pids: unique,
     }
 }
 

@@ -156,16 +156,6 @@ fn sanitizes_and_redacts_command_lines() {
     assert!(clipped.encode_utf16().count() <= 32);
 }
 
-#[test]
-fn builds_bounded_deduplicated_pid_summary() {
-    let pids: Vec<u32> = (1..=20).chain(1..=5).collect();
-    let summary = build_pid_summary(pids, Some(42));
-    assert_eq!(summary.total, 42);
-    assert_eq!(summary.pids.len(), 16);
-    assert_eq!(summary.pids[0], 1);
-    assert_eq!(summary.pids[15], 16);
-}
-
 #[tokio::test]
 async fn diagnoses_real_local_tcp_listener_with_current_pid() {
     use std::net::TcpListener;

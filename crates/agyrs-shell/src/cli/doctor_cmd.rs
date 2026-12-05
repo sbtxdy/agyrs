@@ -1,9 +1,9 @@
 //! `agyrs-shell doctor`, `wsl-doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
 
 use crate::diag::{
-    DoctorQuery, DoctorReport, PortListenersDiagnosis, WhichShell, check_file_lock_path,
-    check_program_name, compact_doctor_value, diagnose_file_locks, diagnose_host,
-    diagnose_port_listeners, diagnose_wsl,
+    DoctorQuery, DoctorReport, WhichShell, check_file_lock_path, check_program_name,
+    compact_doctor_value, diagnose_file_locks, diagnose_host, diagnose_port_listeners,
+    diagnose_wsl,
 };
 use crate::shared::limits::MAX_PORT;
 use crate::shared::settings::is_compact_default_enabled;
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 /// CLI flags for `agyrs-shell doctor`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct DoctorArgs {
-    /// Working directory for local Bash/WSL diagnostics
+    /// Working directory for local Bash/PowerShell diagnostics
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
     /// Resolve a single program name in Bash or PowerShell
@@ -24,18 +24,6 @@ pub struct DoctorArgs {
     /// Shell used by `--which` (`bash` or `pwsh`)
     #[arg(long, value_name = "SHELL")]
     pub which_shell: Option<String>,
-    /// Inspect WSL 2 distribution, Linux tools, mounts and systemd job control
-    #[arg(long)]
-    pub check_wsl: bool,
-    /// Inspect local TCP listeners on a port (1-65535)
-    #[arg(long, value_name = "PORT")]
-    pub port: Option<String>,
-    /// Check Windows excluded TCP port ranges (requires `--port`)
-    #[arg(long)]
-    pub check_excluded: bool,
-    /// List Windows processes holding open handles on an absolute file path
-    #[arg(long, value_name = "PATH")]
-    pub file_locks: Option<String>,
     /// Output JSON report
     #[arg(long)]
     pub json: bool,
@@ -115,16 +103,6 @@ pub(crate) async fn run_wsl_doctor_core(
     format_diag_output(&diag, diag.ok, &diag.report, json)
 }
 
-async fn run_port_listeners_for_port(
-    port: u16,
-    check_excluded: bool,
-    json: bool,
-    cancel: CancellationToken,
-) -> (String, i32) {
-    let diag = diagnose_port_listeners(port, check_excluded, cancel).await;
-    format_diag_output(&diag, diag.ok, &diag.report, json)
-}
-
 pub(crate) async fn run_port_listeners_core(
     raw_port: &str,
     field: &str,
@@ -133,7 +111,8 @@ pub(crate) async fn run_port_listeners_core(
     cancel: CancellationToken,
 ) -> Result<(String, i32), String> {
     let port = parse_port_str(raw_port, field)?;
-    Ok(run_port_listeners_for_port(port, check_excluded, json, cancel).await)
+    let diag = diagnose_port_listeners(port, check_excluded, cancel).await;
+    Ok(format_diag_output(&diag, diag.ok, &diag.report, json))
 }
 
 pub(crate) async fn run_file_locks_core(
@@ -197,57 +176,16 @@ pub(crate) async fn run_doctor_core(
         Some(raw) => match WhichShell::parse(raw) {
             Some(s) => Some(s),
             None => {
-                return Err(
-                    "Use --which-shell bash|pwsh with --which PROGRAM. Use a pwsh lookup by itself."
-                        .to_string(),
-                );
+                return Err("Use --which-shell bash|pwsh with --which PROGRAM.".to_string());
             }
         },
     };
-    if which_shell.is_some()
-        && (args.which.is_none() || (which_shell == Some(WhichShell::Pwsh) && args.port.is_some()))
-    {
-        return Err(
-            "Use --which-shell bash|pwsh with --which PROGRAM. Use a pwsh lookup by itself."
-                .to_string(),
-        );
-    }
-    if args.check_excluded && args.port.is_none() {
-        return Err("--check-excluded requires --port.".to_string());
-    }
-    if args.file_locks.is_some()
-        && (args.which.is_some() || args.cwd.is_some() || args.port.is_some() || args.check_wsl)
-    {
-        return Err("Use --file-locks by itself with an absolute Windows file path.".to_string());
-    }
-
-    if let Some(ref lock_path_raw) = args.file_locks {
-        return run_file_locks_core(lock_path_raw, "doctor --file-locks", args.json, cancel).await;
-    }
-
-    if args.check_wsl {
-        if args.which.is_some() || args.port.is_some() {
-            return Err(
-                "Use doctor --check-wsl by itself with optional --cwd and --json.".to_string(),
-            );
-        }
-        return Ok(run_wsl_doctor_core(args.cwd.as_deref(), args.json, cancel).await);
+    if which_shell.is_some() && args.which.is_none() {
+        return Err("Use --which-shell bash|pwsh with --which PROGRAM.".to_string());
     }
 
     if let Some(ref prog) = args.which {
         let _ = check_program_name(prog, "doctor --which")?;
-    }
-    let port = args
-        .port
-        .as_deref()
-        .map(|p| parse_port_str(p, "doctor --port"))
-        .transpose()?;
-
-    if let Some(p) = port
-        && args.which.is_none()
-        && args.cwd.is_none()
-    {
-        return Ok(run_port_listeners_for_port(p, args.check_excluded, args.json, cancel).await);
     }
 
     let host = diagnose_host(
@@ -258,69 +196,22 @@ pub(crate) async fn run_doctor_core(
             one_shot: true,
         },
         None,
-        cancel.clone(),
+        cancel,
     )
     .await;
 
-    let port_diag = match port {
-        Some(p) => Some(diagnose_port_listeners(p, args.check_excluded, cancel).await),
-        None => None,
-    };
-
-    let overall_ok = host.ok && port_diag.as_ref().is_none_or(|d| d.ok);
     let out = if args.json {
-        let val = build_doctor_json(&host, port_diag, overall_ok, is_compact_default_enabled());
+        let val = build_doctor_json(&host, is_compact_default_enabled());
         serde_json::to_string(&val).unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
-    } else if let Some(pd) = port_diag {
-        format!("{}\n{}", host.report, pd.report)
     } else {
         host.report
     };
-    Ok((out, if overall_ok { 0 } else { 1 }))
+    Ok((out, if host.ok { 0 } else { 1 }))
 }
 
-fn build_doctor_json(
-    host: &DoctorReport,
-    port_diag: Option<PortListenersDiagnosis>,
-    overall_ok: bool,
-    compact: bool,
-) -> Value {
+fn build_doctor_json(host: &DoctorReport, compact: bool) -> Value {
     let mut val = serde_json::to_value(host).unwrap_or_else(|_| json!({ "ok": false }));
-    if let Some(pd) = port_diag
-        && let Some(obj) = val.as_object_mut()
-    {
-        obj.insert("ok".to_string(), Value::Bool(overall_ok));
-        if !obj.contains_key("error_code")
-            && let Some(code) = pd.error_code
-            && let Ok(code_val) = serde_json::to_value(code)
-        {
-            obj.insert("error_code".to_string(), code_val);
-        }
-        if let Some(pd_hint) = pd.hint {
-            let merged = match obj.get("hint").and_then(Value::as_str) {
-                Some(existing) if !existing.is_empty() => format!("{existing}; {pd_hint}"),
-                _ => pd_hint,
-            };
-            obj.insert("hint".to_string(), Value::String(merged));
-        }
-        obj.insert(
-            "port_listeners".to_string(),
-            serde_json::to_value(&pd.port_listeners).unwrap_or(Value::Null),
-        );
-        if let Some(ex) = pd.excluded {
-            obj.insert(
-                "excluded".to_string(),
-                serde_json::to_value(ex).unwrap_or(Value::Null),
-            );
-        }
-        if let Some(ranges) = pd.excluded_ranges {
-            obj.insert(
-                "excluded_ranges".to_string(),
-                serde_json::to_value(ranges).unwrap_or(Value::Null),
-            );
-        }
-    }
-    if overall_ok && compact {
+    if host.ok && compact {
         val = compact_doctor_value(val);
     }
     val
@@ -334,7 +225,7 @@ mod tests {
 
     #[test]
     fn validates_port_numbers_and_rejects_invalid_combinations() {
-        assert_eq!(parse_port_str("80", "doctor --port").unwrap(), 80);
+        assert_eq!(parse_port_str("80", "port-listeners <PORT>").unwrap(), 80);
         assert_eq!(
             parse_port_str("65535", "port-listeners <PORT>").unwrap(),
             65535
@@ -344,9 +235,9 @@ mod tests {
                 .unwrap_err()
                 .contains("port-listeners <PORT>")
         );
-        assert!(parse_port_str("080", "doctor --port").is_err());
-        assert!(parse_port_str("65536", "doctor --port").is_err());
-        assert!(parse_port_str("abc", "doctor --port").is_err());
+        assert!(parse_port_str("080", "port-listeners <PORT>").is_err());
+        assert!(parse_port_str("65536", "port-listeners <PORT>").is_err());
+        assert!(parse_port_str("abc", "port-listeners <PORT>").is_err());
     }
 
     #[tokio::test]
@@ -481,33 +372,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn doctor_port_with_cwd_runs_host_and_port_while_port_alone_short_circuits() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let my_pid = std::process::id();
-        let dir = std::env::temp_dir();
-
-        // 1. `--port` alone (no `--which`, no `--cwd`) short-circuits to pure port report.
-        let (port_only_out, port_only_code) = run_doctor_core(
+    async fn doctor_core_validates_which_shell_and_runs_host_diagnosis() {
+        let missing_which = run_doctor_core(
             DoctorArgs {
-                port: Some(port.to_string()),
-                json: true,
+                which_shell: Some("pwsh".to_string()),
                 ..DoctorArgs::default()
             },
             CancellationToken::new(),
         )
         .await
-        .unwrap();
-        assert_eq!(port_only_code, 0, "port_only_out={port_only_out}");
-        let port_only_val: Value = serde_json::from_str(&port_only_out).unwrap();
-        assert_eq!(port_only_val["port"], json!(port));
-        assert!(port_only_val.get("bash_path").is_none());
-        assert!(port_only_val.get("cwd").is_none());
+        .unwrap_err();
+        assert!(missing_which.contains("--which-shell"));
 
-        // 2. `--port` + `--cwd` runs host diagnostics with `cwd` AND attaches `port_listeners`.
-        let (combined_out, _combined_code) = run_doctor_core(
+        let bad_shell = run_doctor_core(
             DoctorArgs {
-                port: Some(port.to_string()),
+                which: Some("git".to_string()),
+                which_shell: Some("cmd".to_string()),
+                ..DoctorArgs::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_shell.contains("--which-shell"));
+
+        let dir = std::env::temp_dir();
+        let (out, _code) = run_doctor_core(
+            DoctorArgs {
                 cwd: Some(dir.to_string_lossy().into_owned()),
                 json: true,
                 ..DoctorArgs::default()
@@ -516,26 +407,16 @@ mod tests {
         )
         .await
         .unwrap();
-        let combined_val: Value = serde_json::from_str(&combined_out).unwrap();
+        let val: Value = serde_json::from_str(&out).unwrap();
         assert!(
-            combined_val.get("cwd").is_some() || combined_val.get("bash_path").is_some(),
-            "expected host doctor fields alongside --port --cwd, got {combined_out}"
+            val.get("cwd").is_some() || val.get("bash_path").is_some(),
+            "expected host doctor fields, got {out}"
         );
-        assert!(
-            combined_val["port_listeners"]["listeners"]
-                .as_array()
-                .is_some_and(|rows| rows
-                    .iter()
-                    .any(|row| row["pid"].as_u64() == Some(u64::from(my_pid)))),
-            "expected port_listeners with current pid {my_pid} in {combined_out}"
-        );
-
-        drop(listener);
+        assert!(val.get("port_listeners").is_none());
     }
 
     #[test]
-    fn failing_port_doctor_json_preserves_error_code_hint_and_uncompacted_fields() {
-        use crate::diag::{PortListenersTable, ServerIdentity};
+    fn doctor_json_compacts_healthy_host_and_preserves_failed_host_fields() {
         use crate::shared::error_code::ErrorCode;
         use std::collections::BTreeMap;
 
@@ -547,77 +428,24 @@ mod tests {
             native_tools: Some(native_tools),
             ..DoctorReport::default()
         };
-        let failing_port = PortListenersDiagnosis {
-            ok: false,
-            error_code: Some(ErrorCode::Cancelled),
-            hint: Some("ipv4 exclusion check failed: access denied".to_string()),
-            port: 8080,
-            excluded: Some(None),
-            excluded_ranges: None,
-            port_listeners: PortListenersTable {
-                port: 8080,
-                available: false,
-                listeners: Vec::new(),
-            },
-            server: ServerIdentity::default(),
-            report: "port failed".to_string(),
-        };
 
-        let failed_val = build_doctor_json(&healthy_host, Some(failing_port), false, true);
-        assert_eq!(failed_val["ok"], json!(false));
-        assert_eq!(failed_val["error_code"], json!("CANCELLED"));
-        assert_eq!(
-            failed_val["hint"],
-            json!("ipv4 exclusion check failed: access denied")
-        );
-        assert!(
-            failed_val.get("native_tools").is_some(),
-            "failing doctor --port JSON must not be compacted: {failed_val}"
-        );
+        let ok_val = build_doctor_json(&healthy_host, true);
+        assert_eq!(ok_val["ok"], json!(true));
+        assert!(ok_val.get("native_tools").is_none());
 
-        let host_also_failed = DoctorReport {
+        let failed_host = DoctorReport {
             ok: false,
             error_code: Some(ErrorCode::InvalidCwd),
             hint: Some("bad cwd".to_string()),
-            ..healthy_host.clone()
+            ..healthy_host
         };
-        let port_hint_only = PortListenersDiagnosis {
-            ok: false,
-            error_code: Some(ErrorCode::Cancelled),
-            hint: Some("port failed".to_string()),
-            port: 8080,
-            excluded: None,
-            excluded_ranges: None,
-            port_listeners: PortListenersTable {
-                port: 8080,
-                available: false,
-                listeners: Vec::new(),
-            },
-            server: ServerIdentity::default(),
-            report: "port failed".to_string(),
-        };
-        let both_val = build_doctor_json(&host_also_failed, Some(port_hint_only), false, true);
-        assert_eq!(both_val["error_code"], json!("INVALID_CWD"));
-        assert_eq!(both_val["hint"], json!("bad cwd; port failed"));
-
-        let healthy_port = PortListenersDiagnosis {
-            ok: true,
-            error_code: None,
-            hint: None,
-            port: 8080,
-            excluded: Some(Some(false)),
-            excluded_ranges: None,
-            port_listeners: PortListenersTable {
-                port: 8080,
-                available: true,
-                listeners: Vec::new(),
-            },
-            server: ServerIdentity::default(),
-            report: "ok".to_string(),
-        };
-        let ok_val = build_doctor_json(&healthy_host, Some(healthy_port), true, true);
-        assert_eq!(ok_val["ok"], json!(true));
-        assert!(ok_val.get("native_tools").is_none());
-        assert_eq!(ok_val["port_listeners"]["port"], json!(8080));
+        let failed_val = build_doctor_json(&failed_host, true);
+        assert_eq!(failed_val["ok"], json!(false));
+        assert_eq!(failed_val["error_code"], json!("INVALID_CWD"));
+        assert_eq!(failed_val["hint"], json!("bad cwd"));
+        assert!(
+            failed_val.get("native_tools").is_some(),
+            "failing doctor JSON must not be compacted: {failed_val}"
+        );
     }
 }

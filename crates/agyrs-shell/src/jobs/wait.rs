@@ -4,7 +4,7 @@
 use crate::exec::{Heartbeat, ProcessHandle};
 use crate::jobs::outcomes::to_json_map;
 use crate::jobs::port_wait::{ReadyPortSpec, wait_for_port};
-use crate::jobs::registry::{JobRecord, OutputSnapshot, wait_for_job_event_since};
+use crate::jobs::registry::JobRecord;
 use crate::jobs::service::{ReadySpec, StreamSelection};
 use crate::jobs::text_wait::{ReadyTextSpec, WaitOptions, wait_for_abort, wait_for_text};
 use crate::output::{compile_log_pattern, read_window};
@@ -141,29 +141,52 @@ pub(crate) async fn wait_for_new_output(
     cancel: &CancellationToken,
 ) -> &'static str {
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
-    let cursors = [
-        (job.handle.stdout(), offset_bytes),
-        (job.handle.stderr(), stderr_offset_bytes),
-    ];
+    let mut finished_rx = job.subscribe_finished();
 
     loop {
         if cancel.is_cancelled() {
             return "cancelled";
         }
-        let before_check = OutputSnapshot::from_job(job);
-        for (channel, cursor_opt) in &cursors {
-            let Some(cursor) = *cursor_opt else {
+        // Enable channel notifications BEFORE inspecting buffers so pushes arriving
+        // concurrently with our check never cause a lost wakeup.
+        let out_notified = job.handle.stdout().notified();
+        let err_notified = job.handle.stderr().notified();
+        tokio::pin!(out_notified);
+        tokio::pin!(err_notified);
+        out_notified.as_mut().enable();
+        err_notified.as_mut().enable();
+
+        let mut watched_count = 0usize;
+        let mut watch_stdout = false;
+        let mut watch_stderr = false;
+        for (is_stdout, channel, cursor_opt) in [
+            (true, job.handle.stdout(), offset_bytes),
+            (false, job.handle.stderr(), stderr_offset_bytes),
+        ] {
+            let Some(cursor) = cursor_opt else {
                 continue;
             };
-            if channel.readable_bytes() <= cursor {
-                continue;
-            }
-            if read_window(channel, Some(cursor), 8, false, false).next_offset > cursor {
+            watched_count += 1;
+            if channel.readable_bytes() > cursor
+                && read_window(channel, Some(cursor), 8, false, false).next_offset > cursor
+            {
                 return "output";
+            }
+            // Once `log_truncated()` is set, `readable_bytes()` is permanently capped and
+            // cannot advance past `cursor` even while `total_bytes()` keeps growing.
+            if !channel.log_truncated() {
+                if is_stdout {
+                    watch_stdout = true;
+                } else {
+                    watch_stderr = true;
+                }
             }
         }
         if !job.is_running() {
             return "exited";
+        }
+        if watched_count > 0 && !watch_stdout && !watch_stderr {
+            return "log_truncated";
         }
         let now = Instant::now();
         if now >= deadline {
@@ -173,7 +196,15 @@ pub(crate) async fn wait_for_new_output(
             .saturating_duration_since(now)
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-        wait_for_job_event_since(job, remaining.max(1), cancel, Some(before_check)).await;
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return "cancelled",
+            _ = finished_rx.wait_for(|&done| done) => {}
+            () = &mut out_notified, if watch_stdout => {}
+            () = &mut err_notified, if watch_stderr => {}
+            () = tokio::time::sleep(Duration::from_millis(remaining.max(1))) => {}
+        }
     }
 }
 
@@ -202,5 +233,116 @@ where
                 hb.beat(phase, Some(&detail));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::{ProcessHandleArgs, Runtime};
+    use crate::jobs::registry::{
+        AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits,
+    };
+    use crate::output::StreamEncoding;
+    use crate::win32::{SpawnSpec, spawn_process};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn wait_for_new_output_returns_immediately_on_spill_cap_saturation_without_spinning() {
+        let ping_exe = crate::env::system_tool(&["ping.exe"]);
+        assert!(ping_exe.is_file(), "ping.exe must exist");
+
+        let reg = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+        let spawned = spawn_process(&SpawnSpec {
+            executable: ping_exe,
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        })
+        .expect("spawn sleeping ping process");
+        // With `spill_dir: None`, exceeding `CHANNEL_MEMORY_CAP_BYTES` saturates `readable_bytes()`
+        // and flips `log_truncated() == true` just like hitting the 64 MiB spill cap.
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Pwsh,
+            cwd: std::env::temp_dir(),
+            merge_stderr: false,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .expect("wrap handle");
+        let job = reg
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: None,
+                runtime: Runtime::Pwsh,
+                distro: None,
+                command: "spill saturation test".into(),
+                cwd: std::env::temp_dir().display().to_string(),
+                handle,
+                requested_timeout_ms: 15_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .expect("register job");
+
+        // Saturate stdout so `log_truncated() == true` and `readable_bytes()` is frozen while
+        // subsequent `push()` calls continue advancing `total_bytes()` and waking waiters.
+        let fill = vec![b'A'; 4096];
+        job.handle.stdout().saturate_without_spill_for_test(&fill);
+        assert!(job.handle.stdout().log_truncated());
+        let cap = job.handle.stdout().readable_bytes();
+        assert_eq!(cap, fill.len() as u64);
+
+        // Continuously write past the cap to reproduce the old busy-wakeup loop.
+        let spam_job = Arc::clone(&job);
+        let stop_spam = CancellationToken::new();
+        let spam_cancel = stop_spam.clone();
+        let spammer = tokio::spawn(async move {
+            while !spam_cancel.is_cancelled() {
+                spam_job.handle.stdout().push(b"noisy-bytes-past-cap\n");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        // 1. Watching ONLY the saturated stdout returns `"log_truncated"` immediately.
+        let started = Instant::now();
+        let reason =
+            wait_for_new_output(&job, Some(cap), None, 5_000, &CancellationToken::new()).await;
+        assert_eq!(reason, "log_truncated");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "saturated wait_for_output must not spin until timeout: {:?}",
+            started.elapsed()
+        );
+
+        // 2. Watching saturated stdout + uncapped stderr wakes cleanly on stderr without spinning.
+        let err_job = Arc::clone(&job);
+        let err_writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            err_job.handle.stderr().push(b"stderr-progress\n");
+        });
+        let mixed =
+            wait_for_new_output(&job, Some(cap), Some(0), 5_000, &CancellationToken::new()).await;
+        assert_eq!(mixed, "output");
+
+        let _ = err_writer.await;
+        stop_spam.cancel();
+        let _ = spammer.await;
+        reg.kill_all_jobs().await;
     }
 }

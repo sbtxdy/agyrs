@@ -2109,3 +2109,486 @@ async fn log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits() {
     assert_eq!(raw["match_count"]["stdout"].as_u64(), Some(1));
     assert!(raw["stdout"].as_str().unwrap().contains("OLD_STATUS"));
 }
+
+#[tokio::test]
+async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filter_and_verify_compact()
+ {
+    use crate::output::{BuildOutputCompactor, CompactCommandInput};
+
+    struct EchoCompactor;
+    impl BuildOutputCompactor for EchoCompactor {
+        fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
+            let mut out = String::new();
+            if !input.stdout.is_empty() {
+                out.push_str(input.stdout);
+            }
+            if !input.stderr.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(input.stderr);
+            }
+            Some(out)
+        }
+    }
+
+    let reg = test_registry();
+
+    // 1. UTF-16LE raw bytes captured under default `StreamEncoding::Auto`.
+    let u16_text = "line0-header\nWARN: 中文提示\nERROR: boom_utf16\n";
+    let mut u16_raw = vec![0xFF, 0xFE];
+    for unit in u16_text.encode_utf16() {
+        u16_raw.extend_from_slice(&unit.to_le_bytes());
+    }
+    let ch_u16 = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_u16.push(&u16_raw);
+    ch_u16.finish();
+    let u16_log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-redecode-u16".to_string()),
+        runtime: Runtime::Pwsh,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch_u16,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    // Default read under `Auto` omits binary UTF-16LE BOM stream and preserves raw bytes.
+    let auto_read = read_job(
+        &ReadJobRequest {
+            log_id: Some(u16_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("auto read");
+    assert!(
+        auto_read["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("[binary output omitted:"),
+        "expected binary omission under auto encoding: {auto_read}"
+    );
+
+    // Byte-offset paging with `output_encoding: "utf-16le"` decodes cleanly across pages.
+    let mut assembled = String::new();
+    let mut cursor = 0u64;
+    loop {
+        let page = read_job(
+            &ReadJobRequest {
+                log_id: Some(u16_log.log_id.clone()),
+                stream: Some(StreamSelection::Stdout),
+                offset_bytes: Some(cursor),
+                options: ReadOptions {
+                    tail_bytes: Some(24),
+                    output_encoding: Some(StreamEncoding::Utf16Le),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("utf16 paged read");
+        assembled.push_str(page["stdout"].as_str().unwrap_or(""));
+        let next = page["next_offset"].as_u64().expect("next_offset");
+        if next <= cursor || next >= u16_raw.len() as u64 {
+            break;
+        }
+        cursor = next;
+    }
+    assert_eq!(assembled, u16_text);
+
+    // `tail_bytes` without offset, `tail_lines`, `filter_regex`, and `verify_compact`.
+    let u16_tail_bytes = read_job(
+        &ReadJobRequest {
+            log_id: Some(u16_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                tail_bytes: Some(36),
+                output_encoding: Some(StreamEncoding::Utf16Le),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("utf16 tail_bytes");
+    assert!(
+        u16_tail_bytes["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("boom_utf16"),
+        "tail_bytes={u16_tail_bytes}"
+    );
+
+    let u16_tail_lines = read_job(
+        &ReadJobRequest {
+            log_id: Some(u16_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                tail_lines: Some(1),
+                output_encoding: Some(StreamEncoding::Utf16Le),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("utf16 tail_lines");
+    assert_eq!(
+        u16_tail_lines["stdout"].as_str(),
+        Some("ERROR: boom_utf16\n")
+    );
+
+    let u16_filtered = read_job(
+        &ReadJobRequest {
+            log_id: Some(u16_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                filter_regex: Some("boom_utf16".to_string()),
+                output_encoding: Some(StreamEncoding::Utf16Le),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("utf16 filter_regex");
+    assert_eq!(u16_filtered["match_count"]["stdout"].as_u64(), Some(1));
+    assert_eq!(u16_filtered["stdout"].as_str(), Some("ERROR: boom_utf16\n"));
+
+    let compactor = EchoCompactor;
+    let u16_vc = read_job_with_compactor(
+        &ReadJobRequest {
+            log_id: Some(u16_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                output_encoding: Some(StreamEncoding::Utf16Le),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+        Some(&compactor),
+    )
+    .await
+    .expect("utf16 verify_compact");
+    assert!(
+        u16_vc["verify_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ERROR: boom_utf16"),
+        "verify_compact must decode UTF-16LE override: {u16_vc}"
+    );
+    assert!(
+        u16_vc["read_hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains(r#""output_encoding":"utf-16le""#),
+        "read_hint should preserve output_encoding: {u16_vc}"
+    );
+
+    // 2. GB18030 raw bytes captured under `StreamEncoding::Auto`.
+    let gb_text = "第一行\n错误: 构建失败\n";
+    let (gb_bytes, _, _) = encoding_rs::GB18030.encode(gb_text);
+    let ch_gb = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_gb.push(&gb_bytes);
+    ch_gb.finish();
+    let gb_log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-redecode-gb".to_string()),
+        runtime: Runtime::Pwsh,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: false,
+        stdout: ch_gb,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 1,
+        failed: true,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    let gb_paged = read_job(
+        &ReadJobRequest {
+            log_id: Some(gb_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            offset_bytes: Some(0),
+            options: ReadOptions {
+                output_encoding: Some(StreamEncoding::Gb18030),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("gb18030 paged");
+    assert_eq!(gb_paged["stdout"].as_str(), Some(gb_text));
+
+    let gb_filtered = read_job(
+        &ReadJobRequest {
+            log_id: Some(gb_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                filter_regex: Some("构建失败".to_string()),
+                output_encoding: Some(StreamEncoding::Gb18030),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .expect("gb18030 filter");
+    assert_eq!(gb_filtered["match_count"]["stdout"].as_u64(), Some(1));
+    assert_eq!(gb_filtered["stdout"].as_str(), Some("错误: 构建失败\n"));
+
+    let gb_vc = read_job_with_compactor(
+        &ReadJobRequest {
+            log_id: Some(gb_log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                verify_compact: Some(true),
+                output_encoding: Some(StreamEncoding::Gb18030),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+        Some(&compactor),
+    )
+    .await
+    .expect("gb18030 verify_compact");
+    assert!(
+        gb_vc["verify_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("构建失败"),
+        "verify_compact must decode GB18030 override: {gb_vc}"
+    );
+}
+
+#[tokio::test]
+async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
+    use crate::exec::{ProcessHandle, ProcessHandleArgs};
+    use crate::jobs::registry::JobRegistration;
+    use crate::jobs::service::test_support::system_exe;
+    use crate::win32::{SpawnSpec, spawn_process};
+
+    let ping_exe = system_exe("ping.exe");
+    assert!(ping_exe.is_file(), "ping.exe must exist");
+
+    let reg = test_registry();
+    let spawned = spawn_process(&SpawnSpec {
+        executable: ping_exe,
+        args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .expect("spawn sleeping job");
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Pwsh,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+        wsl: None,
+    })
+    .expect("wrap handle");
+    let job = reg
+        .register_job(JobRegistration {
+            audit_id: Some("a-wait-cursors".to_string()),
+            mode: crate::jobs::JobMode::Background,
+            runtime: Runtime::Pwsh,
+            distro: None,
+            command: "wait cursors and timeout tail".to_string(),
+            cwd: std::env::temp_dir().display().to_string(),
+            handle,
+            requested_timeout_ms: 15_000,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .expect("register job");
+
+    // 1. Incremental `offset_bytes` & `stderr_offset_bytes` via `job_wait` return exact unread slices.
+    job.handle.stdout().push(b"out-chunk-1\n");
+    job.handle.stderr().push(b"err-chunk-1\n");
+    let step1 = read_job(
+        &ReadJobRequest {
+            job_id: Some(job.job_id.clone()),
+            offset_bytes: Some(0),
+            stderr_offset_bytes: Some(0),
+            wait_ms: Some(30),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .expect("step1");
+    assert!(
+        step1["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("out-chunk-1\n"),
+        "step1={step1}"
+    );
+    assert_eq!(step1["stderr"].as_str(), Some("err-chunk-1\n"));
+    let next_out = step1["next_offset"].as_u64().expect("next_offset");
+    let next_err = step1["next_stderr_offset"]
+        .as_u64()
+        .expect("next_stderr_offset");
+
+    job.handle.stdout().push(b"out-chunk-2\n");
+    job.handle.stderr().push(b"err-chunk-2\n");
+    let step2 = read_job(
+        &ReadJobRequest {
+            job_id: Some(job.job_id.clone()),
+            offset_bytes: Some(next_out),
+            stderr_offset_bytes: Some(next_err),
+            wait_ms: Some(30),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .expect("step2");
+    assert!(
+        step2["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("out-chunk-2\n"),
+        "step2={step2}"
+    );
+    assert!(
+        !step2["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("out-chunk-1"),
+        "incremental cursor must not re-read prior stdout: {step2}"
+    );
+    assert_eq!(step2["stderr"].as_str(), Some("err-chunk-2\n"));
+
+    // 2. `ready` timeout attaches compact diagnostic tail by default...
+    job.handle
+        .stdout()
+        .push(format!("{}\nREADY_TIMEOUT_DIAG_STDOUT\n", "noise\n".repeat(400)).as_bytes());
+    job.handle.stderr().push(b"READY_TIMEOUT_DIAG_STDERR\n");
+    let timed_default = read_job(
+        &ReadJobRequest {
+            job_id: Some(job.job_id.clone()),
+            wait_ms: Some(80),
+            ready: Some(ReadySpec {
+                text: Some("NEVER_MATCHES_READY_MARKER".to_string()),
+                ..ReadySpec::default()
+            }),
+            include_output: None,
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .expect("ready timeout default");
+    assert_eq!(timed_default["wait_reason"], "timeout");
+    assert!(
+        timed_default["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("READY_TIMEOUT_DIAG_STDOUT"),
+        "ready timeout must attach stdout diagnostic tail by default: {timed_default}"
+    );
+    assert!(
+        timed_default["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .contains("READY_TIMEOUT_DIAG_STDERR"),
+        "ready timeout must attach stderr diagnostic tail by default: {timed_default}"
+    );
+    assert!(
+        compact_wire_len(&timed_default, false) <= COMPACT_SCREEN_BYTES,
+        "ready timeout diagnostic tail must fit within compact screen budget: {}B",
+        compact_wire_len(&timed_default, false)
+    );
+
+    // 3. ...and explicit `include_output: false` suppresses diagnostic tail output.
+    let timed_quiet = read_job(
+        &ReadJobRequest {
+            job_id: Some(job.job_id.clone()),
+            wait_ms: Some(60),
+            ready: Some(ReadySpec {
+                text: Some("NEVER_MATCHES_READY_MARKER".to_string()),
+                ..ReadySpec::default()
+            }),
+            include_output: Some(false),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .expect("ready timeout quiet");
+    assert_eq!(timed_quiet["wait_reason"], "timeout");
+    assert!(
+        timed_quiet.get("stdout").is_none() && timed_quiet.get("stderr").is_none(),
+        "include_output: false must omit diagnostic tail on ready timeout: {timed_quiet}"
+    );
+
+    reg.kill_all_jobs().await;
+}

@@ -588,6 +588,7 @@ fn tail_selection_snapshot_matches_fresh_select_log_lines_across_budgets() {
         offset: None,
         strip_ansi: true,
         tail_lines: None,
+        encoding: None,
     };
     let (base_res, snap) = select_log_lines_with_snapshot(&ch, &base_params);
     let snap = snap.expect("from_end selection must yield TailSelectionSnapshot");
@@ -621,6 +622,7 @@ fn tail_selection_snapshot_forward_handles_multibyte_line_over_1_byte_budget() {
         offset: Some(0),
         strip_ansi: true,
         tail_lines: None,
+        encoding: None,
     };
     let (base, snap) = select_log_lines_with_snapshot(&ch, &params);
     assert_eq!(base.text, "中\n中\n");
@@ -637,4 +639,66 @@ fn tail_selection_snapshot_forward_handles_multibyte_line_over_1_byte_budget() {
     assert_eq!(cached_one, fresh_one);
     assert!(cached_one.selection_truncated);
     assert_eq!(cached_one.text, "中");
+}
+
+#[test]
+fn select_log_lines_from_nonzero_offset_ignores_leading_binary_header_and_redecodes_encoding() {
+    let mut payload = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01\x02\x03\n".to_vec();
+    let text_start = payload.len() as u64;
+    payload.extend_from_slice(b"INFO: startup ok\nERROR: clean text after binary prefix\n");
+    let ch = channel_with(&payload);
+
+    // Reading from byte 0 still guards the binary header.
+    let at_zero = select_log_lines(
+        &ch,
+        &LineSelectParams {
+            filter_regex: Some(compile_log_pattern("ERROR", false).expect("compile")),
+            offset: Some(0),
+            strip_ansi: true,
+            ..LineSelectParams::default()
+        },
+    );
+    assert!(at_zero.text.starts_with("[binary output omitted:"));
+
+    // Reading from `offset > 0` past the binary prefix probes the requested window (never byte 0).
+    let after_prefix = select_log_lines(
+        &ch,
+        &LineSelectParams {
+            filter_regex: Some(compile_log_pattern("ERROR", false).expect("compile")),
+            offset: Some(text_start),
+            strip_ansi: true,
+            ..LineSelectParams::default()
+        },
+    );
+    assert_eq!(after_prefix.match_count, 1);
+    assert_eq!(after_prefix.text, "ERROR: clean text after binary prefix\n");
+
+    // `tail_lines` at the clean tail also avoids falsely rejecting due to byte-0 binary prefix.
+    let tail = select_log_lines(
+        &ch,
+        &LineSelectParams {
+            tail_lines: Some(1),
+            strip_ansi: true,
+            ..LineSelectParams::default()
+        },
+    );
+    assert_eq!(tail.text, "ERROR: clean text after binary prefix\n");
+
+    // On-demand encoding override decodes retained UTF-16LE bytes captured under `Auto`.
+    let mut u16_bytes = vec![0xFF, 0xFE];
+    for unit in "alpha ok\nFATAL: utf16 hit\n".encode_utf16() {
+        u16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let ch_u16 = channel_with(&u16_bytes);
+    let filtered = select_log_lines(
+        &ch_u16,
+        &LineSelectParams {
+            filter_regex: Some(compile_log_pattern("FATAL", false).expect("compile")),
+            strip_ansi: true,
+            encoding: Some(StreamEncoding::Utf16Le),
+            ..LineSelectParams::default()
+        },
+    );
+    assert_eq!(filtered.match_count, 1);
+    assert_eq!(filtered.text, "FATAL: utf16 hit\n");
 }

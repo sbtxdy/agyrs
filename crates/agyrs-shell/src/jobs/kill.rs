@@ -253,7 +253,7 @@ pub async fn stop_job(req: &StopJobRequest, registry: &JobRegistry) -> Value {
     Value::Object(stop_job_summary(req, registry).await.payload)
 }
 
-/// Stop 1–8 jobs concurrently, preserving input order in `results` and prepending
+/// Stop 1–16 jobs concurrently, preserving input order in `results` and prepending
 /// `failure_summary` whenever any item fails or remains running.
 pub async fn stop_jobs(req: &StopJobsRequest, registry: &JobRegistry) -> Value {
     let mut join_set = JoinSet::new();

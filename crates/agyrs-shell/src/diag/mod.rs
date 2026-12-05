@@ -14,10 +14,10 @@ pub use doctor::{
     compact_doctor_value, diagnose_host,
 };
 pub use system_checks::{
-    ExcludedPortFamily, ExcludedPortRange, FileLockOwnerEntry, FileLocksDiagnosis, PidSummary,
-    PortListenerEntry, PortListenersDiagnosis, PortListenersTable, build_pid_summary,
-    check_file_lock_path, check_program_name, diagnose_file_locks, diagnose_port_listeners,
-    host_error_hint, parse_netsh_excluded_ranges,
+    ExcludedPortFamily, ExcludedPortRange, FileLockOwnerEntry, FileLocksDiagnosis,
+    PortListenerEntry, PortListenersDiagnosis, PortListenersTable, check_file_lock_path,
+    check_program_name, diagnose_file_locks, diagnose_port_listeners, host_error_hint,
+    parse_netsh_excluded_ranges,
 };
 pub use tracker::DiagnosticsTracker;
 pub use wsl_doctor::{WslDoctorDetails, WslDoctorReport, diagnose_wsl};

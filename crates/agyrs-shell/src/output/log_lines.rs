@@ -22,7 +22,7 @@ use crate::output::sanitize::{
     BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
 };
 use crate::output::terminal_line::{has_terminal_cursor_control, render_terminal_line_streaming};
-use crate::output::window_read::ansi_state_at_with_fallback;
+use crate::output::window_read::ansi_state_at_with_fallback_encoding;
 use crate::shared::limits::{MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
 use encoding_rs::{Encoding, GB18030};
@@ -129,7 +129,12 @@ impl<'a> LineScanCtx<'a> {
             let has_ansi_prefix = self.first_ansi_offset.is_some_and(|off| l_end > off);
             if has_ansi_prefix {
                 if self.ansi_offset != Some(l_start) {
-                    self.ansi_state = ansi_state_at_with_fallback(self.channel, l_start, fallback);
+                    self.ansi_state = ansi_state_at_with_fallback_encoding(
+                        self.channel,
+                        l_start,
+                        fallback,
+                        self.selection.encoding,
+                    );
                 }
                 (an, st) = (self.ansi_state, true);
             }
@@ -260,8 +265,12 @@ impl<'a> LineScanCtx<'a> {
 
     fn ensure_normal_ansi_at(&mut self, block_base: u64) -> bool {
         if self.ansi_offset != Some(block_base) {
-            self.ansi_state =
-                ansi_state_at_with_fallback(self.channel, block_base, self.selection.fallback);
+            self.ansi_state = ansi_state_at_with_fallback_encoding(
+                self.channel,
+                block_base,
+                self.selection.fallback,
+                self.selection.encoding,
+            );
             self.ansi_offset = Some(block_base);
         }
         self.ansi_state.is_normal()
@@ -415,50 +424,60 @@ fn select_log_lines_inner(
         usize::MAX
     };
 
-    let encoding = channel.encoding();
-    let total_bytes = channel.total_bytes();
-    if params.strip_ansi
-        && total_bytes > 0
-        && let Some(report) =
-            detect_binary_stream(&channel.memory_head_range(0, BINARY_PROBE_BYTES), encoding)
-    {
-        let res = LineSelectResult {
-            text: format_binary_placeholder(total_bytes, report),
-            offset: params.offset.unwrap_or(0).min(total_bytes),
-            next_offset: total_bytes,
-            match_count: 0,
-            selection_truncated: true,
-            long_lines_skipped: 0,
-            clipped_line_start: None,
-            spill_error: channel.spill_error(),
-        };
-        let snap = capture_snapshot.then(|| {
-            TailSelectionSnapshot::new(
-                Vec::new(),
-                Vec::new(),
-                SnapshotMeta {
-                    base: res.clone(),
-                    binary_override: true,
-                    from_end,
-                    has_filter,
-                    strip_ansi: params.strip_ansi,
-                    total_bytes,
-                },
-            )
-        });
-        return (res, snap);
-    }
+    let encoding = params.encoding.unwrap_or_else(|| channel.encoding());
     let wide = encoding == StreamEncoding::Utf16Le;
     let unit = if wide { 2usize } else { 1usize };
 
     let mut reader = RawReader::new(channel);
     let end = reader.readable();
-    let is_eof = channel.is_finished() && end == channel.total_bytes();
+    let total_bytes = channel.total_bytes();
+    let is_eof = channel.is_finished() && end == total_bytes;
 
     let start = match params.tail_lines {
         Some(n) => find_tail_lines_start(&mut reader, end, n, wide),
         None => params.offset.unwrap_or(0),
     };
+    if params.strip_ansi && total_bytes > 0 && start < end {
+        let probe_bytes = if start == 0 {
+            channel.memory_head_range(0, BINARY_PROBE_BYTES)
+        } else {
+            let probe_pos = if wide {
+                start - (start % 2)
+            } else {
+                rewind_to_line_start(&mut reader, start, false).0
+            };
+            let mut buf = Vec::new();
+            reader.read_into(probe_pos, BINARY_PROBE_BYTES, &mut buf);
+            buf
+        };
+        if let Some(report) = detect_binary_stream(&probe_bytes, encoding) {
+            let res = LineSelectResult {
+                text: format_binary_placeholder(total_bytes, report),
+                offset: params.offset.unwrap_or(0).min(total_bytes),
+                next_offset: total_bytes,
+                match_count: 0,
+                selection_truncated: true,
+                long_lines_skipped: 0,
+                clipped_line_start: None,
+                spill_error: channel.spill_error(),
+            };
+            let snap = capture_snapshot.then(|| {
+                TailSelectionSnapshot::new(
+                    Vec::new(),
+                    Vec::new(),
+                    SnapshotMeta {
+                        base: res.clone(),
+                        binary_override: true,
+                        from_end,
+                        has_filter,
+                        strip_ansi: params.strip_ansi,
+                        total_bytes,
+                    },
+                )
+            });
+            return (res, snap);
+        }
+    }
     let scan_start = if context > 0 && start > 0 && start < end && params.tail_lines.is_none() {
         find_tail_lines_start(&mut reader, start, context + 1, wide)
     } else {
@@ -504,7 +523,11 @@ fn select_log_lines_inner(
         long_lines_skipped: 0,
         ansi_state: AnsiState::default(),
         ansi_offset: None,
-        first_ansi_offset: channel.first_ansi_offset(),
+        first_ansi_offset: if encoding == channel.encoding() {
+            channel.first_ansi_offset()
+        } else {
+            Some(0)
+        },
         ansi_scratch: String::new(),
         ansi_block_buf: String::new(),
         gb_scratch: String::new(),

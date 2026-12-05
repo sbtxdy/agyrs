@@ -62,6 +62,7 @@ impl WslDoctorReport {
             "Working directory lookup timed out. Pass an absolute Windows drive path or check the mapped drive."
                 .to_string();
         Self {
+            error_code: Some(ErrorCode::CwdProbeTimeout),
             hint: Some(hint.clone()),
             cwd_timed_out: true,
             report: hint,
@@ -236,6 +237,24 @@ pub async fn diagnose_wsl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_doctor_cwd_timeout_sets_error_code_and_serializes_for_json() {
+        let report = WslDoctorReport::cwd_timeout();
+        assert!(!report.ok);
+        assert!(report.cwd_timed_out);
+        assert_eq!(report.error_code, Some(ErrorCode::CwdProbeTimeout));
+        assert!(
+            report
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("timed out"))
+        );
+
+        let val = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["ok"], serde_json::json!(false));
+        assert_eq!(val["error_code"], serde_json::json!("CWD_PROBE_TIMEOUT"));
+    }
 
     #[tokio::test]
     async fn diagnose_wsl_rejects_invalid_cwd_without_launching_wsl() {

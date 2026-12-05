@@ -172,3 +172,137 @@ fn strip_passing_body_omits_read_hint_when_untruncated_and_keeps_when_truncated(
     assert_eq!(stripped_trunc["log_id"], json!("log-2"));
     assert_eq!(stripped_trunc["read_hint"], trunc_pass["read_hint"]);
 }
+
+#[tokio::test]
+async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
+    use crate::env::detect_bash;
+    use crate::jobs::{AuditTarget, JobRegistry, RegistryLimits};
+    use crate::session::{ExecutionServiceConfig, FifoSemaphore, StaticWorkspaceProvider};
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+
+    // 1. Direct fit check with empty `deferred_entries` (multiple handoffs + 0-output preflight failures).
+    let reg = JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    });
+    let big_preview = "HANDOFF_PREVIEW_LINE_0123456789abcdef\n".repeat(220);
+    let mut handoff_outcome = BatchOutcome {
+        ok: false,
+        total: 3,
+        succeeded: 0,
+        failed: 0,
+        handed_off: 3,
+        not_started: 0,
+        duration_ms: 1200,
+        handoff_summary: (0..3)
+            .map(|i| BatchHandoffRow {
+                index: i,
+                job_id: format!("job-handoff-{i}"),
+            })
+            .collect(),
+        not_started_summary: Vec::new(),
+        failure_summary: Vec::new(),
+        success_log_summary: Vec::new(),
+        results: (0..3)
+            .map(|i| {
+                json!({
+                    "index": i,
+                    "name": format!("long-server-{i}"),
+                    "exit_code": null,
+                    "still_running": true,
+                    "job_id": format!("job-handoff-{i}"),
+                    "stdout": big_preview,
+                    "stdout_bytes": big_preview.len(),
+                    "hint": "Still running after foreground_wait_ms; inspect with log_read or wait with job_wait.",
+                    "read_hint": format!("log_read {{\"job_id\":\"job-handoff-{i}\",\"options\":{{\"tail_bytes\":4096}}}}"),
+                })
+            })
+            .collect(),
+    };
+    let fitted = fit_batch_to_compact_screen(
+        &mut handoff_outcome,
+        &[],
+        &reg,
+        false,
+        DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+    );
+    let wire = serde_json::to_string(&fitted).expect("fitted batch must serialize to valid JSON");
+    assert!(
+        wire.len() <= DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        "multi-handoff batch exceeded {DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES}B budget: got {}B",
+        wire.len()
+    );
+    let reparsed: Value =
+        serde_json::from_str(&wire).expect("fitted batch wire must be valid JSON");
+    assert_eq!(reparsed["handed_off"], 3);
+    for i in 0..3 {
+        assert_eq!(
+            reparsed["results"][i]["job_id"],
+            json!(format!("job-handoff-{i}"))
+        );
+    }
+
+    // 2. End-to-end `ExecutionService::execute_batch` with 3 live handoffs producing large previews
+    //    (zero `deferred_entries` because handoffs do not retain foreground logs).
+    if detect_bash(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("agyrs-batch-handoff-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs: Arc::new(JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        })),
+        semaphore: Arc::new(FifoSemaphore::new(4)),
+        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        ..ExecutionServiceConfig::default()
+    });
+    let cmd = "head -c 7500 /dev/zero | tr '\\0' H; printf '\\n'; sleep 15";
+    let batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: (0..3)
+                    .map(|i| BatchCommandItem {
+                        name: Some(format!("handoff-{i}")),
+                        command: cmd.to_string(),
+                        ..BatchCommandItem::default()
+                    })
+                    .collect(),
+                shell: Some(Runtime::Bash),
+                concurrency: Some(3),
+                foreground_wait_ms: Some(1_200),
+                timeout_ms: Some(15_000),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .expect("execute_batch must succeed");
+    let presented_e2e = crate::shared::present::present_value(
+        batch.clone(),
+        crate::shared::present::PresentOptions::compact_screen(false),
+    );
+    let e2e_wire = serde_json::to_string(&presented_e2e).expect("valid JSON");
+    assert!(
+        e2e_wire.len() <= DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        "end-to-end 3-handoff batch exceeded {DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES}B budget: got {}B",
+        e2e_wire.len()
+    );
+    assert_eq!(batch["handed_off"], 3, "batch={batch}");
+    for i in 0..3 {
+        assert!(
+            batch["results"][i]["job_id"].as_str().is_some(),
+            "handoff item {i} must preserve job_id: {}",
+            batch["results"][i]
+        );
+    }
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

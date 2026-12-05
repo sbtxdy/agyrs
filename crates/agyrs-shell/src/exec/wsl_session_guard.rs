@@ -3,7 +3,7 @@
 //! preserving crash-proof `BindsTo=<session-guard>.service` cleanup on Windows host exit.
 
 use crate::env::{invalidate_wsl_probe_cache, windows_root};
-use crate::exec::wsl_process::{WslScopeControl, wsl_exec_prefix};
+use crate::exec::wsl_process::{WSL_CONTROL_TIMEOUT, WslScopeControl, wsl_exec_prefix};
 use crate::win32::{
     OwnedHandle, SpawnSpec, spawn_process_no_console, terminate_process_handle,
     wait_process_handle, wait_process_handle_timeout,
@@ -85,7 +85,33 @@ impl SessionWslGuard {
         unit_name: &str,
         timeout: Duration,
     ) -> Option<String> {
-        let reply = self.rpc("STATE", unit_name, timeout).await?;
+        self.query_active_state_inner(unit_name, timeout, true)
+            .await
+    }
+
+    /// Query scope state during a caller-bounded graceful stop window.
+    ///
+    /// A short caller-imposed timeout (`< WSL_CONTROL_TIMEOUT`) MUST NOT evict/kill
+    /// the shared session guard, which would SIGKILL every healthy sibling WSL job
+    /// bound via `BindsTo=<session-guard>.service`.
+    pub(super) async fn query_active_state_soft(
+        &self,
+        unit_name: &str,
+        timeout: Duration,
+    ) -> Option<String> {
+        self.query_active_state_inner(unit_name, timeout, timeout >= WSL_CONTROL_TIMEOUT)
+            .await
+    }
+
+    async fn query_active_state_inner(
+        &self,
+        unit_name: &str,
+        timeout: Duration,
+        evict_on_timeout: bool,
+    ) -> Option<String> {
+        let reply = self
+            .rpc("STATE", unit_name, timeout, evict_on_timeout)
+            .await?;
         let mut parts = reply.splitn(2, ' ');
         let rc: i32 = parts.next()?.parse().ok()?;
         let state = parts.next().unwrap_or("").trim();
@@ -93,13 +119,15 @@ impl SessionWslGuard {
     }
 
     pub(super) async fn send_grace(&self, unit_name: &str, timeout: Duration) -> Option<bool> {
-        let reply = self.rpc("GRACE", unit_name, timeout).await?;
+        let reply = self
+            .rpc("GRACE", unit_name, timeout, timeout >= WSL_CONTROL_TIMEOUT)
+            .await?;
         let rc: i32 = reply.split_whitespace().next()?.parse().ok()?;
         Some(rc == 0)
     }
 
     pub(super) async fn stop_scope(&self, unit_name: &str, timeout: Duration) -> Option<String> {
-        let reply = self.rpc("STOP", unit_name, timeout).await?;
+        let reply = self.rpc("STOP", unit_name, timeout, true).await?;
         let mut parts = reply.splitn(2, ' ');
         let rc: i32 = parts.next()?.parse().ok()?;
         let state = parts.next().unwrap_or("").trim();
@@ -112,7 +140,7 @@ impl SessionWslGuard {
         timeout: Duration,
     ) -> Option<Result<String, ()>> {
         let encoded = BASE64_STANDARD.encode(linux_candidate.as_bytes());
-        let reply = self.rpc("CWD", &encoded, timeout).await?;
+        let reply = self.rpc("CWD", &encoded, timeout, true).await?;
         let mut parts = reply.splitn(2, ' ');
         let rc: i32 = parts.next()?.parse().ok()?;
         if rc != 0 {
@@ -124,7 +152,13 @@ impl SessionWslGuard {
         real.starts_with('/').then_some(Ok(real))
     }
 
-    async fn rpc(&self, verb: &str, unit_name: &str, timeout: Duration) -> Option<String> {
+    async fn rpc(
+        &self,
+        verb: &str,
+        unit_name: &str,
+        timeout: Duration,
+        evict_on_timeout: bool,
+    ) -> Option<String> {
         if !self.is_alive() || timeout.is_zero() {
             return None;
         }
@@ -141,9 +175,17 @@ impl SessionWslGuard {
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(payload)) => Some(payload),
-            _ => {
+            Ok(Err(_)) => {
+                // Reply sender was dropped because the monitor exited or the guard failed.
                 self.pending_replies.lock().remove(&seq);
                 self.mark_unhealthy();
+                None
+            }
+            Err(_) => {
+                self.pending_replies.lock().remove(&seq);
+                if evict_on_timeout {
+                    self.mark_unhealthy();
+                }
                 None
             }
         }
@@ -566,6 +608,15 @@ pub async fn probe_wsl_cwd_via_session_guard(
 
 #[cfg(test)]
 pub(crate) use tests::{is_session_guard_registered_for_test, spawn_mock_session_guard_for_test};
+
+#[cfg(test)]
+pub(super) fn get_registered_session_guard_for_test(
+    session_id: u64,
+    distro: &str,
+) -> Option<Arc<SessionWslGuard>> {
+    let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
+    WSL_SESSION_DAEMONS.lock().get(&key).cloned()
+}
 
 fn take_session_daemons(session_id: u64) -> Vec<Arc<SessionWslGuard>> {
     let mut map = WSL_SESSION_DAEMONS.lock();

@@ -108,6 +108,8 @@ struct LogReadArgs {
 struct JobWaitArgs {
     job_id: String,
     wait_ms: Option<u64>,
+    offset_bytes: Option<u64>,
+    stderr_offset_bytes: Option<u64>,
     ready: Option<ReadySpec>,
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     wait_for_output: bool,
@@ -247,8 +249,8 @@ pub fn parse_job_wait_args(args: Value) -> Result<ReadJobRequest, String> {
         job_id: Some(parsed.job_id),
         log_id: None,
         stream: None,
-        offset_bytes: None,
-        stderr_offset_bytes: None,
+        offset_bytes: parsed.offset_bytes,
+        stderr_offset_bytes: parsed.stderr_offset_bytes,
         wait_ms: Some(parsed.wait_ms.unwrap_or(DEFAULT_JOB_WAIT_MS)),
         wait_for_output: parsed.wait_for_output,
         ready: parsed.ready,

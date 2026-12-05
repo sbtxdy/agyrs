@@ -125,7 +125,7 @@ pub(crate) fn tool_not_found(tool_name: &str) -> Value {
     tool_error_text(format!("MCP error -32602: Tool {tool_name} not found"))
 }
 
-/// Format a structured JSON tool error (used for `doctor` and `wsl_doctor` working directory timeouts).
+/// Format a structured JSON tool error (used for `doctor` and `wsl-doctor` working directory timeouts).
 /// Always sets `isError: true` and omits `structuredContent`.
 pub fn tool_error_json(payload: Value, compact: Option<bool>) -> Value {
     let presented = present_mcp_payload(payload, use_compact(compact), false, None);

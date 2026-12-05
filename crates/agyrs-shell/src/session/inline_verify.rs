@@ -12,6 +12,7 @@ use crate::shared::limits::MAX_INLINE_VERIFY_STREAM_BYTES;
 use crate::shared::tools::ReachableExits;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -120,6 +121,40 @@ fn capture_text(channel: &OutputChannel, cap: usize, decode: PreviewDecoder) -> 
     )
 }
 
+struct VerifyInFlightGuard {
+    service: Arc<ExecutionService>,
+}
+
+impl VerifyInFlightGuard {
+    fn enter(service: Arc<ExecutionService>) -> Self {
+        service.verify_in_flight.fetch_add(1, Ordering::AcqRel);
+        Self { service }
+    }
+}
+
+impl Drop for VerifyInFlightGuard {
+    fn drop(&mut self) {
+        self.service.verify_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct VerifyTrackedGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> VerifyTrackedGuard<'a> {
+    fn enter(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for VerifyTrackedGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl ExecutionService {
     /// Run exactly once and keep the original output channels available for log_read.
     /// Dropping the caller wakes the owned operation so a blocking CreateProcessW which has
@@ -167,9 +202,11 @@ impl ExecutionService {
         let operation = cancel.child_token();
         let _cancel_on_drop = operation.clone().drop_guard();
         let service = Arc::clone(self);
-        match tokio::spawn(
-            async move { service.run_verify(req, operation, decode, audit_tool).await },
-        )
+        let in_flight_guard = VerifyInFlightGuard::enter(Arc::clone(&service));
+        match tokio::spawn(async move {
+            let _in_flight_guard = in_flight_guard;
+            service.run_verify(req, operation, decode, audit_tool).await
+        })
         .await
         {
             Ok(output) => output,
@@ -278,6 +315,7 @@ impl ExecutionService {
             }
         };
         let tracked = self.tracked_handles.register_in_flight(Arc::clone(&handle));
+        let _verify_tracked = VerifyTrackedGuard::enter(&self.verify_tracked_in_flight);
         audit.pid = Some(handle.pid());
         spawn_session_audit(&self.audit_target, audit.clone());
 

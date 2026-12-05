@@ -5,8 +5,9 @@ use crate::exec::{ProcessHandle, Runtime};
 use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
 use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
 use crate::output::{
-    OutputChannel, probe_silence_with_elapsed, read_retained_tail_text, read_window,
-    screen_page_bytes_for_budget,
+    OutputChannel, StreamEncoding, probe_silence_with_elapsed,
+    read_retained_tail_text_with_encoding, read_window_with_encoding,
+    screen_page_bytes_for_budget_with_encoding,
 };
 use crate::shared::limits::FAILURE_TAIL_BYTES;
 use crate::shared::settings::{configured_preview_bytes, is_strip_ansi_default};
@@ -96,6 +97,8 @@ pub struct ReadOptions {
     #[serde(default)]
     pub strip_ansi: Option<bool>,
     #[serde(default)]
+    pub output_encoding: Option<StreamEncoding>,
+    #[serde(default)]
     pub verify_compact: Option<bool>,
 }
 
@@ -141,6 +144,7 @@ pub struct PayloadRenderOptions {
     pub include_command: bool,
     pub summary: bool,
     pub strip_ansi: bool,
+    pub output_encoding: Option<StreamEncoding>,
     pub skip_spill_stat: bool,
     pub skip_silence_probe: bool,
 }
@@ -155,6 +159,7 @@ impl Default for PayloadRenderOptions {
             include_command: true,
             summary: false,
             strip_ansi: true,
+            output_encoding: None,
             skip_spill_stat: false,
             skip_silence_probe: false,
         }
@@ -315,12 +320,13 @@ fn channel_payload_inner(
                         pre.log_truncated,
                     )
                 } else {
-                    let win = read_window(
+                    let win = read_window_with_encoding(
                         channel,
                         req_offset,
                         tail_budget,
                         req_offset.is_none(),
                         opts.strip_ansi,
+                        opts.output_encoding,
                     );
                     (
                         Cow::Owned(win.text),
@@ -347,7 +353,12 @@ fn channel_payload_inner(
 
             if failure_tail && readable < channel.total_bytes() {
                 let limit = tail_budget.min(FAILURE_TAIL_BYTES);
-                if let Some(tail) = read_retained_tail_text(channel, limit, opts.strip_ansi) {
+                if let Some(tail) = read_retained_tail_text_with_encoding(
+                    channel,
+                    limit,
+                    opts.strip_ansi,
+                    opts.output_encoding,
+                ) {
                     result.insert(format!("{stream_name}_tail"), json!(tail));
                 }
             }
@@ -482,6 +493,16 @@ pub fn suggested_log_page_bytes(
     streams: &[&str],
     screen_budget: usize,
 ) -> usize {
+    suggested_log_page_bytes_with_encoding(target, streams, screen_budget, None)
+}
+
+/// Same as [`suggested_log_page_bytes`], honoring an explicit `output_encoding` override.
+pub fn suggested_log_page_bytes_with_encoding(
+    target: &ReadTarget,
+    streams: &[&str],
+    screen_budget: usize,
+    output_encoding: Option<StreamEncoding>,
+) -> usize {
     let opts = PayloadRenderOptions {
         include_command: false,
         summary: true,
@@ -517,7 +538,13 @@ pub fn suggested_log_page_bytes(
         meta.insert(next_key.to_string(), json!(end));
     }
     let metadata_bytes = serde_json::to_string(&Value::Object(meta)).map_or(0, |s| s.len());
-    screen_page_bytes_for_budget(&ch_refs, settled, metadata_bytes, screen_budget)
+    screen_page_bytes_for_budget_with_encoding(
+        &ch_refs,
+        settled,
+        metadata_bytes,
+        screen_budget,
+        output_encoding,
+    )
 }
 
 /// Normalize a working directory path for `job_list.cwd` matching.

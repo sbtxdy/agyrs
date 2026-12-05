@@ -379,7 +379,7 @@ pub(super) async fn detect_bash_with_cache(
     let mut state = BashScanState::new(force_refresh, deadline, &cancel);
     let mut git_path: Option<PathBuf> = None;
 
-    // 1. Prefer the canonical override, with one-release compatibility for its old spelling.
+    // 1. Explicit environment override (`AGYRS_BASH`, falling back to legacy `AGYRS_SHELL_BASH`)
     if let Some((name, value)) = configured {
         state.probe_env_override(name, value).await?;
     }

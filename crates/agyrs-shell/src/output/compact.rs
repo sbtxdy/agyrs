@@ -2,7 +2,7 @@
 //! helpers (`options.verify_compact`) for `exec`, `exec_batch`, `job_wait`, and `log_read`.
 
 use super::channel::OutputChannel;
-use super::encoding::decode_bytes;
+use super::encoding::{StreamEncoding, decode_bytes};
 use super::log_lines_fast::DecodedLine;
 use super::sanitize::{detect_binary_decoded_text, format_binary_placeholder};
 use crate::shared::limits::{MAX_PATTERN_LENGTH, OUTPUT_CAP_BYTES};
@@ -22,6 +22,7 @@ pub struct LineSelectParams {
     pub max_matches: usize,
     pub offset: Option<u64>,
     pub strip_ansi: bool,
+    pub encoding: Option<StreamEncoding>,
 }
 
 impl Default for LineSelectParams {
@@ -34,6 +35,7 @@ impl Default for LineSelectParams {
             max_matches: 100,
             offset: None,
             strip_ansi: true,
+            encoding: None,
         }
     }
 }
@@ -103,15 +105,23 @@ pub struct CompactChannelsArgs<'a> {
     pub cwd: &'a Path,
     pub compactor: &'a dyn BuildOutputCompactor,
     pub screen_budget: Option<usize>,
+    pub output_encoding: Option<StreamEncoding>,
 }
 
 /// Capture bounded head+tail UTF-8 output from an [`OutputChannel`] for [`BuildOutputCompactor`].
 pub fn capture_channel_for_compact(ch: &OutputChannel) -> String {
+    capture_channel_for_compact_with_encoding(ch, None)
+}
+
+fn capture_channel_for_compact_with_encoding(
+    ch: &OutputChannel,
+    encoding_override: Option<StreamEncoding>,
+) -> String {
     if ch.total_bytes() == 0 {
         return String::new();
     }
     let mut head = ch.memory_head();
-    let enc = ch.encoding();
+    let enc = encoding_override.unwrap_or_else(|| ch.encoding());
     if ch.total_bytes() <= head.len() as u64 {
         return decode_bytes(&head, enc, true);
     }
@@ -123,7 +133,12 @@ pub fn capture_channel_for_compact(ch: &OutputChannel) -> String {
     }
     let skipped = start - head.len() as u64;
     let head_txt = decode_bytes(&head, enc, true);
-    let tail_txt = decode_bytes(&tail, enc, false);
+    let tail_slice = if enc == StreamEncoding::Utf16Le && start % 2 == 1 && !tail.is_empty() {
+        &tail[1..]
+    } else {
+        &tail
+    };
+    let tail_txt = decode_bytes(tail_slice, enc, false);
     format!("{head_txt}\n...[truncated {skipped} bytes]...\n{tail_txt}")
 }
 
@@ -134,14 +149,14 @@ pub fn compact_channels_to_budget(
     mut measure_wire_len: impl FnMut(&str) -> usize,
 ) -> Option<String> {
     let stdout_raw = if args.include_stdout {
-        capture_channel_for_compact(args.stdout)
+        capture_channel_for_compact_with_encoding(args.stdout, args.output_encoding)
     } else {
         String::new()
     };
     let stderr_raw = if args.merge_stderr || !args.include_stderr {
         String::new()
     } else {
-        capture_channel_for_compact(args.stderr)
+        capture_channel_for_compact_with_encoding(args.stderr, args.output_encoding)
     };
     let initial_cap = match args.screen_budget {
         Some(budget) => {

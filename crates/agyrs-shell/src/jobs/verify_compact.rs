@@ -3,7 +3,7 @@
 
 use crate::jobs::read::{ReadBody, ReadJobRequest};
 use crate::jobs::registry::JobStatus;
-use crate::jobs::service::{ReadTarget, StreamSelection, suggested_log_page_bytes};
+use crate::jobs::service::{ReadTarget, StreamSelection, suggested_log_page_bytes_with_encoding};
 use crate::output::{
     BuildOutputCompactor, CompactChannelsArgs, ReadHintArgs, ReadHintHandle, build_read_hint,
     compact_channels_to_budget, shrink_verify_summary_with,
@@ -171,19 +171,28 @@ pub(super) fn maybe_apply_verify_compact(
     }
 
     let raw_hint = (!raw_streams.is_empty()).then(|| {
-        let page_bytes = compact_screen_budget
-            .map(|budget| suggested_log_page_bytes(target, &raw_streams, budget));
-        build_read_hint(&ReadHintArgs::for_streams(
-            handle,
-            (
-                raw_streams.contains(&"stdout"),
-                raw_streams.contains(&"stderr"),
-            ),
-            (Some(0), Some(0)),
-            (None, None),
-            page_bytes,
-            req.options.effective_strip_ansi(),
-        ))
+        let page_bytes = compact_screen_budget.map(|budget| {
+            suggested_log_page_bytes_with_encoding(
+                target,
+                &raw_streams,
+                budget,
+                req.options.output_encoding,
+            )
+        });
+        build_read_hint(
+            &ReadHintArgs::for_streams(
+                handle,
+                (
+                    raw_streams.contains(&"stdout"),
+                    raw_streams.contains(&"stderr"),
+                ),
+                (Some(0), Some(0)),
+                (None, None),
+                page_bytes,
+                req.options.effective_strip_ansi(),
+            )
+            .with_output_encoding(req.options.output_encoding),
+        )
     });
 
     let Some(summary) = compact_channels_to_budget(
@@ -198,6 +207,7 @@ pub(super) fn maybe_apply_verify_compact(
             cwd: Path::new(cwd),
             compactor,
             screen_budget: compact_screen_budget,
+            output_encoding: req.options.output_encoding,
         },
         |cand| {
             let probed = build_verify_payload(&body.payload, raw_hint.as_deref(), Some(cand));

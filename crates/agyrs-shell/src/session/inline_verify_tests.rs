@@ -58,11 +58,22 @@ async fn verify_bypasses_foreground_queue_and_pages_original_failure_once() {
     assert!(out.stdout.contains("...[truncated 8388480 bytes]..."));
     assert_no_retained_handles(&svc);
     let log_id = out.retain_log().expect("retained log");
+    let read_req = crate::jobs::ReadJobRequest {
+        log_id: Some(log_id.clone()),
+        stream: Some(StreamSelection::Stdout),
+        offset_bytes: Some(8_388_608 - 65),
+        options: crate::jobs::ReadOptions {
+            tail_bytes: Some(70),
+            ..crate::jobs::ReadOptions::default()
+        },
+        ..crate::jobs::ReadJobRequest::default()
+    };
+    let prepared = svc.prepare_read(&read_req).expect("prepare spill read");
     let end = svc
-        .read_resource_log(&log_id, StreamSelection::Stdout, 8388608 - 65, 70)
-        .expect("read spill by exact original offset");
-    assert_eq!(end.total_bytes, 8388608);
-    assert_eq!(end.text, "x".repeat(65));
+        .read_prepared(&read_req, prepared, CancellationToken::new(), None, None)
+        .await;
+    assert_eq!(end["stdout_bytes"], 8_388_608);
+    assert_eq!(end["stdout"], "x".repeat(65));
     let log = svc.jobs().get_log(&log_id).expect("same registry");
     assert_eq!(log.exit_code, 17);
     svc.close().await;
@@ -185,5 +196,62 @@ async fn standalone_verify_records_its_own_audit_source_without_retaining_an_unr
             .into_iter()
             .collect()
     );
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+#[tokio::test]
+async fn verify_in_flight_count_tracks_active_and_queued_verify_runs() {
+    let dir = std::env::temp_dir().join(format!("agyrs-verify-inflight-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("private test directory");
+    let svc = test_service(&dir);
+    assert_eq!(svc.verify_in_flight_count(), 0);
+
+    let cancel_first = CancellationToken::new();
+    let first = tokio::spawn({
+        let svc = svc.clone();
+        let req = request(&dir, "ping.exe -n 30 127.0.0.1", Duration::from_secs(20));
+        let cancel = cancel_first.clone();
+        async move { svc.execute_inline_verify(req, cancel).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while svc.verify_in_flight_count() < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first verify should register in-flight");
+    assert_eq!(svc.verify_in_flight_count(), 1);
+
+    let cancel_second = CancellationToken::new();
+    let second = tokio::spawn({
+        let svc = svc.clone();
+        let req = request(&dir, "echo queued", Duration::from_secs(20));
+        let cancel = cancel_second.clone();
+        async move { svc.execute_inline_verify(req, cancel).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while svc.verify_in_flight_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("queued verify slot waiter should also be counted in-flight");
+    assert_eq!(svc.verify_in_flight_count(), 2);
+
+    cancel_second.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second verify cancelled")
+        .expect("second verify joined");
+    assert_eq!(svc.verify_in_flight_count(), 1);
+
+    cancel_first.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first verify cancelled")
+        .expect("first verify joined");
+    assert_eq!(svc.verify_in_flight_count(), 0);
+
+    svc.close().await;
     std::fs::remove_dir_all(dir).expect("remove test directory");
 }

@@ -10,7 +10,7 @@ use crate::jobs::read_pages::{
 use crate::jobs::registry::{JobRegistry, wait_for_job_event};
 use crate::jobs::service::{
     PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, StreamSelection, UNKNOWN_JOB_HINT,
-    build_target_payload, suggested_log_page_bytes,
+    build_target_payload, suggested_log_page_bytes_with_encoding,
 };
 use crate::jobs::text_wait::WaitOptions;
 use crate::jobs::wait::{
@@ -131,7 +131,12 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
         );
     }
 
-    let include_output = req.include_output.unwrap_or(!readiness);
+    let include_output = req.include_output.unwrap_or(
+        !readiness
+            || req.wait_for_output
+            || req.offset_bytes.is_some()
+            || req.stderr_offset_bytes.is_some(),
+    );
     let searched = if text_wait && has_abort {
         StreamSelection::Both
     } else {
@@ -481,7 +486,12 @@ async fn read_target_body(
     has_compactor: bool,
 ) -> ReadBody {
     let readiness = req.ready.is_some();
-    let include_output = req.include_output.unwrap_or(!readiness);
+    let include_output = req.include_output.unwrap_or(
+        !readiness
+            || req.wait_for_output
+            || req.offset_bytes.is_some()
+            || req.stderr_offset_bytes.is_some(),
+    );
     let wait_ms = req
         .wait_ms
         .unwrap_or(DEFAULT_JOB_WAIT_MS)
@@ -501,8 +511,8 @@ async fn read_target_body(
         }
     }
 
-    let paging = req.wait_for_output
-        || (!readiness && (req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some()));
+    let paging =
+        req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some();
     let omit_command = req
         .compact
         .unwrap_or_else(|| crate::shared::settings::is_compact_default_enabled() || paging);
@@ -518,6 +528,7 @@ async fn read_target_body(
         include_command: req.include_command.unwrap_or(!readiness && !omit_command),
         summary: !include_output,
         strip_ansi,
+        output_encoding: req.options.output_encoding,
         skip_spill_stat: false,
         skip_silence_probe: false,
     };
@@ -540,20 +551,27 @@ async fn read_target_body(
                 cancel.clone(),
             )
             .await;
-            let is_early_failure = obs
-                .get("wait_reason")
-                .and_then(Value::as_str)
-                .is_some_and(|r| matches!(r, "exited" | "aborted_on_text" | "aborted_on_error"));
+            let is_early_failure =
+                obs.get("wait_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| {
+                        matches!(
+                            r,
+                            "exited" | "aborted_on_text" | "aborted_on_error" | "timeout"
+                        )
+                    });
             observation = obs;
             if is_early_failure && req.include_output.is_none() {
                 let diag_cap = compact_screen_budget.unwrap_or(COMPACT_SCREEN_BYTES);
                 let diag_tail = req.options.tail_bytes.unwrap_or(diag_cap).min(diag_cap);
                 render_opts.summary = false;
                 render_opts.tail_bytes = Some(diag_tail);
-                render_opts.offset_bytes = None;
-                render_opts.stderr_offset_bytes = None;
-                eff_offset = None;
-                eff_stderr_offset = None;
+                if req.offset_bytes.is_none() && req.stderr_offset_bytes.is_none() {
+                    render_opts.offset_bytes = None;
+                    render_opts.stderr_offset_bytes = None;
+                    eff_offset = None;
+                    eff_stderr_offset = None;
+                }
                 page_tail_bytes = Some(diag_tail);
             }
         } else if req.wait_for_output {
@@ -573,7 +591,12 @@ async fn read_target_body(
     {
         let active_streams = active_paging_streams(target, req, eff_offset, eff_stderr_offset);
         if !active_streams.is_empty() {
-            let page_bytes = suggested_log_page_bytes(target, &active_streams, budget);
+            let page_bytes = suggested_log_page_bytes_with_encoding(
+                target,
+                &active_streams,
+                budget,
+                req.options.output_encoding,
+            );
             render_opts.tail_bytes = Some(page_bytes);
             page_tail_bytes = Some(page_bytes);
         }

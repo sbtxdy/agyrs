@@ -551,9 +551,7 @@ pub(crate) async fn run_batch_with_ctx(
     };
     deferred_entries.sort_by_key(|(idx, _)| *idx);
 
-    if !deferred_entries.is_empty()
-        && let Some(budget) = compact_screen_budget
-    {
+    if let Some(budget) = compact_screen_budget {
         return fit_batch_to_compact_screen(
             &mut outcome,
             &deferred_entries,

@@ -50,6 +50,8 @@ pub struct ReadHintArgs {
     pub context_lines: Option<usize>,
     /// Optional `max_matches` cap preserved alongside `filter_regex`.
     pub max_matches: Option<usize>,
+    /// Optional `output_encoding` override preserved when paging re-decoded logs.
+    pub output_encoding: Option<StreamEncoding>,
 }
 
 impl ReadHintArgs {
@@ -75,7 +77,14 @@ impl ReadHintArgs {
             case_insensitive: None,
             context_lines: None,
             max_matches: None,
+            output_encoding: None,
         }
+    }
+
+    /// Attach an explicit `output_encoding` override so follow-up `log_read` hints preserve it.
+    pub(crate) fn with_output_encoding(mut self, encoding: Option<StreamEncoding>) -> Self {
+        self.output_encoding = encoding;
+        self
     }
 
     /// Attach active regex-filter options so follow-up `log_read` hints preserve them.
@@ -108,9 +117,13 @@ fn json_escaped_len(text: &str) -> usize {
     text.len() + extra_bytes
 }
 
-fn channel_expansion_ratio(ch: &OutputChannel) -> (u128, u128) {
+fn channel_expansion_ratio(
+    ch: &OutputChannel,
+    encoding_override: Option<StreamEncoding>,
+) -> (u128, u128) {
     let sample = ch.memory_head_range(0, SAMPLE_SCAN_BYTES);
-    if ch.encoding() == StreamEncoding::Utf16Le {
+    let effective_encoding = encoding_override.unwrap_or_else(|| ch.encoding());
+    if effective_encoding == StreamEncoding::Utf16Le {
         if sample.is_empty() {
             return (1, 1);
         }
@@ -159,6 +172,24 @@ pub fn screen_page_bytes_for_budget(
     metadata_bytes: usize,
     screen_budget: usize,
 ) -> usize {
+    screen_page_bytes_for_budget_with_encoding(
+        channels,
+        settled,
+        metadata_bytes,
+        screen_budget,
+        None,
+    )
+}
+
+/// Same as [`screen_page_bytes_for_budget`], honoring an explicit `output_encoding` override
+/// when estimating JSON escape expansion (e.g. BOM-less UTF-16LE read via `output_encoding: "utf-16le"`).
+pub fn screen_page_bytes_for_budget_with_encoding(
+    channels: &[&OutputChannel],
+    settled: bool,
+    metadata_bytes: usize,
+    screen_budget: usize,
+    encoding_override: Option<StreamEncoding>,
+) -> usize {
     let streams = channels.len().max(1);
     let body_bytes =
         body_budget_cap(screen_budget).min(screen_budget.saturating_sub(metadata_bytes));
@@ -175,7 +206,7 @@ pub fn screen_page_bytes_for_budget(
     let mut max_num = 1u128;
     let mut max_den = 1u128;
     for ch in channels {
-        let (num, den) = channel_expansion_ratio(ch);
+        let (num, den) = channel_expansion_ratio(ch, encoding_override);
         if num * max_den > max_num * den {
             max_num = num;
             max_den = den;
@@ -239,6 +270,9 @@ pub fn build_read_hint(args: &ReadHintArgs) -> String {
     }
     if !args.strip_ansi {
         options.insert("strip_ansi".to_string(), json!(false));
+    }
+    if let Some(enc) = args.output_encoding {
+        options.insert("output_encoding".to_string(), json!(enc.as_str()));
     }
     root.insert("options".to_string(), Value::Object(options));
 
@@ -386,6 +420,7 @@ mod tests {
             case_insensitive: None,
             context_lines: None,
             max_matches: None,
+            output_encoding: None,
         });
         assert_eq!(
             hint,
@@ -406,6 +441,7 @@ mod tests {
             case_insensitive: None,
             context_lines: None,
             max_matches: None,
+            output_encoding: None,
         });
         assert_eq!(
             both,
@@ -427,6 +463,7 @@ mod tests {
             case_insensitive: None,
             context_lines: None,
             max_matches: None,
+            output_encoding: None,
         });
         assert_eq!(
             handoff,

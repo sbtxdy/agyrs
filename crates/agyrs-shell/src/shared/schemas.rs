@@ -25,7 +25,7 @@ const DESC_CONTEXT_LINES: &str = "Context lines.";
 const DESC_CASE_INSENSITIVE: &str = "Ignore case.";
 const DESC_INCLUDE_CMD: &str = "Include command.";
 const DESC_STDIN_FULL: &str = "UTF-8 stdin (<=1 MiB, closed after write).";
-const DESC_SHELL_FULL: &str = "bash|pwsh|python (Windows) or wsl.";
+const DESC_SHELL_FULL: &str = "bash (default)|pwsh|python (Windows) or wsl.";
 const DESC_CWD_FULL: &str = "Working dir (abs path).";
 
 struct Obj(Map<String, Value>);
@@ -235,6 +235,11 @@ fn log_options_schema() -> Value {
         )
         .bool("case_insensitive", DESC_CASE_INSENSITIVE)
         .bool("strip_ansi", DESC_STRIP_ANSI)
+        .enm(
+            "output_encoding",
+            &["auto", "utf-16le", "gb18030"],
+            DESC_OUTPUT_ENC,
+        )
         .int(
             "max_matches",
             1,
@@ -409,12 +414,16 @@ fn build_base_tool_definitions() -> Vec<Value> {
             Obj::new()
                 .nonempty("job_id", "Job ID.")
                 .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
+                .offsets()
                 .p(
                     "ready",
                     readiness_schema(false, true, "Text/port readiness; aborts early on exit or abort_on_error/abort_on_text."),
                 )
                 .bool("wait_for_output", "Wait for output written after this call begins.")
-                .bool("include_output", "Include output (default !ready).")
+                .bool(
+                    "include_output",
+                    "Include output (default !ready; auto-tail on fail/timeout).",
+                )
                 .bool(
                     "verify_compact",
                     "Compact exited build/test logs + first-error context.",
@@ -521,7 +530,7 @@ mod tests {
         let job_wait = tool_definition_by_name("job_wait").expect("job_wait must exist");
         assert_eq!(
             job_wait["inputSchema"]["properties"]["include_output"]["description"],
-            json!("Include output (default !ready).")
+            json!("Include output (default !ready; auto-tail on fail/timeout).")
         );
     }
 }

@@ -36,7 +36,10 @@ pub use log_lines::{
     LineSelectParams, TailSelectionSnapshot, compile_log_pattern, select_log_lines,
     select_log_lines_with_snapshot,
 };
-pub use read_hint::{ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget};
+pub use read_hint::{
+    ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget,
+    screen_page_bytes_for_budget_with_encoding,
+};
 pub use sanitize::{
     BinaryStreamReport, collapse_bare_cr, detect_binary_decoded_text, detect_binary_stream,
     format_binary_placeholder, has_bare_cr,
@@ -51,7 +54,8 @@ pub use terminal_line::{
 };
 pub(crate) use window_read::ansi_state_at_with_fallback;
 pub use window_read::{
-    ansi_state_at, preview_head_and_tail, read_retained_tail_text, read_window,
+    ansi_state_at, preview_head_and_tail, read_retained_tail_text,
+    read_retained_tail_text_with_encoding, read_window, read_window_with_encoding,
     read_window_with_raw,
 };
 

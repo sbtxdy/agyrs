@@ -229,14 +229,18 @@ pub fn run_audit_query_at(path: &Path, args: &AuditQueryArgs) -> Result<AuditCli
         && rows.is_empty()
     {
         let msg = format!("No retained audit events for ID {id}.");
-        let stderr = if args.json {
-            super::error_json(&msg)
-        } else {
-            msg
-        };
+        if args.json {
+            let mut stdout = super::error_json(&msg);
+            stdout.push('\n');
+            return Ok(AuditCliOutput {
+                stdout,
+                stderr: String::new(),
+                exit_code: 1,
+            });
+        }
         return Ok(AuditCliOutput {
             stdout: String::new(),
-            stderr,
+            stderr: msg,
             exit_code: 1,
         });
     }
@@ -436,7 +440,7 @@ mod tests {
         assert_eq!(empty_jsonl.exit_code, 0);
         assert!(empty_jsonl.stdout.is_empty());
 
-        // 3. `--id` hit returns full trace; miss returns exit code 1 with 0 stdout lines.
+        // 3. `--id` hit returns full trace; miss returns exit code 1 (JSON error on stdout, text on stderr).
         let hit = run_audit_query_at(
             &file,
             &AuditQueryArgs {
@@ -460,8 +464,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(miss.exit_code, 1);
-        assert!(miss.stdout.is_empty());
-        assert!(miss.stderr.contains("aud-missing"));
+        assert!(
+            miss.stderr.is_empty(),
+            "audit --json miss must emit JSON error to stdout, got stderr={}",
+            miss.stderr
+        );
+        assert!(miss.stdout.ends_with('\n'));
+        let miss_val: serde_json::Value = serde_json::from_str(miss.stdout.trim()).unwrap();
+        assert_eq!(miss_val["ok"], false);
+        assert!(
+            miss_val["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("aud-missing")),
+            "unexpected miss payload: {miss_val}"
+        );
+
+        let miss_text = run_audit_query_at(
+            &file,
+            &AuditQueryArgs {
+                id: Some("aud-missing".to_string()),
+                json: false,
+                ..AuditQueryArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(miss_text.exit_code, 1);
+        assert!(miss_text.stdout.is_empty());
+        assert!(miss_text.stderr.contains("aud-missing"));
 
         // 4. `--id` mutually exclusive with filters and `-n`.
         assert!(

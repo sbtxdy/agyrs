@@ -129,7 +129,7 @@ impl DiagnosticsTracker {
         .await
     }
 
-    /// Run `wsl_doctor` under session tracking.
+    /// Run `wsl-doctor` under session tracking.
     pub async fn diagnose_wsl(
         &self,
         cwd: Option<&str>,
@@ -142,7 +142,7 @@ impl DiagnosticsTracker {
         .await
     }
 
-    /// Run `port_listeners` under session tracking.
+    /// Run `port-listeners` under session tracking.
     pub async fn diagnose_port_listeners(
         &self,
         port: u16,
@@ -155,7 +155,7 @@ impl DiagnosticsTracker {
         .await
     }
 
-    /// Run `file_locks` under session tracking.
+    /// Run `file-locks` under session tracking.
     pub async fn diagnose_file_locks(
         &self,
         path: &Path,

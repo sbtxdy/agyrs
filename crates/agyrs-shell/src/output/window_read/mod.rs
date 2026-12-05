@@ -8,7 +8,7 @@ pub use preview::preview_head_and_tail;
 
 use crate::output::ansi::{AnsiMode, AnsiState, scan_ansi};
 use crate::output::channel::OutputChannel;
-use crate::output::encoding::legacy_fallback_encoding;
+use crate::output::encoding::{StreamEncoding, legacy_fallback_encoding};
 use crate::output::line_scan::RawReader;
 use crate::output::sanitize::{
     BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
@@ -60,9 +60,11 @@ fn read_channel_raw_page_with_fallback(
     max_bytes: usize,
     from_tail: bool,
     fallback: &'static Encoding,
+    encoding: StreamEncoding,
 ) -> (RawWindowPage, u64, bool, Option<String>) {
-    let (page, readable, log_trunc, err, _) =
-        read_channel_raw_page_inner(channel, offset, max_bytes, from_tail, fallback, false);
+    let (page, readable, log_trunc, err, _) = read_channel_raw_page_inner(
+        channel, offset, max_bytes, from_tail, fallback, encoding, false,
+    );
     (page, readable, log_trunc, err)
 }
 
@@ -72,6 +74,7 @@ fn read_channel_raw_page_inner(
     max_bytes: usize,
     from_tail: bool,
     fallback: &'static Encoding,
+    encoding: StreamEncoding,
     capture_raw: bool,
 ) -> (RawWindowPage, u64, bool, Option<String>, Option<Vec<u8>>) {
     let cap = max_bytes.clamp(1, OUTPUT_CAP_BYTES);
@@ -108,14 +111,7 @@ fn read_channel_raw_page_inner(
             }
             buf
         };
-        dispatch_window_read(
-            channel.encoding(),
-            &mut read_fn,
-            requested,
-            readable,
-            cap,
-            &opts,
-        )
+        dispatch_window_read(encoding, &mut read_fn, requested, readable, cap, &opts)
     };
 
     if had_spill && !reader.has_spill() {
@@ -131,7 +127,7 @@ fn read_channel_raw_page_inner(
         };
         let mut mem_read = |pos: u64, len: usize| channel.memory_head_range(pos as usize, len);
         let fb_page = dispatch_window_read(
-            channel.encoding(),
+            encoding,
             &mut mem_read,
             fallback_req,
             mem_len,
@@ -220,17 +216,34 @@ pub(crate) fn ansi_state_at_with_fallback(
     target_offset: u64,
     fallback: &'static Encoding,
 ) -> AnsiState {
-    let Some(first_ansi) = channel
-        .first_ansi_offset()
-        .filter(|&first| target_offset > first)
-    else {
-        return AnsiState::default();
+    ansi_state_at_with_fallback_encoding(channel, target_offset, fallback, channel.encoding())
+}
+
+pub(crate) fn ansi_state_at_with_fallback_encoding(
+    channel: &OutputChannel,
+    target_offset: u64,
+    fallback: &'static Encoding,
+    encoding: StreamEncoding,
+) -> AnsiState {
+    let first_ansi = if encoding == channel.encoding() {
+        let Some(first) = channel
+            .first_ansi_offset()
+            .filter(|&first| target_offset > first)
+        else {
+            return AnsiState::default();
+        };
+        first
+    } else {
+        if target_offset == 0 {
+            return AnsiState::default();
+        }
+        0
     };
     let start = target_offset
         .saturating_sub(ANSI_RECOVERY_LOOKBACK_BYTES)
         .max(first_ansi);
     scan_ansi_range(start, target_offset, |pos, chunk| {
-        read_channel_raw_page_with_fallback(channel, Some(pos), chunk, false, fallback).0
+        read_channel_raw_page_with_fallback(channel, Some(pos), chunk, false, fallback, encoding).0
     })
 }
 
@@ -248,6 +261,7 @@ pub fn read_window_with_raw(
             max_bytes,
             false,
             legacy_fallback_encoding(),
+            channel.encoding(),
             true,
         );
     let total_bytes = channel.total_bytes();
@@ -281,16 +295,31 @@ pub fn read_window(
     from_tail: bool,
     strip_ansi: bool,
 ) -> WindowPage {
-    read_window_with_fallback(
+    read_window_with_encoding(channel, offset, max_bytes, from_tail, strip_ansi, None)
+}
+
+/// Read a character-aligned window of output from `channel` using an optional on-demand
+/// [`StreamEncoding`] override over the retained raw bytes (still O(1)/bounded seek).
+pub fn read_window_with_encoding(
+    channel: &OutputChannel,
+    offset: Option<u64>,
+    max_bytes: usize,
+    from_tail: bool,
+    strip_ansi: bool,
+    encoding_override: Option<StreamEncoding>,
+) -> WindowPage {
+    read_window_with_fallback_encoding(
         channel,
         offset,
         max_bytes,
         from_tail,
         strip_ansi,
         legacy_fallback_encoding(),
+        encoding_override,
     )
 }
 
+#[cfg(test)]
 pub fn read_window_with_fallback(
     channel: &OutputChannel,
     offset: Option<u64>,
@@ -299,14 +328,27 @@ pub fn read_window_with_fallback(
     strip_ansi: bool,
     fallback: &'static Encoding,
 ) -> WindowPage {
+    read_window_with_fallback_encoding(
+        channel, offset, max_bytes, from_tail, strip_ansi, fallback, None,
+    )
+}
+
+fn read_window_with_fallback_encoding(
+    channel: &OutputChannel,
+    offset: Option<u64>,
+    max_bytes: usize,
+    from_tail: bool,
+    strip_ansi: bool,
+    fallback: &'static Encoding,
+    encoding_override: Option<StreamEncoding>,
+) -> WindowPage {
+    let encoding = encoding_override.unwrap_or_else(|| channel.encoding());
     let total_bytes = channel.total_bytes();
     if strip_ansi
         && total_bytes > 0
         && (offset.is_none() || offset == Some(0))
-        && let Some(report) = detect_binary_stream(
-            &channel.memory_head_range(0, BINARY_PROBE_BYTES),
-            channel.encoding(),
-        )
+        && let Some(report) =
+            detect_binary_stream(&channel.memory_head_range(0, BINARY_PROBE_BYTES), encoding)
     {
         return WindowPage {
             text: format_binary_placeholder(total_bytes, report),
@@ -321,7 +363,9 @@ pub fn read_window_with_fallback(
     }
 
     let (raw_page, readable_bytes, log_truncated, spill_error) =
-        read_channel_raw_page_with_fallback(channel, offset, max_bytes, from_tail, fallback);
+        read_channel_raw_page_with_fallback(
+            channel, offset, max_bytes, from_tail, fallback, encoding,
+        );
     let total_bytes = channel.total_bytes();
     if strip_ansi
         && !raw_page.text.is_empty()
@@ -339,13 +383,14 @@ pub fn read_window_with_fallback(
         };
     }
     let text = if strip_ansi && !raw_page.text.is_empty() {
-        let mut state = if channel
-            .first_ansi_offset()
-            .is_none_or(|first| raw_page.next_offset <= first)
+        let mut state = if encoding == channel.encoding()
+            && channel
+                .first_ansi_offset()
+                .is_none_or(|first| raw_page.next_offset <= first)
         {
             AnsiState::default()
         } else {
-            ansi_state_at_with_fallback(channel, raw_page.offset, fallback)
+            ansi_state_at_with_fallback_encoding(channel, raw_page.offset, fallback, encoding)
         };
         render_terminal_line_streaming(&raw_page.text, &mut state).into_owned()
     } else {
@@ -400,6 +445,16 @@ pub(crate) fn read_retained_tail_raw(
     cap: usize,
     fallback: &'static Encoding,
 ) -> RawWindowPage {
+    read_retained_tail_raw_with_encoding(channel, cap, fallback, None)
+}
+
+fn read_retained_tail_raw_with_encoding(
+    channel: &OutputChannel,
+    cap: usize,
+    fallback: &'static Encoding,
+    encoding_override: Option<StreamEncoding>,
+) -> RawWindowPage {
+    let encoding = encoding_override.unwrap_or_else(|| channel.encoding());
     let total = channel.total_bytes();
     if total == 0 {
         let mut page = RawWindowPage::empty(0);
@@ -423,7 +478,7 @@ pub(crate) fn read_retained_tail_raw(
         raw_bytes[s..e].to_vec()
     };
     let mut page = dispatch_window_read(
-        channel.encoding(),
+        encoding,
         &mut read_fn,
         requested,
         total,
@@ -431,9 +486,14 @@ pub(crate) fn read_retained_tail_raw(
         &opts,
     );
 
-    let mode = match channel.first_ansi_offset() {
+    let first_ansi = if encoding == channel.encoding() {
+        channel.first_ansi_offset()
+    } else {
+        (page.offset > 0).then_some(0)
+    };
+    let mode = match first_ansi {
         Some(first) if page.offset > first && page.offset <= channel.readable_bytes() => {
-            ansi_state_at_with_fallback(channel, page.offset, fallback).mode
+            ansi_state_at_with_fallback_encoding(channel, page.offset, fallback, encoding).mode
         }
         Some(first) if page.offset > first => {
             // Spill is capped or lost behind the live tail: scan available ring prefix before `page.offset`.
@@ -442,14 +502,7 @@ pub(crate) fn read_retained_tail_raw(
                 ..opts
             };
             scan_ansi_range(base.max(first), page.offset, |pos, chunk| {
-                dispatch_window_read(
-                    channel.encoding(),
-                    &mut read_fn,
-                    pos,
-                    total,
-                    chunk,
-                    &prefix_opts,
-                )
+                dispatch_window_read(encoding, &mut read_fn, pos, total, chunk, &prefix_opts)
             })
             .mode
         }
@@ -465,10 +518,25 @@ pub fn read_retained_tail_text(
     max_bytes: usize,
     strip_ansi: bool,
 ) -> Option<String> {
+    read_retained_tail_text_with_encoding(channel, max_bytes, strip_ansi, None)
+}
+
+/// Read the real retained tail as visible text using an optional on-demand encoding override.
+pub fn read_retained_tail_text_with_encoding(
+    channel: &OutputChannel,
+    max_bytes: usize,
+    strip_ansi: bool,
+    encoding_override: Option<StreamEncoding>,
+) -> Option<String> {
     if channel.total_bytes() == 0 {
         return None;
     }
-    let page = read_retained_tail_raw(channel, max_bytes, legacy_fallback_encoding());
+    let page = read_retained_tail_raw_with_encoding(
+        channel,
+        max_bytes,
+        legacy_fallback_encoding(),
+        encoding_override,
+    );
     if !strip_ansi {
         return Some(page.text);
     }
@@ -481,8 +549,6 @@ pub fn read_retained_tail_text(
     Some(render_terminal_line_streaming(&page.text, &mut state).into_owned())
 }
 
-#[cfg(test)]
-use crate::output::encoding::StreamEncoding;
 #[cfg(test)]
 use preview::SUCCESS_TAIL_BYTES;
 

@@ -41,6 +41,7 @@ define_error_codes! {
     WslUnavailable => "WSL_UNAVAILABLE",
     WslDetectionTimeout => "WSL_DETECTION_TIMEOUT",
     InvalidCwd => "INVALID_CWD",
+    CwdProbeTimeout => "CWD_PROBE_TIMEOUT",
     CwdRequired => "CWD_REQUIRED",
     SpawnFailed => "SPAWN_FAILED",
     BatchFailFast => "BATCH_FAIL_FAST",

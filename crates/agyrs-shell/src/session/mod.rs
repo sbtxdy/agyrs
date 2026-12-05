@@ -16,7 +16,7 @@ mod service;
 mod validate;
 mod verify_compact;
 
-pub use crate::jobs::{ResourceLogReadResult, StreamSelection};
+pub use crate::jobs::StreamSelection;
 pub use crate::output::{BuildOutputCompactor, CompactCommandInput};
 pub use admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceDefault,
