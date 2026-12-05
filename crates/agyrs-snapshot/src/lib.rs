@@ -186,14 +186,7 @@ pub async fn build_workspace_snapshot_with_options(
     git_timeout_ms: u64,
     options: SnapshotOptions,
 ) -> Option<String> {
-    build_workspace_snapshot_inner(
-        workspace_dir,
-        &[],
-        max_bytes,
-        git_timeout_ms,
-        options,
-    )
-    .await
+    build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options).await
 }
 
 async fn build_workspace_snapshot_inner(

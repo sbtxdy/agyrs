@@ -107,10 +107,7 @@ fn compacts_healthy_doctor_and_preserves_anomalies_and_failures() {
         "warnings": ["Windows LongPathsEnabled registry policy is not enabled"]
     });
     let lp_compacted = compact_doctor_value(long_path_disabled);
-    assert_eq!(
-        lp_compacted["windows"]["long_paths_enabled"],
-        json!(false)
-    );
+    assert_eq!(lp_compacted["windows"]["long_paths_enabled"], json!(false));
 
     // Failed reports keep full details intact.
     let failed = json!({
@@ -324,7 +321,8 @@ fn detects_git_bash_and_system32_path_shadowing() {
         "clean Git\\cmd PATH + GNU find/sort must produce zero warnings"
     );
 
-    let shadowed_path = r"C:\Program Files\Git\usr\bin;C:\Windows\System32;C:\Program Files\Git\usr\bin";
+    let shadowed_path =
+        r"C:\Program Files\Git\usr\bin;C:\Windows\System32;C:\Program Files\Git\usr\bin";
     let shadowed_tools = BTreeMap::from([
         (
             "find".to_string(),
