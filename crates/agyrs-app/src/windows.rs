@@ -80,6 +80,7 @@ pub fn run(args: Vec<String>) -> ! {
     }
 
     win32::suppress_wer_dialogs();
+    crate::edit_backend::install_windows_platform_fs();
     if sub == "reload" {
         let runtime = build_cli_runtime();
         let outcome = runtime.block_on(supervisor::reload_cli::run_reload_cli(&options.args));

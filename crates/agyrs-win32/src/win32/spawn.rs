@@ -7,13 +7,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
-use std::marker::PhantomData;
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::ptr;
 use std::sync::{Arc, LazyLock};
 
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, GENERIC_READ, HANDLE,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH,
+    ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, FALSE, GENERIC_READ, HANDLE,
     HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -24,17 +24,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
+use super::attr_list::with_proc_thread_attrs;
 use super::handle::{
-    OwnedHandle, ensure_no_interior_nul, ensure_os_str_no_interior_nul, last_error_code,
-    last_os_error, os_str_to_wide_null, to_wide_null,
+    OwnedHandle, ensure_no_interior_nul, ensure_os_str_no_interior_nul, last_os_error,
+    os_str_to_wide_null, to_wide_null,
 };
 use super::job::CommandJob;
 
@@ -346,83 +344,17 @@ fn duplicate_inheritable(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
         .ok_or_else(|| io::Error::other("DuplicateHandle returned invalid handle"))
 }
 
-/// Scoped RAII guard over a Win32 `PROC_THREAD_ATTRIBUTE_LIST` whose lifetime `'a` borrows both
-/// the attribute storage buffer and the whitelisted handle slice, statically preventing moves or
-/// mutation of either backing allocation until `DeleteProcThreadAttributeList` completes.
-struct ScopedAttrList<'a> {
-    ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
-    _borrow: PhantomData<(&'a mut [u64], &'a [HANDLE])>,
-}
-
-impl<'a> ScopedAttrList<'a> {
-    fn init(buf: &'a mut [u64], handles: &'a [HANDLE], mut size: usize) -> io::Result<Self> {
-        let list_ptr: LPPROC_THREAD_ATTRIBUTE_LIST = buf.as_mut_ptr().cast();
-        // SAFETY: `buf` is 8-byte aligned, at least `size` bytes long, and remains exclusively
-        // borrowed for `'a` until `Drop` finishes calling `DeleteProcThreadAttributeList`.
-        if unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut size) } == 0 {
-            return Err(last_os_error());
-        }
-        let guard = Self {
-            ptr: list_ptr,
-            _borrow: PhantomData,
-        };
-        // SAFETY: `guard.ptr` is initialized and `handles` remains immutably borrowed for `'a`
-        // until after `guard` drops and deletes the attribute list.
-        let updated = unsafe {
-            UpdateProcThreadAttribute(
-                guard.ptr,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-                ptr::null_mut(),
-                ptr::null(),
-            )
-        };
-        if updated == 0 {
-            return Err(last_os_error());
-        }
-        Ok(guard)
-    }
-
-    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.ptr
-    }
-}
-
-impl Drop for ScopedAttrList<'_> {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was initialized by `InitializeProcThreadAttributeList` inside the
-        // backing slice borrowed for `'a`, which outlives this guard.
-        unsafe { DeleteProcThreadAttributeList(self.ptr) };
-    }
-}
-
-/// Initialize a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` in place on the current stack frame and invoke
-/// `f` with the initialized attribute list pointer, guaranteeing deterministic teardown before
-/// either the attribute storage or the whitelisted handle array is dropped.
-fn with_handle_list_attr<T>(
-    raw_handles: &[HANDLE],
-    f: impl FnOnce(LPPROC_THREAD_ATTRIBUTE_LIST) -> T,
-) -> io::Result<T> {
-    let mut handles: Vec<HANDLE> = Vec::with_capacity(raw_handles.len());
-    for &h in raw_handles {
-        if !h.is_null() && !handles.contains(&h) {
-            handles.push(h);
-        }
-    }
-    let mut size: usize = 0;
-    // SAFETY: First call queries required byte size for a 1-attribute list.
-    let ok = unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
-    if ok == 0 && last_error_code() != ERROR_INSUFFICIENT_BUFFER {
-        return Err(last_os_error());
-    }
-    let words = size.div_ceil(size_of::<u64>()).max(1);
-    let mut buf = vec![0u64; words];
-    let guard = ScopedAttrList::init(&mut buf, &handles, size)?;
-    let result = f(guard.as_ptr());
-    drop(guard);
-    Ok(result)
+fn is_job_list_fallback_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error().map(|code| code as u32),
+        Some(
+            ERROR_ACCESS_DENIED
+                | ERROR_BAD_LENGTH
+                | ERROR_GEN_FAILURE
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+        )
+    )
 }
 
 struct TerminateOnFail<'a> {
@@ -514,9 +446,15 @@ fn spawn_process_inner(
         (Some(read_end), Some(write_end))
     };
 
+    let job = if spec.use_job {
+        Some(CommandJob::create()?)
+    } else {
+        None
+    };
+
     // Hold SPAWN_INHERIT_LOCK while child stdio handles are inheritable through CreateProcessW
     // and drop all child-side handles before unlocking so concurrent spawns never leak pipes.
-    let (process_handle, thread_handle, pid) = {
+    let (process_handle, thread_handle, pid, attached_via_attr) = {
         let _lock = SPAWN_INHERIT_LOCK.lock();
         let child_stdout = child_stdout;
 
@@ -550,8 +488,7 @@ fn spawn_process_inner(
         } else {
             CREATE_NEW_CONSOLE
         };
-        let creation_flags = CREATE_SUSPENDED
-            | CREATE_NEW_PROCESS_GROUP
+        let base_flags = CREATE_NEW_PROCESS_GROUP
             | console_flag
             | CREATE_UNICODE_ENVIRONMENT
             | EXTENDED_STARTUPINFO_PRESENT;
@@ -560,14 +497,22 @@ fn spawn_process_inner(
             .as_ref()
             .map_or(ptr::null(), |b| b.as_ptr().cast());
         let cwd_ptr = wide_cwd.as_ref().map_or(ptr::null(), |w| w.as_ptr());
+        let child_handles = [
+            child_stdin.as_raw(),
+            child_stdout.as_raw(),
+            child_stderr.as_raw(),
+        ];
 
-        let (pi, spawn_err) = with_handle_list_attr(
-            &[
-                child_stdin.as_raw(),
-                child_stdout.as_raw(),
-                child_stderr.as_raw(),
-            ],
-            |attr_list| {
+        let launch_attempt = |job_attr: Option<HANDLE>,
+                              suspended: bool,
+                              cmdline_buf: &mut [u16]|
+         -> io::Result<(PROCESS_INFORMATION, Option<io::Error>)> {
+            let flags = if suspended {
+                base_flags | CREATE_SUSPENDED
+            } else {
+                base_flags
+            };
+            with_proc_thread_attrs(&child_handles, job_attr, |attr_list| {
                 let startup_ex = STARTUPINFOEXW {
                     StartupInfo: STARTUPINFOW {
                         cb: size_of::<STARTUPINFOEXW>() as u32,
@@ -581,18 +526,18 @@ fn spawn_process_inner(
                     lpAttributeList: attr_list,
                 };
                 let mut pi = PROCESS_INFORMATION::default();
-                // SAFETY: All wide strings are NUL-terminated, `wide_cmdline` is mutable as required by
+                // SAFETY: All wide strings are NUL-terminated, `cmdline_buf` is mutable as required by
                 // `CreateProcessW`, `env_ptr` is double-NUL UTF-16 or null, `startup_ex` has
                 // `cb == size_of::<STARTUPINFOEXW>()` with `EXTENDED_STARTUPINFO_PRESENT`, and both
-                // `attr_list` and all whitelisted child handles remain live until `CreateProcessW` returns.
+                // `attr_list` and all whitelisted child/job handles remain live until `CreateProcessW` returns.
                 let ok = unsafe {
                     CreateProcessW(
                         wide_app.as_ptr(),
-                        wide_cmdline.as_mut_ptr(),
+                        cmdline_buf.as_mut_ptr(),
                         ptr::null(),
                         ptr::null(),
                         TRUE,
-                        creation_flags,
+                        flags,
                         env_ptr,
                         cwd_ptr,
                         &startup_ex.StartupInfo,
@@ -602,8 +547,28 @@ fn spawn_process_inner(
                 // Capture GetLastError before cleanup Win32 calls (DeleteProcThreadAttributeList / CloseHandle).
                 let err = (ok == 0).then(last_os_error);
                 (pi, err)
-            },
-        )?;
+            })
+        };
+
+        // Prefer atomic `PROC_THREAD_ATTRIBUTE_JOB_LIST` so the child enters `CommandJob`
+        // directly at kernel creation (zero orphan window). Fall back to `CREATE_SUSPENDED` +
+        // `AssignProcessToJobObject` only on job-attribute incompatibilities.
+        let (pi, spawn_err, attached_via_attr) = if let Some(ref cmd_job) = job {
+            let mut cmdline_atomic = wide_cmdline.clone();
+            match launch_attempt(Some(cmd_job.as_raw()), false, &mut cmdline_atomic) {
+                Ok((pi, None)) => (pi, None, true),
+                Ok((_, Some(err))) if !is_job_list_fallback_error(&err) => {
+                    (PROCESS_INFORMATION::default(), Some(err), false)
+                }
+                Ok(_) | Err(_) => {
+                    let (pi, err) = launch_attempt(None, true, &mut wide_cmdline)?;
+                    (pi, err, false)
+                }
+            }
+        } else {
+            let (pi, err) = launch_attempt(None, false, &mut wide_cmdline)?;
+            (pi, err, true)
+        };
 
         // Explicitly close child ends before releasing SPAWN_INHERIT_LOCK.
         drop(child_stdin);
@@ -624,29 +589,24 @@ fn spawn_process_inner(
                 "CreateProcessW returned null thread handle",
             ));
         };
-        (proc_handle, thrd_handle, pi.dwProcessId)
+        (proc_handle, thrd_handle, pi.dwProcessId, attached_via_attr)
     };
 
-    let mut cleanup = TerminateOnFail {
-        handle: &process_handle,
-        armed: true,
-    };
-
-    let job = if spec.use_job {
-        let job = CommandJob::create()?;
-        job.assign_process_handle(&process_handle)?;
-        Some(job)
-    } else {
-        None
-    };
-
-    // SAFETY: `thread_handle` is the valid primary thread of the suspended child process.
-    if unsafe { ResumeThread(thread_handle.as_raw()) } == u32::MAX {
-        return Err(last_os_error());
+    if !attached_via_attr {
+        let mut cleanup = TerminateOnFail {
+            handle: &process_handle,
+            armed: true,
+        };
+        if let Some(ref cmd_job) = job {
+            cmd_job.assign_process_handle(&process_handle)?;
+        }
+        // SAFETY: `thread_handle` is the valid primary thread of the suspended child process.
+        if unsafe { ResumeThread(thread_handle.as_raw()) } == u32::MAX {
+            return Err(last_os_error());
+        }
+        cleanup.armed = false;
     }
 
-    cleanup.armed = false;
-    drop(cleanup);
     drop(thread_handle);
 
     Ok(SpawnedProcess {

@@ -12,7 +12,7 @@ use agyrs_mcp::ipc::{
     STALE_DISCOVERY_GRACE_MS, is_safe_discovery_dir, now_unix_ms, read_bounded_ndjson_line_buf,
     resolve_ipc_runtime_dir, write_ndjson_value,
 };
-use agyrs_win32::win32::is_pid_alive;
+use agyrs_win32::win32::{is_pid_alive, process_start_ms};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -139,7 +139,11 @@ fn collect_supervisor_records(
 }
 
 fn reclaim_if_dead(path: &Path, rec: &SupervisorDiscoveryRecord) -> bool {
-    if is_pid_alive(rec.pid) {
+    const PID_REUSE_CLOCK_SKEW_MS: u64 = 2_000;
+    let pid_reused = process_start_ms(rec.pid).is_some_and(|start_ms| {
+        start_ms > rec.created_at_ms.saturating_add(PID_REUSE_CLOCK_SKEW_MS)
+    });
+    if !pid_reused && is_pid_alive(rec.pid) {
         return false;
     }
     if now_unix_ms().saturating_sub(rec.created_at_ms) < STALE_DISCOVERY_GRACE_MS {

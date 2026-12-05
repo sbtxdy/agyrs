@@ -7,7 +7,10 @@ use crate::exec::runtimes::Runtime;
 use crate::exec::wsl_process::WslScopeControl;
 use crate::output::{ChannelConfig, OutputChannel, RawByteTap, StreamEncoding};
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS, WSL_EXIT_WATCH_WAIT_MS};
-use crate::win32::{CommandJob, SpawnedProcess, terminate_process_handle, wait_process_handle};
+use crate::win32::{
+    CommandJob, SpawnedProcess, is_same_process_alive, process_handle_creation_time_100ns,
+    terminate_process_handle, wait_process_handle,
+};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -134,6 +137,7 @@ pub(crate) struct ProcessHandleArgs {
 /// across `.await` points.
 pub struct ProcessHandle {
     pid: u32,
+    creation_time_100ns: Option<u64>,
     runtime: Runtime,
     cwd: PathBuf,
     merge_stderr: bool,
@@ -229,8 +233,10 @@ impl ProcessHandle {
         let (kill_fail_tx, kill_fail_rx) = watch::channel(0u64);
         let (stop_in_flight_tx, stop_in_flight_rx) = watch::channel(false);
 
+        let creation_time_100ns = process_handle_creation_time_100ns(&spawned.process_handle);
         let handle = Arc::new(Self {
             pid: spawned.pid,
+            creation_time_100ns,
             runtime,
             cwd,
             merge_stderr,
@@ -337,6 +343,21 @@ impl ProcessHandle {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Raw Windows FILETIME creation timestamp (100ns ticks) captured at process spawn to guard
+    /// against PID reuse during liveness checks.
+    pub fn creation_time_100ns(&self) -> Option<u64> {
+        self.creation_time_100ns
+    }
+
+    /// Returns `true` only if the exact OS process instance spawned by this handle is still alive
+    /// (verified via `GetProcessTimes` `CreationTime` + `WaitForSingleObject` / `GetExitCodeProcess`).
+    pub fn is_os_process_alive(&self) -> bool {
+        match self.creation_time_100ns {
+            Some(created) => is_same_process_alive(self.pid, created),
+            None => crate::win32::is_pid_alive(self.pid),
+        }
     }
 
     pub fn runtime(&self) -> Runtime {

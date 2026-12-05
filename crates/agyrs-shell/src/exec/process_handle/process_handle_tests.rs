@@ -111,6 +111,7 @@ fn make_drain_test_handle_with(
     let (stop_in_flight_tx, stop_in_flight_rx) = watch::channel(false);
     Arc::new(ProcessHandle {
         pid: 0,
+        creation_time_100ns: None,
         runtime: Runtime::Bash,
         cwd: std::env::temp_dir(),
         merge_stderr: false,

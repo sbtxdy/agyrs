@@ -97,6 +97,10 @@ impl CommandJob {
         Ok(Self { handle })
     }
 
+    pub(crate) fn as_raw(&self) -> *mut std::ffi::c_void {
+        self.handle.as_raw()
+    }
+
     /// Assigns the process identified by `process` to this command job.
     pub fn assign_process_handle(&self, process: &OwnedHandle) -> io::Result<()> {
         // SAFETY: Both `self.handle` (Job) and `process` (Process) are valid owned handles.

@@ -498,3 +498,54 @@ async fn orphan_backup_hint_surfaces_on_missing_target_and_ambiguous_errors_show
     assert!(anc_err.text.contains("L6: end_mark"), "{}", anc_err.text);
     assert_no_temp_residue(dir.path());
 }
+
+#[tokio::test]
+async fn long_filename_edit_and_delete_avoid_enametoolong() {
+    let dir = TestDir::new("long-filename-temp");
+    // Construct a 190-byte basename where `.{name}.agy-tmp-{pid}-{seq}` would risk exceeding
+    // strict path/component limits, exercising compact sibling staging and bounded backup prefixes.
+    let long_name = format!("{}_component.txt", "a".repeat(175));
+    let target = dir.path().join(&long_name);
+    fs::write(&target, "alpha = 1\n").expect("write long filename");
+
+    let edit_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": long_name,
+                "hunks": [{ "target": "alpha = 1", "replacement": "alpha = 2" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !edit_out.is_error,
+        "long filename edit failed: {}",
+        edit_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&target).expect("read edited"),
+        "alpha = 2\n"
+    );
+    assert_no_temp_residue(dir.path());
+
+    let del_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": long_name,
+                "delete": true
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !del_out.is_error,
+        "long filename delete failed: {}",
+        del_out.text
+    );
+    assert!(!target.exists(), "long filename should be deleted");
+    assert_no_temp_residue(dir.path());
+}

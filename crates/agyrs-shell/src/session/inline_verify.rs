@@ -293,10 +293,13 @@ impl ExecutionService {
         if reason.is_some() || handle.has_live_descendants() {
             // TerminateJobObject initiates asynchronous termination. The direct shell can settle
             // while Windows still exposes an owned descendant as alive.
-            let members = handle
+            let members: Vec<(u32, Option<u64>)> = handle
                 .command_job()
                 .and_then(|job| job.job_pids().ok())
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .map(|pid| (pid, crate::win32::process_creation_time_100ns(pid)))
+                .collect();
             let stop = handle.stop(reason.unwrap_or(KillReason::Kill), 0).await;
             if stop.kill_failed {
                 error = Some(stop.hint.unwrap_or_else(|| {
@@ -304,7 +307,10 @@ impl ExecutionService {
                 }));
             } else {
                 while handle.has_live_descendants()
-                    || members.iter().copied().any(crate::win32::is_pid_alive)
+                    || members.iter().copied().any(|(pid, created)| match created {
+                        Some(ts) => crate::win32::is_same_process_alive(pid, ts),
+                        None => crate::win32::is_pid_alive(pid),
+                    })
                 {
                     if tokio::time::Instant::now() >= cleanup_deadline {
                         error = Some("Verification process tree did not finish terminating".into());

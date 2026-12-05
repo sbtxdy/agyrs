@@ -2,7 +2,9 @@
 
 use crate::lock_diagnostics::LockConflicts;
 use crate::types::MAX_EDIT_FILE_BYTES;
-use agyrs_core::encoding::is_likely_binary_text_buffer;
+use agyrs_core::encoding::{
+    OpenRegularOutcome, is_likely_binary_text_buffer, open_regular_file_nonblocking,
+};
 use agyrs_core::paths::{
     is_windows_unc_path, normalize_lexical, rel_posix_under, resolve_checked_path, resolve_path,
     strip_windows_verbatim, to_posix_path, validate_existing_dir,
@@ -13,6 +15,59 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Cross-platform volume-scoped file identity and hardlink count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub device_id: u64,
+    pub file_id: u64,
+    pub n_links: u32,
+}
+
+/// Optional platform-native filesystem hooks injected by the host binary (e.g. Win32
+/// `FileRenameInfoEx` POSIX replacement and `GetFileInformationByHandle` identity) so
+/// `agyrs-edits` remains completely free of platform FFI dependencies.
+pub trait PlatformFsBackend: Send + Sync + 'static {
+    fn atomic_replace(&self, src: &Path, dst: &Path) -> io::Result<()>;
+    fn file_identity(&self, path: &Path, follow_symlinks: bool) -> io::Result<FileIdentity>;
+}
+
+static PLATFORM_FS: OnceLock<Box<dyn PlatformFsBackend>> = OnceLock::new();
+
+/// Registers the process-wide platform filesystem backend (idempotent; first registration wins).
+pub fn register_platform_fs_backend<B: PlatformFsBackend>(backend: B) {
+    let _ = PLATFORM_FS.set(Box::new(backend));
+}
+
+/// Queries cross-platform volume-scoped file identity and hardlink count.
+///
+/// Uses the registered `PlatformFsBackend` when available (Windows `GetFileInformationByHandle`),
+/// falling back to POSIX `MetadataExt` on Unix.
+pub fn query_file_identity(path: &Path, follow_symlinks: bool) -> io::Result<Option<FileIdentity>> {
+    if let Some(backend) = PLATFORM_FS.get() {
+        return backend.file_identity(path, follow_symlinks).map(Some);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = if follow_symlinks {
+            fs::metadata(path)?
+        } else {
+            fs::symlink_metadata(path)?
+        };
+        Ok(Some(FileIdentity {
+            device_id: meta.dev(),
+            file_id: meta.ino(),
+            n_links: u32::try_from(meta.nlink()).unwrap_or(u32::MAX),
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, follow_symlinks);
+        Ok(None)
+    }
+}
 
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
 pub const ENV_WRITABLE_DIRS: &str = "AGYRS_WRITABLE_DIRS";
@@ -180,7 +235,7 @@ pub(crate) enum CappedReadError {
 fn find_orphan_backup_hint(path: &Path) -> Option<String> {
     let dir = path.parent()?;
     let name = path.file_name()?.to_string_lossy();
-    let prefix = format!(".{name}.agy-bak-");
+    let prefix = crate::commit::transaction::backup_name_prefix(&name);
     let prefix_lower = cfg!(windows).then(|| prefix.to_lowercase());
     let mut matches: Vec<String> = Vec::new();
     let entries = fs::read_dir(dir).ok()?;
@@ -264,17 +319,33 @@ where
 }
 
 pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
-    retry_windows_sharing(|| fs::rename(from, to))
+    retry_windows_sharing(|| {
+        if let Some(backend) = PLATFORM_FS.get() {
+            backend.atomic_replace(from, to)
+        } else {
+            fs::rename(from, to)
+        }
+    })
 }
 
-/// Opens `path` once, rejects directories, enforces `max_bytes` on both metadata and
-/// stream read (via `.take(max_bytes + 1)`), and returns the raw bytes plus handle metadata.
+/// Opens `path` once without blocking on Unix FIFOs, rejects directories and special files,
+/// enforces `max_bytes` on both metadata and stream read (via `.take(max_bytes + 1)`),
+/// and returns the raw bytes plus handle metadata.
 pub(crate) fn read_file_bytes_capped(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, fs::Metadata), CappedReadError> {
-    let mut file = match retry_windows_sharing(|| fs::File::open(path)) {
-        Ok(f) => f,
+    let (mut file, meta) = match retry_windows_sharing(|| open_regular_file_nonblocking(path)) {
+        Ok(OpenRegularOutcome::File(f, m)) => (f, m),
+        Ok(OpenRegularOutcome::NotRegularFile) => {
+            if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                return Err(CappedReadError::IsDir);
+            }
+            return Err(CappedReadError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target path is not a regular file",
+            )));
+        }
         Err(err) => {
             if matches!(
                 err.kind(),
@@ -286,10 +357,6 @@ pub(crate) fn read_file_bytes_capped(
             return Err(CappedReadError::Io(err));
         }
     };
-    let meta = file.metadata().map_err(CappedReadError::Io)?;
-    if meta.is_dir() {
-        return Err(CappedReadError::IsDir);
-    }
     if meta.len() > max_bytes {
         return Err(CappedReadError::TooLarge {
             actual: meta.len(),

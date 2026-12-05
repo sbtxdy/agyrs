@@ -5,8 +5,10 @@
 
 #![allow(unsafe_code)]
 
+mod attr_list;
 mod console_break;
 mod file_locks;
+mod fs_native;
 mod handle;
 mod job;
 mod pipe_lock;
@@ -18,6 +20,7 @@ mod tcp;
 
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FileLockOwner, FileLocksInfo, query_file_locks};
+pub use fs_native::{WinFileIdentity, file_identity_and_links, replace_file_posix};
 pub use handle::{OwnedHandle, from_wide_slice, to_wide_null};
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
@@ -101,13 +104,59 @@ pub fn is_pid_alive(pid: u32) -> bool {
 
 /// Returns the process creation timestamp as Unix epoch milliseconds via `GetProcessTimes`.
 pub fn process_start_ms(pid: u32) -> Option<u64> {
+    let created_100ns = process_creation_time_100ns(pid)?;
+    ticks_100ns_to_unix_ms(created_100ns)
+}
+
+/// Returns the raw Windows FILETIME creation timestamp (100ns ticks since 1601-01-01) for `pid`.
+pub fn process_creation_time_100ns(pid: u32) -> Option<u64> {
     if pid == 0 {
         return None;
     }
-
     let handle = open_process_query(pid)?;
-    let created_100ns = process_creation_100ns(&handle)?;
-    ticks_100ns_to_unix_ms(created_100ns)
+    process_creation_100ns(&handle)
+}
+
+/// Returns the raw Windows FILETIME creation timestamp (100ns ticks) from an already-open process handle.
+pub fn process_handle_creation_time_100ns(handle: &OwnedHandle) -> Option<u64> {
+    process_creation_100ns(handle)
+}
+
+/// Checks whether the exact process instance identified by `(pid, expected_creation_100ns)` is still alive.
+///
+/// Guards against Windows PID reuse by comparing `GetProcessTimes` `CreationTime` before confirming
+/// liveness via `WaitForSingleObject(handle, 0) == WAIT_TIMEOUT` (or `GetExitCodeProcess == STILL_ACTIVE`
+/// when `SYNCHRONIZE` access is unavailable).
+pub fn is_same_process_alive(pid: u32, expected_creation_100ns: u64) -> bool {
+    if pid == 0 || expected_creation_100ns == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` with `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` is safe for any PID.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE,
+            pid,
+        )
+    };
+    // SAFETY: Ownership transfers exclusively to `OwnedHandle`.
+    if let Some(handle) = unsafe { OwnedHandle::from_raw(raw) } {
+        if process_creation_100ns(&handle) != Some(expected_creation_100ns) {
+            return false;
+        }
+        // SAFETY: `handle` has `SYNCHRONIZE` access and timeout is 0 (non-blocking poll).
+        return unsafe { WaitForSingleObject(handle.as_raw(), 0) } == WAIT_TIMEOUT;
+    }
+    let Some(handle) = open_process_query(pid) else {
+        return false;
+    };
+    if process_creation_100ns(&handle) != Some(expected_creation_100ns) {
+        return false;
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is a valid process handle opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    let ok = unsafe { GetExitCodeProcess(handle.as_raw(), &mut exit_code) };
+    ok != 0 && exit_code == STILL_ACTIVE_CODE
 }
 
 #[cfg(test)]
@@ -120,6 +169,8 @@ mod tests {
         assert!(active_code_page() > 0);
         assert!(!is_pid_alive(0));
         assert!(process_start_ms(0).is_none());
+        assert!(process_creation_time_100ns(0).is_none());
+        assert!(!is_same_process_alive(0, 1));
 
         let self_pid = std::process::id();
         assert!(is_pid_alive(self_pid));
@@ -129,5 +180,12 @@ mod tests {
             started > 1_577_836_800_000,
             "unexpected start_ms: {started}"
         );
+        let created_100ns =
+            process_creation_time_100ns(self_pid).expect("self creation_100ns should be Some");
+        assert!(is_same_process_alive(self_pid, created_100ns));
+        assert!(!is_same_process_alive(
+            self_pid,
+            created_100ns.saturating_add(1)
+        ));
     }
 }

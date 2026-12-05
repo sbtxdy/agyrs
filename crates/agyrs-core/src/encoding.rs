@@ -504,15 +504,85 @@ pub fn decode_text_buffer_with_gb_fallback(
     }
 }
 
+/// Result of opening a path without blocking on non-regular files (such as Unix FIFOs).
+pub enum OpenRegularOutcome {
+    File(std::fs::File, std::fs::Metadata),
+    NotRegularFile,
+}
+
+#[cfg(unix)]
+fn is_unix_enxio(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENXIO)
+}
+
+#[cfg(not(unix))]
+fn is_unix_enxio(_err: &std::io::Error) -> bool {
+    false
+}
+
+/// Opens `path` for reading without blocking on Unix FIFOs/named pipes (`O_NONBLOCK`) and
+/// verifies via `fstat` (`file.metadata()`) that the opened descriptor refers to a regular file.
+pub fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<OpenRegularOutcome> {
+    #[cfg(unix)]
+    let open_res = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let open_res = std::fs::File::open(path);
+
+    let file = match open_res {
+        Ok(file) => file,
+        Err(err) => {
+            let maybe_non_regular = matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory
+            ) || is_unix_enxio(&err);
+            if maybe_non_regular && std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+                return Ok(OpenRegularOutcome::NotRegularFile);
+            }
+            return Err(err);
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(OpenRegularOutcome::NotRegularFile);
+    }
+    Ok(OpenRegularOutcome::File(file, meta))
+}
+
 pub fn read_text_file(
     path: &Path,
     requested: RequestedEncoding,
     fatal_non_utf8: bool,
 ) -> Result<DecodedText, TextEncodingError> {
-    let buf = std::fs::read(path).map_err(|source| TextEncodingError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let (mut file, meta) = match open_regular_file_nonblocking(path) {
+        Ok(OpenRegularOutcome::File(file, meta)) => (file, meta),
+        Ok(OpenRegularOutcome::NotRegularFile) => {
+            return Err(TextEncodingError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path is not a regular file",
+                ),
+            });
+        }
+        Err(source) => {
+            return Err(TextEncodingError::Io {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    };
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+    file.read_to_end(&mut buf)
+        .map_err(|source| TextEncodingError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
     decode_text_vec(buf, &path.display().to_string(), requested, fatal_non_utf8)
 }
 
@@ -526,29 +596,16 @@ pub(crate) fn read_file_bytes_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> Result<BoundedBytesRead, TextEncodingError> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let (mut file, meta) = match open_regular_file_nonblocking(path) {
+        Ok(OpenRegularOutcome::File(file, meta)) => (file, meta),
+        Ok(OpenRegularOutcome::NotRegularFile) => return Ok(BoundedBytesRead::NotRegularFile),
         Err(source) => {
-            if matches!(
-                source.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory
-            ) && std::fs::metadata(path).is_ok_and(|m| !m.is_file())
-            {
-                return Ok(BoundedBytesRead::NotRegularFile);
-            }
             return Err(TextEncodingError::Io {
                 path: path.display().to_string(),
                 source,
             });
         }
     };
-    let meta = file.metadata().map_err(|source| TextEncodingError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    if !meta.is_file() {
-        return Ok(BoundedBytesRead::NotRegularFile);
-    }
     let len = meta.len();
     if len > max_bytes {
         return Ok(BoundedBytesRead::TooLarge(len));

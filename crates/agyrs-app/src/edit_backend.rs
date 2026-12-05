@@ -1,7 +1,10 @@
 //! Windows edit backend bridging `agyrs-edits` verification and lock diagnostics
 //! onto the unified `agyrs-shell` execution service and `agyrs-win32` Restart Manager.
 
-use agyrs_edits::{LockOwner, VerifyLogHandle, VerifyRequest, VerifyResult};
+use agyrs_edits::{
+    FileIdentity, LockOwner, PlatformFsBackend, VerifyLogHandle, VerifyRequest, VerifyResult,
+    register_platform_fs_backend,
+};
 use agyrs_mcp::edit_services::{EditServices, EditSessionBackend};
 use agyrs_shell::session::{
     BuildOutputCompactor, CompactCommandInput, ExecutionService, ExecutionServiceConfig,
@@ -73,6 +76,29 @@ impl BuildOutputCompactor for AgyrsVerifyCompactor {
     }
 }
 
+struct WindowsPlatformFs;
+
+impl PlatformFsBackend for WindowsPlatformFs {
+    fn atomic_replace(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        agyrs_win32::win32::replace_file_posix(src, dst)
+    }
+
+    fn file_identity(&self, path: &Path, follow_symlinks: bool) -> std::io::Result<FileIdentity> {
+        let id = agyrs_win32::win32::file_identity_and_links(path, follow_symlinks)?;
+        Ok(FileIdentity {
+            device_id: u64::from(id.volume_serial),
+            file_id: id.file_index,
+            n_links: id.n_links,
+        })
+    }
+}
+
+/// Installs native Win32 filesystem primitives (`FileRenameInfoEx` + `GetFileInformationByHandle`)
+/// into `agyrs-edits` so code-engine crates stay decoupled from Windows FFI.
+pub fn install_windows_platform_fs() {
+    register_platform_fs_backend(WindowsPlatformFs);
+}
+
 pub fn windows_output_compactor() -> Arc<dyn BuildOutputCompactor> {
     Arc::new(AgyrsVerifyCompactor)
 }
@@ -82,6 +108,7 @@ pub fn windows_edit_services(
     can_execute: bool,
     can_read_log: bool,
 ) -> EditServices {
+    install_windows_platform_fs();
     EditServices::with_backend(
         Arc::new(WindowsEditBackend { execution }),
         can_execute,
@@ -93,6 +120,7 @@ pub fn lazy_windows_edit_services(
     can_execute: bool,
     can_read_log: bool,
 ) -> (EditServices, LazyExecutionSlot) {
+    install_windows_platform_fs();
     let execution = Arc::new(OnceLock::new());
     let services = EditServices::with_backend(
         Arc::new(LazyWindowsEditBackend {
@@ -303,6 +331,31 @@ mod tests {
         );
         assert!(summary.contains("> 3 |     missing_fn();"), "{summary}");
         assert!(!summary.contains("Compiling dep-50"), "{summary}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_platform_fs_hook_reports_hardlink_identity() {
+        super::install_windows_platform_fs();
+        let dir = std::env::temp_dir().join(format!("agyrs-app-fs-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "hello").expect("write a");
+        std::fs::hard_link(&a, &b).expect("hardlink");
+
+        let id_a = agyrs_edits::query_file_identity(&a, true)
+            .expect("query a")
+            .expect("win32 identity");
+        let id_b = agyrs_edits::query_file_identity(&b, true)
+            .expect("query b")
+            .expect("win32 identity");
+        assert_eq!(id_a.device_id, id_b.device_id);
+        assert_eq!(id_a.file_id, id_b.file_id);
+        assert_eq!(id_a.n_links, 2);
+        assert_eq!(id_b.n_links, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

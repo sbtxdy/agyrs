@@ -24,15 +24,37 @@ pub(crate) fn commit_mutex() -> &'static Mutex<()> {
     COMMIT_MUTEX.get_or_init(|| Mutex::new(()))
 }
 
+const MAX_BACKUP_FILENAME_BYTES: usize = 200;
+
+/// Computes the `.{stem}.agy-bak-` filename prefix while bounding total length below
+/// OS `NAME_MAX` (255 bytes) so long filenames never fail with `ENAMETOOLONG`.
+pub(super) fn backup_name_prefix(target_name: &str) -> String {
+    // Reserve headroom for `.` + `.agy-bak-` + PID + `-` + seq (~44 bytes).
+    const MAX_STEM_BYTES: usize = MAX_BACKUP_FILENAME_BYTES - 44;
+    if target_name.len() <= MAX_STEM_BYTES {
+        return format!(".{target_name}.agy-bak-");
+    }
+    let mut end = MAX_STEM_BYTES;
+    while end > 0 && !target_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(".{}.agy-bak-", &target_name[..end])
+}
+
 pub(super) fn make_sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or(std::borrow::Cow::Borrowed("file"));
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".{name}.{tag}-{pid}-{seq}"))
+    if tag == "agy-bak" {
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or(std::borrow::Cow::Borrowed("file"));
+        let prefix = backup_name_prefix(&name);
+        return dir.join(format!("{prefix}{pid}-{seq}"));
+    }
+    // Keep staging and rollback-hop filenames compact so long target filenames never hit ENAMETOOLONG.
+    dir.join(format!(".{tag}-{pid}-{seq}.tmp"))
 }
 
 #[derive(Default)]

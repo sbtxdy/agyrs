@@ -43,7 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use crate::commit::fs_ops::{
-    ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, set_process_read_only_dirs, set_process_writable_dirs,
+    ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, FileIdentity, PlatformFsBackend, query_file_identity,
+    register_platform_fs_backend, set_process_read_only_dirs, set_process_writable_dirs,
 };
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
