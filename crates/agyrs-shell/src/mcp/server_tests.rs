@@ -410,7 +410,6 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
     .await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn end_to_end_exec_batch_and_jobs() {
     run_in_memory_session(
@@ -503,7 +502,6 @@ async fn end_to_end_exec_batch_and_jobs() {
     .await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn notifications_cancelled_triggers_foreground_handoff() {
     run_in_memory_session(
@@ -623,7 +621,6 @@ async fn tool_filter_subsets_tools_list_overrides_eager_and_blocks_hidden_calls(
     .await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn reverse_roots_list_invalidation_and_progress_heartbeat() {
     let dir_a = canonical_temp_dir("gbm-mcp-root-a");
@@ -768,7 +765,6 @@ async fn reverse_roots_list_invalidation_and_progress_heartbeat() {
     let _ = std::fs::remove_dir_all(&dir_b);
 }
 
-#[cfg(windows)]
 async fn exec_answering_roots(
     client: &mut TestClient,
     req_id: u64,
@@ -813,7 +809,6 @@ fn canonical_temp_dir(prefix: &str) -> PathBuf {
     PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn roots_list_changed_capability_controls_workspace_cache_ttl() {
     let dir_a = canonical_temp_dir("gbm-mcp-ttl-a");
@@ -946,7 +941,6 @@ async fn roots_list_changed_capability_controls_workspace_cache_ttl() {
     let _ = std::fs::remove_dir_all(&dir_b);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn resources_expose_embedded_skill_and_bounded_session_logs_with_strict_error_codes() {
     use crate::exec::Runtime;
@@ -1382,7 +1376,6 @@ async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
     .await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn modern_2026_enforces_require_cwd_and_never_emits_roots_list_across_stateless_and_relative_cwd()
  {
@@ -1661,7 +1654,6 @@ async fn modern_2026_enforces_require_cwd_and_never_emits_roots_list_across_stat
     let _ = std::fs::remove_dir_all(&dir_exp);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn job_wait_verify_compact_compacts_exited_job_and_skips_running_job_via_mcp() {
     use crate::session::CompactCommandInput;

@@ -550,7 +550,6 @@ pub fn directory_key(path: &str, runtime: Runtime) -> String {
 pub(crate) mod test_support {
     use crate::jobs::registry::{AuditTarget, JobRegistry, RegistryLimits};
 
-    #[cfg(windows)]
     use std::path::PathBuf;
 
     pub(crate) fn test_registry() -> JobRegistry {
@@ -560,12 +559,10 @@ pub(crate) mod test_support {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn system_exe(name: &str) -> PathBuf {
         crate::env::system_tool(&[name])
     }
 
-    #[cfg(windows)]
     pub(crate) fn spawn_test_handle(
         executable: PathBuf,
         args: Vec<String>,

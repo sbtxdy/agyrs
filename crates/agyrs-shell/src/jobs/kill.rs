@@ -305,7 +305,6 @@ pub async fn stop_jobs(req: &StopJobsRequest, registry: &JobRegistry) -> Value {
 }
 
 #[cfg(test)]
-#[cfg(windows)]
 mod tests {
     use super::*;
     use crate::exec::Runtime;

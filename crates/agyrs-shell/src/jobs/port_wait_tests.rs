@@ -6,7 +6,6 @@ use crate::win32::{SpawnSpec, spawn_process};
 
 use crate::jobs::service::test_support::system_exe;
 
-#[cfg(windows)]
 fn register_spawned(reg: &JobRegistry, spec: SpawnSpec, runtime: Runtime) -> Arc<JobRecord> {
     let spawned = spawn_process(&spec).expect("spawn should succeed");
     let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
@@ -41,7 +40,6 @@ fn register_spawned(reg: &JobRegistry, spec: SpawnSpec, runtime: Runtime) -> Arc
     .unwrap()
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
     let foreign_listener =
@@ -95,7 +93,6 @@ async fn ignores_foreign_listener_and_times_out_with_owner_diagnostics() {
     drop(foreign_listener);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn short_wait_ms_completes_first_probe_for_foreign_owner_diagnostics() {
     let foreign_listener =
@@ -166,7 +163,6 @@ async fn short_wait_ms_completes_first_probe_for_foreign_owner_diagnostics() {
     drop(foreign_listener);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn detects_owned_tcp_listener_inside_command_job() {
     // Reserve a free ephemeral port, release it immediately, then let a child PowerShell
@@ -239,7 +235,6 @@ async fn detects_owned_tcp_listener_inside_command_job() {
     reg.kill_all_jobs().await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn port_wait_aborts_immediately_on_abort_on_text() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -294,7 +289,6 @@ async fn port_wait_aborts_immediately_on_abort_on_text() {
     reg.kill_all_jobs().await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_listener() {
     // Skip cleanly if this host cannot bind IPv6 loopback or lacks Windows PowerShell.
@@ -441,7 +435,6 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
     reg.kill_all_jobs().await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn exited_branch_drains_large_buffered_output_to_catch_trailing_abort_on_text() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -527,7 +520,6 @@ async fn exited_branch_drains_large_buffered_output_to_catch_trailing_abort_on_t
     reg.kill_all_jobs().await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn first_done_abort_timeout_race_preserves_search_resume_and_allows_resumed_abort() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

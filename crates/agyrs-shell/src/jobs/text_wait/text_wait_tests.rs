@@ -811,7 +811,6 @@ async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() 
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn abort_on_text_aborts_live_job_wait() {
     use crate::exec::Runtime;

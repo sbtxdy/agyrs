@@ -10,7 +10,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-#[cfg(windows)]
 use tokio_util::sync::CancellationToken;
 
 /// Platform/session backend injected by host crates (such as `agyrs-app` on Windows)
@@ -20,7 +19,7 @@ pub trait EditSessionBackend: Send + Sync {
         &'a self,
         req: agyrs_edits::VerifyRequest<'a>,
         standalone: bool,
-        #[cfg(windows)] cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = agyrs_edits::VerifyResult> + Send + 'a>>;
 
     fn lock_owners<'a>(
@@ -32,7 +31,6 @@ pub trait EditSessionBackend: Send + Sync {
 #[derive(Clone)]
 struct BoundBackend {
     backend: Arc<dyn EditSessionBackend>,
-    #[cfg(windows)]
     cancel: CancellationToken,
 }
 
@@ -50,12 +48,7 @@ impl agyrs_edits::VerifyRunner for BoundBackend {
         &'a self,
         req: agyrs_edits::VerifyRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = agyrs_edits::VerifyResult> + Send + 'a>> {
-        self.backend.run_verify(
-            req,
-            false,
-            #[cfg(windows)]
-            self.cancel.clone(),
-        )
+        self.backend.run_verify(req, false, self.cancel.clone())
     }
 }
 
@@ -85,7 +78,6 @@ impl EditServices {
         Self {
             backend: Some(BoundBackend {
                 backend,
-                #[cfg(windows)]
                 cancel: CancellationToken::new(),
             }),
             command_execution_allowed: can_execute,
@@ -175,7 +167,6 @@ impl EditServices {
                                 retain_log: false,
                             },
                             true,
-                            #[cfg(windows)]
                             bound.cancel.clone(),
                         )
                         .await

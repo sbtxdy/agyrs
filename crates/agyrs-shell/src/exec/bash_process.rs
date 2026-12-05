@@ -200,24 +200,22 @@ mod tests {
             false,
         )
         .unwrap();
-        if cfg!(windows) {
-            assert!(
-                backslashes.temp_script.is_none(),
-                "short non-login double-backslash command should avoid temp script"
-            );
-            assert_eq!(backslashes.spec.args[0], "-c");
-            assert_eq!(backslashes.spec.args[1], "--");
-            assert!(backslashes.spec.args[2].contains("builtin eval"));
-            assert!(backslashes.spec.args[2].contains(COMMAND_SOURCE_ENV));
-            assert!(
-                backslashes
-                    .spec
-                    .env
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case(COMMAND_SOURCE_ENV)
-                        && v == r"printf '%s' '\\server\share'")
-            );
-        }
+        assert!(
+            backslashes.temp_script.is_none(),
+            "short non-login double-backslash command should avoid temp script"
+        );
+        assert_eq!(backslashes.spec.args[0], "-c");
+        assert_eq!(backslashes.spec.args[1], "--");
+        assert!(backslashes.spec.args[2].contains("builtin eval"));
+        assert!(backslashes.spec.args[2].contains(COMMAND_SOURCE_ENV));
+        assert!(
+            backslashes
+                .spec
+                .env
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(COMMAND_SOURCE_ENV)
+                    && v == r"printf '%s' '\\server\share'")
+        );
 
         // Login mode or BASH_ENV with consecutive backslashes keeps `-p` loader isolation
         let login_backslashes = prepare_bash_spawn(
@@ -230,24 +228,22 @@ mod tests {
             false,
         )
         .unwrap();
-        if cfg!(windows) {
-            let script = login_backslashes
-                .temp_script
-                .expect("login double-backslash command needs temp script");
-            assert!(script.exists());
-            assert_eq!(login_backslashes.spec.args[0], "-p");
-            assert!(login_backslashes.spec.args[2].contains(r#"exec "$BASH" -lc -- "${1%.}""#));
-            let content = std::fs::read_to_string(&script).unwrap();
-            assert_eq!(content, r"printf '%s' '\\server\share'.");
-            assert!(
-                login_backslashes
-                    .spec
-                    .env
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case(COMMAND_SCRIPT_ENV))
-            );
-            let _ = std::fs::remove_file(&script);
-        }
+        let script = login_backslashes
+            .temp_script
+            .expect("login double-backslash command needs temp script");
+        assert!(script.exists());
+        assert_eq!(login_backslashes.spec.args[0], "-p");
+        assert!(login_backslashes.spec.args[2].contains(r#"exec "$BASH" -lc -- "${1%.}""#));
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert_eq!(content, r"printf '%s' '\\server\share'.");
+        assert!(
+            login_backslashes
+                .spec
+                .env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(COMMAND_SCRIPT_ENV))
+        );
+        let _ = std::fs::remove_file(&script);
 
         let mut env_with_bash_env = clean_env.clone();
         env_with_bash_env.push(("BASH_ENV".to_string(), r"C:\tmp\env.sh".to_string()));
@@ -261,14 +257,12 @@ mod tests {
             false,
         )
         .unwrap();
-        if cfg!(windows) {
-            let script = bash_env_prep
-                .temp_script
-                .expect("BASH_ENV double-backslash command needs temp script");
-            assert_eq!(bash_env_prep.spec.args[0], "-p");
-            assert!(bash_env_prep.spec.args[2].contains(r#"exec "$BASH" -c -- "${1%.}""#));
-            let _ = std::fs::remove_file(&script);
-        }
+        let script = bash_env_prep
+            .temp_script
+            .expect("BASH_ENV double-backslash command needs temp script");
+        assert_eq!(bash_env_prep.spec.args[0], "-p");
+        assert!(bash_env_prep.spec.args[2].contains(r#"exec "$BASH" -c -- "${1%.}""#));
+        let _ = std::fs::remove_file(&script);
 
         // Over MAX_ENV_COMMAND_BYTES without login/BASH_ENV uses single-bash temp script `builtin eval`
         let over_env = format!("echo {}", "b".repeat(MAX_ENV_COMMAND_BYTES + 64));

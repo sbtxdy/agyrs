@@ -205,7 +205,6 @@ pub fn list_job_summaries(
 }
 
 #[cfg(test)]
-#[cfg(windows)]
 mod tests {
     use super::*;
     use crate::jobs::registry::{JobMode, JobRegistration, RetainedLogRegistration};

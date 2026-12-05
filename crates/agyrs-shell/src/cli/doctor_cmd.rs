@@ -329,9 +329,7 @@ fn build_doctor_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
     use std::fs::{self, OpenOptions};
-    #[cfg(windows)]
     use uuid::Uuid;
 
     #[test]
@@ -384,7 +382,6 @@ mod tests {
         assert_eq!(wsl_json["ok"], false);
         assert_eq!(wsl_json["error_code"], "CANCELLED");
 
-        #[cfg(windows)]
         {
             // Live TCP listener check through `port-listeners` core (JSON + text + excluded ranges).
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -483,7 +480,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn doctor_port_with_cwd_runs_host_and_port_while_port_alone_short_circuits() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

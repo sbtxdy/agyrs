@@ -269,7 +269,7 @@ fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     }
 }
 
-/// Best-effort cleanup of unlocked `agyrs*.exe.old.*` hot-swap leftovers alongside `current_exe`.
+/// Best-effort cleanup of unlocked `agyrs.exe.old.*` hot-swap leftovers alongside `current_exe`.
 fn cleanup_stale_old_binaries() {
     let Ok(exe) = std::env::current_exe() else {
         return;

@@ -1,4 +1,4 @@
-//! Windows registry reader for system (`HKLM`) and user (`HKCU`) `Path` values.
+//! Windows registry reader for system (`HKLM`) / user (`HKCU`) `Path` values and `LongPathsEnabled`.
 
 use std::ptr;
 

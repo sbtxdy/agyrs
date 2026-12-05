@@ -46,12 +46,10 @@ impl WslScopeControl {
     }
 }
 
-#[cfg(windows)]
 fn system_exe(name: &str) -> PathBuf {
     crate::env::system_tool(&[name])
 }
 
-#[cfg(windows)]
 async fn resolve_mock_guard_command(
     py_script: &str,
     ps_script: &str,
@@ -86,7 +84,6 @@ async fn resolve_mock_guard_command(
     None
 }
 
-#[cfg(windows)]
 struct MockGuard {
     control: Arc<WslScopeControl>,
     pid: u32,
@@ -94,7 +91,6 @@ struct MockGuard {
     stderr: Arc<Mutex<Vec<u8>>>,
 }
 
-#[cfg(windows)]
 impl MockGuard {
     fn stderr_text(&self) -> String {
         let bytes = self.stderr.lock();
@@ -102,7 +98,6 @@ impl MockGuard {
     }
 }
 
-#[cfg(windows)]
 fn spawn_monitored_mock_guard(
     executable: PathBuf,
     args: Vec<String>,
@@ -191,7 +186,6 @@ fn spawn_monitored_mock_guard(
     }
 }
 
-#[cfg(windows)]
 async fn wait_for_condition(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -218,7 +212,6 @@ async fn drain_wsl_guards_is_noop_when_session_has_no_guards() {
     drain_wsl_guards(999_999_991).await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn guard_clean_exit_zero_after_finished_marks_confirmed_stopped() {
     let py_script = "import sys; sys.stdout.buffer.write(b'ready\\n'); sys.stdout.buffer.flush(); \
@@ -256,7 +249,6 @@ async fn guard_clean_exit_zero_after_finished_marks_confirmed_stopped() {
     assert_eq!(guard.control.has_live_wsl_members(), Some(false));
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn guard_retained_signal_reports_live_members_and_never_confirms_stopped() {
     let py_script = concat!(
@@ -305,7 +297,6 @@ async fn guard_retained_signal_reports_live_members_and_never_confirms_stopped()
     assert_eq!(guard.control.has_live_wsl_members(), None);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn guard_retained_then_natural_exit_zero_marks_confirmed_stopped() {
     // Simulate a short-lived background descendant: guard emits `retained\n`, waits briefly
@@ -357,7 +348,6 @@ async fn guard_retained_then_natural_exit_zero_marks_confirmed_stopped() {
     assert_eq!(guard.control.has_live_wsl_members(), Some(false));
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn guard_nonzero_exit_remains_unconfirmed_with_unknown_members() {
     let py_script = "import sys; sys.stdout.buffer.write(b'ready\\n'); sys.stdout.buffer.flush(); \
@@ -382,7 +372,6 @@ async fn guard_nonzero_exit_remains_unconfirmed_with_unknown_members() {
     assert_eq!(guard.control.has_live_wsl_members(), None);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn stop_wsl_scope_force_terminates_hung_guard_ignoring_stdin_eof() {
     // `ping.exe` ignores stdin EOF for ~29s, forcing `stop_wsl_scope_with_exit` to escalate to

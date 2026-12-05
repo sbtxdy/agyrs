@@ -1,4 +1,3 @@
-#![cfg(windows)]
 //! Lightweight public MCP contract guard locking external tool names, eager metadata,
 //! `--tools`/`--eager-tools` filtering, strict inline JSON schemas
 //! (no `$ref`/`$defs`/`outputSchema`, `additionalProperties: false`, no JSON Schema `format`

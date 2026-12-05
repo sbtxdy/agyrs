@@ -15,7 +15,7 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 agyrs-core.workspace = true
 agyrs-edits.workspace = true
 agyrs-mcp = { path = "../agyrs-mcp" }

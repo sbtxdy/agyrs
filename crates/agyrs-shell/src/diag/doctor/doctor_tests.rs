@@ -159,7 +159,6 @@ fn formats_registry_path_warning_for_zero_small_and_overflow_lists() {
     assert!(!five.contains(r"C:\E"));
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn diagnoses_real_host_bash_which_and_invalid_cwd() {
     let report = diagnose_host(
@@ -220,7 +219,6 @@ async fn diagnoses_real_host_bash_which_and_invalid_cwd() {
     assert!(bad_cwd.hint.is_some());
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn diagnose_host_degrades_gracefully_without_git_bash() {
     let cwd_path = std::env::temp_dir();

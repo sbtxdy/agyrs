@@ -283,7 +283,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn real_pwsh_which_probe_matrix_covers_application_cmdlet_alias_wildcard_and_missing() {
         let cancel = CancellationToken::new();

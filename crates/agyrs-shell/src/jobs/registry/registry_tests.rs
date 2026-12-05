@@ -5,7 +5,6 @@ use crate::output::{ChannelConfig, StreamEncoding};
 use crate::win32::{SpawnSpec, spawn_process};
 use std::fs;
 
-#[cfg(windows)]
 fn spawn_cmd_handle(cmd_line: &str, spill_dir: Option<PathBuf>) -> Arc<ProcessHandle> {
     spawn_test_handle(
         system_exe("cmd.exe"),
@@ -15,7 +14,6 @@ fn spawn_cmd_handle(cmd_line: &str, spill_dir: Option<PathBuf>) -> Arc<ProcessHa
     )
 }
 
-#[cfg(windows)]
 fn spawn_ping_handle(seconds: u32) -> Arc<ProcessHandle> {
     spawn_test_handle(
         system_exe("ping.exe"),
@@ -40,7 +38,6 @@ fn test_limits(max_retained_jobs: usize, max_spill: u64) -> RegistryLimits {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff() {
     let reg = JobRegistry::with_limits(test_limits(8, MAX_RETAINED_SPILL_BYTES));
@@ -138,7 +135,6 @@ async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff
     assert_eq!(reg.running_pids().len(), 0);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn evicts_oldest_retained_jobs_logs_and_enforces_spill_budget() {
     let spill_dir = std::env::temp_dir().join(format!("gitbash-reg-evict-{}", Uuid::new_v4()));
@@ -226,7 +222,6 @@ async fn evicts_oldest_retained_jobs_logs_and_enforces_spill_budget() {
     let _ = fs::remove_dir_all(&spill_dir);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn retains_evicted_control_when_windows_job_descendants_outlive_shell() {
     let reg = JobRegistry::with_limits(test_limits(1, MAX_RETAINED_SPILL_BYTES));
@@ -299,7 +294,6 @@ async fn retains_evicted_control_when_windows_job_descendants_outlive_shell() {
     assert!(!orphan_job.handle.has_live_descendants());
 }
 
-#[cfg(windows)]
 fn spawn_mock_wsl_handle(
     cmd_line: &str,
     confirmed_stopped: bool,
@@ -351,7 +345,6 @@ fn spawn_mock_wsl_handle(
     (handle, wsl, guard_ended_tx)
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn naturally_exited_wsl_jobs_do_not_leak_evicted_controls_or_exhaust_quota() {
     // Small quota: max_retained_jobs = 2, max_active_processes = 3.

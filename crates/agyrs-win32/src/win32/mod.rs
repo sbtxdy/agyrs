@@ -112,11 +112,6 @@ pub fn process_creation_time_100ns(pid: u32) -> Option<u64> {
     process_creation_100ns(&handle)
 }
 
-/// Returns the raw Windows FILETIME creation timestamp (100ns ticks) from an already-open process handle.
-pub fn process_handle_creation_time_100ns(handle: &OwnedHandle) -> Option<u64> {
-    process_creation_100ns(handle)
-}
-
 /// Checks whether the exact process instance identified by `(pid, expected_creation_100ns)` is still alive.
 ///
 /// Guards against Windows PID reuse by comparing `GetProcessTimes` `CreationTime` before confirming

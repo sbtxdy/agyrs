@@ -130,7 +130,6 @@ pub fn write_command_script_in_dir(
 #[derive(Debug)]
 struct CachedReadHandle {
     file: Arc<File>,
-    #[cfg(windows)]
     creation_time: u64,
 }
 
@@ -291,15 +290,12 @@ impl SpillSink {
     }
 
     fn open_spill_file(&self, path: &Path) -> Result<(File, Metadata), String> {
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
         let mut opts = OpenOptions::new();
         opts.read(true);
-        #[cfg(windows)]
-        {
-            const FILE_SHARE_READ: u32 = 0x0000_0001;
-            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-            const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-            opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-        }
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
         let file = opts.open(path).map_err(|e| format_read_error(path, &e))?;
         let meta = file.metadata().map_err(|e| format_read_error(path, &e))?;
         Ok((file, meta))
@@ -317,7 +313,6 @@ impl SpillSink {
         self.flush();
         let path = self.require_path()?.to_path_buf();
 
-        #[cfg(windows)]
         if let Some(ref cached) = self.cached_reader {
             if let Ok(meta) = fs::metadata(&path)
                 && meta.creation_time() == cached.creation_time
@@ -335,13 +330,10 @@ impl SpillSink {
         let (file, meta) = self.open_spill_file(&path)?;
         let len = meta.len();
         let shared = Arc::new(file);
-        #[cfg(windows)]
-        {
-            self.cached_reader = Some(CachedReadHandle {
-                file: Arc::clone(&shared),
-                creation_time: meta.creation_time(),
-            });
-        }
+        self.cached_reader = Some(CachedReadHandle {
+            file: Arc::clone(&shared),
+            creation_time: meta.creation_time(),
+        });
         Ok(SpillReader {
             path,
             file: shared,
@@ -356,7 +348,6 @@ impl SpillSink {
         match fs::metadata(&path) {
             Ok(meta) => Ok(meta.len()),
             Err(first_err) => {
-                #[cfg(windows)]
                 if self.cached_reader.take().is_some() {
                     return fs::metadata(&path)
                         .map(|m| m.len())

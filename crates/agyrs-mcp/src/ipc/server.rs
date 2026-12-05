@@ -1,4 +1,4 @@
-//! Local IPC listener (Windows Named Pipe / Unix Domain Socket) attached to a resident `McpServer` or `UnifiedSession` via `CodeTools`.
+//! Local IPC listener (Windows Named Pipe) attached to a resident `McpServer` or `UnifiedSession` via `CodeTools`.
 
 use super::{
     FrameReadError, IPC_PROTOCOL_VERSION, IPC_SERVER_READ_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS,
@@ -6,7 +6,9 @@ use super::{
     generate_session_token, is_forwardable_tool, now_unix_ms, read_bounded_ndjson_line_buf,
     resolve_ipc_runtime_dir, write_discovery_file_atomic, write_ndjson_value,
 };
-use crate::protocol::{CodeTools, IpcDispatchRejection, McpServer, ToolCallOverrides};
+#[cfg(test)]
+use crate::protocol::McpServer;
+use crate::protocol::{CodeTools, IpcDispatchRejection, ToolCallOverrides};
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
 use parking_lot::Mutex;
@@ -15,10 +17,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
+use tokio_util::sync::CancellationToken;
 
 const MAX_IPC_CALL_MAX_BYTES: usize = 1_048_576;
 const MAX_IPC_CALL_TIMEOUT_SECS: u64 = 600;
@@ -43,7 +46,7 @@ pub struct IpcServerHandle {
     server: Arc<CodeTools>,
     roots_sync: Arc<SessionRootsSync>,
     sem: Arc<Semaphore>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_token: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
 
@@ -72,9 +75,7 @@ impl IpcServerHandle {
     pub async fn shutdown(mut self) {
         self.server.attach_ipc_roots_sync(None);
         self.roots_sync.mark_closed();
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.shutdown_token.cancel();
         if let Some(task) = self.task.take() {
             let _ = timeout(Duration::from_secs(2), task).await;
         }
@@ -97,9 +98,7 @@ impl Drop for IpcServerHandle {
     fn drop(&mut self) {
         self.server.attach_ipc_roots_sync(None);
         self.roots_sync.mark_closed();
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.shutdown_token.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -252,7 +251,7 @@ struct AcceptLoopContext {
     roots_rx: watch::Receiver<Vec<PathBuf>>,
     active_roots_rx: watch::Receiver<Vec<PathBuf>>,
     roots_sync: Arc<SessionRootsSync>,
-    shutdown_rx: oneshot::Receiver<()>,
+    shutdown_token: CancellationToken,
 }
 
 fn unsafe_workspace_reason(dir: &Path, plugin_root: Option<&Path>) -> Option<String> {
@@ -323,13 +322,9 @@ fn format_safe_roots(roots: &[PathBuf], plugin_root: Option<&Path>) -> Vec<Strin
 }
 
 fn push_unique_root(out: &mut Vec<String>, candidate: String) {
-    let exists = out.iter().any(|existing| {
-        if cfg!(any(windows, target_os = "macos")) {
-            existing.eq_ignore_ascii_case(&candidate)
-        } else {
-            existing == &candidate
-        }
-    });
+    let exists = out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&candidate));
     if !exists {
         out.push(candidate);
     }
@@ -371,23 +366,8 @@ fn merge_discovery_roots(
     merged
 }
 
-/// Starts the opt-in local IPC listener backed by `server` using default runtime discovery dir.
-pub async fn start_ipc_server(
-    server: Arc<McpServer>,
-    plugin_root: Option<&Path>,
-) -> std::io::Result<IpcServerHandle> {
-    start_ipc_server_with_options(
-        server,
-        IpcServerOptions {
-            runtime_dir: None,
-            initial_roots: None,
-            plugin_root: plugin_root.map(Path::to_path_buf),
-        },
-    )
-    .await
-}
-
-/// Starts the local IPC listener with explicit options (used by production and integration tests).
+/// Starts the local IPC listener with explicit options (used by unit/integration tests).
+#[cfg(test)]
 pub async fn start_ipc_server_with_options(
     server: Arc<McpServer>,
     options: IpcServerOptions,
@@ -492,7 +472,7 @@ pub async fn start_ipc_server_for_tools(
         sync_for_hook.sync_active_and_tracked_roots(active, tracked);
     })));
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let shutdown_token = CancellationToken::new();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
     let ctx = AcceptLoopContext {
         roots_rx,
@@ -501,7 +481,7 @@ pub async fn start_ipc_server_for_tools(
         server: Arc::clone(&server),
         token: Arc::from(token.as_str()),
         sem: Arc::clone(&sem),
-        shutdown_rx,
+        shutdown_token: shutdown_token.clone(),
     };
 
     let source = IpcAcceptSource {
@@ -520,7 +500,7 @@ pub async fn start_ipc_server_for_tools(
         server,
         roots_sync,
         sem,
-        shutdown_tx: Some(shutdown_tx),
+        shutdown_token,
         task: Some(task),
     })
 }
@@ -541,6 +521,7 @@ fn spawn_connection_handler<S>(
     roots_rx: watch::Receiver<Vec<PathBuf>>,
     token: Arc<str>,
     sem: Arc<Semaphore>,
+    shutdown_token: CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -548,7 +529,7 @@ fn spawn_connection_handler<S>(
         Ok(permit) => {
             tokio::spawn(async move {
                 let _permit = permit;
-                handle_ipc_connection(stream, server, roots_rx, token).await;
+                handle_ipc_connection(stream, server, roots_rx, token, shutdown_token).await;
             });
         }
         Err(_) => {
@@ -576,6 +557,7 @@ impl IpcAcceptSource {
         roots_rx: &watch::Receiver<Vec<PathBuf>>,
         token: &Arc<str>,
         sem: &Arc<Semaphore>,
+        shutdown_token: &CancellationToken,
     ) -> bool {
         use tokio::net::windows::named_pipe::ServerOptions;
         let Some(pipe) = self.current_pipe.as_mut() else {
@@ -600,6 +582,7 @@ impl IpcAcceptSource {
                 roots_rx.clone(),
                 Arc::clone(token),
                 Arc::clone(sem),
+                shutdown_token.clone(),
             );
         }
         keep_going
@@ -613,7 +596,7 @@ async fn run_accept_loop(mut source: IpcAcceptSource, mut ctx: AcceptLoopContext
 
     loop {
         tokio::select! {
-            _ = &mut ctx.shutdown_rx => break,
+            () = ctx.shutdown_token.cancelled() => break,
             changed = ctx.roots_rx.changed(), if roots_open => {
                 if changed.is_ok() {
                     update_server_discovery_roots(&mut ctx);
@@ -628,7 +611,7 @@ async fn run_accept_loop(mut source: IpcAcceptSource, mut ctx: AcceptLoopContext
                     active_roots_open = false;
                 }
             }
-            keep_going = source.accept_one(&ctx.server, &conn_roots_rx, &ctx.token, &ctx.sem) => {
+            keep_going = source.accept_one(&ctx.server, &conn_roots_rx, &ctx.token, &ctx.sem, &ctx.shutdown_token) => {
                 if !keep_going {
                     break;
                 }
@@ -704,12 +687,24 @@ async fn read_frame_with_timeout<R: tokio::io::AsyncBufRead + Unpin>(
         .map_err(|_| protocol_error("IPC frame is not valid JSON"))
 }
 
+async fn read_frame_or_shutdown<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    shutdown: &CancellationToken,
+) -> Result<Option<Value>, Value> {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(None),
+        res = read_frame_with_timeout(reader) => res,
+    }
+}
+
 async fn dispatch_call_frame(
     obj: &Map<String, Value>,
     server: &CodeTools,
     roots_rx: &watch::Receiver<Vec<PathBuf>>,
     authenticated: bool,
     expected_token: &str,
+    cancel: CancellationToken,
 ) -> Value {
     if !authenticated && let Err(err_val) = validate_version_and_token(obj, expected_token) {
         return err_val;
@@ -758,8 +753,7 @@ async fn dispatch_call_frame(
                 call_timeout_secs: timeout_secs,
                 entered_at: Some(std::time::Instant::now()),
                 client_workspace_roots,
-                #[cfg(windows)]
-                cancel: None,
+                cancel: Some(cancel),
             },
         )
         .await
@@ -810,6 +804,45 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
     }
 }
 
+async fn run_dispatch_with_cancel<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    obj: &Map<String, Value>,
+    server: &CodeTools,
+    roots_rx: &watch::Receiver<Vec<PathBuf>>,
+    authenticated: bool,
+    expected_token: &str,
+    shutdown: &CancellationToken,
+) -> Value {
+    let cancel = shutdown.child_token();
+    let dispatch = dispatch_call_frame(
+        obj,
+        server,
+        roots_rx,
+        authenticated,
+        expected_token,
+        cancel.clone(),
+    );
+    tokio::pin!(dispatch);
+
+    let mut probe = [0u8; 1];
+    let mut watch_disconnect = true;
+    loop {
+        tokio::select! {
+            biased;
+            resp = &mut dispatch => return resp,
+            read_res = reader.read(&mut probe), if watch_disconnect => {
+                match read_res {
+                    Ok(0) | Err(_) => {
+                        cancel.cancel();
+                        watch_disconnect = false;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+}
+
 /// Handles a single IPC client connection.
 /// Supports both:
 /// 1. Two-phase handshake (`{"v":1,"op":"hello","token":...,"tool":...}` -> ack -> `{"v":1,"op":"call",...}`),
@@ -822,13 +855,14 @@ pub(crate) async fn handle_ipc_connection<S>(
     server: Arc<CodeTools>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
     token: Arc<str>,
+    shutdown: CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    let first_val = match read_frame_with_timeout(&mut reader).await {
+    let first_val = match read_frame_or_shutdown(&mut reader, &shutdown).await {
         Ok(Some(v)) => v,
         Ok(None) => return,
         Err(err_val) => {
@@ -880,7 +914,7 @@ pub(crate) async fn handle_ipc_connection<S>(
             return;
         }
 
-        let call_val = match read_frame_with_timeout(&mut reader).await {
+        let call_val = match read_frame_or_shutdown(&mut reader, &shutdown).await {
             Ok(Some(v)) => v,
             Ok(None) => return,
             Err(err_val) => {
@@ -893,12 +927,30 @@ pub(crate) async fn handle_ipc_connection<S>(
                 .await;
             return;
         };
-        let resp = dispatch_call_frame(call_obj, &server, &roots_rx, true, &token).await;
+        let resp = run_dispatch_with_cancel(
+            &mut reader,
+            call_obj,
+            &server,
+            &roots_rx,
+            true,
+            &token,
+            &shutdown,
+        )
+        .await;
         let _ = write_ndjson_value(&mut write_half, &resp).await;
         return;
     }
 
-    let resp = dispatch_call_frame(first_obj, &server, &roots_rx, false, &token).await;
+    let resp = run_dispatch_with_cancel(
+        &mut reader,
+        first_obj,
+        &server,
+        &roots_rx,
+        false,
+        &token,
+        &shutdown,
+    )
+    .await;
     let _ = write_ndjson_value(&mut write_half, &resp).await;
 }
 
@@ -1021,5 +1073,195 @@ mod tests {
 
         handle.shutdown().await;
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ipc_client_disconnect_cancels_in_flight_tool_call() {
+        use crate::protocol::RegisteredTool;
+        use agyrs_core::ToolOutput;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::Notify;
+
+        let make_cancellable_tools = || {
+            let started = Arc::new(Notify::new());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let started_c = Arc::clone(&started);
+            let cancelled_c = Arc::clone(&cancelled);
+            let tool = RegisteredTool {
+                name: "batch_search".to_string(),
+                definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
+                handler: Arc::new(move |args, _root, overrides| {
+                    let started = Arc::clone(&started_c);
+                    let cancelled = Arc::clone(&cancelled_c);
+                    Box::pin(async move {
+                        let token = overrides
+                            .cancel
+                            .expect("IPC dispatch must provide CancellationToken");
+                        started.notify_one();
+                        if args.get("finish_quickly") == Some(&json!(true)) {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            if token.is_cancelled() {
+                                cancelled.store(true, Ordering::Release);
+                                return ToolOutput::err("spurious-cancel");
+                            }
+                            return ToolOutput::ok("completed-ok");
+                        }
+                        tokio::select! {
+                            () = token.cancelled() => {
+                                cancelled.store(true, Ordering::Release);
+                                ToolOutput::err("cancelled")
+                            }
+                            () = tokio::time::sleep(Duration::from_secs(30)) => {
+                                ToolOutput::ok("timed-out-waiting-for-cancel")
+                            }
+                        }
+                    })
+                }),
+            };
+            (
+                Arc::new(CodeTools::new(vec![tool], true)),
+                started,
+                cancelled,
+            )
+        };
+
+        let token: Arc<str> = Arc::from("0123456789abcdef0123456789abcdef");
+
+        // 1. Client dropping the connection mid-call cancels the in-flight tool immediately.
+        let (tools, started, cancelled) = make_cancellable_tools();
+        let (_roots_tx, roots_rx) = watch::channel(Vec::new());
+        let (mut client, host) = tokio::io::duplex(4096);
+        let handler_task = tokio::spawn(handle_ipc_connection(
+            host,
+            tools,
+            roots_rx,
+            Arc::clone(&token),
+            CancellationToken::new(),
+        ));
+        write_ndjson_value(
+            &mut client,
+            &json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "token": token.as_ref(),
+                "tool": "batch_search",
+                "arguments": {}
+            }),
+        )
+        .await
+        .expect("write direct call frame");
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("in-flight tool started");
+        drop(client);
+        timeout(Duration::from_secs(2), handler_task)
+            .await
+            .expect("handler must exit promptly after client disconnect")
+            .expect("handler join");
+        assert!(
+            cancelled.load(Ordering::Acquire),
+            "dropping IPC client must cancel in-flight tool call"
+        );
+
+        // 2. Live client sending extra bytes without disconnecting does NOT spuriously cancel.
+        let (tools_ok, started_ok, cancelled_ok) = make_cancellable_tools();
+        let (_roots_tx_ok, roots_rx_ok) = watch::channel(Vec::new());
+        let (mut client_ok, host_ok) = tokio::io::duplex(4096);
+        let handler_ok = tokio::spawn(handle_ipc_connection(
+            host_ok,
+            tools_ok,
+            roots_rx_ok,
+            Arc::clone(&token),
+            CancellationToken::new(),
+        ));
+        write_ndjson_value(
+            &mut client_ok,
+            &json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "token": token.as_ref(),
+                "tool": "batch_search",
+                "arguments": { "finish_quickly": true }
+            }),
+        )
+        .await
+        .expect("write normal call frame");
+        timeout(Duration::from_secs(2), started_ok.notified())
+            .await
+            .expect("normal tool started");
+        client_ok
+            .write_all(b"\n")
+            .await
+            .expect("write trailing newline");
+        client_ok.flush().await.expect("flush trailing newline");
+        let mut ok_reader = BufReader::new(client_ok);
+        let ok_line = timeout(
+            Duration::from_secs(2),
+            read_bounded_ndjson_line_buf(&mut ok_reader, 4096),
+        )
+        .await
+        .expect("normal reply timeout")
+        .expect("read normal reply")
+        .expect("normal reply line");
+        let ok_val: Value = serde_json::from_str(&ok_line).expect("normal reply json");
+        assert_eq!(ok_val["ok"], json!(true));
+        assert_eq!(ok_val["is_error"], json!(false));
+        assert_eq!(ok_val["text"], json!("completed-ok"));
+        timeout(Duration::from_secs(2), handler_ok)
+            .await
+            .expect("normal handler exited")
+            .expect("normal handler join");
+        assert!(
+            !cancelled_ok.load(Ordering::Acquire),
+            "live client with unread/extra bytes must not trigger false cancellation"
+        );
+
+        // 3. Server shutdown token also cancels an in-flight tool call while client stays open.
+        let (tools2, started2, cancelled2) = make_cancellable_tools();
+        let (_roots_tx2, roots_rx2) = watch::channel(Vec::new());
+        let shutdown = CancellationToken::new();
+        let (mut client2, host2) = tokio::io::duplex(4096);
+        let handler_task2 = tokio::spawn(handle_ipc_connection(
+            host2,
+            tools2,
+            roots_rx2,
+            Arc::clone(&token),
+            shutdown.clone(),
+        ));
+        write_ndjson_value(
+            &mut client2,
+            &json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "token": token.as_ref(),
+                "tool": "batch_search",
+                "arguments": {}
+            }),
+        )
+        .await
+        .expect("write second call frame");
+        timeout(Duration::from_secs(2), started2.notified())
+            .await
+            .expect("second in-flight tool started");
+        shutdown.cancel();
+        let mut reply_reader = BufReader::new(client2);
+        let reply = timeout(
+            Duration::from_secs(2),
+            read_bounded_ndjson_line_buf(&mut reply_reader, 4096),
+        )
+        .await
+        .expect("reply prompt after shutdown cancel")
+        .expect("read reply")
+        .expect("reply line");
+        let reply_val: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(reply_val["ok"], json!(true));
+        assert_eq!(reply_val["is_error"], json!(true));
+        assert_eq!(reply_val["text"], json!("cancelled"));
+        timeout(Duration::from_secs(2), handler_task2)
+            .await
+            .expect("second handler exited promptly")
+            .expect("second handler join");
+        assert!(
+            cancelled2.load(Ordering::Acquire),
+            "server shutdown must cancel in-flight IPC tool call"
+        );
     }
 }

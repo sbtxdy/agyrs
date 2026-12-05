@@ -12,7 +12,6 @@ pub mod client;
 pub mod server;
 
 pub use client::try_forward_tool;
-pub use server::start_ipc_server;
 
 use agyrs_core::paths::{
     canonicalize_best_effort, is_windows_unc_path, normalize_lexical, normalize_msys_path,
@@ -561,14 +560,7 @@ mod tests {
         let stale_rec = SessionDiscoveryRecord {
             version: IPC_PROTOCOL_VERSION,
             pid: 99_999_999,
-            endpoint: if cfg!(windows) {
-                r"\\.\pipe\agyrs-ipc-dead-99999999-ffffffff".to_string()
-            } else {
-                ipc_dir
-                    .join("dead-99999999.sock")
-                    .to_string_lossy()
-                    .into_owned()
-            },
+            endpoint: r"\\.\pipe\agyrs-ipc-dead-99999999-ffffffff".to_string(),
             token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: 1,
@@ -605,6 +597,7 @@ mod tests {
             policy_host,
             server.subscribe_roots(),
             token,
+            tokio_util::sync::CancellationToken::new(),
         ));
         let (read, mut write) = tokio::io::split(legacy);
         let mut read = BufReader::new(read);
@@ -644,6 +637,7 @@ mod tests {
                 srv_for_auth.code_tools(),
                 srv_for_auth.subscribe_roots(),
                 tok_for_auth,
+                tokio_util::sync::CancellationToken::new(),
             )
             .await;
         });
@@ -703,26 +697,23 @@ mod tests {
 
         // Spin up a peer that accepts a connection and never replies.
         let endpoint = {
-            #[cfg(windows)]
-            {
-                use tokio::net::windows::named_pipe::ServerOptions;
-                let pipe = format!(
-                    r"\\.\pipe\agyrs-ipc-stall-{}-{}",
-                    std::process::id(),
-                    now_unix_ms()
-                );
-                let srv = ServerOptions::new()
-                    .first_pipe_instance(true)
-                    .reject_remote_clients(true)
-                    .create(&pipe)
-                    .expect("create stall pipe");
-                tokio::spawn(async move {
-                    if srv.connect().await.is_ok() {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    }
-                });
-                pipe
-            }
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let pipe = format!(
+                r"\\.\pipe\agyrs-ipc-stall-{}-{}",
+                std::process::id(),
+                now_unix_ms()
+            );
+            let srv = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&pipe)
+                .expect("create stall pipe");
+            tokio::spawn(async move {
+                if srv.connect().await.is_ok() {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                }
+            });
+            pipe
         };
 
         let rec = SessionDiscoveryRecord {
@@ -829,36 +820,33 @@ mod tests {
         let drop_dir = base.join("drop-rt");
         fs::create_dir_all(&drop_dir).expect("mkdir drop_dir");
         let drop_ep = {
-            #[cfg(windows)]
-            {
-                use tokio::net::windows::named_pipe::ServerOptions;
-                let pipe = format!(
-                    r"\\.\pipe\agyrs-ipc-drop-{}-{}",
-                    std::process::id(),
-                    now_unix_ms()
-                );
-                let srv = ServerOptions::new()
-                    .first_pipe_instance(true)
-                    .reject_remote_clients(true)
-                    .create(&pipe)
-                    .expect("create drop pipe");
-                tokio::spawn(async move {
-                    if srv.connect().await.is_ok() {
-                        let (r, mut w) = tokio::io::split(srv);
-                        let mut br = BufReader::new(r);
-                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
-                        let _ = write_ndjson_value(&mut w, &json!({"v": 1, "ok": true})).await;
-                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
-                        // Return explicit `fallback: false` protocol error.
-                        let _ = write_ndjson_value(
-                            &mut w,
-                            &json!({"v": 1, "ok": false, "fallback": false, "error": "strict protocol reject"}),
-                        )
-                        .await;
-                    }
-                });
-                pipe
-            }
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let pipe = format!(
+                r"\\.\pipe\agyrs-ipc-drop-{}-{}",
+                std::process::id(),
+                now_unix_ms()
+            );
+            let srv = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&pipe)
+                .expect("create drop pipe");
+            tokio::spawn(async move {
+                if srv.connect().await.is_ok() {
+                    let (r, mut w) = tokio::io::split(srv);
+                    let mut br = BufReader::new(r);
+                    let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
+                    let _ = write_ndjson_value(&mut w, &json!({"v": 1, "ok": true})).await;
+                    let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
+                    // Return explicit `fallback: false` protocol error.
+                    let _ = write_ndjson_value(
+                        &mut w,
+                        &json!({"v": 1, "ok": false, "fallback": false, "error": "strict protocol reject"}),
+                    )
+                    .await;
+                }
+            });
+            pipe
         };
         let drop_rec = SessionDiscoveryRecord {
             version: IPC_PROTOCOL_VERSION,
@@ -1341,6 +1329,7 @@ mod tests {
                     srv.code_tools(),
                     srv.subscribe_roots(),
                     tok,
+                    tokio_util::sync::CancellationToken::new(),
                 ));
                 write_ndjson_value(&mut client, &frame)
                     .await

@@ -21,6 +21,7 @@ pub use crate::output::log_lines_fast::{LineSelectParams, LineSelectResult, comp
 use crate::output::sanitize::{
     BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
 };
+use crate::output::terminal_line::{has_terminal_cursor_control, render_terminal_line_streaming};
 use crate::output::window_read::ansi_state_at_with_fallback;
 use crate::shared::limits::{MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
@@ -125,19 +126,32 @@ impl<'a> LineScanCtx<'a> {
         }
         let (mut st, mut an, mut used_ansi) = (false, AnsiState::default(), false);
         if self.selection.params.strip_ansi {
-            if self.first_ansi_offset.is_some_and(|off| l_end > off) {
+            let has_ansi_prefix = self.first_ansi_offset.is_some_and(|off| l_end > off);
+            if has_ansi_prefix {
                 if self.ansi_offset != Some(l_start) {
                     self.ansi_state = ansi_state_at_with_fallback(self.channel, l_start, fallback);
                 }
                 (an, st) = (self.ansi_state, true);
-                if !self.ansi_state.is_normal() || has_ansi_introducer(decoded.as_ref()) {
-                    strip_ansi_into(
-                        decoded.as_ref(),
-                        &mut self.ansi_state,
-                        &mut self.ansi_scratch,
-                    );
-                    used_ansi = true;
-                }
+            }
+            if has_terminal_cursor_control(decoded.as_ref())
+                && !decoded.contains('\0')
+                && detect_binary_decoded_text(decoded.as_ref()).is_none()
+            {
+                st = true;
+                let rendered =
+                    render_terminal_line_streaming(decoded.as_ref(), &mut self.ansi_state);
+                self.ansi_scratch.clear();
+                self.ansi_scratch.push_str(rendered.as_ref());
+                used_ansi = true;
+            } else if has_ansi_prefix
+                && (!self.ansi_state.is_normal() || has_ansi_introducer(decoded.as_ref()))
+            {
+                strip_ansi_into(
+                    decoded.as_ref(),
+                    &mut self.ansi_state,
+                    &mut self.ansi_scratch,
+                );
+                used_ansi = true;
             }
             self.ansi_offset = Some(l_end);
         }
@@ -178,6 +192,9 @@ impl<'a> LineScanCtx<'a> {
         match self.selection.encoding {
             StreamEncoding::Auto => {
                 let block_str = std::str::from_utf8(complete).ok()?;
+                if self.selection.params.strip_ansi && has_terminal_cursor_control(block_str) {
+                    return None;
+                }
                 if ansi_free {
                     let prefilter = pf.pick_for_bytes(complete)?;
                     return self.scan_utf8_block(complete, None, block_base, re, prefilter);
@@ -199,6 +216,11 @@ impl<'a> LineScanCtx<'a> {
                     return None;
                 }
                 decode_gb18030_into(complete, &mut self.gb_block_decoded);
+                if self.selection.params.strip_ansi
+                    && has_terminal_cursor_control(&self.gb_block_decoded)
+                {
+                    return None;
+                }
                 let search_text = if ansi_free {
                     self.gb_block_decoded.as_str()
                 } else {

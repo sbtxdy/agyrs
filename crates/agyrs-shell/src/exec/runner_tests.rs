@@ -17,7 +17,6 @@ impl Heartbeat for CountingHeartbeat {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn launch_reports_enoent_and_invalidates_missing_executable() {
     let missing_exe =
@@ -48,7 +47,6 @@ async fn launch_reports_enoent_and_invalidates_missing_executable() {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tree_kill() {
     let cancel = CancellationToken::new();
@@ -208,7 +206,6 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes() {
     let cancel = CancellationToken::new();
@@ -302,7 +299,6 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
     assert!(raw_out.contains("RAW:raw-bytes-payload"), "out={raw_out:?}");
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately() {
     let cancel_probe = CancellationToken::new();
@@ -409,7 +405,6 @@ async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
     let cancel = CancellationToken::new();

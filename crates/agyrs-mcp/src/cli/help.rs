@@ -2,22 +2,26 @@
 
 pub fn root_help_text() -> String {
     format!(
-        "agyrs (Rust dual-shell core) {}\n\
+        "agyrs {} — Windows unified MCP, code tools and terminal\n\
          \n\
          Usage:\n\
-           agyrs [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server\n\
-           agyrs mcp [--tools ...] [--read-only] [--workspace DIR] [--ipc]  Start MCP stdio server explicitly\n\
+           agyrs [--profile all|code|shell] [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--eager-tools CSV|none] [--read-only] [--workspace DIR] [--ipc] [--hot-reload]  Start unified MCP stdio server\n\
+           agyrs mcp [--profile all|code|shell] [--tools ...] [--eager-tools CSV|none] [--read-only] [--workspace DIR] [--ipc] [--hot-reload]  Start unified MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
-           agyrs checkpoint [OPTIONS] <ACTION>                    Inspect or undo session edits\n\
-           agyrs affected-tests [--base REF] [PATHS...]            Suggest narrowly scoped tests\n\
-           agyrs read [OPTIONS] <SLICES...>                        Read files, lines or symbols with edit revs\n\
+           agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
+           agyrs affected-tests [--base REF] [PATHS...]             Suggest narrowly scoped tests\n\
+           agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
+           agyrs exec [OPTIONS] [--] <COMMAND...>                   Execute command in Git Bash / pwsh / python / wsl\n\
+           agyrs doctor | wsl-doctor | port-listeners | file-locks  Read-only Windows host diagnostics (--json)\n\
+           agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
+           agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\
            agyrs schema [TOOL] [--pretty]                           Print single-source MCP tool JSON schemas\n\
            agyrs --build-info                                       Print compile-time build provenance JSON\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
@@ -33,19 +37,22 @@ pub fn root_help_text() -> String {
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     match subcmd {
         "mcp" => Some(
-            "Usage: agyrs mcp [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--read-only] [--workspace DIR] [--ipc]\n\
+            "Usage: agyrs mcp [--profile all|code|shell] [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]\n\
              \n\
-             Runs the resident MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
+             Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
              Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
              Equivalent to invoking `agyrs` with no subcommand.\n\
              \n\
              Options:\n\
+               --profile <MODE>         Tool surface profile: all (default) | code | shell\n\
                --tools <CSV>            Comma-separated subset of MCP tools to expose\n\
+               --eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)\n\
                --read-only              Expose only read-only tools (annotations.readOnlyHint == true)\n\
                --read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
                --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)\n\
                --workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)\n\
                --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
+               --hot-reload             Run a thin stdio supervisor supporting zero-disconnect worker hot-reloads\n\
                -h, --help               Show this help",
         ),
         "session-start" => Some(

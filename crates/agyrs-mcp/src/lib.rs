@@ -1,4 +1,4 @@
-//! Cross-platform code-engine entrypoint for `agyrs` (MCP stdio server, CLI subcommands, and `session-start` / `hook-post-tool` hooks).
+//! Code-engine library and hook/metadata entrypoints for `agyrs` (`--version`, `--build-info`, `session-start`, and `hook-post-tool`).
 
 pub mod cli;
 #[cfg(test)]
@@ -8,17 +8,16 @@ pub mod ipc;
 pub mod protocol;
 pub mod tools;
 
-use crate::cli::{
-    CliOutcome, is_cli_subcommand, root_help_text, run_cli_subcommand, run_schema_cli, split_flag,
-    subcommand_help_text, try_run_cli_subcommand_sync,
-};
+use crate::cli::{CliOutcome, subcommand_help_text};
+#[cfg(test)]
 use crate::protocol::{McpServer, serve_stdio};
 #[cfg(test)]
-use crate::tools::register_tools_with_mode;
-use crate::tools::{TOOL_SPECS, register_tools_with_services};
+use crate::tools::{TOOL_SPECS, register_tools_with_mode};
+#[cfg(test)]
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
@@ -26,6 +25,7 @@ use tokio::time::{Duration, timeout};
 const SESSION_START_STDIN_CAP: usize = 256 * 1024;
 const HOOK_POST_TOOL_STDIN_CAP: usize = 8 * 1024 * 1024;
 
+#[cfg(test)]
 fn parse_tool_filter(raw: &str) -> Result<HashSet<String>, String> {
     let mut set = HashSet::new();
     for part in raw.split(',') {
@@ -428,252 +428,67 @@ pub fn build_mcp_runtime() -> tokio::runtime::Runtime {
 }
 
 pub fn run_code_entry(args: Vec<String>) -> ! {
-    if let Some(first) = args.first().map(String::as_str) {
-        match first {
-            "-h" | "--help" => {
-                emit_cli_outcome_sync(CliOutcome::ok(root_help_text()));
-            }
-            "-V" | "--version" => {
-                emit_cli_outcome_sync(CliOutcome::ok(format!(
-                    "agyrs {}",
-                    env!("CARGO_PKG_VERSION")
-                )));
-            }
-            "--build-info" => {
-                let git_dirty: serde_json::Value = match env!("AGYRS_BUILD_GIT_DIRTY") {
-                    "true" => serde_json::Value::Bool(true),
-                    "false" => serde_json::Value::Bool(false),
-                    _ => serde_json::Value::Null,
-                };
-                let payload = serde_json::json!({
-                    "name": "agyrs",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "git_sha": env!("AGYRS_BUILD_GIT_SHA"),
-                    "git_dirty": git_dirty,
-                    "profile": env!("AGYRS_BUILD_PROFILE"),
-                    "target": env!("AGYRS_BUILD_TARGET"),
-                });
-                emit_cli_outcome_sync(CliOutcome::ok(payload.to_string()));
-            }
-            "schema" => {
-                emit_cli_outcome_sync(run_schema_cli(&args[1..]));
-            }
-            "hook-post-tool" => {
-                let rt = build_cli_runtime();
-                rt.block_on(async {
-                    let input =
-                        read_hook_stdin(Duration::from_millis(500), HOOK_POST_TOOL_STDIN_CAP).await;
-                    if let Some((cwd, path)) = resolve_hook_post_tool_target(&input) {
-                        ipc::client::notify_external_write(&cwd, &path).await;
-                    }
-                });
-                emit_cli_outcome_sync(CliOutcome::ok("{}"));
-            }
-            "session-start" => {
-                if args.get(1).is_some_and(|a| a == "-h" || a == "--help") {
-                    emit_cli_outcome_sync(CliOutcome::ok(
-                        subcommand_help_text("session-start").unwrap_or(""),
-                    ));
-                }
-                let rt = build_cli_runtime();
-                rt.block_on(async {
-                    let raw_stdin =
-                        read_hook_stdin(Duration::from_millis(1500), SESSION_START_STDIN_CAP).await;
-                    let out = agyrs_snapshot::run_session_start_from_stdin(&raw_stdin).await;
-                    let mut stdout = tokio::io::stdout();
-                    let _ = stdout.write_all(out.as_bytes()).await;
-                    let _ = stdout.write_all(b"\n").await;
-                    let _ = stdout.flush().await;
-                });
-                // Exit immediately after flushing stdout so an unclosed host stdin pipe cannot stall
-                // Tokio's Runtime::drop waiting on its internal blocking stdin reader thread.
-                std::process::exit(0);
-            }
-            sub if is_cli_subcommand(sub) => {
-                if let Some(outcome) = try_run_cli_subcommand_sync(sub, &args[1..]) {
-                    emit_cli_outcome_sync(outcome);
-                }
-                let rt = build_cli_runtime();
-                let outcome = rt.block_on(run_cli_subcommand(sub, &args[1..], None));
-                emit_cli_outcome_sync(outcome);
-            }
-            "mcp" => {}
-            other if !other.starts_with('-') => {
-                emit_cli_outcome_sync(CliOutcome::usage_err(format!(
-                    "Error: unknown subcommand '{other}'. Run `agyrs --help` for usage."
-                )));
-            }
-            _ => {}
-        }
-    }
-
-    let mcp_args: &[String] = if args.first().map(String::as_str) == Some("mcp") {
-        &args[1..]
-    } else {
-        &args[..]
-    };
-
-    let mut tool_filter: Option<HashSet<String>> = None;
-    let mut read_only = false;
-    let mut read_only_dirs: Vec<PathBuf> = Vec::new();
-    let mut writable_dirs: Vec<PathBuf> = Vec::new();
-    let mut workspace_dir: Option<PathBuf> = std::env::var_os("AGYRS_WORKSPACE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let mut enable_ipc = crate::ipc::env_flag_enabled(crate::ipc::ENV_SESSION_IPC);
-    let mut i = 0;
-    while i < mcp_args.len() {
-        let (flag, inline_val) = split_flag(&mcp_args[i]);
-        match flag {
-            "-h" | "--help" => {
-                emit_cli_outcome_sync(CliOutcome::ok(subcommand_help_text("mcp").unwrap_or("")));
-            }
-            "--ipc" => {
-                if inline_val.is_some() {
-                    emit_cli_outcome_sync(CliOutcome::usage_err(
-                        "Error: --ipc does not take a value. Run `agyrs mcp --help`.",
-                    ));
-                }
-                enable_ipc = true;
-            }
-            "--read-only" => {
-                if inline_val.is_some() {
-                    emit_cli_outcome_sync(CliOutcome::usage_err(
-                        "Error: --read-only does not take a value. Run `agyrs mcp --help`.",
-                    ));
-                }
-                read_only = true;
-            }
-            "--read-only-dir" | "--writable-dir" | "--workspace" | "--tools" => {
-                let val = match inline_val {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        match mcp_args.get(i) {
-                            Some(v) => v.as_str(),
-                            None => {
-                                let expect = if flag == "--tools" {
-                                    "a comma-separated list"
-                                } else {
-                                    "a directory path"
-                                };
-                                emit_cli_outcome_sync(CliOutcome::usage_err(format!(
-                                    "Error: {flag} requires {expect}"
-                                )));
-                            }
-                        }
-                    }
-                };
-                if flag == "--tools" {
-                    match parse_tool_filter(val) {
-                        Ok(set) => tool_filter = Some(set),
-                        Err(e) => {
-                            emit_cli_outcome_sync(CliOutcome::usage_err(format!("Error: {e}")));
-                        }
-                    }
-                } else {
-                    let trimmed = val.trim();
-                    if trimmed.is_empty() {
-                        emit_cli_outcome_sync(CliOutcome::usage_err(format!(
-                            "Error: {flag} requires a non-empty directory path"
-                        )));
-                    }
-                    match flag {
-                        "--read-only-dir" => read_only_dirs.push(PathBuf::from(trimmed)),
-                        "--writable-dir" => writable_dirs.push(PathBuf::from(trimmed)),
-                        _ => workspace_dir = Some(PathBuf::from(trimmed)),
-                    }
-                }
-            }
-            other => {
-                emit_cli_outcome_sync(CliOutcome::usage_err(format!(
-                    "Error: unknown option '{other}'. Run `agyrs --help` for usage."
-                )));
-            }
-        }
-        i += 1;
-    }
-
-    let has_any_enabled_tool = TOOL_SPECS.iter().any(|spec| {
-        (!read_only || spec.read_only) && tool_filter.as_ref().is_none_or(|s| s.contains(spec.name))
-    });
-    if !has_any_enabled_tool {
-        emit_cli_outcome_sync(CliOutcome::usage_err(
-            "Error: --read-only left no enabled tools after filtering --tools.",
-        ));
-    }
-
-    let startup_cwd = agyrs_core::paths::canonicalize_best_effort(
-        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    );
-    let workspace_dir = workspace_dir.map(|ws| {
-        let resolved = agyrs_core::paths::resolve_path(&ws.to_string_lossy(), &startup_cwd);
-        let canonical = agyrs_core::paths::canonicalize_best_effort(&resolved);
-        if !canonical.is_dir() {
-            emit_cli_outcome_sync(CliOutcome::usage_err(format!(
-                "Error: --workspace path is not an existing directory: {}",
-                ws.display()
+    match args.first().map(String::as_str) {
+        Some("-V" | "--version") => {
+            emit_cli_outcome_sync(CliOutcome::ok(format!(
+                "agyrs {}",
+                env!("CARGO_PKG_VERSION")
             )));
         }
-        canonical
-    });
-    let ro_anchor = workspace_dir.as_deref().unwrap_or(&startup_cwd);
-    if let Err(err) = agyrs_edits::set_process_writable_dirs(ro_anchor, &writable_dirs) {
-        emit_cli_outcome_sync(CliOutcome::usage_err(err));
-    }
-    if !read_only_dirs.is_empty() {
-        let normalized_ro: Vec<PathBuf> = read_only_dirs
-            .into_iter()
-            .map(|dir| {
-                let resolved = agyrs_core::paths::resolve_path(&dir.to_string_lossy(), ro_anchor);
-                let canonical = agyrs_core::paths::canonicalize_best_effort(&resolved);
-                if !canonical.is_dir() {
-                    emit_cli_outcome_sync(CliOutcome::usage_err(format!(
-                        "Error: --read-only-dir path is not an existing directory: {}",
-                        resolved.display()
-                    )));
-                }
-                canonical
-            })
-            .collect();
-        agyrs_edits::set_process_read_only_dirs(normalized_ro);
-    }
-
-    let rt = build_mcp_runtime();
-    rt.block_on(async {
-        let plugin_root = detect_plugin_root_from_exe();
-        let services = edit_services::EditServices::default();
-        let registered = register_tools_with_services(
-            tool_filter.as_ref(),
-            read_only,
-            plugin_root.clone(),
-            services,
-        );
-        let server = Arc::new(
-            McpServer::new(registered)
-                .with_workspace_root_sync(true)
-                .with_default_root(workspace_dir),
-        );
-        let ipc_handle = if enable_ipc {
-            match crate::ipc::start_ipc_server(Arc::clone(&server), plugin_root.as_deref()).await {
-                Ok(handle) => Some(handle),
-                Err(err) => {
-                    eprintln!("Warning: failed to start agyrs session IPC listener: {err}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        serve_stdio(server, tokio::io::stdin(), tokio::io::stdout()).await;
-        if let Some(handle) = ipc_handle {
-            handle.shutdown().await;
+        Some("--build-info") => {
+            let git_dirty: serde_json::Value = match env!("AGYRS_BUILD_GIT_DIRTY") {
+                "true" => serde_json::Value::Bool(true),
+                "false" => serde_json::Value::Bool(false),
+                _ => serde_json::Value::Null,
+            };
+            let payload = serde_json::json!({
+                "name": "agyrs",
+                "version": env!("CARGO_PKG_VERSION"),
+                "git_sha": env!("AGYRS_BUILD_GIT_SHA"),
+                "git_dirty": git_dirty,
+                "profile": env!("AGYRS_BUILD_PROFILE"),
+                "target": env!("AGYRS_BUILD_TARGET"),
+            });
+            emit_cli_outcome_sync(CliOutcome::ok(payload.to_string()));
         }
-        agyrs_edits::close_checkpoint_session();
-    });
-    // All in-flight requests and stdout frames are already flushed; exit immediately so an
-    // orphaned grandchild process from a prior `verify` call cannot stall Tokio Runtime::drop.
-    std::process::exit(0);
+        Some("hook-post-tool") => {
+            let rt = build_cli_runtime();
+            rt.block_on(async {
+                let input =
+                    read_hook_stdin(Duration::from_millis(500), HOOK_POST_TOOL_STDIN_CAP).await;
+                if let Some((cwd, path)) = resolve_hook_post_tool_target(&input) {
+                    ipc::client::notify_external_write(&cwd, &path).await;
+                }
+            });
+            emit_cli_outcome_sync(CliOutcome::ok("{}"));
+        }
+        Some("session-start") => {
+            if args.get(1).is_some_and(|a| a == "-h" || a == "--help") {
+                emit_cli_outcome_sync(CliOutcome::ok(
+                    subcommand_help_text("session-start").unwrap_or(""),
+                ));
+            }
+            let rt = build_cli_runtime();
+            rt.block_on(async {
+                let raw_stdin =
+                    read_hook_stdin(Duration::from_millis(1500), SESSION_START_STDIN_CAP).await;
+                let out = agyrs_snapshot::run_session_start_from_stdin(&raw_stdin).await;
+                let mut stdout = tokio::io::stdout();
+                let _ = stdout.write_all(out.as_bytes()).await;
+                let _ = stdout.write_all(b"\n").await;
+                let _ = stdout.flush().await;
+            });
+            // Exit immediately after flushing stdout so an unclosed host stdin pipe cannot stall
+            // Tokio's Runtime::drop waiting on its internal blocking stdin reader thread.
+            std::process::exit(0);
+        }
+        other => {
+            let label = other.unwrap_or("<empty>");
+            emit_cli_outcome_sync(CliOutcome::usage_err(format!(
+                "Error: unsupported code-entry invocation '{label}'. Run `agyrs --help` for usage."
+            )));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -469,7 +469,6 @@ mod buffered_abort_tests {
     use crate::output::StreamEncoding;
     use crate::win32::{SpawnSpec, spawn_process};
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn listening_port_drains_buffered_abort_on_text_deterministically() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

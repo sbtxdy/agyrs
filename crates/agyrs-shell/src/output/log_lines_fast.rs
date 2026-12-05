@@ -4,79 +4,24 @@
 use crate::output::ansi::{
     AnsiState, VisibleText, has_ansi_introducer, visible_line_with_byte_map,
 };
+pub use crate::output::compact::{LineSelectParams, LineSelectResult, compile_log_pattern};
 use crate::output::encoding::{
     StreamEncoding, bytes_through_text_with_fallback, decode_bytes_with_fallback,
     starts_with_utf8_bom, starts_with_utf16_bom,
 };
 use crate::output::line_scan::{RawReader, index_at_byte, newline_backward};
-use crate::shared::limits::{MAX_PATTERN_LENGTH, MAX_REGEX_LINE};
+use crate::output::sanitize::detect_binary_decoded_text;
+use crate::output::terminal_line::{
+    clip_head_utf8_end, clip_tail_utf8_start, has_terminal_cursor_control,
+    render_terminal_line_streaming,
+};
+use crate::shared::limits::MAX_REGEX_LINE;
 use encoding_rs::Encoding;
 use regex::{Regex, RegexBuilder};
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub(crate) const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
 const OVERLONG_STEP_BYTES: usize = MAX_REGEX_LINE / 2;
-
-/// Parameters controlling line selection and filtering over an `OutputChannel`.
-#[derive(Debug, Clone)]
-pub struct LineSelectParams {
-    pub filter_regex: Option<Regex>,
-    pub tail_lines: Option<usize>,
-    pub tail_bytes: Option<usize>,
-    pub context_lines: usize,
-    pub max_matches: usize,
-    pub offset: Option<u64>,
-    pub strip_ansi: bool,
-}
-
-impl Default for LineSelectParams {
-    fn default() -> Self {
-        Self {
-            filter_regex: None,
-            tail_lines: None,
-            tail_bytes: None,
-            context_lines: 0,
-            max_matches: 100,
-            offset: None,
-            strip_ansi: true,
-        }
-    }
-}
-
-/// Output and pagination cursors returned by `select_log_lines`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LineSelectResult {
-    pub text: String,
-    pub offset: u64,
-    pub next_offset: u64,
-    pub match_count: usize,
-    pub selection_truncated: bool,
-    pub long_lines_skipped: usize,
-    pub clipped_line_start: Option<u64>,
-    pub spill_error: Option<String>,
-}
-
-/// Validate and compile a log filter regular expression (linear-time Rust `regex`).
-pub fn compile_log_pattern(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
-    let utf16_len = pattern.encode_utf16().count();
-    if pattern.is_empty() || utf16_len > MAX_PATTERN_LENGTH {
-        return Err(format!(
-            "log regex must be a string of 1 to {MAX_PATTERN_LENGTH} characters."
-        ));
-    }
-    let validated = RegexBuilder::new(pattern)
-        .case_insensitive(case_insensitive)
-        .build()
-        .map_err(|e| format!("log regex: {e}"))?;
-    if case_insensitive {
-        let wrapped = format!("(?i:{pattern})");
-        if let Ok(re) = RegexBuilder::new(&wrapped).build() {
-            return Ok(re);
-        }
-    }
-    Ok(validated)
-}
 
 pub(crate) fn find_tail_lines_start(
     reader: &mut RawReader<'_>,
@@ -134,6 +79,7 @@ pub(crate) struct DecodedLine {
     raw: Vec<u8>,
     pub raw_line: String,
     pub visible: VisibleText,
+    cursor_rendered: bool,
     pub start: u64,
     pub end: u64,
     pub from: usize,
@@ -168,13 +114,27 @@ impl DecodedLine {
         } else {
             decode_bytes_with_fallback(raw_slice, encoding, start == 0, fallback)
         };
-        let visible =
-            if strip_ansi_line && (!ansi_before.is_normal() || has_ansi_introducer(&raw_line)) {
-                let mut st = ansi_before;
-                visible_line_with_byte_map(&raw_line, &mut st)
-            } else {
-                VisibleText::identity(&raw_line)
-            };
+        let (visible, cursor_rendered) = if strip_ansi_line
+            && has_terminal_cursor_control(&raw_line)
+            && !raw_line.contains('\0')
+            && detect_binary_decoded_text(&raw_line).is_none()
+        {
+            let mut st = ansi_before;
+            let text = render_terminal_line_streaming(&raw_line, &mut st).into_owned();
+            (
+                VisibleText {
+                    text,
+                    spans: Vec::new(),
+                    source_len: raw_line.len(),
+                },
+                true,
+            )
+        } else if strip_ansi_line && (!ansi_before.is_normal() || has_ansi_introducer(&raw_line)) {
+            let mut st = ansi_before;
+            (visible_line_with_byte_map(&raw_line, &mut st), false)
+        } else {
+            (VisibleText::identity(&raw_line), false)
+        };
         let signature = if start == 0 && wide && starts_with_utf16_bom(raw_slice) {
             2
         } else if start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw_slice)
@@ -187,6 +147,7 @@ impl DecodedLine {
             raw: raw_slice.to_vec(),
             raw_line,
             visible,
+            cursor_rendered,
             start,
             end,
             from: 0,
@@ -208,6 +169,11 @@ impl DecodedLine {
         } else {
             self.start
         };
+        if self.cursor_rendered && self.from > 0 {
+            let mut st = AnsiState::default();
+            self.visible.text =
+                render_terminal_line_streaming(&self.raw_line[self.from..], &mut st).into_owned();
+        }
     }
 
     pub fn byte_at(&self, text_idx: usize) -> u64 {
@@ -226,8 +192,12 @@ impl DecodedLine {
         }
     }
 
-    /// Clip this line's head if its raw span exceeds `limit`, returning `(vis_from, size, head_clipped)`.
+    /// Clip this line's head if its span exceeds `limit`, returning `(vis_from, size, head_clipped)`.
     pub fn clip_tail_to_limit(&self, limit: usize) -> (usize, usize, bool) {
+        if self.cursor_rendered {
+            let vf = clip_tail_utf8_start(&self.visible.text, limit);
+            return (vf, self.visible.text.len() - vf, vf > 0);
+        }
         let (mut from, mut begin, mut head_clipped) = (self.from, self.begin, false);
         if self.end.saturating_sub(begin) > limit as u64 {
             let wanted = self.end - limit as u64;
@@ -248,6 +218,32 @@ impl DecodedLine {
             self.end.saturating_sub(begin) as usize,
             head_clipped,
         )
+    }
+
+    pub fn forward_byte_span(&self) -> u64 {
+        if self.cursor_rendered {
+            self.visible.text.len() as u64
+        } else {
+            self.end.saturating_sub(self.begin)
+        }
+    }
+
+    pub fn slice_forward(&self, rem: u64) -> (&str, usize, Option<u64>) {
+        if self.cursor_rendered {
+            let to = clip_head_utf8_end(&self.visible.text, rem.min(usize::MAX as u64) as usize);
+            let resume = (to < self.visible.text.len()).then_some(self.end);
+            return (&self.visible.text[..to], to, resume);
+        }
+        let to = if self.end.saturating_sub(self.begin) > rem {
+            next_char_index(&self.raw_line, self.from).max(self.index_at_byte(self.begin + rem))
+        } else {
+            self.raw_line.len()
+        };
+        let vf = self.visible.visible_at_source(self.from);
+        let vt = self.visible.visible_at_source(to);
+        let consumed = self.byte_at(to).saturating_sub(self.begin) as usize;
+        let resume = (to < self.raw_line.len()).then_some(self.byte_at(to));
+        (&self.visible.text[vf..vt], consumed, resume)
     }
 
     pub fn index_at_byte(&self, target_offset: u64) -> usize {
@@ -544,7 +540,6 @@ impl<'a> SelectionState<'a> {
         if self.last_end.is_some_and(|le| line.end <= le) {
             return false;
         }
-        let from = line.from;
         let begin = line.begin;
 
         if self.from_end {
@@ -570,11 +565,11 @@ impl<'a> SelectionState<'a> {
             return true;
         }
 
+        let span = line.forward_byte_span();
         if self.resume_at.is_some()
             || (self.bytes > 0
                 && (self.bytes >= self.limit
-                    || line.end.saturating_sub(begin)
-                        > self.limit.saturating_sub(self.bytes) as u64))
+                    || span > self.limit.saturating_sub(self.bytes) as u64))
         {
             self.resume_at.get_or_insert(begin);
             self.clipped = true;
@@ -582,21 +577,14 @@ impl<'a> SelectionState<'a> {
         }
 
         self.last_end = Some(line.end);
-        let mut to = line.raw_line.len();
         let rem = self.limit.saturating_sub(self.bytes) as u64;
-        if line.end.saturating_sub(begin) > rem {
-            let target = begin + rem;
-            to = next_char_index(&line.raw_line, from).max(line.index_at_byte(target));
-            if to < line.raw_line.len() {
-                self.resume_at.get_or_insert(line.byte_at(to));
-                self.clipped = true;
-            }
+        let (slice, consumed, resume) = line.slice_forward(rem);
+        if let Some(next_off) = resume {
+            self.resume_at.get_or_insert(next_off);
+            self.clipped = true;
         }
-        let vis_from = line.visible.visible_at_source(from);
-        let vis_to = line.visible.visible_at_source(to);
-        self.output
-            .push_back(line.visible.text[vis_from..vis_to].to_string());
-        self.bytes += line.byte_at(to).saturating_sub(begin) as usize;
+        self.output.push_back(slice.to_string());
+        self.bytes += consumed;
         true
     }
 

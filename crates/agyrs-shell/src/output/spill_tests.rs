@@ -250,7 +250,6 @@ fn background_orphan_spill_gc_skips_current_pid_and_reclaims_dead_owner() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(windows)]
 #[test]
 fn remove_file_with_retry_recovers_from_transient_windows_sharing_lock() {
     use std::os::windows::fs::OpenOptionsExt;

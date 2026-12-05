@@ -1,5 +1,6 @@
 //! Bounded Windows host checks executed after the Bash probe: audit directory writability,
-//! native Windows Job Object creation, and post-probe working directory validation.
+//! native Windows Job Object creation, `LongPathsEnabled`, `PATH` tool shadowing, and
+//! post-probe working directory validation.
 
 use super::available_tool_names;
 use crate::audit::{AuditDirCheck, audit_dir, check_audit_directory_writable};

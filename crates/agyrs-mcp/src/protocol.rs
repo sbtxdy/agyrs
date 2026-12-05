@@ -201,12 +201,8 @@ pub(crate) fn extract_abs_targets_for_tool(
 }
 
 fn canonical_paths_eq(a: &Path, b: &Path) -> bool {
-    if cfg!(any(windows, target_os = "macos")) {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    } else {
-        a == b
-    }
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 fn push_unique_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
@@ -402,7 +398,6 @@ impl CodeTools {
         let elapsed = overrides
             .entered_at
             .map_or(Duration::ZERO, |start| start.elapsed());
-        #[cfg(windows)]
         if tool.name == "apply_edits" {
             let mut call = overrides;
             let cancel = call.cancel.get_or_insert_default().clone();
@@ -424,17 +419,11 @@ impl CodeTools {
                 }
             };
         }
-        let effective_budget =
-            if tool.name == "apply_edits" && base_budget >= Duration::from_secs(10) {
-                base_budget.saturating_add(MUTATING_ROLLBACK_GRACE)
-            } else {
-                base_budget
-            };
         let mut call = overrides;
         let work_guard = RequestWorkGuard::new(call.cancel.as_ref());
         call.cancel = Some(work_guard.token());
         match timeout(
-            effective_budget.saturating_sub(elapsed),
+            base_budget.saturating_sub(elapsed),
             (tool.handler)(args, default_root, call),
         )
         .await
@@ -711,7 +700,7 @@ impl McpHandler for McpServer {
     }
 
     fn report_cancelled_tool(&self, name: &str) -> bool {
-        name == "apply_edits"
+        matches!(name, "apply_edits" | "checkpoint")
     }
 
     fn call_tool(
@@ -1358,7 +1347,6 @@ mod tests {
         assert!(frames.iter().any(|f| f["id"] == json!(2)));
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn windows_apply_edits_timeout_enforces_bounded_cleanup_grace() {
         let tools = CodeTools::new(

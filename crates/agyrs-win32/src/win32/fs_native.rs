@@ -1,9 +1,10 @@
 //! Native Windows filesystem primitives: `FileRenameInfoEx` POSIX atomic replacement
 //! and `GetFileInformationByHandle` file identity / hardlink count queries.
 
+use std::ffi::OsString;
 use std::io;
 use std::mem::{offset_of, size_of};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
@@ -35,24 +36,69 @@ pub struct WinFileIdentity {
     pub n_links: u32,
 }
 
-fn maybe_add_verbatim_prefix(wide_with_nul: Vec<u16>) -> Vec<u16> {
-    const LONG_PATH_THRESHOLD: usize = 248;
-    let units = wide_with_nul.len().saturating_sub(1);
-    if units < LONG_PATH_THRESHOLD {
-        return wide_with_nul;
-    }
-    let has_verbatim_or_device = wide_with_nul.starts_with(&[
+const LONG_PATH_THRESHOLD: usize = 248;
+
+fn is_verbatim_or_device_wide(wide: &[u16]) -> bool {
+    wide.starts_with(&[
         u16::from(b'\\'),
         u16::from(b'\\'),
         u16::from(b'?'),
         u16::from(b'\\'),
-    ]) || wide_with_nul.starts_with(&[
+    ]) || wide.starts_with(&[
         u16::from(b'\\'),
         u16::from(b'\\'),
         u16::from(b'.'),
         u16::from(b'\\'),
-    ]);
-    if has_verbatim_or_device {
+    ])
+}
+
+fn has_dot_components(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut prefix: Option<OsString> = None;
+    let mut has_root = false;
+    let mut parts: Vec<OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_os_string()),
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = parts.last()
+                    && last != ".."
+                {
+                    parts.pop();
+                } else if !has_root {
+                    parts.push(OsString::from(".."));
+                }
+            }
+            Component::Normal(seg) => parts.push(seg.to_os_string()),
+        }
+    }
+    let mut out = match (prefix, has_root) {
+        (Some(mut p), true) => {
+            p.push(r"\");
+            PathBuf::from(p)
+        }
+        (Some(p), false) => PathBuf::from(p),
+        (None, true) => PathBuf::from(r"\"),
+        (None, false) => PathBuf::new(),
+    };
+    for seg in parts {
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+fn maybe_add_verbatim_prefix(wide_with_nul: Vec<u16>) -> Vec<u16> {
+    let units = wide_with_nul.len().saturating_sub(1);
+    if units < LONG_PATH_THRESHOLD || is_verbatim_or_device_wide(&wide_with_nul) {
         return wide_with_nul;
     }
     let is_unc = wide_with_nul.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]);
@@ -77,30 +123,80 @@ fn maybe_add_verbatim_prefix(wide_with_nul: Vec<u16>) -> Vec<u16> {
     }
 }
 
-fn to_win32_path_wide_null(path: &Path) -> io::Result<Vec<u16>> {
+fn to_raw_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     ensure_os_str_no_interior_nul(path.as_os_str(), "path")?;
     let mut wide = os_str_to_wide_null(path.as_os_str());
-    for unit in &mut wide {
-        if *unit == u16::from(b'/') {
-            *unit = u16::from(b'\\');
+    if !is_verbatim_or_device_wide(&wide) {
+        for unit in &mut wide {
+            if *unit == u16::from(b'/') {
+                *unit = u16::from(b'\\');
+            }
         }
+    }
+    Ok(wide)
+}
+
+fn to_win32_path_wide_null(path: &Path) -> io::Result<Vec<u16>> {
+    let wide = to_raw_wide_null(path)?;
+    if is_verbatim_or_device_wide(&wide) {
+        return Ok(wide);
+    }
+    if wide.len().saturating_sub(1) >= LONG_PATH_THRESHOLD && has_dot_components(path) {
+        return to_full_path_wide_null(path);
     }
     Ok(maybe_add_verbatim_prefix(wide))
 }
 
+fn fallback_full_path_wide_null(path: &Path, api_err: io::Error) -> io::Result<Vec<u16>> {
+    let candidate = if path.is_absolute() {
+        normalize_lexical(path)
+    } else {
+        let cwd = std::env::current_dir().map_err(|_| api_err)?;
+        let folded = normalize_lexical(&cwd.join(path));
+        if !folded.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "failed to resolve full Windows path for '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        folded
+    };
+    let wide = to_raw_wide_null(&candidate)?;
+    Ok(maybe_add_verbatim_prefix(wide))
+}
+
 fn to_full_path_wide_null(path: &Path) -> io::Result<Vec<u16>> {
-    let raw = to_win32_path_wide_null(path)?;
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must not be empty",
+        ));
+    }
+    let raw = to_raw_wide_null(path)?;
+    if is_verbatim_or_device_wide(&raw) {
+        return Ok(raw);
+    }
+    // Expand non-verbatim paths (including `.` / `..` segments) BEFORE applying `\\?\`,
+    // because `GetFullPathNameW` and NTFS do not fold `.` / `..` once `\\?\` is prepended.
     // SAFETY: Querying required length with null buffer and 0 length is standard Win32 usage.
     let needed = unsafe { GetFullPathNameW(raw.as_ptr(), 0, ptr::null_mut(), ptr::null_mut()) };
     if needed == 0 {
-        return Ok(raw);
+        return fallback_full_path_wide_null(path, last_os_error());
     }
     let mut buf = vec![0u16; needed as usize];
     // SAFETY: `buf` has capacity for `needed` UTF-16 code units including the trailing NUL.
     let written =
         unsafe { GetFullPathNameW(raw.as_ptr(), needed, buf.as_mut_ptr(), ptr::null_mut()) };
     if written == 0 || written >= needed {
-        return Ok(raw);
+        let err = if written == 0 {
+            last_os_error()
+        } else {
+            io::Error::other("GetFullPathNameW buffer size changed concurrently")
+        };
+        return fallback_full_path_wide_null(path, err);
     }
     buf.truncate(written as usize + 1);
     buf[written as usize] = 0;
@@ -354,5 +450,83 @@ mod tests {
         rw.set_readonly(false);
         let _ = fs::set_permissions(&fresh_dst, rw);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_full_path_wide_null_normalizes_dotdot_in_long_paths_and_relative_fallback() {
+        use super::super::handle::from_wide_slice;
+
+        let seg = "a".repeat(48);
+        let long_with_dotdot = PathBuf::from(format!(
+            r"C:\{seg}\{seg}\{seg}\{seg}\{seg}\discard/..\.\target.txt"
+        ));
+        assert!(long_with_dotdot.as_os_str().len() > LONG_PATH_THRESHOLD);
+
+        for wide in [
+            to_full_path_wide_null(&long_with_dotdot).expect("full path with .."),
+            to_win32_path_wide_null(&long_with_dotdot).expect("win32 path with .."),
+        ] {
+            let decoded = from_wide_slice(&wide);
+            assert!(
+                decoded.starts_with(r"\\?\C:\"),
+                "expected verbatim prefix after folding: {decoded}"
+            );
+            assert!(
+                !decoded.contains(r"\..\")
+                    && !decoded.contains(r"\.\")
+                    && !decoded.contains("discard"),
+                "dot/dotdot segments must be folded before adding \\\\?\\: {decoded}"
+            );
+            assert!(
+                decoded.ends_with(r"\target.txt"),
+                "expected normalized target suffix: {decoded}"
+            );
+        }
+
+        // A long input that folds below LONG_PATH_THRESHOLD must not get an unnecessary `\\?\`.
+        let folds_short = PathBuf::from(format!(
+            r"C:\{seg}\{seg}\{seg}\{seg}\{seg}\..\..\..\..\..\short.txt"
+        ));
+        let short_decoded =
+            from_wide_slice(&to_full_path_wide_null(&folds_short).expect("folded short path"));
+        assert_eq!(short_decoded, r"C:\short.txt");
+
+        // Fallback resolves relative paths against current_dir and folds `..` (never raw relative).
+        let rel_wide = fallback_full_path_wide_null(
+            Path::new(r"sub\..\leaf.txt"),
+            io::Error::other("simulated GetFullPathNameW failure"),
+        )
+        .expect("relative fallback should resolve against current_dir");
+        let rel_decoded = from_wide_slice(&rel_wide);
+        assert!(
+            Path::new(&rel_decoded).is_absolute(),
+            "fallback must return an absolute path: {rel_decoded}"
+        );
+        assert!(
+            !rel_decoded.contains("..") && !rel_decoded.contains(r"\sub\"),
+            "fallback must fold dotdot components: {rel_decoded}"
+        );
+        assert!(rel_decoded.ends_with(r"\leaf.txt"), "{rel_decoded}");
+
+        // Drive-relative path on another drive cannot be resolved without GetFullPathNameW -> Err.
+        let cwd = std::env::current_dir().expect("current_dir");
+        let other_drive = if cwd
+            .to_string_lossy()
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&b'Z'))
+        {
+            "Y:rel.txt"
+        } else {
+            "Z:rel.txt"
+        };
+        assert!(
+            fallback_full_path_wide_null(
+                Path::new(other_drive),
+                io::Error::other("simulated GetFullPathNameW failure"),
+            )
+            .is_err(),
+            "unresolvable drive-relative path must return Err rather than bare relative path"
+        );
     }
 }

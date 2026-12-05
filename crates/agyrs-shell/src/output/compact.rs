@@ -3,12 +3,74 @@
 
 use super::channel::OutputChannel;
 use super::encoding::decode_bytes;
-use super::log_lines_fast::{DecodedLine, LineSelectResult, next_char_index};
+use super::log_lines_fast::DecodedLine;
 use super::sanitize::{detect_binary_decoded_text, format_binary_placeholder};
-use crate::shared::limits::OUTPUT_CAP_BYTES;
+use crate::shared::limits::{MAX_PATTERN_LENGTH, OUTPUT_CAP_BYTES};
 use crate::shared::preview::{clip_json_utf8_bytes, json_content_len};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::Path;
+
+/// Parameters controlling line selection and filtering over an `OutputChannel`.
+#[derive(Debug, Clone)]
+pub struct LineSelectParams {
+    pub filter_regex: Option<Regex>,
+    pub tail_lines: Option<usize>,
+    pub tail_bytes: Option<usize>,
+    pub context_lines: usize,
+    pub max_matches: usize,
+    pub offset: Option<u64>,
+    pub strip_ansi: bool,
+}
+
+impl Default for LineSelectParams {
+    fn default() -> Self {
+        Self {
+            filter_regex: None,
+            tail_lines: None,
+            tail_bytes: None,
+            context_lines: 0,
+            max_matches: 100,
+            offset: None,
+            strip_ansi: true,
+        }
+    }
+}
+
+/// Output and pagination cursors returned by `select_log_lines`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineSelectResult {
+    pub text: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub match_count: usize,
+    pub selection_truncated: bool,
+    pub long_lines_skipped: usize,
+    pub clipped_line_start: Option<u64>,
+    pub spill_error: Option<String>,
+}
+
+/// Validate and compile a log filter regular expression (linear-time Rust `regex`).
+pub fn compile_log_pattern(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
+    let utf16_len = pattern.encode_utf16().count();
+    if pattern.is_empty() || utf16_len > MAX_PATTERN_LENGTH {
+        return Err(format!(
+            "log regex must be a string of 1 to {MAX_PATTERN_LENGTH} characters."
+        ));
+    }
+    let validated = RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| format!("log regex: {e}"))?;
+    if case_insensitive {
+        let wrapped = format!("(?i:{pattern})");
+        if let Ok(re) = RegexBuilder::new(&wrapped).build() {
+            return Ok(re);
+        }
+    }
+    Ok(validated)
+}
 
 const MAX_COMPACT_TAIL_BYTES: usize = 64 * 1024;
 pub const DEFAULT_VERIFY_SUMMARY_BYTES: usize = 3_600;
@@ -227,29 +289,19 @@ impl TailSelectionSnapshot {
                     (String::new(), 0usize, 0usize, self.base.selection_truncated);
                 let mut next = self.base.next_offset;
                 for (idx, line) in self.kept_lines.iter().enumerate() {
-                    let Some(rem) = limit.checked_sub(bytes).map(|v| v as u64) else {
+                    let span = line.forward_byte_span();
+                    if bytes >= limit || (bytes > 0 && span > (limit - bytes) as u64) {
                         next = self.base.offset.max(line.begin);
                         clipped = true;
                         break;
-                    };
-                    let span = line.end.saturating_sub(line.begin);
-                    let to = if span > rem {
-                        if bytes > 0 {
-                            next = self.base.offset.max(line.begin);
-                            clipped = true;
-                            break;
-                        }
-                        next_char_index(&line.raw_line, line.from)
-                            .max(line.index_at_byte(line.begin + rem))
-                    } else {
-                        line.raw_line.len()
-                    };
-                    let v = &line.visible;
-                    txt.push_str(&v.text[v.visible_at_source(line.from)..v.visible_at_source(to)]);
-                    bytes += line.byte_at(to).saturating_sub(line.begin) as usize;
+                    }
+                    let rem = (limit - bytes) as u64;
+                    let (slice, consumed, resume) = line.slice_forward(rem);
+                    txt.push_str(slice);
+                    bytes += consumed;
                     matches += usize::from(self.kept_matches.get(idx).copied().unwrap_or(false));
-                    if to < line.raw_line.len() {
-                        next = self.base.offset.max(line.byte_at(to));
+                    if let Some(next_off) = resume {
+                        next = self.base.offset.max(next_off);
                         clipped = true;
                         break;
                     }

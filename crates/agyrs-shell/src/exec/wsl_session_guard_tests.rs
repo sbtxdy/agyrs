@@ -4,12 +4,10 @@ use crate::exec::wsl_process::ControlInit;
 use crate::exec::wsl_session_stop::stop_session_bound_scope;
 use std::path::PathBuf;
 
-#[cfg(windows)]
 fn system_exe(name: &str) -> PathBuf {
     crate::env::system_tool(&[name])
 }
 
-#[cfg(windows)]
 async fn wait_for_condition(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -21,7 +19,6 @@ async fn wait_for_condition(timeout: Duration, mut pred: impl FnMut() -> bool) -
     pred()
 }
 
-#[cfg(windows)]
 fn spawn_registered_mock_session_guard(
     session_id: u64,
     distro: &str,
@@ -86,7 +83,6 @@ fn spawn_registered_mock_session_guard(
     (guard, pid, monitor)
 }
 
-#[cfg(windows)]
 fn make_session_bound_control(
     guard: &Arc<SessionWslGuard>,
     executable: PathBuf,
@@ -122,14 +118,12 @@ fn make_session_bound_control(
     ctrl
 }
 
-#[cfg(windows)]
 pub(crate) struct MockSessionGuardHandle {
     guard: Arc<SessionWslGuard>,
     pub(crate) pid: u32,
     pub(crate) monitor: std::thread::JoinHandle<()>,
 }
 
-#[cfg(windows)]
 impl MockSessionGuardHandle {
     pub(crate) fn is_alive(&self) -> bool {
         self.guard.is_alive()
@@ -149,7 +143,6 @@ impl MockSessionGuardHandle {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn spawn_mock_session_guard_for_test(
     session_id: u64,
     distro: &str,
@@ -165,13 +158,11 @@ pub(crate) fn spawn_mock_session_guard_for_test(
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn is_session_guard_registered_for_test(session_id: u64, distro: &str) -> bool {
     let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
     WSL_SESSION_DAEMONS.lock().contains_key(&key)
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn session_guard_rpc_protocol_handles_cwd_state_grace_stop_and_watchers() {
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
@@ -303,7 +294,6 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn session_guard_crash_unblocks_rpcs_preserves_unconfirmed_watchers_and_falls_back() {
     let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
@@ -417,7 +407,6 @@ exit 9
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn acquire_session_guard_handles_cancel_missing_exe_and_sync_drain_kills_hung_daemon() {
     let cancelled = CancellationToken::new();

@@ -21,7 +21,7 @@ workspace = true
 [dev-dependencies]
 proc-macro2 = "1"
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 agyrs-core.workspace = true
 agyrs-win32 = { path = "../agyrs-win32" }
 aho-corasick = "1"

@@ -370,28 +370,26 @@ async fn real_git_bash_filter_truncation_log_id_and_keyed_ready_resume() {
     assert!(svc.jobs().get_log(log_id).is_some());
 
     // 2. Windows `cmd //c` emits non-mutating pathconv switch advice in `warnings`
-    if cfg!(windows) {
-        let warned = svc
-            .execute(
-                ExecuteRequest {
-                    command: "cmd //c echo ok".to_string(),
-                    ..ExecuteRequest::default()
-                },
-                CancellationToken::new(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let warnings = warned["warnings"]
-            .as_array()
-            .expect("expected switch advice warning");
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.as_str().is_some_and(|s| s.contains("Use cmd /c")))
-        );
-    }
+    let warned = svc
+        .execute(
+            ExecuteRequest {
+                command: "cmd //c echo ok".to_string(),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let warnings = warned["warnings"]
+        .as_array()
+        .expect("expected switch advice warning");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("Use cmd /c")))
+    );
 
     // 3. `job_start` with `ready.text` matches marker cleanly
     let req_ready = ExecuteRequest {

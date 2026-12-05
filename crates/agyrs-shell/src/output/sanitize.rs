@@ -24,10 +24,15 @@ pub struct BinaryStreamReport {
 /// Returns `true` when `text` contains at least one bare carriage return (`\r` not followed by `\n`).
 pub fn has_bare_cr(text: &str) -> bool {
     let bytes = text.as_bytes();
-    bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr(b'\r', &bytes[i..]) {
+        let idx = i + rel;
+        if bytes.get(idx + 1) != Some(&b'\n') {
+            return true;
+        }
+        i = idx + 2;
+    }
+    false
 }
 
 /// Collapses terminal carriage-return progress overwrites (`frame1\rframe2\rframe3\n`) into

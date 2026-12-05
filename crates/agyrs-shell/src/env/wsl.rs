@@ -771,7 +771,6 @@ mod tests {
         assert!(!wslenv.contains("PATH/"));
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn run_wsl_command_returns_detection_timeout_and_not_found() {
         let missing = run_wsl_command(

@@ -92,8 +92,8 @@ fn require_or_skip_symlink(res: std::io::Result<()>, context: &str) -> bool {
         || std::env::var("AGYRS_REQUIRE_SYMLINKS")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
-    let is_win_priv_err = cfg!(windows)
-        && (err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314));
+    let is_win_priv_err =
+        err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314);
     assert!(
         !require && is_win_priv_err,
         "{context}: symlink creation failed: {err}"

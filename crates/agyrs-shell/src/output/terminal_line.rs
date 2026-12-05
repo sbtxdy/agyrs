@@ -47,7 +47,11 @@ fn has_bs_or_horizontal_csi(text: &str) -> bool {
             if matches!(final_b, b'K' | b'G' | b'D' | b'C') {
                 return true;
             }
-            i = j + 1;
+            i = if matches!(final_b, 0x1B | 0xC2) {
+                j
+            } else {
+                j + 1
+            };
         } else {
             return false;
         }
@@ -377,6 +381,33 @@ fn render_single_cursor_line(line: &str, state: &mut AnsiState, out: &mut String
     buf.flush_into(out);
 }
 
+/// Compute a UTF-8 char-boundary start offset retaining at most `limit` trailing bytes of `text`.
+pub(crate) fn clip_tail_utf8_start(text: &str, limit: usize) -> usize {
+    let mut from = text.len().saturating_sub(limit);
+    while from < text.len() && !text.is_char_boundary(from) {
+        from += 1;
+    }
+    from
+}
+
+/// Compute a UTF-8 char-boundary end offset retaining at most `limit` leading bytes of `text`
+/// (always taking at least one character when `text` is non-empty).
+pub(crate) fn clip_head_utf8_end(text: &str, limit: usize) -> usize {
+    let len = text.len();
+    if len <= limit {
+        return len;
+    }
+    let mut to = limit;
+    while to > 0 && !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    if to == 0 && len > 0 {
+        text.chars().next().map_or(0, char::len_utf8)
+    } else {
+        to
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +474,20 @@ mod tests {
         assert_eq!(
             render_terminal_line("\x1b]0;title\npart2\x07ok\x08!\n"),
             "o!\n"
+        );
+    }
+
+    #[test]
+    fn detects_and_renders_horizontal_csi_after_malformed_csi_introducer() {
+        assert!(has_terminal_cursor_control("\x1b[1\x1b[K"));
+        assert!(has_terminal_cursor_control("old\x1b[1\x1b[1Gnew\x1b[K\n"));
+        assert!(has_terminal_cursor_control("old\x1b[1\u{009B}K\n"));
+        assert!(!has_terminal_cursor_control("\x1b[1\x1b[31mred\x1b[0m\n"));
+        assert_eq!(render_terminal_line("prefix\x1b[1\x1b[K\n"), "prefix\n");
+        assert_eq!(render_terminal_line("old\x1b[1\x1b[1Gnew\x1b[K\n"), "new\n");
+        assert_eq!(
+            render_terminal_line("old\x1b[1\u{009B}1Gnew\u{009B}K\n"),
+            "new\n"
         );
     }
 }

@@ -18,7 +18,7 @@ await_holding_refcell_ref = "deny"
 await_holding_invalid_type = "deny"
 disallowed_types = "deny"
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 parking_lot.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
@@ -45,5 +45,5 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_WindowsProgramming",
 ] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[dev-dependencies]
 uuid = { version = "1", features = ["v4"] }

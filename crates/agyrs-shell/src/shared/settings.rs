@@ -57,7 +57,7 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     ),
     (
         "AGYRS_SHELL_PRESERVE_ENV",
-        "comma-separated exceptions to the opt-in credential filter",
+        "comma-separated exceptions to the credential filter (AGYRS_SHELL_SCRUB_ENV=1)",
     ),
 ];
 

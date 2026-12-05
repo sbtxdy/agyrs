@@ -166,7 +166,6 @@ fn builds_bounded_deduplicated_pid_summary() {
     assert_eq!(summary.pids[15], 16);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn diagnoses_real_local_tcp_listener_with_current_pid() {
     use std::net::TcpListener;
@@ -201,7 +200,6 @@ async fn diagnoses_real_local_tcp_listener_with_current_pid() {
     assert!(hit.unwrap().process_name.is_some());
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn diagnoses_real_file_locks_for_open_and_missing_files() {
     use std::fs::OpenOptions;

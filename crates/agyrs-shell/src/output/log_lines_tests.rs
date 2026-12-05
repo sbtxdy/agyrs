@@ -416,12 +416,13 @@ fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chu
     }
     ch.finish();
 
-    // 1. Bare `\r` inside line matched by `.` must not be missed by CRLF prefilter.
+    // 1. Bare `\r` inside line matched by `.` under raw mode (`strip_ansi: false`) must not be missed by CRLF prefilter.
     let res_dot = select_log_lines(
         &ch,
         &LineSelectParams {
             filter_regex: Some(compile_log_pattern("foo.bar", false).unwrap()),
             context_lines: 2,
+            strip_ansi: false,
             ..LineSelectParams::default()
         },
     );

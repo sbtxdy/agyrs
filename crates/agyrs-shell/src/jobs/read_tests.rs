@@ -506,7 +506,6 @@ async fn utf16le_stream_read_hint_uses_reasonable_page_size_and_reconstructs_los
     assert_eq!(reconstructed, expected);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn job_wait_for_output_wakes_incrementally_across_stdout_stderr_timeout_cancel_and_exit() {
     use crate::exec::{KillReason, ProcessHandle, ProcessHandleArgs};
@@ -1200,7 +1199,6 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
     }));
 
     // 3. Explicit verify_compact on job_wait applies once the job exits.
-    #[cfg(windows)]
     {
         use crate::exec::{ProcessHandle, ProcessHandleArgs};
         use crate::jobs::registry::{JobMode, JobRegistration};
@@ -1619,7 +1617,6 @@ async fn read_hint_excludes_exhausted_finished_stderr_during_stdout_paging() {
     assert!(hint["options"]["tail_bytes"].as_u64().unwrap() < 6_000);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_output() {
     use crate::exec::{ProcessHandle, ProcessHandleArgs};
@@ -1992,4 +1989,123 @@ async fn verify_compact_falls_back_to_raw_preview_when_compactor_returns_none() 
         paged_wire <= budget,
         "verify_compact fallback on oversized dual-stream log exceeded {budget}B: got {paged_wire}B"
     );
+}
+
+#[tokio::test]
+async fn log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits() {
+    let reg = test_registry();
+    let out = OutputChannel::new(StreamEncoding::Auto, true);
+    out.push(
+        concat!(
+            "header noise\n",
+            "Downloading 10%\rDownloading 100%\n",
+            "typx\x08o fixed\n",
+            "\x1b[33mOLD_STATUS trailing\x1b[1G\x1b[32mFINAL_STATUS\x1b[K\n",
+            "stale\x1b[1\x1b[1Gclean\x1b[K\n",
+            "normal crlf\r\n",
+        )
+        .as_bytes(),
+    );
+    out.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        audit_id: Some("a-cursor-render".to_string()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_string(),
+        merge_stderr: true,
+        stdout: out,
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        exit_code: 0,
+        failed: false,
+        timed_out: false,
+        killed_by: None,
+    });
+
+    // 1. `log_read(tail_lines)` renders `\r`, `\x08`, and horizontal CSI edits cleanly.
+    let tailed = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            options: ReadOptions {
+                tail_lines: Some(5),
+                strip_ansi: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tailed["stdout"].as_str(),
+        Some("Downloading 100%\ntypo fixed\nFINAL_STATUS\nclean\nnormal crlf\r\n")
+    );
+
+    // 2. `log_read(filter_regex)` matches final visible text and renders clean output.
+    let hit = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            options: ReadOptions {
+                filter_regex: Some("Downloading 100%|typo fixed|FINAL_STATUS|clean".to_string()),
+                strip_ansi: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hit["match_count"]["stdout"].as_u64(), Some(4));
+    assert_eq!(
+        hit["stdout"].as_str(),
+        Some("Downloading 100%\ntypo fixed\nFINAL_STATUS\nclean\n")
+    );
+
+    // 3. Overwritten text (`\r`, `\x08`, `\x1b[K`) must NOT produce false-positive regex hits.
+    let miss = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            options: ReadOptions {
+                filter_regex: Some("10%|typx|OLD_STATUS|trailing|stale".to_string()),
+                strip_ansi: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(miss["match_count"]["stdout"].as_u64(), Some(0));
+    assert_eq!(miss["stdout"].as_str(), Some(""));
+
+    // 4. `strip_ansi: false` keeps lossless raw stream matching and output.
+    let raw = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            options: ReadOptions {
+                filter_regex: Some("OLD_STATUS".to_string()),
+                strip_ansi: Some(false),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw["match_count"]["stdout"].as_u64(), Some(1));
+    assert!(raw["stdout"].as_str().unwrap().contains("OLD_STATUS"));
 }

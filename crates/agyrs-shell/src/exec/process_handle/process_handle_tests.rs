@@ -1,7 +1,6 @@
 use super::*;
 use crate::win32::{SpawnSpec, spawn_process};
 
-#[cfg(windows)]
 #[tokio::test]
 async fn handle_captures_output_drains_and_cleans_up_script() {
     let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
@@ -52,7 +51,6 @@ async fn handle_captures_output_drains_and_cleans_up_script() {
     assert!(err.contains("beta"), "stderr={err:?}");
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn handle_stops_long_running_tree_and_records_kill_reason() {
     let ping_exe = crate::env::system_tool(&["ping.exe"]);
@@ -95,12 +93,10 @@ async fn handle_stops_long_running_tree_and_records_kill_reason() {
     assert!(!handle.has_live_descendants());
 }
 
-#[cfg(windows)]
 fn make_drain_test_handle(streams: usize) -> Arc<ProcessHandle> {
     make_drain_test_handle_with(streams, None, 0)
 }
 
-#[cfg(windows)]
 fn make_drain_test_handle_with(
     streams: usize,
     job: Option<CommandJob>,
@@ -111,7 +107,6 @@ fn make_drain_test_handle_with(
     let (stop_in_flight_tx, stop_in_flight_rx) = watch::channel(false);
     Arc::new(ProcessHandle {
         pid: 0,
-        creation_time_100ns: None,
         runtime: Runtime::Bash,
         cwd: std::env::temp_dir(),
         merge_stderr: false,
@@ -151,7 +146,6 @@ fn make_drain_test_handle_with(
     })
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup() {
     use std::sync::atomic::AtomicBool;
@@ -240,7 +234,6 @@ async fn wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup() {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_reader_unstarted() {
     // 1. Empty CommandJob (active_processes == 0) guarantees pipe write end is closed; even if
