@@ -41,13 +41,18 @@ fn maybe_add_verbatim_prefix(wide_with_nul: Vec<u16>) -> Vec<u16> {
     if units < LONG_PATH_THRESHOLD {
         return wide_with_nul;
     }
-    let has_verbatim = wide_with_nul.starts_with(&[
+    let has_verbatim_or_device = wide_with_nul.starts_with(&[
         u16::from(b'\\'),
         u16::from(b'\\'),
         u16::from(b'?'),
         u16::from(b'\\'),
+    ]) || wide_with_nul.starts_with(&[
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'.'),
+        u16::from(b'\\'),
     ]);
-    if has_verbatim {
+    if has_verbatim_or_device {
         return wide_with_nul;
     }
     let is_unc = wide_with_nul.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]);
@@ -56,8 +61,9 @@ fn maybe_add_verbatim_prefix(wide_with_nul: Vec<u16>) -> Vec<u16> {
         out.extend(r"\\?\UNC\".encode_utf16());
         out.extend_from_slice(&wide_with_nul[2..]);
         out
-    } else if units >= 2
+    } else if units >= 3
         && wide_with_nul[1] == u16::from(b':')
+        && wide_with_nul[2] == u16::from(b'\\')
         && wide_with_nul
             .first()
             .is_some_and(|&c| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic()))
@@ -156,11 +162,25 @@ pub fn file_identity_and_links(path: &Path, follow_symlinks: bool) -> io::Result
 /// Automatically falls back to `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on filesystems
 /// (such as FAT32, exFAT, or older SMB shares) that do not support `FileRenameInfoEx`.
 pub fn replace_file_posix(src: &Path, dst: &Path) -> io::Result<()> {
+    if dst.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path must not be empty",
+        ));
+    }
     let src_wide = to_win32_path_wide_null(src)?;
     let dst_wide_null = to_full_path_wide_null(dst)?;
     let dst_units_no_nul = dst_wide_null.len().saturating_sub(1);
-    let file_name_bytes = u32::try_from(dst_units_no_nul.saturating_mul(size_of::<u16>()))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination path too long"))?;
+    if dst_units_no_nul == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path must not be empty",
+        ));
+    }
+    let file_name_bytes = dst_units_no_nul
+        .checked_mul(size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination path too long"))?;
 
     let header_bytes = offset_of!(FILE_RENAME_INFO, FileName);
     let total_bytes = header_bytes

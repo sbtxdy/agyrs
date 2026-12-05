@@ -1,6 +1,6 @@
 //! Native Windows process spawning with MSYS2-safe quoting, long-CWD short-path resolution,
 //! sorted Unicode environment blocks, non-leaking stdio pipes, hidden exclusive consoles,
-//! and suspended `CommandJob` attachment.
+//! and atomic `PROC_THREAD_ATTRIBUTE_JOB_LIST` `CommandJob` attachment (with suspended fallback).
 
 use std::fs::File;
 use std::io;
@@ -372,10 +372,11 @@ impl Drop for TerminateOnFail<'_> {
 
 /// Spawns a native Windows process according to `spec`.
 ///
-/// The child is launched suspended inside its own hidden console (`SW_HIDE`, `CREATE_NEW_CONSOLE`,
-/// `CREATE_NEW_PROCESS_GROUP`) so graceful `CTRL_BREAK_EVENT` signaling is isolated, attached to an
-/// optional [`CommandJob`] when `spec.use_job` is true, and resumed. Any intermediate failure
-/// terminates the suspended child to prevent orphan processes.
+/// The child is launched inside its own hidden console (`SW_HIDE`, `CREATE_NEW_CONSOLE`,
+/// `CREATE_NEW_PROCESS_GROUP`) so graceful `CTRL_BREAK_EVENT` signaling is isolated, and when
+/// `spec.use_job` is true it attaches to a [`CommandJob`] atomically via
+/// `PROC_THREAD_ATTRIBUTE_JOB_LIST` (falling back to `CREATE_SUSPENDED` + `AssignProcessToJobObject`
+/// + `ResumeThread` on attribute incompatibilities). Any intermediate failure terminates the child.
 pub fn spawn_process(spec: &SpawnSpec) -> io::Result<SpawnedProcess> {
     spawn_process_inner(spec, false, None)
 }
@@ -580,11 +581,23 @@ fn spawn_process_inner(
         }
 
         // SAFETY: `CreateProcessW` succeeded and returned freshly created owned handles.
-        let proc_handle = unsafe { OwnedHandle::from_raw(pi.hProcess) }
-            .ok_or_else(|| io::Error::other("CreateProcessW returned null process handle"))?;
+        let proc_opt = unsafe { OwnedHandle::from_raw(pi.hProcess) };
         // SAFETY: `pi.hThread` is the owned primary thread handle from `CreateProcessW`.
-        let Some(thrd_handle) = (unsafe { OwnedHandle::from_raw(pi.hThread) }) else {
-            let _ = terminate_process_handle(&proc_handle, 1);
+        let thrd_opt = unsafe { OwnedHandle::from_raw(pi.hThread) };
+        let Some(proc_handle) = proc_opt else {
+            if let Some(ref cmd_job) = job {
+                let _ = cmd_job.terminate(1);
+            }
+            return Err(io::Error::other(
+                "CreateProcessW returned null process handle",
+            ));
+        };
+        let Some(thrd_handle) = thrd_opt else {
+            if let Some(ref cmd_job) = job {
+                let _ = cmd_job.terminate(1);
+            } else {
+                let _ = terminate_process_handle(&proc_handle, 1);
+            }
             return Err(io::Error::other(
                 "CreateProcessW returned null thread handle",
             ));
