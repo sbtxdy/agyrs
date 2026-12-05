@@ -3,11 +3,17 @@
 
 use crate::commit::fs_ops::normalize_path_key;
 use crate::types::{PlanKind, PlannedWrite, SyntaxCheckMode};
-use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer_with_gb_fallback};
+use agyrs_core::encoding::{
+    RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
+};
 use agyrs_core::{AstAnalyzer, SyntaxIssue};
 use rayon::prelude::*;
+use similar::{ChangeTag, TextDiff};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+const MAX_REPORTED_SYNTAX_ISSUES: usize = 20;
+const ANALYZER_ISSUE_CAP: usize = 512;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SyntaxWarningEntry {
@@ -31,15 +37,17 @@ fn plan_target_key(plan: &PlannedWrite) -> String {
 }
 
 fn filter_net_new_syntax_issues(
-    old_issues: Vec<SyntaxIssue>,
+    old_issues: &[SyntaxIssue],
     new_issues: Vec<SyntaxIssue>,
-) -> Vec<SyntaxIssue> {
+) -> (Vec<SyntaxIssue>, usize) {
     if old_issues.is_empty() || new_issues.is_empty() {
-        return new_issues;
+        return (new_issues, old_issues.len());
     }
     let mut old_counts: HashMap<(String, String), usize> = HashMap::with_capacity(old_issues.len());
     for issue in old_issues {
-        *old_counts.entry((issue.kind, issue.snippet)).or_insert(0) += 1;
+        *old_counts
+            .entry((issue.kind.clone(), issue.snippet.clone()))
+            .or_insert(0) += 1;
     }
     let mut net_new = Vec::new();
     for issue in new_issues {
@@ -52,7 +60,104 @@ fn filter_net_new_syntax_issues(
         }
         net_new.push(issue);
     }
-    net_new
+    let unmatched_old = old_counts.values().sum();
+    (net_new, unmatched_old)
+}
+
+#[derive(Default)]
+struct DelimiterTally {
+    paren_net: isize,
+    brace_net: isize,
+    bracket_net: isize,
+    dquote_count: usize,
+    block_comment_net: isize,
+}
+
+impl DelimiterTally {
+    fn observe_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => self.paren_net += 1,
+                b')' => self.paren_net -= 1,
+                b'{' => self.brace_net += 1,
+                b'}' => self.brace_net -= 1,
+                b'[' => self.bracket_net += 1,
+                b']' => self.bracket_net -= 1,
+                b'"' => self.dquote_count += 1,
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    self.block_comment_net += 1;
+                    i += 1;
+                }
+                b'*' if bytes.get(i + 1) == Some(&b'/') => {
+                    self.block_comment_net -= 1;
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn introduced_unclosed(&self, after: &Self) -> bool {
+        after.paren_net > self.paren_net
+            || after.brace_net > self.brace_net
+            || after.bracket_net > self.bracket_net
+            || (after.dquote_count % 2) != (self.dquote_count % 2)
+            || after.block_comment_net > self.block_comment_net
+    }
+}
+
+/// When an analyzer caps pre-existing syntax issues (e.g. at 20), fixing an earlier error
+/// can expose pre-existing errors beyond the old report's cutoff line. Suppress at most
+/// `max_suppress` unchanged post-cutoff issues unless the edit introduced unclosed structure.
+fn suppress_horizon_exposed_issues(
+    old_src: &str,
+    new_src: &str,
+    old_issues: &[SyntaxIssue],
+    net_new: Vec<SyntaxIssue>,
+    max_suppress: usize,
+) -> Vec<SyntaxIssue> {
+    if net_new.is_empty() || max_suppress == 0 {
+        return net_new;
+    }
+    let Some(old_cutoff) = old_issues.iter().map(|i| (i.line, i.column)).max() else {
+        return net_new;
+    };
+    let old_norm = normalize_crlf_cow(old_src);
+    let new_norm = normalize_crlf_cow(new_src);
+    let diff = TextDiff::from_lines(old_norm.as_ref(), new_norm.as_ref());
+    let mut unchanged_new_to_old = HashMap::new();
+    let mut deleted = DelimiterTally::default();
+    let mut inserted = DelimiterTally::default();
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Equal => {
+                if let (Some(old_idx), Some(new_idx)) = (change.old_index(), change.new_index()) {
+                    unchanged_new_to_old.insert(new_idx + 1, old_idx + 1);
+                }
+            }
+            ChangeTag::Delete => deleted.observe_line(change.value()),
+            ChangeTag::Insert => inserted.observe_line(change.value()),
+        }
+    }
+    if deleted.introduced_unclosed(&inserted) {
+        return net_new;
+    }
+    let mut suppressed = 0usize;
+    let mut kept = Vec::with_capacity(net_new.len());
+    for issue in net_new {
+        if suppressed < max_suppress
+            && let Some(&old_line) = unchanged_new_to_old.get(&issue.line)
+            && (old_line, issue.column) > old_cutoff
+        {
+            suppressed += 1;
+            continue;
+        }
+        kept.push(issue);
+    }
+    kept
 }
 
 pub(crate) fn format_issue_line(
@@ -108,8 +213,8 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
         return Vec::new();
     }
 
-    let old_issues = if plan.existed {
-        let old_text: Option<Cow<'_, str>> = if let Some(ref pre) = plan.diff_old_text {
+    let old_text: Option<Cow<'_, str>> = if plan.existed {
+        if let Some(ref pre) = plan.diff_old_text {
             Some(Cow::Borrowed(pre.as_str()))
         } else if let Some(ref orig_bytes) = plan.original_bytes {
             decode_text_buffer_with_gb_fallback(
@@ -122,14 +227,14 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
             .map(|d| Cow::Owned(d.raw_content))
         } else {
             None
-        };
-        if let Some(old_src) = old_text {
-            let old_report = analyzer.check_syntax(&plan.write_target_path, &old_src);
-            if old_report.supported {
-                old_report.issues
-            } else {
-                Vec::new()
-            }
+        }
+    } else {
+        None
+    };
+    let old_issues = if let Some(ref old_src) = old_text {
+        let old_report = analyzer.check_syntax(&plan.write_target_path, old_src);
+        if old_report.supported {
+            old_report.issues
         } else {
             Vec::new()
         }
@@ -137,7 +242,16 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
         Vec::new()
     };
 
-    filter_net_new_syntax_issues(old_issues, new_report.issues)
+    let (net_new, unmatched_old) = filter_net_new_syntax_issues(&old_issues, new_report.issues);
+    if old_issues.len() >= ANALYZER_ISSUE_CAP
+        && unmatched_old > 0
+        && !net_new.is_empty()
+        && let Some(ref old_src) = old_text
+    {
+        suppress_horizon_exposed_issues(old_src, &new_text, &old_issues, net_new, unmatched_old)
+    } else {
+        net_new
+    }
 }
 
 pub(crate) fn run_syntax_preflight(
@@ -179,7 +293,7 @@ pub(crate) fn run_syntax_preflight(
                     .unwrap_or(&plan.rel_path)
                     .to_string();
                 let target_key = plan_target_key(plan);
-                for issue in net_new {
+                for issue in net_new.into_iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
                     warnings.push(SyntaxWarningEntry {
                         target_key: target_key.clone(),
                         rel_path: rel_path.clone(),
@@ -204,8 +318,14 @@ pub(crate) fn run_syntax_preflight(
                     continue;
                 }
                 let rel_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
-                for issue in &net_new {
+                for issue in net_new.iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
                     errors.push(format_issue_line("", rel_path, issue, " "));
+                }
+                if net_new.len() > MAX_REPORTED_SYNTAX_ISSUES {
+                    errors.push(format!(
+                        "{rel_path}: ... (+{} more syntax issue(s))",
+                        net_new.len() - MAX_REPORTED_SYNTAX_ISSUES
+                    ));
                 }
                 if best_effort && plan.kind == PlanKind::Rename && !plan.is_case_only_rename {
                     dropped_vacator_keys.insert(

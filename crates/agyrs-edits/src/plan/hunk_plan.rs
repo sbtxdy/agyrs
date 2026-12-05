@@ -1,4 +1,4 @@
-//! Multi-hunk planning, overlap guard, prior-hunk diagnostics, and mixed-EOL application.
+//! Multi-hunk planning, overlap guard, and prior-hunk diagnostics.
 
 use crate::plan::anchored::{convert_spans_to_line_insertions, match_anchored_range_hunk};
 use crate::plan::closest_region::{
@@ -6,9 +6,9 @@ use crate::plan::closest_region::{
     format_nearby_lines,
 };
 use crate::plan::diagnostics::{
-    compute_line_starts, detect_eof_trailing_newline_mismatch_hint,
-    detect_whitespace_mismatch_hint, format_ambiguous_match_snippets, format_match_line_range,
-    get_content_line_count, get_line_window_offsets, offset_to_line,
+    compute_line_starts, detect_eof_trailing_newline_mismatch_hint, detect_whitespace_mismatch,
+    format_ambiguous_match_snippets, format_match_line_range, get_content_line_count,
+    get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, disambiguate_by_start_line_only,
@@ -58,8 +58,8 @@ pub(crate) fn count_lines(text: &str) -> usize {
 }
 
 fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
-    let ws_hint = if !ctx.hunk.ignore_indentation {
-        detect_whitespace_mismatch_hint(
+    let ws_match = if !ctx.hunk.ignore_indentation {
+        detect_whitespace_mismatch(
             ctx.normalized_content,
             ctx.norm_target,
             ctx.window_start,
@@ -67,11 +67,13 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
             ctx.has_range,
             ctx.line_starts,
         )
-        .map(|h| format!("\n  {h}"))
-        .unwrap_or_default()
     } else {
-        String::new()
+        None
     };
+    let ws_hint = ws_match
+        .as_ref()
+        .map(|h| format!("\n  {}", h.message))
+        .unwrap_or_default();
     let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
         ctx.normalized_content,
         ctx.norm_target,
@@ -107,6 +109,22 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
         return format!(
             " Exact match found outside range at {hit_lines} — adjust startLine/endLine or omit them."
         );
+    }
+
+    if let Some(ws) = ws_match.as_ref().filter(|m| m.outside_range) {
+        let inline_diff = find_closest_region_inline_diff(
+            ctx.normalized_content,
+            ctx.norm_target,
+            Some(ws.start_line),
+            Some(ws.end_line),
+        );
+        let nearby = format_nearby_lines(
+            ctx.normalized_content,
+            Some(ws.start_line),
+            Some(ws.end_line),
+            &inline_diff,
+        );
+        return format!("{ws_hint}{nearby}{eof_nl_hint}");
     }
 
     let actual_line_count = get_content_line_count(ctx.normalized_content, ctx.line_starts);
@@ -165,6 +183,35 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
         &inline_diff,
     );
     format!("{ws_hint}{nearby}{eof_nl_hint}")
+}
+
+fn build_stale_not_found_hints(ctx: &HunkMatchContext<'_>) -> String {
+    let ws_hint = detect_whitespace_mismatch(
+        ctx.normalized_content,
+        ctx.norm_target,
+        0,
+        ctx.normalized_content.len(),
+        false,
+        ctx.line_starts,
+    )
+    .map(|h| format!("\n  {}", h.message))
+    .unwrap_or_default();
+    let inline_diff =
+        find_closest_region_inline_diff(ctx.normalized_content, ctx.norm_target, None, None);
+    let diff_hint = if inline_diff.is_empty() {
+        String::new()
+    } else {
+        format!("\n  {inline_diff}")
+    };
+    let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
+        ctx.normalized_content,
+        ctx.norm_target,
+        0,
+        ctx.normalized_content.len(),
+    )
+    .map(|h| format!("\n  Hint: {h}"))
+    .unwrap_or_default();
+    format!("{ws_hint}{diff_hint}{eof_nl_hint}")
 }
 
 fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
@@ -565,7 +612,12 @@ pub(crate) fn plan_hunks_for_content(
                         &norm_target,
                         near,
                     );
-                    err = format!("{err} [rev:{rev}]\n{snippet}");
+                    let mismatch_hints = if err.contains("exact target text not found") {
+                        build_stale_not_found_hints(&ctx)
+                    } else {
+                        String::new()
+                    };
+                    err = format!("{err} [rev:{rev}]{mismatch_hints}\n{snippet}");
                 } else if idx > 0
                     && hunk_matches_prior_replacement(
                         normalized_content,

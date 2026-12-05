@@ -390,16 +390,23 @@ fn find_trimmed_line_matches(
     hits
 }
 
+pub(crate) struct WhitespaceMismatchHint {
+    pub(crate) message: String,
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) outside_range: bool,
+}
+
 /// Detects when a failed literal target matches file lines modulo leading/trailing whitespace
 /// (e.g. tab-vs-space or indentation width mismatch), within a bounded line scan budget.
-pub(crate) fn detect_whitespace_mismatch_hint(
+pub(crate) fn detect_whitespace_mismatch(
     normalized_content: &str,
     norm_target: &str,
     window_start: usize,
     window_end: usize,
     has_range: bool,
     line_starts: &[usize],
-) -> Option<String> {
+) -> Option<WhitespaceMismatchHint> {
     let body = norm_target.strip_suffix('\n').unwrap_or(norm_target);
     let target_lines: Vec<&str> = body.split('\n').collect();
     let target_trimmed: Vec<&str> = target_lines.iter().map(|l| l.trim()).collect();
@@ -421,7 +428,7 @@ pub(crate) fn detect_whitespace_mismatch_hint(
         offset_to_line(line_starts, window_end.saturating_sub(1)).min(file_lines.len())
     };
 
-    let mut scope_prefix = "";
+    let mut outside_range = false;
     let mut hits = find_trimmed_line_matches(
         &file_lines,
         &target_lines,
@@ -438,7 +445,7 @@ pub(crate) fn detect_whitespace_mismatch_hint(
             file_lines.len(),
         );
         if !hits.is_empty() {
-            scope_prefix = " outside range";
+            outside_range = true;
         }
     }
     let &first_idx = hits.first()?;
@@ -461,16 +468,22 @@ pub(crate) fn detect_whitespace_mismatch_hint(
     } else {
         String::new()
     };
+    let scope_prefix = if outside_range { " outside range" } else { "" };
     let only_trailing = reasons.len() == 1 && reasons[0] == "trailing whitespace differs";
     let advice = if only_trailing {
         "Match trailing whitespace or inspect nearby lines."
     } else {
         "Match file indentation (→ = tab) or retry with ignoreIndentation: true."
     };
-    Some(format!(
-        "Whitespace mismatch{scope_prefix} at {loc}{more_suffix}: {}. {advice}",
-        reasons.join("; ")
-    ))
+    Some(WhitespaceMismatchHint {
+        message: format!(
+            "Whitespace mismatch{scope_prefix} at {loc}{more_suffix}: {}. {advice}",
+            reasons.join("; ")
+        ),
+        start_line: start_ln,
+        end_line: end_ln,
+        outside_range,
+    })
 }
 
 pub(crate) fn detect_eof_trailing_newline_mismatch_hint(

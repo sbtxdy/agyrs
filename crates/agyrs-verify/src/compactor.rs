@@ -8,6 +8,7 @@ use crate::log_rules::{
 use crate::root_cause::{
     DiagnosticKind, collect_diagnostic_diff_lines, diagnostics, group_failure_lines, is_hint,
     is_js_test_error_line, is_js_test_frame_line, is_pytest_error_line, is_pytest_frame_line,
+    is_rust_panic_header, is_rust_panic_payload_line,
 };
 use crate::source_context::{extract_top_error_contexts, is_dependency_frame_line};
 use crate::template_fold::fold_repetitive_log_templates;
@@ -365,7 +366,13 @@ fn pack_diagnostic_headers(
                 {
                     core.insert(arrow);
                 }
-                if let Some(assertion) = (block.start + 1..block.end)
+                if is_rust_panic_header(&lines[block.start]) {
+                    if let Some(payload) = (block.start + 1..block.end)
+                        .find(|&i| is_rust_panic_payload_line(&lines[i]))
+                    {
+                        core.insert(payload);
+                    }
+                } else if let Some(assertion) = (block.start + 1..block.end)
                     .find(|&i| lines[i].trim_start().starts_with("assertion "))
                 {
                     core.insert(assertion);
@@ -1429,5 +1436,63 @@ mod tests {
             "chars={}\n{tight}",
             tight.chars().count()
         );
+    }
+
+    #[test]
+    fn compacts_rust_173_non_assertion_panic_keeping_payload_line() {
+        let mut lines = vec![
+            "running 3 tests".to_string(),
+            "---- parser::unwrap_none stdout ----".to_string(),
+            "thread 'parser::unwrap_none' panicked at src/parser.rs:42:9:".to_string(),
+            "called `Option::unwrap()` on a `None` value".to_string(),
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+                .to_string(),
+            "stack backtrace:".to_string(),
+        ];
+        for i in 0..25 {
+            lines.push(format!(
+                "  {i:>2}: std::panicking::frame_{i}_{}",
+                "a".repeat(48)
+            ));
+        }
+        lines.extend([
+            "---- slice::oob stdout ----".to_string(),
+            "thread 'slice::oob' panicked at src/slice.rs:19:5:".to_string(),
+            "index out of bounds: the len is 2 but the index is 7".to_string(),
+            "stack backtrace:".to_string(),
+        ]);
+        for i in 0..25 {
+            lines.push(format!(
+                "  {i:>2}: std::panicking::oob_{i}_{}",
+                "b".repeat(48)
+            ));
+        }
+        lines.extend([
+            "---- fsm::custom_panic stdout ----".to_string(),
+            "thread 'fsm::custom_panic' panicked at src/fsm.rs:88:13:".to_string(),
+            "unexpected state transition: Closed -> Active".to_string(),
+            "  detail: connection dropped before handshake".to_string(),
+            "note: run with `RUST_BACKTRACE=1`".to_string(),
+            "test result: FAILED. 0 passed; 3 failed; 0 ignored".to_string(),
+        ]);
+
+        let out = compact_long_failure_lines(&lines, 750);
+        assert!(
+            out.chars().count() <= 750,
+            "chars={}\n{out}",
+            out.chars().count()
+        );
+        for needle in [
+            "thread 'parser::unwrap_none' panicked at src/parser.rs:42:9:",
+            "called `Option::unwrap()` on a `None` value",
+            "thread 'slice::oob' panicked at src/slice.rs:19:5:",
+            "index out of bounds: the len is 2 but the index is 7",
+            "thread 'fsm::custom_panic' panicked at src/fsm.rs:88:13:",
+            "unexpected state transition: Closed -> Active",
+            "detail: connection dropped before handshake",
+            "test result: FAILED. 0 passed; 3 failed; 0 ignored",
+        ] {
+            assert!(out.contains(needle), "missing {needle}:\n{out}");
+        }
     }
 }

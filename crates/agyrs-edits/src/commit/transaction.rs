@@ -1,4 +1,4 @@
-//! Phase 2 Windows-safe temp-file backup-swap commit (parallel CAS/staging/cleanup under COMMIT_MUTEX) and reverse-order disk rollback.
+//! Phase 2 atomic backup-swap commit under COMMIT_MUTEX.
 
 use super::rollback::{clean_backup_files_collect_warnings, rollback_committed_steps};
 use super::{CommitWriteError, RollbackFailure};

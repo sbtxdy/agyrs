@@ -6,6 +6,8 @@ mod storage;
 mod tests;
 
 use crate::commit::transaction::commit_mutex;
+use crate::lock_diagnostics::LockConflicts;
+use crate::services::LockDiagnostics;
 use crate::types::PlannedWrite;
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path};
@@ -46,9 +48,13 @@ pub fn close_checkpoint_session() {
 
 pub fn has_active_checkpoints() -> bool {
     let guard = SESSION.lock();
-    guard
-        .as_ref()
-        .is_some_and(|session| !session.records.is_empty() || !session.labels.is_empty())
+    guard.as_ref().is_some_and(|session| {
+        session.records.iter().any(|r| r.id > session.floor)
+            || session
+                .labels
+                .values()
+                .any(|&anchor| anchor >= session.floor)
+    })
 }
 
 #[derive(Default)]
@@ -163,6 +169,16 @@ impl Session {
     fn expire_through(&mut self, id: u64) {
         self.floor = self.floor.max(id);
         self.labels.retain(|_, anchor| *anchor >= self.floor);
+        let expired_ids: Vec<u64> = self
+            .records
+            .iter()
+            .filter(|r| r.id < self.floor)
+            .map(|r| r.id)
+            .collect();
+        for expired_id in expired_ids {
+            self.remove_record(expired_id);
+            self.pending.remove(&expired_id);
+        }
     }
 
     fn record(
@@ -186,6 +202,28 @@ impl Session {
     }
 
     fn resolve(&self, root: &Path, target: &str) -> Result<u64, String> {
+        if target == "last" {
+            let latest_tx = self
+                .records
+                .iter()
+                .rev()
+                .find(|r| r.root == root && r.id > self.floor)
+                .ok_or_else(|| {
+                    if self.floor > 0 {
+                        "No active transactions in this workspace (earlier history has expired)"
+                            .to_string()
+                    } else {
+                        "No transactions recorded in this workspace".to_string()
+                    }
+                })?;
+            let prev = self
+                .records
+                .iter()
+                .rev()
+                .find(|r| r.root == root && r.id < latest_tx.id && r.id >= self.floor)
+                .map(|r| r.id);
+            return Ok(prev.unwrap_or(self.floor));
+        }
         let id = if let Some(id) = parse_id(target) {
             if id < self.floor {
                 return Err("Checkpoint has expired".into());
@@ -204,15 +242,18 @@ impl Session {
                 return Err(format!("Unknown transaction {target} in this workspace"));
             }
             id
-        } else {
-            let id = *self
-                .labels
-                .get(&(root.to_owned(), target.to_owned()))
-                .ok_or_else(|| format!("Unknown checkpoint {target} in this workspace"))?;
+        } else if let Some(&id) = self.labels.get(&(root.to_owned(), target.to_owned())) {
             if id < self.floor {
                 return Err("Checkpoint has expired".into());
             }
             id
+        } else if target == "initial" {
+            if self.floor > 0 {
+                return Err("Checkpoint has expired".into());
+            }
+            0
+        } else {
+            return Err(format!("Unknown checkpoint {target} in this workspace"));
         };
         Ok(id)
     }
@@ -473,6 +514,7 @@ impl Request {
         scope: restore::RestoreScope<'_>,
         max_bytes: usize,
         config: ToolRuntimeConfig,
+        locks: &LockConflicts,
     ) -> Result<String, String> {
         let canon_root = scope.canon_root;
         if self.action != Action::Rollback && (self.force || self.dry_run) {
@@ -496,9 +538,10 @@ impl Request {
                             && s.len() <= 128
                             && !s.chars().any(char::is_control)
                             && parse_id(s).is_none()
+                            && s != "last"
                     })
                     .ok_or_else(|| {
-                        "mark requires a label of 1-128 bytes distinct from a transaction ID"
+                        "mark requires a label of 1-128 bytes distinct from a transaction ID or reserved target (\"last\")"
                             .to_string()
                     })?;
                 if s.labels.len() >= 1024 {
@@ -524,7 +567,7 @@ impl Request {
                     .as_deref()
                     .ok_or("target must name a checkpoint or transaction")?;
                 let id = s.resolve(canon_root, target)?;
-                let changes = restore::since(
+                let (changes, range) = restore::since(
                     s,
                     scope,
                     id,
@@ -544,7 +587,18 @@ impl Request {
                 if self.action == Action::Diff {
                     restore::summarize(s, &changes, max_bytes)
                 } else {
-                    restore::rollback(s, scope, &changes, self.force, self.dry_run, config)
+                    restore::rollback(
+                        s,
+                        scope,
+                        &changes,
+                        restore::RollbackOptions {
+                            force: self.force,
+                            dry_run: self.dry_run,
+                            range,
+                        },
+                        config,
+                        locks,
+                    )
                 }
             }
         }
@@ -563,12 +617,24 @@ pub async fn run_checkpoint_with_writable_dirs(
     config: ToolRuntimeConfig,
     extra_writable_dirs: &[PathBuf],
 ) -> ToolOutput {
+    run_checkpoint_with_services(args, base_cwd, config, extra_writable_dirs, None).await
+}
+
+/// Executes a checkpoint action with additional authorized writable roots and optional host lock diagnostics.
+pub async fn run_checkpoint_with_services(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    extra_writable_dirs: &[PathBuf],
+    lock_diagnostics: Option<&dyn LockDiagnostics>,
+) -> ToolOutput {
     run_checkpoint_inner(
         args,
         base_cwd,
         config,
         crate::commit::fs_ops::is_outside_cwd_write_allowed(),
         extra_writable_dirs.to_vec(),
+        lock_diagnostics,
     )
     .await
 }
@@ -580,7 +646,7 @@ pub(crate) async fn run_checkpoint_with_outside_cwd(
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
 ) -> ToolOutput {
-    run_checkpoint_inner(args, base_cwd, config, allow_outside_cwd, Vec::new()).await
+    run_checkpoint_inner(args, base_cwd, config, allow_outside_cwd, Vec::new(), None).await
 }
 
 async fn run_checkpoint_inner(
@@ -589,6 +655,7 @@ async fn run_checkpoint_inner(
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
     extra_writable_dirs: Vec<PathBuf>,
+    lock_diagnostics: Option<&dyn LockDiagnostics>,
 ) -> ToolOutput {
     if let Some(obj) = args.as_object_mut() {
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
@@ -606,6 +673,8 @@ async fn run_checkpoint_inner(
     }
     let (norm_cwd, canon_cwd) = crate::commit::fs_ops::anchor_workspace_boundary(base_cwd);
     let max_bytes = config.inline_max_bytes;
+    let conflicts = LockConflicts::default();
+    let conflicts_bg = conflicts.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _commit = commit_mutex().blocking_lock();
         with_session(Some(&canon_cwd), |s| {
@@ -615,7 +684,7 @@ async fn run_checkpoint_inner(
                 allow_outside_cwd,
                 extra_writable_dirs: &extra_writable_dirs,
             };
-            req.execute(s, scope, max_bytes, config)
+            req.execute(s, scope, max_bytes, config, &conflicts_bg)
         })
     })
     .await;
@@ -624,5 +693,6 @@ async fn run_checkpoint_inner(
         Ok(Err(err)) => ToolOutput::err(err),
         Err(e) => ToolOutput::err(format!("Checkpoint task failed: {e}")),
     };
-    clamp_output_to_bytes(out, max_bytes)
+    let out = clamp_output_to_bytes(out, max_bytes);
+    conflicts.annotate(out, lock_diagnostics, max_bytes).await
 }

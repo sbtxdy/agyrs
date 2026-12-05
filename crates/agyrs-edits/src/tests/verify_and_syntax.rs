@@ -1,12 +1,15 @@
 //! Phase 1.5 syntax preflight and Phase 3 inline verify log compaction tests.
 
 use super::{TestDir, default_cfg, run_with_syntax};
-use crate::{EditsRuntimeConfig, run_apply_edits};
+use crate::{EditsRuntimeConfig, run_apply_edits, run_apply_edits_with_provider};
+use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use agyrs_core::process::find_windows_git_bash;
+use agyrs_outline::TreeSitterAstAnalyzer;
 use agyrs_verify::{prepare_compact_command_output, render_prepared_to_bytes};
 use serde_json::json;
 use std::fs;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code() {
@@ -430,4 +433,245 @@ async fn syntax_check_delta_avoids_false_positives_on_preexisting_errors() {
     );
     assert!(new_err.text.contains("SYNTAX_ERR_NEW"));
     assert!(!new_err.text.contains("SYNTAX_ERR_OLD"));
+}
+
+#[tokio::test]
+async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexisting_errors() {
+    let dir = TestDir::new("syntax-over-20-preexisting");
+
+    // 1. Real Tree-sitter analyzer (which caps per-file reported issues at 20):
+    //    fixing error #1 in a 25-error Rust file must NOT false-positive on error #21 sliding in.
+    let rs_path = dir.path().join("many_errors.rs");
+    let mut rs_src = String::new();
+    for i in 0..25 {
+        rs_src.push_str(&format!("fn f_{i:02}() {{ let v_{i:02} = ; }}\n"));
+    }
+    fs::write(&rs_path, &rs_src).expect("seed many_errors.rs");
+    let ts_analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    let fix_first = run_apply_edits_with_provider(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "many_errors.rs",
+                "target": "fn f_00() { let v_00 = ; }",
+                "replacement": "fn f_00() { let v_00 = 0; }"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(ts_analyzer.clone()),
+    )
+    .await;
+    assert!(
+        !fix_first.is_error,
+        "fixing error #1 in >20-error file must pass strict syntax check: {}",
+        fix_first.text
+    );
+
+    // Introducing an unclosed brace while fixing error #2 must still be blocked by strict check.
+    let break_brace = run_apply_edits_with_provider(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "many_errors.rs",
+                "target": "fn f_01() { let v_01 = ; }",
+                "replacement": "fn f_01() { let v_01 = 1;"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(ts_analyzer),
+    )
+    .await;
+    assert!(
+        break_brace.is_error && break_brace.text.contains("[effects: none]"),
+        "introducing unclosed brace must remain blocked: {}",
+        break_brace.text
+    );
+
+    // 2. Uncapped analyzer (>20 issues returned directly): fixing #1 succeeds, and >20 net-new
+    //    errors are capped to 20 formatted lines with a `+N more` summary after full diffing.
+    let mock_path = dir.path().join("mock_many.rs");
+    let mut mock_src = String::new();
+    for i in 0..25 {
+        mock_src.push_str(&format!("let e_{i:02} = SYNTAX_ERR_{i:02};\n"));
+    }
+    fs::write(&mock_path, &mock_src).expect("seed mock_many.rs");
+    let fix_mock = run_with_syntax(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "mock_many.rs",
+                "target": "let e_00 = SYNTAX_ERR_00;",
+                "replacement": "let e_00 = 0;"
+            }]
+        }),
+        &dir,
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !fix_mock.is_error,
+        "fixing 1 of 25 errors on uncapped analyzer must pass: {}",
+        fix_mock.text
+    );
+
+    let mut twenty_five_new = String::new();
+    for i in 0..25 {
+        twenty_five_new.push_str(&format!("let n_{i:02} = SYNTAX_ERR_NEW_{i:02};\n"));
+    }
+    let burst_err = run_with_syntax(
+        json!({
+            "syntaxCheck": "strict",
+            "edits": [{
+                "path": "burst.rs",
+                "create": twenty_five_new
+            }]
+        }),
+        &dir,
+        default_cfg(),
+    )
+    .await;
+    assert!(burst_err.is_error);
+    assert_eq!(
+        burst_err.text.matches("[syntax_error]").count(),
+        20,
+        "expected reported net-new issues capped at 20: {}",
+        burst_err.text
+    );
+    assert!(
+        burst_err.text.contains("(+5 more syntax issue(s))"),
+        "expected overflow summary: {}",
+        burst_err.text
+    );
+}
+
+#[tokio::test]
+async fn sig_impact_handles_single_quoted_strings_python_comments_and_rust_lifetimes() {
+    let dir = TestDir::new("sig-impact-quotes-comments");
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. TypeScript single-quoted URL containing `//` must not truncate the rest of the signature.
+    let ts_path = dir.path().join("client.ts");
+    fs::write(
+        &ts_path,
+        "export function fetchApi(url: string = 'http://localhost:8080', timeout: number = 10): number {\n  return timeout;\n}\n",
+    )
+    .expect("seed client.ts");
+    let ts_sig = run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "client.ts",
+                "target": "timeout: number = 10",
+                "replacement": "timeout: number = 20"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer.clone()),
+    )
+    .await;
+    assert!(!ts_sig.is_error, "{}", ts_sig.text);
+    assert!(
+        ts_sig.text.contains("[api-impact:")
+            && ts_sig.text.contains("client.ts:fetchApi [sig changed]"),
+        "parameter change after single-quoted http:// must trigger api-impact: {}",
+        ts_sig.text
+    );
+
+    // 2. Python `#` comment in multi-line signature must be ignored, while `'#'` string and `//` stay active.
+    let py_path = dir.path().join("calc.py");
+    fs::write(
+        &py_path,
+        "def calc(\n    x: int = 10 // 2,  # old comment\n    sep: str = '#',\n) -> int:\n    return x\n",
+    )
+    .expect("seed calc.py");
+    let py_comment_only = run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "calc.py",
+                "target": "# old comment",
+                "replacement": "# updated comment"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer.clone()),
+    )
+    .await;
+    assert!(!py_comment_only.is_error, "{}", py_comment_only.text);
+    assert!(
+        !py_comment_only.text.contains("[api-impact:"),
+        "editing Python # comment must not false-positive api-impact: {}",
+        py_comment_only.text
+    );
+
+    let py_real_change = run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "calc.py",
+                "target": "sep: str = '#'",
+                "replacement": "sep: str = ':'"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer.clone()),
+    )
+    .await;
+    assert!(!py_real_change.is_error, "{}", py_real_change.text);
+    assert!(
+        py_real_change.text.contains("[api-impact:")
+            && py_real_change.text.contains("calc.py:calc [sig changed]"),
+        "changing single-quoted '#' default must trigger api-impact: {}",
+        py_real_change.text
+    );
+
+    // 3. Rust lifetimes `'a` must not be confused with single-quoted strings.
+    let rs_path = dir.path().join("parse.rs");
+    fs::write(
+        &rs_path,
+        "pub fn parse<'a>(input: &'a str) -> &'a str {\n    input\n}\n",
+    )
+    .expect("seed parse.rs");
+    let rs_body_only = run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "parse.rs",
+                "target": "    input",
+                "replacement": "    input.trim()"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer.clone()),
+    )
+    .await;
+    assert!(!rs_body_only.is_error, "{}", rs_body_only.text);
+    assert!(
+        !rs_body_only.text.contains("[api-impact:"),
+        "body-only edit in Rust fn with lifetimes must not false-positive api-impact: {}",
+        rs_body_only.text
+    );
+    let rs_sig_change = run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "parse.rs",
+                "target": "pub fn parse<'a>(input: &'a str) -> &'a str {",
+                "replacement": "pub fn parse<'a>(input: &'a str, limit: usize) -> &'a str {"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer),
+    )
+    .await;
+    assert!(!rs_sig_change.is_error, "{}", rs_sig_change.text);
+    assert!(
+        rs_sig_change.text.contains("[api-impact:")
+            && rs_sig_change.text.contains("parse.rs:parse [sig changed]"),
+        "adding param after Rust lifetime must trigger api-impact: {}",
+        rs_sig_change.text
+    );
 }

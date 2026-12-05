@@ -197,9 +197,10 @@ pub(crate) fn check_whole_file_rev(
             item.rel_path
         )
     })?;
-    let actual = agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(source));
+    let normalized = agyrs_core::encoding::normalize_crlf_cow(source);
+    let actual = agyrs_core::rev::content_rev(&normalized);
     if &actual != expected {
-        let snippet = crate::plan::closest_region::revision_context(source, "", Some(1));
+        let snippet = crate::plan::closest_region::revision_context(&normalized, "", Some(1));
         return Err(format!(
             "{}: 'expectedRev' mismatch; expected {expected} [rev:{actual}]\n{snippet}",
             item.rel_path

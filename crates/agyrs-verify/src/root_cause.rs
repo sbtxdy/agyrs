@@ -92,7 +92,36 @@ pub(crate) fn is_hint(line: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case("did you mean"))
 }
 
-fn collect_rust_panic_diff_lines(lines: &[String], start: usize, end: usize) -> Vec<usize> {
+const MAX_PANIC_PAYLOAD_LINES: usize = 4;
+
+fn collect_rust_panic_diff_lines(
+    lines: &[String],
+    start: usize,
+    end: usize,
+    existing: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let is_panic = start
+        .checked_sub(1)
+        .and_then(|h| lines.get(h))
+        .is_some_and(|h| is_rust_panic_header(h));
+    if is_panic {
+        let mut extra_payload = 0usize;
+        for (offset, line) in lines[start..end].iter().enumerate() {
+            let idx = start + offset;
+            if !is_rust_panic_payload_line(line) {
+                break;
+            }
+            if existing.contains(&idx) {
+                continue;
+            }
+            out.push(idx);
+            extra_payload += 1;
+            if extra_payload >= 2 {
+                break;
+            }
+        }
+    }
     let mut left = None;
     let mut right = None;
     for (offset, line) in lines[start..end].iter().enumerate() {
@@ -104,7 +133,6 @@ fn collect_rust_panic_diff_lines(lines: &[String], start: usize, end: usize) -> 
             right = Some(idx);
         }
     }
-    let mut out = Vec::new();
     if let Some(i) = left {
         out.push(i);
     }
@@ -228,7 +256,7 @@ pub(crate) fn collect_diagnostic_diff_lines(
 ) -> Vec<usize> {
     let mut extras = match kind {
         DiagnosticKind::Traceback => Vec::new(),
-        DiagnosticKind::Compiler => collect_rust_panic_diff_lines(lines, start, end),
+        DiagnosticKind::Compiler => collect_rust_panic_diff_lines(lines, start, end, existing),
         DiagnosticKind::JsTest => collect_js_diff_lines(lines, start, end),
         DiagnosticKind::Pytest => collect_pytest_diff_lines(lines, start, end, existing),
     };
@@ -246,6 +274,19 @@ fn compiler_detail(line: &str) -> bool {
             .trim_start()
             .starts_with('|')
         || is_hint(line)
+}
+
+pub(crate) fn is_rust_panic_header(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("thread '") && trimmed.contains(" panicked at ")
+}
+
+pub(crate) fn is_rust_panic_payload_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.is_empty()
+        && !trimmed.starts_with("left:")
+        && !trimmed.starts_with("right:")
+        && !compiler_detail(trimmed)
 }
 
 fn is_rust_assertion_line(line: &str) -> bool {
@@ -433,8 +474,54 @@ fn match_compiler_header<S: AsRef<str>>(
     }
 }
 
-fn consume_compiler_details<S: AsRef<str>>(lines: &[S], mut i: usize, is_panic: bool) -> usize {
+fn is_panic_payload_stop<S: AsRef<str>>(
+    lines: &[S],
+    raw: &str,
+    trimmed: &str,
+    next_idx: usize,
+) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("note:")
+        || trimmed.starts_with("stack backtrace:")
+        || trimmed.starts_with("left:")
+        || trimmed.starts_with("right:")
+        || trimmed == "failures:"
+        || (trimmed.starts_with("---- ") && trimmed.ends_with(" ----"))
+        || (trimmed.starts_with("test ")
+            && (trimmed.ends_with(" ... ok")
+                || trimmed.ends_with(" ... FAILED")
+                || trimmed.ends_with(" ... ignored")))
+        || trimmed.starts_with("test result:")
+        || trimmed.starts_with("Traceback (most recent call last):")
+        || is_js_fail_header(trimmed)
+        || is_jest_bullet_header(trimmed)
+        || is_vitest_failed_banner(trimmed)
+        || is_pytest_section_header(trimmed)
+        || parse_pytest_failed_line(trimmed).is_some()
+        || match_compiler_header(lines, trimmed, next_idx).is_some()
+        || compiler_detail(raw)
+}
+
+fn consume_compiler_details<S: AsRef<str>>(
+    lines: &[S],
+    mut i: usize,
+    is_panic: bool,
+    expect_panic_payload: bool,
+) -> usize {
     let mut next = i;
+    if is_panic && expect_panic_payload {
+        let mut payload_lines = 0usize;
+        while next < lines.len() && payload_lines < MAX_PANIC_PAYLOAD_LINES {
+            let raw = lines[next].as_ref();
+            let trimmed = raw.trim();
+            if is_panic_payload_stop(lines, raw, trimmed, next + 1) {
+                break;
+            }
+            next += 1;
+            i = next;
+            payload_lines += 1;
+        }
+    }
     while next < lines.len() {
         let detail = lines[next].as_ref();
         next += 1;
@@ -780,8 +867,9 @@ pub(crate) fn diagnostics<S: AsRef<str>>(lines: &[S]) -> Vec<Diagnostic> {
             continue;
         }
         if let Some(key) = match_compiler_header(lines, line, i) {
-            let is_panic = line.starts_with("thread '") && line.contains(" panicked at ");
-            i = consume_compiler_details(lines, i, is_panic);
+            let is_panic = is_rust_panic_header(line);
+            let expect_panic_payload = is_panic && line.ends_with(':');
+            i = consume_compiler_details(lines, i, is_panic, expect_panic_payload);
             found.push(Diagnostic {
                 start,
                 end: i,
@@ -1136,6 +1224,36 @@ mod tests {
         assert_eq!(blocks[0].end, 6);
         assert_eq!(blocks[1].kind, DiagnosticKind::Compiler);
         assert_eq!(blocks[1].start, 9);
-        assert_eq!(blocks[1].end, 10);
+        assert_eq!(blocks[1].end, 11);
+    }
+
+    #[test]
+    fn rust_173_non_assertion_panic_captures_payload_and_stops_at_boundaries() {
+        let lines = [
+            "---- unwrap::boom stdout ----",
+            "thread 'unwrap::boom' panicked at src/unwrap.rs:14:9:",
+            "called `Option::unwrap()` on a `None` value",
+            "note: run with `RUST_BACKTRACE=1`",
+            "stack backtrace:",
+            "   0: std::panicking::begin_panic",
+            "---- multi::boom stdout ----",
+            "thread 'multi::boom' panicked at src/multi.rs:22:5:",
+            "custom state error:",
+            "  expected Connected",
+            "",
+            "unrelated stdout line after blank line",
+            "---- capped::boom stdout ----",
+            "thread 'capped::boom' panicked at src/capped.rs:30:5:",
+            "payload line 1",
+            "payload line 2",
+            "payload line 3",
+            "payload line 4",
+            "payload line 5 should be excluded",
+        ];
+        let blocks = diagnostics(&lines);
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert_eq!((blocks[0].start, blocks[0].end), (1, 4));
+        assert_eq!((blocks[1].start, blocks[1].end), (7, 10));
+        assert_eq!((blocks[2].start, blocks[2].end), (13, 18));
     }
 }

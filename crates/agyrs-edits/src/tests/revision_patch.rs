@@ -1,6 +1,7 @@
 //! End-to-end tests for revision guards and line-anchored unified patches.
 use super::{TestDir, default_cfg};
 use crate::run_apply_edits;
+use agyrs_core::rev::content_rev;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -205,26 +206,33 @@ async fn patch_reports_unprefixed_blank_context_line_and_tolerates_empty_hunks_a
     let path = dir.path().join("a.txt");
     fs::write(&path, "old\n\nend\n").expect("write");
 
-    // 1. Unprefixed empty line inside a hunk produces an actionable leading-space hint.
+    // 1. Unprefixed empty line inside a counted hunk is tolerated as an empty context line.
     let unprefixed = apply(
         &dir,
         json!({"path": "a.txt", "patch": "@@ -1,3 +1,3 @@\n-old\n+new\n\n end\n"}),
     )
     .await;
     assert!(
-        unprefixed.is_error
-            && unprefixed.text.contains("[effects: none]")
-            && unprefixed.text.contains("unprefixed empty line")
-            && unprefixed.text.contains("leading space ' '"),
-        "unexpected blank context error: {}",
+        !unprefixed.is_error,
+        "unprefixed blank context line in counted hunk should succeed: {}",
         unprefixed.text
     );
-    assert_eq!(
-        fs::read_to_string(&path).expect("unchanged"),
-        "old\n\nend\n"
+    assert_eq!(fs::read_to_string(&path).expect("updated"), "new\n\nend\n");
+
+    // 1b. Line-count and context mismatch guards remain strictly enforced.
+    let bad_count = apply(
+        &dir,
+        json!({"path": "a.txt", "patch": "@@ -1,4 +1,4 @@\n-new\n+again\n\n end\n"}),
+    )
+    .await;
+    assert!(
+        bad_count.is_error && bad_count.text.contains("[effects: none]"),
+        "short hunk must still fail: {}",
+        bad_count.text
     );
 
-    // 2. Properly prefixed blank context line succeeds alongside default empty `"hunks": []`.
+    // Reset and verify properly prefixed blank context line succeeds alongside default empty `"hunks": []`.
+    fs::write(&path, "old\n\nend\n").expect("reset");
     let ok = apply(
         &dir,
         json!({
@@ -277,5 +285,119 @@ async fn patch_reports_unprefixed_blank_context_line_and_tolerates_empty_hunks_a
     assert_eq!(
         fs::read_to_string(&path).expect("still new"),
         "new\n\nend\n"
+    );
+}
+
+#[tokio::test]
+async fn patch_tolerates_git_diff_extended_headers() {
+    let dir = TestDir::new("patch-git-ext-headers");
+    let path = dir.path().join("mod.rs");
+    fs::write(&path, "pub fn old_name() -> i32 {\n    1\n}\n").expect("seed mod.rs");
+
+    let patch = concat!(
+        "diff --git a/mod.rs b/mod.rs\n",
+        "old mode 100644\n",
+        "new mode 100755\n",
+        "similarity index 90%\n",
+        "rename from old_mod.rs\n",
+        "rename to mod.rs\n",
+        "index 1111111..2222222 100755\n",
+        "--- a/mod.rs\n",
+        "+++ b/mod.rs\n",
+        "@@ -1,3 +1,3 @@\n",
+        " pub fn old_name() -> i32 {\n",
+        "-    1\n",
+        "+    2\n",
+        " }\n",
+    );
+    let out = apply(&dir, json!({"path": "mod.rs", "patch": patch})).await;
+    assert!(
+        !out.is_error,
+        "git extended headers must be tolerated: {}",
+        out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("patched"),
+        "pub fn old_name() -> i32 {\n    2\n}\n"
+    );
+}
+
+#[tokio::test]
+async fn stale_expected_rev_rebase_failure_preserves_whitespace_and_inline_diff_hints() {
+    let dir = TestDir::new("stale-rev-rich-hints");
+    let path = dir.path().join("app.rs");
+    fs::write(&path, "fn main() {\n    let count = 1;\n}\n").expect("seed app.rs");
+    let old_rev = content_rev("fn main() {\n    let count = 1;\n}\n");
+
+    // External update changes indentation to a tab and updates value to 2.
+    fs::write(&path, "fn main() {\n\tlet count = 2;\n}\n").expect("external update");
+    let new_rev = content_rev("fn main() {\n\tlet count = 2;\n}\n");
+
+    // 1. Whitespace-only mismatch on stale rebase preserves `Whitespace mismatch` hint.
+    let ws_fail = apply(
+        &dir,
+        json!({
+            "path": "app.rs",
+            "expectedRev": old_rev,
+            "target": "    let count = 2;",
+            "replacement": "    let count = 3;"
+        }),
+    )
+    .await;
+    assert!(ws_fail.is_error);
+    assert!(
+        ws_fail.text.contains(&format!("[rev:{new_rev}]"))
+            && ws_fail.text.contains("Whitespace mismatch")
+            && ws_fail.text.contains("Current lines"),
+        "expected whitespace mismatch hint on stale rebase: {}",
+        ws_fail.text
+    );
+
+    // 2. Character-level token mismatch on stale rebase preserves inline `Diff L...` hint.
+    let diff_fail = apply(
+        &dir,
+        json!({
+            "path": "app.rs",
+            "expectedRev": old_rev,
+            "target": "\tlet count = 1;",
+            "replacement": "\tlet count = 9;"
+        }),
+    )
+    .await;
+    assert!(diff_fail.is_error);
+    assert!(
+        diff_fail.text.contains(&format!("[rev:{new_rev}]"))
+            && diff_fail.text.contains("Diff L2:")
+            && diff_fail.text.contains("Current lines"),
+        "expected char-level Diff hint on stale rebase: {}",
+        diff_fail.text
+    );
+}
+
+#[tokio::test]
+async fn whole_file_expected_rev_mismatch_strips_cr_on_crlf_files() {
+    let dir = TestDir::new("whole-file-rev-crlf");
+    let path = dir.path().join("win.txt");
+    fs::write(&path, "alpha\r\nbeta\r\ngamma\r\n").expect("seed win.txt");
+
+    let out = apply(
+        &dir,
+        json!({
+            "path": "win.txt",
+            "delete": true,
+            "expectedRev": "000000000000"
+        }),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        out.text.contains("'expectedRev' mismatch") && out.text.contains("Current lines"),
+        "unexpected whole-file rev error: {}",
+        out.text
+    );
+    assert!(
+        !out.text.contains('\r'),
+        "whole-file expectedRev mismatch excerpt must not leak bare CR: {:?}",
+        out.text
     );
 }

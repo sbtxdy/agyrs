@@ -248,9 +248,18 @@ pub(crate) fn parse_and_normalize_input_edits(
 
         let mut entry_errors = collect_unknown_edit_entry_key_errors(entry_obj);
         let mut normalized_hunks = Vec::new();
-        let has_flat_hunk = entry_obj
+        let mut active_flat_keys: Vec<&str> = entry_obj
             .iter()
-            .any(|(k, v)| is_flat_hunk_key(k) && !v.is_null());
+            .filter(|(k, v)| {
+                is_flat_hunk_key(k)
+                    && !v.is_null()
+                    && !(matches!(k.as_str(), "replaceAll" | "ignoreIndentation" | "regex")
+                        && **v == Value::Bool(false))
+            })
+            .map(|(k, _)| k.as_str())
+            .collect();
+        active_flat_keys.sort_unstable();
+        let has_flat_hunk = !active_flat_keys.is_empty();
 
         let path = match entry_obj.get("path") {
             Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.clone()),
@@ -299,17 +308,32 @@ pub(crate) fn parse_and_normalize_input_edits(
             );
         }
         if has_flat_hunk {
+            let listed_keys = active_flat_keys
+                .iter()
+                .map(|k| format!("'{k}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let has_flat_text_key = active_flat_keys.iter().any(|k| {
+                matches!(
+                    *k,
+                    "target" | "replacement" | "oldText" | "old_string" | "newText" | "new_string"
+                )
+            });
             if has_patch_conflicting_hunks {
-                entry_errors.push(
-                    "cannot combine flat hunk fields ('target'/'replacement') with 'hunks'"
-                        .to_string(),
-                );
+                if has_flat_text_key {
+                    entry_errors.push(format!(
+                        "cannot combine flat hunk fields ({listed_keys}) with 'hunks'"
+                    ));
+                } else {
+                    entry_errors.push(format!(
+                        "hunk option field(s) {listed_keys} cannot be set alongside 'hunks'; place them inside each item of 'hunks[]' instead"
+                    ));
+                }
             } else if create.is_some() || delete {
-                entry_errors.push(
-                    "cannot combine flat hunk fields ('target'/'replacement') with 'create' or 'delete'"
-                        .to_string(),
-                );
-            } else {
+                entry_errors.push(format!(
+                    "cannot combine flat hunk fields ({listed_keys}) with 'create' or 'delete'"
+                ));
+            } else if patch.is_none() {
                 let flat_hunk_map: Map<String, Value> = entry_obj
                     .iter()
                     .filter(|(k, v)| is_flat_hunk_key(k) && !v.is_null())

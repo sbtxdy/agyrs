@@ -23,11 +23,28 @@ fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
     Some((start, old_len, new_len))
 }
 
+fn is_git_extended_header(line: &str) -> bool {
+    [
+        "old mode ",
+        "new mode ",
+        "deleted file mode ",
+        "new file mode ",
+        "similarity index ",
+        "dissimilarity index ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+        "index ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
 pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
     let mut lines = patch.lines().peekable();
-    if lines.next_if(|s| s.starts_with("diff --git ")).is_some() {
-        lines.next_if(|s| s.starts_with("index "));
-    }
+    let _ = lines.next_if(|s| s.starts_with("diff --git "));
+    while lines.next_if(|s| is_git_extended_header(s)).is_some() {}
     if let Some(old) = lines.next_if(|s| s.starts_with("--- ")) {
         let new = lines
             .next_if(|s| s.starts_with("+++ "))
@@ -58,16 +75,11 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
             let line = lines
                 .next()
                 .ok_or("patch ended before declared hunk line counts")?;
-            let (use_old, use_new) = match line.as_bytes().first() {
-                Some(b' ') => (true, true),
-                Some(b'-') => (true, false),
-                Some(b'+') => (false, true),
-                None => {
-                    return Err(
-                        "patch hunk contains an unprefixed empty line (blank context lines must start with a single leading space ' ')"
-                            .into(),
-                    );
-                }
+            let (use_old, use_new, content) = match line.as_bytes().first() {
+                Some(b' ') => (true, true, &line[1..]),
+                Some(b'-') => (true, false, &line[1..]),
+                Some(b'+') => (false, true, &line[1..]),
+                None => (true, true, ""),
                 _ => return Err("patch hunk body or declared line counts are invalid".into()),
             };
             if use_old && use_new {
@@ -87,7 +99,7 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
                         return Err("patch hunk exceeds its declared count or EOF marker".into());
                     }
                     *count += 1;
-                    buf.push_str(&line[1..]);
+                    buf.push_str(content);
                     *eof = at_eof;
                     if !at_eof {
                         buf.push('\n');

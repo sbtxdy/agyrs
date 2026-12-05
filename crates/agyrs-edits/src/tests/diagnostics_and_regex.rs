@@ -673,3 +673,45 @@ async fn self_overlapping_targets_rejected_consistently_with_start_line_and_trai
         "foo  \nfoo  \nfoo  \n"
     );
 }
+
+#[tokio::test]
+async fn out_of_range_whitespace_mismatch_shows_nearby_lines_around_actual_hit() {
+    let dir = TestDir::new("ws-outside-range-nearby");
+    let file = dir.path().join("code.rs");
+    let mut lines = Vec::new();
+    for i in 1..=30 {
+        if i == 25 {
+            lines.push("\tperform_action();".to_string());
+        } else {
+            lines.push(format!("let filler_{i} = {i};"));
+        }
+    }
+    fs::write(&file, format!("{}\n", lines.join("\n"))).expect("seed code.rs");
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "code.rs",
+                "hunks": [{
+                    "target": "    perform_action();",
+                    "replacement": "    finish_action();",
+                    "startLine": 1,
+                    "endLine": 5
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(out.is_error);
+    assert!(
+        out.text
+            .contains("Whitespace mismatch outside range at L25")
+            && out.text.contains("Nearby lines (23-27)")
+            && out.text.contains("→perform_action();")
+            && !out.text.contains("let filler_1 = 1;"),
+        "expected Nearby lines centered on actual L25 hit, not caller's wrong L1-L5 range:\n{}",
+        out.text
+    );
+}

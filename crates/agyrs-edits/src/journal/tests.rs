@@ -450,9 +450,13 @@ async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readon
             extra_writable_dirs: &[],
         },
         &[git_change],
-        true,
-        false,
+        restore::RollbackOptions {
+            force: true,
+            dry_run: false,
+            range: None,
+        },
         cfg(),
+        &LockConflicts::default(),
     )
     .expect_err(".git rollback must stay blocked even when allow_outside_cwd is true");
     assert!(
@@ -677,9 +681,9 @@ async fn rollback_restores_file_replaced_by_different_case_directory() {
             extra_writable_dirs: &[],
         },
         &[change],
-        false,
-        false,
+        restore::RollbackOptions::default(),
         cfg(),
+        &LockConflicts::default(),
     )
     .expect("rollback must remove directory and write restored file");
     assert!(
@@ -1020,7 +1024,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         dry_run: false,
         force: false,
     }
-    .execute(&mut session, scope, 9_800, cfg())
+    .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
     .expect("diff t004");
     assert!(
         diff_t4.contains("No changes since t004.") && diff_t4.contains("pass target \"t003\""),
@@ -1036,7 +1040,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         dry_run: false,
         force: false,
     }
-    .execute(&mut session, scope, 9_800, cfg())
+    .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
     .expect("diff floor baseline");
     assert!(
         diff_floor.contains("f4.txt") && diff_floor.contains("+line-4"),
@@ -1052,7 +1056,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         dry_run: false,
         force: false,
     }
-    .execute(&mut session, scope, 9_800, cfg())
+    .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
     .expect("rollback floor baseline");
     assert!(
         rb_floor.contains("Restored 1 path(s)") && rb_floor.contains("f4.txt"),
@@ -1213,9 +1217,9 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         &mut session,
         scope,
         std::slice::from_ref(&cross_change),
-        false,
-        false,
+        restore::RollbackOptions::default(),
         cfg(),
+        &LockConflicts::default(),
     )
     .expect_err("non-force rollback must reject overwriting external before_path");
     assert!(
@@ -1235,9 +1239,13 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         &mut session,
         scope,
         std::slice::from_ref(&cross_change),
-        true,
-        false,
+        restore::RollbackOptions {
+            force: true,
+            dry_run: false,
+            range: None,
+        },
         cfg(),
+        &LockConflicts::default(),
     )
     .expect_err("force rollback must fail on read-only external before_path");
     assert!(
@@ -1273,8 +1281,19 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         before: orig_img,
         after: moved_img,
     };
-    let ext_dir_err = restore::rollback(&mut session, scope, &[dir_change], true, false, cfg())
-        .expect_err("force rollback must never overwrite an external directory");
+    let ext_dir_err = restore::rollback(
+        &mut session,
+        scope,
+        &[dir_change],
+        restore::RollbackOptions {
+            force: true,
+            dry_run: false,
+            range: None,
+        },
+        cfg(),
+        &LockConflicts::default(),
+    )
+    .expect_err("force rollback must never overwrite an external directory");
     assert!(
         ext_dir_err.contains("external directory"),
         "unexpected external dir error: {ext_dir_err}"
@@ -1290,8 +1309,19 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
 
     // 3. `force: true` on a normal writable external `before_path` restores `before_path` and removes `after_path`.
     set_readonly(&before_path, false);
-    let forced = restore::rollback(&mut session, scope, &[cross_change], true, false, cfg())
-        .expect("force rollback over writable external file must succeed");
+    let forced = restore::rollback(
+        &mut session,
+        scope,
+        &[cross_change],
+        restore::RollbackOptions {
+            force: true,
+            dry_run: false,
+            range: None,
+        },
+        cfg(),
+        &LockConflicts::default(),
+    )
+    .expect("force rollback over writable external file must succeed");
     assert!(forced.contains("Restored"), "{forced}");
     assert_eq!(fs::read(&before_path).expect("restored orig"), orig_bytes);
     assert!(!after_path.exists());
@@ -1318,8 +1348,15 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         before: img_b,
         after: img_c,
     };
-    let chain_ok = restore::rollback(&mut session, scope, &[c_bc, c_ab], false, false, cfg())
-        .expect("chained cross-path rename rollback must succeed");
+    let chain_ok = restore::rollback(
+        &mut session,
+        scope,
+        &[c_bc, c_ab],
+        restore::RollbackOptions::default(),
+        cfg(),
+        &LockConflicts::default(),
+    )
+    .expect("chained cross-path rename rollback must succeed");
     assert!(chain_ok.contains("Restored"), "{chain_ok}");
     assert_eq!(fs::read(&chain_a).expect("chain_a restored"), b"a-orig\n");
     assert_eq!(fs::read(&chain_b).expect("chain_b restored"), b"b-mid\n");
@@ -1358,5 +1395,371 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
     assert_eq!(
         crate::commit::fs_ops::resolve_actual_disk_path(&canon_e2e.join("casename.txt")),
         Some(canon_e2e.join("CaseName.txt"))
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_target_last_and_rollback_range_summary() {
+    let extract_tx = |text: &str| -> String {
+        text.split("[tx: ")
+            .nth(1)
+            .expect("tx badge")
+            .split(']')
+            .next()
+            .expect("tx id")
+            .to_owned()
+    };
+
+    let dir = TestDir::new("checkpoint-target-last");
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "a0\n").expect("seed a");
+    fs::write(root.join("b.txt"), "b0\n").expect("seed b");
+    fs::write(root.join("c.txt"), "c0\n").expect("seed c");
+
+    // 1. Empty workspace rejects `target: "last"` and `mark` forbids reserved label `"last"`.
+    let empty_err =
+        run_checkpoint(json!({"action": "rollback", "target": "last"}), root, cfg()).await;
+    assert!(
+        empty_err.is_error && empty_err.text.contains("No transactions"),
+        "expected empty workspace error: {}",
+        empty_err.text
+    );
+    let reserved_mark =
+        run_checkpoint(json!({"action": "mark", "label": "last"}), root, cfg()).await;
+    assert!(
+        reserved_mark.is_error && reserved_mark.text.contains("last"),
+        "expected reserved mark error: {}",
+        reserved_mark.text
+    );
+
+    // 2. Apply three transactions and inspect/roll back `target: "last"`.
+    let tx1 = extract_tx(
+        &apply(
+            root,
+            json!([{"path": "a.txt", "target": "a0", "replacement": "a1"}]),
+        )
+        .await,
+    );
+    let tx2 = extract_tx(
+        &apply(
+            root,
+            json!([{"path": "b.txt", "target": "b0", "replacement": "b1"}]),
+        )
+        .await,
+    );
+    let tx3 = extract_tx(
+        &apply(
+            root,
+            json!([{"path": "c.txt", "target": "c0", "replacement": "c1"}]),
+        )
+        .await,
+    );
+
+    let diff_last = checkpoint(root, json!({"action": "diff", "target": "last"})).await;
+    assert!(
+        diff_last.contains("c.txt") && !diff_last.contains("a.txt") && !diff_last.contains("b.txt"),
+        "diff target=last must isolate latest tx: {diff_last}"
+    );
+
+    let dry_last = checkpoint(
+        root,
+        json!({"action": "rollback", "target": "last", "dryRun": true}),
+    )
+    .await;
+    assert!(
+        dry_last.contains("Would restore 1 path(s)")
+            && dry_last.contains(&format!("Would roll back {tx3} ({tx2} kept)")),
+        "unexpected dry-run range summary: {dry_last}"
+    );
+
+    let rb_last = checkpoint(root, json!({"action": "rollback", "target": "last"})).await;
+    assert!(
+        rb_last.contains("Restored 1 path(s)")
+            && rb_last.contains(&format!("Rolled back {tx3} ({tx2} kept)")),
+        "unexpected real rollback range summary: {rb_last}"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).expect("a"), "a1\n");
+    assert_eq!(fs::read_to_string(root.join("b.txt")).expect("b"), "b1\n");
+    assert_eq!(fs::read_to_string(root.join("c.txt")).expect("c"), "c0\n");
+
+    // 3. Multi-transaction rollback across a range reports `tFirst..=tLast (tBase kept)`.
+    let tx_rb = extract_tx(&rb_last);
+    let rb_multi = checkpoint(root, json!({"action": "rollback", "target": tx1})).await;
+    assert!(
+        rb_multi.contains(&format!("Rolled back {tx2}..={tx_rb} ({tx1} kept)")),
+        "unexpected multi-tx rollback range summary: {rb_multi}"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).expect("a"), "a1\n");
+    assert_eq!(fs::read_to_string(root.join("b.txt")).expect("b"), "b0\n");
+
+    // 4. Single-transaction workspace rolling back `target: "last"` reports `(initial baseline kept)`.
+    let single_dir = TestDir::new("checkpoint-target-last-single");
+    let single_root = single_dir.path();
+    fs::write(single_root.join("only.txt"), "orig\n").expect("seed only");
+    let only_tx = extract_tx(
+        &apply(
+            single_root,
+            json!([{"path": "only.txt", "target": "orig", "replacement": "changed"}]),
+        )
+        .await,
+    );
+    let rb_only = checkpoint(single_root, json!({"action": "rollback", "target": "last"})).await;
+    assert!(
+        rb_only.contains(&format!("Rolled back {only_tx} (initial baseline kept)")),
+        "expected initial baseline kept: {rb_only}"
+    );
+    assert_eq!(
+        fs::read_to_string(single_root.join("only.txt")).expect("only restored"),
+        "orig\n"
+    );
+
+    // 5. `target: "initial"` resolves to `t000` when floor == 0.
+    let init_dir = TestDir::new("checkpoint-target-initial");
+    let init_root = init_dir.path();
+    fs::write(init_root.join("init.txt"), "v0\n").expect("seed init");
+    let init_tx1 = extract_tx(
+        &apply(
+            init_root,
+            json!([{"path": "init.txt", "target": "v0", "replacement": "v1"}]),
+        )
+        .await,
+    );
+    let init_tx2 = extract_tx(
+        &apply(
+            init_root,
+            json!([{"path": "init.txt", "target": "v1", "replacement": "v2"}]),
+        )
+        .await,
+    );
+    let rb_init = checkpoint(
+        init_root,
+        json!({"action": "rollback", "target": "initial"}),
+    )
+    .await;
+    assert!(
+        rb_init.contains(&format!(
+            "Rolled back {init_tx1}..={init_tx2} (initial baseline kept)"
+        )),
+        "unexpected initial rollback summary: {rb_init}"
+    );
+    assert_eq!(
+        fs::read_to_string(init_root.join("init.txt")).expect("init restored"),
+        "v0\n"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn checkpoint_rollback_surfaces_lock_diagnostics_on_windows_file_lock() {
+    use crate::services::LockOwner;
+    use std::future::Future;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::pin::Pin;
+
+    struct FakeLockDiagnostics;
+    impl LockDiagnostics for FakeLockDiagnostics {
+        fn owners<'a>(
+            &'a self,
+            _path: &'a Path,
+        ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>> {
+            Box::pin(async {
+                vec![LockOwner {
+                    pid: 4242,
+                    process_name: "cargo.exe".to_string(),
+                    job_id: Some("job-99".to_string()),
+                }]
+            })
+        }
+    }
+
+    let dir = TestDir::new("checkpoint-lock-diag");
+    let root = dir.path();
+    let target = root.join("locked.rs");
+    fs::write(&target, "fn before() {}\n").expect("seed locked.rs");
+    checkpoint(root, json!({"action": "mark", "label": "base"})).await;
+    apply(
+        root,
+        json!([{"path": "locked.rs", "target": "before", "replacement": "after"}]),
+    )
+    .await;
+
+    let hold = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&target)
+        .expect("acquire exclusive handle");
+    let diag = FakeLockDiagnostics;
+    let out = run_checkpoint_with_services(
+        json!({"action": "rollback", "target": "base"}),
+        root,
+        cfg(),
+        &[],
+        Some(&diag),
+    )
+    .await;
+    drop(hold);
+
+    assert!(out.is_error, "locked rollback must fail: {}", out.text);
+    assert!(
+        out.text
+            .contains("File lock: cargo.exe (PID 4242, job_id: job-99)"),
+        "expected formatted LockDiagnostics in rollback error: {}",
+        out.text
+    );
+    let structured = out
+        .structured_content
+        .as_ref()
+        .expect("expected structured file_locks payload");
+    assert_eq!(structured["file_locks"][0]["pid"], 4242);
+    assert_eq!(structured["file_locks"][0]["job_id"], "job-99");
+}
+
+#[test]
+fn checkpoint_floor_bump_purges_expired_records_blobs_and_reclaims_quota() {
+    let dir = TestDir::new("checkpoint-floor-purge");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let journal_dir = dir.path().join("private/journal");
+    let mut session = Session::open_in(&journal_dir, 4_096).expect("open session");
+
+    let mk_plan = |name: &str, bytes: Vec<u8>| {
+        let mut plan = PlannedWrite::new(
+            crate::types::PlanKind::Write,
+            canon_ws.join(name),
+            name.to_string(),
+        );
+        plan.existed = false;
+        plan.new_bytes = bytes;
+        plan
+    };
+
+    session
+        .record(&canon_ws, &[mk_plan("a.bin", vec![b'a'; 1_000])], &[], &[])
+        .expect("tx1");
+    session
+        .record(&canon_ws, &[mk_plan("b.bin", vec![b'b'; 1_000])], &[], &[])
+        .expect("tx2");
+    session
+        .labels
+        .insert((canon_ws.clone(), "base".to_string()), 1);
+    assert_eq!(session.records.len(), 2);
+    assert!(session.bytes >= 2_000);
+    assert!(!session.blobs.is_empty());
+
+    // Oversized transaction fails storage and advances `floor`, purging all `< floor` records & blobs.
+    let err = session
+        .record(
+            &canon_ws,
+            &[mk_plan("huge.bin", vec![b'z'; 8_192])],
+            &[],
+            &[],
+        )
+        .expect_err("oversized tx must fail storage");
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert_eq!(session.floor, 3);
+    assert!(session.records.is_empty(), "expired records must be purged");
+    assert!(session.labels.is_empty(), "expired labels must be purged");
+    assert!(session.blobs.is_empty(), "dead blobs must be reclaimed");
+    assert_eq!(session.bytes, 0, "quota bytes must be reclaimed");
+
+    // Verify no dead blob files remain on disk under the session directory (only owner.lock).
+    let remaining_blobs: Vec<_> = fs::read_dir(&session.dir)
+        .expect("read session dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != "owner.lock")
+        .collect();
+    assert!(
+        remaining_blobs.is_empty(),
+        "dead blob files left behind: {remaining_blobs:?}"
+    );
+
+    // Verify reclaimed quota allows a fresh small transaction to succeed.
+    let next_id = session
+        .record(&canon_ws, &[mk_plan("c.bin", vec![b'c'; 3_000])], &[], &[])
+        .expect("reclaimed quota should accept new tx");
+    assert_eq!(next_id, 4);
+    assert_eq!(session.records.len(), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn checkpoint_force_rollback_restores_external_windows_filename_casing() {
+    let dir = TestDir::new("checkpoint-force-casing");
+    let root = dir.path();
+    let (_, canon_root) = crate::commit::fs_ops::anchor_workspace_boundary(root);
+    let upper = root.join("Foo.rs");
+    let lower = root.join("foo.rs");
+    let hop = root.join("foo_case_hop.rs");
+
+    fs::write(&upper, "fn v1() {}\n").expect("seed Foo.rs");
+    checkpoint(root, json!({"action": "mark", "label": "base"})).await;
+    apply(
+        root,
+        json!([{"path": "Foo.rs", "target": "v1", "replacement": "v2"}]),
+    )
+    .await;
+
+    // 1. External tool renames `Foo.rs` -> `foo.rs` (keeping modified content `v2`).
+    fs::rename(&upper, &hop).expect("rename to hop");
+    fs::rename(&hop, &lower).expect("rename to lowercase");
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&canon_root.join("Foo.rs")),
+        Some(canon_root.join("foo.rs"))
+    );
+
+    let conflict =
+        run_checkpoint(json!({"action": "rollback", "target": "base"}), root, cfg()).await;
+    assert!(
+        conflict.is_error && conflict.text.contains("Rollback conflict"),
+        "non-force rollback must reject external casing change: {}",
+        conflict.text
+    );
+
+    let forced = checkpoint(
+        root,
+        json!({"action": "rollback", "target": "base", "force": true}),
+    )
+    .await;
+    assert!(forced.contains("Restored"), "{forced}");
+    assert_eq!(
+        fs::read_to_string(&upper).expect("content restored"),
+        "fn v1() {}\n"
+    );
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&canon_root.join("foo.rs")),
+        Some(canon_root.join("Foo.rs")),
+        "force rollback must restore original filename casing Foo.rs"
+    );
+
+    // 2. External tool renames `Foo.rs` -> `foo.rs` AND leaves content equal to `before` (`v1`).
+    checkpoint(root, json!({"action": "mark", "label": "base2"})).await;
+    apply(
+        root,
+        json!([{"path": "Foo.rs", "target": "v1", "replacement": "v3"}]),
+    )
+    .await;
+    fs::write(&upper, "fn v1() {}\n").expect("external revert content");
+    fs::rename(&upper, &hop).expect("rename to hop 2");
+    fs::rename(&hop, &lower).expect("rename to lowercase 2");
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&canon_root.join("Foo.rs")),
+        Some(canon_root.join("foo.rs"))
+    );
+
+    let forced_same_bytes = checkpoint(
+        root,
+        json!({"action": "rollback", "target": "base2", "force": true}),
+    )
+    .await;
+    assert!(
+        forced_same_bytes.contains("Restored"),
+        "{forced_same_bytes}"
+    );
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&canon_root.join("foo.rs")),
+        Some(canon_root.join("Foo.rs")),
+        "force rollback must still restore Foo.rs casing even when file content already matches"
     );
 }

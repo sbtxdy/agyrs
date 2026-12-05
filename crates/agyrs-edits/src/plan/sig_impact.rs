@@ -5,7 +5,7 @@
 //! exported symbol's signature changes or disappears, guiding callers to run `diff_impact`.
 
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
-use agyrs_core::lang::is_code_file_for_callers;
+use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
 use agyrs_core::workspace::{FileAstCache, FileFingerprint};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use rayon::prelude::*;
@@ -126,13 +126,14 @@ fn compute_plan_sig_deltas(
         owned_old_syms = analyzer.extract_symbols_from_str(target_path, old_text);
         &owned_old_syms
     };
-    let old_map = collect_exported_map(old_syms, old_text);
+    let lang = detect_file_lang(target_path);
+    let old_map = collect_exported_map(old_syms, old_text, lang);
     if old_map.is_empty() {
         return Vec::new();
     }
 
     let new_syms = analyzer.extract_symbols_from_str(target_path, new_text);
-    let new_map = collect_exported_map(&new_syms, new_text);
+    let new_map = collect_exported_map(&new_syms, new_text, lang);
 
     let display_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
     let mut deltas = Vec::new();
@@ -230,10 +231,11 @@ pub(crate) fn format_sig_impact_hint(deltas: &[ExportedSigDelta], max_bytes: usi
 fn collect_exported_map(
     symbols: &[OutlineSymbol],
     source: &str,
+    lang: Option<FileLang>,
 ) -> BTreeMap<(String, String), Vec<String>> {
     let lines: Vec<&str> = source.lines().collect();
     let mut entries = Vec::new();
-    flatten_exported(symbols, &lines, None, &mut entries);
+    flatten_exported(symbols, &lines, lang, None, &mut entries);
     let mut map: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for (kind, entry) in entries {
         map.entry((entry.qualified_name, kind))
@@ -256,6 +258,7 @@ fn is_container_only_kind(kind: &str) -> bool {
 fn flatten_exported(
     symbols: &[OutlineSymbol],
     lines: &[&str],
+    lang: Option<FileLang>,
     parent: Option<&str>,
     out: &mut Vec<(String, ExportedEntry)>,
 ) {
@@ -265,7 +268,7 @@ fn flatten_exported(
             None => sym.name.clone(),
         };
         if sym.exported && !is_container_only_kind(&sym.kind) {
-            let fingerprint = build_signature_fingerprint(sym, lines);
+            let fingerprint = build_signature_fingerprint(sym, lines, lang);
             out.push((
                 sym.kind.clone(),
                 ExportedEntry {
@@ -275,12 +278,39 @@ fn flatten_exported(
             ));
         }
         if !sym.children.is_empty() {
-            flatten_exported(&sym.children, lines, Some(qualified.as_str()), out);
+            flatten_exported(&sym.children, lines, lang, Some(qualified.as_str()), out);
         }
     }
 }
 
-fn build_signature_fingerprint(sym: &OutlineSymbol, lines: &[&str]) -> String {
+fn is_rust_char_literal_start(chars: &[char], idx: usize) -> bool {
+    match chars.get(idx + 1) {
+        Some(&'\\') => {
+            let mut j = idx + 2;
+            let mut esc = true;
+            while j < chars.len() {
+                let c = chars[j];
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '\'' {
+                    return true;
+                }
+                j += 1;
+            }
+            false
+        }
+        Some(&c) if c != '\'' => chars.get(idx + 2) == Some(&'\''),
+        _ => false,
+    }
+}
+
+fn build_signature_fingerprint(
+    sym: &OutlineSymbol,
+    lines: &[&str],
+    lang: Option<FileLang>,
+) -> String {
     let decl_idx = sym.decl_line_or_start().saturating_sub(1);
     let end_idx = sym.end_line.max(sym.decl_line_or_start()).min(lines.len());
     let max_idx = (decl_idx + 8).min(end_idx);
@@ -291,6 +321,8 @@ fn build_signature_fingerprint(sym: &OutlineSymbol, lines: &[&str]) -> String {
         let is_python_decl = first_trimmed.starts_with("def ")
             || first_trimmed.starts_with("async def ")
             || first_trimmed.starts_with("class ");
+        let is_python = lang == Some(FileLang::Python) || is_python_decl;
+        let is_rust = lang == Some(FileLang::Rust);
         let is_value_binding = matches!(
             sym.kind.to_ascii_lowercase().as_str(),
             "const" | "static" | "var" | "variable"
@@ -325,17 +357,36 @@ fn build_signature_fingerprint(sym: &OutlineSymbol, lines: &[&str]) -> String {
                     idx += 1;
                     continue;
                 }
-                if ch == '/' && chars.get(idx + 1) == Some(&'/') {
+                if is_python && ch == '#' {
                     break;
                 }
+                if !is_python && ch == '/' && chars.get(idx + 1) == Some(&'/') {
+                    break;
+                }
+                let next = chars.get(idx + 1).copied();
+                let prev = idx.checked_sub(1).and_then(|p| chars.get(p).copied());
                 if ch == '"' || ch == '`' {
                     in_quote = Some(ch);
                     header.push(ch);
                     idx += 1;
                     continue;
                 }
-                let next = chars.get(idx + 1).copied();
-                let prev = idx.checked_sub(1).and_then(|p| chars.get(p).copied());
+                if ch == '\'' {
+                    let is_cpp_digit_sep = lang == Some(FileLang::Cpp)
+                        && prev.is_some_and(|c| c.is_ascii_alphanumeric())
+                        && next.is_some_and(|c| c.is_ascii_alphanumeric());
+                    let open_single = if is_rust {
+                        is_rust_char_literal_start(&chars, idx)
+                    } else {
+                        !is_cpp_digit_sep
+                    };
+                    if open_single {
+                        in_quote = Some('\'');
+                        header.push(ch);
+                        idx += 1;
+                        continue;
+                    }
+                }
                 match ch {
                     '(' => {
                         paren_depth += 1;

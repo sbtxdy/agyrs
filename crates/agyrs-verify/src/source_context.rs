@@ -2,11 +2,15 @@
 
 use crate::root_cause::{Diagnostic, DiagnosticKind, diagnostics};
 use agyrs_core::budget::slice_safe_chars;
-use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer};
-use agyrs_core::paths::{
-    is_windows_drive_relative_path, is_windows_reserved_device_path, is_windows_unc_path,
-    normalize_lexical, rel_posix_under, to_posix_path,
+use agyrs_core::encoding::{
+    RequestedEncoding, decode_text_buffer, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
 };
+use agyrs_core::paths::{
+    get_home_dir, is_filesystem_root, is_same_dir, is_windows_drive_relative_path,
+    is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical, rel_posix_under,
+    strip_windows_verbatim, to_posix_path,
+};
+use agyrs_core::rev::content_rev;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -16,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const MAX_CONTEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_REV_FILE_BYTES: u64 = 512 * 1024;
+const MAX_WORKSPACE_ASCENT: usize = 16;
+const MAX_MANIFEST_PROBE_BYTES: u64 = 64 * 1024;
 const CONTEXT_RADIUS_LINES: usize = 3;
 const MAX_LINE_DISPLAY_CHARS: usize = 160;
 const MAX_SCAN_LINES: usize = 400;
@@ -334,7 +341,110 @@ fn is_external_unc_rejected_lexically(raw_path: &str, cwd: &Path) -> bool {
     !norm_cand.starts_with(&norm_cwd)
 }
 
-fn resolve_workspace_file(raw_path: &str, cwd: &Path, canon_cwd: &Path) -> Option<PathBuf> {
+fn read_bounded_manifest(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_PROBE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MANIFEST_PROBE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_cargo_workspace_manifest(path: &Path) -> bool {
+    let Some(text) = read_bounded_manifest(path) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "[workspace]" || trimmed.starts_with("[workspace.")
+    })
+}
+
+fn is_package_json_workspace(path: &Path) -> bool {
+    let Some(text) = read_bounded_manifest(path) else {
+        return false;
+    };
+    static WORKSPACES_RE: OnceLock<Regex> = OnceLock::new();
+    WORKSPACES_RE
+        .get_or_init(|| Regex::new(r#""workspaces"\s*:"#).expect("valid workspaces regex"))
+        .is_match(&text)
+}
+
+fn is_workspace_root_marker(dir: &Path) -> (bool, bool) {
+    let has_git = dir.join(".git").exists();
+    if has_git {
+        return (true, true);
+    }
+    let has_workspace_file = dir.join("pnpm-workspace.yaml").is_file()
+        || dir.join("go.work").is_file()
+        || dir.join("nx.json").is_file()
+        || dir.join("turbo.json").is_file()
+        || dir.join("lerna.json").is_file()
+        || is_cargo_workspace_manifest(&dir.join("Cargo.toml"))
+        || is_package_json_workspace(&dir.join("package.json"));
+    (has_workspace_file, false)
+}
+
+fn is_disallowed_ascent_stop(dir: &Path) -> bool {
+    if is_filesystem_root(dir) {
+        return true;
+    }
+    let temp = std::env::temp_dir();
+    if is_same_dir(dir, &temp) {
+        return true;
+    }
+    if let Some(home) = get_home_dir()
+        && is_same_dir(dir, &home)
+    {
+        return true;
+    }
+    false
+}
+
+/// Walks ancestors of `canon_cwd` up to the enclosing git/workspace root (bounded safely).
+fn find_enclosing_workspace_roots(canon_cwd: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut current = canon_cwd.parent();
+    for _ in 0..MAX_WORKSPACE_ASCENT {
+        let Some(dir) = current else {
+            break;
+        };
+        if is_disallowed_ascent_stop(dir) {
+            break;
+        }
+        let (is_root, is_git) = is_workspace_root_marker(dir);
+        if is_root {
+            roots.push(dir.to_path_buf());
+            if is_git {
+                break;
+            }
+        }
+        current = dir.parent();
+    }
+    roots
+}
+
+fn verify_candidate_under_root(candidate: &Path, canon_root: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(candidate).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONTEXT_FILE_BYTES {
+        return None;
+    }
+    let canon_file = fs::canonicalize(candidate).ok()?;
+    if !canon_file.starts_with(canon_root) {
+        return None;
+    }
+    Some(canon_file)
+}
+
+fn resolve_workspace_file(
+    raw_path: &str,
+    cwd: &Path,
+    canon_cwd: &Path,
+    fallback_roots: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
     if is_windows_reserved_device_path(raw_path)
         || is_windows_drive_relative_path(raw_path)
         || is_external_unc_rejected_lexically(raw_path, cwd)
@@ -342,20 +452,26 @@ fn resolve_workspace_file(raw_path: &str, cwd: &Path, canon_cwd: &Path) -> Optio
         return None;
     }
     let path = Path::new(raw_path);
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    let meta = fs::metadata(&candidate).ok()?;
-    if !meta.is_file() || meta.len() > MAX_CONTEXT_FILE_BYTES {
+    if path.is_absolute() {
+        if let Some(canon) = verify_candidate_under_root(path, canon_cwd) {
+            return Some((canon, canon_cwd.to_path_buf()));
+        }
+        for root in fallback_roots {
+            if let Some(canon) = verify_candidate_under_root(path, root) {
+                return Some((canon, root.clone()));
+            }
+        }
         return None;
     }
-    let canon_file = fs::canonicalize(&candidate).ok()?;
-    if !canon_file.starts_with(canon_cwd) {
-        return None;
+    if let Some(canon) = verify_candidate_under_root(&cwd.join(path), canon_cwd) {
+        return Some((canon, canon_cwd.to_path_buf()));
     }
-    Some(canon_file)
+    for root in fallback_roots {
+        if let Some(canon) = verify_candidate_under_root(&root.join(path), root) {
+            return Some((canon, root.clone()));
+        }
+    }
+    None
 }
 
 fn preview(line: &str) -> String {
@@ -370,12 +486,37 @@ fn preview(line: &str) -> String {
     }
 }
 
-/// Lazily reads UTF-8/ASCII files line-by-line up to the highest wanted line, falling back to full bounded decoding for UTF-16 BOM files.
-fn read_source_lines(path: &Path, wanted: &BTreeSet<usize>) -> Option<BTreeMap<usize, String>> {
+struct SourceFile {
+    lines: BTreeMap<usize, String>,
+    rev: Option<String>,
+}
+
+fn collect_wanted_lines(text: &str, wanted: &BTreeSet<usize>) -> BTreeMap<usize, String> {
+    let mut found = BTreeMap::new();
+    if text.is_empty() {
+        if wanted.contains(&1) {
+            found.insert(1, String::new());
+        }
+        return found;
+    }
+    for (idx, line) in text.lines().enumerate() {
+        if wanted.contains(&(idx + 1)) {
+            found.insert(idx + 1, preview(line));
+        }
+    }
+    found
+}
+
+/// Reads small files in full to compute exact `content_rev` (`<= MAX_REV_FILE_BYTES`), while
+/// lazily reading larger UTF-8/ASCII files line-by-line without hashing the whole file.
+fn read_source_lines(path: &Path, wanted: &BTreeSet<usize>) -> Option<SourceFile> {
     let file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len > MAX_CONTEXT_FILE_BYTES {
+        return None;
+    }
     let mut reader = BufReader::new(file.take(MAX_CONTEXT_FILE_BYTES + 1));
     let probe = reader.fill_buf().ok()?;
-    let mut found = BTreeMap::new();
     if probe.starts_with(&[0xff, 0xfe]) || probe.starts_with(&[0xfe, 0xff]) {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).ok()?;
@@ -389,16 +530,68 @@ fn read_source_lines(path: &Path, wanted: &BTreeSet<usize>) -> Option<BTreeMap<u
             false,
         )
         .ok()?;
-        for (idx, line) in text.raw_content.lines().enumerate() {
-            if wanted.contains(&(idx + 1)) {
-                found.insert(idx + 1, preview(line));
-            }
-        }
-        return Some(found);
+        let rev = (bytes.len() as u64 <= MAX_REV_FILE_BYTES)
+            .then(|| content_rev(&normalize_crlf_cow(&text.raw_content)));
+        return Some(SourceFile {
+            lines: collect_wanted_lines(&text.raw_content, wanted),
+            rev,
+        });
     }
     if probe.contains(&0) {
         return None;
     }
+    if file_len <= MAX_REV_FILE_BYTES {
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        reader.read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > MAX_CONTEXT_FILE_BYTES || bytes.contains(&0) {
+            return None;
+        }
+        if let Ok(decoded) = decode_text_buffer_with_gb_fallback(
+            &bytes,
+            &path.to_string_lossy(),
+            RequestedEncoding::Auto,
+            true,
+        ) {
+            let rev = (bytes.len() as u64 <= MAX_REV_FILE_BYTES)
+                .then(|| content_rev(&normalize_crlf_cow(&decoded.raw_content)));
+            return Some(SourceFile {
+                lines: collect_wanted_lines(&decoded.raw_content, wanted),
+                rev,
+            });
+        }
+        let mut found = BTreeMap::new();
+        let last = wanted.last().copied().unwrap_or_default();
+        if bytes.is_empty() {
+            if wanted.contains(&1) {
+                found.insert(1, String::new());
+            }
+            return Some(SourceFile {
+                lines: found,
+                rev: None,
+            });
+        }
+        for (idx, raw) in bytes.split(|&b| b == b'\n').enumerate() {
+            let line_no = idx + 1;
+            if line_no > last {
+                break;
+            }
+            if wanted.contains(&line_no) {
+                let line = String::from_utf8_lossy(raw);
+                let line = line.trim_end_matches('\r');
+                let line = if line_no == 1 {
+                    line.trim_start_matches('\u{feff}')
+                } else {
+                    line
+                };
+                found.insert(line_no, preview(line));
+            }
+        }
+        return Some(SourceFile {
+            lines: found,
+            rev: None,
+        });
+    }
+    let mut found = BTreeMap::new();
     let mut bytes = Vec::new();
     let mut count = 0;
     let last = wanted.last().copied().unwrap_or_default();
@@ -426,27 +619,36 @@ fn read_source_lines(path: &Path, wanted: &BTreeSet<usize>) -> Option<BTreeMap<u
             found.insert(line_no, preview(line));
         }
     }
-    Some(found)
+    Some(SourceFile {
+        lines: found,
+        rev: None,
+    })
 }
 
 struct Window {
     file: PathBuf,
+    root: PathBuf,
     targets: Vec<usize>,
     from: usize,
     to: usize,
 }
 
 impl Window {
-    fn render(&self, cwd: &Path, source: &BTreeMap<usize, String>) -> String {
-        let path = rel_posix_under(cwd, &self.file)
-            .unwrap_or_else(|| to_posix_path(&self.file.to_string_lossy()));
-        let mut out = format!("Source context ({path}:{}):", self.targets[0]);
+    fn render(&self, source: &SourceFile) -> String {
+        let path = rel_posix_under(&self.root, &self.file).unwrap_or_else(|| {
+            to_posix_path(&strip_windows_verbatim(self.file.clone()).to_string_lossy())
+        });
+        let mut out = match &source.rev {
+            Some(rev) => format!("Source context ({path}:{}): [rev:{rev}]", self.targets[0]),
+            None => format!("Source context ({path}:{}):", self.targets[0]),
+        };
         let to = source
+            .lines
             .range(..=self.to)
             .next_back()
             .map_or(self.to, |(&line, _)| line);
         let width = to.to_string().len();
-        for (&line_no, line) in source.range(self.from..=to) {
+        for (&line_no, line) in source.lines.range(self.from..=to) {
             let marker = if self.targets.contains(&line_no) {
                 '>'
             } else {
@@ -458,7 +660,7 @@ impl Window {
     }
 }
 
-type SourceCache = HashMap<PathBuf, Option<BTreeMap<usize, String>>>;
+type SourceCache = HashMap<PathBuf, Option<SourceFile>>;
 
 fn fallback_location_groups(lines: &[&str]) -> Vec<Vec<(String, usize)>> {
     let total = lines.len();
@@ -499,17 +701,17 @@ fn block_location_groups(lines: &[&str], blocks: &[Diagnostic]) -> Vec<Vec<(Stri
         .collect()
 }
 
-type ResolvedWorkspacePath = Option<(PathBuf, bool)>;
+type ResolvedWorkspacePath = Option<(PathBuf, PathBuf, bool)>;
 
 fn pick_readable_candidate(
-    candidates: &[(PathBuf, usize, bool)],
+    candidates: &[(PathBuf, PathBuf, usize, bool)],
     dep_only: bool,
     wanted: &HashMap<PathBuf, BTreeSet<usize>>,
     sources: &mut SourceCache,
-) -> Option<(PathBuf, usize)> {
+) -> Option<(PathBuf, PathBuf, usize)> {
     candidates
         .iter()
-        .find(|(path, line, is_dep)| {
+        .find(|(path, _, line, is_dep)| {
             *is_dep == dep_only
                 && sources
                     .entry(path.clone())
@@ -519,15 +721,16 @@ fn pick_readable_candidate(
                             .and_then(|set| read_source_lines(path, set))
                     })
                     .as_ref()
-                    .is_some_and(|source| source.contains_key(line))
+                    .is_some_and(|source| source.lines.contains_key(line))
         })
-        .map(|(path, line, _)| (path.clone(), *line))
+        .map(|(path, root, line, _)| (path.clone(), root.clone(), *line))
 }
 
 fn push_window(
     windows: &mut Vec<Window>,
     seen_targets: &mut HashSet<(PathBuf, usize)>,
     file: PathBuf,
+    root: PathBuf,
     n: usize,
 ) {
     if !seen_targets.insert((file.clone(), n)) {
@@ -542,6 +745,7 @@ fn push_window(
     let to = n.saturating_add(radius);
     let mut merged = Window {
         file,
+        root,
         targets: vec![n],
         from,
         to,
@@ -566,6 +770,7 @@ fn collect_windows(
     raw_groups: Vec<Vec<(String, usize)>>,
     cwd: &Path,
     canon_cwd: &Path,
+    fallback_roots: &[PathBuf],
     limit: usize,
     demote_dep_groups: bool,
     paths: &mut HashMap<String, ResolvedWorkspacePath>,
@@ -577,13 +782,15 @@ fn collect_windows(
             group
                 .into_iter()
                 .filter_map(|(raw, n)| {
-                    let (path, is_dep) = paths
+                    let (path, root, is_dep) = paths
                         .entry(raw.clone())
                         .or_insert_with(|| {
-                            resolve_workspace_file(&raw, cwd, canon_cwd).map(|canon| {
-                                let dep = is_dependency_workspace_file(canon_cwd, &canon);
-                                (canon, dep)
-                            })
+                            resolve_workspace_file(&raw, cwd, canon_cwd, fallback_roots).map(
+                                |(canon, resolved_root)| {
+                                    let dep = is_dependency_workspace_file(&resolved_root, &canon);
+                                    (canon, resolved_root, dep)
+                                },
+                            )
                         })
                         .as_ref()?;
                     let radius = CONTEXT_RADIUS_LINES;
@@ -591,7 +798,7 @@ fn collect_windows(
                         .entry(path.clone())
                         .or_default()
                         .extend(n.saturating_sub(radius).max(1)..=n.saturating_add(radius));
-                    Some((path.clone(), n, *is_dep))
+                    Some((path.clone(), root.clone(), n, *is_dep))
                 })
                 .collect()
         })
@@ -601,10 +808,10 @@ fn collect_windows(
     let mut seen_targets = HashSet::new();
     if demote_dep_groups {
         for candidates in &groups {
-            if let Some((file, n)) =
+            if let Some((file, root, n)) =
                 pick_readable_candidate(candidates, false, &wanted, &mut sources)
             {
-                push_window(&mut windows, &mut seen_targets, file, n);
+                push_window(&mut windows, &mut seen_targets, file, root, n);
                 if seen_targets.len() == limit {
                     break;
                 }
@@ -612,10 +819,10 @@ fn collect_windows(
         }
         if windows.is_empty() {
             for candidates in &groups {
-                if let Some((file, n)) =
+                if let Some((file, root, n)) =
                     pick_readable_candidate(candidates, true, &wanted, &mut sources)
                 {
-                    push_window(&mut windows, &mut seen_targets, file, n);
+                    push_window(&mut windows, &mut seen_targets, file, root, n);
                     if seen_targets.len() == limit {
                         break;
                     }
@@ -624,12 +831,13 @@ fn collect_windows(
         }
     } else {
         for candidates in &groups {
-            let Some((file, n)) = pick_readable_candidate(candidates, false, &wanted, &mut sources)
-                .or_else(|| pick_readable_candidate(candidates, true, &wanted, &mut sources))
+            let Some((file, root, n)) =
+                pick_readable_candidate(candidates, false, &wanted, &mut sources)
+                    .or_else(|| pick_readable_candidate(candidates, true, &wanted, &mut sources))
             else {
                 continue;
             };
-            push_window(&mut windows, &mut seen_targets, file, n);
+            push_window(&mut windows, &mut seen_targets, file, root, n);
             if seen_targets.len() == limit {
                 break;
             }
@@ -654,6 +862,7 @@ pub fn extract_top_error_contexts(
     let Ok(canon_cwd) = fs::canonicalize(cwd) else {
         return Vec::new();
     };
+    let fallback_roots = find_enclosing_workspace_roots(&canon_cwd);
     let lines: Vec<_> = text.lines().collect();
     let blocks = diagnostics(&lines);
     let mut paths = HashMap::new();
@@ -662,6 +871,7 @@ pub fn extract_top_error_contexts(
             fallback_location_groups(&lines),
             cwd,
             &canon_cwd,
+            &fallback_roots,
             limit,
             true,
             &mut paths,
@@ -671,6 +881,7 @@ pub fn extract_top_error_contexts(
             block_location_groups(&lines, &blocks),
             cwd,
             &canon_cwd,
+            &fallback_roots,
             limit,
             false,
             &mut paths,
@@ -681,6 +892,7 @@ pub fn extract_top_error_contexts(
             fallback_location_groups(&lines),
             cwd,
             &canon_cwd,
+            &fallback_roots,
             limit,
             true,
             &mut paths,
@@ -692,7 +904,7 @@ pub fn extract_top_error_contexts(
         let Some(source) = sources.get(&window.file).and_then(Option::as_ref) else {
             continue;
         };
-        let snippet = window.render(&canon_cwd, source);
+        let snippet = window.render(source);
         let cost = snippet.len() + if snippets.is_empty() { 0 } else { 2 };
         if cost > remaining {
             break;
@@ -1356,5 +1568,171 @@ mod tests {
             r"      at dep (D:\vendor\my-app\node_modules\zod\index.js:10:3)",
             Some(vendor_ws)
         ));
+    }
+
+    #[test]
+    fn subdir_verify_cwd_resolves_relative_paths_from_enclosing_workspace_root() {
+        let root = TempDir::new("ws_fallback");
+        let ws = root.path().join("repo");
+        let sub = ws.join("crates/sub");
+        let other = ws.join("crates/other/src");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        fs::create_dir_all(&other).expect("mkdir other");
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sub\", \"crates/other\"]\n",
+        )
+        .expect("write workspace Cargo.toml");
+        let content = "fn ok() {}\nfn broken() { missing_symbol(); }\n";
+        fs::write(other.join("lib.rs"), content).expect("write other lib.rs");
+
+        let log = "error[E0425]: cannot find function `missing_symbol`\n --> crates/other/src/lib.rs:2:15\n";
+        let ctx =
+            extract_first_error_source_context(log, &sub).expect("workspace fallback context");
+        let expected_rev = content_rev(content);
+        assert!(
+            ctx.contains(&format!(
+                "Source context (crates/other/src/lib.rs:2): [rev:{expected_rev}]"
+            )),
+            "unexpected header:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("> 2 | fn broken() { missing_symbol(); }"),
+            "{ctx}"
+        );
+
+        // Also verify `.git` file (worktree/submodule marker) acts as enclosing root boundary.
+        let git_ws = root.path().join("git_repo");
+        let git_sub = git_ws.join("packages/web");
+        let git_target = git_ws.join("packages/shared/index.ts");
+        fs::create_dir_all(&git_sub).expect("mkdir git_sub");
+        fs::create_dir_all(git_target.parent().expect("parent")).expect("mkdir shared");
+        fs::write(git_ws.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").expect("write .git");
+        let ts_content = "export const value: number = 'bad';\n";
+        fs::write(&git_target, ts_content).expect("write index.ts");
+
+        let ts_log = "packages/shared/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let ts_ctx = extract_first_error_source_context(ts_log, &git_sub)
+            .expect("git root fallback context");
+        assert!(
+            ts_ctx.contains("Source context (packages/shared/index.ts:1):"),
+            "{ts_ctx}"
+        );
+        assert!(
+            ts_ctx.contains(&format!("[rev:{}]", content_rev(ts_content))),
+            "{ts_ctx}"
+        );
+    }
+
+    #[test]
+    fn workspace_fallback_still_rejects_escapes_outside_verified_root() {
+        let root = TempDir::new("ws_escape");
+        let outside = root.path().join("secret.rs");
+        fs::write(&outside, "fn secret_token() {}\n").expect("write outside");
+
+        let ws = root.path().join("repo");
+        let sub = ws.join("crates/sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+
+        let abs_escape = format!("error: fail\n --> {}:1:1\n", outside.display());
+        for escape_log in [
+            "error: fail\n --> ../secret.rs:1:1\n",
+            "error: fail\n --> ../../../secret.rs:1:1\n",
+            abs_escape.as_str(),
+            "error: fail\n --> \\\\server\\share\\secret.rs:1:1\n",
+            "error: fail\n --> C:secret.rs:1:1\n",
+            "error: fail\n --> CON.rs:1:1\n",
+        ] {
+            assert!(
+                extract_first_error_source_context(escape_log, &sub).is_none(),
+                "escape must be rejected: {escape_log}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_context_attaches_normalized_rev_for_small_files_and_omits_for_oversized_files() {
+        let work = TempDir::new("rev_header");
+        let src = work.path().join("src");
+        fs::create_dir_all(&src).expect("mkdir src");
+
+        // Small CRLF file: rev must match normalized LF content_rev exactly.
+        let crlf_content = "fn first() {}\r\nfn boom() { bad(); }\r\n";
+        fs::write(src.join("small.rs"), crlf_content).expect("write small.rs");
+        let expected_rev = content_rev(&normalize_crlf_cow(crlf_content));
+        let small_ctx = extract_first_error_source_context(
+            "error[E0425]: cannot find function `bad`\n --> src/small.rs:2:13\n",
+            work.path(),
+        )
+        .expect("small file context");
+        assert!(
+            small_ctx.contains(&format!(
+                "Source context (src/small.rs:2): [rev:{expected_rev}]"
+            )),
+            "expected matching normalized rev:\n{small_ctx}"
+        );
+
+        // Oversized file (> MAX_REV_FILE_BYTES, <= MAX_CONTEXT_FILE_BYTES): still extracts
+        // context lazily without hashing the full file or emitting `[rev:...]`.
+        let mut huge = String::from("fn line_one() { fail_here(); }\n");
+        let pad_line = format!("// {}\n", "x".repeat(120));
+        while huge.len() as u64 <= MAX_REV_FILE_BYTES + 4096 {
+            huge.push_str(&pad_line);
+        }
+        assert!((huge.len() as u64) > MAX_REV_FILE_BYTES);
+        assert!((huge.len() as u64) < MAX_CONTEXT_FILE_BYTES);
+        fs::write(src.join("huge.rs"), &huge).expect("write huge.rs");
+
+        let huge_ctx = extract_first_error_source_context(
+            "error[E0425]: cannot find function `fail_here`\n --> src/huge.rs:1:17\n",
+            work.path(),
+        )
+        .expect("oversized file context");
+        assert!(
+            huge_ctx.contains("Source context (src/huge.rs:1):"),
+            "{huge_ctx}"
+        );
+        assert!(
+            !huge_ctx.contains("[rev:"),
+            "oversized file must omit [rev:...]:\n{huge_ctx}"
+        );
+        assert!(
+            huge_ctx.contains("> 1 | fn line_one() { fail_here(); }"),
+            "{huge_ctx}"
+        );
+    }
+
+    #[test]
+    fn source_context_resolves_absolute_sibling_crate_path_under_workspace_root() {
+        let base = TempDir::new("abs_ws_fallback");
+        let ws = base.path().join("repo");
+        let sub = ws.join("crates").join("sub");
+        let sibling_src = ws.join("crates").join("other").join("src");
+        fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        fs::create_dir_all(&sibling_src).expect("mkdir sibling src");
+
+        let sibling_file = sibling_src.join("lib.rs");
+        fs::write(&sibling_file, "pub fn broken() {\n    missing();\n}\n")
+            .expect("write sibling lib.rs");
+        let outside = base.path().join("outside.rs");
+        fs::write(&outside, "secret()\n").expect("write outside.rs");
+
+        let log = format!(
+            "error[E0425]: cannot find function `missing`\n --> {}:2:5\n",
+            sibling_file.display()
+        );
+        let ctx = extract_first_error_source_context(&log, &sub)
+            .expect("absolute sibling path inside workspace root must resolve");
+        assert!(ctx.contains("crates/other/src/lib.rs:2"), "{ctx}");
+        assert!(ctx.contains("[rev:"), "{ctx}");
+        assert!(ctx.contains("> 2 |     missing();"), "{ctx}");
+
+        let outside_log = format!("error: fail\n --> {}:1:1\n", outside.display());
+        assert!(
+            extract_first_error_source_context(&outside_log, &sub).is_none(),
+            "absolute path outside enclosing workspace root must still be rejected"
+        );
     }
 }

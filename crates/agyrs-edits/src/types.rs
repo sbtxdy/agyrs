@@ -35,7 +35,7 @@ pub struct PatchAnchor {
 
 #[derive(Debug, Clone, Default)]
 pub struct EditHunk {
-    /// Original line hint for exact, whole-line unified diff matching.
+    /// Parsed unified-diff anchor and changed-run coordinates.
     pub patch_anchor: Option<PatchAnchor>,
     pub target: String,
     pub replacement: String,

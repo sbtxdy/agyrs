@@ -6,7 +6,7 @@ use crate::plan::closest_region::{
 };
 use crate::plan::diagnostics::{
     clip_chars_with_ellipsis, detect_eof_trailing_newline_mismatch_hint,
-    detect_whitespace_mismatch_hint, format_ambiguous_match_snippets, get_content_line_count,
+    detect_whitespace_mismatch, format_ambiguous_match_snippets, get_content_line_count,
     get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
@@ -149,8 +149,8 @@ fn build_anchored_miss_hint(
     } else {
         (doc.content.len(), doc.content.len())
     };
-    let ws_hint = if !doc.ignore_indentation {
-        detect_whitespace_mismatch_hint(
+    let ws_match = if !doc.ignore_indentation {
+        detect_whitespace_mismatch(
             doc.content,
             norm_target,
             win_start,
@@ -158,11 +158,13 @@ fn build_anchored_miss_hint(
             has_range,
             doc.line_starts,
         )
-        .map(|h| format!("\n  {h}"))
-        .unwrap_or_default()
     } else {
-        String::new()
+        None
     };
+    let ws_hint = ws_match
+        .as_ref()
+        .map(|h| format!("\n  {}", h.message))
+        .unwrap_or_default();
     let eof_nl_hint =
         detect_eof_trailing_newline_mismatch_hint(doc.content, norm_target, win_start, win_end)
             .map(|h| format!("\n  Hint: {h}"))
@@ -171,6 +173,22 @@ fn build_anchored_miss_hint(
     if !has_range {
         let snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
         return format!("{ws_hint}{snippet}{eof_nl_hint}");
+    }
+
+    if let Some(ws) = ws_match.as_ref().filter(|m| m.outside_range) {
+        let inline_diff = find_closest_region_inline_diff(
+            doc.content,
+            norm_target,
+            Some(ws.start_line),
+            Some(ws.end_line),
+        );
+        let nearby = format_nearby_lines(
+            doc.content,
+            Some(ws.start_line),
+            Some(ws.end_line),
+            &inline_diff,
+        );
+        return format!("{ws_hint}{nearby}{eof_nl_hint}");
     }
 
     if doc.line_count == 0 {

@@ -1156,3 +1156,112 @@ async fn flat_single_hunk_shorthand_ignores_empty_hunks_array() {
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), "fn b() {}\n");
 }
+
+#[tokio::test]
+async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks_placement() {
+    let dir = TestDir::new("flat-bools-and-hunk-opts");
+    let file = dir.path().join("demo.rs");
+    fs::write(&file, "fn alpha() {}\n").expect("seed demo.rs");
+
+    // 1. Explicit `false` flat booleans alongside `hunks[]`, `patch`, `create`, `delete` are harmless.
+    let with_hunks = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "hunks": [{"target": "alpha", "replacement": "beta"}],
+                "replaceAll": false,
+                "ignoreIndentation": false,
+                "regex": false
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !with_hunks.is_error,
+        "explicit false flat booleans with hunks[] must succeed: {}",
+        with_hunks.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("beta"), "fn beta() {}\n");
+
+    let with_patch = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "patch": "@@ -1 +1 @@\n-fn beta() {}\n+fn gamma() {}\n",
+                "replaceAll": false,
+                "ignoreIndentation": false,
+                "regex": false
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !with_patch.is_error,
+        "explicit false flat booleans with patch must succeed: {}",
+        with_patch.text
+    );
+
+    let with_create_delete = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "fresh.txt",
+                "create": "hello\n",
+                "replaceAll": false,
+                "regex": false
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !with_create_delete.is_error,
+        "explicit false flat booleans with create must succeed: {}",
+        with_create_delete.text
+    );
+    let with_delete = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "fresh.txt",
+                "delete": true,
+                "ignoreIndentation": false
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !with_delete.is_error,
+        "explicit false flat booleans with delete must succeed: {}",
+        with_delete.text
+    );
+
+    // 2. Active hunk options set on `edits[i]` alongside `hunks[]` give an actionable placement error.
+    let misplaced = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "hunks": [{"target": "gamma", "replacement": "delta"}],
+                "ignoreIndentation": true,
+                "startLine": 1
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(misplaced.is_error);
+    assert!(
+        misplaced.text.contains("'ignoreIndentation'")
+            && misplaced.text.contains("'startLine'")
+            && misplaced.text.contains("inside each item of 'hunks[]'")
+            && !misplaced.text.contains("'target'/'replacement'"),
+        "unexpected misplaced hunk options error: {}",
+        misplaced.text
+    );
+}
