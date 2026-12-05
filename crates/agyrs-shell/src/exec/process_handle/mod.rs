@@ -484,8 +484,8 @@ impl ProcessHandle {
             st.active_timeout_ms = 0;
             st.timeout_gen = st.timeout_gen.wrapping_add(1);
         }
-        let mut task_slot = self.timeout_task.lock();
-        if let Some(prev) = task_slot.take() {
+        let prev = self.timeout_task.lock().take();
+        if let Some(prev) = prev {
             prev.abort();
         }
     }

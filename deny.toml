@@ -9,7 +9,7 @@ no-default-features = false
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is used only for local timestamps in agyrs-shell; tracked separately from Wave 0" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is used in agyrs-shell for UTC/RFC3339 timestamps and audit ISO-8601 parsing (informational unmaintained advisory); tracked separately from Wave 0" },
 ]
 
 [licenses]
