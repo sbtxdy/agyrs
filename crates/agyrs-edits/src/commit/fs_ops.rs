@@ -103,7 +103,6 @@ pub(crate) fn collect_writable_roots(
     Ok(roots)
 }
 
-/// Checks whether `path` falls inside `workspace`, `PROCESS_WRITABLE_DIRS`, or `AGYRS_WRITABLE_DIRS`.
 pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
     let canon_path = canonicalize_target_path(path);
     let (norm_ws, canon_ws) = anchor_workspace_boundary(workspace);
@@ -364,8 +363,7 @@ pub(crate) fn is_lexical_boundary_ok(target: &Path, root: &Path, canon_ok: bool)
     let _ = canon_ok;
     false
 }
-/// Returns true if `target` lies lexically within either `norm_root` or `canon_root`
-/// (with Windows 8.3 short-path allowance when `canon_ok` holds).
+
 pub(crate) fn is_within_boundary_root(
     target: &Path,
     norm_root: &Path,

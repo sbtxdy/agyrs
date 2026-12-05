@@ -31,6 +31,87 @@ pub fn format_parsed_query_header(index: usize, query: &SearchQuery) -> String {
     )
 }
 
+fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    match query.query_type {
+        SearchQueryType::Git => {
+            if query.glob.is_some() {
+                bad.push("glob");
+            }
+            if query.file_type.is_some() {
+                bad.push("fileType");
+            }
+            if query.output_mode != OutputMode::Content {
+                bad.push("outputMode");
+            }
+            if query.sort_by != SortBy::Path {
+                bad.push("sortBy");
+            }
+            if !query.case_sensitive {
+                bad.push("caseSensitive");
+            }
+            if query.context_lines > 0 {
+                bad.push("contextLines");
+            }
+            if query.multiline {
+                bad.push("multiline");
+            }
+            if query.word_boundary {
+                bad.push("wordBoundary");
+            }
+            if query.enclosing {
+                bad.push("enclosing");
+            }
+            if query.enclosing_role != EnclosingRole::All {
+                bad.push("enclosingRole");
+            }
+            if query.exclude_comments {
+                bad.push("excludeComments");
+            }
+            if query.exclude_strings {
+                bad.push("excludeStrings");
+            }
+            if query.include_ignored {
+                bad.push("includeIgnored");
+            }
+            if query.with_stats {
+                bad.push("withStats");
+            }
+            if query.encoding != RequestedEncoding::Auto {
+                bad.push("encoding");
+            }
+        }
+        SearchQueryType::Glob => {
+            if query.enclosing {
+                bad.push("enclosing");
+            }
+            if query.enclosing_role != EnclosingRole::All {
+                bad.push("enclosingRole");
+            }
+            if query.exclude_comments {
+                bad.push("excludeComments");
+            }
+            if query.exclude_strings {
+                bad.push("excludeStrings");
+            }
+            if query.context_lines > 0 {
+                bad.push("contextLines");
+            }
+            if query.multiline {
+                bad.push("multiline");
+            }
+            if query.word_boundary {
+                bad.push("wordBoundary");
+            }
+            if query.encoding != RequestedEncoding::Auto {
+                bad.push("encoding");
+            }
+        }
+        SearchQueryType::Text | SearchQueryType::Regex => {}
+    }
+    bad
+}
+
 pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuery, String> {
     if query.pattern.is_empty() {
         return Err(with_validation_example(
@@ -69,6 +150,23 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
                 "maxDepth must be between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH} (got {depth})"
             ));
         }
+    }
+    let inapplicable = collect_inapplicable_params(&query);
+    if !inapplicable.is_empty() {
+        let list = inapplicable.join(", ");
+        let type_name = query.query_type.as_str();
+        let hint = match query.query_type {
+            SearchQueryType::Git => {
+                "type: \"git\" only uses 'pattern', optional 'path', and 'maxResults' — put git flags/paths inside 'pattern'"
+            }
+            SearchQueryType::Glob => {
+                "these are content-search parameters for type: \"text\" / \"regex\""
+            }
+            SearchQueryType::Text | SearchQueryType::Regex => "",
+        };
+        return Err(format!(
+            "Parameter(s) not supported for type: \"{type_name}\" queries: {list} ({hint})"
+        ));
     }
     if query.encoding_label.is_none() && query.encoding != RequestedEncoding::Auto {
         query.encoding_label = Some(encoding_cache_key(query.encoding).to_string());

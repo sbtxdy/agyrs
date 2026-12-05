@@ -475,3 +475,323 @@ async fn clean_worktree_reports_no_changes_for_affected_tests_and_diff_impact_wi
         diff.text
     );
 }
+
+#[tokio::test]
+async fn affected_tests_infers_external_repo_root_from_absolute_paths_and_rejects_cross_repo() {
+    let repo_a = TempDirGuard::new("affected-abs-a");
+    let repo_b = TempDirGuard::new("affected-abs-b");
+    run_git_sync(repo_a.path(), &["init", "-q"]);
+    run_git_sync(repo_b.path(), &["init", "-q"]);
+
+    repo_a.write("src/a.py", "def a(): return 1\n");
+    repo_b.write(
+        "Cargo.toml",
+        "[package]\nname=\"remote-lib\"\nversion=\"0.1.0\"\n",
+    );
+    repo_b.write("src/lib.rs", "pub fn calc() -> i32 { 1 }\n");
+    repo_b.write("src/helper.rs", "pub fn help() -> i32 { 2 }\n");
+    repo_b.write("tests/calc_it.rs", "#[test]\nfn it_works() {}\n");
+
+    let abs_b_lib = repo_b
+        .path()
+        .join("src/lib.rs")
+        .to_string_lossy()
+        .into_owned();
+    let abs_b_helper = repo_b
+        .path()
+        .join("src/helper.rs")
+        .to_string_lossy()
+        .into_owned();
+    let abs_a = repo_a
+        .path()
+        .join("src/a.py")
+        .to_string_lossy()
+        .into_owned();
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    let ok = run_affected_tests(
+        vec![abs_b_lib.clone(), abs_b_helper],
+        None,
+        repo_a.path(),
+        ToolRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!ok.is_error, "{}", ok.text);
+    assert!(
+        ok.text.contains("cargo test -p remote-lib --lib"),
+        "expected inferred repo_b root to yield cargo test command:\n{}",
+        ok.text
+    );
+
+    let cross = run_affected_tests(
+        vec![abs_a, abs_b_lib],
+        None,
+        repo_a.path(),
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(cross.is_error, "expected cross-repo error: {}", cross.text);
+    assert!(
+        cross.text.contains("Path outside workspace"),
+        "{}",
+        cross.text
+    );
+}
+
+#[tokio::test]
+async fn pytest_subprojects_cd_into_nearest_marker_directory() {
+    let ws = TempDirGuard::new("affected-pytest-subdirs");
+    ws.write("pyproject.toml", "[project]\nname = \"root-py\"\n");
+    ws.write("src/root_mod.py", "def run(): return 1\n");
+    ws.write("tests/test_root_mod.py", "from src.root_mod import run\n");
+
+    ws.write("services/api/pyproject.toml", "[project]\nname = \"api\"\n");
+    ws.write("services/api/app/orders.py", "def total(): return 2\n");
+    ws.write(
+        "services/api/tests/test_orders.py",
+        "from app.orders import total\n",
+    );
+
+    ws.write("services/worker/pytest.ini", "[pytest]\naddopts = -q\n");
+    ws.write("services/worker/jobs.py", "def tick(): return 3\n");
+    ws.write(
+        "services/worker/tests/test_jobs.py",
+        "from jobs import tick\n",
+    );
+
+    ws.write("services/legacy/setup.cfg", "[tool:pytest]\n");
+    ws.write("services/legacy/calc.py", "def add(a, b): return a + b\n");
+    ws.write(
+        "services/legacy/tests/test_calc.py",
+        "from calc import add\n",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let out = run_affected_tests(
+        vec![
+            "src/root_mod.py".into(),
+            "services/api/app/orders.py".into(),
+            "services/worker/jobs.py".into(),
+            "services/legacy/calc.py".into(),
+        ],
+        None,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text
+            .lines()
+            .any(|l| l.contains("pytest ./tests/test_root_mod.py") && !l.contains("cd ./")),
+        "root pyproject.toml must not emit cd:\n{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("cd ./services/api && pytest ./tests/test_orders.py"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("cd ./services/worker && pytest ./tests/test_jobs.py"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("cd ./services/legacy && pytest ./tests/test_calc.py"),
+        "{}",
+        out.text
+    );
+
+    let ini_out = run_affected_tests(
+        vec!["services/worker/pytest.ini".into()],
+        None,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!ini_out.is_error, "{}", ini_out.text);
+    assert!(
+        ini_out.text.lines().any(|l| {
+            l.contains("[pkg-scope]")
+                && l.contains("cd ./services/worker && pytest ./tests/test_jobs.py")
+        }),
+        "{}",
+        ini_out.text
+    );
+}
+
+#[tokio::test]
+async fn js_ts_detects_bun_tsx_and_node_native_ts_runners() {
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. Bun (`scripts.test`, `@types/bun`, `bunfig.toml` fallback) & `tsx` (`scripts.test`, `devDependencies`).
+    let ws = TempDirGuard::new("affected-bun-tsx");
+    ws.write(
+        "apps/bun-script/package.json",
+        r#"{"name":"bun-script","scripts":{"test":"bun test"}}"#,
+    );
+    ws.write("apps/bun-script/src/a.ts", "export const a = 1;\n");
+    ws.write(
+        "apps/bun-script/test/a.test.tsx",
+        "import { a } from '../src/a';\n",
+    );
+
+    ws.write(
+        "apps/bun-dep/package.json",
+        r#"{"name":"bun-dep","devDependencies":{"@types/bun":"1.1.0"}}"#,
+    );
+    ws.write("apps/bun-dep/src/b.ts", "export const b = 2;\n");
+    ws.write(
+        "apps/bun-dep/test/b.test.ts",
+        "import { b } from '../src/b';\n",
+    );
+
+    ws.write("apps/bun-cfg/bunfig.toml", "[test]\n");
+    ws.write("apps/bun-cfg/src/c.ts", "export const c = 3;\n");
+    ws.write(
+        "apps/bun-cfg/test/c.test.mts",
+        "import { c } from '../src/c';\n",
+    );
+
+    ws.write(
+        "apps/tsx-script/package.json",
+        r#"{"name":"tsx-script","scripts":{"test":"tsx --test"}}"#,
+    );
+    ws.write("apps/tsx-script/src/d.ts", "export const d = 4;\n");
+    ws.write(
+        "apps/tsx-script/test/d.test.ts",
+        "import { d } from '../src/d';\n",
+    );
+
+    ws.write(
+        "apps/tsx-dep/package.json",
+        r#"{"name":"tsx-dep","devDependencies":{"tsx":"4.19.0"}}"#,
+    );
+    ws.write("apps/tsx-dep/src/e.ts", "export const e = 5;\n");
+    ws.write(
+        "apps/tsx-dep/test/e.test.cts",
+        "import { e } from '../src/e';\n",
+    );
+
+    let out = run_affected_tests(
+        vec![
+            "apps/bun-script/src/a.ts".into(),
+            "apps/bun-dep/src/b.ts".into(),
+            "apps/bun-cfg/src/c.ts".into(),
+            "apps/tsx-script/src/d.ts".into(),
+            "apps/tsx-dep/src/e.ts".into(),
+        ],
+        None,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    for expected in [
+        "cd ./apps/bun-script && bun test ./test/a.test.tsx",
+        "cd ./apps/bun-dep && bun test ./test/b.test.ts",
+        "cd ./apps/bun-cfg && bun test ./test/c.test.mts",
+        "cd ./apps/tsx-script && npx --no-install tsx --test ./test/d.test.ts",
+        "cd ./apps/tsx-dep && npx --no-install tsx --test ./test/e.test.cts",
+    ] {
+        assert!(
+            out.text.contains(expected),
+            "missing {expected}:\n{}",
+            out.text
+        );
+    }
+
+    // 2. Node 22+ native `.ts`/`.mts`/`.cts` via `engines.node` and explicit strip-types script,
+    //    while older `engines.node` and `.tsx` remain excluded without a TS runner.
+    let ws_node = TempDirGuard::new("affected-node-native-ts");
+    ws_node.write(
+        "pkgs/node22/package.json",
+        r#"{"name":"node22","engines":{"node":">=22.6.0"}}"#,
+    );
+    ws_node.write("pkgs/node22/src/ok.ts", "export const ok = 1;\n");
+    ws_node.write(
+        "pkgs/node22/test/ok.test.ts",
+        "import { ok } from '../src/ok';\n",
+    );
+    ws_node.write(
+        "pkgs/node22/test/ok.test.mts",
+        "import { ok } from '../src/ok';\n",
+    );
+    ws_node.write(
+        "pkgs/node22/test/ok.test.tsx",
+        "import { ok } from '../src/ok';\n",
+    );
+
+    ws_node.write(
+        "pkgs/node20/package.json",
+        r#"{"name":"node20","engines":{"node":">=20.0.0"}}"#,
+    );
+    ws_node.write("pkgs/node20/src/old.ts", "export const old = 1;\n");
+    ws_node.write(
+        "pkgs/node20/test/old.test.ts",
+        "import { old } from '../src/old';\n",
+    );
+
+    ws_node.write(
+        "pkgs/strip/package.json",
+        r#"{"name":"strip","scripts":{"test":"node --experimental-strip-types --test"}}"#,
+    );
+    ws_node.write("pkgs/strip/src/s.ts", "export const s = 1;\n");
+    ws_node.write(
+        "pkgs/strip/test/s.test.ts",
+        "import { s } from '../src/s';\n",
+    );
+
+    // Vitest in package.json must still win even when `bun.lock` is present as package manager lockfile.
+    ws_node.write("pkgs/bun-pm-vitest/bun.lock", "");
+    ws_node.write(
+        "pkgs/bun-pm-vitest/package.json",
+        r#"{"name":"bun-pm","devDependencies":{"vitest":"2.0.0"}}"#,
+    );
+    ws_node.write("pkgs/bun-pm-vitest/src/v.ts", "export const v = 1;\n");
+    ws_node.write(
+        "pkgs/bun-pm-vitest/test/v.test.ts",
+        "import { v } from '../src/v';\n",
+    );
+
+    let out_node = run_affected_tests(
+        vec![
+            "pkgs/node22/src/ok.ts".into(),
+            "pkgs/node20/src/old.ts".into(),
+            "pkgs/strip/src/s.ts".into(),
+            "pkgs/bun-pm-vitest/src/v.ts".into(),
+        ],
+        None,
+        ws_node.path(),
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!out_node.is_error, "{}", out_node.text);
+    for expected in [
+        "cd ./pkgs/node22 && node --test ./test/ok.test.ts",
+        "cd ./pkgs/node22 && node --test ./test/ok.test.mts",
+        "cd ./pkgs/strip && node --experimental-strip-types --test ./test/s.test.ts",
+        "cd ./pkgs/bun-pm-vitest && npx --no-install vitest run ./test/v.test.ts",
+    ] {
+        assert!(
+            out_node.text.contains(expected),
+            "missing {expected}:\n{}",
+            out_node.text
+        );
+    }
+    assert!(
+        !out_node.text.contains("ok.test.tsx") && !out_node.text.contains("old.test.ts"),
+        "tsx and node20 ts without runner must stay excluded:\n{}",
+        out_node.text
+    );
+}

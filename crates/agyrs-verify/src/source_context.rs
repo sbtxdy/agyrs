@@ -21,13 +21,29 @@ const MAX_LINE_DISPLAY_CHARS: usize = 160;
 const MAX_SCAN_LINES: usize = 400;
 const FALLBACK_HEAD_LINES: usize = 800;
 const FALLBACK_TAIL_LINES: usize = 1_200;
+const ALWAYS_DEPENDENCY_DIR_SEGMENTS: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    "site-packages",
+    "dist-packages",
+    ".tox",
+    "__pycache__",
+];
+const BUILD_DEPENDENCY_DIR_SEGMENTS: &[&str] = &["target", "vendor"];
+const SOURCE_ROOT_SEGMENTS: &[&str] = &[
+    "src", "lib", "app", "tests", "test", "spec", "pkg", "internal", "cmd",
+];
 
 struct LocationPatterns {
     header_location: Regex,
     rust_arrow: Regex,
     python_file: Regex,
     ts_paren: Regex,
+    ts_paren_compact: Regex,
+    paren_colon_line: Regex,
     colon_line: Regex,
+    colon_line_compact: Regex,
 }
 
 fn patterns() -> &'static LocationPatterns {
@@ -43,17 +59,64 @@ fn patterns() -> &'static LocationPatterns {
         .expect("valid rust_arrow regex"),
         // Python traceback: `File "/path/to/app.py", line 42`
         python_file: Regex::new(r#"File "([^"]+)", line (\d+)"#).expect("valid python_file regex"),
-        // TypeScript / MSVC: `src/app.ts(42,10): error TS...` or `main.cpp(42): fatal error C1083:`
+        // TypeScript / MSVC: `src/app.ts(42,10): error TS...` or `1>D:\My Repo\main.cpp(42):`
         ts_paren: Regex::new(
-            r#"(?:^|[\s(])((?:[A-Za-z]:[\\/])?[^\s()<>:"|?*]+?\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#,
+            r#"(?:^|[\s(>])((?:[A-Za-z]:[\\/][^\r\n()<>:"|?*]+?|[^\s()<>:"|?*]+?)\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#,
         )
         .expect("valid ts_paren regex"),
-        // Generic `file:///path/foo.ts:42:5`, `src/foo.rs:42:5`, `C:\a\b.rs:42:5`, `foo.go:42:`
+        // Compact non-whitespace fallback so a leading `C:\dir` on the same line never hides a later `src/app.ts(12,3)`.
+        ts_paren_compact: Regex::new(
+            r#"(?:^|[\s(>])((?:[A-Za-z]:[\\/])?[^\s()<>:"|?*]+?\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#,
+        )
+        .expect("valid ts_paren_compact regex"),
+        // Parenthesized stack frame path, allowing spaces inside `(...)`:
+        // `at fn (D:\My Repo\src\a.ts:10:3)`, `at fn (my dir/src/a.ts:10:3)`
+        paren_colon_line: Regex::new(
+            r#"\(\s*((?:file:///(?:[A-Za-z]:[\\/])?|[A-Za-z]:[\\/])?[^\r\n()<>:"'|?*\[\]]+?\.[A-Za-z0-9_]+):(\d+)(?::\d+)?\s*\)"#,
+        )
+        .expect("valid paren_colon_line regex"),
+        // Generic `file:///path/foo.ts:42:5`, `src/foo.rs:42:5`, `C:\My Repo\b.rs:42:5`, `foo.go:42:`
         colon_line: Regex::new(
-            r#"(?:^|[\s(\['"])((?:file:///)?(?:[A-Za-z]:[\\/])?[^\s()<>:"'|?*\[\]]+?\.[A-Za-z0-9_]+):(\d+)(?::\d+)?(?:$|[\s:)\],'"`])"#,
+            r#"(?:^|[\s(\['"])((?:(?:file:///(?:[A-Za-z]:[\\/])?|[A-Za-z]:[\\/])[^\r\n()<>:"'|?*\[\]]+?|[^\s()<>:"'|?*\[\]]+?)\.[A-Za-z0-9_]+):(\d+)(?::\d+)?(?:$|[\s:)\],'"`])"#,
         )
         .expect("valid colon_line regex"),
+        // Compact non-whitespace fallback so a leading `C:\dir` / `file:///dir` never swallows a later `src/main.rs:42`.
+        colon_line_compact: Regex::new(
+            r#"(?:^|[\s(\['"])((?:file:///)?(?:[A-Za-z]:[\\/])?[^\s()<>:"'|?*\[\]]+?\.[A-Za-z0-9_]+):(\d+)(?::\d+)?(?:$|[\s:)\],'"`])"#,
+        )
+        .expect("valid colon_line_compact regex"),
     })
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_file_uri_path(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| raw.to_string())
 }
 
 fn normalize_raw_path(raw: &str) -> Option<String> {
@@ -70,15 +133,125 @@ fn normalize_raw_path(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix("file:///") {
-        // On Windows `file:///D:/repo/a.ts` -> `D:/repo/a.ts`; on Unix preserve leading `/`.
-        let is_win_drive = rest.as_bytes().get(1) == Some(&b':')
-            && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
-        if is_win_drive {
-            return Some(rest.to_string());
+        let decoded = decode_file_uri_path(rest);
+        if decoded.is_empty() || decoded.contains('\0') {
+            return None;
         }
-        return Some(format!("/{rest}"));
+        // On Windows `file:///D:/repo/a.ts` -> `D:/repo/a.ts`; on Unix preserve leading `/`.
+        let is_win_drive = decoded.as_bytes().get(1) == Some(&b':')
+            && decoded
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic);
+        if is_win_drive {
+            return Some(decoded);
+        }
+        return Some(format!("/{decoded}"));
     }
     Some(trimmed.to_string())
+}
+
+fn is_always_dependency_dir_segment(seg: &str) -> bool {
+    ALWAYS_DEPENDENCY_DIR_SEGMENTS
+        .iter()
+        .any(|dir| seg.eq_ignore_ascii_case(dir))
+}
+
+fn is_build_dependency_dir_segment(seg: &str) -> bool {
+    BUILD_DEPENDENCY_DIR_SEGMENTS
+        .iter()
+        .any(|dir| seg.eq_ignore_ascii_case(dir))
+}
+
+fn is_source_root_segment(seg: &str) -> bool {
+    SOURCE_ROOT_SEGMENTS
+        .iter()
+        .any(|dir| seg.eq_ignore_ascii_case(dir))
+}
+
+fn is_absolute_raw_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (path.len() >= 3
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':'
+            && matches!(path.as_bytes()[2], b'/' | b'\\'))
+}
+
+fn is_dependency_path_scoped(path: &str, check_build_dirs: bool) -> bool {
+    let mut segments = path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".");
+    let Some(mut prev) = segments.next() else {
+        return false;
+    };
+    let mut under_source_root = false;
+    for seg in segments {
+        if is_always_dependency_dir_segment(prev) {
+            return true;
+        }
+        if check_build_dirs && !under_source_root && is_build_dependency_dir_segment(prev) {
+            return true;
+        }
+        if is_source_root_segment(prev) {
+            under_source_root = true;
+        }
+        prev = seg;
+    }
+    false
+}
+
+pub(crate) fn is_dependency_path(path: &str) -> bool {
+    is_dependency_path_scoped(path, true)
+}
+
+fn is_dependency_workspace_file(canon_cwd: &Path, canon_file: &Path) -> bool {
+    rel_posix_under(canon_cwd, canon_file).is_some_and(|rel| is_dependency_path(&rel))
+}
+
+fn strip_cwd_prefix_for_dep_check(raw_path: &str, cwd: &Path) -> Option<String> {
+    let norm_cand = normalize_lexical(Path::new(raw_path));
+    let norm_cwd = normalize_lexical(cwd);
+    if let Some(rel) = rel_posix_under(&norm_cwd, &norm_cand) {
+        return Some(rel);
+    }
+    let cwd_posix = to_posix_path(&norm_cwd.to_string_lossy());
+    let cand_posix = to_posix_path(&norm_cand.to_string_lossy());
+    let cwd_trimmed = cwd_posix.trim_end_matches('/');
+    if cwd_trimmed.is_empty() {
+        return None;
+    }
+    let cand_bytes = cand_posix.as_bytes();
+    if cand_posix.len() > cwd_trimmed.len()
+        && cand_posix[..cwd_trimmed.len()].eq_ignore_ascii_case(cwd_trimmed)
+        && cand_bytes[cwd_trimmed.len()] == b'/'
+    {
+        return Some(cand_posix[cwd_trimmed.len() + 1..].to_string());
+    }
+    None
+}
+
+pub(crate) fn is_dependency_frame_line(line: &str, cwd: Option<&Path>) -> bool {
+    let candidates = extract_line_candidates(line);
+    if candidates.is_empty() {
+        let trimmed = line.trim();
+        return trimmed.contains("node:")
+            || trimmed.contains("<anonymous>")
+            || trimmed.ends_with("(native)")
+            || trimmed.contains("File \"<");
+    }
+    candidates.iter().any(|(path, _)| {
+        if let Some(base) = cwd
+            && is_absolute_raw_path(path)
+            && let Some(rel) = strip_cwd_prefix_for_dep_check(path, base)
+        {
+            return is_dependency_path_scoped(&rel, true);
+        }
+        // Without a stripped workspace prefix on an absolute path, skip `target`/`vendor`
+        // so workspaces located under e.g. `D:\vendor\my-app` aren't misclassified.
+        let check_build_dirs = !is_absolute_raw_path(path);
+        is_dependency_path_scoped(path, check_build_dirs)
+    })
 }
 
 fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
@@ -96,6 +269,7 @@ fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
         if let Some(norm) = normalize_raw_path(raw)
             && let Ok(line_no) = line_str.parse::<usize>()
             && line_no >= 1
+            && !out.iter().any(|(p, l)| p == &norm && *l == line_no)
         {
             out.push((norm, line_no));
         }
@@ -124,9 +298,20 @@ fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
         for cap in pats.ts_paren.captures_iter(line) {
             push(&cap[1], &cap[2]);
         }
+        for cap in pats.ts_paren_compact.captures_iter(line) {
+            push(&cap[1], &cap[2]);
+        }
     }
     if has_colon && has_dot {
+        if has_paren {
+            for cap in pats.paren_colon_line.captures_iter(line) {
+                push(&cap[1], &cap[2]);
+            }
+        }
         for cap in pats.colon_line.captures_iter(line) {
+            push(&cap[1], &cap[2]);
+        }
+        for cap in pats.colon_line_compact.captures_iter(line) {
             push(&cap[1], &cap[2]);
         }
     }
@@ -314,12 +499,76 @@ fn block_location_groups(lines: &[&str], blocks: &[Diagnostic]) -> Vec<Vec<(Stri
         .collect()
 }
 
+type ResolvedWorkspacePath = Option<(PathBuf, bool)>;
+
+fn pick_readable_candidate(
+    candidates: &[(PathBuf, usize, bool)],
+    dep_only: bool,
+    wanted: &HashMap<PathBuf, BTreeSet<usize>>,
+    sources: &mut SourceCache,
+) -> Option<(PathBuf, usize)> {
+    candidates
+        .iter()
+        .find(|(path, line, is_dep)| {
+            *is_dep == dep_only
+                && sources
+                    .entry(path.clone())
+                    .or_insert_with(|| {
+                        wanted
+                            .get(path)
+                            .and_then(|set| read_source_lines(path, set))
+                    })
+                    .as_ref()
+                    .is_some_and(|source| source.contains_key(line))
+        })
+        .map(|(path, line, _)| (path.clone(), *line))
+}
+
+fn push_window(
+    windows: &mut Vec<Window>,
+    seen_targets: &mut HashSet<(PathBuf, usize)>,
+    file: PathBuf,
+    n: usize,
+) {
+    if !seen_targets.insert((file.clone(), n)) {
+        return;
+    }
+    let radius = if windows.is_empty() {
+        CONTEXT_RADIUS_LINES
+    } else {
+        2
+    };
+    let from = n.saturating_sub(radius).max(1);
+    let to = n.saturating_add(radius);
+    let mut merged = Window {
+        file,
+        targets: vec![n],
+        from,
+        to,
+    };
+    let mut insert_at = windows.len();
+    for i in (0..windows.len()).rev() {
+        let window = &windows[i];
+        if window.file == merged.file && window.targets.iter().any(|target| target.abs_diff(n) <= 6)
+        {
+            let mut earlier = windows.remove(i);
+            earlier.targets.extend(merged.targets);
+            earlier.from = earlier.from.min(merged.from);
+            earlier.to = earlier.to.max(merged.to);
+            merged = earlier;
+            insert_at = i;
+        }
+    }
+    windows.insert(insert_at, merged);
+}
+
 fn collect_windows(
     raw_groups: Vec<Vec<(String, usize)>>,
     cwd: &Path,
     canon_cwd: &Path,
     limit: usize,
-    paths: &mut HashMap<String, Option<PathBuf>>,
+    demote_dep_groups: bool,
+    paths: &mut HashMap<String, ResolvedWorkspacePath>,
 ) -> (Vec<Window>, SourceCache) {
     let mut wanted = HashMap::<PathBuf, BTreeSet<usize>>::new();
     let groups: Vec<Vec<_>> = raw_groups
@@ -328,16 +577,21 @@ fn collect_windows(
             group
                 .into_iter()
                 .filter_map(|(raw, n)| {
-                    let path = paths
+                    let (path, is_dep) = paths
                         .entry(raw.clone())
-                        .or_insert_with(|| resolve_workspace_file(&raw, cwd, canon_cwd))
+                        .or_insert_with(|| {
+                            resolve_workspace_file(&raw, cwd, canon_cwd).map(|canon| {
+                                let dep = is_dependency_workspace_file(canon_cwd, &canon);
+                                (canon, dep)
+                            })
+                        })
                         .as_ref()?;
                     let radius = CONTEXT_RADIUS_LINES;
                     wanted
                         .entry(path.clone())
                         .or_default()
                         .extend(n.saturating_sub(radius).max(1)..=n.saturating_add(radius));
-                    Some((path.clone(), n))
+                    Some((path.clone(), n, *is_dep))
                 })
                 .collect()
         })
@@ -345,56 +599,48 @@ fn collect_windows(
     let mut sources = HashMap::new();
     let mut windows: Vec<Window> = Vec::new();
     let mut seen_targets = HashSet::new();
-    for candidates in groups {
-        let Some((file, n)) = candidates.into_iter().find(|(path, line)| {
-            sources
-                .entry(path.clone())
-                .or_insert_with(|| read_source_lines(path, &wanted[path]))
-                .as_ref()
-                .is_some_and(|source| source.contains_key(line))
-        }) else {
-            continue;
-        };
-        if !seen_targets.insert((file.clone(), n)) {
-            continue;
-        }
-        let radius = if windows.is_empty() {
-            CONTEXT_RADIUS_LINES
-        } else {
-            2
-        };
-        let from = n.saturating_sub(radius).max(1);
-        let to = n.saturating_add(radius);
-        let mut merged = Window {
-            file,
-            targets: vec![n],
-            from,
-            to,
-        };
-        let mut insert_at = windows.len();
-        for i in (0..windows.len()).rev() {
-            let window = &windows[i];
-            if window.file == merged.file
-                && window.targets.iter().any(|target| target.abs_diff(n) <= 6)
+    if demote_dep_groups {
+        for candidates in &groups {
+            if let Some((file, n)) =
+                pick_readable_candidate(candidates, false, &wanted, &mut sources)
             {
-                let mut earlier = windows.remove(i);
-                earlier.targets.extend(merged.targets);
-                earlier.from = earlier.from.min(merged.from);
-                earlier.to = earlier.to.max(merged.to);
-                merged = earlier;
-                insert_at = i;
+                push_window(&mut windows, &mut seen_targets, file, n);
+                if seen_targets.len() == limit {
+                    break;
+                }
             }
         }
-        windows.insert(insert_at, merged);
-        if seen_targets.len() == limit {
-            break;
+        if windows.is_empty() {
+            for candidates in &groups {
+                if let Some((file, n)) =
+                    pick_readable_candidate(candidates, true, &wanted, &mut sources)
+                {
+                    push_window(&mut windows, &mut seen_targets, file, n);
+                    if seen_targets.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for candidates in &groups {
+            let Some((file, n)) = pick_readable_candidate(candidates, false, &wanted, &mut sources)
+                .or_else(|| pick_readable_candidate(candidates, true, &wanted, &mut sources))
+            else {
+                continue;
+            };
+            push_window(&mut windows, &mut seen_targets, file, n);
+            if seen_targets.len() == limit {
+                break;
+            }
         }
     }
     (windows, sources)
 }
 
-/// Collect up to five independent workspace-local diagnostics in log order. Nearby targets
-/// share a displayed window. Both separators and complete windows count against the byte limit.
+/// Collect up to min(max_snippets, 5) independent workspace-local diagnostics in log order.
+/// Nearby targets share a displayed window. Both separators and complete windows count against
+/// the byte limit.
 pub fn extract_top_error_contexts(
     text: &str,
     cwd: &Path,
@@ -417,6 +663,7 @@ pub fn extract_top_error_contexts(
             cwd,
             &canon_cwd,
             limit,
+            true,
             &mut paths,
         )
     } else {
@@ -425,6 +672,7 @@ pub fn extract_top_error_contexts(
             cwd,
             &canon_cwd,
             limit,
+            false,
             &mut paths,
         )
     };
@@ -434,6 +682,7 @@ pub fn extract_top_error_contexts(
             cwd,
             &canon_cwd,
             limit,
+            true,
             &mut paths,
         );
     }
@@ -807,5 +1056,305 @@ mod tests {
             "{}",
             pytest_ctx[0]
         );
+    }
+
+    #[test]
+    fn demotes_dependency_frames_and_falls_back_when_all_frames_are_in_deps() {
+        let work = TempDir::new("dep-demote");
+        fs::create_dir_all(work.path().join("src")).expect("mkdir src");
+        fs::create_dir_all(work.path().join("tests")).expect("mkdir tests");
+        fs::create_dir_all(work.path().join("node_modules/zod/lib")).expect("mkdir zod");
+        fs::create_dir_all(work.path().join(".venv/lib/site-packages/pydantic"))
+            .expect("mkdir pydantic");
+
+        fs::write(
+            work.path().join("node_modules/zod/lib/types.js"),
+            "export function parse() {\n  throw new Error('zod invalid');\n}\n",
+        )
+        .expect("write zod");
+        fs::write(
+            work.path().join("src/user.ts"),
+            "import { parse } from 'zod';\nexport function loadUser() {\n  return parse();\n}\n",
+        )
+        .expect("write user.ts");
+        fs::write(
+            work.path().join("src/user.test.ts"),
+            "import { loadUser } from './user';\nit('loads', () => loadUser());\n",
+        )
+        .expect("write user.test.ts");
+        fs::write(
+            work.path().join(".venv/lib/site-packages/pydantic/main.py"),
+            "def validate(v):\n    raise ValueError('bad field')\n",
+        )
+        .expect("write pydantic");
+        fs::write(
+            work.path().join("src/api.py"),
+            "from pydantic import validate\ndef parse_req(x):\n    return validate(x)\n",
+        )
+        .expect("write api.py");
+        fs::write(
+            work.path().join("tests/test_api.py"),
+            "from src.api import parse_req\ndef test_req():\n    parse_req(None)\n",
+        )
+        .expect("write test_api.py");
+
+        // 1. Vitest/Jest: dependency frame comes first, business frame second -> prefers business frame.
+        let vitest_mixed = concat!(
+            " FAIL  src/user.test.ts > user > loads\n",
+            "Error: zod invalid\n",
+            " ❯ parse node_modules/zod/lib/types.js:2:9\n",
+            " ❯ loadUser src/user.ts:3:10\n",
+            " ❯ src/user.test.ts:2:19\n",
+        );
+        let ctx = extract_top_error_contexts(vitest_mixed, work.path(), 3, 4096);
+        assert_eq!(ctx.len(), 1, "{ctx:?}");
+        assert!(
+            ctx[0].contains("Source context (src/user.ts:3):")
+                && ctx[0].contains("> 3 |   return parse();"),
+            "{}",
+            ctx[0]
+        );
+
+        let jest_mixed = concat!(
+            "FAIL src/user.test.ts\n",
+            "  ● user › loads\n",
+            "    Error: zod invalid\n",
+            "      at parse (node_modules/zod/lib/types.js:2:9)\n",
+            "      at loadUser (src/user.ts:3:10)\n",
+            "      at Object.<anonymous> (src/user.test.ts:2:19)\n",
+        );
+        let jest_ctx = extract_top_error_contexts(jest_mixed, work.path(), 3, 4096);
+        assert_eq!(jest_ctx.len(), 1, "{jest_ctx:?}");
+        assert!(
+            jest_ctx[0].contains("Source context (src/user.ts:3):"),
+            "{}",
+            jest_ctx[0]
+        );
+
+        // 2. Vitest dep-only block falls back to the dependency frame.
+        let vitest_dep_only = concat!(
+            " FAIL  src/user.test.ts > user > dep only\n",
+            "Error: zod invalid\n",
+            " ❯ parse node_modules/zod/lib/types.js:2:9\n",
+        );
+        let dep_ctx = extract_top_error_contexts(vitest_dep_only, work.path(), 3, 4096);
+        assert_eq!(dep_ctx.len(), 1, "{dep_ctx:?}");
+        assert!(
+            dep_ctx[0].contains("Source context (node_modules/zod/lib/types.js:2):"),
+            "{}",
+            dep_ctx[0]
+        );
+
+        // 3. Pytest: innermost frame is in `.venv/site-packages`, caller is in `src/api.py`.
+        let pytest_mixed = concat!(
+            "=================================== FAILURES ===================================\n",
+            "__________________________________ test_req ____________________________________\n",
+            "tests/test_api.py:3:\n",
+            "_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\n",
+            "src/api.py:3:\n",
+            "_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _\n",
+            "E       ValueError: bad field\n",
+            ".venv/lib/site-packages/pydantic/main.py:2: ValueError\n",
+        );
+        let py_ctx = extract_top_error_contexts(pytest_mixed, work.path(), 3, 4096);
+        assert_eq!(py_ctx.len(), 1, "{py_ctx:?}");
+        assert!(
+            py_ctx[0].contains("Source context (src/api.py:3):")
+                && py_ctx[0].contains("> 3 |     return validate(x)"),
+            "{}",
+            py_ctx[0]
+        );
+
+        // 4. Pytest dep-only block falls back to `.venv` frame.
+        let pytest_dep_only = concat!(
+            "=================================== FAILURES ===================================\n",
+            "__________________________________ test_dep ____________________________________\n",
+            "E       ValueError: bad field\n",
+            ".venv/lib/site-packages/pydantic/main.py:2: ValueError\n",
+        );
+        let py_dep_ctx = extract_top_error_contexts(pytest_dep_only, work.path(), 3, 4096);
+        assert_eq!(py_dep_ctx.len(), 1, "{py_dep_ctx:?}");
+        assert!(
+            py_dep_ctx[0].contains("Source context (.venv/lib/site-packages/pydantic/main.py:2):"),
+            "{}",
+            py_dep_ctx[0]
+        );
+
+        // 5. Unblocked raw stack trace still prefers project frame over leading dep frame.
+        let unblocked = concat!(
+            "Error: zod invalid\n",
+            "    at parse (node_modules/zod/lib/types.js:2:9)\n",
+            "    at loadUser (src/user.ts:3:10)\n",
+        );
+        let raw_ctx =
+            extract_first_error_source_context(unblocked, work.path()).expect("raw context");
+        assert!(
+            raw_ctx.contains("Source context (src/user.ts:3):"),
+            "{raw_ctx}"
+        );
+
+        // 6. Case-insensitive segment check ignores filename itself (e.g. `src/target.rs`).
+        assert!(is_dependency_path("NODE_MODULES/Pkg/index.js"));
+        assert!(is_dependency_path(r".VENV\Lib\site-packages\pkg.py"));
+        assert!(is_dependency_path("target/debug/build/x/out/gen.rs"));
+        assert!(!is_dependency_path("src/target.rs"));
+    }
+
+    #[test]
+    fn extracts_js_ts_contexts_from_spaced_paths_without_matching_plain_prose() {
+        let root = TempDir::new("spaced-js");
+        let work = root.path().join("My Repo");
+        fs::create_dir_all(work.join("src")).expect("mkdir src");
+        fs::create_dir_all(work.join("my dir")).expect("mkdir my dir");
+
+        let app_test = work.join("src/app.test.ts");
+        fs::write(
+            &app_test,
+            "import { run } from './a';\nit('runs', () => {\n  run();\n});\n",
+        )
+        .expect("write app.test.ts");
+        let rel_spaced = work.join("my dir/util.ts");
+        fs::write(
+            &rel_spaced,
+            "export function run() {\n  throw new Error('x');\n}\n",
+        )
+        .expect("write util.ts");
+
+        // 1. Direct candidate extraction for Windows drive-letter spaced paths on all platforms.
+        let win_direct = extract_line_candidates(r"C:\Users\Alice Smith\repo\src\app.test.ts:12:5");
+        assert!(
+            win_direct.contains(&(r"C:\Users\Alice Smith\repo\src\app.test.ts".to_string(), 12)),
+            "{win_direct:?}"
+        );
+        let win_jest = extract_line_candidates(r"      at fn (D:\My Repo\src\a.ts:10:3)");
+        assert!(
+            win_jest.contains(&(r"D:\My Repo\src\a.ts".to_string(), 10)),
+            "{win_jest:?}"
+        );
+        let win_vitest = extract_line_candidates(r" ❯ D:\My Repo\tests\a.test.ts:8:2");
+        assert!(
+            win_vitest.contains(&(r"D:\My Repo\tests\a.test.ts".to_string(), 8)),
+            "{win_vitest:?}"
+        );
+        let win_ts_paren =
+            extract_line_candidates(r"[tsc] D:\My Repo\src\a.ts(14,3): error TS2322: bad");
+        assert!(
+            win_ts_paren.contains(&(r"D:\My Repo\src\a.ts".to_string(), 14)),
+            "{win_ts_paren:?}"
+        );
+        assert!(extract_line_candidates("Expected result: 42 (not 10)").is_empty());
+        assert!(extract_line_candidates("See (Section 2.1: overview) for details").is_empty());
+
+        // 2. End-to-end parenthesized spaced paths (absolute + relative) and file:/// URIs.
+        let jest_spaced = format!(
+            "FAIL src/app.test.ts\n  ● suite › runs\n    Error: boom\n      at fn ({}:3:3)\n",
+            app_test.display()
+        );
+        let ctx_abs_paren = extract_top_error_contexts(&jest_spaced, &work, 3, 4096);
+        assert_eq!(ctx_abs_paren.len(), 1, "{ctx_abs_paren:?}");
+        assert!(
+            ctx_abs_paren[0].contains("Source context (src/app.test.ts:3):")
+                && ctx_abs_paren[0].contains("> 3 |   run();"),
+            "{}",
+            ctx_abs_paren[0]
+        );
+
+        let rel_paren_log = concat!(
+            "FAIL my dir/util.ts\n",
+            "  ● suite › util\n",
+            "    Error: x\n",
+            "      at run (my dir/util.ts:2:9)\n",
+        );
+        let ctx_rel_paren = extract_top_error_contexts(rel_paren_log, &work, 3, 4096);
+        assert_eq!(ctx_rel_paren.len(), 1, "{ctx_rel_paren:?}");
+        assert!(
+            ctx_rel_paren[0].contains("Source context (my dir/util.ts:2):")
+                && ctx_rel_paren[0].contains("> 2 |   throw new Error('x');"),
+            "{}",
+            ctx_rel_paren[0]
+        );
+
+        let posix_abs = to_posix_path(&app_test.to_string_lossy());
+        let uri_base = posix_abs.trim_start_matches('/');
+        for uri in [
+            format!("file:///{uri_base}"),
+            format!("file:///{}", uri_base.replace(' ', "%20")),
+        ] {
+            let log = format!("Error: boom\n    at fn ({uri}:3:3)\n");
+            let ctx = extract_first_error_source_context(&log, &work).expect("file URI context");
+            assert!(ctx.contains("Source context (src/app.test.ts:3):"), "{ctx}");
+        }
+
+        if cfg!(windows) {
+            let vitest_win = format!(
+                " FAIL  src/app.test.ts > suite > runs\nError: boom\n ❯ {}:3:3\n",
+                app_test.display()
+            );
+            let ctx_win = extract_top_error_contexts(&vitest_win, &work, 3, 4096);
+            assert_eq!(ctx_win.len(), 1, "{ctx_win:?}");
+            assert!(
+                ctx_win[0].contains("Source context (src/app.test.ts:3):"),
+                "{}",
+                ctx_win[0]
+            );
+        }
+
+        // 3. Leading Windows/file URI directory on the same line must not swallow a later relative path:line.
+        let mixed_colon = extract_line_candidates(r"error in C:\out\log — see src/app.test.ts:3:3");
+        assert!(
+            mixed_colon.contains(&("src/app.test.ts".to_string(), 3)),
+            "{mixed_colon:?}"
+        );
+        let mixed_paren =
+            extract_line_candidates(r"Build dir C:\My Repo\dist failed at src/app.test.ts(3,2)");
+        assert!(
+            mixed_paren.contains(&("src/app.test.ts".to_string(), 3)),
+            "{mixed_paren:?}"
+        );
+        let mixed_uri =
+            extract_line_candidates("Check file:///tmp/build failed in src/app.test.ts:3:2");
+        assert!(
+            mixed_uri.contains(&("src/app.test.ts".to_string(), 3)),
+            "{mixed_uri:?}"
+        );
+        let ctx_mixed = extract_top_error_contexts(
+            r"Error: error in C:\out\log — see src/app.test.ts:3:3",
+            &work,
+            3,
+            4096,
+        );
+        assert_eq!(ctx_mixed.len(), 1, "{ctx_mixed:?}");
+        assert!(
+            ctx_mixed[0].contains("Source context (src/app.test.ts:3):"),
+            "{}",
+            ctx_mixed[0]
+        );
+    }
+
+    #[test]
+    fn dependency_frame_check_preserves_source_submodules_and_vendor_ancestor_workspaces() {
+        assert!(!is_dependency_path("src/target/lowering.rs"));
+        assert!(!is_dependency_path("crates/foo/src/vendor/stripe.ts"));
+        assert!(is_dependency_path("target/debug/build/out.rs"));
+        assert!(is_dependency_path("vendor/github.com/pkg/errors.go"));
+        assert!(is_dependency_path("src/node_modules/pkg/index.js"));
+
+        let vendor_ws = Path::new(r"D:\vendor\my-app");
+        assert!(!is_dependency_frame_line(
+            r"      at validate (D:\vendor\my-app\src\a.ts:10:3)",
+            Some(vendor_ws)
+        ));
+        assert!(!is_dependency_frame_line(
+            r"      at validate (D:\vendor\my-app\src\a.ts:10:3)",
+            None
+        ));
+        assert!(is_dependency_frame_line(
+            r"      at dep (D:\vendor\my-app\vendor\lib\x.ts:10:3)",
+            Some(vendor_ws)
+        ));
+        assert!(is_dependency_frame_line(
+            r"      at dep (D:\vendor\my-app\node_modules\zod\index.js:10:3)",
+            Some(vendor_ws)
+        ));
     }
 }

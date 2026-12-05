@@ -29,17 +29,30 @@ enum PrepareApplyOutcome {
     Immediate(CliOutcome),
 }
 
+fn parse_inline_bool_flag(flag: &str, inline_val: Option<&str>) -> Result<bool, CliOutcome> {
+    let Some(raw) = inline_val else {
+        return Ok(true);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(CliOutcome::usage_err(format!(
+            "Error: option '{flag}' expects a boolean value (true/false/1/0, got {raw:?})."
+        ))),
+    }
+}
+
 async fn prepare_apply_cli(
     args: &[String],
     stdin_override: Option<&str>,
     command_execution_allowed: bool,
 ) -> Result<PrepareApplyOutcome, CliOutcome> {
     let mut common = CommonCliFlags::new();
-    let mut dry_run = false;
-    let mut best_effort = false;
-    let mut show_diff = false;
+    let mut dry_run: Option<bool> = None;
+    let mut best_effort: Option<bool> = None;
+    let mut show_diff: Option<bool> = None;
     let mut syntax_check: Option<SyntaxCheckMode> = None;
-    let mut rollback_on_verify_fail = false;
+    let mut rollback_on_verify_fail: Option<bool> = None;
     let mut verify_cmd: Option<String> = None;
     let mut verify_cwd: Option<String> = None;
     let mut verify_timeout: Option<u64> = None;
@@ -56,9 +69,13 @@ async fn prepare_apply_cli(
                     subcommand_help_text("apply").unwrap_or(""),
                 )));
             }
-            "--dry-run" => dry_run = true,
-            "--best-effort" => best_effort = true,
-            "--show-diff" => show_diff = true,
+            "--dry-run" => dry_run = Some(parse_inline_bool_flag("--dry-run", inline_val)?),
+            "--best-effort" => {
+                best_effort = Some(parse_inline_bool_flag("--best-effort", inline_val)?);
+            }
+            "--show-diff" => {
+                show_diff = Some(parse_inline_bool_flag("--show-diff", inline_val)?);
+            }
             "--syntax-check" => {
                 syntax_check = Some(take_enum_flag(
                     args,
@@ -69,8 +86,20 @@ async fn prepare_apply_cli(
                     "off, warn, strict",
                 )?);
             }
-            "--no-syntax-check" => syntax_check = Some(SyntaxCheckMode::Off),
-            "--rollback-on-verify-fail" => rollback_on_verify_fail = true,
+            "--no-syntax-check" => {
+                if inline_val.is_some() {
+                    return Err(CliOutcome::usage_err(
+                        "Error: option '--no-syntax-check' does not take a value (use '--syntax-check <off|warn|strict>').",
+                    ));
+                }
+                syntax_check = Some(SyntaxCheckMode::Off);
+            }
+            "--rollback-on-verify-fail" => {
+                rollback_on_verify_fail = Some(parse_inline_bool_flag(
+                    "--rollback-on-verify-fail",
+                    inline_val,
+                )?);
+            }
             "--verify" => verify_cmd = Some(take_value(args, &mut i, inline_val, "--verify")?),
             "--verify-cwd" => {
                 let raw = take_value(args, &mut i, inline_val, "--verify-cwd")?;
@@ -144,7 +173,7 @@ async fn prepare_apply_cli(
             .any(|key| ipc_payload.get(*key).is_some_and(|v| !v.is_null()));
     if let Some(out) = agyrs_edits::check_verify_permission(
         command_execution_allowed,
-        dry_run || ipc_payload.get("dryRun").and_then(Value::as_bool) == Some(true),
+        dry_run.unwrap_or_else(|| ipc_payload.get("dryRun").and_then(Value::as_bool) == Some(true)),
         verify_present,
     ) {
         return Ok(PrepareApplyOutcome::Immediate(
@@ -171,17 +200,17 @@ async fn prepare_apply_cli(
             }
         };
 
-    if dry_run {
-        request.dry_run = true;
-        ipc_payload.insert("dryRun".to_string(), json!(true));
+    if let Some(val) = dry_run {
+        request.dry_run = val;
+        ipc_payload.insert("dryRun".to_string(), json!(val));
     }
-    if best_effort {
-        request.best_effort = true;
-        ipc_payload.insert("bestEffort".to_string(), json!(true));
+    if let Some(val) = best_effort {
+        request.best_effort = val;
+        ipc_payload.insert("bestEffort".to_string(), json!(val));
     }
-    if show_diff {
-        request.show_diff = true;
-        ipc_payload.insert("showDiff".to_string(), json!(true));
+    if let Some(val) = show_diff {
+        request.show_diff = val;
+        ipc_payload.insert("showDiff".to_string(), json!(val));
     }
     if let Some(mode) = syntax_check {
         request.syntax_check = mode;
@@ -192,9 +221,9 @@ async fn prepare_apply_cli(
         };
         ipc_payload.insert("syntaxCheck".to_string(), json!(mode_str));
     }
-    if rollback_on_verify_fail {
-        request.rollback_on_verify_fail = true;
-        ipc_payload.insert("rollbackOnVerifyFail".to_string(), json!(true));
+    if let Some(val) = rollback_on_verify_fail {
+        request.rollback_on_verify_fail = val;
+        ipc_payload.insert("rollbackOnVerifyFail".to_string(), json!(val));
     }
     if let Some(cmd) = verify_cmd {
         let effective_cwd = verify_cwd
@@ -744,6 +773,118 @@ mod tests {
         );
 
         handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn apply_cli_validates_inline_bool_flags_and_rejects_invalid_values() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-apply-cli-bools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir base");
+        let cwd_str = base.to_string_lossy().into_owned();
+        let stdin_all_true = r#"{"dryRun":true,"bestEffort":true,"showDiff":true,"rollbackOnVerifyFail":true,"edits":[{"path":"a.txt","create":"hi"}]}"#;
+        let stdin_plain = r#"{"edits":[{"path":"a.txt","create":"hi"}]}"#;
+
+        // 1. Bare switches and `=true`/`=1` enable flags cleanly.
+        let PrepareApplyOutcome::Ready(enabled) = prepare_apply_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd_str,
+                "--dry-run=true",
+                "--best-effort=1",
+                "--show-diff",
+                "--rollback-on-verify-fail=TRUE",
+                "--no-syntax-check",
+            ]),
+            Some(stdin_plain),
+            true,
+        )
+        .await
+        .expect("bool true flags ok") else {
+            panic!("expected Ready");
+        };
+        assert!(enabled.request.dry_run);
+        assert!(enabled.request.best_effort);
+        assert!(enabled.request.show_diff);
+        assert!(enabled.request.rollback_on_verify_fail);
+        assert_eq!(enabled.request.syntax_check, SyntaxCheckMode::Off);
+        assert_eq!(enabled.ipc_payload.get("dryRun"), Some(&json!(true)));
+        assert_eq!(enabled.ipc_payload.get("bestEffort"), Some(&json!(true)));
+        assert_eq!(enabled.ipc_payload.get("showDiff"), Some(&json!(true)));
+        assert_eq!(
+            enabled.ipc_payload.get("rollbackOnVerifyFail"),
+            Some(&json!(true))
+        );
+
+        // 2. `=false`/`=0` explicitly disable flags and override JSON true values.
+        let PrepareApplyOutcome::Ready(disabled) = prepare_apply_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd_str,
+                "--dry-run=false",
+                "--best-effort=0",
+                "--show-diff=False",
+                "--rollback-on-verify-fail=0",
+            ]),
+            Some(stdin_all_true),
+            true,
+        )
+        .await
+        .expect("bool false flags ok") else {
+            panic!("expected Ready");
+        };
+        assert!(!disabled.request.dry_run);
+        assert!(!disabled.request.best_effort);
+        assert!(!disabled.request.show_diff);
+        assert!(!disabled.request.rollback_on_verify_fail);
+        assert_eq!(disabled.ipc_payload.get("dryRun"), Some(&json!(false)));
+        assert_eq!(disabled.ipc_payload.get("bestEffort"), Some(&json!(false)));
+        assert_eq!(disabled.ipc_payload.get("showDiff"), Some(&json!(false)));
+        assert_eq!(
+            disabled.ipc_payload.get("rollbackOnVerifyFail"),
+            Some(&json!(false))
+        );
+
+        // 3. `--dry-run=false` overrides JSON dryRun=true during verify permission check.
+        let verify_stdin =
+            r#"{"dryRun":true,"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#;
+        let PrepareApplyOutcome::Immediate(blocked) = prepare_apply_cli(
+            &vec_s(&["--cwd", &cwd_str, "--dry-run=false"]),
+            Some(verify_stdin),
+            false,
+        )
+        .await
+        .expect("immediate tool error expected") else {
+            panic!("expected Immediate");
+        };
+        assert_eq!(blocked.exit_code, 1);
+        assert!(
+            blocked.stderr.contains("Command execution is disabled"),
+            "stderr: {}",
+            blocked.stderr
+        );
+
+        // 4. Invalid boolean values and inline values on `--no-syntax-check` return exit 2.
+        for bad_flag in [
+            "--dry-run=maybe",
+            "--best-effort=",
+            "--show-diff=2",
+            "--rollback-on-verify-fail=yes",
+            "--no-syntax-check=false",
+            "--no-syntax-check=true",
+        ] {
+            let err = prepare_apply_cli(
+                &vec_s(&["--cwd", &cwd_str, bad_flag]),
+                Some(stdin_plain),
+                true,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected usage error for {bad_flag}"));
+            assert_eq!(err.exit_code, 2, "flag={bad_flag}, stderr={}", err.stderr);
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

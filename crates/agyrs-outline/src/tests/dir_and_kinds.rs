@@ -482,7 +482,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
 
     let cfg = OutlineRuntimeConfig::default();
 
-    // P1-1 & P1-2a: capped file passed explicitly afterwards is NOT swallowed by seen_canon,
+    // Capped file passed explicitly afterwards is NOT swallowed by seen_canon,
     // AND real empty sibling directory after a capped directory still reports EmptyDir.
     let cap_plus_explicit = block_on(run_quick_outline_with_dir_cap(
         QuickOutlineRequest {
@@ -518,7 +518,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
         cap_plus_explicit.text
     );
 
-    // P1-2b: duplicate / overlapping directories must NOT emit bogus EmptyDir notice.
+    // Duplicate / overlapping directories must NOT emit bogus EmptyDir notice.
     ws.write("overlap/sub/a.rs", "pub fn alpha() {}\n");
     let dup_dir = block_on(run_quick_outline(
         json!({ "paths": ["overlap", "overlap/sub", "overlap"] }),
@@ -533,7 +533,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
         dup_dir.text
     );
 
-    // P1-4a: zero-match kinds/filter must NOT emit misleading auto-fallback note.
+    // Zero-match kinds/filter must NOT emit misleading auto-fallback note.
     let zero_match = block_on(run_quick_outline(
         json!({ "paths": ["big"], "kinds": "struct", "filter": "NoSuchSymbol" }),
         &ws.dir,
@@ -548,7 +548,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
         zero_match.text
     );
 
-    // P1-4b: Rust inherent impl pub methods surface in default directory names view.
+    // Rust inherent impl pub methods surface in default directory names view.
     ws.write(
         "impl_only/service.rs",
         "struct Svc;\nimpl Svc {\n    pub fn serve() {}\n    fn secret() {}\n}\n",
@@ -570,7 +570,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
         impl_dir.text
     );
 
-    // P2-1: external directory outside base_cwd preserves distinct subdirectory paths.
+    // External directory outside base_cwd preserves distinct subdirectory paths.
     let external_ws = TempWorkspace::new("external_dir_outline");
     external_ws.write("a/mod.rs", "pub fn mod_a() {}\n");
     external_ws.write("b/mod.rs", "pub fn mod_b() {}\n");
@@ -586,7 +586,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
         ext_out.text
     );
 
-    // P2-2: single oversized file in names view under tight budget emits truncation marker.
+    // Single oversized file in names view under tight budget emits truncation marker.
     let mut wide_src = String::new();
     for i in 0..40 {
         wide_src.push_str(&format!(
@@ -980,5 +980,255 @@ fn directory_implicit_exported_only_always_emits_footer_hint_when_private_omitte
         filt_out.text.contains("exportedOnly: false") && filt_out.text.contains("private"),
         "expected footer hint on filtered implicit exportedOnly omission:\n{}",
         filt_out.text
+    );
+}
+
+#[test]
+fn names_view_passes_through_scope_containers_and_excludes_impl_from_private_count() {
+    let ws = TempWorkspace::new("scope_containers_names");
+    ws.write(
+        "poly/Service.cs",
+        "namespace MyApp {\n  public class Service {\n    public void Run() {}\n    private void Secret() {}\n  }\n}\n",
+    );
+    ws.write(
+        "poly/engine.cpp",
+        "namespace core {\nclass Engine {\npublic:\n  void start();\n};\n}\n",
+    );
+    ws.write(
+        "poly/User.php",
+        "<?php\nnamespace App\\Domain {\n  class User {\n    public function save() {}\n  }\n}\n",
+    );
+    ws.write(
+        "poly/worker.rb",
+        "module Billing\n  class Worker\n    def run\n      1\n    end\n  end\nend\n",
+    );
+    ws.write(
+        "poly/lib.rs",
+        "pub mod api {\n    pub struct Router;\n    pub fn dispatch() {}\n    fn internal_step() {}\n}\npub mod leaf_mod;\n",
+    );
+
+    let cfg = OutlineRuntimeConfig::default();
+
+    // 1. Default directory names view passes through namespace/module/pub mod to surface inner APIs.
+    let poly = block_on(run_quick_outline(
+        json!({ "paths": ["poly"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!poly.is_error, "{}", poly.text);
+    assert!(
+        poly.text.contains("MyApp.Service"),
+        "C# namespace should pass through to Service:\n{}",
+        poly.text
+    );
+    assert!(
+        poly.text.contains("core.Engine"),
+        "C++ namespace should pass through to Engine:\n{}",
+        poly.text
+    );
+    assert!(
+        poly.text.contains("User"),
+        "PHP namespace should pass through to User:\n{}",
+        poly.text
+    );
+    assert!(
+        poly.text.contains("Billing.Worker"),
+        "Ruby module should pass through to Worker:\n{}",
+        poly.text
+    );
+    assert!(
+        poly.text.contains("api.Router") && poly.text.contains("api.dispatch"),
+        "Rust pub mod should pass through to Router and dispatch:\n{}",
+        poly.text
+    );
+    assert!(
+        !poly.text.contains("internal_step"),
+        "private fn inside pub mod stays hidden under default exportedOnly:\n{}",
+        poly.text
+    );
+    assert!(
+        poly.text.contains("leaf_mod"),
+        "leaf pub mod without children remains visible:\n{}",
+        poly.text
+    );
+
+    // 2. Rust exportedOnly: false still surfaces impl methods (Svc.serve & Svc.secret),
+    // and a public-only inherent impl does not emit a spurious omitted-private footer.
+    ws.write(
+        "rust_impl/service.rs",
+        "pub struct Svc;\nimpl Svc {\n    pub fn serve() {}\n    fn secret() {}\n}\n",
+    );
+    let impl_all = block_on(run_quick_outline(
+        json!({ "paths": ["rust_impl"], "exportedOnly": false }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!impl_all.is_error, "{}", impl_all.text);
+    assert!(
+        impl_all.text.contains("Svc.serve") && impl_all.text.contains("Svc.secret"),
+        "Rust impl methods must remain visible when exportedOnly: false:\n{}",
+        impl_all.text
+    );
+
+    ws.write(
+        "rust_pub_impl/service.rs",
+        "pub struct Svc;\nimpl Svc {\n    pub fn serve() {}\n}\n",
+    );
+    let pub_impl_dir = block_on(run_quick_outline(
+        json!({ "paths": ["rust_pub_impl"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!pub_impl_dir.is_error, "{}", pub_impl_dir.text);
+    assert!(
+        pub_impl_dir.text.contains("Svc.serve"),
+        "{}",
+        pub_impl_dir.text
+    );
+    assert!(
+        !pub_impl_dir.text.contains("private"),
+        "inherent impl container must not be counted as an omitted private symbol:\n{}",
+        pub_impl_dir.text
+    );
+}
+
+#[test]
+fn explicit_hidden_directory_outline_scans_files_while_skipping_nested_hidden_dirs() {
+    let ws = TempWorkspace::new("explicit_hidden_dir");
+    ws.write(".gitignore", ".hidden_ignored/\n");
+    ws.write("src/lib.rs", "pub fn visible_root() {}\n");
+    ws.write(
+        ".github/workflows/ci.yml",
+        "name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n",
+    );
+    ws.write(
+        ".github/scripts/check.py",
+        "def check_ci():\n    return True\n",
+    );
+    ws.write(
+        ".github/.nested_hidden/secret.rs",
+        "pub fn nested_hidden_skip() {}\n",
+    );
+    ws.write(
+        ".github/.git/internal.rs",
+        "pub fn git_internal_skip() {}\n",
+    );
+    ws.write(
+        ".hidden_ignored/tool.rs",
+        "pub fn ignored_hidden_tool() {}\n",
+    );
+
+    let cfg = OutlineRuntimeConfig::default();
+
+    // 1. Explicit `.github` scans files inside it, while still skipping nested hidden subdirs.
+    let gh = block_on(run_quick_outline(
+        json!({ "paths": [".github"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!gh.is_error, "{}", gh.text);
+    assert!(
+        !gh.text.contains("no supported source files found"),
+        "explicit hidden dir must not report empty:\n{}",
+        gh.text
+    );
+    assert!(
+        gh.text.contains("ci.yml") && gh.text.contains("check_ci"),
+        "expected files under .github:\n{}",
+        gh.text
+    );
+    assert!(
+        !gh.text.contains("nested_hidden_skip"),
+        "nested hidden subdir must stay excluded:\n{}",
+        gh.text
+    );
+    assert!(
+        !gh.text.contains("git_internal_skip"),
+        "nested .git subdir must stay excluded:\n{}",
+        gh.text
+    );
+
+    // 2. Deeper path under hidden ancestor (`.github/workflows`) also succeeds.
+    let wf = block_on(run_quick_outline(
+        json!({ "paths": [".github/workflows"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!wf.is_error, "{}", wf.text);
+    assert!(
+        wf.text.contains("ci.yml"),
+        "expected ci.yml under .github/workflows:\n{}",
+        wf.text
+    );
+
+    // 3. Explicitly penetrating nested hidden subdir or gitignored hidden dir works.
+    let nested = block_on(run_quick_outline(
+        json!({ "paths": [".github/.nested_hidden"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!nested.is_error, "{}", nested.text);
+    assert!(
+        nested.text.contains("nested_hidden_skip"),
+        "explicitly targeted nested hidden dir must be scanned:\n{}",
+        nested.text
+    );
+
+    let ignored_hidden = block_on(run_quick_outline(
+        json!({ "paths": [".hidden_ignored"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!ignored_hidden.is_error, "{}", ignored_hidden.text);
+    assert!(
+        ignored_hidden.text.contains("ignored_hidden_tool"),
+        "explicitly targeted gitignored hidden dir must be scanned:\n{}",
+        ignored_hidden.text
+    );
+
+    // 4. Scanning workspace root `.` still keeps hidden directories excluded.
+    let root = block_on(run_quick_outline(json!({ "paths": ["."] }), &ws.dir, cfg));
+    assert!(!root.is_error, "{}", root.text);
+    assert!(root.text.contains("visible_root"), "{}", root.text);
+    assert!(
+        !root.text.contains("check_ci") && !root.text.contains("ignored_hidden_tool"),
+        "root scan must not leak hidden dirs:\n{}",
+        root.text
+    );
+
+    // 5. A normal project nested under a hidden parent inside an outer git repo must NOT
+    // penetrate .gitignore or leak hidden files when scanning ordinary paths like `.` or `src`.
+    std::fs::create_dir_all(ws.dir.join(".git")).expect("mkdir outer .git");
+    let nested_proj = ws.dir.join(".hidden_parent").join("proj");
+    std::fs::create_dir_all(nested_proj.join("src")).expect("mkdir nested_proj/src");
+    std::fs::write(nested_proj.join(".gitignore"), "src/generated.ts\n")
+        .expect("write proj .gitignore");
+    std::fs::write(
+        nested_proj.join("src").join("app.ts"),
+        "export function app_main() {}\n",
+    )
+    .expect("write app.ts");
+    std::fs::write(
+        nested_proj.join("src").join("generated.ts"),
+        "export function ignored_generated() {}\n",
+    )
+    .expect("write generated.ts");
+    std::fs::write(
+        nested_proj.join("src").join(".secret.ts"),
+        "export function hidden_secret() {}\n",
+    )
+    .expect("write .secret.ts");
+
+    let proj_src = block_on(run_quick_outline(
+        json!({ "paths": ["src"] }),
+        &nested_proj,
+        cfg,
+    ));
+    assert!(!proj_src.is_error, "{}", proj_src.text);
+    assert!(proj_src.text.contains("app_main"), "{}", proj_src.text);
+    assert!(
+        !proj_src.text.contains("ignored_generated") && !proj_src.text.contains("hidden_secret"),
+        "nested project under hidden ancestor must still respect .gitignore and skip hidden files:\n{}",
+        proj_src.text
     );
 }

@@ -26,7 +26,9 @@ use crate::render::filter::{
     FlatSymbol, KindFilter, SymbolFilter, collect_available_kinds_into, count_symbols,
     filter_and_flatten_symbols,
 };
-use crate::render::names::{assemble_names_sections, format_names_section};
+use crate::render::names::{
+    assemble_names_sections, format_names_section, is_scope_container_kind,
+};
 use crate::render::signatures::format_signature_item;
 use crate::tool_notes::{
     DirOmittedNote, EmptyMatchNoteCtx, format_dir_omitted_note, format_empty_match_note,
@@ -450,9 +452,16 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
 
     let mut used_auto_fallback = false;
     if allow_auto_fallback {
+        let has_query_filter = opts.filter_matcher.is_some() || opts.kind_filter.is_some();
+        let has_effective_match = |flat: &[FlatSymbol]| -> bool {
+            flat.iter().any(|s| {
+                s.is_match
+                    && (has_query_filter || !is_scope_container_kind(&s.kind) || !s.has_children)
+            })
+        };
         let any_matched = filtered
             .iter()
-            .any(|opt| opt.as_ref().is_some_and(|v| v.iter().any(|s| s.is_match)));
+            .any(|opt| opt.as_ref().is_some_and(|v| has_effective_match(v)));
         let any_detected = loaded
             .iter()
             .any(|item| matches!(item, LoadedTarget::Parsed(p) if p.total_detected > 0));
@@ -460,7 +469,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             let fallback_filtered = run_filter(false);
             let fallback_matched = fallback_filtered
                 .iter()
-                .any(|opt| opt.as_ref().is_some_and(|v| v.iter().any(|s| s.is_match)));
+                .any(|opt| opt.as_ref().is_some_and(|v| has_effective_match(v)));
             if fallback_matched {
                 effective_exported_only = false;
                 used_auto_fallback = true;
@@ -543,16 +552,24 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     );
                     let flat = flat_opt.unwrap_or_default();
                     let omitted_here = if implicit_dir_exported_only && p.from_dir {
-                        let exp_matches = flat.iter().filter(|s| s.is_match).count();
-                        let all_matches = filter_and_flatten_symbols(
+                        let count_impl_as_private = opts
+                            .kind_filter
+                            .as_ref()
+                            .is_some_and(|kf| kf.matches("impl"));
+                        let count_matches = |syms: &[FlatSymbol]| -> usize {
+                            syms.iter()
+                                .filter(|s| {
+                                    s.is_match && (count_impl_as_private || s.kind != "impl")
+                                })
+                                .count()
+                        };
+                        let exp_matches = count_matches(&flat);
+                        let all_matches = count_matches(&filter_and_flatten_symbols(
                             &p.symbols,
                             false,
                             opts.filter_matcher.as_ref(),
                             opts.kind_filter.as_ref(),
-                        )
-                        .into_iter()
-                        .filter(|s| s.is_match)
-                        .count();
+                        ));
                         all_matches.saturating_sub(exp_matches)
                     } else {
                         0

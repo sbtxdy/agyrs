@@ -49,7 +49,6 @@ pub fn close_checkpoint_session() {
         .take();
 }
 
-/// Returns true if the current process holds any recorded checkpoint history or named labels.
 pub fn has_active_checkpoints() -> bool {
     let guard = SESSION
         .lock()
@@ -195,19 +194,33 @@ impl Session {
 
     fn resolve(&self, root: &Path, target: &str) -> Result<u64, String> {
         let id = if let Some(id) = parse_id(target) {
-            if id != 0 && !self.records.iter().any(|r| r.root == root && r.id == id) {
+            if id < self.floor {
+                return Err("Checkpoint has expired".into());
+            }
+            let known = if id == self.floor {
+                id == 0
+                    || self
+                        .records
+                        .iter()
+                        .any(|r| r.root == root && r.id >= self.floor)
+                    || self.labels.keys().any(|(dir, _)| dir == root)
+            } else {
+                self.records.iter().any(|r| r.root == root && r.id == id)
+            };
+            if !known {
                 return Err(format!("Unknown transaction {target} in this workspace"));
             }
             id
         } else {
-            *self
+            let id = *self
                 .labels
                 .get(&(root.to_owned(), target.to_owned()))
-                .ok_or_else(|| format!("Unknown checkpoint {target} in this workspace"))?
+                .ok_or_else(|| format!("Unknown checkpoint {target} in this workspace"))?;
+            if id < self.floor {
+                return Err("Checkpoint has expired".into());
+            }
+            id
         };
-        if id < self.floor {
-            return Err("Checkpoint has expired".into());
-        }
         Ok(id)
     }
 
@@ -225,25 +238,29 @@ impl Session {
             Some(prev_id) => {
                 format!("to include t{id:03} itself, pass target \"t{prev_id:03}\"")
             }
-            None if self.floor == 0 => {
-                format!("to include t{id:03} itself, pass target \"t000\"")
+            None if self.floor < id => {
+                let floor_id = self.floor;
+                let floor_label = if floor_id > 0 {
+                    self.labels
+                        .iter()
+                        .rev()
+                        .find_map(|((dir, label), &anchor)| {
+                            (dir.as_path() == root && anchor == floor_id).then_some(label.as_str())
+                        })
+                } else {
+                    None
+                };
+                match floor_label {
+                    Some(label) => format!(
+                        "to include t{id:03} itself, pass target \"t{floor_id:03}\" (or \"{label}\")"
+                    ),
+                    None => format!("to include t{id:03} itself, pass target \"t{floor_id:03}\""),
+                }
             }
             None => {
-                if let Some(label) = self
-                    .labels
-                    .iter()
-                    .rev()
-                    .find_map(|((dir, label), &anchor)| {
-                        (dir.as_path() == root && anchor < id && anchor >= self.floor)
-                            .then_some(label.as_str())
-                    })
-                {
-                    format!("to include t{id:03} itself, pass target \"{label}\"")
-                } else {
-                    format!(
-                        "earlier history before t{id:03} has expired, so t{id:03} itself cannot be rolled back"
-                    )
-                }
+                format!(
+                    "earlier history before t{id:03} has expired, so t{id:03} itself cannot be rolled back"
+                )
             }
         };
         Some(format!(
@@ -253,17 +270,29 @@ impl Session {
 
     fn list(&self, root: &Path) -> String {
         let mut out = String::from("Checkpoints:");
+        let has_surviving_after_floor = self
+            .records
+            .iter()
+            .any(|r| r.root == root && r.id > self.floor);
         if self.floor == 0 {
             out.push_str(
                 "\n  t000  (session start baseline; targets are exclusive — pass target \"t000\" to include the first transaction)",
             );
+        } else if has_surviving_after_floor {
+            let floor = self.floor;
+            out.push_str(&format!(
+                "\n  t{floor:03}  (post-eviction baseline; targets are exclusive — pass target \"t{floor:03}\" to include the earliest surviving transaction)"
+            ));
         }
+        let mut has_root_labels = false;
         for ((dir, label), id) in &self.labels {
             if dir == root {
+                has_root_labels = true;
                 out.push_str(&format!("\n  {label} -> t{id:03}"));
             }
         }
         out.push_str("\nRecent transactions:");
+        let mut has_root_records = false;
         for tx in self
             .records
             .iter()
@@ -271,6 +300,7 @@ impl Session {
             .filter(|r| r.root == root && r.id >= self.floor)
             .take(30)
         {
+            has_root_records = true;
             let paths_summary = summarize_tx_paths(root, &tx.changes);
             out.push_str(&format!(
                 "\n  t{:03}  {} ms since epoch  {} path(s){paths_summary}",
@@ -278,6 +308,26 @@ impl Session {
                 tx.time_ms,
                 tx.changes.len()
             ));
+        }
+        if !has_root_labels && !has_root_records {
+            let mut other_roots: BTreeSet<String> = self
+                .records
+                .iter()
+                .filter(|r| r.root != root && r.id >= self.floor)
+                .map(|r| to_posix_path(&r.root.to_string_lossy()))
+                .collect();
+            other_roots.extend(
+                self.labels
+                    .iter()
+                    .filter(|((dir, _), anchor)| dir.as_path() != root && **anchor >= self.floor)
+                    .map(|((dir, _), _)| to_posix_path(&dir.to_string_lossy())),
+            );
+            if !other_roots.is_empty() {
+                let roots_list = other_roots.into_iter().collect::<Vec<_>>().join(", ");
+                out.push_str(&format!(
+                    "\nNote: no checkpoints recorded under this cwd, but this session has checkpoints under: {roots_list}"
+                ));
+            }
         }
         out
     }
@@ -394,7 +444,8 @@ pub(crate) fn verify_inline_rollback(
     plans: &[PlannedWrite],
     created_dirs: &[PathBuf],
 ) -> Result<(), String> {
-    // The ordinary inline rollback must continue to work after quota eviction.
+    // Build an ephemeral Capture directly from this commit's PlannedWrites to verify committed
+    // images, bypassing global journal quota eviction.
     let recorded = capture::Capture::from_plans(0, PathBuf::new(), plans, created_dirs, &[])
         .map_err(|e| e.to_string())?;
     restore::verify_committed_images(&recorded.record.changes)

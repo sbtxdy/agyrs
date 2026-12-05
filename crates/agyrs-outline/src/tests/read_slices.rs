@@ -592,8 +592,9 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
         mid.text
     );
     assert!(
-        mid.text
-            .contains("[a.rs truncated at L3; continue from startLine=4; 2 more slices omitted]"),
+        mid.text.contains(
+            "[a.rs truncated at L3/30; continue from startLine=4; 2 more slices omitted]"
+        ),
         "{}",
         mid.text
     );
@@ -841,5 +842,93 @@ fn out_of_range_around_never_starves_or_bridges_valid_slices_in_same_file() {
                 .contains("ERROR: line 12 is outside a 10-line file"),
         "{}",
         bridged.text
+    );
+}
+
+#[test]
+fn stringified_slices_parse_and_corrupted_payloads_advise_read_file_fallback() {
+    let ws = TempWorkspace::new("read-stringified-corrupted");
+    ws.write("demo.rs", "fn first() {}\nfn second() {}\n");
+
+    let stringified = read(
+        &ws,
+        json!({ "slices": r#"[{"path":"demo.rs","startLine":1,"endLine":1}]"# }),
+    );
+    assert!(
+        !stringified.is_error && stringified.text.contains("1:fn first() {}"),
+        "stringified JSON array should parse cleanly:\n{}",
+        stringified.text
+    );
+
+    for corrupted in [
+        json!({ "slices": true }),
+        json!({ "slices": "true" }),
+        json!({ "slices": null }),
+        json!({ "slices": "null" }),
+        json!({ "slices": [] }),
+        json!({ "slices": "[]" }),
+        json!({ "slices": [true] }),
+        json!({ "slices": [{"path": "demo.rs"}, null] }),
+    ] {
+        let err = parse_read_slices_from_json(&corrupted)
+            .expect_err(&format!("expected corruption error for {corrupted}"));
+        assert!(
+            err.is_error
+                && err.text.contains("serialization corruption")
+                && err.text.contains("Do NOT retry")
+                && err.text.contains("read_file"),
+            "unexpected diagnostic for {corrupted}:\n{}",
+            err.text
+        );
+    }
+}
+
+#[test]
+fn ambiguous_symbol_hint_mentions_qualified_name_and_truncation_includes_total_lines() {
+    let ws = TempWorkspace::new("read-qualified-hint-and-total-lines");
+    ws.write(
+        "dup.ts",
+        "class Alpha {\n  run() {\n    return 1;\n  }\n}\nclass Beta {\n  run() {\n    return 2;\n  }\n}\n",
+    );
+    let ambig = read(&ws, json!({"slices":[{"path":"dup.ts","symbol":"run"}]}));
+    assert!(
+        ambig.is_error
+            && ambig.text.contains("Parent::name")
+            && ambig.text.contains("startLine/endLine")
+            && ambig.text.contains("Alpha::run")
+            && ambig.text.contains("Beta::run"),
+        "{}",
+        ambig.text
+    );
+
+    let total_lines = 80;
+    let body: String = (1..=total_lines)
+        .map(|n| format!("line-{n:03}-{}\n", "z".repeat(20)))
+        .collect();
+    ws.write("many.txt", &body);
+    let page = read(
+        &ws,
+        json!({"slices":[{"path":"many.txt","startLine":1}],"maxChars":320}),
+    );
+    assert!(
+        !page.is_error && page.text.chars().count() <= 320,
+        "{}",
+        page.text
+    );
+    let next = page
+        .text
+        .rsplit_once("startLine=")
+        .expect("continuation")
+        .1
+        .trim_end_matches(']')
+        .parse::<usize>()
+        .expect("next startLine");
+    let last = next - 1;
+    assert!(
+        page.text.contains(&format!(
+            "[many.txt truncated at L{last}/{total_lines}; continue from startLine={next}]"
+        )),
+        "expected total line count in truncation notice:\n{}",
+        page.text
     );
 }

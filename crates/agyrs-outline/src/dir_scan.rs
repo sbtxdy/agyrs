@@ -84,6 +84,64 @@ fn canon_dedup_key(path: &Path) -> (PathBuf, String) {
     (canon, key)
 }
 
+fn path_has_hidden_segment(rel: &str) -> bool {
+    rel.split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .any(|seg| seg.starts_with('.'))
+}
+
+fn path_has_default_ignored_segment(rel: &str) -> bool {
+    rel.split('/')
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg))
+}
+
+fn dir_targets_explicit_hidden(dir_abs: &Path, canon_dir: &Path, base_cwd: &Path) -> bool {
+    if let Some(rel) = rel_posix_under(base_cwd, dir_abs)
+        && !rel.is_empty()
+        && path_has_hidden_segment(&rel)
+    {
+        return true;
+    }
+    let canon_base = canonicalize_best_effort(base_cwd);
+    if let Some(rel) = rel_posix_under(&canon_base, canon_dir)
+        && !rel.is_empty()
+        && path_has_hidden_segment(&rel)
+    {
+        return true;
+    }
+    dir_abs
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+}
+
+fn dir_penetrates_ignored(
+    dir_abs: &Path,
+    canon_dir: &Path,
+    base_cwd: &Path,
+    explicit_hidden: bool,
+) -> bool {
+    if explicit_hidden {
+        return true;
+    }
+    if let Some(rel) = rel_posix_under(base_cwd, dir_abs)
+        && !rel.is_empty()
+        && path_has_default_ignored_segment(&rel)
+    {
+        return true;
+    }
+    let canon_base = canonicalize_best_effort(base_cwd);
+    if let Some(rel) = rel_posix_under(&canon_base, canon_dir)
+        && !rel.is_empty()
+        && path_has_default_ignored_segment(&rel)
+    {
+        return true;
+    }
+    dir_abs
+        .file_name()
+        .is_some_and(|name| DEFAULT_IGNORE_DIRS.contains(&name.to_string_lossy().as_ref()))
+}
+
 fn try_walk_dir_from_workspace(
     dir_abs: &Path,
     canon_dir: &Path,
@@ -107,10 +165,9 @@ fn try_walk_dir_from_workspace(
     let dir_rel = rel_posix_under(repo.root(), canon_dir)?;
     // Hidden or default-ignored subdirectories are excluded from the default catalog,
     // and external symlinked roots require disk walk semantics; fall back to disk walk.
-    if !dir_rel.is_empty()
-        && dir_rel
-            .split('/')
-            .any(|seg| seg.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&seg))
+    if dir_targets_explicit_hidden(dir_abs, canon_dir, base_cwd)
+        || (!dir_rel.is_empty()
+            && (path_has_hidden_segment(&dir_rel) || path_has_default_ignored_segment(&dir_rel)))
     {
         return None;
     }
@@ -202,17 +259,19 @@ fn walk_supported_dir_with_candidate_cap(
     max_scan_candidates: usize,
 ) -> DirWalkOutcome {
     let in_git_repo = find_git_root(dir_abs).is_some();
+    let explicit_hidden = dir_targets_explicit_hidden(dir_abs, canon_dir, base_cwd);
+    let penetrate_ignored = dir_penetrates_ignored(dir_abs, canon_dir, base_cwd, explicit_hidden);
 
     let mut builder = WalkBuilder::new(dir_abs);
     builder
         .max_depth(Some(MAX_DIR_OUTLINE_DEPTH))
         .follow_links(false)
-        .hidden(true)
+        .hidden(!explicit_hidden)
         .ignore(true)
         .git_ignore(true)
         .git_global(false)
-        .git_exclude(in_git_repo)
-        .parents(in_git_repo)
+        .git_exclude(in_git_repo && !penetrate_ignored)
+        .parents(in_git_repo && !penetrate_ignored)
         .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
         .require_git(false)
         // Single-threaded sorted pre-order DFS visits files in exact `cmp_dfs_posix` order,
@@ -223,7 +282,10 @@ fn walk_supported_dir_with_candidate_cap(
                 .then_with(|| a.cmp(b))
         });
 
-    if !in_git_repo && rel_posix_under(base_cwd, dir_abs).is_some_and(|r| !r.is_empty()) {
+    if !in_git_repo
+        && !penetrate_ignored
+        && rel_posix_under(base_cwd, dir_abs).is_some_and(|r| !r.is_empty())
+    {
         let mut ancestor_ignores = Vec::new();
         let mut cur = dir_abs.parent();
         while let Some(dir) = cur {
@@ -243,13 +305,15 @@ fn walk_supported_dir_with_candidate_cap(
         }
     }
 
-    builder.filter_entry(|entry| {
+    builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let name = entry.file_name().to_string_lossy();
-            if DEFAULT_IGNORE_DIRS.contains(&name.as_ref()) {
+            if DEFAULT_IGNORE_DIRS.contains(&name.as_ref())
+                || (explicit_hidden && name.starts_with('.'))
+            {
                 return false;
             }
         }

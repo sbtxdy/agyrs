@@ -285,6 +285,12 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
             Some("Hint: `apply` uses '--max-verify-chars <N>' or '--max-bytes <N>'.")
         }
         "--maxChars" if subcmd == "snapshot" => Some("Hint: `snapshot` uses '--max-bytes <N>'."),
+        "--maxChars" if subcmd == "checkpoint" => {
+            Some("Hint: `checkpoint` uses '--max-bytes <N>'.")
+        }
+        "--maxChars" if subcmd == "affected-tests" => {
+            Some("Hint: `affected-tests` uses '--max-bytes <N>'.")
+        }
         "--maxBytes" => Some("Hint: use '--max-bytes'."),
         "--toolSummary" => Some("Hint: 'toolSummary' is MCP-only metadata; omit it in CLI."),
         "--queries" if subcmd == "search" => {
@@ -293,9 +299,18 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--edits" if subcmd == "apply" => {
             Some("Hint: pass edits JSON via --json-stdin or --json-file <FILE>.")
         }
+        "--slices" if subcmd == "read" => Some(
+            "Hint: pass slice locators as positional arguments or via --json-stdin / --json-file <FILE>.",
+        ),
         "--paths" if matches!(subcmd, "outline" | "diff-impact" | "dep-graph") => Some(
             "Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.",
         ),
+        "--paths" if subcmd == "checkpoint" => Some(
+            "Hint: use repeatable '--path <FILE>' (or pass JSON via --json-stdin / --json-file <FILE>).",
+        ),
+        "--paths" if subcmd == "affected-tests" => {
+            Some("Hint: pass paths as positional arguments.")
+        }
         "--outputMode" if subcmd == "search" => Some("Hint: use '-m' / '--mode'."),
         "--fileType" if subcmd == "search" => Some("Hint: use '--file-type'."),
         "--sortBy" if subcmd == "search" => Some("Hint: use '--sort'."),
@@ -317,7 +332,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
             Some("Hint: use '--no-strings' (or '--code-only').")
         }
         "--exportedOnly" if subcmd == "outline" => Some("Hint: use '-e' / '--exported'."),
-        "--dryRun" if subcmd == "apply" => Some("Hint: use '--dry-run'."),
+        "--dryRun" if matches!(subcmd, "apply" | "checkpoint") => Some("Hint: use '--dry-run'."),
         "--bestEffort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
         "--showDiff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
         "--syntaxCheck" if subcmd == "apply" => {
@@ -339,6 +354,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--detectCycles" if subcmd == "dep-graph" => Some("Hint: use '--cycles' or '--no-cycles'."),
         "--includeExternal" if subcmd == "dep-graph" => Some("Hint: use '--external'."),
         "--gitTimeoutMs" if subcmd == "snapshot" => Some("Hint: use '--git-timeout-ms <MS>'."),
+        "--stablePrefix" if subcmd == "snapshot" => Some("Hint: use '--stable-prefix'."),
         _ => None,
     }
 }
@@ -818,8 +834,15 @@ mod tests {
     fn camel_case_flag_hints_cover_read_verify_and_diff_impact() {
         for (subcmd, flag, expected) in [
             ("read", "--maxChars", "'--max-chars'"),
+            ("read", "--slices", "positional arguments"),
             ("verify", "--maxChars", "'--max-chars'"),
             ("diff-impact", "--withTests", "'--with-tests'"),
+            ("checkpoint", "--dryRun", "'--dry-run'"),
+            ("checkpoint", "--paths", "'--path <FILE>'"),
+            ("checkpoint", "--maxChars", "'--max-bytes <N>'"),
+            ("affected-tests", "--paths", "positional arguments"),
+            ("affected-tests", "--maxChars", "'--max-bytes <N>'"),
+            ("snapshot", "--stablePrefix", "'--stable-prefix'"),
         ] {
             let outcome = unknown_option_error(subcmd, flag);
             assert_eq!(outcome.exit_code, 2, "subcmd={subcmd}, flag={flag}");

@@ -6,6 +6,8 @@ use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 
 const MAX_MANIFEST: u64 = 512 * 1024;
+pub(super) const PYTEST_MARKERS: &[&str] = &["pyproject.toml", "pytest.ini", "setup.cfg"];
+const BUN_MARKERS: &[&str] = &["bunfig.toml", "bun.lock", "bun.lockb"];
 
 /// The suggestions are copied to both Bash and PowerShell. Emit only arguments
 /// that have identical literal meaning in both, and quote spaces.
@@ -45,9 +47,70 @@ pub(super) fn nearest_manifest(root: &Path, path: &Path, name: &str) -> Option<P
         .find(|p| p.is_file())
 }
 
+pub(super) fn nearest_python_project_dir(root: &Path, path: &Path) -> Option<PathBuf> {
+    path.parent()?
+        .ancestors()
+        .take_while(|p| p.starts_with(root))
+        .find(|dir| PYTEST_MARKERS.iter().any(|m| dir.join(m).is_file()))
+        .map(Path::to_path_buf)
+}
+
+fn parse_leading_major(s: &str) -> Option<u32> {
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
+    let digits_end = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
+        return None;
+    }
+    trimmed[..digits_end].parse().ok()
+}
+
+fn node_engines_supports_native_ts(spec: &str) -> bool {
+    let mut saw_branch = false;
+    for branch in spec.split("||") {
+        let branch = branch.trim();
+        if branch.is_empty() {
+            return false;
+        }
+        saw_branch = true;
+        if let Some((low, _)) = branch.split_once(" - ") {
+            if parse_leading_major(low).is_none_or(|m| m < 22) {
+                return false;
+            }
+            continue;
+        }
+        let mut tokens = branch.split_whitespace();
+        let mut branch_ok = false;
+        while let Some(tok) = tokens.next() {
+            if tok == "<" || tok == "<=" {
+                let _ = tokens.next();
+                continue;
+            }
+            if tok.starts_with('<') {
+                continue;
+            }
+            let ver = if matches!(tok, ">=" | ">" | "=" | "^" | "~") {
+                match tokens.next() {
+                    Some(next) => next,
+                    None => continue,
+                }
+            } else {
+                tok.trim_start_matches(['>', '=', '^', '~'])
+            };
+            if parse_leading_major(ver).is_some_and(|m| m >= 22) {
+                branch_ok = true;
+            }
+        }
+        if !branch_ok {
+            return false;
+        }
+    }
+    saw_branch
+}
+
 struct JsPackage {
     name: Option<String>,
     runner: Option<&'static str>,
+    node_native_ts: Option<bool>,
 }
 
 fn parse_js_package(manifest: &Path) -> Option<JsPackage> {
@@ -65,15 +128,34 @@ fn parse_js_package(manifest: &Path) -> Option<JsPackage> {
         Some("npx --no-install vitest run")
     } else if script.contains("jest") {
         Some("npx --no-install jest --runTestsByPath")
+    } else if script.contains("bun test") {
+        Some("bun test")
+    } else if script.contains("tsx --test")
+        || ((script.contains("--import tsx") || script.contains("--import=tsx"))
+            && script.contains("--test"))
+    {
+        Some("npx --no-install tsx --test")
+    } else if script.contains("node --experimental-strip-types --test")
+        || script.contains("node --test --experimental-strip-types")
+    {
+        Some("node --experimental-strip-types --test")
     } else if script.contains("node --test") {
         Some("node --test")
     } else if declares("vitest") {
         Some("npx --no-install vitest run")
     } else if declares("jest") {
         Some("npx --no-install jest --runTestsByPath")
+    } else if declares("tsx") {
+        Some("npx --no-install tsx --test")
+    } else if declares("bun-types") || declares("@types/bun") {
+        Some("bun test")
     } else {
         None
     };
+    let node_native_ts = doc
+        .pointer("/engines/node")
+        .and_then(Value::as_str)
+        .map(node_engines_supports_native_ts);
     let name = doc
         .get("name")
         .and_then(Value::as_str)
@@ -83,7 +165,11 @@ fn parse_js_package(manifest: &Path) -> Option<JsPackage> {
                     .all(|c| c.is_alphanumeric() || "@/_-.".contains(c))
         })
         .map(str::to_owned);
-    Some(JsPackage { name, runner })
+    Some(JsPackage {
+        name,
+        runner,
+        node_native_ts,
+    })
 }
 
 pub(super) struct Packages<'a> {
@@ -150,7 +236,9 @@ impl<'a> Packages<'a> {
         let root = self.root;
         let path = root.join(rel);
         let mut nearest_dir: Option<&Path> = None;
+        let mut bun_dir: Option<&Path> = None;
         let mut package_name: Option<String> = None;
+        let mut node_native_ts: Option<bool> = None;
         let mut resolved: Option<(&Path, &'static str)> = None;
 
         for ancestor in path
@@ -158,6 +246,9 @@ impl<'a> Packages<'a> {
             .ancestors()
             .take_while(|p| p.starts_with(root))
         {
+            if bun_dir.is_none() && BUN_MARKERS.iter().any(|m| ancestor.join(m).is_file()) {
+                bun_dir = Some(ancestor);
+            }
             let manifest = ancestor.join("package.json");
             if !manifest.is_file() {
                 continue;
@@ -176,6 +267,9 @@ impl<'a> Packages<'a> {
                 if package_name.is_none() {
                     package_name = pkg.name.clone();
                 }
+                if node_native_ts.is_none() {
+                    node_native_ts = pkg.node_native_ts;
+                }
                 if let Some(runner) = pkg.runner {
                     resolved = Some((ancestor, runner));
                     break;
@@ -184,8 +278,17 @@ impl<'a> Packages<'a> {
         }
 
         let (dir, runner) = resolved.or_else(|| {
-            matches!(path.extension()?.to_str()?, "js" | "mjs" | "cjs")
-                .then_some((nearest_dir.unwrap_or(root), "node --test"))
+            if let Some(bun_root) = bun_dir {
+                return Some((bun_root, "bun test"));
+            }
+            let ext = path.extension()?.to_str()?;
+            if matches!(ext, "js" | "mjs" | "cjs")
+                || (matches!(ext, "ts" | "mts" | "cts") && node_native_ts == Some(true))
+            {
+                Some((nearest_dir.unwrap_or(root), "node --test"))
+            } else {
+                None
+            }
         })?;
         let subpath = path.strip_prefix(dir).ok()?.to_str()?.replace('\\', "/");
         let cmd = from_directory(
@@ -194,6 +297,18 @@ impl<'a> Packages<'a> {
             format!("{runner} {}", argument(&format!("./{subpath}"))?),
         )?;
         Some((cmd, package_name))
+    }
+
+    pub(super) fn pytest(&self, rel: &str) -> Option<String> {
+        let path = self.root.join(rel);
+        let project_dir = nearest_python_project_dir(self.root, &path);
+        let dir = project_dir.as_deref().unwrap_or(self.root);
+        let subpath = path.strip_prefix(dir).ok()?.to_str()?.replace('\\', "/");
+        from_directory(
+            self.root,
+            dir,
+            format!("pytest {}", argument(&format!("./{subpath}"))?),
+        )
     }
 
     pub(super) fn go(&self, rel: &str) -> Option<String> {
@@ -227,8 +342,4 @@ pub(super) fn integration_target(local: &Path) -> Option<&str> {
     } else {
         None
     }
-}
-
-pub(super) fn pytest(rel: &str) -> Option<String> {
-    Some(format!("pytest {}", argument(&format!("./{rel}"))?))
 }

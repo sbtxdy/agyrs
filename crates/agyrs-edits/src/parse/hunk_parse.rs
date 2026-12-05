@@ -287,7 +287,6 @@ pub(crate) fn parse_and_normalize_input_edits(
         let patch = optional_string("patch");
         let has_other_op =
             patch.is_some() || create.is_some() || delete || rename_to.is_some() || has_flat_hunk;
-        let has_non_null_hunks = entry_obj.get("hunks").is_some_and(|v| !v.is_null());
         let has_patch_conflicting_hunks = entry_obj
             .get("hunks")
             .is_some_and(|v| !v.is_null() && !matches!(v, Value::Array(arr) if arr.is_empty()));
@@ -300,7 +299,7 @@ pub(crate) fn parse_and_normalize_input_edits(
             );
         }
         if has_flat_hunk {
-            if has_non_null_hunks {
+            if has_patch_conflicting_hunks {
                 entry_errors.push(
                     "cannot combine flat hunk fields ('target'/'replacement') with 'hunks'"
                         .to_string(),

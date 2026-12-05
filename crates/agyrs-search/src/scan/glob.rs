@@ -1,17 +1,18 @@
 //! `type: "glob"` file and directory (`kind`) discovery execution with syntax hints, sorting, and `withStats`.
 
-use super::discover::{build_walk_options, map_walked_display_path};
+use super::discover::{DIR_DISCOVERY_MAX_FILES, build_walk_options, map_walked_display_path};
 use super::fused::{BatchWalkCache, filter_shared_walk_for_glob, shared_walk_key_for_glob};
 use super::glob_filter::{build_glob_path_mismatch_hint, parse_glob_filter_for_kind};
 use super::matcher::FileTypeMatcher;
 use super::stats::{StatItem, annotate_items_with_stats};
 use super::walk::{WalkResult, walk_files};
 use crate::parse::types::{
-    GlobKind, QueryBudget, SearchQuery, SkipNotesInfo, SortBy, abs_posix_display,
+    GlobKind, OutputMode, QueryBudget, SearchQuery, SkipNotesInfo, SortBy, abs_posix_display,
     display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
 };
 use crate::render::summary::{
-    SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_skip_notes, resolve_base_display,
+    GlobSummaryParams, SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_glob_count_mode,
+    format_glob_summary_mode, format_skip_notes, resolve_base_display,
     summarize_omitted_dirs_for_base,
 };
 use std::collections::HashMap;
@@ -51,6 +52,13 @@ fn append_walk_skip_notes(text: String, walked: &WalkResult) -> String {
     }
 }
 
+pub(crate) fn glob_scan_limit(query: &SearchQuery) -> usize {
+    match query.output_mode {
+        OutputMode::Count | OutputMode::Summary => DIR_DISCOVERY_MAX_FILES,
+        OutputMode::Content | OutputMode::FilesWithMatches => (query.max_results + 1).max(2_000),
+    }
+}
+
 fn format_glob_walk_result(
     walked: &WalkResult,
     search_root: &Path,
@@ -61,6 +69,23 @@ fn format_glob_walk_result(
 ) -> String {
     let rel_prefix = relative_prefix(base_cwd, search_root);
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
+    if matches!(query.output_mode, OutputMode::Count | OutputMode::Summary) {
+        let params = GlobSummaryParams {
+            entries: &walked.files,
+            kind: query.kind,
+            rel_prefix: rel_prefix.as_deref().filter(|p| !p.is_empty()),
+            external_base: external_base.as_deref(),
+            max_results: query.max_results,
+            truncated: walked.truncated,
+            budget_exceeded: walked.timed_out || walked.dirs_truncated,
+        };
+        let body = if query.output_mode == OutputMode::Count {
+            format_glob_count_mode(&params)
+        } else {
+            format_glob_summary_mode(&params)
+        };
+        return append_walk_skip_notes(body, walked);
+    }
     let mut sorted_files = walked.files.clone();
     sorted_files.sort();
     if query.sort_by == SortBy::Mtime {
@@ -276,6 +301,23 @@ pub(crate) fn run_glob_query(
         }
         let rel = display_path_for_file_target(base_cwd, search_root);
         if matches_entry(&rel, false) {
+            if matches!(query.output_mode, OutputMode::Count | OutputMode::Summary) {
+                let single = [rel];
+                let params = GlobSummaryParams {
+                    entries: &single,
+                    kind: query.kind,
+                    rel_prefix: None,
+                    external_base: None,
+                    max_results: query.max_results,
+                    truncated: false,
+                    budget_exceeded: false,
+                };
+                return Ok(if query.output_mode == OutputMode::Count {
+                    format_glob_count_mode(&params)
+                } else {
+                    format_glob_summary_mode(&params)
+                });
+            }
             if query.with_stats {
                 return Ok(annotate_items_with_stats(
                     &[StatItem {
@@ -293,7 +335,7 @@ pub(crate) fn run_glob_query(
         return Ok(glob_empty_message(pattern, is_single_positive, "files"));
     }
 
-    let scan_limit = (query.max_results + 1).max(2_000);
+    let scan_limit = glob_scan_limit(query);
     let walked = if let Some(cache) = walk_cache
         && let Some(key) = shared_walk_key_for_glob(
             query,

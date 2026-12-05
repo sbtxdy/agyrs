@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Capture up to 8 MiB per stream so 2+ MB noisy build/test logs are preserved in full
-/// before smart failure-line extraction compacts them into `maxVerifyChars`.
+/// before smart failure-line extraction compacts them into the caller's char/byte budget.
 pub const VERIFY_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn cap_verify_command_display(cmd: &str, max_chars: usize, max_bytes: usize) -> String {

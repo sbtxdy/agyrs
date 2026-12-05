@@ -698,7 +698,12 @@ mod tests {
         let (legacy, host) = tokio::io::duplex(4096);
         let policy_host = server.code_tools();
         let token: Arc<str> = Arc::from(handle.token());
-        let policy_task = tokio::spawn(server::handle_ipc_connection(host, policy_host, token));
+        let policy_task = tokio::spawn(server::handle_ipc_connection(
+            host,
+            policy_host,
+            server.subscribe_roots(),
+            token,
+        ));
         let (read, mut write) = tokio::io::split(legacy);
         let mut read = BufReader::new(read);
         for frame in [
@@ -732,8 +737,13 @@ mod tests {
         let srv_for_auth = Arc::clone(&server);
         let tok_for_auth: Arc<str> = Arc::from(handle.token());
         let auth_task = tokio::spawn(async move {
-            server::handle_ipc_connection(server_stream, srv_for_auth.code_tools(), tok_for_auth)
-                .await;
+            server::handle_ipc_connection(
+                server_stream,
+                srv_for_auth.code_tools(),
+                srv_for_auth.subscribe_roots(),
+                tok_for_auth,
+            )
+            .await;
         });
         write_ndjson_value(
             &mut client_stream,
@@ -1460,7 +1470,12 @@ mod tests {
             let tok: Arc<str> = Arc::from(handle.token());
             async move {
                 let (mut client, host) = tokio::io::duplex(64 * 1024);
-                let task = tokio::spawn(handle_ipc_connection(host, srv.code_tools(), tok));
+                let task = tokio::spawn(handle_ipc_connection(
+                    host,
+                    srv.code_tools(),
+                    srv.subscribe_roots(),
+                    tok,
+                ));
                 write_ndjson_value(&mut client, &frame)
                     .await
                     .expect("write frame");

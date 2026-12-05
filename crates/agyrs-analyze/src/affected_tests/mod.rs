@@ -1,7 +1,7 @@
 //! Suggest executable tests with the narrowest available static evidence.
 mod commands;
 
-use crate::dep_graph::{detect_dep_graph_root, reverse_dependents};
+use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start, reverse_dependents};
 use crate::workspace_io::{
     DualBudget, compute_analyze_budget, read_bounded_text, resolve_canonical_paths,
     validate_checked_cwd, validate_request_paths, walk_repo_files,
@@ -67,7 +67,7 @@ fn test_base(path: &Path) -> Option<&str> {
                     .any(|c| c.as_os_str() == "tests")
                     .then_some(stem)
             }),
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" => stem
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => stem
             .strip_suffix(".test")
             .or_else(|| stem.strip_suffix(".spec"))
             .or_else(|| {
@@ -90,7 +90,7 @@ fn family(path: &Path) -> &str {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
     {
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => "js",
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => "js",
         ext => ext,
     }
 }
@@ -260,17 +260,18 @@ pub(crate) fn suggest(
                 Evidence::Candidate,
                 "contract test in the changed schema's package",
             )
-        } else if matches!(family(path), "js" | "py")
-            && let Some(manifest) = commands::nearest_manifest(
-                root,
-                &root.join(path),
-                if family(path) == "js" {
-                    "package.json"
-                } else {
-                    "pyproject.toml"
-                },
-            )
+        } else if family(path) == "js"
+            && let Some(manifest) =
+                commands::nearest_manifest(root, &root.join(path), "package.json")
             && rel_posix_under(root, &manifest).is_some_and(|p| changed.binary_search(&p).is_ok())
+        {
+            (Evidence::Package, "owning package manifest changed")
+        } else if family(path) == "py"
+            && let Some(dir) = commands::nearest_python_project_dir(root, &root.join(path))
+            && commands::PYTEST_MARKERS.iter().any(|marker| {
+                rel_posix_under(root, &dir.join(marker))
+                    .is_some_and(|p| changed.binary_search(&p).is_ok())
+            })
         {
             (Evidence::Package, "owning package manifest changed")
         } else if named.is_some_and(|n| names.contains(&(family(path), n))) {
@@ -305,7 +306,7 @@ pub(crate) fn suggest(
                     (Some(cmd), !narrow)
                 }
             }
-            Some("py") => (commands::pytest(rel), false),
+            Some("py") => (packages.pytest(rel), false),
             Some("go") => (packages.go(rel), true),
             _ => {
                 let Some((cmd, name)) = packages.js(rel) else {
@@ -363,7 +364,8 @@ pub(crate) async fn for_paths(
         Ok(v) => v,
         Err(e) => return ToolOutput::err(e),
     };
-    let root = detect_dep_graph_root(&cwd, &absolute);
+    let probe_start = infer_dep_graph_probe_start(&cwd, &paths, &absolute);
+    let root = detect_dep_graph_root(&probe_start, &absolute);
     let mut relative = Vec::with_capacity(paths.len());
     for (raw, abs) in paths.iter().zip(absolute) {
         let Some(rel) = rel_posix_under(&root, &abs) else {

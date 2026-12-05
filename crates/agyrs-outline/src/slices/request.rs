@@ -1,10 +1,24 @@
 use agyrs_core::ToolOutput;
-use agyrs_core::args::{HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors};
+use agyrs_core::args::{
+    ArrayParseError, CorruptedItem, HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors,
+    format_corrupted_array_error, parse_maybe_json_array,
+};
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::{Map, Value};
 
 pub const MAX_SLICE_RADIUS: usize = 200;
 pub const MAX_SLICE_CONTEXT_LINES: usize = 200;
+const CORRUPTED_FALLBACK_ADVICE: &str =
+    "immediately fall back to parallel built-in read_file(StartLine, EndLine) calls.";
+
+fn corrupted_slices_err(items: &[CorruptedItem]) -> ToolOutput {
+    ToolOutput::err(format_corrupted_array_error(
+        "Validation failed",
+        "read_slices",
+        items,
+        CORRUPTED_FALLBACK_ADVICE,
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum Selector {
@@ -38,8 +52,7 @@ fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> 
     }
 }
 
-fn parse_slice(value: &Value) -> Result<ReadSlice, String> {
-    let obj = value.as_object().ok_or("expected an object")?;
+fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
     let unknown = collect_unknown_key_errors(
         obj,
         &[
@@ -119,16 +132,62 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
     if !unknown.is_empty() {
         return Err(ToolOutput::err(unknown.join(", ")));
     }
-    let items = obj
-        .get("slices")
-        .and_then(Value::as_array)
-        .filter(|a| (1..=30).contains(&a.len()))
-        .ok_or_else(|| ToolOutput::err("Error: slices must be an array of 1–30 items"))?;
-    let slices = items
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            parse_slice(v).map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
+    let raw_slices = obj.get("slices");
+    let items = match parse_maybe_json_array(raw_slices) {
+        Ok(arr) if arr.is_empty() => {
+            return Err(corrupted_slices_err(&[CorruptedItem {
+                label: "slices".to_string(),
+                value: Value::Array(arr),
+                expected: "a non-empty array of slice objects".to_string(),
+            }]));
+        }
+        Ok(arr) => arr,
+        Err(ArrayParseError::CorruptedLiteral { value, .. }) => {
+            return Err(corrupted_slices_err(&[CorruptedItem {
+                label: "slices".to_string(),
+                value,
+                expected: "an array of slice objects".to_string(),
+            }]));
+        }
+        Err(ArrayParseError::WrongType { .. })
+            if matches!(raw_slices, Some(Value::Bool(_) | Value::Null)) =>
+        {
+            return Err(corrupted_slices_err(&[CorruptedItem {
+                label: "slices".to_string(),
+                value: raw_slices.cloned().unwrap_or(Value::Null),
+                expected: "an array of slice objects".to_string(),
+            }]));
+        }
+        Err(_) => {
+            return Err(ToolOutput::err(
+                "Error: slices must be an array of 1–30 items",
+            ));
+        }
+    };
+    if items.len() > 30 {
+        return Err(ToolOutput::err(
+            "Error: slices must be an array of 1–30 items",
+        ));
+    }
+    let mut corrupted = Vec::new();
+    let mut slice_objs = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Value::Object(map) => slice_objs.push((i, map)),
+            other => corrupted.push(CorruptedItem {
+                label: format!("slices[{i}]"),
+                value: other.clone(),
+                expected: "a slice object ({ path, ... })".to_string(),
+            }),
+        }
+    }
+    if !corrupted.is_empty() {
+        return Err(corrupted_slices_err(&corrupted));
+    }
+    let slices = slice_objs
+        .into_iter()
+        .map(|(i, map)| {
+            parse_slice(map).map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let encoding = match obj.get("encoding") {

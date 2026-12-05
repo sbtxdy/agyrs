@@ -843,3 +843,75 @@ async fn multiline_directory_search_enforces_per_file_cap_hot_and_cold_parity() 
         single.text
     );
 }
+
+#[tokio::test]
+async fn cold_only_batch_skips_workspace_index_construction_and_hot_glob_matches_summary_parity() {
+    static PREFLIGHT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = PREFLIGHT_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    let ws = TempWorkspace::new("cold-preflight-and-glob-summary-parity");
+    ws.write_file("src/lib.rs", "pub fn normal_api() {}\n");
+    ws.write_file("src/util.ts", "export const util = 1;\n");
+    ws.write_file(".hidden/secret.rs", "pub const HIDDEN_TOK: i32 = 1;\n");
+    ws.write_file("dist/bundle.js", "const DIST_TOK = 2;\n");
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    // 1. A batch whose queries all target hidden or default-ignored paths must stay on cold scan
+    // without creating a tracked workspace index.
+    let cold_batch = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "pattern": ".hidden/**/*.rs" },
+                { "type": "text", "pattern": "HIDDEN_TOK", "glob": ".hidden/**" },
+                { "type": "text", "pattern": "DIST_TOK", "glob": "dist/**" },
+                { "type": "text", "pattern": "DIST_TOK", "path": "dist" }
+            ]
+        }),
+        &ws.root,
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!cold_batch.is_error, "{}", cold_batch.text);
+    let cold_secs = split_sections(&cold_batch.text, 4);
+    assert!(
+        cold_secs[0].contains(".hidden/secret.rs"),
+        "{}",
+        cold_secs[0]
+    );
+    assert!(cold_secs[1].contains("HIDDEN_TOK"), "{}", cold_secs[1]);
+    assert!(cold_secs[2].contains("DIST_TOK"), "{}", cold_secs[2]);
+    assert!(cold_secs[3].contains("DIST_TOK"), "{}", cold_secs[3]);
+    assert!(
+        engine.get_tracked_repo(&ws.root).is_none(),
+        "cold-only batch must not trigger WorkspaceEngine index creation"
+    );
+
+    // 2. Once a normal query runs, WorkspaceEngine tracks the repo and hot/cold glob count & summary match.
+    let summary_args = json!({
+        "queries": [
+            { "type": "glob", "pattern": "**/*", "outputMode": "count" },
+            { "type": "glob", "pattern": "**/*", "outputMode": "summary" }
+        ]
+    });
+    let cold_summary = run_batch_search(
+        summary_args.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot_summary = run_batch_search(summary_args, &ws.root, cfg, analyzer).await;
+    assert!(!cold_summary.is_error, "{}", cold_summary.text);
+    assert!(!hot_summary.is_error, "{}", hot_summary.text);
+    assert_eq!(
+        hot_summary.text, cold_summary.text,
+        "hot and cold glob count/summary must match identically"
+    );
+    assert!(
+        engine.get_tracked_repo(&ws.root).is_some(),
+        "normal directory query should populate WorkspaceEngine index"
+    );
+}

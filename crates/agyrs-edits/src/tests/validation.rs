@@ -1088,3 +1088,71 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 2\n");
 }
+
+#[tokio::test]
+async fn flat_single_hunk_shorthand_ignores_empty_hunks_array() {
+    let dir = TestDir::new("flat-empty-hunks");
+    let file = dir.path().join("demo.rs");
+    fs::write(&file, "fn a() {}\n").expect("seed demo.rs");
+
+    let ok = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "target": "fn a()",
+                "replacement": "fn b()",
+                "hunks": []
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !ok.is_error,
+        "flat shorthand with empty hunks array should succeed: {}",
+        ok.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("updated"), "fn b() {}\n");
+
+    let non_empty = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "target": "fn b()",
+                "replacement": "fn c()",
+                "hunks": [{ "target": "fn b()", "replacement": "fn c()" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        non_empty.is_error
+            && non_empty.text.contains("[effects: none]")
+            && non_empty.text.contains("cannot combine flat hunk fields"),
+        "non-empty hunks must still conflict with flat shorthand: {}",
+        non_empty.text
+    );
+
+    let wrong_type = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "demo.rs",
+                "target": "fn b()",
+                "replacement": "fn c()",
+                "hunks": "[]"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        wrong_type.is_error && wrong_type.text.contains("cannot combine flat hunk fields"),
+        "non-array hunks must still conflict with flat shorthand: {}",
+        wrong_type.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "fn b() {}\n");
+}

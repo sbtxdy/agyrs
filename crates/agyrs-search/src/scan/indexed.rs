@@ -12,7 +12,7 @@ use super::engine::{
     MatchedFileOutcome, QueryAccumulator, SCAN_BATCH_SIZE, ScanContext,
     scan_decoded_content_with_seed, with_pooled_searcher,
 };
-use super::glob::{GlobFinalizeParams, finalize_glob_walk_output};
+use super::glob::{GlobFinalizeParams, finalize_glob_walk_output, glob_scan_limit};
 use super::glob_filter::{
     ParsedGlobFilter, build_glob_path_mismatch_hint, parse_glob_filter, parse_glob_filter_for_kind,
     resolve_unignored_dirs,
@@ -78,6 +78,51 @@ fn eligible_repo_sub_prefix_opt_canon(
         return None;
     }
     Some(clean.to_string())
+}
+
+fn filter_requires_cold_scan(filter: Option<&ParsedGlobFilter>) -> bool {
+    filter.is_some_and(|gf| gf.targets_hidden)
+        || !resolve_unignored_dirs(false, &[filter]).is_empty()
+}
+
+/// Fast CPU-only preflight check deciding whether a directory query is guaranteed to bypass
+/// `WorkspaceEngine` and fall back to the cold disk scanner, so batches that only contain
+/// cold-bound queries avoid constructing an unused repository index.
+pub(crate) fn query_requires_cold_scan(query: &SearchQuery) -> bool {
+    if query.include_ignored {
+        return true;
+    }
+    match query.query_type {
+        SearchQueryType::Git => true,
+        SearchQueryType::Text | SearchQueryType::Regex => {
+            if !matches!(
+                query.encoding,
+                RequestedEncoding::Auto | RequestedEncoding::Utf8
+            ) {
+                return true;
+            }
+            match parse_glob_filter(query.glob.as_deref(), false) {
+                Ok(glob_filter) => filter_requires_cold_scan(glob_filter.as_ref()),
+                Err(_) => true,
+            }
+        }
+        SearchQueryType::Glob => {
+            let trimmed = query.pattern.trim();
+            let pattern = if trimmed.is_empty() { "**/*" } else { trimmed };
+            let Ok(pattern_filter) =
+                parse_glob_filter_for_kind(Some(pattern), query.case_sensitive, query.kind)
+            else {
+                return true;
+            };
+            let Ok(extra_filter) =
+                parse_glob_filter_for_kind(query.glob.as_deref(), query.case_sensitive, query.kind)
+            else {
+                return true;
+            };
+            filter_requires_cold_scan(pattern_filter.as_ref())
+                || filter_requires_cold_scan(extra_filter.as_ref())
+        }
+    }
 }
 
 /// Checks whether a directory query can be served from `WorkspaceEngine` without changing semantics,
@@ -273,7 +318,7 @@ pub(crate) fn try_run_indexed_glob(
     }
 
     let rel_prefix = relative_prefix(base_cwd, search_root).filter(|p| !p.is_empty());
-    let scan_limit = (query.max_results + 1).max(2_000);
+    let scan_limit = glob_scan_limit(query);
     let track_mtimes = query.sort_by == SortBy::Mtime;
 
     let matches_entry = |rel_from_search: &str, is_dir: bool| -> bool {

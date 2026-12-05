@@ -2,8 +2,8 @@
 
 use super::format::format_empty_body;
 use crate::parse::types::{
-    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, FileMatches, MAX_SKIP_SAMPLES, SearchQuery,
-    SkipNotesInfo, TextCost, TextSearchResult, measure_cost,
+    DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, FileMatches, GlobKind, MAX_SKIP_SAMPLES,
+    SearchQuery, SkipNotesInfo, TextCost, TextSearchResult, measure_cost,
 };
 use agyrs_core::paths::{extract_common_base_dir, parent_posix};
 use std::collections::HashMap;
@@ -363,6 +363,186 @@ pub fn format_summary_mode(query: &SearchQuery, res: &TextSearchResult) -> Strin
     lines.push(format!("Top files: {}", top_files.join(", ")));
     if !skip_notes.is_empty() {
         lines.push(skip_notes);
+    }
+    lines.join("\n")
+}
+
+const MAX_GLOB_SUMMARY_DIRS: usize = 12;
+const MAX_GLOB_SUMMARY_EXTS: usize = 12;
+
+pub struct GlobSummaryParams<'a> {
+    pub entries: &'a [String],
+    pub kind: GlobKind,
+    pub rel_prefix: Option<&'a str>,
+    pub external_base: Option<&'a str>,
+    pub max_results: usize,
+    pub truncated: bool,
+    pub budget_exceeded: bool,
+}
+
+fn glob_entry_display(entry: &str, rel_prefix: Option<&str>) -> String {
+    match rel_prefix {
+        Some(prefix) if !prefix.is_empty() => format!("{prefix}/{entry}"),
+        _ => entry.to_string(),
+    }
+}
+
+fn glob_entry_dir_bucket(display: &str) -> String {
+    let trimmed = display.trim_end_matches('/');
+    let parent = parent_posix(trimmed);
+    if parent.is_empty() {
+        "./".to_string()
+    } else {
+        format!("{parent}/")
+    }
+}
+
+fn glob_file_extension(path: &str) -> String {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    if let Some(dot) = base.rfind('.')
+        && dot > 0
+        && dot + 1 < base.len()
+    {
+        format!(".{}", base[dot + 1..].to_ascii_lowercase())
+    } else {
+        "(no ext)".to_string()
+    }
+}
+
+fn format_glob_total_line(
+    kind: GlobKind,
+    file_count: usize,
+    dir_count: usize,
+    unique_dirs: usize,
+    truncated: bool,
+    budget_exceeded: bool,
+) -> String {
+    let plural = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
+    let total = file_count + dir_count;
+    let plus = if truncated { "+" } else { "" };
+    let trunc_tag = if truncated { " (truncated)" } else { "" };
+    let budget_tag = if budget_exceeded {
+        " [scan budget reached]"
+    } else {
+        ""
+    };
+    match kind {
+        GlobKind::File => format!(
+            "Total: {file_count}{plus} {} across {unique_dirs} {}{trunc_tag}{budget_tag}",
+            plural(file_count, "file", "files"),
+            plural(unique_dirs, "directory", "directories"),
+        ),
+        GlobKind::Directory => format!(
+            "Total: {dir_count}{plus} {}{trunc_tag}{budget_tag}",
+            plural(dir_count, "directory", "directories"),
+        ),
+        GlobKind::All => format!(
+            "Total: {total}{plus} {} ({file_count} {}, {dir_count} {}){trunc_tag}{budget_tag}",
+            plural(total, "entry", "entries"),
+            plural(file_count, "file", "files"),
+            plural(dir_count, "directory", "directories"),
+        ),
+    }
+}
+
+fn collect_glob_buckets(
+    entries: &[String],
+    rel_prefix: Option<&str>,
+) -> (usize, usize, HashMap<String, usize>, HashMap<String, usize>) {
+    let mut file_count = 0usize;
+    let mut dir_count = 0usize;
+    let mut dir_counts: HashMap<String, usize> = HashMap::new();
+    let mut ext_counts: HashMap<String, usize> = HashMap::new();
+
+    for entry in entries {
+        let display = glob_entry_display(entry, rel_prefix);
+        let is_dir = display.ends_with('/');
+        if is_dir {
+            dir_count += 1;
+        } else {
+            file_count += 1;
+            let ext = glob_file_extension(&display);
+            *ext_counts.entry(ext).or_insert(0) += 1;
+        }
+        let dir = glob_entry_dir_bucket(&display);
+        *dir_counts.entry(dir).or_insert(0) += 1;
+    }
+
+    (file_count, dir_count, dir_counts, ext_counts)
+}
+
+fn format_top_counts_with_overflow<K: Ord + std::fmt::Display>(
+    entries: HashMap<K, usize>,
+    limit: usize,
+) -> String {
+    let total_keys = entries.len();
+    let mut shown = format_top_counts(entries, limit);
+    if total_keys > limit {
+        shown.push(format!("+{} more", total_keys - limit));
+    }
+    shown.join(", ")
+}
+
+pub fn format_glob_count_mode(p: &GlobSummaryParams<'_>) -> String {
+    let (file_count, dir_count, dir_counts, _) = collect_glob_buckets(p.entries, p.rel_prefix);
+    let unique_dirs = dir_counts.len();
+
+    let mut sorted_dirs: Vec<(String, usize)> = dir_counts.into_iter().collect();
+    sorted_dirs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut lines = Vec::with_capacity(sorted_dirs.len().min(p.max_results) + 3);
+    if let Some(ext) = p.external_base {
+        lines.push(format!("[Base: \"{ext}\"]"));
+    }
+    lines.push(format_glob_total_line(
+        p.kind,
+        file_count,
+        dir_count,
+        unique_dirs,
+        p.truncated,
+        p.budget_exceeded,
+    ));
+    let shown = sorted_dirs.len().min(p.max_results);
+    for (dir, cnt) in sorted_dirs.iter().take(shown) {
+        lines.push(format!("{dir}: {cnt}"));
+    }
+    if sorted_dirs.len() > shown {
+        lines.push(format!(
+            "... [truncated: showing {shown} of {} directories]",
+            sorted_dirs.len()
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_glob_summary_mode(p: &GlobSummaryParams<'_>) -> String {
+    let (file_count, dir_count, dir_counts, ext_counts) =
+        collect_glob_buckets(p.entries, p.rel_prefix);
+    let unique_dirs = dir_counts.len();
+
+    let mut lines = Vec::with_capacity(4);
+    if let Some(ext) = p.external_base {
+        lines.push(format!("[Base: \"{ext}\"]"));
+    }
+    lines.push(format_glob_total_line(
+        p.kind,
+        file_count,
+        dir_count,
+        unique_dirs,
+        p.truncated,
+        p.budget_exceeded,
+    ));
+    if !dir_counts.is_empty() {
+        lines.push(format!(
+            "Top dirs: {}",
+            format_top_counts_with_overflow(dir_counts, MAX_GLOB_SUMMARY_DIRS)
+        ));
+    }
+    if !ext_counts.is_empty() {
+        lines.push(format!(
+            "Extensions: {}",
+            format_top_counts_with_overflow(ext_counts, MAX_GLOB_SUMMARY_EXTS)
+        ));
     }
     lines.join("\n")
 }

@@ -6,6 +6,26 @@ use std::collections::HashSet;
 
 const MAX_NAMES_PER_KIND_LINE: usize = 40;
 
+/// Returns true for structural scope containers that wrap declarations rather than being
+/// leaf/type symbols themselves, so compact `names` view surfaces their children instead of
+/// collapsing the entire file behind the container name.
+pub(crate) fn is_scope_container_kind(kind: &str) -> bool {
+    matches!(kind, "namespace" | "mod" | "module" | "impl")
+}
+
+fn has_matched_descendant(symbols: &[FlatSymbol], idx: usize) -> bool {
+    let parent_depth = symbols[idx].depth;
+    for sym in &symbols[idx + 1..] {
+        if sym.depth <= parent_depth {
+            break;
+        }
+        if sym.is_match {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_names_by_kind(
     symbols: &[FlatSymbol],
     include_nested_matches: bool,
@@ -14,7 +34,7 @@ fn collect_names_by_kind(
     let mut seen_per_group: Vec<HashSet<String>> = Vec::new();
     let mut matched_ancestor_depth: Option<usize> = None;
 
-    for sym in symbols {
+    for (idx, sym) in symbols.iter().enumerate() {
         let keep = if include_nested_matches {
             sym.is_match
         } else {
@@ -22,8 +42,12 @@ fn collect_names_by_kind(
                 matched_ancestor_depth = None;
             }
             if sym.is_match && matched_ancestor_depth.is_none() {
-                matched_ancestor_depth = Some(sym.depth);
-                true
+                if is_scope_container_kind(&sym.kind) {
+                    !has_matched_descendant(symbols, idx)
+                } else {
+                    matched_ancestor_depth = Some(sym.depth);
+                    true
+                }
             } else {
                 false
             }

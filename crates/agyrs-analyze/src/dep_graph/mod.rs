@@ -385,6 +385,26 @@ fn targets_span_distinct_git_roots(targets: &[PathBuf]) -> bool {
     false
 }
 
+pub(crate) fn infer_dep_graph_probe_start(
+    validated_cwd: &Path,
+    raw_paths: &[String],
+    resolved_targets: &[PathBuf],
+) -> PathBuf {
+    let all_abs_paths = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
+    if all_abs_paths
+        && resolved_targets
+            .iter()
+            .any(|t| rel_posix_under(validated_cwd, t).is_none())
+        && !targets_span_distinct_git_roots(resolved_targets)
+    {
+        infer_common_existing_dir(resolved_targets, None)
+            .filter(|dir| is_safe_inferred_root(dir))
+            .unwrap_or_else(|| validated_cwd.to_path_buf())
+    } else {
+        validated_cwd.to_path_buf()
+    }
+}
+
 fn is_dep_graph_source_path(path: &Path, ast_analyzer: &dyn AstAnalyzer) -> bool {
     !is_lockfile_path(path)
         && detect_file_lang(path).is_some_and(|lang| lang.dep_family().is_some())
@@ -756,19 +776,7 @@ pub async fn run_dep_graph_request(
         Ok(targets) => targets,
         Err(err) => return ToolOutput::err(err),
     };
-    let all_abs_paths = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
-    let probe_start = if all_abs_paths
-        && resolved_targets
-            .iter()
-            .any(|t| rel_posix_under(&validated_cwd, t).is_none())
-        && !targets_span_distinct_git_roots(&resolved_targets)
-    {
-        infer_common_existing_dir(&resolved_targets, None)
-            .filter(|dir| is_safe_inferred_root(dir))
-            .unwrap_or_else(|| validated_cwd.clone())
-    } else {
-        validated_cwd.clone()
-    };
+    let probe_start = infer_dep_graph_probe_start(&validated_cwd, &raw_paths, &resolved_targets);
     let root = detect_dep_graph_root(&probe_start, &resolved_targets);
 
     let opts = DepGraphOpts {

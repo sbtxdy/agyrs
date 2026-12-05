@@ -15,6 +15,7 @@ pub(crate) struct FlatSymbol {
     pub depth: usize,
     pub exported: bool,
     pub has_exported_descendant: bool,
+    pub has_children: bool,
     pub detail: Option<String>,
     pub fields: Vec<String>,
     /// True when this symbol directly matched active filters; false when kept only as
@@ -392,6 +393,7 @@ fn filter_flatten_into<'a>(
             depth,
             exported: sym.exported,
             has_exported_descendant: false,
+            has_children: !sym.children.is_empty(),
             detail: sym.detail.clone(),
             fields: sym.fields.clone(),
             is_match: self_match,

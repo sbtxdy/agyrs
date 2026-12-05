@@ -483,6 +483,7 @@ impl CodeTools {
 struct RootsCache {
     client_supports_roots: bool,
     roots_dirty: bool,
+    workspace_locked: bool,
     default_root: Option<PathBuf>,
 }
 
@@ -539,6 +540,8 @@ impl McpServer {
                 .roots_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.workspace_locked = true;
+            st.roots_dirty = false;
             st.default_root = Some(root.clone());
             drop(st);
             self.roots_tx.send_replace(vec![root]);
@@ -584,7 +587,7 @@ impl McpServer {
                 .roots_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !st.client_supports_roots || !st.roots_dirty {
+            if st.workspace_locked || !st.client_supports_roots || !st.roots_dirty {
                 false
             } else {
                 st.roots_dirty = false;
@@ -606,7 +609,7 @@ impl McpServer {
                     .roots_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if st.client_supports_roots {
+                if !st.workspace_locked && st.client_supports_roots {
                     st.roots_dirty = true;
                 }
                 return;
@@ -622,14 +625,21 @@ impl McpServer {
                     path.is_dir().then_some(path)
                 })
                 .collect();
-            {
+            let locked = {
                 let mut st = self
                     .roots_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.default_root = valid_roots.first().cloned();
+                if st.workspace_locked {
+                    true
+                } else {
+                    st.default_root = valid_roots.first().cloned();
+                    false
+                }
+            };
+            if !locked {
+                self.roots_tx.send_replace(valid_roots);
             }
-            self.roots_tx.send_replace(valid_roots);
         }
     }
 }
@@ -640,6 +650,11 @@ impl McpHandler for McpServer {
             .roots_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.workspace_locked {
+            st.client_supports_roots = false;
+            st.roots_dirty = false;
+            return;
+        }
         st.client_supports_roots = client_supports_roots;
         st.roots_dirty = client_supports_roots;
     }
@@ -649,7 +664,7 @@ impl McpHandler for McpServer {
             .roots_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.client_supports_roots {
+        if !st.workspace_locked && st.client_supports_roots {
             st.roots_dirty = true;
         }
     }
@@ -1614,5 +1629,100 @@ mod tests {
         // Normal payloads stay untouched without cloning or markers.
         let normal = tool_result_bounded(ToolOutput::ok("plain result"), 9_800);
         assert_eq!(normal["content"][0]["text"], "plain result");
+    }
+
+    #[tokio::test]
+    async fn locked_default_root_never_requests_roots_list_or_overrides_workspace() {
+        let locked_ws =
+            std::env::temp_dir().join(format!("agyrs-mcp-locked-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&locked_ws);
+        std::fs::create_dir_all(&locked_ws).expect("mkdir locked_ws");
+
+        let echo_tool = RegisteredTool {
+            name: "echo_root".to_string(),
+            definition: json!({ "name": "echo_root", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, root, _overrides| {
+                Box::pin(async move {
+                    ToolOutput::ok(
+                        root.map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "none".to_string()),
+                    )
+                })
+            }),
+        };
+        let apply_tool = RegisteredTool {
+            name: "apply_edits".to_string(),
+            definition: json!({ "name": "apply_edits", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, root, overrides| {
+                Box::pin(async move {
+                    let root_str = root
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "none".to_string());
+                    let roots_joined = overrides
+                        .client_workspace_roots
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    ToolOutput::ok(format!("{root_str}::{roots_joined}"))
+                })
+            }),
+        };
+
+        let server = Arc::new(
+            McpServer::new(vec![echo_tool, apply_tool]).with_default_root(Some(locked_ws.clone())),
+        );
+        let frames = exchange_ndjson(
+            Arc::clone(&server),
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "roots": { "listChanged": true } }
+                    }
+                }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "echo_root", "arguments": {} }
+                }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/roots/list_changed" }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "apply_edits", "arguments": {} }
+                }),
+            ],
+        )
+        .await;
+
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.get("method").and_then(Value::as_str) != Some("roots/list")),
+            "explicit --workspace root must never emit roots/list: {frames:?}"
+        );
+        let expected_ws = locked_ws.to_string_lossy().into_owned();
+        assert_eq!(
+            server.default_workspace_root().as_deref(),
+            Some(locked_ws.as_path())
+        );
+        assert_eq!(server.client_workspace_roots(), vec![locked_ws.clone()]);
+        assert_eq!(
+            reply_by_id(&frames, 2)["result"]["content"][0]["text"],
+            expected_ws
+        );
+        assert_eq!(
+            reply_by_id(&frames, 3)["result"]["content"][0]["text"],
+            format!("{expected_ws}::{expected_ws}")
+        );
+
+        let _ = std::fs::remove_dir_all(&locked_ws);
     }
 }

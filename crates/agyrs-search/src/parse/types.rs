@@ -77,7 +77,7 @@ impl OutputMode {
 impl FromStr for OutputMode {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, ()> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "content" => Ok(Self::Content),
             "files_with_matches" => Ok(Self::FilesWithMatches),
             "count" => Ok(Self::Count),
@@ -97,7 +97,7 @@ pub enum SortBy {
 impl FromStr for SortBy {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, ()> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "path" => Ok(Self::Path),
             "mtime" => Ok(Self::Mtime),
             _ => Err(()),
@@ -146,7 +146,7 @@ impl GlobKind {
 impl FromStr for GlobKind {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, ()> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "file" => Ok(Self::File),
             "directory" => Ok(Self::Directory),
             "all" => Ok(Self::All),
@@ -667,5 +667,26 @@ mod types_tests {
                 Some("sub/目录".to_string())
             );
         }
+    }
+
+    #[test]
+    fn enum_from_str_trims_and_lowercases_consistently() {
+        assert_eq!(" CONTENT ".parse::<OutputMode>(), Ok(OutputMode::Content));
+        assert_eq!(
+            " Files_With_Matches\t".parse::<OutputMode>(),
+            Ok(OutputMode::FilesWithMatches)
+        );
+        assert_eq!(" Count ".parse::<OutputMode>(), Ok(OutputMode::Count));
+        assert_eq!("SUMMARY".parse::<OutputMode>(), Ok(OutputMode::Summary));
+        assert!("unknown".parse::<OutputMode>().is_err());
+
+        assert_eq!(" Path ".parse::<SortBy>(), Ok(SortBy::Path));
+        assert_eq!(" MTIME\n".parse::<SortBy>(), Ok(SortBy::Mtime));
+        assert!("size".parse::<SortBy>().is_err());
+
+        assert_eq!(" File ".parse::<GlobKind>(), Ok(GlobKind::File));
+        assert_eq!(" DIRECTORY ".parse::<GlobKind>(), Ok(GlobKind::Directory));
+        assert_eq!("\tALL ".parse::<GlobKind>(), Ok(GlobKind::All));
+        assert!("symlink".parse::<GlobKind>().is_err());
     }
 }

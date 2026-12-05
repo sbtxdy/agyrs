@@ -1,7 +1,7 @@
 //! Identify compiler/test diagnostics without swallowing surrounding, unrelated command output.
 
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 static CODED: LazyLock<Regex> = LazyLock::new(|| {
@@ -92,6 +92,150 @@ pub(crate) fn is_hint(line: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case("did you mean"))
 }
 
+fn collect_rust_panic_diff_lines(lines: &[String], start: usize, end: usize) -> Vec<usize> {
+    let mut left = None;
+    let mut right = None;
+    for (offset, line) in lines[start..end].iter().enumerate() {
+        let trimmed = line.trim_start();
+        let idx = start + offset;
+        if left.is_none() && trimmed.starts_with("left:") {
+            left = Some(idx);
+        } else if right.is_none() && trimmed.starts_with("right:") {
+            right = Some(idx);
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(i) = left {
+        out.push(i);
+    }
+    if let Some(i) = right {
+        out.push(i);
+    }
+    out
+}
+
+fn collect_js_diff_lines(lines: &[String], start: usize, end: usize) -> Vec<usize> {
+    let mut expected = None;
+    let mut received = None;
+    let mut diff_minus = None;
+    let mut diff_plus = None;
+    for (offset, line) in lines[start..end].iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_js_test_frame_line(trimmed) {
+            continue;
+        }
+        let idx = start + offset;
+        if expected.is_none()
+            && ((trimmed.starts_with("Expected") && trimmed.contains(':'))
+                || trimmed.starts_with("expected:"))
+        {
+            expected = Some(idx);
+        } else if received.is_none()
+            && ((trimmed.starts_with("Received") && trimmed.contains(':'))
+                || trimmed.starts_with("actual:"))
+        {
+            received = Some(idx);
+        } else if diff_minus.is_none()
+            && trimmed.starts_with("- ")
+            && !trimmed.starts_with("- Expected")
+        {
+            diff_minus = Some(idx);
+        } else if diff_plus.is_none()
+            && trimmed.starts_with("+ ")
+            && !trimmed.starts_with("+ Received")
+        {
+            diff_plus = Some(idx);
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(i) = expected.or(diff_minus) {
+        out.push(i);
+    }
+    if let Some(i) = received.or(diff_plus)
+        && !out.contains(&i)
+    {
+        out.push(i);
+    }
+    out
+}
+
+fn collect_pytest_diff_lines(
+    lines: &[String],
+    start: usize,
+    end: usize,
+    existing: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let mut primary = Vec::new();
+    let mut diff_minus = None;
+    let mut diff_plus = None;
+    let mut secondary = Vec::new();
+    for (offset, line) in lines[start..end].iter().enumerate() {
+        let idx = start + offset;
+        if existing.contains(&idx) || !is_pytest_error_line(line) {
+            continue;
+        }
+        let body = line.trim_start_matches('E').trim();
+        if body.is_empty()
+            || matches!(
+                body,
+                "Full diff:"
+                    | "Differing items:"
+                    | "Common items:"
+                    | "Left contains more items:"
+                    | "Right contains more items:"
+            )
+            || body.starts_with("Use -v ")
+            || body.starts_with("Omitting ")
+        {
+            continue;
+        }
+        if body.starts_with("assert ")
+            || body.starts_with("AssertionError:")
+            || body.starts_with("+  where ")
+            || body.starts_with("+ where ")
+        {
+            if primary.len() < 2 {
+                primary.push(idx);
+            }
+        } else if diff_minus.is_none() && body.starts_with("- ") {
+            diff_minus = Some(idx);
+        } else if diff_plus.is_none() && body.starts_with("+ ") {
+            diff_plus = Some(idx);
+        } else if secondary.len() < 2 && (body.contains(" != ") || body.contains(" == ")) {
+            secondary.push(idx);
+        }
+    }
+    let mut out = primary;
+    for idx in [diff_minus, diff_plus].into_iter().flatten() {
+        if out.len() < 2 && !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    for idx in secondary {
+        if out.len() < 2 && !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+pub(crate) fn collect_diagnostic_diff_lines(
+    kind: DiagnosticKind,
+    lines: &[String],
+    start: usize,
+    end: usize,
+    existing: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let mut extras = match kind {
+        DiagnosticKind::Traceback => Vec::new(),
+        DiagnosticKind::Compiler => collect_rust_panic_diff_lines(lines, start, end),
+        DiagnosticKind::JsTest => collect_js_diff_lines(lines, start, end),
+        DiagnosticKind::Pytest => collect_pytest_diff_lines(lines, start, end, existing),
+    };
+    extras.retain(|idx| !existing.contains(idx));
+    extras
+}
+
 fn compiler_detail(line: &str) -> bool {
     let line = line.trim_start();
     ["-->", ":::", "|", "= ", "^", "note:"]
@@ -102,6 +246,11 @@ fn compiler_detail(line: &str) -> bool {
             .trim_start()
             .starts_with('|')
         || is_hint(line)
+}
+
+fn is_rust_assertion_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("assertion ") || line.starts_with("left:") || line.starts_with("right:")
 }
 
 fn missing_key(code: &str, message: &str) -> Option<(String, String)> {
@@ -284,7 +433,7 @@ fn match_compiler_header<S: AsRef<str>>(
     }
 }
 
-fn consume_compiler_details<S: AsRef<str>>(lines: &[S], mut i: usize) -> usize {
+fn consume_compiler_details<S: AsRef<str>>(lines: &[S], mut i: usize, is_panic: bool) -> usize {
     let mut next = i;
     while next < lines.len() {
         let detail = lines[next].as_ref();
@@ -292,7 +441,7 @@ fn consume_compiler_details<S: AsRef<str>>(lines: &[S], mut i: usize) -> usize {
         if detail.trim().is_empty() {
             continue;
         }
-        if !compiler_detail(detail) {
+        if !(compiler_detail(detail) || (is_panic && is_rust_assertion_line(detail))) {
             break;
         }
         i = next;
@@ -330,6 +479,8 @@ fn is_js_block_stop(trimmed: &str) -> bool {
 fn is_js_diff_or_assertion_line(trimmed: &str) -> bool {
     trimmed.starts_with("Expected")
         || trimmed.starts_with("Received")
+        || trimmed.starts_with("expected:")
+        || trimmed.starts_with("actual:")
         || trimmed.starts_with("Difference:")
         || trimmed.starts_with("Number of calls:")
         || trimmed.starts_with("@@ ")
@@ -629,7 +780,8 @@ pub(crate) fn diagnostics<S: AsRef<str>>(lines: &[S]) -> Vec<Diagnostic> {
             continue;
         }
         if let Some(key) = match_compiler_header(lines, line, i) {
-            i = consume_compiler_details(lines, i);
+            let is_panic = line.starts_with("thread '") && line.contains(" panicked at ");
+            i = consume_compiler_details(lines, i, is_panic);
             found.push(Diagnostic {
                 start,
                 end: i,
@@ -960,5 +1112,30 @@ mod tests {
         assert!(out.contains("test_value_err"), "{out}");
         assert!(out.contains("3 failed in 0.14s"), "{out}");
         assert!(out.contains("unexpected service failure"), "{out}");
+    }
+
+    #[test]
+    fn rust_panic_diagnostic_includes_assertion_left_and_right_lines() {
+        let lines = [
+            "---- auth::status stdout ----",
+            "thread 'auth::status' panicked at src/auth.rs:42:9:",
+            "assertion `left == right` failed: status mismatch",
+            "  left: 200",
+            " right: 401",
+            "note: run with `RUST_BACKTRACE=1`",
+            "stack backtrace:",
+            "   0: std::panicking::begin_panic",
+            "---- plain::boom stdout ----",
+            "thread 'plain::boom' panicked at src/plain.rs:10:5:",
+            "plain custom message",
+        ];
+        let blocks = diagnostics(&lines);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks[0].kind, DiagnosticKind::Compiler);
+        assert_eq!(blocks[0].start, 1);
+        assert_eq!(blocks[0].end, 6);
+        assert_eq!(blocks[1].kind, DiagnosticKind::Compiler);
+        assert_eq!(blocks[1].start, 9);
+        assert_eq!(blocks[1].end, 10);
     }
 }

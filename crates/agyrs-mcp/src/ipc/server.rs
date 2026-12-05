@@ -605,6 +605,7 @@ fn update_active_discovery_roots(ctx: &mut AcceptLoopContext) {
 fn spawn_connection_handler<S>(
     stream: S,
     server: Arc<CodeTools>,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
     token: Arc<str>,
     sem: Arc<Semaphore>,
 ) where
@@ -614,7 +615,7 @@ fn spawn_connection_handler<S>(
         Ok(permit) => {
             tokio::spawn(async move {
                 let _permit = permit;
-                handle_ipc_connection(stream, server, token).await;
+                handle_ipc_connection(stream, server, roots_rx, token).await;
             });
         }
         Err(_) => {
@@ -644,6 +645,7 @@ impl IpcAcceptSource {
     async fn accept_one(
         &mut self,
         server: &Arc<CodeTools>,
+        roots_rx: &watch::Receiver<Vec<PathBuf>>,
         token: &Arc<str>,
         sem: &Arc<Semaphore>,
     ) -> bool {
@@ -673,6 +675,7 @@ impl IpcAcceptSource {
                     spawn_connection_handler(
                         stream,
                         Arc::clone(server),
+                        roots_rx.clone(),
                         Arc::clone(token),
                         Arc::clone(sem),
                     );
@@ -685,6 +688,7 @@ impl IpcAcceptSource {
                     spawn_connection_handler(
                         stream,
                         Arc::clone(server),
+                        roots_rx.clone(),
                         Arc::clone(token),
                         Arc::clone(sem),
                     );
@@ -702,6 +706,7 @@ impl IpcAcceptSource {
 async fn run_accept_loop(mut source: IpcAcceptSource, mut ctx: AcceptLoopContext) {
     let mut roots_open = true;
     let mut active_roots_open = true;
+    let conn_roots_rx = ctx.roots_rx.clone();
 
     loop {
         tokio::select! {
@@ -720,7 +725,7 @@ async fn run_accept_loop(mut source: IpcAcceptSource, mut ctx: AcceptLoopContext
                     active_roots_open = false;
                 }
             }
-            keep_going = source.accept_one(&ctx.server, &ctx.token, &ctx.sem) => {
+            keep_going = source.accept_one(&ctx.server, &conn_roots_rx, &ctx.token, &ctx.sem) => {
                 if !keep_going {
                     break;
                 }
@@ -799,6 +804,7 @@ async fn read_frame_with_timeout<R: tokio::io::AsyncBufRead + Unpin>(
 async fn dispatch_call_frame(
     obj: &Map<String, Value>,
     server: &CodeTools,
+    roots_rx: &watch::Receiver<Vec<PathBuf>>,
     authenticated: bool,
     expected_token: &str,
 ) -> Value {
@@ -833,6 +839,11 @@ async fn dispatch_call_frame(
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .map(|n| n.clamp(1, MAX_IPC_CALL_TIMEOUT_SECS));
+    let client_workspace_roots = if matches!(tool_name, "apply_edits" | "checkpoint") {
+        roots_rx.borrow().clone()
+    } else {
+        Vec::new()
+    };
 
     match server
         .call(
@@ -843,7 +854,7 @@ async fn dispatch_call_frame(
                 inline_max_bytes: max_bytes,
                 call_timeout_secs: timeout_secs,
                 entered_at: Some(std::time::Instant::now()),
-                client_workspace_roots: Vec::new(),
+                client_workspace_roots,
                 #[cfg(windows)]
                 cancel: None,
             },
@@ -903,8 +914,12 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
 ///    risking non-idempotent replay of `apply_edits`.
 /// 2. Single-frame direct call (`{"v":1,"token":...,"tool":...,"arguments":...,"cwd":...}`),
 ///    for simple direct protocol callers and tests.
-pub(crate) async fn handle_ipc_connection<S>(stream: S, server: Arc<CodeTools>, token: Arc<str>)
-where
+pub(crate) async fn handle_ipc_connection<S>(
+    stream: S,
+    server: Arc<CodeTools>,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
+    token: Arc<str>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
@@ -975,11 +990,133 @@ where
                 .await;
             return;
         };
-        let resp = dispatch_call_frame(call_obj, &server, true, &token).await;
+        let resp = dispatch_call_frame(call_obj, &server, &roots_rx, true, &token).await;
         let _ = write_ndjson_value(&mut write_half, &resp).await;
         return;
     }
 
-    let resp = dispatch_call_frame(first_obj, &server, false, &token).await;
+    let resp = dispatch_call_frame(first_obj, &server, &roots_rx, false, &token).await;
     let _ = write_ndjson_value(&mut write_half, &resp).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::client::try_forward_tool_in_dir;
+    use crate::tools::register_tools_with_mode;
+
+    #[tokio::test]
+    async fn ipc_forwards_client_workspace_roots_for_sibling_apply_and_checkpoint() {
+        let base = std::env::temp_dir().join(format!("agy-ipc-sib-{}", std::process::id()));
+        let ipc_dir = base.join("rt");
+        let root_a = base.join("repo-a");
+        let root_b = base.join("repo-b");
+        let unrelated = base.join("unrelated");
+        let _ = fs::remove_dir_all(&base);
+        for dir in [&ipc_dir, &root_a, &root_b, &unrelated] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        let a_file = root_a.join("a.txt");
+        let b_file = root_b.join("b.txt");
+        let u_file = unrelated.join("u.txt");
+        fs::write(&a_file, "a1\n").expect("seed a");
+        fs::write(&b_file, "b1\n").expect("seed b");
+        fs::write(&u_file, "u1\n").expect("seed u");
+
+        let tools = Arc::new(CodeTools::new(
+            register_tools_with_mode(None, false, None),
+            true,
+        ));
+        let (roots_tx, roots_rx) = watch::channel(vec![root_a.clone(), root_b.clone()]);
+        let handle = start_ipc_server_for_tools(
+            Arc::clone(&tools),
+            roots_rx,
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: None,
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let to_map = |val: Value| val.as_object().expect("json object").clone();
+
+        // 1. Mark checkpoint baseline in root_a via IPC.
+        let mark_args = to_map(json!({ "action": "mark", "label": "before" }));
+        let mark_out =
+            try_forward_tool_in_dir("checkpoint", &mark_args, &root_a, 9_800, 30, Some(&ipc_dir))
+                .await
+                .expect("ipc mark hit");
+        assert!(!mark_out.is_error, "{}", mark_out.text);
+
+        // 2. apply_edits via IPC from root_a authorizes sibling root_b.
+        let apply_args = to_map(json!({
+            "edits": [
+                { "path": "a.txt", "target": "a1", "replacement": "a2" },
+                { "path": b_file, "target": "b1", "replacement": "b2" }
+            ]
+        }));
+        let apply_out = try_forward_tool_in_dir(
+            "apply_edits",
+            &apply_args,
+            &root_a,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("ipc apply hit");
+        assert!(!apply_out.is_error, "{}", apply_out.text);
+        assert_eq!(fs::read_to_string(&a_file).expect("read a"), "a2\n");
+        assert_eq!(fs::read_to_string(&b_file).expect("read b"), "b2\n");
+
+        // 3. Unrelated directory outside client_workspace_roots remains rejected.
+        let denied_args = to_map(json!({
+            "edits": [{ "path": u_file, "target": "u1", "replacement": "u2" }]
+        }));
+        let denied_out = try_forward_tool_in_dir(
+            "apply_edits",
+            &denied_args,
+            &root_a,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("ipc denied hit");
+        assert!(denied_out.is_error, "{}", denied_out.text);
+        assert_eq!(fs::read_to_string(&u_file).expect("read u"), "u1\n");
+
+        // 4. checkpoint rollback via IPC restores both root_a and sibling root_b.
+        let rb_args = to_map(json!({ "action": "rollback", "target": "before" }));
+        let rb_out =
+            try_forward_tool_in_dir("checkpoint", &rb_args, &root_a, 9_800, 30, Some(&ipc_dir))
+                .await
+                .expect("ipc rollback hit");
+        assert!(!rb_out.is_error, "{}", rb_out.text);
+        assert_eq!(fs::read_to_string(&a_file).expect("restored a"), "a1\n");
+        assert_eq!(fs::read_to_string(&b_file).expect("restored b"), "b1\n");
+
+        // 5. Removing root_b from session roots immediately revokes sibling access via IPC.
+        let _ = roots_tx.send_replace(vec![root_a.clone()]);
+        let revoked_args = to_map(json!({
+            "edits": [{ "path": b_file, "target": "b1", "replacement": "b3" }]
+        }));
+        let revoked_out = try_forward_tool_in_dir(
+            "apply_edits",
+            &revoked_args,
+            &root_a,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("ipc revoked hit");
+        assert!(revoked_out.is_error, "{}", revoked_out.text);
+        assert_eq!(fs::read_to_string(&b_file).expect("b intact"), "b1\n");
+
+        handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -20,14 +20,13 @@ use crate::scan::glob::run_glob_query;
 use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
     IndexedTextSearchParams, effective_repo_seed, eligible_repo_sub_prefix_fast,
-    try_run_indexed_glob, try_run_indexed_text_or_regex,
+    query_requires_cold_scan, try_run_indexed_glob, try_run_indexed_text_or_regex,
 };
-use crate::scan::walk::explicit_path_penetrates_ignored;
+use crate::scan::walk::{explicit_path_penetrates_ignored, path_ignored_by_ancestor_gitignore};
 use agyrs_core::args::{
     HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
     parse_clamped_usize, parse_strict_optional_usize, with_validation_example,
 };
-use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{resolve_checked_path, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
@@ -256,6 +255,9 @@ fn execute_indexed_batch(
     let mut search_root_map: HashMap<PathBuf, Option<ResolvedSearchRoot>> = HashMap::new();
 
     for (_, _, query, search_root, _) in &candidates {
+        if query_requires_cold_scan(query) {
+            continue;
+        }
         let needs_content = matches!(
             query.query_type,
             SearchQueryType::Text | SearchQueryType::Regex
@@ -268,7 +270,12 @@ fn execute_indexed_batch(
             }
             continue;
         }
-        if search_root != base_cwd && explicit_path_penetrates_ignored(search_root, base_cwd) {
+        let penetrates_ignored = if search_root != base_cwd {
+            explicit_path_penetrates_ignored(search_root, base_cwd)
+        } else {
+            path_ignored_by_ancestor_gitignore(search_root, base_cwd)
+        };
+        if penetrates_ignored {
             search_root_map.insert(search_root.clone(), None);
             continue;
         }
@@ -295,6 +302,9 @@ fn execute_indexed_batch(
             }),
         );
     }
+    if repo_plan.is_empty() {
+        return (Vec::new(), candidates);
+    }
     for (repo, want_content) in repo_plan.values() {
         repo.sync_if_needed(*want_content);
     }
@@ -310,9 +320,20 @@ fn execute_indexed_batch(
 
     let run_one =
         |(idx, header, query, search_root, target_meta): IndexedCandidate| -> IndexedOutcome {
-            let resolved = search_root_map.get(&search_root).and_then(|o| o.as_ref());
-            let pre_repo = resolved.map(|r| &r.repo);
-            let pre_sub = resolved.map(|r| r.sub_prefix.as_str());
+            let resolved = (!query_requires_cold_scan(&query))
+                .then(|| search_root_map.get(&search_root).and_then(|o| o.as_ref()))
+                .flatten();
+            let Some(resolved) = resolved else {
+                return IndexedOutcome::Fallback(Box::new((
+                    idx,
+                    header,
+                    query,
+                    search_root,
+                    target_meta,
+                )));
+            };
+            let pre_repo = Some(&resolved.repo);
+            let pre_sub = Some(resolved.sub_prefix.as_str());
             let done = match query.query_type {
                 SearchQueryType::Glob => try_run_indexed_glob(
                     &query,
@@ -477,15 +498,7 @@ async fn run_prepared_queries(
 
                 let maybe_indexed = workspace_engine.is_some()
                     && target_meta.is_dir()
-                    && !query.include_ignored
-                    && match query.query_type {
-                        SearchQueryType::Glob => true,
-                        SearchQueryType::Text | SearchQueryType::Regex => matches!(
-                            query.encoding,
-                            RequestedEncoding::Auto | RequestedEncoding::Utf8
-                        ),
-                        SearchQueryType::Git => false,
-                    };
+                    && !query_requires_cold_scan(&query);
 
                 let cand = (idx, header, query, search_root, target_meta);
                 if maybe_indexed {

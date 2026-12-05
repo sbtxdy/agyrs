@@ -6,10 +6,10 @@ use crate::log_rules::{
     parse_cargo_test_result_line, strip_benign_zero_counts,
 };
 use crate::root_cause::{
-    DiagnosticKind, diagnostics, group_failure_lines, is_hint, is_js_test_error_line,
-    is_js_test_frame_line, is_pytest_error_line, is_pytest_frame_line,
+    DiagnosticKind, collect_diagnostic_diff_lines, diagnostics, group_failure_lines, is_hint,
+    is_js_test_error_line, is_js_test_frame_line, is_pytest_error_line, is_pytest_frame_line,
 };
-use crate::source_context::extract_top_error_contexts;
+use crate::source_context::{extract_top_error_contexts, is_dependency_frame_line};
 use crate::template_fold::fold_repetitive_log_templates;
 use agyrs_core::budget::{
     enforce_char_and_byte_budget, slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes,
@@ -18,7 +18,7 @@ use agyrs_core::budget::{
 };
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PASS_VERBATIM_MAX_LINES: usize = 20;
 const PASS_VERBATIM_MAX_CHARS: usize = 2_000;
@@ -43,6 +43,7 @@ pub struct PreparedCommandOutput {
     pub body_text: String,
     pub folded_lines: Vec<String>,
     pub source_context: Option<String>,
+    cwd: Option<PathBuf>,
 }
 
 impl PreparedCommandOutput {
@@ -52,6 +53,7 @@ impl PreparedCommandOutput {
             body_text: body_text.into(),
             folded_lines: Vec::new(),
             source_context: None,
+            cwd: None,
         }
     }
 
@@ -60,6 +62,7 @@ impl PreparedCommandOutput {
     }
 
     pub fn attach_source_context_with_budget(&mut self, cwd: &Path, max_bytes: usize) {
+        self.cwd = Some(cwd.to_path_buf());
         if self.kind == PreparedKind::FailLines && self.source_context.is_none() {
             let count = if max_bytes > agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES {
                 5
@@ -120,9 +123,11 @@ fn decimal_digits(mut n: usize) -> usize {
     digits
 }
 
+const OMITTED_PREFIX: &str = "... [truncated: ";
+const OMITTED_SUFFIX: &str = " lines omitted] ...";
+
 fn omitted_marker_len(omitted: usize) -> usize {
-    // "... [truncated: " (16) + digits + " lines omitted] ..." (19)
-    35 + decimal_digits(omitted)
+    OMITTED_PREFIX.len() + decimal_digits(omitted) + OMITTED_SUFFIX.len()
 }
 
 fn gap_sep_len(prev: usize, next: usize) -> usize {
@@ -133,7 +138,7 @@ fn gap_sep_len(prev: usize, next: usize) -> usize {
 }
 
 fn omitted_marker(omitted: usize) -> String {
-    format!("... [truncated: {omitted} lines omitted] ...")
+    format!("{OMITTED_PREFIX}{omitted}{OMITTED_SUFFIX}")
 }
 
 fn gap_sep(prev: usize, next: usize) -> String {
@@ -167,14 +172,14 @@ fn render_indices(lines: &[String], indices: &[usize], leading_omission: bool) -
     };
     let mut out = String::with_capacity(rendered_indices_bytes(lines, indices, leading_omission));
     if leading_omission && first > 0 {
-        let _ = writeln!(out, "... [truncated: {first} lines omitted] ...");
+        let _ = writeln!(out, "{OMITTED_PREFIX}{first}{OMITTED_SUFFIX}");
     }
     for (pos, &idx) in indices.iter().enumerate() {
         if pos > 0 {
             match idx.saturating_sub(indices[pos - 1] + 1) {
                 0 => out.push('\n'),
                 omitted => {
-                    let _ = writeln!(out, "\n... [truncated: {omitted} lines omitted] ...");
+                    let _ = writeln!(out, "\n{OMITTED_PREFIX}{omitted}{OMITTED_SUFFIX}");
                 }
             }
         }
@@ -275,13 +280,34 @@ fn collect_narrow_tail(lines: &[String], max_bytes: usize) -> String {
     rev_chunks.join("\n")
 }
 
+fn select_preferred_frame(
+    indices: impl Iterator<Item = usize>,
+    lines: &[String],
+    cwd: Option<&Path>,
+    is_frame: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let mut fallback = None;
+    for i in indices {
+        if !is_frame(&lines[i]) {
+            continue;
+        }
+        if !is_dependency_frame_line(&lines[i], cwd) {
+            return Some(i);
+        }
+        fallback.get_or_insert(i);
+    }
+    fallback
+}
+
 fn pack_diagnostic_headers(
     lines: &[String],
     blocks: &[crate::root_cause::Diagnostic],
     max_chars: usize,
     max_bytes: usize,
+    cwd: Option<&Path>,
 ) -> Option<String> {
     let mut core = BTreeSet::new();
+    let mut block_extras: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
     let mut end = 0;
     for block in blocks {
         for (i, line) in lines[end..block.start].iter().enumerate() {
@@ -292,9 +318,10 @@ fn pack_diagnostic_headers(
         core.insert(block.start);
         match block.kind {
             DiagnosticKind::Traceback => {
-                if let Some(frame) = (block.start..block.end)
-                    .rev()
-                    .find(|&i| lines[i].trim_start().starts_with("File \""))
+                if let Some(frame) =
+                    select_preferred_frame((block.start..block.end).rev(), lines, cwd, |line| {
+                        line.trim_start().starts_with("File \"")
+                    })
                 {
                     core.insert(frame);
                 }
@@ -306,9 +333,12 @@ fn pack_diagnostic_headers(
                 {
                     core.insert(err);
                 }
-                if let Some(frame) =
-                    (block.start + 1..block.end).find(|&i| is_js_test_frame_line(&lines[i]))
-                {
+                if let Some(frame) = select_preferred_frame(
+                    block.start + 1..block.end,
+                    lines,
+                    cwd,
+                    is_js_test_frame_line,
+                ) {
                     core.insert(frame);
                 }
             }
@@ -318,18 +348,27 @@ fn pack_diagnostic_headers(
                 {
                     core.insert(err);
                 }
-                if let Some(frame) = (block.start + 1..block.end)
-                    .rev()
-                    .find(|&i| is_pytest_frame_line(&lines[i]))
-                {
+                if let Some(frame) = select_preferred_frame(
+                    (block.start + 1..block.end).rev(),
+                    lines,
+                    cwd,
+                    is_pytest_frame_line,
+                ) {
                     core.insert(frame);
                 }
             }
             DiagnosticKind::Compiler => {
                 if let Some(arrow) =
-                    (block.start + 1..block.end).find(|&i| lines[i].trim_start().starts_with("-->"))
+                    select_preferred_frame(block.start + 1..block.end, lines, cwd, |line| {
+                        line.trim_start().starts_with("-->")
+                    })
                 {
                     core.insert(arrow);
+                }
+                if let Some(assertion) = (block.start + 1..block.end)
+                    .find(|&i| lines[i].trim_start().starts_with("assertion "))
+                {
+                    core.insert(assertion);
                 }
             }
         }
@@ -338,6 +377,11 @@ fn pack_diagnostic_headers(
                 .filter(|&i| is_hint(&lines[i]))
                 .take(2),
         );
+        let extras =
+            collect_diagnostic_diff_lines(block.kind, lines, block.start + 1, block.end, &core);
+        if !extras.is_empty() {
+            block_extras.push(extras);
+        }
         end = block.end;
     }
     for (i, line) in lines[end..].iter().enumerate() {
@@ -346,15 +390,61 @@ fn pack_diagnostic_headers(
         }
     }
     core.insert(lines.len() - 1);
-    let indices: Vec<_> = core.into_iter().collect();
-    if rendered_indices_bytes(lines, &indices, true) > max_bytes {
+    let base_indices: Vec<_> = core.iter().copied().collect();
+    if rendered_indices_bytes(lines, &base_indices, true) > max_bytes {
         return None;
     }
-    let result = render_indices(lines, &indices, true);
-    fits(&result, max_chars, max_bytes).then_some(result)
+    let mut best = render_indices(lines, &base_indices, true);
+    if !fits(&best, max_chars, max_bytes) {
+        return None;
+    }
+    if block_extras.is_empty() {
+        return Some(best);
+    }
+    let mut all = core.clone();
+    for extras in &block_extras {
+        all.extend(extras.iter().copied());
+    }
+    let all_indices: Vec<_> = all.iter().copied().collect();
+    if rendered_indices_bytes(lines, &all_indices, true) <= max_bytes {
+        let rendered = render_indices(lines, &all_indices, true);
+        if fits(&rendered, max_chars, max_bytes) {
+            return Some(rendered);
+        }
+    }
+    let max_slots = block_extras.iter().map(Vec::len).max().unwrap_or(0);
+    for slot in 0..max_slots {
+        for extras in &block_extras {
+            let Some(&idx) = extras.get(slot) else {
+                continue;
+            };
+            if !core.insert(idx) {
+                continue;
+            }
+            let cand_indices: Vec<_> = core.iter().copied().collect();
+            if rendered_indices_bytes(lines, &cand_indices, true) <= max_bytes {
+                let cand = render_indices(lines, &cand_indices, true);
+                if fits(&cand, max_chars, max_bytes) {
+                    best = cand;
+                    continue;
+                }
+            }
+            core.remove(&idx);
+        }
+    }
+    Some(best)
 }
 
 fn compact_failure_lines(lines: &[String], max_chars: usize, max_bytes: usize) -> String {
+    compact_failure_lines_with_cwd(lines, max_chars, max_bytes, None)
+}
+
+fn compact_failure_lines_with_cwd(
+    lines: &[String],
+    max_chars: usize,
+    max_bytes: usize,
+    cwd: Option<&Path>,
+) -> String {
     let min_cap = max_chars.min(max_bytes);
     if min_cap == 0 || lines.is_empty() {
         return String::new();
@@ -415,7 +505,7 @@ fn compact_failure_lines(lines: &[String], max_chars: usize, max_bytes: usize) -
     let blocks = diagnostics(lines);
     if blocks.iter().any(|b| {
         b.kind == DiagnosticKind::Traceback || is_hint(&lines[b.start]) || b.end > b.start + 1
-    }) && let Some(compact) = pack_diagnostic_headers(lines, &blocks, max_chars, max_bytes)
+    }) && let Some(compact) = pack_diagnostic_headers(lines, &blocks, max_chars, max_bytes, cwd)
     {
         return compact;
     }
@@ -703,6 +793,7 @@ pub fn prepare_compact_command_output(
             body_text,
             folded_lines,
             source_context: None,
+            cwd: None,
         };
     }
 
@@ -786,7 +877,12 @@ pub fn render_prepared_to_bytes(
         PreparedKind::FailLines if fits(&prepared.body_text, main_c, main_b) => {
             prepared.body_text.clone()
         }
-        PreparedKind::FailLines => compact_failure_lines(&prepared.folded_lines, main_c, main_b),
+        PreparedKind::FailLines => compact_failure_lines_with_cwd(
+            &prepared.folded_lines,
+            main_c,
+            main_b,
+            prepared.cwd.as_deref(),
+        ),
     };
 
     if text.len() > main_b {
@@ -1161,5 +1257,177 @@ mod tests {
         ] {
             assert!(p_out.contains(needle), "missing {needle}:\n{p_out}");
         }
+    }
+
+    #[test]
+    fn pack_diagnostic_headers_demotes_dependency_frames_and_falls_back_when_dep_only() {
+        let mut jest = vec![
+            "  ● user › validates schema".to_string(),
+            "    TypeError: invalid field".to_string(),
+        ];
+        for i in 1..=15 {
+            jest.push(format!("      {i} | const pad_{i} = {};", "x".repeat(40)));
+        }
+        jest.push("      at parse (node_modules/zod/lib/types.js:119:22)".to_string());
+        jest.push("      at validateUser (src/user.ts:14:7)".to_string());
+        jest.push("  ● dep › only third-party frame".to_string());
+        jest.push("    Error: internal dep failure".to_string());
+        for i in 1..=15 {
+            jest.push(format!("      {i} | const dep_{i} = {};", "y".repeat(40)));
+        }
+        jest.push("      at parse (node_modules/zod/lib/index.js:42:9)".to_string());
+        jest.push("Tests: 2 failed, 2 total".to_string());
+
+        let j_out = compact_long_failure_lines(&jest, 600);
+        assert!(j_out.chars().count() <= 600, "{j_out}");
+        assert!(
+            j_out.contains("src/user.ts:14:7")
+                && !j_out.contains("node_modules/zod/lib/types.js:119:22"),
+            "mixed block must prefer user frame over node_modules:\n{j_out}"
+        );
+        assert!(
+            j_out.contains("node_modules/zod/lib/index.js:42:9"),
+            "dep-only block must retain its dependency frame as fallback:\n{j_out}"
+        );
+
+        let mut pytest = vec!["___ test_user_validation ___".to_string()];
+        for i in 1..=15 {
+            pytest.push(format!("    step_a_{i}('{}')", "x".repeat(40)));
+        }
+        pytest.push("tests/test_user.py:18:".to_string());
+        pytest.push("_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _".to_string());
+        pytest.push("E       ValidationError: bad age".to_string());
+        pytest.push(
+            ".venv/lib/python3.12/site-packages/pydantic/main.py:214: ValidationError".to_string(),
+        );
+        pytest.push("___ test_dep_only ___".to_string());
+        for i in 1..=15 {
+            pytest.push(format!("    step_b_{i}('{}')", "y".repeat(40)));
+        }
+        pytest.push("E       RuntimeError: internal".to_string());
+        pytest.push(
+            ".venv/lib/python3.12/site-packages/pydantic/core.py:88: RuntimeError".to_string(),
+        );
+        pytest.push("2 failed in 0.12s".to_string());
+
+        let p_out = compact_long_failure_lines(&pytest, 600);
+        assert!(p_out.chars().count() <= 600, "{p_out}");
+        assert!(
+            p_out.contains("tests/test_user.py:18:") && !p_out.contains("pydantic/main.py:214"),
+            "mixed pytest block must prefer project frame over .venv:\n{p_out}"
+        );
+        assert!(
+            p_out.contains("pydantic/core.py:88"),
+            "dep-only pytest block must retain .venv fallback frame:\n{p_out}"
+        );
+    }
+
+    #[test]
+    fn pack_diagnostic_headers_preserves_assertion_diffs_within_budget() {
+        // 1. Rust panics preserve `assertion ...`, `left:`, and `right:` under compaction.
+        let mut rust_lines = vec![
+            "thread 'auth::status' panicked at src/auth.rs:10:5:".to_string(),
+            "assertion `left == right` failed: status mismatch".to_string(),
+            "  left: 200".to_string(),
+            " right: 401".to_string(),
+            "note: run with `RUST_BACKTRACE=1`".to_string(),
+        ];
+        for i in 1..=15 {
+            rust_lines.push(format!("   {i}: crate::frame_{i} {}", "x".repeat(45)));
+        }
+        rust_lines.push("thread 'math::sum' panicked at src/math.rs:22:5:".to_string());
+        rust_lines.push("assertion `left == right` failed".to_string());
+        rust_lines.push("  left: 4".to_string());
+        rust_lines.push(" right: 5".to_string());
+        for i in 1..=15 {
+            rust_lines.push(format!("   {i}: crate::other_{i} {}", "y".repeat(45)));
+        }
+        rust_lines.push("test result: FAILED. 0 passed; 2 failed; 0 ignored".to_string());
+
+        let rust_out = compact_long_failure_lines(&rust_lines, 550);
+        assert!(rust_out.chars().count() <= 550, "{rust_out}");
+        for needle in [
+            "thread 'auth::status' panicked at src/auth.rs:10:5:",
+            "  left: 200",
+            " right: 401",
+            "thread 'math::sum' panicked at src/math.rs:22:5:",
+            "  left: 4",
+            " right: 5",
+        ] {
+            assert!(rust_out.contains(needle), "missing {needle}:\n{rust_out}");
+        }
+
+        // 2. Jest/Vitest preserve `Expected:`/`Received:` and `- `/`+ ` diff lines.
+        let mut js_lines = vec![
+            "  ● math › adds".to_string(),
+            "    expect(received).toBe(expected) // Object.is equality".to_string(),
+            "    Expected: 4".to_string(),
+            "    Received: 5".to_string(),
+        ];
+        for i in 1..=15 {
+            js_lines.push(format!("      {i} | const pad_a_{i} = {};", "x".repeat(40)));
+        }
+        js_lines.push("      at Object.<anonymous> (src/math.test.ts:8:17)".to_string());
+        js_lines.push("  ● user › matches role".to_string());
+        js_lines.push("    expect(received).toEqual(expected)".to_string());
+        js_lines.push("    - Expected".to_string());
+        js_lines.push("    + Received".to_string());
+        js_lines.push("    -   \"role\": \"admin\"".to_string());
+        js_lines.push("    +   \"role\": \"guest\"".to_string());
+        for i in 1..=15 {
+            js_lines.push(format!("      {i} | const pad_b_{i} = {};", "y".repeat(40)));
+        }
+        js_lines.push("      at Object.<anonymous> (src/user.test.ts:14:22)".to_string());
+        js_lines.push("Tests: 2 failed, 2 total".to_string());
+
+        let js_out = compact_long_failure_lines(&js_lines, 700);
+        assert!(js_out.chars().count() <= 700, "{js_out}");
+        for needle in [
+            "Expected: 4",
+            "Received: 5",
+            "src/math.test.ts:8:17",
+            "-   \"role\": \"admin\"",
+            "+   \"role\": \"guest\"",
+            "src/user.test.ts:14:22",
+        ] {
+            assert!(js_out.contains(needle), "missing {needle}:\n{js_out}");
+        }
+
+        // 3. Pytest preserves extra `E assert` / `E + where` diff lines.
+        let mut py_lines = vec!["___ test_total ___".to_string()];
+        for i in 1..=15 {
+            py_lines.push(format!("    step_a_{i}('{}')", "x".repeat(40)));
+        }
+        py_lines.push("E       assert 4 == 10".to_string());
+        py_lines.push("E        +  where 4 = compute(2)".to_string());
+        py_lines.push("tests/test_calc.py:12: AssertionError".to_string());
+        py_lines.push("___ test_msg ___".to_string());
+        for i in 1..=15 {
+            py_lines.push(format!("    step_b_{i}('{}')", "y".repeat(40)));
+        }
+        py_lines.push("E       AssertionError: wrong value".to_string());
+        py_lines.push("E       assert 5 == 10".to_string());
+        py_lines.push("tests/test_calc.py:24: AssertionError".to_string());
+        py_lines.push("2 failed in 0.11s".to_string());
+
+        let py_out = compact_long_failure_lines(&py_lines, 650);
+        assert!(py_out.chars().count() <= 650, "{py_out}");
+        for needle in [
+            "E       assert 4 == 10",
+            "E        +  where 4 = compute(2)",
+            "E       AssertionError: wrong value",
+            "E       assert 5 == 10",
+        ] {
+            assert!(py_out.contains(needle), "missing {needle}:\n{py_out}");
+        }
+
+        // 4. Tight budget strictly honors both char and byte ceilings.
+        let tight = compact_failure_lines(&rust_lines, 320, 320);
+        assert!(tight.len() <= 320, "bytes={}\n{tight}", tight.len());
+        assert!(
+            tight.chars().count() <= 320,
+            "chars={}\n{tight}",
+            tight.chars().count()
+        );
     }
 }

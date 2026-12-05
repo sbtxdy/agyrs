@@ -83,7 +83,6 @@ fn detect_manifests_in_dir(
     };
     let mut hints = Vec::new();
 
-    // Detailed parsers for the four primary ecosystems.
     if let Some(raw) = read_if_present("package.json")
         && let Some(hint) = parse_package_json(&raw, &prefix)
     {

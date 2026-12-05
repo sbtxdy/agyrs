@@ -630,3 +630,180 @@ async fn shared_walk_key_skips_caching_when_exclude_filters_present() {
     );
     assert!(q3_body.contains("z_keep/keep.rs"), "q3:\n{q3}");
 }
+
+#[tokio::test]
+async fn glob_supports_count_and_summary_output_modes_with_filters_and_budget() {
+    let ws = TempWorkspace::new("glob-count-summary");
+    ws.write_file("README.md", "# root\n");
+    ws.write_file("Makefile", "all:\n");
+    ws.write_file("src/main.rs", "fn main() {}\n");
+    ws.write_file("src/lib.rs", "pub fn lib() {}\n");
+    ws.write_file("src/nested/deep.rs", "pub fn deep() {}\n");
+    ws.write_file("src/nested/Asset.TS", "export const a = 1;\n");
+    ws.write_file("docs/guide.md", "# guide\n");
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "pattern": "**/*", "outputMode": "count" },
+                { "type": "glob", "pattern": "**/*", "outputMode": "summary" },
+                { "type": "glob", "pattern": "**/*", "outputMode": "summary", "fileType": "rs", "maxDepth": 2 },
+                { "type": "glob", "pattern": "**/*", "kind": "directory", "outputMode": "count" },
+                { "type": "glob", "pattern": "**/*", "kind": "all", "outputMode": "summary" },
+                { "type": "glob", "pattern": "*.rs", "path": "src/main.rs", "outputMode": "summary" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+
+    let q1_start = out.text.find("## Query 1 ").expect("q1");
+    let q2_start = out.text.find("## Query 2 ").expect("q2");
+    let q3_start = out.text.find("## Query 3 ").expect("q3");
+    let q4_start = out.text.find("## Query 4 ").expect("q4");
+    let q5_start = out.text.find("## Query 5 ").expect("q5");
+    let q6_start = out.text.find("## Query 6 ").expect("q6");
+    let q1 = &out.text[q1_start..q2_start];
+    let q2 = &out.text[q2_start..q3_start];
+    let q3 = &out.text[q3_start..q4_start];
+    let q4 = &out.text[q4_start..q5_start];
+    let q5 = &out.text[q5_start..q6_start];
+    let q6 = &out.text[q6_start..];
+
+    assert!(
+        q1.contains("Total: 7 files across 4 directories")
+            && q1.contains("./: 2")
+            && q1.contains("src/: 2")
+            && q1.contains("src/nested/: 2")
+            && q1.contains("docs/: 1"),
+        "glob count:\n{q1}"
+    );
+    assert!(
+        q2.contains("Total: 7 files across 4 directories")
+            && q2.contains("Top dirs:")
+            && q2.contains("Extensions:")
+            && q2.contains(".rs (3)")
+            && q2.contains(".md (2)")
+            && q2.contains(".ts (1)")
+            && q2.contains("(no ext) (1)"),
+        "glob summary:\n{q2}"
+    );
+    assert!(
+        q3.contains("Total: 2 files across 1 directory")
+            && q3.contains("Top dirs: src/ (2)")
+            && q3.contains("Extensions: .rs (2)"),
+        "filtered glob summary:\n{q3}"
+    );
+    assert!(
+        q4.contains("Total: 3 directories") && q4.contains("./: 2") && q4.contains("src/: 1"),
+        "glob kind=directory count:\n{q4}"
+    );
+    assert!(
+        q5.contains("Total: 10 entries (7 files, 3 directories)")
+            && q5.contains("Extensions:")
+            && q5.contains(".rs (3)"),
+        "glob kind=all summary:\n{q5}"
+    );
+    assert!(
+        q6.contains("Total: 1 file across 1 directory")
+            && q6.contains("Top dirs: src/ (1)")
+            && q6.contains("Extensions: .rs (1)"),
+        "single-file glob summary:\n{q6}"
+    );
+
+    // Budget enforcement on count/summary output.
+    let tight = run_batch_search(
+        json!({
+            "maxChars": 200,
+            "queries": [
+                { "type": "glob", "pattern": "**/*", "outputMode": " Count " }
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::with_inline_max_bytes(220),
+        analyzer,
+    )
+    .await;
+    assert!(!tight.is_error, "{}", tight.text);
+    assert!(tight.text.chars().count() <= 200, "{}", tight.text);
+    assert!(tight.text.len() <= 220, "{}", tight.text);
+}
+
+#[tokio::test]
+async fn git_and_glob_reject_inapplicable_content_search_parameters() {
+    let ws = TempWorkspace::new("inapplicable-params");
+    ws.write_file("a.rs", "fn a() {}\n");
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "git", "pattern": "status", "glob": "*.rs" },
+                { "type": "git", "pattern": "status", "caseSensitive": false },
+                { "type": "git", "pattern": "status", "sortBy": "mtime", "contextLines": 2 },
+                { "type": "git", "pattern": "status", "enclosing": true, "excludeComments": true },
+                { "type": "glob", "pattern": "**/*.rs", "enclosing": true },
+                { "type": "glob", "pattern": "**/*.rs", "excludeComments": true, "contextLines": 1 },
+                { "type": "glob", "pattern": "**/*.rs", "multiline": true, "wordBoundary": true }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        out.is_error,
+        "all invalid queries should fail:\n{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("Parameter(s) not supported for type: \"git\" queries: glob"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("Parameter(s) not supported for type: \"git\" queries: caseSensitive"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("Parameter(s) not supported for type: \"git\" queries: sortBy, contextLines"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(
+            "Parameter(s) not supported for type: \"git\" queries: enclosing, excludeComments"
+        ),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("Parameter(s) not supported for type: \"glob\" queries: enclosing"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(
+            "Parameter(s) not supported for type: \"glob\" queries: excludeComments, contextLines"
+        ),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(
+            "Parameter(s) not supported for type: \"glob\" queries: multiline, wordBoundary"
+        ),
+        "{}",
+        out.text
+    );
+}

@@ -31,7 +31,7 @@ impl Entry<'_> {
 
 #[derive(Clone, Copy)]
 enum LocKind {
-    SliceMid { line: usize },
+    SliceMid { line: usize, total_lines: usize },
     SliceOmitted { line: usize },
     ErrorOmitted,
     ErrorMid,
@@ -71,12 +71,12 @@ fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
     let rem = loc.remaining_after;
     let plural = if rem == 1 { "" } else { "s" };
     match loc.kind {
-        LocKind::SliceMid { line } => {
+        LocKind::SliceMid { line, total_lines } => {
             let last = line.saturating_sub(1);
             if rem == 0 {
                 vec![
                     format!(
-                        "{prefix}[{} truncated at L{last}; continue from startLine={line}]",
+                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from startLine={line}]",
                         loc.path
                     ),
                     format!(
@@ -87,11 +87,11 @@ fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
             } else {
                 vec![
                     format!(
-                        "{prefix}[{} truncated at L{last}; continue from startLine={line}; {rem} more slice{plural} omitted]",
+                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from startLine={line}; {rem} more slice{plural} omitted]",
                         loc.path
                     ),
                     format!(
-                        "{prefix}[{} truncated at L{last}; continue from startLine={line}; +{rem} more]",
+                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from startLine={line}; +{rem} more]",
                         loc.path
                     ),
                     format!(
@@ -451,7 +451,10 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                     let kind = if index == 0 {
                         LocKind::SliceOmitted { line: number }
                     } else {
-                        LocKind::SliceMid { line: number }
+                        LocKind::SliceMid {
+                            line: number,
+                            total_lines: file.lines,
+                        }
                     };
                     let loc = Location { kind, ..base_loc };
                     if (index == 0 && w.clipped_first) || !writer.append(&line, loc, false) {
@@ -463,7 +466,10 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                     let kind = if w.rows.is_empty() {
                         LocKind::SliceOmitted { line: next }
                     } else {
-                        LocKind::SliceMid { line: next }
+                        LocKind::SliceMid {
+                            line: next,
+                            total_lines: file.lines,
+                        }
                     };
                     return writer.truncate(Location { kind, ..base_loc });
                 }

@@ -921,3 +921,206 @@ async fn exclusive_latest_target_returns_actionable_baseline_hint() {
     checkpoint(root, json!({"action": "rollback", "target": "t000"})).await;
     assert_eq!(fs::read_to_string(&file).expect("after t000"), "v0\n");
 }
+
+#[tokio::test]
+async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
+    let dir = TestDir::new("checkpoint-floor-eviction");
+    let ws = dir.path().join("workspace");
+    let other_ws = dir.path().join("other_ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    fs::create_dir_all(&other_ws).expect("mkdir other_ws");
+    let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let (_, canon_other) = crate::commit::fs_ops::anchor_workspace_boundary(&other_ws);
+
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 10_000).expect("open");
+    let record_create = |session: &mut Session, name: &str, bytes: Vec<u8>| -> u64 {
+        let path = canon_ws.join(name);
+        fs::write(&path, &bytes).expect("seed file");
+        let mut plan = PlannedWrite::new(crate::types::PlanKind::Write, path, name.to_string());
+        plan.existed = false;
+        plan.new_bytes = bytes;
+        session
+            .record(&canon_ws, &[plan], &[], &[])
+            .expect("record tx")
+    };
+
+    let t1 = record_create(&mut session, "f1.txt", vec![b'a'; 4_000]);
+    let t2 = record_create(&mut session, "f2.txt", vec![b'b'; 4_000]);
+    let t3 = record_create(&mut session, "f3.txt", vec![b'c'; 4_000]);
+    let t4 = record_create(&mut session, "f4.txt", "line-4\n".repeat(930).into_bytes());
+    assert_eq!((t1, t2, t3, t4), (1, 2, 3, 4));
+    assert_eq!(session.floor, 3);
+    assert_eq!(session.records.len(), 1);
+    assert_eq!(session.records[0].id, 4);
+
+    // 1. Numeric IDs below floor report expiry instead of "Unknown transaction".
+    for expired in ["t000", "t001", "t002"] {
+        assert_eq!(
+            session
+                .resolve(&canon_ws, expired)
+                .expect_err("expected expired"),
+            "Checkpoint has expired",
+            "target={expired}"
+        );
+    }
+
+    // 2. Unknown future IDs and unrelated workspaces still report unknown transaction.
+    assert!(
+        session
+            .resolve(&canon_ws, "t099")
+            .expect_err("unknown future tx")
+            .contains("Unknown transaction t099")
+    );
+    assert!(
+        session
+            .resolve(&canon_other, "t003")
+            .expect_err("unrelated workspace")
+            .contains("Unknown transaction t003")
+    );
+
+    // 3. Floor baseline resolves, appears in list, and is suggested by previous_baseline_hint.
+    assert_eq!(session.resolve(&canon_ws, "t003").expect("floor valid"), 3);
+    let listed = session.list(&canon_ws);
+    assert!(
+        !listed.contains("t000")
+            && listed.contains("t003")
+            && listed.contains("post-eviction baseline")
+            && listed.contains("t004")
+            && listed.contains("f4.txt"),
+        "{listed}"
+    );
+
+    let hint_plain = session
+        .previous_baseline_hint(&canon_ws, 4)
+        .expect("hint for earliest surviving tx");
+    assert!(
+        hint_plain.contains("pass target \"t003\"")
+            && !hint_plain.contains("cannot be rolled back"),
+        "{hint_plain}"
+    );
+
+    session
+        .labels
+        .insert((canon_ws.clone(), "post-evict".into()), 3);
+    let hint_labeled = session
+        .previous_baseline_hint(&canon_ws, 4)
+        .expect("hint with floor label");
+    assert!(
+        hint_labeled.contains("pass target \"t003\"") && hint_labeled.contains("\"post-evict\""),
+        "{hint_labeled}"
+    );
+
+    // 4. Executing diff on t004 shows the floor hint; diff & rollback on t003 succeed.
+    let scope = restore::RestoreScope {
+        norm_root: &norm_ws,
+        canon_root: &canon_ws,
+        allow_outside_cwd: false,
+        extra_writable_dirs: &[],
+    };
+    let diff_t4 = Request {
+        action: Action::Diff,
+        _cwd: None,
+        label: None,
+        target: Some("t004".into()),
+        paths: None,
+        dry_run: false,
+        force: false,
+    }
+    .execute(&mut session, scope, 9_800, cfg())
+    .expect("diff t004");
+    assert!(
+        diff_t4.contains("No changes since t004.") && diff_t4.contains("pass target \"t003\""),
+        "{diff_t4}"
+    );
+
+    let diff_floor = Request {
+        action: Action::Diff,
+        _cwd: None,
+        label: None,
+        target: Some("t003".into()),
+        paths: None,
+        dry_run: false,
+        force: false,
+    }
+    .execute(&mut session, scope, 9_800, cfg())
+    .expect("diff floor baseline");
+    assert!(
+        diff_floor.contains("f4.txt") && diff_floor.contains("+line-4"),
+        "{diff_floor}"
+    );
+
+    let rb_floor = Request {
+        action: Action::Rollback,
+        _cwd: None,
+        label: None,
+        target: Some("t003".into()),
+        paths: None,
+        dry_run: false,
+        force: false,
+    }
+    .execute(&mut session, scope, 9_800, cfg())
+    .expect("rollback floor baseline");
+    assert!(
+        rb_floor.contains("Restored 1 path(s)") && rb_floor.contains("f4.txt"),
+        "{rb_floor}"
+    );
+    assert!(!canon_ws.join("f4.txt").exists());
+    assert!(
+        canon_ws.join("f1.txt").exists()
+            && canon_ws.join("f2.txt").exists()
+            && canon_ws.join("f3.txt").exists()
+    );
+}
+
+#[test]
+fn checkpoint_list_empty_workspace_hints_other_recorded_roots() {
+    let dir = TestDir::new("checkpoint-list-cross-ws");
+    let root_a = dir.path().join("repo_a");
+    let root_b = dir.path().join("repo_b");
+    let sub_a = root_a.join("subdir");
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
+
+    let empty = session.list(&sub_a);
+    assert!(!empty.contains("Note:"), "{empty}");
+
+    session.records.push_back(Record {
+        id: 1,
+        root: root_b.clone(),
+        time_ms: 100,
+        changes: Vec::new(),
+        disk_bytes: 0,
+    });
+    session.records.push_back(Record {
+        id: 2,
+        root: root_b.clone(),
+        time_ms: 200,
+        changes: Vec::new(),
+        disk_bytes: 0,
+    });
+    session.labels.insert((root_a.clone(), "start".into()), 0);
+
+    let sub_listed = session.list(&sub_a);
+    let posix_a = to_posix_path(&root_a.to_string_lossy());
+    let posix_b = to_posix_path(&root_b.to_string_lossy());
+    assert!(!posix_a.contains('\\') && !posix_b.contains('\\'));
+    assert!(
+        sub_listed.contains("Note:") && sub_listed.contains(&format!("{posix_a}, {posix_b}")),
+        "{sub_listed}"
+    );
+    assert_eq!(
+        sub_listed.matches(&posix_b).count(),
+        1,
+        "duplicate roots must be deduplicated: {sub_listed}"
+    );
+
+    let a_listed = session.list(&root_a);
+    assert!(
+        !a_listed.contains("Note:"),
+        "workspace with labels should not emit cross-workspace note: {a_listed}"
+    );
+    let b_listed = session.list(&root_b);
+    assert!(
+        !b_listed.contains("Note:"),
+        "workspace with records should not emit cross-workspace note: {b_listed}"
+    );
+}

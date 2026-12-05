@@ -89,8 +89,9 @@ impl Window {
 fn ambiguous_symbol(name: &str, flat: &[FlatSymbol], byte_cap: usize) -> String {
     let matches = flat.iter().filter(|s| s.is_match);
     let count = matches.clone().count();
-    let mut message =
-        format!("ambiguous symbol '{name}' ({count} matches); choose startLine/endLine:");
+    let mut message = format!(
+        "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name) or choose startLine/endLine:"
+    );
     for s in matches {
         if message.len() >= byte_cap {
             break;
