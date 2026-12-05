@@ -85,14 +85,10 @@ fn payload_is_subagent(payload: &Map<String, Value>) -> bool {
             return true;
         }
     }
-    if payload
+    payload
         .get("event")
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("SubagentStart"))
-    {
-        return true;
-    }
-    false
 }
 
 fn resolve_snapshot_options(

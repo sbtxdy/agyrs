@@ -11,7 +11,7 @@
 [![GitHub Stars](https://img.shields.io/github/stars/sbtxdy/agyrs?style=flat-square&color=FACC15&labelColor=0F172A)](https://github.com/sbtxdy/agyrs/stargazers)
 [![Rust](https://img.shields.io/badge/Rust-1.96%2B%20(Edition%202024)-F97316?style=flat-square&logo=rust&logoColor=white&labelColor=0F172A)](Cargo.toml)
 [![零运行期依赖](https://img.shields.io/badge/runtime%20deps-0-38BDF8?style=flat-square&labelColor=0F172A)](#双引擎混合架构)
-[![支持平台](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-64748B?style=flat-square&labelColor=0F172A)](#快速开始)
+[![支持平台](https://img.shields.io/badge/platform-Windows-64748B?style=flat-square&labelColor=0F172A)](#快速开始)
 [![MIT 协议](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
 
 [English](README.md) · **简体中文** · [快速开始](#快速开始) · [实测对比](#实测对比) · [双引擎架构](#双引擎混合架构) · [工具一览](#工具能力一览) · [常见问题](#常见问题) · [更新日志](CHANGELOG.md)
@@ -133,7 +133,7 @@ node scripts/verify-install.mjs --check-source
 
 完整参数、边界与内联 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
-### 代码引擎（Windows `mcpServers.agyrs` / Unix `mcpServers.code`）
+### 代码引擎（`mcpServers.agyrs`）
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |

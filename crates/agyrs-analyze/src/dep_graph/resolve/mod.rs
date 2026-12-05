@@ -107,7 +107,6 @@ impl ImportResolver {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn build_known_files_lower(known_files: &HashSet<String>) -> HashMap<String, String> {
     let mut out = HashMap::with_capacity(known_files.len());
     for rel in known_files {
@@ -115,11 +114,6 @@ fn build_known_files_lower(known_files: &HashSet<String>) -> HashMap<String, Str
             .or_insert_with(|| rel.clone());
     }
     out
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn build_known_files_lower(_known_files: &HashSet<String>) -> HashMap<String, String> {
-    HashMap::new()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

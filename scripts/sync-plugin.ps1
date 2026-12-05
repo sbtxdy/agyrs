@@ -824,6 +824,10 @@ function Get-PreservedMcpUpgradeHints {
         } elseif (([string]$previewBytes).Trim() -eq "4096") {
             $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096 (default is now 9216)"
         }
+        $scrubRaw = Get-ConfigField $existingEnv AGYRS_SHELL_SCRUB_ENV
+        if ($null -eq $scrubRaw -or [string]::IsNullOrWhiteSpace([string]$scrubRaw)) {
+            $hints += "missing AGYRS_SHELL_SCRUB_ENV=1"
+        }
     }
     return $hints
 }

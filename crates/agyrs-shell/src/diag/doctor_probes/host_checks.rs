@@ -113,7 +113,7 @@ fn check_windows_host() -> WindowsHostChecks {
     }
 }
 
-fn is_unix_tools_bin_dir(raw: &str) -> bool {
+fn is_unix_tools_bin_dir(raw: &str, dir: &Path, has_tool: &impl Fn(&Path, &str) -> bool) -> bool {
     let norm = raw
         .trim()
         .trim_matches('"')
@@ -125,26 +125,42 @@ fn is_unix_tools_bin_dir(raw: &str) -> bool {
         || norm.ends_with("/msys32/usr/bin")
         || norm.ends_with("/cygwin64/bin")
         || norm.ends_with("/cygwin/bin")
+        || (norm.ends_with("/usr/bin") && has_tool(dir, "cygpath.exe"))
 }
 
 pub(crate) fn detect_path_shadowing_warnings(
     host_path: &str,
-    native_tools: &BTreeMap<String, String>,
     has_tool: impl Fn(&Path, &str) -> bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_system32 = false;
     for entry in host_path.split(';') {
         let trimmed = entry.trim().trim_matches('"');
-        if trimmed.is_empty() || !is_unix_tools_bin_dir(trimmed) {
+        if trimmed.is_empty() {
             continue;
         }
-        let key = trimmed.replace('\\', "/").to_ascii_lowercase();
-        if !seen.insert(key) {
+        if is_system32_path(trimmed) {
+            seen_system32 = true;
             continue;
         }
         let dir = Path::new(trimmed);
-        let shadowed: Vec<&str> = SHADOWED_WINDOWS_TOOLS
+        if !is_unix_tools_bin_dir(trimmed, dir, &has_tool) {
+            continue;
+        }
+        let key = trimmed
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let candidates: &[&str] = if seen_system32 {
+            &["link.exe"]
+        } else {
+            &SHADOWED_WINDOWS_TOOLS
+        };
+        let shadowed: Vec<&str> = candidates
             .iter()
             .copied()
             .filter(|exe| has_tool(dir, exe))
@@ -153,15 +169,6 @@ pub(crate) fn detect_path_shadowing_warnings(
             warnings.push(format!(
                 "Host Windows PATH contains Unix tools directory '{trimmed}' shadowing {} (breaks MSVC link.exe or Windows find/sort in pwsh/cmd); keep Git\\cmd on Windows PATH instead of usr\\bin.",
                 shadowed.join(", ")
-            ));
-        }
-    }
-    for name in ["find", "sort"] {
-        if let Some(resolved) = native_tools.get(name)
-            && is_system32_path(resolved)
-        {
-            warnings.push(format!(
-                "In Git Bash, '{name}' resolves to Windows System32 ({resolved}) instead of GNU {name}; check PATH ordering."
             ));
         }
     }
@@ -230,11 +237,9 @@ pub(crate) async fn finalize_post_probe_checks(
             );
         }
     }
-    warnings.extend(detect_path_shadowing_warnings(
-        host_path,
-        native_tools,
-        |dir, exe| dir.join(exe).is_file(),
-    ));
+    warnings.extend(detect_path_shadowing_warnings(host_path, |dir, exe| {
+        dir.join(exe).is_file()
+    }));
 
     Ok(PostProbeChecks {
         available_tools,

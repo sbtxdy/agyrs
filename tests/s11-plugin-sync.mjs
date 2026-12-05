@@ -890,8 +890,9 @@ export async function s11PluginPackagingAndSync({
             staleNoticeOut.includes("--ipc") &&
             staleNoticeOut.includes("4096") &&
             staleNoticeOut.includes("9216") &&
+            staleNoticeOut.includes("AGYRS_SHELL_SCRUB_ENV=1") &&
             staleNoticeOut.includes("-ForceTemplates"),
-          `Expected non-destructive upgrade NOTICE for missing --ipc and 4096 preview bytes, got:\n${staleNoticeOut}`,
+          `Expected non-destructive upgrade NOTICE for missing --ipc, 4096 preview bytes, and missing AGYRS_SHELL_SCRUB_ENV, got:\n${staleNoticeOut}`,
         );
 
         // AGYRS_HOT_RELOAD=0 opt-out keeps args free of --hot-reload across syncs.
@@ -976,6 +977,12 @@ export async function s11PluginPackagingAndSync({
         const unscrubbedMcp = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
         assert.equal(unscrubbedMcp.env.AGYRS_SHELL_SCRUB_ENV, "0");
         assert.equal(unscrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, undefined);
+        const optOutResyncOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(
+          optOutResyncOut.includes("AGYRS_SHELL_SCRUB_ENV"),
+          false,
+          `Explicit AGYRS_SHELL_SCRUB_ENV=0 opt-out must not trigger upgrade NOTICE, got:\n${optOutResyncOut}`,
+        );
 
         let preserveWithoutScrubErr = null;
         try {

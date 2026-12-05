@@ -30,7 +30,7 @@ fn compacts_healthy_doctor_and_preserves_anomalies_and_failures() {
     let healthy = json!({
         "ok": true,
         "probe_exit_code": 0,
-        "server": { "pid": 100, "started_at": "2026-01-01T00:00:00.000Z", "entry": "agyrs-shell.exe", "package_version": "0.1.0" },
+        "server": { "pid": 100, "started_at": "2026-01-01T00:00:00.000Z", "entry": "agyrs.exe", "package_version": "0.1.0" },
         "windows": { "job_object": { "ok": true }, "long_paths_enabled": true },
         "candidates": [
             { "label": "C:\\Program Files\\Git\\usr\\bin\\bash.exe", "resolved": "C:\\Program Files\\Git\\usr\\bin\\bash.exe", "incomplete": false },
@@ -98,16 +98,18 @@ fn compacts_healthy_doctor_and_preserves_anomalies_and_failures() {
     assert!(aobj.contains_key("audit_directory"));
     assert_eq!(aobj["scrubbed_credentials"], json!(["OPENAI_API_KEY"]));
 
-    // Disabled LongPathsEnabled must also preserve `windows` in compact mode.
-    let long_path_disabled = json!({
-        "ok": true,
-        "server": { "pid": 100 },
-        "windows": { "job_object": { "ok": true }, "long_paths_enabled": false },
-        "available_tools": ["git"],
-        "warnings": ["Windows LongPathsEnabled registry policy is not enabled"]
-    });
-    let lp_compacted = compact_doctor_value(long_path_disabled);
-    assert_eq!(lp_compacted["windows"]["long_paths_enabled"], json!(false));
+    // Disabled or unconfigured LongPathsEnabled must preserve `windows` in compact mode.
+    for lp_val in [json!(false), json!(null)] {
+        let long_path_anomalous = json!({
+            "ok": true,
+            "server": { "pid": 100 },
+            "windows": { "job_object": { "ok": true }, "long_paths_enabled": lp_val },
+            "available_tools": ["git"],
+            "warnings": ["Windows LongPathsEnabled registry policy is not enabled"]
+        });
+        let lp_compacted = compact_doctor_value(long_path_anomalous);
+        assert_eq!(lp_compacted["windows"]["long_paths_enabled"], lp_val);
+    }
 
     // Failed reports keep full details intact.
     let failed = json!({
@@ -308,43 +310,43 @@ async fn diagnose_host_degrades_gracefully_without_git_bash() {
 }
 
 #[test]
-fn detects_git_bash_and_system32_path_shadowing() {
+fn detects_host_path_unix_tools_shadowing_with_order_and_dedup() {
     use super::super::doctor_probes::detect_path_shadowing_warnings;
 
     let clean_path = r"C:\Windows\System32;C:\Program Files\Git\cmd;C:\Users\dev\.cargo\bin";
-    let clean_tools = BTreeMap::from([
-        ("find".to_string(), "/usr/bin/find".to_string()),
-        ("sort".to_string(), "/usr/bin/sort".to_string()),
-    ]);
     assert!(
-        detect_path_shadowing_warnings(clean_path, &clean_tools, |_, _| true).is_empty(),
-        "clean Git\\cmd PATH + GNU find/sort must produce zero warnings"
+        detect_path_shadowing_warnings(clean_path, |_, _| true).is_empty(),
+        "clean Git\\cmd PATH must produce zero warnings"
     );
 
-    let shadowed_path =
-        r"C:\Program Files\Git\usr\bin;C:\Windows\System32;C:\Program Files\Git\usr\bin";
-    let shadowed_tools = BTreeMap::from([
-        (
-            "find".to_string(),
-            r"C:\Windows\System32\find.exe".to_string(),
-        ),
-        ("sort".to_string(), "/usr/bin/sort".to_string()),
-    ]);
-    let warnings = detect_path_shadowing_warnings(shadowed_path, &shadowed_tools, |_, exe| {
+    // Git\usr\bin before System32 (with trailing-slash duplicate) emits one warning covering link/find/sort.
+    let shadowed_before =
+        r"C:\Program Files\Git\usr\bin;C:\Program Files\Git\usr\bin\;C:\Windows\System32";
+    let warnings_before = detect_path_shadowing_warnings(shadowed_before, |_, exe| {
         matches!(exe, "link.exe" | "find.exe" | "sort.exe")
     });
-    assert_eq!(warnings.len(), 2, "warnings={warnings:?}");
+    assert_eq!(warnings_before.len(), 1, "warnings={warnings_before:?}");
     assert!(
-        warnings[0].contains("Git\\usr\\bin")
-            && warnings[0].contains("link.exe")
-            && warnings[0].contains("find.exe")
-            && warnings[0].contains("sort.exe"),
-        "unexpected host PATH warning: {}",
-        warnings[0]
+        warnings_before[0].contains("Git\\usr\\bin")
+            && warnings_before[0].contains("link.exe")
+            && warnings_before[0].contains("find.exe")
+            && warnings_before[0].contains("sort.exe"),
+        "unexpected pre-System32 warning: {}",
+        warnings_before[0]
     );
+
+    // Scoop Git usr\bin AFTER System32 detects via cygpath.exe and only warns on link.exe (not find/sort).
+    let scoop_after = r"C:\Windows\System32;C:\Users\dev\scoop\apps\git\current\usr\bin";
+    let warnings_after = detect_path_shadowing_warnings(scoop_after, |_, exe| {
+        matches!(exe, "cygpath.exe" | "link.exe" | "find.exe" | "sort.exe")
+    });
+    assert_eq!(warnings_after.len(), 1, "warnings={warnings_after:?}");
     assert!(
-        warnings[1].contains("'find'") && warnings[1].contains("System32"),
-        "unexpected Bash find warning: {}",
-        warnings[1]
+        warnings_after[0].contains("scoop\\apps\\git\\current\\usr\\bin")
+            && warnings_after[0].contains("link.exe")
+            && !warnings_after[0].contains("find.exe")
+            && !warnings_after[0].contains("sort.exe"),
+        "unexpected post-System32 Scoop warning: {}",
+        warnings_after[0]
     );
 }

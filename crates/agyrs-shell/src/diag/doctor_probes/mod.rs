@@ -4,9 +4,11 @@
 mod host_checks;
 mod parse;
 
+#[cfg(test)]
+pub(super) use host_checks::detect_path_shadowing_warnings;
 pub(super) use host_checks::{
-    PostProbeChecks, check_post_probe_cwd_error, detect_path_shadowing_warnings,
-    finalize_post_probe_checks, run_independent_host_checks,
+    PostProbeChecks, check_post_probe_cwd_error, finalize_post_probe_checks,
+    run_independent_host_checks,
 };
 
 use super::doctor::{

@@ -129,7 +129,6 @@ pub struct JobObjectCheck {
 pub struct WindowsHostChecks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_object: Option<JobObjectCheck>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub long_paths_enabled: Option<bool>,
 }
 

@@ -11,7 +11,7 @@
 [![GitHub Stars](https://img.shields.io/github/stars/sbtxdy/agyrs?style=flat-square&color=FACC15&labelColor=0F172A)](https://github.com/sbtxdy/agyrs/stargazers)
 [![Rust](https://img.shields.io/badge/Rust-1.96%2B%20(Edition%202024)-F97316?style=flat-square&logo=rust&logoColor=white&labelColor=0F172A)](Cargo.toml)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-38BDF8?style=flat-square&labelColor=0F172A)](#dual-engine-hybrid-architecture)
-[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-64748B?style=flat-square&labelColor=0F172A)](#quick-start)
+[![Platform](https://img.shields.io/badge/platform-Windows-64748B?style=flat-square&labelColor=0F172A)](#quick-start)
 [![MIT License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square&labelColor=0F172A)](LICENSE)
 
 **English** · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Architecture](#dual-engine-hybrid-architecture) · [Tool Reference](#tool-reference) · [FAQ](#faq) · [Changelog](CHANGELOG.md)
@@ -133,7 +133,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 
 Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL] --pretty` and irreducibly constrained in [`specs/NON_GOALS.md`](specs/NON_GOALS.md).
 
-### Code Engine (`mcpServers.agyrs` on Windows / `mcpServers.code` on Unix)
+### Code Engine (`mcpServers.agyrs`)
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
