@@ -2,7 +2,6 @@
 //! native Windows Job Object creation, and post-probe working directory validation.
 
 use super::available_tool_names;
-use super::parse::is_system32_path;
 use crate::audit::{AuditDirCheck, audit_dir, check_audit_directory_writable};
 use crate::diag::doctor::{DoctorReport, JobObjectCheck, WindowsHostChecks};
 use crate::diag::system_checks::host_error_hint;
@@ -113,13 +112,15 @@ fn check_windows_host() -> WindowsHostChecks {
     }
 }
 
-fn is_unix_tools_bin_dir(raw: &str, dir: &Path, has_tool: &impl Fn(&Path, &str) -> bool) -> bool {
-    let norm = raw
-        .trim()
+fn normalize_path_dir(raw: &str) -> String {
+    raw.trim()
         .trim_matches('"')
         .replace('\\', "/")
         .trim_end_matches('/')
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+fn is_unix_tools_bin_dir(norm: &str, dir: &Path, has_tool: &impl Fn(&Path, &str) -> bool) -> bool {
     norm.ends_with("/git/usr/bin")
         || norm.ends_with("/msys64/usr/bin")
         || norm.ends_with("/msys32/usr/bin")
@@ -140,19 +141,16 @@ pub(crate) fn detect_path_shadowing_warnings(
         if trimmed.is_empty() {
             continue;
         }
-        if is_system32_path(trimmed) {
+        let norm = normalize_path_dir(trimmed);
+        if norm.ends_with("/system32") {
             seen_system32 = true;
             continue;
         }
         let dir = Path::new(trimmed);
-        if !is_unix_tools_bin_dir(trimmed, dir, &has_tool) {
+        if !is_unix_tools_bin_dir(&norm, dir, &has_tool) {
             continue;
         }
-        let key = trimmed
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
-        if !seen.insert(key) {
+        if !seen.insert(norm) {
             continue;
         }
         let candidates: &[&str] = if seen_system32 {
