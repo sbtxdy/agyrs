@@ -89,29 +89,20 @@ impl ProcessHandle {
     }
 
     pub fn is_kill_pending(&self) -> bool {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock();
         st.lifecycle != LifecycleState::Settled && st.kill_pending && !st.kill_failed
     }
 
     pub fn kill_failed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .kill_failed
+        self.state.lock().kill_failed
     }
 
     pub fn killed_by(&self) -> Option<KillReason> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .killed_by
+        self.state.lock().killed_by
     }
 
     pub fn stop_method(&self) -> Option<&'static str> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stop_method
+        self.state.lock().stop_method
     }
 
     pub fn subscribe_kill_failure(&self) -> watch::Receiver<u64> {
@@ -121,7 +112,7 @@ impl ProcessHandle {
     /// Synchronously prepare a stop attempt before spawning [`Self::stop`], clearing any prior
     /// `kill_failed` flag so callers waiting on this attempt cannot observe a stale failure.
     pub fn prepare_stop(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock();
         if st.lifecycle != LifecycleState::Settled {
             st.kill_queued += 1;
             st.kill_pending = true;
@@ -133,7 +124,7 @@ impl ProcessHandle {
     #[cfg(test)]
     pub fn simulate_kill_failure_for_test(&self) {
         let attempt = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             if st.lifecycle == LifecycleState::Settled {
                 return;
             }
@@ -146,7 +137,7 @@ impl ProcessHandle {
 
     fn record_kill_failure(&self, my_attempt: u64) {
         let attempt = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             if st.lifecycle == LifecycleState::Settled || st.kill_queued > my_attempt {
                 return;
             }
@@ -169,7 +160,7 @@ impl ProcessHandle {
 
         let clamped_grace = grace_ms.min(MAX_GRACEFUL_MS);
         let (was_direct_exited, was_settled, prior_killed_by, prior_method, my_attempt) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             let exited = st.direct_exited;
             let settled = st.lifecycle == LifecycleState::Settled;
             let prior_killed = st.killed_by;
@@ -282,14 +273,14 @@ impl ProcessHandle {
         match raw_outcome {
             RawTreeStop::Stopped(method) => {
                 if !was_direct_exited {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock();
                     if st.lifecycle != LifecycleState::Settled {
                         st.killed_by = Some(reason);
                         st.stop_method = method;
                         st.kill_failed = false;
                     }
                 } else {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock();
                     st.stop_method = method;
                 }
 
@@ -320,7 +311,7 @@ impl ProcessHandle {
             }
             RawTreeStop::AlreadyEmpty => {
                 {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = self.state.lock();
                     if st.kill_queued <= my_attempt {
                         st.kill_pending = false;
                         if st.lifecycle == LifecycleState::Killing {

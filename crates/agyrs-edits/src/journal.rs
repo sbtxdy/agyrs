@@ -10,13 +10,13 @@ use crate::types::PlannedWrite;
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path};
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -25,9 +25,7 @@ fn with_session<T>(
     root: Option<&Path>,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = SESSION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = SESSION.lock();
     if guard.is_none() {
         *guard = Some(
             Session::open(root.ok_or("Checkpoint session is closed")?)
@@ -43,16 +41,11 @@ fn with_session<T>(
 
 /// Call after draining resident requests, before process::exit bypasses Rust destructors.
 pub fn close_checkpoint_session() {
-    SESSION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    SESSION.lock().take();
 }
 
 pub fn has_active_checkpoints() -> bool {
-    let guard = SESSION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = SESSION.lock();
     guard
         .as_ref()
         .is_some_and(|session| !session.records.is_empty() || !session.labels.is_empty())
@@ -379,9 +372,7 @@ impl Drop for Recorded {
         if self.pending
             && let Some(id) = self.id
         {
-            let mut guard = SESSION
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = SESSION.lock();
             if let Some(s) = guard.as_mut() {
                 s.pending.remove(&id);
             }

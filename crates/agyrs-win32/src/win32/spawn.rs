@@ -6,10 +6,11 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use parking_lot::Mutex;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::ptr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, GENERIC_READ, HANDLE,
@@ -232,7 +233,7 @@ fn hash_env_pairs(env: &[(String, String)]) -> u64 {
 fn build_environment_block_cached(env: &[(String, String)]) -> io::Result<Arc<Vec<u16>>> {
     let hash = hash_env_pairs(env);
     {
-        let mut cache = ENV_BLOCK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = ENV_BLOCK_CACHE.lock();
         if let Some(pos) = cache
             .iter()
             .position(|entry| entry.hash == hash && entry.input.as_slice() == env)
@@ -245,7 +246,7 @@ fn build_environment_block_cached(env: &[(String, String)]) -> io::Result<Arc<Ve
         }
     }
     let block = Arc::new(build_environment_block(env)?);
-    let mut cache = ENV_BLOCK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = ENV_BLOCK_CACHE.lock();
     if !cache
         .iter()
         .any(|entry| entry.hash == hash && entry.input.as_slice() == env)
@@ -516,7 +517,7 @@ fn spawn_process_inner(
     // Hold SPAWN_INHERIT_LOCK while child stdio handles are inheritable through CreateProcessW
     // and drop all child-side handles before unlocking so concurrent spawns never leak pipes.
     let (process_handle, thread_handle, pid) = {
-        let _lock = SPAWN_INHERIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = SPAWN_INHERIT_LOCK.lock();
         let child_stdout = child_stdout;
 
         let child_stdin = match child_stdin_pipe.take() {

@@ -23,11 +23,12 @@ use crate::parse::types::{
 };
 use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -82,10 +83,7 @@ impl BatchWalkCache {
         budget: &QueryBudget,
     ) -> Arc<OnceLock<WalkResult>> {
         let cell = {
-            let mut guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.entries.lock();
             Arc::clone(guard.entry(key.clone()).or_default())
         };
         Self::init_walk_cell(&cell, &key, max_files, budget);
@@ -93,10 +91,7 @@ impl BatchWalkCache {
     }
 
     pub(crate) fn pre_register(&self, key: SharedWalkKey) {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.entries.lock();
         guard.entry(key).or_default();
     }
 
@@ -107,10 +102,7 @@ impl BatchWalkCache {
         budget: &QueryBudget,
     ) -> Option<Arc<OnceLock<WalkResult>>> {
         let cell = {
-            let guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self.entries.lock();
             guard.get(key).cloned()
         }?;
         Self::init_walk_cell(&cell, key, max_files, budget);

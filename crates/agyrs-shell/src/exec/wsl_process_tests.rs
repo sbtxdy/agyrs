@@ -97,7 +97,7 @@ struct MockGuard {
 #[cfg(windows)]
 impl MockGuard {
     fn stderr_text(&self) -> String {
-        let bytes = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = self.stderr.lock();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 }
@@ -130,7 +130,7 @@ fn spawn_monitored_mock_guard(
                     if n == 0 {
                         break;
                     }
-                    let mut buf = stderr_capture.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut buf = stderr_capture.lock();
                     if buf.len() < 4096 {
                         let keep = n.min(4096 - buf.len());
                         buf.extend_from_slice(&sink[..keep]);

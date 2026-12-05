@@ -9,11 +9,12 @@ use super::{
 use crate::protocol::{CodeTools, IpcDispatchRejection, McpServer, ToolCallOverrides};
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -211,10 +212,7 @@ pub(crate) struct SessionRootsSync {
 
 impl SessionRootsSync {
     pub(crate) fn sync_session_roots(&self, roots: &[PathBuf]) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.state.lock();
         if st.closed || st.extra_roots.as_slice() == roots {
             return;
         }
@@ -227,10 +225,7 @@ impl SessionRootsSync {
         active_roots: &[PathBuf],
         tracked_roots: &[PathBuf],
     ) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.state.lock();
         if st.closed
             || (st.active_roots.as_slice() == active_roots
                 && st.tracked_roots.as_slice() == tracked_roots)
@@ -247,10 +242,7 @@ impl SessionRootsSync {
     }
 
     pub(crate) fn sync_server_roots(&self, server_roots: Vec<PathBuf>) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.state.lock();
         if st.closed || st.server_roots == server_roots {
             return;
         }
@@ -259,10 +251,7 @@ impl SessionRootsSync {
     }
 
     pub(crate) fn mark_closed(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.state.lock();
         st.closed = true;
     }
 }

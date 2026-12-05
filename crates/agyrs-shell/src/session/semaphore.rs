@@ -150,7 +150,7 @@ impl FifoSemaphore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
+    use parking_lot::Mutex;
     use std::time::Duration;
 
     #[tokio::test]
@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(sem.active(), 2);
         assert_eq!(p1.queued_ms(), 0);
 
-        let order = Arc::new(StdMutex::new(Vec::new()));
+        let order = Arc::new(Mutex::new(Vec::new()));
         let mut handles = Vec::new();
         for idx in 0..4usize {
             let s = sem.clone();
@@ -183,7 +183,7 @@ mod tests {
                     .acquire(Instant::now() + Duration::from_secs(10), c, sh)
                     .await
                     .unwrap();
-                ord.lock().unwrap().push(idx);
+                ord.lock().push(idx);
                 tokio::time::sleep(Duration::from_millis(15)).await;
                 drop(permit);
             }));
@@ -196,7 +196,7 @@ mod tests {
         for h in handles {
             h.await.unwrap();
         }
-        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(*order.lock(), vec![0, 1, 2, 3]);
         assert_eq!(sem.active(), 0);
     }
 

@@ -7,9 +7,10 @@ use super::system_checks::{
     FileLocksDiagnosis, PortListenersDiagnosis, diagnose_file_locks, diagnose_port_listeners,
 };
 use super::wsl_doctor::{WslDoctorReport, diagnose_wsl};
+use parking_lot::Mutex;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -52,7 +53,7 @@ impl Drop for ProbeGuard {
         self.probe_cancel.cancel();
 
         let became_idle = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock();
             inner.active_count = inner.active_count.saturating_sub(1);
             inner.active_count == 0
         };
@@ -76,7 +77,7 @@ impl DiagnosticsTracker {
         let probe_cancel = self.session_cancel.child_token();
 
         let already_closed = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock();
             let closed = inner.closed;
             if closed || request_cancel.is_cancelled() {
                 probe_cancel.cancel();
@@ -167,7 +168,7 @@ impl DiagnosticsTracker {
     /// Immediately cancel all in-flight diagnostics in this session and wait for every
     /// in-flight probe (and any child process cleanup) to finish unwinding.
     pub async fn close(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.inner.lock().closed = true;
         self.session_cancel.cancel();
 
         loop {
@@ -175,11 +176,7 @@ impl DiagnosticsTracker {
             tokio::pin!(notified);
             // Register waiter before reading active count so a concurrent drop cannot slip past.
             notified.as_mut().enable();
-            let remaining = self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_count;
+            let remaining = self.inner.lock().active_count;
             if remaining == 0 {
                 return;
             }
@@ -196,11 +193,11 @@ mod tests {
     use std::time::Duration;
 
     fn is_closed(tracker: &DiagnosticsTracker) -> bool {
-        tracker.inner.lock().unwrap().closed
+        tracker.inner.lock().closed
     }
 
     fn active_probes(tracker: &DiagnosticsTracker) -> usize {
-        tracker.inner.lock().unwrap().active_count
+        tracker.inner.lock().active_count
     }
 
     #[tokio::test]

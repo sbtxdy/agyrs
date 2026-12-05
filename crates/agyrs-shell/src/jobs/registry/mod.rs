@@ -24,10 +24,11 @@ use lifecycle::{
     RegistryInner, RegistryState, SpillEntry, SpillKind, enforce_spill_budget,
     execute_eviction_actions, finalize_job_record, observe_job_lifecycle, remove_job_spill_files,
 };
+use parking_lot::Mutex;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -169,7 +170,7 @@ impl JobRegistry {
         extra_foreground_active: usize,
     ) -> Result<Arc<JobRecord>, ErrorCode> {
         let record = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             if reg.mode == JobMode::Background {
                 check_background_admission(&mut st, &self.inner.limits, extra_foreground_active)?;
             }
@@ -203,7 +204,7 @@ impl JobRegistry {
         let log_id = new_log_id();
 
         let (record, actions) = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             st.sequence += 1;
             let seq = st.sequence;
             let rec = Arc::new(RetainedLogRecord {
@@ -256,7 +257,7 @@ impl JobRegistry {
         if id.is_empty() {
             return None;
         }
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock();
         st.prune_settled_evicted_controls();
         st.jobs
             .get(id)
@@ -284,12 +285,12 @@ impl JobRegistry {
         if id.is_empty() {
             return None;
         }
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock();
         st.logs.get(id).cloned()
     }
 
     pub(crate) fn evicted_log_bytes(&self, id: &str) -> Option<(u64, u64)> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock();
         st.evicted_logs
             .iter()
             .rev()
@@ -301,7 +302,7 @@ impl JobRegistry {
     /// never mixes counts and entries from different instants.
     pub(crate) fn list_snapshot(&self, include_logs: bool) -> JobListSnapshot {
         let mut snap = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             st.prune_settled_evicted_controls();
             let mut jobs = Vec::with_capacity(st.jobs.len() + st.evicted_controls.len());
             jobs.extend(st.jobs.values().cloned());
@@ -335,7 +336,7 @@ impl JobRegistry {
     }
 
     pub fn running_job_count(&self, mode: Option<JobMode>) -> usize {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock();
         st.running_job_count(mode)
     }
 
@@ -346,20 +347,20 @@ impl JobRegistry {
     }
 
     pub fn active_job_count(&self, include_completed_descendants: bool) -> usize {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock();
         st.active_job_count(include_completed_descendants)
     }
 
     /// Number of evicted job handles currently held solely for live/unverified descendants.
     pub fn evicted_control_count(&self) -> usize {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock();
         st.prune_settled_evicted_controls();
         st.evicted_controls.len()
     }
 
     fn discard_job_inner(&self, id: &str, evicted_only: bool) -> bool {
         let removed = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             if !evicted_only && let Some(job) = st.jobs.get(id) {
                 if job.is_running() {
                     return false;
@@ -394,7 +395,7 @@ impl JobRegistry {
 
     /// Return PIDs of all currently running jobs whose direct shell has not yet exited.
     pub fn running_pids(&self) -> Vec<u32> {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.inner.state.lock();
         st.jobs
             .values()
             .filter(|job| job.is_running() && !job.handle.is_exited() && job.pid() != 0)
@@ -449,7 +450,7 @@ impl JobRegistry {
     /// evicted control trees in parallel during session shutdown.
     pub async fn kill_all_jobs(&self) {
         let all_jobs = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             st.prune_settled_evicted_controls();
             let mut jobs = Vec::with_capacity(st.jobs.len() + st.evicted_controls.len());
             jobs.extend(st.jobs.values().cloned());
@@ -501,7 +502,7 @@ impl JobRegistry {
         }
 
         if !stopped_evicted.is_empty() {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             for id in stopped_evicted {
                 if let Some(job) = st.evicted_controls.remove(&id) {
                     job.evicted_control.store(false, Ordering::Release);

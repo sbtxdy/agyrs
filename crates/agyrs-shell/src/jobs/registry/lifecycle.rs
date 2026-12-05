@@ -8,9 +8,10 @@ use crate::exec::{ExitSnapshot, KillReason, ProcessHandle, diagnose_handle_failu
 use crate::output::describe_fatal_exit_code;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::settings::configured_preview_bytes;
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SpillKind {
@@ -394,7 +395,7 @@ pub(super) fn finalize_job_record(
 
     let spill_bytes = spill_size(&job.handle);
     let actions = {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock();
         if !job.apply_finish(&snapshot, status, error_code, hint.clone()) {
             return;
         }

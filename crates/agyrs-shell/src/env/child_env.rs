@@ -9,9 +9,10 @@ use crate::shared::credentials::{has_url_credentials, is_credential_name};
 use crate::shared::settings::{
     DEFAULT_PATHEXT, SETTING_DESCRIPTIONS, is_pathconv_enabled_from, parse_bool_str,
 };
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 const CHILD_ENV_CACHE_SLOTS: usize = 8;
 
@@ -206,7 +207,7 @@ pub fn build_child_env(
     let bash_companions: &[PathBuf] = bash_detection.map_or(&[], |d| d.companion_dirs.as_slice());
 
     {
-        let mut cache = CHILD_ENV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = CHILD_ENV_CACHE.lock();
         if let Some(pos) = cache.iter().position(|e| {
             e.hash == hash
                 && e.for_bash == for_bash
@@ -225,7 +226,7 @@ pub fn build_child_env(
     }
 
     let built = build_child_env_from(&host_vars, bash_detection, real_python_dir, for_bash);
-    let mut cache = CHILD_ENV_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = CHILD_ENV_CACHE.lock();
     if cache.len() >= CHILD_ENV_CACHE_SLOTS {
         cache.pop();
     }

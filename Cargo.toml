@@ -29,15 +29,18 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+await_holding_invalid_type = "deny"
 
 [workspace.dependencies]
-agyrs-core = { path = "crates/agyrs-core" }
-agyrs-verify = { path = "crates/agyrs-verify" }
-agyrs-search = { path = "crates/agyrs-search" }
-agyrs-outline = { path = "crates/agyrs-outline" }
-agyrs-edits = { path = "crates/agyrs-edits" }
-agyrs-snapshot = { path = "crates/agyrs-snapshot" }
-agyrs-analyze = { path = "crates/agyrs-analyze" }
+agyrs-core = { version = "3.1.1", path = "crates/agyrs-core" }
+agyrs-verify = { version = "3.1.1", path = "crates/agyrs-verify" }
+agyrs-search = { version = "3.1.1", path = "crates/agyrs-search" }
+agyrs-outline = { version = "3.1.1", path = "crates/agyrs-outline" }
+agyrs-edits = { version = "3.1.1", path = "crates/agyrs-edits" }
+agyrs-snapshot = { version = "3.1.1", path = "crates/agyrs-snapshot" }
+agyrs-analyze = { version = "3.1.1", path = "crates/agyrs-analyze" }
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "io-std", "io-util", "process", "time", "sync", "macros", "fs"] }
 rayon = "1.12"
@@ -87,7 +90,27 @@ debug = "line-tables-only"
 debug = false
 
 [profile.release]
+opt-level = "s"
 panic = "unwind"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.agyrs-search]
+opt-level = 3
+[profile.release.package.grep-searcher]
+opt-level = 3
+[profile.release.package.grep-regex]
+opt-level = 3
+[profile.release.package.grep-matcher]
+opt-level = 3
+[profile.release.package.regex]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.tree-sitter]
+opt-level = 3

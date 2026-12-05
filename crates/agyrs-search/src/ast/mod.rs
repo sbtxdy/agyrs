@@ -10,9 +10,10 @@ use agyrs_core::{AstAnalyzer, AstBundleRequest, NoiseSpan};
 use enclosing::{
     IndexedOutlineSymbol, extract_indexed_symbols_from_source, flatten_outline_symbols,
 };
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 /// Returns the sorted slice of noise spans belonging to 1-based `line_num` in O(log S) time.
 #[inline]
@@ -114,10 +115,7 @@ impl AstFileEntry {
         {
             return;
         }
-        let _guard = self
-            .init_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.init_lock.lock();
         let mut need_noise = want_noise && self.noise.get().is_none();
         let mut need_symbols = want_symbols && self.symbols.get().is_none();
         if !need_noise && !need_symbols {
@@ -293,10 +291,7 @@ impl AstCaches {
 
     pub(crate) fn entry(&self, abs_path: &Path, encoding: RequestedEncoding) -> Arc<AstFileEntry> {
         let key = (abs_path.to_path_buf(), encoding);
-        let mut guard = self
-            .files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.files.lock();
         let engine = self.workspace_engine;
         Arc::clone(
             guard

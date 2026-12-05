@@ -3,11 +3,12 @@ use crate::services::LockDiagnostics;
 
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const WINDOWS_FILE_LOCK_HINT: &str = " (Windows file lock suspected; inspect holding processes via `agyrs file-locks <path> --json` before retrying)";
 
@@ -29,10 +30,7 @@ pub(crate) struct LockConflicts(Arc<Mutex<BTreeSet<PathBuf>>>);
 
 impl LockConflicts {
     pub(crate) fn record(&self, path: &Path) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path.to_owned());
+        self.0.lock().insert(path.to_owned());
     }
 
     pub(crate) fn format(&self, path: &Path, err: &io::Error) -> String {
@@ -51,7 +49,7 @@ impl LockConflicts {
         let Some(diagnostics) = diagnostics else {
             return out;
         };
-        let paths = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let paths = std::mem::take(&mut *self.0.lock());
         let mut details = String::new();
         let mut locks = Vec::new();
         let mut detail_bytes = 0;

@@ -9,13 +9,14 @@ use crate::output::{ChannelConfig, OutputChannel, RawByteTap, StreamEncoding};
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS, WSL_EXIT_WATCH_WAIT_MS};
 use crate::win32::{CommandJob, SpawnedProcess, terminate_process_handle, wait_process_handle};
 use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -129,7 +130,7 @@ pub(crate) struct ProcessHandleArgs {
 /// Shared handle to a launched child process, its captured output channels, Job Object / WSL
 /// scope ownership, timeout timer, and drain/settlement machinery.
 ///
-/// Internal `std::sync::Mutex` locks guard only tiny scalar state updates and are NEVER held
+/// Internal `parking_lot::Mutex` locks guard only tiny scalar state updates and are NEVER held
 /// across `.await` points.
 pub struct ProcessHandle {
     pid: u32,
@@ -172,9 +173,8 @@ impl fmt::Debug for ProcessHandle {
 
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
-        if let Ok(mut task) = self.timeout_task.lock()
-            && let Some(handle) = task.take()
-        {
+        let task = self.timeout_task.lock().take();
+        if let Some(handle) = task {
             handle.abort();
         }
         self.cleanup_temp_script();
@@ -381,40 +381,23 @@ impl ProcessHandle {
     }
 
     pub fn is_exited(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .direct_exited
+        self.state.lock().direct_exited
     }
 
     pub fn is_settled(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lifecycle
-            == LifecycleState::Settled
+        self.state.lock().lifecycle == LifecycleState::Settled
     }
 
     pub fn requested_timeout_ms(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .requested_timeout_ms
+        self.state.lock().requested_timeout_ms
     }
 
     pub fn active_timeout_ms(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_timeout_ms
+        self.state.lock().active_timeout_ms
     }
 
     pub fn snapshot(&self) -> Option<ExitSnapshot> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .settled_snapshot
-            .clone()
+        self.state.lock().settled_snapshot.clone()
     }
 
     pub fn subscribe_done(&self) -> watch::Receiver<Option<ExitSnapshot>> {
@@ -446,7 +429,7 @@ impl ProcessHandle {
             return;
         }
         let (settled, my_gen) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             if st.requested_timeout_ms == 0 {
                 st.requested_timeout_ms = ms;
             }
@@ -455,7 +438,7 @@ impl ProcessHandle {
             (st.lifecycle == LifecycleState::Settled, st.timeout_gen)
         };
 
-        let mut task_slot = self.timeout_task.lock().unwrap_or_else(|e| e.into_inner());
+        let mut task_slot = self.timeout_task.lock();
         if let Some(prev) = task_slot.take() {
             prev.abort();
         }
@@ -473,7 +456,7 @@ impl ProcessHandle {
             // before spawning the un-abortable stop task so a racing foreground budget
             // expiry cannot observe `!is_kill_pending()` and hand off a doomed process.
             let should_stop = {
-                let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = handle.state.lock();
                 let eligible = st.timeout_gen == my_gen
                     && st.lifecycle != LifecycleState::Settled
                     && !st.direct_exited;
@@ -497,11 +480,11 @@ impl ProcessHandle {
     /// default 120s lifetime).
     pub fn clear_timeout(&self) {
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             st.active_timeout_ms = 0;
             st.timeout_gen = st.timeout_gen.wrapping_add(1);
         }
-        let mut task_slot = self.timeout_task.lock().unwrap_or_else(|e| e.into_inner());
+        let mut task_slot = self.timeout_task.lock();
         if let Some(prev) = task_slot.take() {
             prev.abort();
         }
@@ -509,11 +492,7 @@ impl ProcessHandle {
 
     /// Remove any temporary command script file owned by this process.
     pub fn cleanup_temp_script(&self) {
-        let path = self
-            .temp_script
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let path = self.temp_script.lock().take();
         if let Some(script) = path
             && let Err(err) = std::fs::remove_file(&script)
             && crate::shared::win_path::is_transient_sharing_error(&err)
@@ -584,7 +563,7 @@ impl ProcessHandle {
 
     async fn on_direct_process_exit(&self, exit_code: i32) {
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             st.direct_exited = true;
             st.raw_exit_code = Some(exit_code);
             if st.lifecycle == LifecycleState::Running {
@@ -627,7 +606,7 @@ impl ProcessHandle {
         self.cleanup_temp_script();
 
         let snapshot = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             if st.settled_snapshot.is_some() {
                 return;
             }
@@ -650,9 +629,8 @@ impl ProcessHandle {
             snap
         };
 
-        if let Ok(mut task_slot) = self.timeout_task.lock()
-            && let Some(prev) = task_slot.take()
-        {
+        let prev = self.timeout_task.lock().take();
+        if let Some(prev) = prev {
             prev.abort();
         }
 

@@ -3,8 +3,9 @@
 
 use super::detect::clean_configured_path;
 use crate::win32::{RegistryPathSnapshot, read_registry_paths};
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 const REGISTRY_PATH_TTL: Duration = Duration::from_secs(5);
@@ -29,9 +30,7 @@ pub(super) fn normalize_path_dir_key(dir: &str) -> String {
 /// when `force_refresh` is `true`.
 pub fn cached_registry_paths(force_refresh: bool) -> RegistryPathSnapshot {
     if !force_refresh {
-        let guard = REGISTRY_PATH_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = REGISTRY_PATH_CACHE.lock();
         if let Some((fetched_at, ref snap)) = *guard
             && fetched_at.elapsed() < REGISTRY_PATH_TTL
         {
@@ -39,9 +38,7 @@ pub fn cached_registry_paths(force_refresh: bool) -> RegistryPathSnapshot {
         }
     }
     let fresh = read_registry_paths();
-    let mut guard = REGISTRY_PATH_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = REGISTRY_PATH_CACHE.lock();
     *guard = Some((Instant::now(), fresh.clone()));
     fresh
 }

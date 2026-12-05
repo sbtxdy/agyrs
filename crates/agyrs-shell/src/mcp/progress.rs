@@ -3,8 +3,8 @@
 use crate::exec::Heartbeat;
 use crate::shared::limits::MIN_HEARTBEAT_INTERVAL_MS;
 use agyrs_core::mcp_proto::NotificationSink;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -65,7 +65,7 @@ impl McpHeartbeat {
 
     /// Permanently silence this heartbeat so handed-off, completed, or cancelled requests emit no more frames.
     pub fn stop(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock();
         st.stopped = true;
     }
 
@@ -75,7 +75,7 @@ impl McpHeartbeat {
         }
         let now = Instant::now();
         let next_progress = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.lock();
             if st.stopped {
                 return;
             }
@@ -162,10 +162,7 @@ mod tests {
         let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let sent_clone = Arc::clone(&sent);
         let sink: NotificationSink = Arc::new(move |method, params| {
-            sent_clone
-                .lock()
-                .unwrap()
-                .push((method.to_string(), params));
+            sent_clone.lock().push((method.to_string(), params));
         });
         let cancel = CancellationToken::new();
         let hb = McpHeartbeat::with_interval(json!("p1"), sink, cancel, Duration::from_secs(60));
@@ -178,7 +175,7 @@ mod tests {
         hb.stop();
         hb.finish("running", Some("after stop"));
 
-        let events = sent.lock().unwrap();
+        let events = sent.lock();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].0, "notifications/progress");
         assert_eq!(events[0].1["progressToken"], json!("p1"));

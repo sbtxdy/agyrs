@@ -26,6 +26,7 @@ agyrs-search.workspace = true
 agyrs-snapshot.workspace = true
 agyrs-verify.workspace = true
 gix-hash.workspace = true
+parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net"] }

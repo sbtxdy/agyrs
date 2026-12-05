@@ -1,9 +1,10 @@
 //! Safe async subprocess execution with timeout, output capping, and Windows Git Bash lookup.
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -210,9 +211,7 @@ async fn read_capped_into<R: AsyncReadExt + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let mut guard = sink
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = sink.lock();
                 guard.push(&buf[..n]);
             }
         }
@@ -355,18 +354,8 @@ pub async fn exec_binary_async(
         }
     }
 
-    let stdout_state = std::mem::replace(
-        &mut *stdout_buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        HeadTailBuffer::new(0),
-    );
-    let stderr_state = std::mem::replace(
-        &mut *stderr_buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        HeadTailBuffer::new(0),
-    );
+    let stdout_state = std::mem::replace(&mut *stdout_buf.lock(), HeadTailBuffer::new(0));
+    let stderr_state = std::mem::replace(&mut *stderr_buf.lock(), HeadTailBuffer::new(0));
     ExecOutput {
         exit_code,
         stdout: stdout_state.into_string(),
@@ -789,9 +778,7 @@ fn cached_windows_registry_path_dirs() -> Vec<PathBuf> {
     }
     let now = Instant::now();
     {
-        let guard = WINDOWS_REGISTRY_PATH_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = WINDOWS_REGISTRY_PATH_CACHE.lock();
         if let Some((cached_at, ref dirs)) = *guard
             && now.saturating_duration_since(cached_at) < WINDOWS_REGISTRY_PATH_TTL
         {
@@ -799,9 +786,7 @@ fn cached_windows_registry_path_dirs() -> Vec<PathBuf> {
         }
     }
     let fresh = query_windows_registry_path_dirs_uncached();
-    let mut guard = WINDOWS_REGISTRY_PATH_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = WINDOWS_REGISTRY_PATH_CACHE.lock();
     *guard = Some((Instant::now(), fresh.clone()));
     fresh
 }

@@ -6,13 +6,14 @@ use crate::shared::limits::AUDIT_MAX_BYTES;
 use crate::shared::win_path::retry_sharing;
 use crate::win32::{NamedPipeLockError, with_named_pipe_lock};
 use chrono::{SecondsFormat, Utc};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -207,21 +208,13 @@ static CANON_DIR_LOCK_KEYS: LazyLock<Mutex<HashMap<PathBuf, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn resolve_audit_dir_lock_key(dir: &Path, force_refresh: bool) -> io::Result<String> {
-    if !force_refresh
-        && let Some(cached) = CANON_DIR_LOCK_KEYS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(dir)
-            .cloned()
-    {
+    if !force_refresh && let Some(cached) = CANON_DIR_LOCK_KEYS.lock().get(dir).cloned() {
         return Ok(cached);
     }
     fs::create_dir_all(dir)?;
     let physical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let lock_key = physical_dir.to_string_lossy().to_ascii_lowercase();
-    let mut cache = CANON_DIR_LOCK_KEYS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut cache = CANON_DIR_LOCK_KEYS.lock();
     if cache.len() >= 64 {
         cache.clear();
     }
@@ -325,7 +318,7 @@ impl Drop for InFlightGuard {
         if let Some(tx) = self.done_tx.take() {
             let _ = tx.send(true);
         }
-        let mut coord = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+        let mut coord = COORDINATOR.lock();
         coord.in_flight = coord.in_flight.saturating_sub(1);
         let remaining = coord.in_flight;
         if coord.tails.get(&self.key).is_some_and(|rx| *rx.borrow()) {
@@ -352,7 +345,7 @@ fn enqueue_audit_write(
     let path_owned = path.to_path_buf();
 
     let (prev_rx, done_tx) = {
-        let mut coord = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+        let mut coord = COORDINATOR.lock();
         let (tx, rx) = watch::channel(false);
         let prev = coord.tails.insert(key.clone(), rx);
         coord.in_flight += 1;
@@ -407,7 +400,7 @@ async fn append_audit_to(path: &Path, record: AuditRecord) -> io::Result<()> {
 /// Wait until all queued in-process audit writes have finished flushing to disk.
 pub async fn flush_audit() {
     let mut rx = {
-        let coord = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+        let coord = COORDINATOR.lock();
         if coord.in_flight == 0 {
             return;
         }

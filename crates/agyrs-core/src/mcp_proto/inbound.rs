@@ -8,10 +8,11 @@ use super::{
     InFlightEntry, InFlightGuard, McpHandler, PeerHandle, RequestIdKey, RpcError,
     route_client_response,
 };
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -97,7 +98,7 @@ impl Reply {
             }
             Reply::Batch { peer, state, index } => {
                 let parts = {
-                    let mut batch = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut batch = state.lock();
                     batch.parts[index] = message;
                     batch.remaining -= 1;
                     if batch.remaining > 0 {
@@ -249,11 +250,7 @@ impl<H: McpHandler> Requests<H> {
                 let entered = Instant::now();
                 let cancel = peer.shutdown.child_token();
                 if method == "agyrs/drainStatus" {
-                    let in_flight_count = self
-                        .in_flight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .len();
+                    let in_flight_count = self.in_flight.lock().len();
                     reply.finish(handle_drain_status(
                         self.handler.as_ref(),
                         id,
@@ -284,16 +281,13 @@ impl<H: McpHandler> Requests<H> {
                 }
                 self.seq = self.seq.wrapping_add(1);
                 let seq = self.seq;
-                self.in_flight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        key.clone(),
-                        InFlightEntry {
-                            seq,
-                            token: cancel.clone(),
-                        },
-                    );
+                self.in_flight.lock().insert(
+                    key.clone(),
+                    InFlightEntry {
+                        seq,
+                        token: cancel.clone(),
+                    },
+                );
                 let guard = InFlightGuard {
                     key,
                     seq,

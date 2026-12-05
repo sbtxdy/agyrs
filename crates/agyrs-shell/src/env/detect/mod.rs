@@ -14,10 +14,10 @@ use super::registry_path::{append_missing_registry_paths, cached_registry_paths}
 use crate::shared::error_code::ErrorCode;
 use crate::shared::settings::DEFAULT_PATHEXT;
 use crate::win32::RegistryPathSnapshot;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -55,22 +55,21 @@ impl<T: Clone> RuntimeCache<T> {
     }
 
     fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.0.lock() = None;
     }
 
     fn get(&self, key: &str) -> Option<(T, bool)> {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.0.lock();
         let (k, val, until) = guard.as_ref()?;
         (k == key).then(|| (val.clone(), Instant::now() < *until))
     }
 
     fn set(&self, key: String, value: T) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((key, value, Instant::now() + DISCOVERY_TTL));
+        *self.0.lock() = Some((key, value, Instant::now() + DISCOVERY_TTL));
     }
 
     fn clear_if(&self, pred: impl FnOnce(&str, &T) -> bool) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.0.lock();
         if guard.as_ref().is_some_and(|(k, v, _)| pred(k, v)) {
             *guard = None;
         }

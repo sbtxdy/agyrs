@@ -30,6 +30,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap.workspace = true
 encoding_rs.workspace = true
 memchr = "2"
+parking_lot.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

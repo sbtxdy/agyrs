@@ -11,11 +11,12 @@ use crate::shared::limits::{
 use crate::shared::settings::{configured_default_cwd, is_cwd_required};
 use crate::shared::win_path::{has_drive_root_prefix, is_bare_drive, is_network_path};
 pub use agyrs_core::paths::file_uri_to_path;
+use parking_lot::Mutex;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -97,12 +98,7 @@ struct ResolverInner {
 
 impl ResolverInner {
     fn read_fallback_env(&self) -> (String, bool) {
-        let ov = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .env_overrides
-            .clone();
+        let ov = self.state.lock().env_overrides.clone();
         let default_cwd = ov.default_cwd.unwrap_or_else(configured_default_cwd);
         let require_cwd = ov.require_cwd.unwrap_or_else(is_cwd_required);
         (default_cwd, require_cwd)
@@ -232,7 +228,7 @@ impl McpWorkspaceResolver {
         configured: bool,
     ) -> bool {
         let key = format!("{}|{}|{}", path.display(), fallback_reason, configured);
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock();
         if st.warned_fallback.as_deref() == Some(key.as_str()) {
             return false;
         }
@@ -242,7 +238,7 @@ impl McpWorkspaceResolver {
 
     fn reset_state(&self, mark_closed: bool, signal: LookupSignal) {
         let old = {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             if mark_closed {
                 st.closed = true;
             }
@@ -287,12 +283,7 @@ impl McpWorkspaceResolver {
         if cancel.is_cancelled() {
             return Err(WorkspaceError::Cancelled);
         }
-        let is_closed = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .closed;
+        let is_closed = self.inner.state.lock().closed;
         if is_closed {
             return Err(WorkspaceError::Closed);
         }
@@ -380,7 +371,7 @@ impl McpWorkspaceResolver {
             }
 
             let mut rx = {
-                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.inner.state.lock();
                 if st.closed {
                     return Err(WorkspaceError::Closed);
                 }
@@ -517,7 +508,7 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
     let outcome = inner.select_workspace_outcome(verified_roots.first().cloned(), &fallback_reason);
 
     let signal = {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock();
         if st.closed {
             LookupSignal::Closed
         } else if st.generation != lookup.generation {
@@ -616,7 +607,7 @@ mod tests {
             default_cwd: Option<String>,
             require_cwd: Option<bool>,
         ) {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock();
             st.env_overrides = FallbackEnvOverrides {
                 default_cwd,
                 require_cwd,
@@ -681,7 +672,7 @@ mod tests {
         let uri_ref = Arc::clone(&active_uri);
         let fetcher: RootsFetcher = Arc::new(move |_timeout, _cancel| {
             let c = calls_ref.fetch_add(1, Ordering::SeqCst);
-            let uri = uri_ref.lock().unwrap().clone();
+            let uri = uri_ref.lock().clone();
             Box::pin(async move {
                 let _ = c;
                 Ok(vec![uri])
@@ -723,7 +714,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Invalidation switches immediately to dir_b.
-        *active_uri.lock().unwrap() = uri_b;
+        *active_uri.lock() = uri_b;
         resolver.invalidate();
         let third = resolver
             .resolve_default(
@@ -813,7 +804,7 @@ mod tests {
         let uris_ref = Arc::clone(&active_uris);
         let fetcher: RootsFetcher = Arc::new(move |_timeout, _cancel| {
             calls_ref.fetch_add(1, Ordering::SeqCst);
-            let uris = uris_ref.lock().unwrap().clone();
+            let uris = uris_ref.lock().clone();
             Box::pin(async move { Ok(uris) })
         });
 
@@ -870,7 +861,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // Explicit invalidation still forces immediate re-fetch despite extended TTL.
-        *active_uris.lock().unwrap() = vec![uri_b];
+        *active_uris.lock() = vec![uri_b];
         resolver.invalidate();
         let after_inv = resolver
             .resolve_default(
@@ -885,7 +876,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         // Fallback outcome (empty roots) must keep the short 30ms TTL so recovery is fast.
-        *active_uris.lock().unwrap() = Vec::new();
+        *active_uris.lock() = Vec::new();
         resolver.invalidate();
         let fallback = resolver
             .resolve_default(
@@ -899,7 +890,7 @@ mod tests {
         assert!(!fallback.freshly_verified);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
-        *active_uris.lock().unwrap() = vec![uri_a];
+        *active_uris.lock() = vec![uri_a];
         tokio::time::sleep(Duration::from_millis(55)).await;
         let recovered = resolver
             .resolve_default(

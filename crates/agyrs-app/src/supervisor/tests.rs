@@ -5,13 +5,14 @@ use super::protocol::{compute_tools_digest, write_framed};
 use super::run_proxy;
 use super::worker::{WorkerIo, WorkerSpawner};
 use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, WireFormat, read_frame};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, timeout};
@@ -45,7 +46,6 @@ impl WorkerSpawner for MockSpawner {
         let next = self
             .scripts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .pop_front()
             .unwrap_or_else(|| Err(io::Error::other("no more mock workers")));
         Box::pin(async move {
@@ -1714,9 +1714,7 @@ async fn stale_reverse_rpc_reply_is_dropped_after_swap() {
                 if trimmed.is_empty() {
                     continue;
                 }
-                log.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(trimmed.to_string());
+                log.lock().push(trimmed.to_string());
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
@@ -1818,10 +1816,7 @@ async fn stale_reverse_rpc_reply_is_dropped_after_swap() {
     let ping_res = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
     assert_eq!(ping_res["result"]["pid"], 822);
 
-    let seen = w2_received
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let seen = w2_received.lock().clone();
     assert!(
         seen.iter()
             .all(|msg| !msg.contains("roots") && !msg.contains("__agyrs_w1_")),
@@ -2088,7 +2083,7 @@ struct DriftMockSpawner {
 
 impl DriftMockSpawner {
     fn set_disk(&self, stamp: (u64, u128), sha256: impl Into<String>) {
-        *self.disk.lock().unwrap_or_else(|e| e.into_inner()) = Some(MockDiskState {
+        *self.disk.lock() = Some(MockDiskState {
             stamp,
             sha256: sha256.into(),
         });
@@ -2101,19 +2096,11 @@ impl WorkerSpawner for DriftMockSpawner {
     }
 
     fn disk_stamp(&self) -> Option<(u64, u128)> {
-        self.disk
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|d| d.stamp)
+        self.disk.lock().as_ref().map(|d| d.stamp)
     }
 
     fn disk_sha256(&self) -> Option<String> {
-        self.disk
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|d| d.sha256.clone())
+        self.disk.lock().as_ref().map(|d| d.sha256.clone())
     }
 }
 

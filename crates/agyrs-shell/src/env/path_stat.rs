@@ -1,10 +1,11 @@
 //! Network/UNC path classification and coalesced async metadata probes.
 
 pub use crate::shared::win_path::is_network_path;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -129,7 +130,7 @@ struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.map.lock();
         if guard
             .get(&self.key)
             .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry))
@@ -143,7 +144,7 @@ static PENDING_STATS: LazyLock<Mutex<HashMap<String, Arc<InFlightEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn get_or_spawn_stat(key: String, path: PathBuf) -> Arc<InFlightEntry> {
-    let mut map = PENDING_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = PENDING_STATS.lock();
     if let Some(existing) = map.get(&key) {
         return Arc::clone(existing);
     }

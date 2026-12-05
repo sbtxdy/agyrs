@@ -5,10 +5,11 @@
 //! `CommandJob::graceful_stop` spawns `current_exe()` with [`CONSOLE_BREAK_HELPER_ARG`] so console
 //! attachment is isolated to a dedicated short-lived child process.
 
+use parking_lot::{Condvar, Mutex};
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{FALSE, TRUE};
@@ -33,9 +34,8 @@ unsafe extern "system" fn observe_break_handler(ctrl_type: u32) -> i32 {
     if ctrl_type != CTRL_BREAK_EVENT {
         return FALSE;
     }
-    if let Some((lock, cvar)) = BREAK_SIGNAL.get()
-        && let Ok(mut seq) = lock.lock()
-    {
+    if let Some((lock, cvar)) = BREAK_SIGNAL.get() {
+        let mut seq = lock.lock();
         *seq = seq.saturating_add(1);
         cvar.notify_all();
     }
@@ -202,7 +202,7 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
             list
         });
 
-        let before_seq = *lock.lock().unwrap_or_else(|e| e.into_inner());
+        let before_seq = *lock.lock();
         // SAFETY: `CTRL_BREAK_EVENT` targets process group 0 on the attached child console.
         let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) };
         if sent != 0 {
@@ -212,11 +212,13 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
             }
             // Detaching resets the console handler; wait until we observe our own BREAK
             // before switching to another console or exiting.
-            let remaining = budget.saturating_sub(start.elapsed());
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cvar
-                .wait_timeout_while(guard, remaining, |seq| *seq == before_seq)
-                .unwrap_or_else(|e| e.into_inner());
+            let deadline = start + budget;
+            let mut guard = lock.lock();
+            while *guard == before_seq {
+                if cvar.wait_until(&mut guard, deadline).timed_out() {
+                    break;
+                }
+            }
             if *guard == before_seq {
                 // Timed out before observing our own BREAK; stop switching consoles.
                 return 0;

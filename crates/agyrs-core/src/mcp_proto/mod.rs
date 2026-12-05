@@ -14,14 +14,15 @@ pub use dispatch::{META_PROTOCOL_VERSION_KEY, META_SERVER_INFO_KEY};
 use framing::{BoundedLine, read_bounded_line};
 pub use framing::{ReadFrame, WireFormat, read_frame};
 use inbound::Requests;
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
@@ -261,7 +262,7 @@ struct PendingOutboundGuard {
 
 impl Drop for PendingOutboundGuard {
     fn drop(&mut self) {
-        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.pending.lock();
         map.remove(&self.key);
     }
 }
@@ -366,10 +367,7 @@ impl PeerHandle {
         let (resp_tx, resp_rx) = oneshot::channel();
 
         {
-            let mut pending = self
-                .pending_outbound
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending_outbound.lock();
             if self.shutdown.is_cancelled() {
                 return Err(RpcClientError::Closed);
             }
@@ -417,7 +415,7 @@ struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.map.lock();
         if map.get(&self.key).is_some_and(|e| e.seq == self.seq) {
             map.remove(&self.key);
         }
@@ -534,10 +532,7 @@ impl PeerDriver {
         // Transport ended: cancelling `shutdown` automatically cancels every child `req_cancel` token.
         peer.shutdown.cancel();
         {
-            let mut pending = peer
-                .pending_outbound
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut pending = peer.pending_outbound.lock();
             pending.clear();
         }
 
@@ -559,7 +554,7 @@ fn route_client_response(pending_outbound: &PendingMap, obj: &Map<String, Value>
         return;
     };
     let sender = {
-        let mut pending = pending_outbound.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = pending_outbound.lock();
         pending.remove(&key)
     };
     let Some(tx) = sender else {
@@ -770,7 +765,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new()));
         let key = RequestIdKey::String("dup-id".to_string());
         {
-            let mut m = map.lock().unwrap();
+            let mut m = map.lock();
             m.insert(
                 key.clone(),
                 InFlightEntry {
@@ -785,7 +780,7 @@ mod tests {
             map: Arc::clone(&map),
         };
         {
-            let mut m = map.lock().unwrap();
+            let mut m = map.lock();
             m.insert(
                 key.clone(),
                 InFlightEntry {
@@ -801,9 +796,9 @@ mod tests {
         };
 
         drop(guard_old);
-        assert_eq!(map.lock().unwrap().get(&key).map(|e| e.seq), Some(2));
+        assert_eq!(map.lock().get(&key).map(|e| e.seq), Some(2));
         drop(guard_new);
-        assert!(map.lock().unwrap().is_empty());
+        assert!(map.lock().is_empty());
 
         // 2. End-to-end PeerDriver verification: completing an older request with reused id
         //    leaves the newer request cancellable via `notifications/cancelled`.
@@ -899,7 +894,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err_timeout, RpcClientError::Timeout));
-        assert!(peer.pending_outbound.lock().unwrap().is_empty());
+        assert!(peer.pending_outbound.lock().is_empty());
 
         // 2. CancellationToken cancellation cleans up pending_outbound.
         let cancel = CancellationToken::new();
@@ -911,17 +906,17 @@ mod tests {
             peer_req.send_request("roots/list", json!({}), Duration::from_secs(5), cancel_req),
             async move {
                 for _ in 0..100 {
-                    if !peer_watch.pending_outbound.lock().unwrap().is_empty() {
+                    if !peer_watch.pending_outbound.lock().is_empty() {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                assert_eq!(peer_watch.pending_outbound.lock().unwrap().len(), 1);
+                assert_eq!(peer_watch.pending_outbound.lock().len(), 1);
                 cancel_watch.cancel();
             }
         );
         assert!(matches!(cancel_res, Err(RpcClientError::Cancelled)));
-        assert!(peer.pending_outbound.lock().unwrap().is_empty());
+        assert!(peer.pending_outbound.lock().is_empty());
 
         // 3. Dropping the in-flight future externally also triggers PendingOutboundGuard::drop.
         let dropped = tokio::time::timeout(
@@ -935,6 +930,6 @@ mod tests {
         )
         .await;
         assert!(dropped.is_err());
-        assert!(peer.pending_outbound.lock().unwrap().is_empty());
+        assert!(peer.pending_outbound.lock().is_empty());
     }
 }

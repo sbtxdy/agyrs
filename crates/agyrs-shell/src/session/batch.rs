@@ -19,12 +19,13 @@ use crate::shared::limits::{
     MIN_TIMEOUT_MS, QUEUE_FLOOR_MS,
 };
 use crate::shared::preview::{clip_json_utf8_bytes, clip_utf16};
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -331,7 +332,7 @@ async fn run_batch_worker(shared: Arc<BatchWorkerShared>) {
                 hint,
             }
             .into_value();
-            shared.results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(BatchSlot {
+            shared.results.lock()[idx] = Some(BatchSlot {
                 value: v,
                 clean_success: false,
             });
@@ -363,13 +364,9 @@ async fn run_batch_worker(shared: Arc<BatchWorkerShared>) {
             shared.failed.store(true, Ordering::Release);
         }
         if let Some(retainer) = maybe_deferred {
-            shared
-                .deferred
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(idx, retainer);
+            shared.deferred.lock().insert(idx, retainer);
         }
-        shared.results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(BatchSlot {
+        shared.results.lock()[idx] = Some(BatchSlot {
             value: tagged,
             clean_success,
         });
@@ -483,7 +480,7 @@ pub(crate) async fn run_batch_with_ctx(
     }
 
     let slots: Vec<BatchSlot> = {
-        let mut guard = results_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = results_slot.lock();
         guard
             .drain(..)
             .map(|slot| slot.expect("every batch item slot must be populated"))
@@ -549,7 +546,7 @@ pub(crate) async fn run_batch_with_ctx(
     };
 
     let mut deferred_entries: Vec<(usize, DeferredScreenLog)> = {
-        let mut guard = deferred_logs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = deferred_logs.lock();
         guard.drain().collect()
     };
     deferred_entries.sort_by_key(|(idx, _)| *idx);

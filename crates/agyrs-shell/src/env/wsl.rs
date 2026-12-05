@@ -6,11 +6,12 @@ use super::{FlightOps, FlightTable, coalesce_in_flight};
 use crate::shared::WSL_PROBE_PY;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::settings::configured_wsl_distro;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -55,10 +56,7 @@ static WSL_PROBE_CACHE: LazyLock<Mutex<HashMap<Option<String>, CachedWslDistroPr
 /// Invalidate cached WSL distribution probe entries (e.g. after a launch error so stopped or
 /// reconfigured distributions are re-probed immediately).
 pub fn invalidate_wsl_probe_cache() {
-    WSL_PROBE_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    WSL_PROBE_CACHE.lock().clear();
 }
 
 fn normalized_distro_cache_key(configured_distro: Option<&str>) -> Option<String> {
@@ -72,7 +70,7 @@ fn normalized_distro_cache_key(configured_distro: Option<&str>) -> Option<String
 pub fn cached_wsl_distro_info() -> Option<CachedWslDistroInfo> {
     let configured = configured_wsl_distro();
     let key = normalized_distro_cache_key((!configured.is_empty()).then_some(configured.as_str()));
-    let cache = WSL_PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = WSL_PROBE_CACHE.lock();
     let entry = cache.get(&key)?;
     (entry.cached_at.elapsed() < WSL_PROBE_CACHE_TTL).then(|| entry.info.clone())
 }
@@ -213,9 +211,7 @@ pub fn build_wsl_launcher_env() -> BuiltEnv {
     let host_vars: Vec<(String, String)> = std::env::vars().collect();
     let hash = hash_env_pairs(&host_vars);
     {
-        let mut cache = WSL_LAUNCHER_ENV_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = WSL_LAUNCHER_ENV_CACHE.lock();
         if let Some(pos) = cache
             .iter()
             .position(|e| e.hash == hash && e.host_vars == host_vars)
@@ -228,9 +224,7 @@ pub fn build_wsl_launcher_env() -> BuiltEnv {
         }
     }
     let built = build_wsl_launcher_env_from(&host_vars);
-    let mut cache = WSL_LAUNCHER_ENV_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut cache = WSL_LAUNCHER_ENV_CACHE.lock();
     if cache.len() >= WSL_ENV_CACHE_SLOTS {
         cache.pop();
     }
@@ -655,10 +649,7 @@ pub async fn probe_wsl_for_distro(
                         cached_at: Instant::now(),
                         info,
                     };
-                    WSL_PROBE_CACHE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(cache_key, cached);
+                    WSL_PROBE_CACHE.lock().insert(cache_key, cached);
                 }
                 if detail_doctor && let Some(ref mut doctor) = result.doctor {
                     let ver_rem = deadline.saturating_duration_since(Instant::now());

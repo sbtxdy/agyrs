@@ -6,9 +6,10 @@ use crate::output::encoding::StreamEncoding;
 use crate::output::spill::{SpillReader, SpillSink, spill_root_dir};
 use crate::output::tail_ring::{DEFAULT_TAIL_RING_CAPACITY, TailRing};
 use crate::shared::limits::{CHANNEL_MEMORY_CAP_BYTES, SPILL_CAP_BYTES};
+use parking_lot::{Mutex, MutexGuard};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::Notify;
 
@@ -176,11 +177,11 @@ impl OutputChannel {
     }
 
     fn lock(&self) -> MutexGuard<'_, ChannelInner> {
-        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.inner.lock()
     }
 
     fn lock_spill(&self) -> MutexGuard<'_, Option<SpillSink>> {
-        self.shared.spill.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.spill.lock()
     }
 
     /// Push raw bytes from the child process pipe.
@@ -631,7 +632,7 @@ mod tests {
             spill_cap: 0,
             spill_dir: None,
             raw_tap: Some(RawByteTap::new(move |chunk| {
-                sink.lock().unwrap().extend_from_slice(chunk);
+                sink.lock().extend_from_slice(chunk);
             })),
         });
 
@@ -642,6 +643,6 @@ mod tests {
         ch.push(b"ignored-after-finish");
 
         assert_eq!(ch.total_bytes(), 19);
-        assert_eq!(*captured.lock().unwrap(), b"0123456789abcdefXYZ");
+        assert_eq!(*captured.lock(), b"0123456789abcdefXYZ");
     }
 }

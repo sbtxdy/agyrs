@@ -20,11 +20,12 @@ use crate::session::service::{
 use crate::session::validate::ExecuteRequest;
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, FOREGROUND_MS, KILL_GRACE_MS};
 use crate::shared::tools::ReachableExits;
+use parking_lot::{Mutex, MutexGuard};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -64,7 +65,7 @@ impl TrackedHandles {
     }
 
     fn lock(&self) -> MutexGuard<'_, TrackedHandlesInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock()
     }
 
     pub(super) fn in_flight_count(&self) -> usize {
@@ -129,11 +130,7 @@ impl TrackedHandles {
                                     () = tokio::time::sleep(Duration::from_millis(500)) => {}
                                 }
                                 if !handle.has_live_descendants() {
-                                    inner
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .foreground_descendants
-                                        .remove(&key);
+                                    inner.lock().foreground_descendants.remove(&key);
                                     break;
                                 }
                             }

@@ -47,7 +47,7 @@ pub fn bash_single_quote(s: &str) -> String {
     out
 }
 
-type FlightTable<K, T, E> = std::sync::Mutex<
+type FlightTable<K, T, E> = parking_lot::Mutex<
     std::collections::HashMap<K, tokio::sync::watch::Receiver<Option<Result<T, E>>>>,
 >;
 
@@ -66,10 +66,7 @@ struct FlightGuard<K: Eq + std::hash::Hash + 'static, T: 'static, E: 'static> {
 impl<K: Eq + std::hash::Hash + 'static, T: 'static, E: 'static> Drop for FlightGuard<K, T, E> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            self.table
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+            self.table.lock().remove(&key);
         }
     }
 }
@@ -102,7 +99,7 @@ where
             return Err((ops.timeout)());
         }
         let slot = {
-            let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = table.lock();
             if let Some(rx) = guard.get(&key) {
                 Err(rx.clone())
             } else {

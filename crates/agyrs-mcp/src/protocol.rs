@@ -15,6 +15,7 @@ use agyrs_core::paths::{
     rel_posix_under, resolve_checked_path, should_request_roots_for_args,
 };
 use agyrs_core::workspace::WorkspaceEngine;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::future::Future;
@@ -246,11 +247,11 @@ pub struct CodeTools {
     call_budget: Duration,
     command_execution_allowed: bool,
     track_workspace_engine: bool,
-    active_roots: std::sync::Mutex<Vec<PathBuf>>,
-    seen_active_inputs: std::sync::Mutex<HashSet<PathBuf>>,
+    active_roots: SyncMutex<Vec<PathBuf>>,
+    seen_active_inputs: SyncMutex<HashSet<PathBuf>>,
     active_roots_tx: watch::Sender<Vec<PathBuf>>,
-    ipc_roots_sync: std::sync::RwLock<Option<RootsSyncHook>>,
-    ipc_sync_gate: std::sync::Mutex<()>,
+    ipc_roots_sync: SyncRwLock<Option<RootsSyncHook>>,
+    ipc_sync_gate: SyncMutex<()>,
 }
 
 impl CodeTools {
@@ -261,11 +262,11 @@ impl CodeTools {
             call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
             command_execution_allowed,
             track_workspace_engine: false,
-            active_roots: std::sync::Mutex::new(Vec::new()),
-            seen_active_inputs: std::sync::Mutex::new(HashSet::new()),
+            active_roots: SyncMutex::new(Vec::new()),
+            seen_active_inputs: SyncMutex::new(HashSet::new()),
             active_roots_tx,
-            ipc_roots_sync: std::sync::RwLock::new(None),
-            ipc_sync_gate: std::sync::Mutex::new(()),
+            ipc_roots_sync: SyncRwLock::new(None),
+            ipc_sync_gate: SyncMutex::new(()),
         }
     }
 
@@ -302,40 +303,23 @@ impl CodeTools {
     }
 
     pub(crate) fn attach_ipc_roots_sync(&self, sync: Option<RootsSyncHook>) {
-        *self
-            .ipc_roots_sync
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = sync;
+        *self.ipc_roots_sync.write() = sync;
     }
 
     pub fn sync_ipc_roots(&self) {
-        let _gate = self
-            .ipc_sync_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sync = self
-            .ipc_roots_sync
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let _gate = self.ipc_sync_gate.lock();
+        let sync = self.ipc_roots_sync.read().clone();
         let Some(sync) = sync else {
             return;
         };
-        let active = self
-            .active_roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let active = self.active_roots.lock().clone();
         let tracked = self.tracked_workspace_roots();
         sync(&active, &tracked);
     }
 
     pub(crate) fn record_active_root(&self, path: PathBuf) {
         {
-            let seen = self
-                .seen_active_inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seen = self.seen_active_inputs.lock();
             if seen.contains(&path) {
                 return;
             }
@@ -354,19 +338,13 @@ impl CodeTools {
             return;
         }
         {
-            let mut seen = self
-                .seen_active_inputs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut seen = self.seen_active_inputs.lock();
             if seen.len() >= MAX_ACTIVE_ROOTS * 4 {
                 seen.clear();
             }
             seen.insert(path);
         }
-        let mut roots = self
-            .active_roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut roots = self.active_roots.lock();
         if roots
             .iter()
             .any(|existing| canonical_paths_eq(existing, &canon))
@@ -492,7 +470,7 @@ pub struct McpServer {
     code: Arc<CodeTools>,
     tools_json_cache: OnceLock<(String, String)>,
     modern_protocol: AtomicBool,
-    roots_state: std::sync::Mutex<RootsCache>,
+    roots_state: SyncMutex<RootsCache>,
     roots_fetch_lock: tokio::sync::Mutex<()>,
     roots_tx: watch::Sender<Vec<PathBuf>>,
     roots_timeout: Duration,
@@ -505,7 +483,7 @@ impl McpServer {
             code: Arc::new(CodeTools::new(tools, true)),
             tools_json_cache: OnceLock::new(),
             modern_protocol: AtomicBool::new(false),
-            roots_state: std::sync::Mutex::new(RootsCache::default()),
+            roots_state: SyncMutex::new(RootsCache::default()),
             roots_fetch_lock: tokio::sync::Mutex::new(()),
             roots_tx,
             roots_timeout: Duration::from_millis(1000),
@@ -536,10 +514,7 @@ impl McpServer {
 
     pub fn with_default_root(self, default_root: Option<PathBuf>) -> Self {
         if let Some(root) = default_root {
-            let mut st = self
-                .roots_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = self.roots_state.lock();
             st.workspace_locked = true;
             st.roots_dirty = false;
             st.default_root = Some(root.clone());
@@ -566,11 +541,7 @@ impl McpServer {
     }
 
     pub fn default_workspace_root(&self) -> Option<PathBuf> {
-        self.roots_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .default_root
-            .clone()
+        self.roots_state.lock().default_root.clone()
     }
 
     pub fn client_workspace_roots(&self) -> Vec<PathBuf> {
@@ -583,10 +554,7 @@ impl McpServer {
         }
         let _fetch_guard = self.roots_fetch_lock.lock().await;
         let should_fetch = {
-            let mut st = self
-                .roots_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut st = self.roots_state.lock();
             if st.workspace_locked || !st.client_supports_roots || !st.roots_dirty {
                 false
             } else {
@@ -605,10 +573,7 @@ impl McpServer {
             Err(RpcClientError::Cancelled) => {
                 // Only per-request cancellation restores dirtiness; Timeout/Closed stay cleared
                 // so unresponsive hosts do not stall every subsequent call.
-                let mut st = self
-                    .roots_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = self.roots_state.lock();
                 if !st.workspace_locked && st.client_supports_roots {
                     st.roots_dirty = true;
                 }
@@ -626,10 +591,7 @@ impl McpServer {
                 })
                 .collect();
             let locked = {
-                let mut st = self
-                    .roots_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut st = self.roots_state.lock();
                 if st.workspace_locked {
                     true
                 } else {
@@ -646,10 +608,7 @@ impl McpServer {
 
 impl McpHandler for McpServer {
     fn on_initialize(&self, client_supports_roots: bool, _client_roots_list_changed: bool) {
-        let mut st = self
-            .roots_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.roots_state.lock();
         if st.workspace_locked {
             st.client_supports_roots = false;
             st.roots_dirty = false;
@@ -660,10 +619,7 @@ impl McpHandler for McpServer {
     }
 
     fn on_initialized(&self) {
-        let mut st = self
-            .roots_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut st = self.roots_state.lock();
         if !st.workspace_locked && st.client_supports_roots {
             st.roots_dirty = true;
         }

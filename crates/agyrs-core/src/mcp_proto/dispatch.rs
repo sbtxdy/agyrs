@@ -5,9 +5,9 @@ use super::{
     McpHandler, PROTOCOL_VERSION_2026, PeerHandle, RequestContext, RequestIdKey, RpcError,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 pub const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -45,7 +45,7 @@ pub(super) fn handle_client_notification<H: McpHandler>(
                 && let Some(key) = RequestIdKey::from_value(req_id)
             {
                 let token = {
-                    let map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = in_flight.lock();
                     map.get(&key).map(|e| e.token.clone())
                 };
                 if let Some(tok) = token {

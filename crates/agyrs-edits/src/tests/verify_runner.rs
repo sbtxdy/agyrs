@@ -307,7 +307,7 @@ async fn pending_log_is_retained_only_when_exposed_to_caller() {
 
 #[tokio::test]
 async fn call_timeout_secs_bounds_inline_verify_deadline() {
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
     use std::time::{Duration, Instant};
 
     struct DeadlineRecorder(Mutex<Option<Instant>>);
@@ -316,7 +316,7 @@ async fn call_timeout_secs_bounds_inline_verify_deadline() {
             &'a self,
             request: VerifyRequest<'a>,
         ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
-            *self.0.lock().expect("lock") = Some(request.deadline);
+            *self.0.lock() = Some(request.deadline);
             Box::pin(async move {
                 VerifyResult {
                     executed: prepare_executed_verify(
@@ -360,7 +360,7 @@ async fn call_timeout_secs_bounds_inline_verify_deadline() {
     )
     .await;
     assert!(!out.is_error, "{}", out.text);
-    let seen = recorder.0.lock().expect("lock").expect("recorded deadline");
+    let seen = recorder.0.lock().expect("recorded deadline");
     assert_eq!(
         seen.saturating_duration_since(entered),
         Duration::from_secs(3)
@@ -371,10 +371,11 @@ async fn call_timeout_secs_bounds_inline_verify_deadline() {
 #[tokio::test]
 async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() {
     use crate::{LockDiagnostics, LockOwner};
+    use parking_lot::Mutex;
     use std::collections::BTreeSet;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     struct MultiOwners(Arc<Mutex<BTreeSet<String>>>);
     impl LockDiagnostics for MultiOwners {
@@ -387,7 +388,7 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_owned();
-            self.0.lock().expect("lock").insert(name);
+            self.0.lock().insert(name);
             Box::pin(async {
                 vec![LockOwner {
                     pid: std::process::id(),
@@ -432,7 +433,7 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
     )
     .await;
     assert!(out.is_error, "{}", out.text);
-    let recorded = seen.lock().expect("lock").clone();
+    let recorded = seen.lock().clone();
     assert!(
         recorded.contains("held1.txt") && recorded.contains("held2.txt"),
         "expected both parallel locked files to be diagnosed, saw: {recorded:?}"
@@ -462,7 +463,7 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
                 .share_mode(1)
                 .open(&self.target)
                 .expect("lock edited file during verify");
-            *self.guard.lock().expect("lock") = Some(f);
+            *self.guard.lock() = Some(f);
             Box::pin(async move {
                 VerifyResult {
                     executed: prepare_executed_verify(
@@ -514,7 +515,7 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
         rb_out.text
     );
     assert!(rb_out.text.contains("File lock: holder"), "{}", rb_out.text);
-    assert!(rb_seen.lock().expect("lock").contains("rb.txt"));
+    assert!(rb_seen.lock().contains("rb.txt"));
     let rb_data = rb_out
         .structured_content
         .expect("merged structured content");

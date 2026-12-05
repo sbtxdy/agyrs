@@ -31,6 +31,7 @@ dependencies = [
  "agyrs-verify",
  "agyrs-win32",
  "gix-hash",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tokio",
@@ -64,6 +65,7 @@ dependencies = [
  "agyrs-outline",
  "agyrs-verify",
  "gix-hash",
+ "parking_lot 0.13.0",
  "rayon",
  "regex",
  "serde",
@@ -84,6 +86,7 @@ dependencies = [
  "agyrs-snapshot",
  "agyrs-verify",
  "gix-hash",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tokio",
@@ -131,6 +134,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "parking_lot 0.13.0",
  "rayon",
  "regex",
  "regex-syntax",
@@ -150,6 +154,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "memchr",
+ "parking_lot 0.13.0",
  "proc-macro2",
  "regex",
  "serde",
@@ -184,6 +189,7 @@ dependencies = [
 name = "agyrs-win32"
 version = "3.1.1"
 dependencies = [
+ "parking_lot 0.13.0",
  "sha2 0.10.9",
  "thiserror",
  "uuid",

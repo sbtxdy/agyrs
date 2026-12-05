@@ -8,11 +8,12 @@
 
 use crate::paths::{find_git_root, normalize_lexical};
 use crate::process::{ExecOutput, exec_binary_async};
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
 #[cfg(windows)]
@@ -647,9 +648,7 @@ fn scan_config_file(path: &Path, depth: usize, state: &mut ConfigScanState) {
 
 fn lookup_cached_config_keys(root_configs: &[PathBuf]) -> Option<Vec<String>> {
     let candidate = {
-        let mut cache = GIT_CONFIG_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = GIT_CONFIG_CACHE.lock();
         cache.clock = cache.clock.wrapping_add(1);
         let now = cache.clock;
         let entry = cache.entries.get_mut(root_configs)?;
@@ -683,9 +682,7 @@ fn store_cached_config_keys(
     {
         return;
     }
-    let mut cache = GIT_CONFIG_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = GIT_CONFIG_CACHE.lock();
     cache.clock = cache.clock.wrapping_add(1);
     let now = cache.clock;
     cache.entries.insert(

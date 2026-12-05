@@ -364,7 +364,7 @@ async fn wsl_session_guard_marks_unhealthy_on_timeout_and_deducts_admission_budg
     );
 
     let total_budget = Duration::from_millis(1_000);
-    let observed_rem = Arc::new(std::sync::Mutex::new(None::<Duration>));
+    let observed_rem = Arc::new(parking_lot::Mutex::new(None::<Duration>));
     let observed_slot = Arc::clone(&observed_rem);
     let err2 = probe_wsl_with_guard_then_fallback(
         Some(sid_deduct),
@@ -373,7 +373,7 @@ async fn wsl_session_guard_marks_unhealthy_on_timeout_and_deducts_admission_budg
         total_budget,
         CancellationToken::new(),
         move |rem, _tok| async move {
-            *observed_slot.lock().unwrap() = Some(rem);
+            *observed_slot.lock() = Some(rem);
             Err(WslError::new(
                 ErrorCode::WslDetectionTimeout,
                 "deducted fallback",
@@ -385,7 +385,6 @@ async fn wsl_session_guard_marks_unhealthy_on_timeout_and_deducts_admission_budg
     assert_eq!(err2.error_code, ErrorCode::WslDetectionTimeout);
     let rem = observed_rem
         .lock()
-        .unwrap()
         .expect("fallback probe should receive remaining budget");
     assert!(
         rem < Duration::from_millis(920) && rem > Duration::ZERO,

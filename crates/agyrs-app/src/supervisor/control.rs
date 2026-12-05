@@ -6,12 +6,13 @@ use agyrs_mcp::ipc::{
     ensure_private_dir, generate_session_token, now_unix_ms, read_bounded_ndjson_line_buf,
     resolve_ipc_runtime_dir, write_ndjson_value,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -213,10 +214,7 @@ impl SupervisorControl {
 
     pub fn update_worker(&self, worker_pid: u32, worker_sha256: Option<String>) {
         let snapshot = {
-            let mut guard = self
-                .record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.record.lock();
             guard.worker_pid = worker_pid;
             guard.worker_sha256 = worker_sha256;
             guard.clone()

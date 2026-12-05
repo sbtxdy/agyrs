@@ -10,12 +10,13 @@ use crate::shared::limits::MAX_GRACEFUL_MS;
 use crate::win32::{CREATE_NO_WINDOW, SpawnedProcess, wait_process_handle};
 #[cfg(test)]
 use crate::win32::{SpawnSpec, spawn_process_no_console};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -70,14 +71,14 @@ static WSL_SESSION_GUARDS: LazyLock<Mutex<SessionGuardMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(super) fn register_session_guard(session_id: u64, control: &Arc<WslScopeControl>) {
-    let mut map = WSL_SESSION_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = WSL_SESSION_GUARDS.lock();
     map.entry(session_id)
         .or_default()
         .insert(control.unit_name.clone(), Arc::clone(control));
 }
 
 pub(super) fn unregister_session_guard(session_id: u64, unit_name: &str) {
-    let mut map = WSL_SESSION_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = WSL_SESSION_GUARDS.lock();
     if let Some(entries) = map.get_mut(&session_id) {
         entries.remove(unit_name);
         if entries.is_empty() {
@@ -89,7 +90,7 @@ pub(super) fn unregister_session_guard(session_id: u64, unit_name: &str) {
 /// Stop and drain every tracked WSL scope guard belonging to `session_id`.
 pub async fn drain_wsl_guards(session_id: u64) {
     let controls: Vec<Arc<WslScopeControl>> = {
-        let map = WSL_SESSION_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = WSL_SESSION_GUARDS.lock();
         map.get(&session_id)
             .map(|entries| entries.values().cloned().collect())
             .unwrap_or_default()
@@ -191,21 +192,14 @@ impl WslScopeControl {
             method,
         };
         if did_stop {
-            *self
-                .last_stop_result
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(result);
+            *self.last_stop_result.lock() = Some(result);
         }
         result
     }
 
     fn close_pending_child_stdin_if_unopened(&self) {
         if !self.opened.load(Ordering::Acquire) {
-            let child_in = self
-                .pending_child_stdin
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let child_in = self.pending_child_stdin.lock().take();
             drop(child_in);
         }
     }
@@ -213,11 +207,7 @@ impl WslScopeControl {
     pub(super) fn close_guard(&self) {
         self.closing.store(true, Ordering::SeqCst);
         let _ = self.exit_watch_tx.send(true);
-        let guard_in = self
-            .guard_stdin
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let guard_in = self.guard_stdin.lock().take();
         drop(guard_in);
         self.close_pending_child_stdin_if_unopened();
     }
@@ -242,12 +232,7 @@ impl WslScopeControl {
             let _ = self.exit_watch_tx.send(true);
             return;
         }
-        let Some(mut file) = self
-            .guard_stdin
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        else {
+        let Some(mut file) = self.guard_stdin.lock().take() else {
             let _ = self.exit_watch_tx.send(true);
             return;
         };
@@ -257,7 +242,7 @@ impl WslScopeControl {
         let write_op = move || {
             let ok = file.write_all(b"finished\n").is_ok() && file.flush().is_ok();
             if ok && !closing.load(Ordering::Acquire) {
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = slot.lock();
                 if !closing.load(Ordering::Acquire) {
                     *guard = Some(file);
                     return;
@@ -354,11 +339,7 @@ impl WslScopeControl {
         shell_exited: bool,
     ) -> WslStopResult {
         let _serial = self.stop_lock.lock().await;
-        if let Some(prev) = *self
-            .last_stop_result
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
+        if let Some(prev) = *self.last_stop_result.lock() {
             return prev;
         }
         let shell_exited = shell_exited || self.shell_exited.load(Ordering::Acquire);
@@ -477,10 +458,7 @@ impl WslScopeControl {
             method,
         };
         if did_stop {
-            *self
-                .last_stop_result
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(result);
+            *self.last_stop_result.lock() = Some(result);
         }
         result
     }
@@ -641,11 +619,7 @@ pub(super) fn run_wsl_guard_monitor(
         if greeting == "ready\n" {
             control.opened.store(true, Ordering::Release);
             greeting.clear();
-            let child_stdin = control
-                .pending_child_stdin
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let child_stdin = control.pending_child_stdin.lock().take();
             let cmd = std::mem::take(&mut command_bytes);
             let input = user_stdin_bytes.take();
             if let Some(mut pipe) = child_stdin {

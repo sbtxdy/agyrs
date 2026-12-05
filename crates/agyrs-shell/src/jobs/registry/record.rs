@@ -5,10 +5,11 @@ use crate::exec::{ExitSnapshot, KillReason, ProcessHandle, Runtime};
 use crate::output::OutputChannel;
 use crate::shared::error_code::ErrorCode;
 use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Execution ownership mode of a registered job.
@@ -90,7 +91,7 @@ struct JobMutableState {
 
 /// Registered job wrapping a [`ProcessHandle`] and its observable lifecycle metadata.
 ///
-/// Internal `std::sync::Mutex` locks guard only tiny scalar fields and are NEVER held across `.await`.
+/// Internal `parking_lot::Mutex` locks guard only tiny scalar fields and are NEVER held across `.await`.
 pub struct JobRecord {
     pub job_id: String,
     pub seq: u64,
@@ -182,7 +183,7 @@ impl JobRecord {
     }
 
     pub fn status(&self) -> JobStatus {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).status
+        self.state.lock().status
     }
 
     pub fn is_running(&self) -> bool {
@@ -190,22 +191,16 @@ impl JobRecord {
     }
 
     pub fn exit_code(&self) -> Option<i32> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .exit_code
+        self.state.lock().exit_code
     }
 
     pub fn killed_by(&self) -> Option<KillReason> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .killed_by
+        self.state.lock().killed_by
     }
 
     /// Returns whether tree termination failed, inspecting the live handle before settlement.
     pub fn kill_failed(&self) -> bool {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock();
         st.kill_failed || (st.status == JobStatus::Running && self.handle.kill_failed())
     }
 
@@ -249,7 +244,7 @@ impl JobRecord {
     }
 
     pub fn state_snapshot(&self) -> JobStateSnapshot {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock();
         let kill_failed =
             st.kill_failed || (st.status == JobStatus::Running && self.handle.kill_failed());
         JobStateSnapshot {
@@ -286,7 +281,7 @@ impl JobRecord {
         error_code: Option<ErrorCode>,
         hint: Option<String>,
     ) -> bool {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock();
         if st.status != JobStatus::Running {
             return false;
         }

@@ -12,11 +12,12 @@ use agyrs_core::paths::{
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const MAX_WALK_DEPTH: usize = MAX_MAX_DEPTH;
@@ -125,9 +126,7 @@ fn resolve_walk_canon_path(
     symlink_dirs: &Mutex<Vec<(PathBuf, PathBuf)>>,
 ) -> PathBuf {
     if has_symlink_dirs.load(Ordering::Relaxed) {
-        let links = symlink_dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let links = symlink_dirs.lock();
         let mut best: Option<(usize, PathBuf)> = None;
         for (link_dir, target_dir) in links.iter() {
             if let Ok(suffix) = path.strip_prefix(link_dir) {
@@ -293,7 +292,6 @@ where
     };
     visited_shards[shard_for(&canon_root)]
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(canon_root.clone());
 
     let symlink_dirs: Arc<Mutex<Vec<(PathBuf, PathBuf)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -382,9 +380,7 @@ where
             match std::fs::canonicalize(entry.path()) {
                 Ok(p) => {
                     let resolved = strip_windows_verbatim(p);
-                    let mut links = filter_symlink_dirs
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut links = filter_symlink_dirs.lock();
                     links.push((entry.path().to_path_buf(), resolved.clone()));
                     filter_has_symlinks.store(true, Ordering::Relaxed);
                     resolved
@@ -405,9 +401,7 @@ where
             let mut h = std::collections::hash_map::DefaultHasher::new();
             canon.hash(&mut h);
             let shard_idx = (h.finish() as usize) & 15;
-            let mut guard = filter_visited_shards[shard_idx]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = filter_visited_shards[shard_idx].lock();
             guard.insert(canon)
         };
         if !inserted {
@@ -512,10 +506,7 @@ where
             impl Drop for FlushOnDrop {
                 fn drop(&mut self) {
                     if !self.items.is_empty() || !self.errors.is_empty() {
-                        let mut guard = self
-                            .batches
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut guard = self.batches.lock();
                         guard.push((
                             std::mem::take(&mut self.items),
                             std::mem::take(&mut self.errors),
@@ -586,9 +577,7 @@ where
         let mut all_items: Vec<(String, Option<PathBuf>)> = Vec::new();
         let mut seen_errors: HashSet<String> = HashSet::new();
         {
-            let mut guard = batches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = batches.lock();
             let total_items: usize = guard.iter().map(|(items, _)| items.len()).sum();
             all_items.reserve(total_items);
             for (items, errs) in guard.drain(..) {

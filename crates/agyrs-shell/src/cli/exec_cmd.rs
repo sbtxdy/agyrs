@@ -11,11 +11,12 @@ use crate::session::{
 };
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_CLI_REQUEST_BYTES;
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -298,9 +299,7 @@ async fn run_exec_request(
         shared_logs.as_ref().map(|logs| {
             let logs = Arc::clone(logs);
             RawByteTap::new(move |chunk| {
-                logs.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .write_chunk(stream, chunk);
+                logs.lock().write_chunk(stream, chunk);
             })
         })
     };
@@ -319,18 +318,16 @@ async fn run_exec_request(
     service.close().await;
 
     if let Some(ref logs) = shared_logs {
-        logs.lock().unwrap_or_else(|e| e.into_inner()).close();
+        logs.lock().close();
     }
 
     let outcome_val = outcome_res?;
-    let sig = *ctx.interrupted.lock().unwrap_or_else(|e| e.into_inner());
+    let sig = *ctx.interrupted.lock();
     let map = match outcome_val {
         Value::Object(m) => m,
         _ => base_result_map(),
     };
-    let logs_guard = shared_logs
-        .as_ref()
-        .map(|logs| logs.lock().unwrap_or_else(|e| e.into_inner()));
+    let logs_guard = shared_logs.as_ref().map(|logs| logs.lock());
     Ok(format_ordered_cli_outcome(
         map,
         sig,
@@ -414,7 +411,7 @@ pub async fn run_exec(
     let sig_task = tokio::spawn(async move {
         let sig = wait_for_interrupt_signal().await;
         {
-            let mut guard = sig_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = sig_store.lock();
             if guard.is_none() {
                 *guard = Some(sig);
             }

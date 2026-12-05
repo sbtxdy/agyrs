@@ -10,13 +10,14 @@ use crate::win32::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -63,7 +64,7 @@ impl SessionWslGuard {
     }
 
     pub(super) fn register_scope(&self, unit_name: &str, control: &Arc<WslScopeControl>) {
-        let mut map = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.watchers.lock();
         if map.len() >= 64 {
             map.retain(|_, weak| weak.strong_count() > 0);
         }
@@ -129,28 +130,19 @@ impl SessionWslGuard {
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending_replies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(seq, tx);
+        self.pending_replies.lock().insert(seq, tx);
         if self
             .write_line(&format!("{verb} {seq} {unit_name}\n"))
             .is_err()
         {
-            self.pending_replies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&seq);
+            self.pending_replies.lock().remove(&seq);
             self.mark_unhealthy();
             return None;
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(payload)) => Some(payload),
             _ => {
-                self.pending_replies
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&seq);
+                self.pending_replies.lock().remove(&seq);
                 self.mark_unhealthy();
                 None
             }
@@ -184,7 +176,7 @@ impl SessionWslGuard {
             self.mark_unhealthy();
             return false;
         }
-        let mut slot = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.stdin_tx.lock();
         if !self.closing.load(Ordering::Acquire) && !self.unhealthy.load(Ordering::Acquire) {
             *slot = Some(tx);
         }
@@ -199,7 +191,7 @@ impl SessionWslGuard {
             ));
         }
         let tx = {
-            let guard = self.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.stdin_tx.lock();
             guard.clone()
         }
         .ok_or_else(|| {
@@ -220,29 +212,17 @@ impl SessionWslGuard {
 
     fn close_stdin(&self) {
         self.closing.store(true, Ordering::Release);
-        let tx = self
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let tx = self.stdin_tx.lock().take();
         drop(tx);
     }
 
     pub(super) fn mark_unhealthy(&self) {
         if !self.unhealthy.swap(true, Ordering::AcqRel) {
             self.close_stdin();
-            self.pending_replies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            self.pending_replies.lock().clear();
             remove_daemon_if_same_ptr(&self.key, self);
-            let watchers: Vec<Weak<WslScopeControl>> = self
-                .watchers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, weak)| weak)
-                .collect();
+            let watchers: Vec<Weak<WslScopeControl>> =
+                self.watchers.lock().drain().map(|(_, weak)| weak).collect();
             for weak in watchers {
                 if let Some(ctrl) = weak.upgrade() {
                     ctrl.on_session_guard_exited();
@@ -256,7 +236,7 @@ impl SessionWslGuard {
 
     fn set_ready(&self, ok: bool) {
         let (lock, cvar) = &self.ready_state;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock();
         if state.is_none() {
             *state = Some(ok);
             cvar.notify_all();
@@ -266,16 +246,13 @@ impl SessionWslGuard {
     fn wait_ready_blocking(&self, timeout: Duration) -> bool {
         let (lock, cvar) = &self.ready_state;
         let deadline = Instant::now() + timeout;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock.lock();
         while state.is_none() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return false;
             }
-            let (guard, wait_res) = cvar
-                .wait_timeout(state, rem)
-                .unwrap_or_else(|e| e.into_inner());
-            state = guard;
+            let wait_res = cvar.wait_for(&mut state, rem);
             if wait_res.timed_out() && state.is_none() {
                 return false;
             }
@@ -308,23 +285,14 @@ impl SessionWslGuard {
             return;
         }
         if let Some(unit) = line.strip_prefix("RETAINED ") {
-            let weak = self
-                .watchers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(unit)
-                .cloned();
+            let weak = self.watchers.lock().get(unit).cloned();
             if let Some(ctrl) = weak.and_then(|w| w.upgrade()) {
                 ctrl.on_session_guard_retained();
             }
             return;
         }
         if let Some(unit) = line.strip_prefix("STOPPED ") {
-            let weak = self
-                .watchers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(unit);
+            let weak = self.watchers.lock().remove(unit);
             if let Some(ctrl) = weak.and_then(|w| w.upgrade()) {
                 ctrl.on_session_guard_stopped();
             }
@@ -334,11 +302,7 @@ impl SessionWslGuard {
             let mut parts = rest.splitn(2, ' ');
             if let Some(seq_str) = parts.next()
                 && let Ok(seq) = seq_str.parse::<u64>()
-                && let Some(tx) = self
-                    .pending_replies
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&seq)
+                && let Some(tx) = self.pending_replies.lock().remove(&seq)
             {
                 let payload = parts.next().unwrap_or("").to_string();
                 let _ = tx.send(payload);
@@ -348,9 +312,7 @@ impl SessionWslGuard {
 }
 
 fn remove_daemon_if_same_ptr(key: &SessionDaemonKey, target: *const SessionWslGuard) {
-    let mut map = WSL_SESSION_DAEMONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = WSL_SESSION_DAEMONS.lock();
     if map
         .get(key)
         .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), target))
@@ -377,9 +339,7 @@ pub(super) fn acquire_session_guard(
     }
     let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
     let existing = {
-        let map = WSL_SESSION_DAEMONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let map = WSL_SESSION_DAEMONS.lock();
         map.get(&key).filter(|g| g.is_alive()).cloned()
     };
     if let Some(guard) = existing {
@@ -456,9 +416,7 @@ pub(super) fn acquire_session_guard(
         Aborted,
     }
     let outcome = {
-        let mut map = WSL_SESSION_DAEMONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = WSL_SESSION_DAEMONS.lock();
         if session_close.is_some_and(CancellationToken::is_cancelled) {
             InsertOutcome::Aborted
         } else if let Some(cur) = map.get(&key).filter(|g| g.is_alive()) {
@@ -564,26 +522,16 @@ fn run_session_guard_monitor(
         }
     }
     let _ = wait_process_handle(&guard.guard_proc);
-    let was_ready = *guard
-        .ready_state
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        == Some(true);
+    let was_ready = *guard.ready_state.0.lock() == Some(true);
     if !was_ready {
         invalidate_wsl_probe_cache();
     }
     guard.set_ready(false);
     guard.close_stdin();
-    guard
-        .pending_replies
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    guard.pending_replies.lock().clear();
     let watchers: Vec<Weak<WslScopeControl>> = guard
         .watchers
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .drain()
         .map(|(_, weak)| weak)
         .collect();
@@ -607,18 +555,10 @@ pub async fn probe_wsl_cwd_via_session_guard(
 ) -> Option<Result<String, ()>> {
     let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
     let guard = {
-        let map = WSL_SESSION_DAEMONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let map = WSL_SESSION_DAEMONS.lock();
         map.get(&key).filter(|g| g.is_alive()).cloned()
     }?;
-    if *guard
-        .ready_state
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        != Some(true)
-    {
+    if *guard.ready_state.0.lock() != Some(true) {
         return None;
     }
     guard.verify_cwd(linux_candidate, timeout).await
@@ -628,9 +568,7 @@ pub async fn probe_wsl_cwd_via_session_guard(
 pub(crate) use tests::{is_session_guard_registered_for_test, spawn_mock_session_guard_for_test};
 
 fn take_session_daemons(session_id: u64) -> Vec<Arc<SessionWslGuard>> {
-    let mut map = WSL_SESSION_DAEMONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = WSL_SESSION_DAEMONS.lock();
     let keys: Vec<SessionDaemonKey> = map
         .keys()
         .filter(|(sid, _)| *sid == session_id)

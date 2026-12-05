@@ -8,10 +8,11 @@ use crate::jobs::text_wait::{
     SearchResume, TextMatch, WaitOptions, drain_buffered_abort, wait_for_abort,
 };
 use crate::win32::{PortOwnerInfo, lookup_port_owner, probe_loopback_port_owners};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -275,7 +276,7 @@ async fn probe_single_host_fallback(
 
         if let Some(owner) = probe_res {
             {
-                let mut slot = last_owner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slot = last_owner.lock();
                 *slot = Some(owner);
             }
 
@@ -336,13 +337,13 @@ async fn probe_dual_stack(
 
         match step {
             DualProbeStep::Listening { host, owner } => {
-                let mut slot = last_owner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slot = last_owner.lock();
                 *slot = Some(owner);
                 return ProbeResult::Listening { host, owner };
             }
             DualProbeStep::Foreign(owner) => {
                 {
-                    let mut slot = last_owner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut slot = last_owner.lock();
                     *slot = Some(owner);
                 }
                 let _ = first_probe_tx.send(true);
@@ -448,9 +449,7 @@ async fn wait_for_port_only(
         first_outcome
     };
 
-    let owner_info = outcome
-        .2
-        .or_else(|| *last_owner.lock().unwrap_or_else(|e| e.into_inner()));
+    let owner_info = outcome.2.or_else(|| *last_owner.lock());
 
     PortWaitOutcome {
         host: outcome.1.map(str::to_string),

@@ -74,10 +74,7 @@ fn spawn_registered_mock_session_guard(
         "spawn mock session guard stdin writer"
     );
 
-    WSL_SESSION_DAEMONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, Arc::clone(&guard));
+    WSL_SESSION_DAEMONS.lock().insert(key, Arc::clone(&guard));
 
     let monitor_guard = Arc::clone(&guard);
     let stdout = spawned.stdout;
@@ -171,10 +168,7 @@ pub(crate) fn spawn_mock_session_guard_for_test(
 #[cfg(windows)]
 pub(crate) fn is_session_guard_registered_for_test(session_id: u64, distro: &str) -> bool {
     let key: SessionDaemonKey = (session_id, distro.to_ascii_lowercase());
-    WSL_SESSION_DAEMONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&key)
+    WSL_SESSION_DAEMONS.lock().contains_key(&key)
 }
 
 #[cfg(windows)]

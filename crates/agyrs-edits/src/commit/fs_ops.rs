@@ -7,12 +7,12 @@ use agyrs_core::paths::{
     is_windows_unc_path, normalize_lexical, rel_posix_under, resolve_checked_path, resolve_path,
     strip_windows_verbatim, to_posix_path, validate_existing_dir,
 };
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
 
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
 pub const ENV_WRITABLE_DIRS: &str = "AGYRS_WRITABLE_DIRS";
@@ -54,9 +54,7 @@ fn anchor_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, P
 
 pub fn set_process_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<(), String> {
     let roots = anchor_writable_dirs(base, dirs)?;
-    *PROCESS_WRITABLE_DIRS
-        .write()
-        .unwrap_or_else(|err| err.into_inner()) = roots;
+    *PROCESS_WRITABLE_DIRS.write() = roots;
     Ok(())
 }
 
@@ -91,13 +89,7 @@ pub(crate) fn collect_writable_roots(
     extra_dirs: &[PathBuf],
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut roots = vec![(base.0.to_owned(), base.1.to_owned())];
-    roots.extend(
-        PROCESS_WRITABLE_DIRS
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .iter()
-            .cloned(),
-    );
+    roots.extend(PROCESS_WRITABLE_DIRS.read().iter().cloned());
     roots.extend(collect_env_writable_dirs(base.0));
     roots.extend(anchor_writable_dirs(base.0, extra_dirs)?);
     Ok(roots)
@@ -112,7 +104,6 @@ pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
         || matches(&canon_ws)
         || PROCESS_WRITABLE_DIRS
             .read()
-            .unwrap_or_else(|err| err.into_inner())
             .iter()
             .any(|(norm, canon)| matches(norm) || matches(canon))
         || collect_env_writable_dirs(&norm_ws)
@@ -122,9 +113,7 @@ pub(crate) fn inside_writable_workspace(path: &Path, workspace: &Path) -> bool {
 
 /// Registers process-wide `--read-only-dir` boundaries enforced on every `apply_edits` call.
 pub fn set_process_read_only_dirs(dirs: Vec<PathBuf>) {
-    let mut guard = PROCESS_READ_ONLY_DIRS
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = PROCESS_READ_ONLY_DIRS.write();
     *guard = dirs;
 }
 
@@ -134,10 +123,7 @@ pub(crate) fn collect_read_only_dir_boundaries(
     base_cwd: &Path,
     extra_dirs: &[PathBuf],
 ) -> Vec<(PathBuf, PathBuf)> {
-    let mut raw_dirs = PROCESS_READ_ONLY_DIRS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let mut raw_dirs = PROCESS_READ_ONLY_DIRS.read().clone();
     if let Some(env_val) = std::env::var_os(ENV_READ_ONLY_DIRS) {
         for dir in std::env::split_paths(&env_val) {
             if !dir.as_os_str().is_empty() {
@@ -457,7 +443,7 @@ impl DirCaseCache {
         let dir = link_path.parent()?;
         let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
         {
-            let guard = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.dirs.lock();
             if let Some(cached) = guard.get(dir) {
                 return cached
                     .as_ref()
@@ -474,7 +460,7 @@ impl DirCaseCache {
             }
             map
         });
-        let mut guard = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.dirs.lock();
         let entry_map = guard.entry(dir.to_path_buf()).or_insert(scanned);
         entry_map
             .as_ref()
