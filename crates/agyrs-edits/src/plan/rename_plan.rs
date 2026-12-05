@@ -305,8 +305,7 @@ fn plan_same_key_rename(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let is_case_only = cfg!(windows)
-        && actual_src.is_some()
+    let is_case_only = actual_src.is_some()
         && src_base.to_lowercase() == dst_base.to_lowercase()
         && src_base != dst_base;
 
@@ -398,6 +397,7 @@ enum MoveStatus {
 
 struct MoveRenameState<'a> {
     item: &'a MergedEditEntry,
+    actual_src_path: PathBuf,
     src_key: String,
     dst_key: String,
     effective_dest_path: PathBuf,
@@ -440,8 +440,14 @@ pub(crate) fn plan_rename_batch(
         let Some(ref ren_target) = item.rename_target_path else {
             continue;
         };
-        let src_key = normalize_path_key(&item.write_target_path);
-        let dst_key = normalize_path_key(ren_target);
+        let actual_src_path = dir_cache
+            .resolve_actual_disk_path(&item.write_target_path)
+            .unwrap_or_else(|| item.write_target_path.clone());
+        let effective_dest_path = dir_cache
+            .resolve_windows_short_alias_path(ren_target)
+            .unwrap_or_else(|| ren_target.clone());
+        let src_key = normalize_path_key(&actual_src_path);
+        let dst_key = normalize_path_key(&effective_dest_path);
         if src_key == dst_key {
             plan_same_key_rename(item, plans, errors, conflicts, dir_cache);
             continue;
@@ -449,9 +455,10 @@ pub(crate) fn plan_rename_batch(
         idx_by_src_key.insert(src_key.clone(), move_states.len());
         move_states.push(MoveRenameState {
             item,
+            actual_src_path,
             src_key,
             dst_key,
-            effective_dest_path: ren_target.clone(),
+            effective_dest_path,
             source: None,
             dest_info: None,
             dep_src_key: None,
@@ -460,9 +467,7 @@ pub(crate) fn plan_rename_batch(
     }
 
     for state in &mut move_states {
-        let actual_src = dir_cache
-            .resolve_actual_disk_path(&state.item.write_target_path)
-            .unwrap_or_else(|| state.item.write_target_path.clone());
+        let actual_src = std::mem::take(&mut state.actual_src_path);
         match inspect_rename_source(state.item, actual_src, false, conflicts) {
             Ok(source) => state.source = Some(source),
             Err(errs) => {

@@ -191,12 +191,13 @@ pub(super) fn candidate_encodings_for_buffer(
         out.push("utf-8");
     }
     if !matches!(exclude, RequestedEncoding::Gb18030 | RequestedEncoding::Gbk)
+        && detect_utf16_bom(buf).is_none()
         && !is_likely_binary(buf)
+        && encoding_rs::GB18030
+            .decode_without_bom_handling_and_without_replacement(buf)
+            .is_some()
     {
-        let (_, _, had_errors) = encoding_rs::GB18030.decode(buf);
-        if !had_errors {
-            out.push("gb18030");
-        }
+        out.push("gb18030");
     }
     if let Some(kind) = detect_utf16_bom(buf).or_else(|| detect_bomless_utf16(buf)) {
         match kind {
@@ -389,6 +390,34 @@ mod tests {
         assert_eq!(
             diagnose_explicit_encoding_ambiguity(b"pure ascii", RequestedEncoding::Gb18030),
             None
+        );
+    }
+
+    #[test]
+    fn candidate_sniffing_excludes_gb18030_for_nul_free_cjk_utf16_bom() {
+        let le_cjk = encode_text_buffer("中文测试", DetectedEncoding::Utf16Le, true);
+        assert!(
+            !is_likely_binary(&le_cjk),
+            "fixture must contain no NUL bytes"
+        );
+        assert_eq!(
+            candidate_encodings_for_buffer(&le_cjk, RequestedEncoding::Utf8),
+            vec!["utf-16le"]
+        );
+        let utf8_err = decode_text_buffer(&le_cjk, "cjk_le.txt", RequestedEncoding::Utf8, true)
+            .expect_err("utf-16le bom rejected under explicit utf-8");
+        let msg = utf8_err.to_string();
+        assert!(msg.contains("candidates: utf-16le"), "{msg}");
+        assert!(!msg.contains("gb18030"), "{msg}");
+
+        let be_cjk = encode_text_buffer("中文测试", DetectedEncoding::Utf16Be, true);
+        assert!(
+            !is_likely_binary(&be_cjk),
+            "fixture must contain no NUL bytes"
+        );
+        assert_eq!(
+            candidate_encodings_for_buffer(&be_cjk, RequestedEncoding::Utf8),
+            vec!["utf-16be"]
         );
     }
 }

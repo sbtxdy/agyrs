@@ -2,7 +2,7 @@
 
 use crate::commit::fs_ops::{
     canonicalize_link_path, canonicalize_target_path, find_matching_read_only_dir,
-    is_git_internal_path, is_path_within_dir,
+    is_git_internal_path, is_path_within_dir, resolve_windows_short_alias_path,
 };
 use crate::commit::identity::{PathIdentity, resolve_path_identity};
 use crate::types::{EditHunk, FileEditInput, MergedEditEntry};
@@ -22,14 +22,9 @@ fn components_eq(a: Component<'_>, b: Component<'_>) -> bool {
             .as_os_str()
             .to_string_lossy()
             .eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy()),
-        (Component::Normal(na), Component::Normal(nb)) => {
-            if cfg!(any(windows, target_os = "macos")) {
-                na.to_string_lossy()
-                    .eq_ignore_ascii_case(&nb.to_string_lossy())
-            } else {
-                na == nb
-            }
-        }
+        (Component::Normal(na), Component::Normal(nb)) => na
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy()),
         _ => false,
     }
 }
@@ -142,7 +137,9 @@ fn resolve_safe_paths(
             (real_path, Some(link_path))
         }
     } else if operates_on_link {
-        (canonicalize_link_path(abs_path), None)
+        let link_path = canonicalize_link_path(abs_path);
+        let resolved = resolve_windows_short_alias_path(&link_path).unwrap_or(link_path);
+        (resolved, None)
     } else {
         (canonicalize_target_path(abs_path), None)
     };

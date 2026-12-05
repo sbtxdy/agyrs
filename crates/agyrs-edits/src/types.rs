@@ -146,7 +146,6 @@ pub(crate) struct CasMetadata {
     pub(crate) len: u64,
     pub(crate) modified: Option<SystemTime>,
     pub(crate) captured_at: SystemTime,
-    pub(crate) permissions: Option<Permissions>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

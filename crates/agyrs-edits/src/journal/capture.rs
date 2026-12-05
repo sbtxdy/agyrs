@@ -1,6 +1,6 @@
 use super::{Change, Image, Record, digest};
 use crate::commit::fs_ops::normalize_path_key;
-use crate::types::{CasMetadata, PlanKind, PlannedWrite};
+use crate::types::{PlanKind, PlannedWrite};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,7 @@ pub(super) struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    fn image(
-        &mut self,
-        bytes: Option<&'a [u8]>,
-        link: Option<&Path>,
-        meta: Option<&CasMetadata>,
-    ) -> io::Result<Image> {
+    fn image(&mut self, bytes: Option<&'a [u8]>, link: Option<&Path>) -> io::Result<Image> {
         if let Some(link) = link {
             return Ok(Image::Link(link.to_owned()));
         }
@@ -26,8 +21,7 @@ impl<'a> Capture<'a> {
         };
         let hash = digest(bytes)?;
         self.blobs.entry(hash.clone()).or_insert(bytes);
-        let _ = meta;
-        Ok(Image::File { hash, mode: None })
+        Ok(Image::File(hash))
     }
 
     pub fn from_plans(
@@ -47,7 +41,6 @@ impl<'a> Capture<'a> {
             let img = batch.image(
                 p.original_bytes.as_deref(),
                 p.original_symlink_target.as_deref(),
-                p.original_meta.as_ref(),
             )?;
             paths.insert(
                 normalize_path_key(&p.write_target_path),
@@ -64,7 +57,6 @@ impl<'a> Capture<'a> {
                 let img = batch.image(
                     p.dest_original_bytes.as_deref(),
                     p.dest_original_symlink_target.as_deref(),
-                    p.dest_original_meta.as_ref(),
                 )?;
                 paths
                     .entry(normalize_path_key(dest))
@@ -81,11 +73,11 @@ impl<'a> Capture<'a> {
                 .as_ref()
                 .unwrap_or(&p.write_target_path);
             let link = p.restore_link.as_deref().or_else(|| {
-                (p.kind == PlanKind::Rename)
+                (p.kind == PlanKind::Rename && !p.replace_symlink_entry && p.hunk_count == 0)
                     .then_some(p.original_symlink_target.as_deref())
                     .flatten()
             });
-            let new = batch.image(Some(&p.new_bytes), link, p.original_meta.as_ref())?;
+            let new = batch.image(Some(&p.new_bytes), link)?;
             let change = paths
                 .get_mut(&normalize_path_key(dest))
                 .expect("destination registered");

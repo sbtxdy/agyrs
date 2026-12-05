@@ -267,6 +267,18 @@ pub(crate) fn within_max_depth(rel_from_search: &str, max_depth: Option<usize>) 
     depth <= max_d
 }
 
+fn has_blind_spot_scope_mismatch(
+    state: &agyrs_core::workspace::RepoState,
+    sub_prefix: &str,
+    query: &SearchQuery,
+    filters: &[Option<&ParsedGlobFilter>],
+) -> bool {
+    (state.unreachable_dirs > 0 || state.skipped_errors > 0)
+        && (!sub_prefix.is_empty()
+            || query.max_depth.is_some()
+            || filters.iter().flatten().any(|f| !f.negatives.is_empty()))
+}
+
 /// Attempts to execute a directory `type: "glob"` query entirely from the live in-memory catalog.
 pub(crate) fn try_run_indexed_glob(
     query: &SearchQuery,
@@ -315,6 +327,12 @@ pub(crate) fn try_run_indexed_glob(
     if !state.initialized
         || state.has_symlinks
         || state.catalog_truncated
+        || has_blind_spot_scope_mismatch(
+            &state,
+            &sub_prefix,
+            query,
+            &[Some(&pattern_filter), extra_glob_filter.as_ref()],
+        )
         || !is_indexed_subdir_tracked(&state, &sub_prefix)
     {
         return None;
@@ -389,6 +407,10 @@ pub(crate) fn try_run_indexed_glob(
         }
     }
 
+    let unreachable_dirs = state.unreachable_dirs;
+    let unreachable_dir_samples = state.unreachable_dir_samples.clone();
+    let skipped_errors = state.skipped_errors;
+    let skipped_samples = state.skipped_samples.clone();
     drop(state);
 
     let walked = WalkResult {
@@ -397,10 +419,10 @@ pub(crate) fn try_run_indexed_glob(
         timed_out: false,
         cancelled: false,
         dirs_truncated: false,
-        unreachable_dirs: 0,
-        unreachable_dir_samples: Vec::new(),
-        skipped_errors: 0,
-        skipped_samples: Vec::new(),
+        unreachable_dirs,
+        unreachable_dir_samples,
+        skipped_errors,
+        skipped_samples,
     };
 
     Some(Ok(finalize_glob_walk_output(
@@ -491,6 +513,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         || state.catalog_truncated
         || !state.content_loaded
         || state.content_partial
+        || has_blind_spot_scope_mismatch(&state, &sub_prefix, query, &[glob_filter.as_ref()])
         || !is_indexed_subdir_tracked(&state, &sub_prefix)
     {
         return None;
@@ -599,6 +622,10 @@ pub(crate) fn try_run_indexed_text_or_regex(
         filtered_indices.push(idx);
     }
 
+    let mut skips = SkipTracker::new(query.encoding_label.as_deref());
+    skips.merge_unreachable_dirs(state.unreachable_dirs, &state.unreachable_dir_samples);
+    skips.merge_unreadable(state.skipped_errors, &state.skipped_samples);
+
     let total_targets = filtered_indices.len();
     if total_targets == 0 {
         let empty_hint = if query.glob.is_some() {
@@ -625,6 +652,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
             TextSearchResult {
                 external_base,
                 empty_hint,
+                skip_notes: skips.to_info(),
                 ..TextSearchResult::default()
             },
             AstPostprocessStats::default(),
@@ -702,8 +730,12 @@ pub(crate) fn try_run_indexed_text_or_regex(
             IndexedDecodeKind::NonUtf8Auto if query.encoding == RequestedEncoding::Utf8 => {
                 FileScanOutcome::EncodingSkip(make_display())
             }
+            IndexedDecodeKind::Utf16Bomless if query.encoding == RequestedEncoding::Utf8 => {
+                FileScanOutcome::BinarySkip
+            }
             IndexedDecodeKind::Utf8
             | IndexedDecodeKind::Utf16Bom
+            | IndexedDecodeKind::Utf16Bomless
             | IndexedDecodeKind::NonUtf8Auto => {
                 let Some(ref text) = cand.text else {
                     return FileScanOutcome::NoMatch;
@@ -747,13 +779,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         }
     };
 
-    let mut acc = QueryAccumulator::new(
-        query,
-        false,
-        post_per_file_cap,
-        run_enclosing,
-        SkipTracker::new(query.encoding_label.as_deref()),
-    );
+    let mut acc = QueryAccumulator::new(query, false, post_per_file_cap, run_enclosing, skips);
     acc.next_unscanned_offset = total_targets;
 
     let mut cursor = 0usize;

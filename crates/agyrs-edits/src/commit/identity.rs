@@ -21,9 +21,6 @@ pub(crate) enum PathIdentity {
 /// On Windows, normal path components are lowercased and stripped of trailing ASCII spaces
 /// and dots (matching Win32 filename normalization rules so `foo.txt.` and `FOO.TXT` collide).
 pub(crate) fn normalize_identity_path_key(path: &Path) -> String {
-    if !cfg!(windows) {
-        return path.to_string_lossy().into_owned();
-    }
     let mut out = String::new();
     let mut need_sep = false;
     for comp in path.components() {

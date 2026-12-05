@@ -8,12 +8,9 @@ use crate::paths::{
     rel_posix_under, strip_windows_verbatim,
 };
 use notify::event::{CreateKind, RemoveKind};
-use notify::{Event, EventKind};
-#[cfg(not(target_os = "linux"))]
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,8 +31,10 @@ pub enum IndexedDecodeKind {
     Unloaded,
     /// Valid UTF-8 (with any UTF-8 BOM stripped).
     Utf8,
-    /// Valid UTF-16 BOM text (decoded cleanly under both `Auto` and `Utf8`, matching `agyrs-search/decode.rs`).
+    /// Valid UTF-16 with BOM (decoded cleanly under both `Auto` and `Utf8`, matching `agyrs-search/decode.rs`).
     Utf16Bom,
+    /// Valid BOM-less UTF-16 (decoded under `Auto`, skipped as binary under explicit `Utf8`, matching `agyrs-search/decode.rs`).
+    Utf16Bomless,
     /// Valid GB18030 or lossy-decoded non-UTF-8 text (errors under strict `Utf8`).
     NonUtf8Auto,
     /// Genuine binary file (NUL bytes without UTF-16 BOM).
@@ -73,6 +72,10 @@ pub struct RepoState {
     pub watcher_active: bool,
     pub has_symlinks: bool,
     pub catalog_truncated: bool,
+    pub unreachable_dirs: usize,
+    pub unreachable_dir_samples: Vec<String>,
+    pub skipped_errors: usize,
+    pub skipped_samples: Vec<String>,
     pub catalog_generation: u64,
     pub content_generation: u64,
     pub manifest_generation: u64,
@@ -94,7 +97,8 @@ pub struct RepoState {
     pub lex_rank: Vec<usize>,
     /// Indices of oversized (`> MAX_INDEXED_FILE_BYTES`) or unreadable files (usually empty).
     pub special_skip_indices: Vec<usize>,
-    /// Indices of files with `IndexedDecodeKind::NonUtf8Auto` (usually empty in UTF-8 repos).
+    /// Indices of files with `IndexedDecodeKind::NonUtf8Auto` or `IndexedDecodeKind::Utf16Bomless`
+    /// (usually empty in UTF-8 repos; consulted under strict `RequestedEncoding::Utf8`).
     pub non_utf8_auto_indices: Vec<usize>,
     pub content_loaded: bool,
     /// True when the repo exceeded the engine's memory budget so RAM content is incomplete.
@@ -112,6 +116,10 @@ impl RepoState {
             watcher_active: false,
             has_symlinks: false,
             catalog_truncated: false,
+            unreachable_dirs: 0,
+            unreachable_dir_samples: Vec::new(),
+            skipped_errors: 0,
+            skipped_samples: Vec::new(),
             catalog_generation: 0,
             content_generation: 0,
             manifest_generation: 0,
@@ -180,7 +188,10 @@ impl RepoState {
             ) || f.fingerprint.len > MAX_INDEXED_FILE_BYTES
             {
                 self.special_skip_indices.push(idx);
-            } else if f.decode_kind == IndexedDecodeKind::NonUtf8Auto {
+            } else if matches!(
+                f.decode_kind,
+                IndexedDecodeKind::NonUtf8Auto | IndexedDecodeKind::Utf16Bomless
+            ) {
                 self.non_utf8_auto_indices.push(idx);
             }
         }
@@ -822,17 +833,8 @@ pub(super) fn handle_notify_event(
         }
 
         let first_seg = rel_posix.split('/').next().unwrap_or("");
-        let is_git_dir = if cfg!(windows) {
-            first_seg.eq_ignore_ascii_case(".git")
-        } else {
-            first_seg == ".git"
-        };
-        if is_git_dir {
-            let rel_cmp = if cfg!(windows) {
-                Cow::Owned(rel_posix.to_ascii_lowercase())
-            } else {
-                Cow::Borrowed(rel_posix.as_str())
-            };
+        if first_seg.eq_ignore_ascii_case(".git") {
+            let rel_cmp = rel_posix.to_ascii_lowercase();
             if rel_cmp.starts_with(".git/objects") || rel_cmp.starts_with(".git/logs") {
                 continue;
             }
@@ -950,7 +952,8 @@ pub fn is_agy_transient_file(name: &str) -> bool {
         || (name.starts_with('.')
             && (name.contains(".agy-tmp-")
                 || name.contains(".agy-bak-")
-                || name.contains(".agy-rb-")))
+                || name.contains(".agy-rb-")
+                || name.contains(".agy-link-")))
 }
 
 pub(super) fn is_manifest_rel_path(rel_posix: &str) -> bool {

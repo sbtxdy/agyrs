@@ -443,11 +443,19 @@ impl RepoHandle {
                     .iter()
                     .zip(new_files.iter())
                     .all(|(old, new)| old.id == new.id && old.rel_posix == new.rel_posix);
+            let walk_errors_changed = state.unreachable_dirs != walked.unreachable_dirs
+                || state.skipped_errors != walked.skipped_errors
+                || state.unreachable_dir_samples != walked.unreachable_dir_samples
+                || state.skipped_samples != walked.skipped_samples;
             state.in_git_repo = in_git_repo;
             state.initialized = true;
             state.watcher_active = watcher_active;
             state.has_symlinks = walked.has_symlinks;
             state.catalog_truncated = walked.truncated;
+            state.unreachable_dirs = walked.unreachable_dirs;
+            state.unreachable_dir_samples = walked.unreachable_dir_samples;
+            state.skipped_errors = walked.skipped_errors;
+            state.skipped_samples = walked.skipped_samples;
             state.next_file_id = next_file_id;
             state.files = new_files;
             state.dirs = walked.dirs;
@@ -461,7 +469,7 @@ impl RepoHandle {
             state.content_partial = content_partial;
             state.content_bytes = total_content_bytes;
             state.trigrams = final_trigrams;
-            if prev_catalog_changed || catalog_changed_by_len {
+            if prev_catalog_changed || catalog_changed_by_len || walk_errors_changed {
                 state.catalog_generation += 1;
             }
             if prev_content_changed || prev_catalog_changed || catalog_changed_by_len {
@@ -480,9 +488,6 @@ impl RepoHandle {
     }
 
     /// Populates RAM text and `TrigramIndex` for an already-initialized catalog-only `RepoState`.
-    ///
-    /// Performs all disk reads and `TrigramIndex::build_from_files` outside `state.write()`,
-    /// then commits texts, `content_bytes`, flags, and `trigrams` atomically in one write lock.
     pub(super) fn populate_content_and_trigrams(&self) {
         let (targets, ids_by_idx, paths_by_idx): (Vec<LoadTarget>, Vec<u32>, Vec<PathBuf>) = {
             let state = self.state.read();

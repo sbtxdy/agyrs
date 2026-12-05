@@ -70,7 +70,6 @@ pub fn detect_watch_mode_hint(command: &str) -> Option<&'static str> {
 
 fn build_verify_shell_invocation(
     command: &str,
-    is_windows: bool,
     has_env: impl Fn(&str) -> bool,
     windows_bash: Option<&Path>,
     path_env: impl FnOnce(Option<&Path>) -> Option<String>,
@@ -80,13 +79,6 @@ fn build_verify_shell_invocation(
         .filter(|(k, _)| !has_env(k))
         .map(|(k, v)| (k, v.to_string()))
         .collect();
-    if !is_windows {
-        return (
-            "sh".to_string(),
-            Vec::from(["-c", "--", command].map(str::to_owned)),
-            env_pairs,
-        );
-    }
     if !has_env("PYTHONUTF8") {
         env_pairs.push(("PYTHONUTF8", "1".to_string()));
     }
@@ -109,9 +101,6 @@ fn build_verify_shell_invocation(
 }
 
 fn cached_windows_git_bash() -> Option<&'static Path> {
-    if !cfg!(windows) {
-        return None;
-    }
     static WINDOWS_GIT_BASH: OnceLock<Option<PathBuf>> = OnceLock::new();
     WINDOWS_GIT_BASH
         .get_or_init(find_windows_git_bash)
@@ -127,14 +116,7 @@ pub async fn execute_verify_shell(
     let windows_bash = cached_windows_git_bash();
     let (program, args, owned_env) = build_verify_shell_invocation(
         command,
-        cfg!(windows),
-        |key| {
-            if cfg!(windows) {
-                std::env::var_os(key).is_some()
-            } else {
-                std::env::vars_os().any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
-            }
-        },
+        |key| std::env::var_os(key).is_some(),
         windows_bash,
         |bash| bash.map_or_else(windows_refreshed_path_env, windows_git_bash_path_env),
     );
@@ -367,7 +349,6 @@ mod tests {
         // 1. Windows Git Bash branch injects CI, NO_COLOR, PYTHONUTF8, MSYS_NO_PATHCONV, and PATH.
         let (prog_bash, args_bash, env_bash) = build_verify_shell_invocation(
             "pytest -q",
-            true,
             |_| false,
             Some(Path::new(r"C:\Program Files\Git\usr\bin\bash.exe")),
             |bash| {
@@ -389,7 +370,6 @@ mod tests {
         // 2. Windows cmd.exe fallback injects PYTHONUTF8 and refreshed registry PATH (no MSYS_NO_PATHCONV).
         let (prog_cmd, args_cmd, env_cmd) = build_verify_shell_invocation(
             "python -c \"print(1)\"",
-            true,
             |k| k.eq_ignore_ascii_case("CI"),
             None,
             |bash| {
@@ -405,29 +385,13 @@ mod tests {
         assert!(!env_cmd.iter().any(|(k, _)| *k == "MSYS_NO_PATHCONV"));
         assert!(env_cmd.contains(&("PATH", r"C:\proc;C:\reg".to_string())));
 
-        // 3. Respects existing PYTHONUTF8 env var on Windows and skips Windows-only env on Unix.
+        // 3. Respects existing PYTHONUTF8 env var on Windows.
         let (_, _, env_keep_py) = build_verify_shell_invocation(
             "echo hi",
-            true,
             |k| k.eq_ignore_ascii_case("PYTHONUTF8"),
             None,
             |_| None,
         );
         assert!(!env_keep_py.iter().any(|(k, _)| *k == "PYTHONUTF8"));
-
-        let (prog_unix, args_unix, env_unix) = build_verify_shell_invocation(
-            "echo hi",
-            false,
-            |_| false,
-            None,
-            |_| Some("unused".to_string()),
-        );
-        assert_eq!(prog_unix, "sh");
-        assert_eq!(args_unix, vec!["-c", "--", "echo hi"]);
-        assert!(
-            !env_unix
-                .iter()
-                .any(|(k, _)| *k == "PYTHONUTF8" || *k == "PATH")
-        );
     }
 }

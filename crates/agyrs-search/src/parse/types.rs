@@ -645,18 +645,25 @@ pub fn display_path_for_file_target(base_cwd: &Path, abs_file: &Path) -> String 
         .unwrap_or_else(|| abs_posix_display(abs_file))
 }
 
-pub fn sort_by_mtime_desc<T, FPath, FKey>(items: &mut [T], get_abs: FPath, get_key: FKey)
-where
+pub fn sort_by_mtime_desc<T, FPath, FKey>(
+    items: &mut [T],
+    get_abs: FPath,
+    get_key: FKey,
+    cancel: Option<&CancellationToken>,
+) where
     T: Send + Sync,
     FPath: Fn(&T) -> PathBuf + Sync,
     FKey: Fn(&T) -> &str + Sync,
 {
-    if items.len() <= 1 {
+    if items.len() <= 1 || cancel.is_some_and(CancellationToken::is_cancelled) {
         return;
     }
     let mtimes: Vec<Option<SystemTime>> = items
         .par_iter()
         .map(|item| {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return None;
+            }
             let abs = get_abs(item);
             std::fs::metadata(&abs)
                 .or_else(|_| std::fs::symlink_metadata(&abs))
@@ -664,6 +671,9 @@ where
                 .and_then(|m| m.modified().ok())
         })
         .collect();
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return;
+    }
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| {
         mtimes[b]

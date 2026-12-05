@@ -81,11 +81,7 @@ fn canon_paths_same_dir(canon_a: &Path, canon_b: &Path) -> bool {
     let sb = to_posix_path(&canon_b.to_string_lossy());
     let sa = sa.trim_end_matches('/');
     let sb = sb.trim_end_matches('/');
-    if cfg!(any(windows, target_os = "macos")) {
-        sa.eq_ignore_ascii_case(sb)
-    } else {
-        sa == sb
-    }
+    sa.eq_ignore_ascii_case(sb)
 }
 
 fn is_plugin_install_dir(
@@ -367,7 +363,6 @@ mod tests {
         assert!(rel_posix_under(Path::new("/a/b"), Path::new("/a/中文")).is_none());
     }
 
-    #[cfg(windows)]
     #[test]
     fn resolves_msys_git_bash_drive_paths_for_workspace_and_plugin_roots() {
         let sandbox = SandboxGuard::new("msys");
@@ -428,7 +423,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn rejects_windows_system_directories_as_workspace() {
         let sandbox = SandboxGuard::new("win-sys");

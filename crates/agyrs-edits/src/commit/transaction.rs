@@ -7,7 +7,7 @@ use crate::commit::fs_ops::{
     resolve_actual_disk_path,
 };
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
-use crate::types::{CasMetadata, PlanKind, PlannedWrite};
+use crate::types::{PlanKind, PlannedWrite};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -93,12 +93,7 @@ fn ensure_parent_dir_tracked(dir: &Path, tx: &mut TxState) -> io::Result<()> {
     }
 }
 
-fn write_exclusive_sibling_file(
-    target: &Path,
-    tag: &str,
-    bytes: &[u8],
-    meta: Option<&CasMetadata>,
-) -> io::Result<PathBuf> {
+fn write_exclusive_sibling_file(target: &Path, tag: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     const MAX_COLLISION_RETRIES: usize = 8;
     let mut last_err = None;
     for _ in 0..MAX_COLLISION_RETRIES {
@@ -114,11 +109,6 @@ fn write_exclusive_sibling_file(
         let write_res = (|| -> io::Result<()> {
             file.write_all(bytes)?;
             file.flush()?;
-            if !cfg!(windows)
-                && let Some(perms) = meta.and_then(|m| m.permissions.as_ref())
-            {
-                let _ = fs::set_permissions(&path, perms.clone());
-            }
             Ok(())
         })();
         if let Err(err) = write_res {
@@ -135,23 +125,15 @@ fn write_exclusive_sibling_file(
     }))
 }
 
-fn stage_temp_file(target: &Path, bytes: &[u8], meta: Option<&CasMetadata>) -> io::Result<PathBuf> {
-    write_exclusive_sibling_file(target, "agy-tmp", bytes, meta)
+fn stage_temp_file(target: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    write_exclusive_sibling_file(target, "agy-tmp", bytes)
 }
 
-pub(super) fn preserve_recovery_backup(
-    target: &Path,
-    bytes: &[u8],
-    meta: Option<&CasMetadata>,
-) -> Option<PathBuf> {
-    write_exclusive_sibling_file(target, "agy-bak", bytes, meta).ok()
+pub(super) fn preserve_recovery_backup(target: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    write_exclusive_sibling_file(target, "agy-bak", bytes).ok()
 }
 
-pub(crate) fn restore_regular_file_bytes(
-    target: &Path,
-    bytes: &[u8],
-    meta: Option<&CasMetadata>,
-) -> io::Result<()> {
+pub(crate) fn restore_regular_file_bytes(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let (target_exists, target_is_symlink) = match fs::symlink_metadata(target) {
         Ok(disk_meta) => {
             if disk_meta.is_dir() {
@@ -173,7 +155,7 @@ pub(crate) fn restore_regular_file_bytes(
             && !target_is_symlink
             && read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
     };
-    let tmp = match stage_temp_file(target, bytes, meta) {
+    let tmp = match stage_temp_file(target, bytes) {
         Ok(p) => p,
         Err(_) if already_matches() => return Ok(()),
         Err(err) => return Err(err),
@@ -181,7 +163,7 @@ pub(crate) fn restore_regular_file_bytes(
 
     // Only replacing an existing Windows symlink needs a two-step swap; regular files use
     // single-step atomic rename to avoid exposing a transient ENOENT window to concurrent readers.
-    if cfg!(windows) && target_exists && target_is_symlink {
+    if target_exists && target_is_symlink {
         let old_bak = make_sibling_temp_path(target, "agy-rb-old");
         if let Err(err) = rename_with_retry(target, &old_bak) {
             let _ = remove_file_ignore_not_found(&tmp);
@@ -213,9 +195,6 @@ pub(crate) fn restore_regular_file_bytes(
 }
 
 pub(super) fn restore_casing_on_windows(original_path: &Path) -> io::Result<()> {
-    if !cfg!(windows) {
-        return Ok(());
-    }
     let Some(actual) = resolve_actual_disk_path(original_path) else {
         return Ok(());
     };
@@ -382,7 +361,6 @@ fn publish_exclusive_new_file(
     tmp: &Path,
     target: &Path,
     bytes: &[u8],
-    meta: Option<&CasMetadata>,
 ) -> io::Result<Option<PathBuf>> {
     match fs::hard_link(tmp, target) {
         Ok(()) => match remove_file_ignore_not_found(tmp) {
@@ -401,11 +379,6 @@ fn publish_exclusive_new_file(
                     .open(target)?;
                 file.write_all(bytes)?;
                 file.flush()?;
-                if !cfg!(windows)
-                    && let Some(perms) = meta.and_then(|m| m.permissions.as_ref())
-                {
-                    let _ = fs::set_permissions(target, perms.clone());
-                }
                 Ok(())
             })();
             let _ = remove_file_ignore_not_found(tmp);
@@ -427,7 +400,6 @@ fn swap_staged_temp_into_target(
     dst: &AtomicSwapTarget<'_>,
     tmp: &Path,
     fallback_bytes: Option<&[u8]>,
-    fallback_meta: Option<&CasMetadata>,
 ) -> Result<SwapOutcomePaths, (io::Error, Vec<RollbackFailure>)> {
     // Use two-step `.agy-bak` swap only when replacing a symlink entry or a case-differing
     // Windows destination. Regular same-path replacements use a single atomic rename so
@@ -454,7 +426,7 @@ fn swap_staged_temp_into_target(
         && !dst.existed_on_disk
         && let Some(bytes) = fallback_bytes
     {
-        match publish_exclusive_new_file(tmp, dst.target, bytes, fallback_meta) {
+        match publish_exclusive_new_file(tmp, dst.target, bytes) {
             Ok(extra_cleanup_path) => {
                 return Ok(SwapOutcomePaths {
                     backup_path: None,
@@ -478,24 +450,9 @@ fn swap_staged_temp_into_target(
     })
 }
 
-fn build_staged_meta(plan: &PlannedWrite) -> Option<CasMetadata> {
-    let mut staged_meta = plan.original_meta.clone();
-    if let Some(permissions) = &plan.restore_permissions {
-        staged_meta
-            .get_or_insert_with(|| CasMetadata {
-                len: 0,
-                modified: None,
-                captured_at: std::time::SystemTime::now(),
-                permissions: None,
-            })
-            .permissions = Some(permissions.clone());
-    }
-    staged_meta
-}
 fn write_atomic_with_backup(
     dst: &AtomicSwapTarget<'_>,
     bytes: &[u8],
-    meta: Option<&CasMetadata>,
     tx: &mut TxState,
 ) -> io::Result<SwapOutcomePaths> {
     if dst.existed_on_disk {
@@ -504,8 +461,8 @@ fn write_atomic_with_backup(
     if let Some(parent) = dst.target.parent() {
         ensure_parent_dir_tracked(parent, tx)?;
     }
-    let tmp = stage_temp_file(dst.target, bytes, meta)?;
-    swap_staged_temp_into_target(dst, &tmp, Some(bytes), meta).map_err(|(err, inline_failures)| {
+    let tmp = stage_temp_file(dst.target, bytes)?;
+    swap_staged_temp_into_target(dst, &tmp, Some(bytes)).map_err(|(err, inline_failures)| {
         tx.inline_rollback_failures.extend(inline_failures);
         err
     })
@@ -553,11 +510,7 @@ fn commit_parallel_writes<'a>(
             if target_occupied {
                 reject_if_readonly_file(&plan.write_target_path)?;
             }
-            stage_temp_file(
-                &plan.write_target_path,
-                &plan.new_bytes,
-                plan.original_meta.as_ref(),
-            )
+            stage_temp_file(&plan.write_target_path, &plan.new_bytes)
         })
         .collect();
 
@@ -606,12 +559,7 @@ fn commit_parallel_writes<'a>(
                 is_symlink: plan.original_symlink_target.is_some(),
                 exclusive_create: plan.created && !plan.existed && plan.restore_link.is_none(),
             };
-            let res = swap_staged_temp_into_target(
-                &dst,
-                tmp,
-                Some(&plan.new_bytes),
-                plan.original_meta.as_ref(),
-            );
+            let res = swap_staged_temp_into_target(&dst, tmp, Some(&plan.new_bytes));
             (*idx, res)
         })
         .collect();
@@ -725,10 +673,7 @@ where
                     is_symlink: false,
                     exclusive_create: false,
                 };
-                let staged_meta = build_staged_meta(plan);
-                if let Err(err) =
-                    write_atomic_with_backup(&dst, &plan.new_bytes, staged_meta.as_ref(), &mut tx)
-                {
+                if let Err(err) = write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx) {
                     let _ = remove_file_ignore_not_found(dest);
                     undo_rename_or_record(
                         &hop,
@@ -743,7 +688,6 @@ where
                     plan_idx: idx,
                     backup_path: Some(hop),
                 });
-                #[cfg(windows)]
                 if let Some(ref perms) = plan.restore_permissions {
                     fs::set_permissions(dest, perms.clone())?;
                 }
@@ -786,7 +730,12 @@ where
             let dest_occupied = plan.dest_existed && !plan.dest_was_vacated_in_batch;
             let dest_label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
             let restore_dest = plan.dest_original_path.as_deref().unwrap_or(dest);
-            let dest_bak = if let Some(ref sym) = plan.original_symlink_target {
+            let dest_symlink = plan.restore_link.as_deref().or_else(|| {
+                (!plan.replace_symlink_entry && plan.hunk_count == 0)
+                    .then_some(plan.original_symlink_target.as_deref())
+                    .flatten()
+            });
+            let dest_bak = if let Some(sym) = dest_symlink {
                 if let Some(parent) = dest.parent() {
                     ensure_parent_dir_tracked(parent, &mut tx)?;
                 }
@@ -819,12 +768,7 @@ where
                     is_symlink: plan.dest_original_symlink_target.is_some(),
                     exclusive_create: false,
                 };
-                let outcome = write_atomic_with_backup(
-                    &dst,
-                    &plan.new_bytes,
-                    plan.original_meta.as_ref(),
-                    &mut tx,
-                )?;
+                let outcome = write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx)?;
                 if let Some(extra) = outcome.extra_cleanup_path {
                     backups_to_clean.push(extra);
                 }
@@ -837,6 +781,11 @@ where
                 plan_idx: idx,
                 backup_path: dest_bak,
             });
+            if dest_symlink.is_none()
+                && let Some(ref perms) = plan.restore_permissions
+            {
+                fs::set_permissions(dest, perms.clone())?;
+            }
         }
 
         if parallel_writes
@@ -876,15 +825,12 @@ where
                     }
                     let tmp = make_sibling_temp_path(dst.target, "agy-link");
                     create_file_symlink(link, &tmp)?;
-                    swap_staged_temp_into_target(&dst, &tmp, None, None).map_err(
-                        |(err, fails)| {
-                            tx.inline_rollback_failures.extend(fails);
-                            err
-                        },
-                    )?
+                    swap_staged_temp_into_target(&dst, &tmp, None).map_err(|(err, fails)| {
+                        tx.inline_rollback_failures.extend(fails);
+                        err
+                    })?
                 } else {
-                    let staged_meta = build_staged_meta(plan);
-                    write_atomic_with_backup(&dst, &plan.new_bytes, staged_meta.as_ref(), &mut tx)?
+                    write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx)?
                 };
                 if let Some(ref b) = outcome.backup_path {
                     backups_to_clean.push(b.clone());
@@ -896,7 +842,6 @@ where
                     plan_idx: idx,
                     backup_path: outcome.backup_path,
                 });
-                #[cfg(windows)]
                 if plan.restore_link.is_none()
                     && let Some(ref perms) = plan.restore_permissions
                 {

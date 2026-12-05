@@ -10,6 +10,7 @@ use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
 };
+use agyrs_core::workspace::is_agy_transient_file;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use parking_lot::Mutex;
@@ -29,14 +30,6 @@ fn cmp_dfs_posix(a: &str, b: &str) -> std::cmp::Ordering {
         .split('/')
         .cmp(b_trim.split('/'))
         .then_with(|| a.cmp(b))
-}
-
-fn is_agy_transient_file(name: &str) -> bool {
-    name.starts_with(".agy-lock-")
-        || (name.starts_with('.')
-            && (name.contains(".agy-tmp-")
-                || name.contains(".agy-bak-")
-                || name.contains(".agy-rb-")))
 }
 
 pub struct WalkOptions<'a> {

@@ -574,7 +574,7 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
     // and never truncates target on failure.
     let target = dir.path().join("atomic_rb.txt");
     fs::write(&target, "mutated-content-length-24").expect("seed mutated");
-    restore_regular_file_bytes(&target, b"original-short", None)
+    restore_regular_file_bytes(&target, b"original-short")
         .expect("atomic rollback restore must succeed");
     assert_eq!(fs::read(&target).expect("read restored"), b"original-short");
     #[cfg(windows)]
@@ -586,7 +586,7 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
             .share_mode(1)
             .open(&target)
             .expect("lock target");
-        let err = restore_regular_file_bytes(&target, b"different-bytes", None);
+        let err = restore_regular_file_bytes(&target, b"different-bytes");
         drop(lock);
         assert!(err.is_err(), "locked target rollback must fail cleanly");
         assert_eq!(
@@ -603,7 +603,7 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
             .share_mode(1 | 4) // FILE_SHARE_READ | FILE_SHARE_DELETE
             .open(&target)
             .expect("open share-delete reader");
-        restore_regular_file_bytes(&target, b"swapped-under-reader", None)
+        restore_regular_file_bytes(&target, b"swapped-under-reader")
             .expect("atomic rollback swap must succeed under FILE_SHARE_READ|DELETE");
         drop(share_delete_reader);
         assert_eq!(
@@ -764,6 +764,166 @@ async fn windows_readonly_delete_and_rename_do_not_emit_process_lock_hint() {
                 && !out.text.contains("Windows file lock suspected"),
             "{label} read-only rejection must not emit false process-lock hint: {}",
             out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_phases() {
+    use crate::commit::cas::verify_plans_unchanged_on_disk;
+    use crate::commit::fs_ops::{
+        DirCaseCache, resolve_actual_disk_path, resolve_windows_short_alias_path,
+    };
+    use crate::lock_diagnostics::LockConflicts;
+    use crate::plan::planner::cas_meta_from_fs;
+    use crate::types::{PlanKind, PlannedWrite};
+
+    fn query_short_leaf(dir: &Path, long_leaf: &str) -> Option<String> {
+        let cmd = format!("for %I in ({long_leaf}) do @echo %~sI");
+        let output = std::process::Command::new("cmd")
+            .args(["/d", "/c", &cmd])
+            .current_dir(dir)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        // Extract only the ASCII leaf segment after the last path separator so non-ASCII
+        // ancestor directory names never break UTF-8 decoding under non-UTF-8 OEM code pages.
+        let line = output
+            .stdout
+            .split(|&b| b == b'\r' || b == b'\n')
+            .find(|s| !s.is_empty())?;
+        let leaf_bytes = line.rsplit(|&b| b == b'\\' || b == b'/').next()?;
+        let short_leaf = std::str::from_utf8(leaf_bytes).ok()?.trim().to_owned();
+        if !short_leaf.contains('~') || short_leaf.eq_ignore_ascii_case(long_leaf) {
+            return None;
+        }
+        fs::symlink_metadata(dir.join(&short_leaf))
+            .is_ok()
+            .then_some(short_leaf)
+    }
+
+    let dir = TestDir::new("win-8dot3-vacate");
+    let canon_dir = agyrs_core::paths::canonicalize_best_effort(dir.path());
+
+    // 1. Literal '~' filenames are never misclassified as 8.3 aliases and keep case-only rename working.
+    let tilde_upper = canon_dir.join("Backup~1.txt");
+    let tilde_lower = canon_dir.join("backup~1.txt");
+    fs::write(&tilde_upper, "tilde-v1\n").expect("seed literal tilde");
+    let tilde_cache = DirCaseCache::default();
+    assert_eq!(resolve_windows_short_alias_path(&tilde_upper), None);
+    assert_eq!(resolve_windows_short_alias_path(&tilde_lower), None);
+    assert_eq!(
+        tilde_cache.resolve_windows_short_alias_path(&tilde_lower),
+        None
+    );
+    let tilde_ren = run_apply_edits(
+        json!({ "edits": [{ "path": "Backup~1.txt", "renameTo": "backup~1.txt" }] }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!tilde_ren.is_error, "{}", tilde_ren.text);
+    assert_eq!(resolve_actual_disk_path(&tilde_upper), Some(tilde_lower));
+
+    // 2. Real 8.3 short leaf alias matches its long filename across Phase 0/1/2 vacate paths.
+    let long_leaf = "verylongfilename_for_8dot3_test.txt";
+    let long_path = canon_dir.join(long_leaf);
+    fs::write(&long_path, "seed-v1\n").expect("seed long file");
+    let Some(short_leaf) = query_short_leaf(&canon_dir, long_leaf) else {
+        eprintln!(
+            "[SKIP] windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_phases: volume has 8.3 short names disabled"
+        );
+        return;
+    };
+    let short_path = canon_dir.join(&short_leaf);
+
+    assert_eq!(
+        DirCaseCache::default().resolve_actual_disk_path(&short_path),
+        Some(long_path.clone())
+    );
+    assert_eq!(
+        resolve_actual_disk_path(&short_path),
+        Some(long_path.clone())
+    );
+    assert_eq!(
+        resolve_windows_short_alias_path(&short_path),
+        Some(long_path.clone())
+    );
+
+    // Phase 2 CAS vacate matching works directly in both directions (short vacator -> long create, and reverse).
+    let meta = cas_meta_from_fs(&fs::symlink_metadata(&short_path).expect("short meta"));
+    let mut del_short = PlannedWrite::new(PlanKind::Delete, short_path.clone(), short_leaf.clone());
+    del_short.original_bytes = Some(b"seed-v1\n".to_vec());
+    del_short.original_meta = Some(meta.clone());
+    let mut create_long =
+        PlannedWrite::new(PlanKind::Write, long_path.clone(), long_leaf.to_string());
+    create_long.existed = false;
+    create_long.dest_was_vacated_in_batch = true;
+    create_long.new_bytes = b"recreated\n".to_vec();
+    create_long.created = true;
+    let cas_forward =
+        verify_plans_unchanged_on_disk(vec![del_short, create_long], &LockConflicts::default());
+    assert_eq!(
+        cas_forward.stale_count, 0,
+        "errors={:?}",
+        cas_forward.errors
+    );
+
+    let mut del_long =
+        PlannedWrite::new(PlanKind::Delete, long_path.clone(), long_leaf.to_string());
+    del_long.original_bytes = Some(b"seed-v1\n".to_vec());
+    del_long.original_meta = Some(meta);
+    let mut create_short =
+        PlannedWrite::new(PlanKind::Write, short_path.clone(), short_leaf.clone());
+    create_short.existed = false;
+    create_short.dest_was_vacated_in_batch = true;
+    create_short.new_bytes = b"recreated\n".to_vec();
+    create_short.created = true;
+    let cas_reverse =
+        verify_plans_unchanged_on_disk(vec![del_long, create_short], &LockConflicts::default());
+    assert_eq!(
+        cas_reverse.stale_count, 0,
+        "errors={:?}",
+        cas_reverse.errors
+    );
+
+    // End-to-end: delete via 8.3 short leaf + create via long filename in one atomic batch.
+    let out_forward = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": short_leaf, "delete": true },
+                { "path": long_leaf, "create": "recreated-from-short-delete\n" }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out_forward.is_error, "{}", out_forward.text);
+    assert_eq!(
+        fs::read_to_string(&long_path).expect("read recreated long"),
+        "recreated-from-short-delete\n"
+    );
+
+    // End-to-end reverse: delete via long filename + create via 8.3 short leaf in one atomic batch.
+    if let Some(short_leaf_2) = query_short_leaf(&canon_dir, long_leaf) {
+        let out_reverse = run_apply_edits(
+            json!({
+                "edits": [
+                    { "path": long_leaf, "delete": true },
+                    { "path": short_leaf_2, "create": "recreated-from-long-delete\n" }
+                ]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(!out_reverse.is_error, "{}", out_reverse.text);
+        assert_eq!(
+            fs::read_to_string(&long_path).expect("read recreated long 2"),
+            "recreated-from-long-delete\n"
         );
     }
 }

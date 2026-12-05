@@ -791,56 +791,54 @@ mod tests {
 
     #[test]
     fn windows_device_and_file_uri_checks() {
-        if cfg!(windows) {
-            assert!(is_windows_reserved_device_path("C:\\repo\\CON.txt"));
-            assert!(is_windows_reserved_device_path("D:CON.txt"));
-            assert!(is_windows_reserved_device_path("nul"));
-            assert!(is_windows_reserved_device_path("C:\\repo\\CONIN$"));
-            assert!(is_windows_reserved_device_path("C:\\repo\\conout$.log"));
-            assert!(!is_windows_reserved_device_path("C:\\repo\\config.ts"));
-            assert!(is_windows_unc_path(r"\\server\share\repo"));
-            assert!(is_windows_unc_path("//server/share/repo"));
-            assert!(is_windows_unc_path(r"\\?\UNC\server\share\file"));
-            assert!(!is_windows_unc_path(r"\\?\C:\repo\file"));
-            assert!(!is_windows_unc_path(r"\\.\pipe\demo"));
-            assert!(!is_windows_unc_path(r"C:\repo\file"));
-            assert!(is_windows_drive_relative_path("C:foo"));
-            assert!(is_windows_drive_relative_path("\\foo"));
-            assert!(is_windows_drive_relative_path("/foo/bar"));
-            assert!(!is_windows_drive_relative_path("C:\\foo"));
-            assert!(!is_windows_drive_relative_path("//server/share/repo"));
-            assert!(is_full_abs_path("//server/share/repo"));
-            assert!(is_full_abs_path(r"\\server\share\repo"));
-            assert!(!is_windows_drive_relative_path("/d/agyrs/src"));
-            assert!(!is_windows_drive_relative_path("/c"));
-            assert!(!is_windows_drive_relative_path("/c/"));
-            assert!(is_full_abs_path("/d/agyrs/src"));
-            assert_eq!(normalize_msys_path("/d/agyrs/src"), r"D:\agyrs\src");
-            assert_eq!(normalize_msys_path("/c"), r"C:\");
-            assert_eq!(normalize_msys_path("/c/"), r"C:\");
-            assert_eq!(normalize_msys_path("/d/中文/文件.rs"), r"D:\中文\文件.rs");
-            assert_eq!(normalize_msys_path("/foo/bar"), "/foo/bar");
-            assert_eq!(
-                resolve_path("/d/agyrs/src", Path::new(r"C:\other")),
-                PathBuf::from(r"D:\agyrs\src")
-            );
-            assert_eq!(
-                file_uri_to_path("file:///D:/agyrs%20test"),
-                Some(PathBuf::from(r"D:\agyrs test"))
-            );
-            assert_eq!(
-                file_uri_to_path("file://localhost/D:/agyrs"),
-                Some(PathBuf::from(r"D:\agyrs"))
-            );
-            assert_eq!(
-                file_uri_to_path("File:///D:/agyrs"),
-                Some(PathBuf::from(r"D:\agyrs"))
-            );
-            // Regression: non-ASCII base path whose byte length lands inside a multi-byte char
-            // of an unrelated path must never panic on UTF-8 boundary slicing.
-            let rel = to_display_rel_path(Path::new(r"D:\中文a"), Path::new(r"D:\a\测试.ts"));
-            assert_eq!(rel, "测试.ts");
-        }
+        assert!(is_windows_reserved_device_path("C:\\repo\\CON.txt"));
+        assert!(is_windows_reserved_device_path("D:CON.txt"));
+        assert!(is_windows_reserved_device_path("nul"));
+        assert!(is_windows_reserved_device_path("C:\\repo\\CONIN$"));
+        assert!(is_windows_reserved_device_path("C:\\repo\\conout$.log"));
+        assert!(!is_windows_reserved_device_path("C:\\repo\\config.ts"));
+        assert!(is_windows_unc_path(r"\\server\share\repo"));
+        assert!(is_windows_unc_path("//server/share/repo"));
+        assert!(is_windows_unc_path(r"\\?\UNC\server\share\file"));
+        assert!(!is_windows_unc_path(r"\\?\C:\repo\file"));
+        assert!(!is_windows_unc_path(r"\\.\pipe\demo"));
+        assert!(!is_windows_unc_path(r"C:\repo\file"));
+        assert!(is_windows_drive_relative_path("C:foo"));
+        assert!(is_windows_drive_relative_path("\\foo"));
+        assert!(is_windows_drive_relative_path("/foo/bar"));
+        assert!(!is_windows_drive_relative_path("C:\\foo"));
+        assert!(!is_windows_drive_relative_path("//server/share/repo"));
+        assert!(is_full_abs_path("//server/share/repo"));
+        assert!(is_full_abs_path(r"\\server\share\repo"));
+        assert!(!is_windows_drive_relative_path("/d/agyrs/src"));
+        assert!(!is_windows_drive_relative_path("/c"));
+        assert!(!is_windows_drive_relative_path("/c/"));
+        assert!(is_full_abs_path("/d/agyrs/src"));
+        assert_eq!(normalize_msys_path("/d/agyrs/src"), r"D:\agyrs\src");
+        assert_eq!(normalize_msys_path("/c"), r"C:\");
+        assert_eq!(normalize_msys_path("/c/"), r"C:\");
+        assert_eq!(normalize_msys_path("/d/中文/文件.rs"), r"D:\中文\文件.rs");
+        assert_eq!(normalize_msys_path("/foo/bar"), "/foo/bar");
+        assert_eq!(
+            resolve_path("/d/agyrs/src", Path::new(r"C:\other")),
+            PathBuf::from(r"D:\agyrs\src")
+        );
+        assert_eq!(
+            file_uri_to_path("file:///D:/agyrs%20test"),
+            Some(PathBuf::from(r"D:\agyrs test"))
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/D:/agyrs"),
+            Some(PathBuf::from(r"D:\agyrs"))
+        );
+        assert_eq!(
+            file_uri_to_path("File:///D:/agyrs"),
+            Some(PathBuf::from(r"D:\agyrs"))
+        );
+        // Regression: non-ASCII base path whose byte length lands inside a multi-byte char
+        // of an unrelated path must never panic on UTF-8 boundary slicing.
+        let rel = to_display_rel_path(Path::new(r"D:\中文a"), Path::new(r"D:\a\测试.ts"));
+        assert_eq!(rel, "测试.ts");
     }
 
     #[test]
@@ -857,17 +855,10 @@ mod tests {
             normalize_lexical(Path::new("./../x")),
             PathBuf::from("../x")
         );
-        if cfg!(windows) {
-            assert_eq!(
-                normalize_lexical(Path::new(r"C:\..\foo")),
-                PathBuf::from(r"C:\foo")
-            );
-        } else {
-            assert_eq!(
-                normalize_lexical(Path::new("/../foo")),
-                PathBuf::from("/foo")
-            );
-        }
+        assert_eq!(
+            normalize_lexical(Path::new(r"C:\..\foo")),
+            PathBuf::from(r"C:\foo")
+        );
     }
 
     #[test]
@@ -945,11 +936,7 @@ mod tests {
 
     #[test]
     fn resolve_checked_path_rejects_empty_control_and_windows_drive_relative() {
-        let base = if cfg!(windows) {
-            Path::new(r"D:\repo")
-        } else {
-            Path::new("/repo")
-        };
+        let base = Path::new(r"D:\repo");
 
         assert!(resolve_checked_path("", base).is_err());
         assert!(resolve_checked_path("   \t\n  ", base).is_err());
@@ -960,105 +947,90 @@ mod tests {
         let rel = resolve_checked_path("src/../src/lib.rs", base).expect("valid relative path");
         assert_eq!(rel, base.join("src").join("lib.rs"));
 
-        if cfg!(windows) {
-            for bad in ["C:foo", r"\foo", "/foo/bar"] {
-                let err = resolve_checked_path(bad, base)
-                    .expect_err("drive-relative path must be rejected on Windows");
-                assert!(
-                    err.contains("D:/path/to/repo"),
-                    "error must include full drive-letter example: {err}"
-                );
-            }
-            assert_eq!(
-                resolve_checked_path("/d/agyrs/src", base).expect("msys drive path"),
-                PathBuf::from(r"D:\agyrs\src")
-            );
-            assert_eq!(
-                resolve_checked_path("D:/path/to/repo/lib.rs", base).expect("full windows path"),
-                PathBuf::from(r"D:\path\to\repo\lib.rs")
-            );
-        } else {
-            assert_eq!(
-                resolve_checked_path("/abs/path/lib.rs", base).expect("unix absolute path"),
-                PathBuf::from("/abs/path/lib.rs")
+        for bad in ["C:foo", r"\foo", "/foo/bar"] {
+            let err = resolve_checked_path(bad, base)
+                .expect_err("drive-relative path must be rejected on Windows");
+            assert!(
+                err.contains("D:/path/to/repo"),
+                "error must include full drive-letter example: {err}"
             );
         }
+        assert_eq!(
+            resolve_checked_path("/d/agyrs/src", base).expect("msys drive path"),
+            PathBuf::from(r"D:\agyrs\src")
+        );
+        assert_eq!(
+            resolve_checked_path("D:/path/to/repo/lib.rs", base).expect("full windows path"),
+            PathBuf::from(r"D:\path\to\repo\lib.rs")
+        );
     }
 
     #[test]
     fn windows_system_dirs_are_rejected_as_unsafe_fallback_cwd() {
-        if cfg!(windows) {
-            assert!(is_windows_system_dir_with(
-                Path::new(r"D:\WinSys"),
-                Some(r"D:\WinSys"),
-                None,
-            ));
-            assert!(is_windows_system_dir_with(
-                Path::new("d:/winsys/"),
-                Some(r"D:\WinSys"),
-                None,
-            ));
-            assert!(is_windows_system_dir_with(
-                Path::new(r"D:\WinSys\System32"),
-                Some(r"D:\WinSys"),
-                None,
-            ));
-            assert!(is_windows_system_dir_with(
-                Path::new("d:/winsys/system32/"),
-                Some(r"D:\WinSys"),
-                None,
-            ));
-            assert!(is_windows_system_dir_with(
-                Path::new(r"D:\WinSys\Temp\..\System32"),
-                Some(r"D:\WinSys"),
-                None,
-            ));
-            assert!(!is_windows_system_dir_with(
-                Path::new(r"D:\WinSys\Temp"),
-                Some(r"D:\WinSys"),
-                None,
-            ));
-            assert!(!is_windows_system_dir_with(
-                Path::new(r"D:\Projects\WinSys"),
-                Some(r"D:\WinSys"),
-                None,
-            ));
-            assert!(is_windows_system_dir_with(
-                Path::new(r"C:\Windows\System32"),
-                None,
-                None,
-            ));
-            assert!(is_windows_system_dir_with(
-                Path::new(r"c:\windows"),
-                None,
-                None,
-            ));
-            assert!(is_windows_system_dir_with(
-                Path::new(r"E:\CustomWin\System32"),
-                None,
-                Some(r"E:\CustomWin"),
-            ));
+        assert!(is_windows_system_dir_with(
+            Path::new(r"D:\WinSys"),
+            Some(r"D:\WinSys"),
+            None,
+        ));
+        assert!(is_windows_system_dir_with(
+            Path::new("d:/winsys/"),
+            Some(r"D:\WinSys"),
+            None,
+        ));
+        assert!(is_windows_system_dir_with(
+            Path::new(r"D:\WinSys\System32"),
+            Some(r"D:\WinSys"),
+            None,
+        ));
+        assert!(is_windows_system_dir_with(
+            Path::new("d:/winsys/system32/"),
+            Some(r"D:\WinSys"),
+            None,
+        ));
+        assert!(is_windows_system_dir_with(
+            Path::new(r"D:\WinSys\Temp\..\System32"),
+            Some(r"D:\WinSys"),
+            None,
+        ));
+        assert!(!is_windows_system_dir_with(
+            Path::new(r"D:\WinSys\Temp"),
+            Some(r"D:\WinSys"),
+            None,
+        ));
+        assert!(!is_windows_system_dir_with(
+            Path::new(r"D:\Projects\WinSys"),
+            Some(r"D:\WinSys"),
+            None,
+        ));
+        assert!(is_windows_system_dir_with(
+            Path::new(r"C:\Windows\System32"),
+            None,
+            None,
+        ));
+        assert!(is_windows_system_dir_with(
+            Path::new(r"c:\windows"),
+            None,
+            None,
+        ));
+        assert!(is_windows_system_dir_with(
+            Path::new(r"E:\CustomWin\System32"),
+            None,
+            Some(r"E:\CustomWin"),
+        ));
 
-            let sys_root = std::env::var("SystemRoot")
-                .or_else(|_| std::env::var("WINDIR"))
-                .unwrap_or_else(|_| r"C:\Windows".to_string());
-            let sys_root_path = PathBuf::from(&sys_root);
-            let sys32_path = sys_root_path.join("System32");
-            for blocked in [&sys_root_path, &sys32_path] {
-                let reason = detect_unsafe_fallback_cwd(blocked, None)
-                    .expect("Windows system dir must be rejected as fallback cwd");
-                assert!(
-                    reason.contains("Windows system directory"),
-                    "unexpected reason for {}: {reason}",
-                    blocked.display()
-                );
-            }
-        } else {
-            assert!(!is_windows_system_dir_with(
-                Path::new("/Windows"),
-                Some("/Windows"),
-                None,
-            ));
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_string());
+        let sys_root_path = PathBuf::from(&sys_root);
+        let sys32_path = sys_root_path.join("System32");
+        for blocked in [&sys_root_path, &sys32_path] {
+            let reason = detect_unsafe_fallback_cwd(blocked, None)
+                .expect("Windows system dir must be rejected as fallback cwd");
+            assert!(
+                reason.contains("Windows system directory"),
+                "unexpected reason for {}: {reason}",
+                blocked.display()
+            );
         }
     }
 }

@@ -915,3 +915,363 @@ async fn cold_only_batch_skips_workspace_index_construction_and_hot_glob_matches
         "normal directory query should populate WorkspaceEngine index"
     );
 }
+
+#[tokio::test]
+async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
+    use crate::ast::ast_filter::AstCaches;
+    use crate::parse::types::QueryBudget;
+    use crate::scan::indexed::{
+        IndexedTextSearchParams, try_run_indexed_glob, try_run_indexed_text_or_regex,
+    };
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    struct DenyDirListGuard {
+        dir: PathBuf,
+    }
+    impl Drop for DenyDirListGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("icacls")
+                .arg(&self.dir)
+                .args(["/remove:d", "*S-1-1-0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    let ws = TempWorkspace::new("indexed-walk-blind-spots");
+    ws.write_file("src/visible.rs", "pub fn visible_blindspot_marker() {}\n");
+    ws.write_file(
+        "blocked_dir/hidden.rs",
+        "pub fn hidden_blindspot_marker() {}\n",
+    );
+    let blocked_dir = ws.root.join("blocked_dir");
+
+    let guard = DenyDirListGuard {
+        dir: blocked_dir.clone(),
+    };
+    let status = Command::new("icacls")
+        .arg(&blocked_dir)
+        .args(["/deny", "*S-1-1-0:(RD)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("invoke icacls to deny directory listing");
+    assert!(status.success(), "icacls /deny failed: {status}");
+    assert!(
+        std::fs::read_dir(&blocked_dir).is_err(),
+        "blocked_dir must reject read_dir after icacls /deny *S-1-1-0:(RD)"
+    );
+
+    static BLINDSPOT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = BLINDSPOT_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    let payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "visible_blindspot_marker" },
+            { "type": "text", "pattern": "ABSENT_BLINDSPOT_TOKEN" },
+            { "type": "regex", "pattern": "visible_blindspot_\\w+" },
+            { "type": "glob", "pattern": "**/*.rs" },
+            { "type": "glob", "pattern": "**/*.rs", "outputMode": "count" },
+            { "type": "glob", "pattern": "**/*.rs", "outputMode": "summary" }
+        ]
+    });
+
+    let cold = run_batch_search(
+        payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(payload, &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+
+    assert!(!cold.is_error, "cold error: {}", cold.text);
+    assert!(!hot.is_error, "hot error: {}", hot.text);
+    assert_eq!(
+        hot.text, cold.text,
+        "hot indexed search must match cold disk blind-spot disclosure"
+    );
+
+    let repo = engine
+        .get_tracked_repo(&ws.root)
+        .expect("workspace must be tracked by hot index");
+    {
+        let st = repo.read_state();
+        assert_eq!(
+            st.unreachable_dirs, 1,
+            "expected 1 unreachable dir in RepoState"
+        );
+        assert_eq!(
+            st.unreachable_dir_samples,
+            vec!["blocked_dir/ (EACCES)".to_string()]
+        );
+    }
+
+    let budget = QueryBudget::from_timeout_secs(10);
+    let caches = AstCaches::with_workspace_engine(Some(engine));
+    let q_hit = SearchQuery::new(SearchQueryType::Text, "visible_blindspot_marker");
+    let (res_hit, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+        query: &q_hit,
+        search_root: &ws.root,
+        base_cwd: &ws.root,
+        budget: &budget,
+        ast_analyzer: analyzer.as_ref(),
+        ast_caches: &caches,
+        engine,
+        pre_synced_repo: Some(&repo),
+        pre_sub_prefix: Some(""),
+    })
+    .expect("indexed text hit must serve from hot index")
+    .expect("indexed text hit ok");
+    assert_eq!(res_hit.skip_notes.unreachable_dirs, 1);
+    assert_eq!(
+        res_hit.skip_notes.unreachable_dir_samples,
+        vec!["blocked_dir/ (EACCES)".to_string()]
+    );
+
+    let q_miss = SearchQuery::new(SearchQueryType::Text, "ABSENT_BLINDSPOT_TOKEN");
+    let (res_miss, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+        query: &q_miss,
+        search_root: &ws.root,
+        base_cwd: &ws.root,
+        budget: &budget,
+        ast_analyzer: analyzer.as_ref(),
+        ast_caches: &caches,
+        engine,
+        pre_synced_repo: Some(&repo),
+        pre_sub_prefix: Some(""),
+    })
+    .expect("indexed text miss must serve from hot index")
+    .expect("indexed text miss ok");
+    assert_eq!(res_miss.skip_notes.unreachable_dirs, 1);
+
+    let q_glob = SearchQuery::new(SearchQueryType::Glob, "**/*.rs");
+    let glob_out = try_run_indexed_glob(
+        &q_glob,
+        &ws.root,
+        &ws.root,
+        &budget,
+        engine,
+        Some(&repo),
+        Some(""),
+    )
+    .expect("indexed glob must serve from hot index")
+    .expect("indexed glob ok");
+    assert!(
+        glob_out.starts_with(
+            "[incomplete scan: 1 unreachable dir (blind spot); matches are a lower bound]\n"
+        ),
+        "indexed glob missing top incomplete banner:\n{glob_out}"
+    );
+
+    let expected_banner =
+        "[incomplete scan: 1 unreachable dir (blind spot); matches are a lower bound]";
+    let expected_note = "[note: 1 unreachable directory (not entered — coverage blind spot): blocked_dir/ (EACCES)]";
+    let secs = split_sections(&hot.text, 6);
+    for (idx, sec) in secs.iter().enumerate() {
+        assert!(
+            sec.contains(expected_banner),
+            "section {idx} missing incomplete banner:\n{sec}"
+        );
+    }
+    for (idx, sec) in secs[..3].iter().enumerate() {
+        assert!(
+            sec.contains(expected_note),
+            "text/regex section {idx} missing unreachable dir note:\n{sec}"
+        );
+    }
+    for (idx, sec) in secs[3..].iter().enumerate() {
+        assert!(
+            !sec.contains("[note:"),
+            "glob section {} must not duplicate tail note:\n{sec}",
+            idx + 3
+        );
+    }
+    assert!(secs[0].contains("src/visible.rs"), "q1:\n{}", secs[0]);
+    assert!(secs[1].contains("(no matches)"), "q2:\n{}", secs[1]);
+    assert!(secs[2].contains("src/visible.rs"), "q3:\n{}", secs[2]);
+    assert!(secs[3].contains("src/visible.rs"), "q4:\n{}", secs[3]);
+
+    // Excluding the blocked directory via `!blocked_dir/` or limiting `maxDepth: 1` must fall
+    // back to cold scan and report zero blind spots (matching cold disk pruning).
+    let pruned_payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "visible_blindspot_marker", "glob": "!blocked_dir/" },
+            { "type": "glob", "pattern": "src/**/*.rs,!blocked_dir/" },
+            { "type": "text", "pattern": "visible_blindspot_marker", "maxDepth": 1 }
+        ]
+    });
+    let pruned_cold = run_batch_search(
+        pruned_payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let pruned_hot =
+        run_batch_search(pruned_payload, &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+    assert_eq!(
+        pruned_hot.text, pruned_cold.text,
+        "pruned/maxDepth hot search must match cold scan blind-spot disclosure"
+    );
+    assert!(
+        !pruned_hot.text.contains("[incomplete scan:"),
+        "pruned/maxDepth search must not over-report unreachable dir:\n{}",
+        pruned_hot.text
+    );
+
+    // Content mode with `[incomplete scan: ...]` under a tight multi-query floor budget must
+    // still preserve the full incomplete-scan banner without truncation slicing through it.
+    let tight_payload = json!({
+        "maxChars": 500,
+        "queries": [
+            { "type": "text", "pattern": "visible_blindspot_marker" },
+            { "type": "glob", "pattern": "**/*" },
+            { "type": "glob", "pattern": "**/*" },
+            { "type": "glob", "pattern": "**/*" }
+        ]
+    });
+    let tight_hot = run_batch_search(tight_payload, &ws.root, hot_cfg, analyzer).await;
+    assert!(!tight_hot.is_error, "tight err: {}", tight_hot.text);
+    assert!(
+        tight_hot.text.contains(expected_banner),
+        "tight multi-query content search truncated incomplete banner:\n{}",
+        tight_hot.text
+    );
+
+    drop(guard);
+}
+
+#[tokio::test]
+async fn indexed_utf8_search_skips_bomless_utf16_like_cold_scan() {
+    use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
+    use agyrs_core::workspace::IndexedDecodeKind;
+
+    let ws = TempWorkspace::new("indexed-utf8-bomless-utf16");
+    ws.write_file("src/utf8.txt", "UTF16_BOMLESS_PARITY_TOKEN utf8\n");
+    ws.write_bytes(
+        "src/utf16le_bom.txt",
+        &encode_text_buffer(
+            "UTF16_BOMLESS_PARITY_TOKEN bom_le\n",
+            DetectedEncoding::Utf16Le,
+            true,
+        ),
+    );
+    ws.write_bytes(
+        "src/utf16be_bom.txt",
+        &encode_text_buffer(
+            "UTF16_BOMLESS_PARITY_TOKEN bom_be\n",
+            DetectedEncoding::Utf16Be,
+            true,
+        ),
+    );
+    ws.write_bytes(
+        "src/utf16le_bomless.txt",
+        &encode_text_buffer(
+            "UTF16_BOMLESS_PARITY_TOKEN bomless_le\n",
+            DetectedEncoding::Utf16Le,
+            false,
+        ),
+    );
+    ws.write_bytes(
+        "src/utf16be_bomless.txt",
+        &encode_text_buffer(
+            "UTF16_BOMLESS_PARITY_TOKEN bomless_be\n",
+            DetectedEncoding::Utf16Be,
+            false,
+        ),
+    );
+
+    static BOMLESS_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = BOMLESS_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    let payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "UTF16_BOMLESS_PARITY_TOKEN", "encoding": "utf-8", "outputMode": "files_with_matches" },
+            { "type": "text", "pattern": "UTF16_BOMLESS_PARITY_TOKEN", "encoding": "auto", "outputMode": "files_with_matches" }
+        ]
+    });
+
+    let cold = run_batch_search(
+        payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(payload, &ws.root, hot_cfg, analyzer).await;
+
+    assert!(!cold.is_error, "cold error: {}", cold.text);
+    assert!(!hot.is_error, "hot error: {}", hot.text);
+    assert_eq!(
+        hot.text, cold.text,
+        "hot indexed utf-8/auto search must match cold disk on BOM-less UTF-16"
+    );
+
+    let secs = split_sections(&hot.text, 2);
+    let q_utf8 = secs[0];
+    let q_auto = secs[1];
+
+    for expected in ["utf8.txt", "utf16le_bom.txt", "utf16be_bom.txt"] {
+        assert!(
+            q_utf8.contains(expected),
+            "utf-8 query missed {expected}:\n{q_utf8}"
+        );
+    }
+    for skipped in ["utf16le_bomless.txt", "utf16be_bomless.txt"] {
+        assert!(
+            !q_utf8.contains(skipped),
+            "utf-8 query must skip BOM-less UTF-16 {skipped}:\n{q_utf8}"
+        );
+    }
+    assert!(
+        !q_utf8.contains("[incomplete scan:") && !q_utf8.contains("non-UTF-8"),
+        "BOM-less UTF-16 under utf-8 must be treated as binary skip without encoding-skip noise:\n{q_utf8}"
+    );
+
+    for expected in [
+        "utf8.txt",
+        "utf16le_bom.txt",
+        "utf16be_bom.txt",
+        "utf16le_bomless.txt",
+        "utf16be_bomless.txt",
+    ] {
+        assert!(
+            q_auto.contains(expected),
+            "auto query missed {expected}:\n{q_auto}"
+        );
+    }
+
+    let repo = engine
+        .get_tracked_repo(&ws.root)
+        .expect("workspace tracked by hot index");
+    let st = repo.read_state();
+    assert_eq!(
+        st.files[st.path_to_idx["src/utf16le_bom.txt"]].decode_kind,
+        IndexedDecodeKind::Utf16Bom
+    );
+    assert_eq!(
+        st.files[st.path_to_idx["src/utf16be_bom.txt"]].decode_kind,
+        IndexedDecodeKind::Utf16Bom
+    );
+    let idx_le_bomless = st.path_to_idx["src/utf16le_bomless.txt"];
+    let idx_be_bomless = st.path_to_idx["src/utf16be_bomless.txt"];
+    assert_eq!(
+        st.files[idx_le_bomless].decode_kind,
+        IndexedDecodeKind::Utf16Bomless
+    );
+    assert_eq!(
+        st.files[idx_be_bomless].decode_kind,
+        IndexedDecodeKind::Utf16Bomless
+    );
+    assert!(st.non_utf8_auto_indices.contains(&idx_le_bomless));
+    assert!(st.non_utf8_auto_indices.contains(&idx_be_bomless));
+}

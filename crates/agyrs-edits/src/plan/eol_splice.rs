@@ -333,9 +333,7 @@ fn verify_roundtrip(
     Ok(())
 }
 
-/// Applies planned spans using narrowed common prefix/suffix trimming, per-line `EolBitset`
-/// preservation, and lossless raw-byte splicing for untouched regions, followed by a round-trip
-/// decode verification.
+/// Splices planned text spans directly into raw file bytes, preserving untouched EOLs and encoding.
 pub(crate) fn apply_spans_lossless_bytes(
     raw_bytes: &[u8],
     raw_content: &str,

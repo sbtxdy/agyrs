@@ -12,7 +12,7 @@ use crate::parse::types::{
 };
 use crate::render::summary::{
     GlobSummaryParams, SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_glob_count_mode,
-    format_glob_summary_mode, format_skip_notes, resolve_base_display,
+    format_glob_summary_mode, format_incomplete_scan_banner, resolve_base_display,
     summarize_omitted_dirs_for_base,
 };
 use std::collections::HashMap;
@@ -35,9 +35,10 @@ fn glob_empty_message(pattern: &str, is_single_positive: bool, noun: &str) -> St
     format!("(no {noun} matched)")
 }
 
-fn append_walk_skip_notes(text: String, walked: &WalkResult) -> String {
-    if walked.skipped_errors == 0 && walked.unreachable_dirs == 0 {
-        return text;
+fn prepend_walk_incomplete_banner(body: String, walked: &WalkResult) -> String {
+    let budget_exceeded = walked.timed_out || walked.dirs_truncated;
+    if !budget_exceeded && walked.unreachable_dirs == 0 && walked.skipped_errors == 0 {
+        return body;
     }
     let info = SkipNotesInfo {
         unreachable_dirs: walked.unreachable_dirs,
@@ -46,11 +47,9 @@ fn append_walk_skip_notes(text: String, walked: &WalkResult) -> String {
         skipped_samples: walked.skipped_samples.clone(),
         ..SkipNotesInfo::default()
     };
-    let notes = format_skip_notes(&info, true);
-    if notes.is_empty() {
-        text
-    } else {
-        format!("{text}\n{notes}")
+    match format_incomplete_scan_banner(budget_exceeded, false, &info) {
+        Some(banner) => format!("{banner}\n{body}"),
+        None => body,
     }
 }
 
@@ -86,7 +85,7 @@ fn format_glob_walk_result(
         } else {
             format_glob_summary_mode(&params)
         };
-        return append_walk_skip_notes(body, walked);
+        return prepend_walk_incomplete_banner(body, walked);
     }
     let mut sorted_files = walked.files.clone();
     sorted_files.sort();
@@ -102,6 +101,7 @@ fn format_glob_walk_result(
                 &mut sorted_files,
                 |f| search_root.join(f.trim_end_matches('/')),
                 String::as_str,
+                budget.cancel.as_ref(),
             );
         }
     }
@@ -136,7 +136,7 @@ fn format_glob_walk_result(
 
     let truncated = walked.truncated || sorted_files.len() > query.max_results;
     if !truncated {
-        return append_walk_skip_notes(format!("{base_line}{}", items.join("\n")), walked);
+        return prepend_walk_incomplete_banner(format!("{base_line}{}", items.join("\n")), walked);
     }
 
     let omitted_displays: Vec<String> = sorted_files[shown_count..]
@@ -177,7 +177,7 @@ fn format_glob_walk_result(
     let suffix = format!(
         "\n... [truncated at {shown_count} of {total_label} {unit}{dir_summary}{mtime_note}{budget_note}]"
     );
-    append_walk_skip_notes(format!("{base_line}{}{suffix}", items.join("\n")), walked)
+    prepend_walk_incomplete_banner(format!("{base_line}{}{suffix}", items.join("\n")), walked)
 }
 
 pub(crate) struct GlobFinalizeParams<'a> {
@@ -220,7 +220,7 @@ pub(crate) fn finalize_glob_walk_output(
     }
 
     if walked.timed_out || walked.dirs_truncated {
-        return append_walk_skip_notes(
+        return prepend_walk_incomplete_banner(
             format!(
                 "(no {empty_noun} matched before scan budget reached — narrow 'path' or 'glob')"
             ),
@@ -228,10 +228,7 @@ pub(crate) fn finalize_glob_walk_output(
         );
     }
 
-    let base_empty = append_walk_skip_notes(
-        glob_empty_message(pattern, is_single_positive, empty_noun),
-        walked,
-    );
+    let base_empty = glob_empty_message(pattern, is_single_positive, empty_noun);
     let empty_hint = build_glob_path_mismatch_hint(
         base_cwd,
         search_root,
@@ -248,7 +245,7 @@ pub(crate) fn finalize_glob_walk_output(
             extra_glob_filter,
         )
     });
-    match empty_hint {
+    let body = match empty_hint {
         Some(hint) => format!("{base_empty}\n{hint}"),
         None if !query.include_ignored && !base_empty.contains("hint:") => {
             format!(
@@ -256,7 +253,8 @@ pub(crate) fn finalize_glob_walk_output(
             )
         }
         None => base_empty,
-    }
+    };
+    prepend_walk_incomplete_banner(body, walked)
 }
 
 pub(crate) fn run_glob_query(
@@ -369,7 +367,7 @@ pub(crate) fn run_glob_query(
     if walked.cancelled || budget.is_cancelled() {
         return Err("Search cancelled.".to_string());
     }
-    Ok(finalize_glob_walk_output(
+    let output = finalize_glob_walk_output(
         &walked,
         &GlobFinalizeParams {
             query,
@@ -382,5 +380,9 @@ pub(crate) fn run_glob_query(
             budget,
             pre_mtimes: None,
         },
-    ))
+    );
+    if budget.is_cancelled() {
+        return Err("Search cancelled.".to_string());
+    }
+    Ok(output)
 }

@@ -94,14 +94,14 @@ enum Image {
     Absent,
     Directory,
     Link(PathBuf),
-    File { hash: String, mode: Option<u32> },
+    File(String),
 }
 impl Image {
     fn same_content(&self, other: &Image) -> bool {
         match (self, other) {
             (Self::Absent, Self::Absent) | (Self::Directory, Self::Directory) => true,
             (Self::Link(a), Self::Link(b)) => a == b,
-            (Self::File { hash: a, .. }, Self::File { hash: b, .. }) => a == b,
+            (Self::File(a), Self::File(b)) => a == b,
             _ => false,
         }
     }
@@ -141,7 +141,7 @@ impl Record {
             .iter()
             .flat_map(|c| [&c.before, &c.after])
             .filter_map(|img| match img {
-                Image::File { hash, .. } => Some(hash.as_str()),
+                Image::File(hash) => Some(hash.as_str()),
                 _ => None,
             })
             .collect()

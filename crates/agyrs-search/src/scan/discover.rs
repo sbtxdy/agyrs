@@ -228,7 +228,12 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
         .collect();
 
     if p.query.sort_by == SortBy::Mtime {
-        sort_by_mtime_desc(&mut target_files, |t| t.abs.clone(), |t| t.rel.as_str());
+        sort_by_mtime_desc(
+            &mut target_files,
+            |t| t.abs.clone(),
+            |t| t.rel.as_str(),
+            p.budget.cancel.as_ref(),
+        );
     } else {
         target_files.sort_by(|a, b| a.rel.cmp(&b.rel));
     }
@@ -253,7 +258,7 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
         target_files,
         truncated: walked.truncated,
         budget_exceeded: walked.timed_out || walked.dirs_truncated,
-        cancelled: walked.cancelled,
+        cancelled: walked.cancelled || p.budget.is_cancelled(),
         unreachable_dirs: walked.unreachable_dirs,
         unreachable_dir_samples: walked.unreachable_dir_samples,
         skipped_errors: walked.skipped_errors,

@@ -211,7 +211,6 @@ async fn read_capped_into<R: AsyncReadExt + Unpin>(
 }
 
 async fn kill_process_tree(pid: Option<u32>) {
-    #[cfg(windows)]
     if let Some(pid) = pid {
         let mut tk = Command::new("taskkill");
         tk.args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -692,28 +691,25 @@ where
 }
 
 fn run_windows_reg_query(key: &str) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
+    use std::os::windows::process::CommandExt;
 
-        let reg_exe = std::env::var_os("SystemRoot")
-            .filter(|v| !v.is_empty())
-            .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("reg.exe"));
-        let output = std::process::Command::new(reg_exe)
-            .args(["query", key, "/v", "Path"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(output.stdout)
+    let reg_exe = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(|root| PathBuf::from(root).join("System32").join("reg.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("reg.exe"));
+    let output = std::process::Command::new(reg_exe)
+        .args(["query", key, "/v", "Path"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    Some(output.stdout)
 }
 
 fn current_env_case_insensitive_map() -> HashMap<String, String> {
@@ -740,9 +736,6 @@ fn query_windows_registry_path_dirs_uncached() -> Vec<PathBuf> {
 }
 
 fn cached_windows_registry_path_dirs() -> Vec<PathBuf> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
     let now = Instant::now();
     {
         let guard = WINDOWS_REGISTRY_PATH_CACHE.lock();
@@ -767,9 +760,6 @@ fn windows_process_path_dirs() -> Vec<PathBuf> {
 /// Builds a refreshed Windows `PATH` value merging missing system (`HKLM`) and user (`HKCU`)
 /// registry `Path` entries after the current process `PATH` (preserving process precedence).
 pub fn windows_refreshed_path_env() -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
     let proc_dirs = windows_process_path_dirs();
     let reg_dirs = cached_windows_registry_path_dirs();
     let (dirs, added) = merge_windows_path_dirs(&proc_dirs, &reg_dirs);
@@ -786,9 +776,6 @@ pub fn windows_refreshed_path_env() -> Option<String> {
 /// when invoking direct `usr\bin\bash.exe` without the `Git\bin\bash.exe` wrapper hop. Appends
 /// missing directories so user Windows tools keep precedence.
 pub fn windows_git_bash_path_env(bash_path: &Path) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
     let mut bash_extras: Vec<PathBuf> = Vec::new();
     if let Some(parent) = bash_path.parent()
         && parent.is_dir()
@@ -829,9 +816,6 @@ pub fn windows_git_bash_path_env(bash_path: &Path) -> Option<String> {
 
 /// Locates Git Bash (`bash.exe`) on Windows for `agyrs-verify` (`apply_edits` inline verify and `agyrs verify`).
 pub fn find_windows_git_bash() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
-    }
     let proc_dirs = windows_process_path_dirs();
     let reg_dirs = cached_windows_registry_path_dirs();
     let (path_dirs, _) = merge_windows_path_dirs(&proc_dirs, &reg_dirs);
@@ -846,33 +830,22 @@ mod tests {
     async fn timeout_kills_process_tree_and_does_not_deadlock_on_inherited_stdout() {
         let dir = std::env::temp_dir();
         let mut extra_path: Option<String> = None;
-        let (prog, args): (String, Vec<String>) = if cfg!(windows) {
-            if let Some(bash) = find_windows_git_bash() {
-                extra_path = windows_git_bash_path_env(&bash);
-                (
-                    bash.to_string_lossy().into_owned(),
-                    vec![
-                        "-c".to_string(),
-                        "--".to_string(),
-                        "echo before_sleep; sleep 10 & wait".to_string(),
-                    ],
-                )
-            } else {
-                (
-                    "cmd.exe".to_string(),
-                    vec![
-                        "/c".to_string(),
-                        "echo before_sleep & ping -n 20 127.0.0.1 >nul".to_string(),
-                    ],
-                )
-            }
-        } else {
+        let (prog, args): (String, Vec<String>) = if let Some(bash) = find_windows_git_bash() {
+            extra_path = windows_git_bash_path_env(&bash);
             (
-                "sh".to_string(),
+                bash.to_string_lossy().into_owned(),
                 vec![
                     "-c".to_string(),
                     "--".to_string(),
                     "echo before_sleep; sleep 10 & wait".to_string(),
+                ],
+            )
+        } else {
+            (
+                "cmd.exe".to_string(),
+                vec![
+                    "/c".to_string(),
+                    "echo before_sleep & ping -n 20 127.0.0.1 >nul".to_string(),
                 ],
             )
         };
@@ -956,11 +929,6 @@ mod tests {
 
     #[test]
     fn find_windows_git_bash_honors_override_usr_bin_priority_scoop_and_skips_wsl_shims() {
-        if !cfg!(windows) {
-            assert_eq!(find_windows_git_bash(), None);
-            return;
-        }
-
         use std::collections::{HashMap, HashSet};
 
         let make_set = |paths: &[&str]| -> HashSet<String> {
@@ -1061,40 +1029,20 @@ mod tests {
     #[tokio::test]
     async fn exec_binary_async_preserves_trailing_error_under_small_cap_and_decodes_gb18030() {
         let dir = std::env::temp_dir();
-        let (prog, large_args, gb_args): (String, Vec<String>, Vec<String>) = if cfg!(windows) {
-            if let Some(bash) = find_windows_git_bash() {
-                let p = bash.to_string_lossy().into_owned();
-                (
-                    p,
-                    vec![
-                        "-c".to_string(),
-                        "--".to_string(),
-                        "echo HEAD_LINE; i=0; while [ $i -lt 400 ]; do echo \"noise-line-$i-0123456789\"; i=$((i+1)); done; echo TAIL_ERROR_SENTINEL".to_string(),
-                    ],
-                    vec![
-                        "-c".to_string(),
-                        "--".to_string(),
-                        r"printf '\xb1\xe0\xd2\xeb\xca\xa7\xb0\xdc\n'".to_string(),
-                    ],
-                )
-            } else {
-                return;
-            }
-        } else {
-            (
-                "sh".to_string(),
-                vec![
-                    "-c".to_string(),
-                    "--".to_string(),
-                    "echo HEAD_LINE; i=0; while [ $i -lt 400 ]; do echo \"noise-line-$i-0123456789\"; i=$((i+1)); done; echo TAIL_ERROR_SENTINEL".to_string(),
-                ],
-                vec![
-                    "-c".to_string(),
-                    "--".to_string(),
-                    r"printf '\261\340\322\353\312\247\260\334\n'".to_string(),
-                ],
-            )
+        let Some(bash) = find_windows_git_bash() else {
+            return;
         };
+        let prog = bash.to_string_lossy().into_owned();
+        let large_args = vec![
+            "-c".to_string(),
+            "--".to_string(),
+            "echo HEAD_LINE; i=0; while [ $i -lt 400 ]; do echo \"noise-line-$i-0123456789\"; i=$((i+1)); done; echo TAIL_ERROR_SENTINEL".to_string(),
+        ];
+        let gb_args = vec![
+            "-c".to_string(),
+            "--".to_string(),
+            r"printf '\xb1\xe0\xd2\xeb\xca\xa7\xb0\xdc\n'".to_string(),
+        ];
 
         let large = exec_binary_async(&prog, &large_args, &dir, 10_000, 512, &[]).await;
         assert_eq!(large.exit_code, Some(0));
@@ -1203,11 +1151,6 @@ mod tests {
 
     #[test]
     fn windows_registry_path_cache_reads_real_entries_on_windows() {
-        if !cfg!(windows) {
-            assert!(cached_windows_registry_path_dirs().is_empty());
-            assert_eq!(windows_refreshed_path_env(), None);
-            return;
-        }
         let first = cached_windows_registry_path_dirs();
         assert!(
             !first.is_empty(),

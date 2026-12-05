@@ -356,7 +356,7 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
             "target_old.txt".to_string(),
             "z_regular_newer.txt".to_string(),
         ];
-        sort_by_mtime_desc(&mut basic, |n| ws.root.join(n), String::as_str);
+        sort_by_mtime_desc(&mut basic, |n| ws.root.join(n), String::as_str, None);
         assert_eq!(basic[0], "z_regular_newer.txt");
         return;
     }
@@ -371,7 +371,27 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
         "z_regular_newer.txt".to_string(),
         "m_broken_link.txt".to_string(),
     ];
-    sort_by_mtime_desc(&mut items, |n| ws.root.join(n), String::as_str);
+    sort_by_mtime_desc(&mut items, |n| ws.root.join(n), String::as_str, None);
+
+    // Pre-cancelled token skips metadata calls completely.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let stat_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut cancelled_items = vec!["a.txt".to_string(), "b.txt".to_string()];
+    sort_by_mtime_desc(
+        &mut cancelled_items,
+        |n| {
+            stat_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ws.root.join(n)
+        },
+        String::as_str,
+        Some(&cancelled),
+    );
+    assert_eq!(
+        stat_calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "cancelled sort_by_mtime_desc must not invoke metadata lookup"
+    );
 
     let pos_regular = items
         .iter()

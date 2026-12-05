@@ -22,7 +22,7 @@ pub(crate) fn format_io_error(err: &io::Error) -> String {
 }
 
 pub(crate) fn is_lock_conflict(err: &io::Error) -> bool {
-    cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[derive(Clone, Default)]

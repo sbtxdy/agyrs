@@ -437,15 +437,9 @@ async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readon
         Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open session");
     let mut git_change = Change::new(
         &git_head,
-        Image::File {
-            hash: digest(b"ref: refs/heads/main\n").expect("hash"),
-            mode: None,
-        },
+        Image::File(digest(b"ref: refs/heads/main\n").expect("hash")),
     );
-    git_change.after = Image::File {
-        hash: digest(b"corrupted\n").expect("hash"),
-        mode: None,
-    };
+    git_change.after = Image::File(digest(b"corrupted\n").expect("hash"));
     let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
     let git_err = restore::rollback(
         &mut local_session,
@@ -1122,5 +1116,247 @@ fn checkpoint_list_empty_workspace_hints_other_recorded_roots() {
     assert!(
         !b_listed.contains("Note:"),
         "workspace with records should not emit cross-workspace note: {b_listed}"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
+    fn set_readonly(path: &Path, readonly: bool) {
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        let mut perms = meta.permissions();
+        perms.set_readonly(readonly);
+        let _ = fs::set_permissions(path, perms);
+    }
+
+    struct ClearReadonly(Vec<PathBuf>);
+    impl Drop for ClearReadonly {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                set_readonly(p, false);
+            }
+        }
+    }
+
+    let dir = TestDir::new("checkpoint-cross-path-rename");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
+
+    let record_blob = |session: &mut Session, name: &str, bytes: &[u8]| -> Image {
+        let mut p = PlannedWrite::new(
+            crate::types::PlanKind::Write,
+            canon_ws.join(name),
+            name.to_string(),
+        );
+        p.existed = false;
+        p.new_bytes = bytes.to_vec();
+        session
+            .record(&canon_ws, &[p], &[], &[])
+            .expect("seed blob");
+        session.records.back().expect("recorded").changes[0]
+            .after
+            .clone()
+    };
+
+    let scope = restore::RestoreScope {
+        norm_root: &norm_ws,
+        canon_root: &canon_ws,
+        allow_outside_cwd: false,
+        extra_writable_dirs: &[],
+    };
+
+    let orig_bytes = b"orig-v1\n";
+    let moved_bytes = b"moved-v2\n";
+    let external_bytes = b"external-new-before-file\n";
+    let orig_img = record_blob(&mut session, "seed_orig.txt", orig_bytes);
+    let moved_img = record_blob(&mut session, "seed_moved.txt", moved_bytes);
+
+    let before_path = canon_ws.join("orig.txt");
+    let after_path = canon_ws.join("moved.txt");
+    let _ro_guard = ClearReadonly(vec![before_path.clone()]);
+    fs::write(&after_path, moved_bytes).expect("seed moved");
+    fs::write(&before_path, external_bytes).expect("seed external before_path");
+
+    let cross_change = Change {
+        before_path: before_path.clone(),
+        after_path: after_path.clone(),
+        before: orig_img.clone(),
+        after: moved_img.clone(),
+    };
+
+    // Preflight restore budget must include external `before_path` bytes.
+    let tight_budget = (orig_bytes.len() + moved_bytes.len()) as u64;
+    assert!(
+        restore::preflight_restore_size(
+            &session,
+            std::slice::from_ref(&cross_change),
+            tight_budget,
+        )
+        .is_err(),
+        "preflight budget must count external before_path bytes"
+    );
+    assert!(
+        restore::preflight_restore_size(
+            &session,
+            std::slice::from_ref(&cross_change),
+            tight_budget + external_bytes.len() as u64,
+        )
+        .is_ok(),
+        "preflight budget should pass once external before_path bytes fit"
+    );
+
+    // 1. Non-force rollback refuses to overwrite externally created `before_path`, keeping both files intact.
+    let conflict_err = restore::rollback(
+        &mut session,
+        scope,
+        std::slice::from_ref(&cross_change),
+        false,
+        false,
+        cfg(),
+    )
+    .expect_err("non-force rollback must reject overwriting external before_path");
+    assert!(
+        conflict_err.contains("Rollback conflict") && conflict_err.contains("orig.txt"),
+        "unexpected conflict error: {conflict_err}"
+    );
+    assert_eq!(
+        fs::read(&before_path).expect("before intact"),
+        external_bytes
+    );
+    assert_eq!(fs::read(&after_path).expect("after intact"), moved_bytes);
+
+    // 2. When external `before_path` is read-only, even `force: true` fails without deleting `before_path`
+    //    and rolls back `after_path` cleanly.
+    set_readonly(&before_path, true);
+    let ro_err = restore::rollback(
+        &mut session,
+        scope,
+        std::slice::from_ref(&cross_change),
+        true,
+        false,
+        cfg(),
+    )
+    .expect_err("force rollback must fail on read-only external before_path");
+    assert!(
+        ro_err.contains("read-only") || ro_err.contains("Permission denied"),
+        "unexpected readonly error: {ro_err}"
+    );
+    assert!(
+        before_path.exists()
+            && fs::metadata(&before_path)
+                .expect("before meta")
+                .permissions()
+                .readonly(),
+        "read-only external before_path must never be deleted or stripped of readonly attribute"
+    );
+    assert_eq!(
+        fs::read(&before_path).expect("readonly before intact"),
+        external_bytes
+    );
+    assert_eq!(
+        fs::read(&after_path).expect("after rolled back intact"),
+        moved_bytes
+    );
+
+    // 2b. External directory at `before_path` is rejected even under `force: true`.
+    let ext_dir = canon_ws.join("external_dir");
+    fs::create_dir(&ext_dir).expect("mkdir external_dir");
+    fs::write(ext_dir.join("keep.txt"), b"keep\n").expect("seed keep");
+    let after_for_dir = canon_ws.join("after_for_dir.txt");
+    fs::write(&after_for_dir, moved_bytes).expect("seed after_for_dir");
+    let dir_change = Change {
+        before_path: ext_dir.clone(),
+        after_path: after_for_dir.clone(),
+        before: orig_img,
+        after: moved_img,
+    };
+    let ext_dir_err = restore::rollback(&mut session, scope, &[dir_change], true, false, cfg())
+        .expect_err("force rollback must never overwrite an external directory");
+    assert!(
+        ext_dir_err.contains("external directory"),
+        "unexpected external dir error: {ext_dir_err}"
+    );
+    assert_eq!(
+        fs::read(ext_dir.join("keep.txt")).expect("dir child intact"),
+        b"keep\n"
+    );
+    assert_eq!(
+        fs::read(&after_for_dir).expect("after_for_dir intact"),
+        moved_bytes
+    );
+
+    // 3. `force: true` on a normal writable external `before_path` restores `before_path` and removes `after_path`.
+    set_readonly(&before_path, false);
+    let forced = restore::rollback(&mut session, scope, &[cross_change], true, false, cfg())
+        .expect("force rollback over writable external file must succeed");
+    assert!(forced.contains("Restored"), "{forced}");
+    assert_eq!(fs::read(&before_path).expect("restored orig"), orig_bytes);
+    assert!(!after_path.exists());
+
+    // 4a. Chained cross-path rename rollback (`a.txt -> b.txt` and `b.txt -> c.txt`) in reverse order
+    //     recognizes `b.txt` as vacated in-batch and restores both files atomically.
+    let chain_a = canon_ws.join("chain_a.txt");
+    let chain_b = canon_ws.join("chain_b.txt");
+    let chain_c = canon_ws.join("chain_c.txt");
+    let img_a = record_blob(&mut session, "seed_a.txt", b"a-orig\n");
+    let img_b = record_blob(&mut session, "seed_b.txt", b"b-mid\n");
+    let img_c = record_blob(&mut session, "seed_c.txt", b"c-final\n");
+    fs::write(&chain_b, b"b-mid\n").expect("seed chain_b");
+    fs::write(&chain_c, b"c-final\n").expect("seed chain_c");
+    let c_ab = Change {
+        before_path: chain_a.clone(),
+        after_path: chain_b.clone(),
+        before: img_a,
+        after: img_b.clone(),
+    };
+    let c_bc = Change {
+        before_path: chain_b.clone(),
+        after_path: chain_c.clone(),
+        before: img_b,
+        after: img_c,
+    };
+    let chain_ok = restore::rollback(&mut session, scope, &[c_bc, c_ab], false, false, cfg())
+        .expect("chained cross-path rename rollback must succeed");
+    assert!(chain_ok.contains("Restored"), "{chain_ok}");
+    assert_eq!(fs::read(&chain_a).expect("chain_a restored"), b"a-orig\n");
+    assert_eq!(fs::read(&chain_b).expect("chain_b restored"), b"b-mid\n");
+    assert!(!chain_c.exists());
+
+    // 4b. End-to-end sequential `a.txt -> b.txt -> c.txt` plus pure case-only rename rollback.
+    let e2e = dir.path().join("e2e");
+    fs::create_dir_all(&e2e).expect("mkdir e2e");
+    let (_, canon_e2e) = crate::commit::fs_ops::anchor_workspace_boundary(&e2e);
+    fs::write(e2e.join("a.txt"), "chain-start\n").expect("seed a");
+    fs::write(e2e.join("CaseName.txt"), "case-start\n").expect("seed CaseName");
+    checkpoint(&e2e, json!({"action": "mark", "label": "base"})).await;
+    apply(&e2e, json!([{"path": "a.txt", "renameTo": "b.txt"}])).await;
+    apply(
+        &e2e,
+        json!([
+            {"path": "b.txt", "renameTo": "c.txt"},
+            {"path": "CaseName.txt", "renameTo": "casename.txt"}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&canon_e2e.join("CaseName.txt")),
+        Some(canon_e2e.join("casename.txt"))
+    );
+    checkpoint(&e2e, json!({"action": "rollback", "target": "base"})).await;
+    assert_eq!(
+        fs::read(e2e.join("a.txt")).expect("e2e a restored"),
+        b"chain-start\n"
+    );
+    assert!(!e2e.join("b.txt").exists() && !e2e.join("c.txt").exists());
+    assert_eq!(
+        fs::read(e2e.join("CaseName.txt")).expect("e2e CaseName restored"),
+        b"case-start\n"
+    );
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&canon_e2e.join("casename.txt")),
+        Some(canon_e2e.join("CaseName.txt"))
     );
 }

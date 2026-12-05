@@ -216,16 +216,12 @@ fn find_orphan_backup_hint(path: &Path) -> Option<String> {
     let dir = path.parent()?;
     let name = path.file_name()?.to_string_lossy();
     let prefix = crate::commit::transaction::backup_name_prefix(&name);
-    let prefix_lower = cfg!(windows).then(|| prefix.to_lowercase());
+    let prefix_lower = prefix.to_lowercase();
     let mut matches: Vec<String> = Vec::new();
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.take(256).flatten() {
         let fname = entry.file_name().to_string_lossy().into_owned();
-        let matched = match prefix_lower.as_deref() {
-            Some(p) => fname.to_lowercase().starts_with(p),
-            None => fname.starts_with(&prefix),
-        };
-        if matched {
+        if fname.to_lowercase().starts_with(&prefix_lower) {
             matches.push(fname);
             if matches.len() >= 3 {
                 break;
@@ -270,9 +266,7 @@ pub(crate) fn format_capped_read_error(
 }
 
 fn is_transient_windows_sharing_error(err: &io::Error) -> bool {
-    cfg!(windows)
-        && (err.kind() == io::ErrorKind::PermissionDenied
-            || matches!(err.raw_os_error(), Some(5 | 32 | 33)))
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Retries a synchronous filesystem operation on transient Windows sharing/AV locks with
@@ -308,7 +302,7 @@ pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-/// Opens `path` once without blocking on Unix FIFOs, rejects directories and special files,
+/// Opens `path` once, rejects directories and non-regular files,
 /// enforces `max_bytes` on both metadata and stream read (via `.take(max_bytes + 1)`),
 /// and returns the raw bytes plus handle metadata.
 pub(crate) fn read_file_bytes_capped(
@@ -386,15 +380,8 @@ pub(crate) fn is_path_within_dir(target: &Path, root: &Path) -> bool {
 /// Returns true if `target` is lexically within `root`, or on Windows when `canon_ok` holds
 /// and either path contains an 8.3 short-path segment (e.g. `RUNNER~1` vs `runneradmin`).
 pub(crate) fn is_lexical_boundary_ok(target: &Path, root: &Path, canon_ok: bool) -> bool {
-    if is_path_within_dir(target, root) {
-        return true;
-    }
-    #[cfg(windows)]
-    if canon_ok && (has_windows_short_segment(target) || has_windows_short_segment(root)) {
-        return true;
-    }
-    let _ = canon_ok;
-    false
+    is_path_within_dir(target, root)
+        || (canon_ok && (has_windows_short_segment(target) || has_windows_short_segment(root)))
 }
 
 pub(crate) fn is_within_boundary_root(
@@ -407,7 +394,6 @@ pub(crate) fn is_within_boundary_root(
         || is_lexical_boundary_ok(target, canon_root, canon_ok)
 }
 
-#[cfg(windows)]
 fn has_windows_short_segment(path: &Path) -> bool {
     path.components()
         .any(|c| c.as_os_str().to_string_lossy().contains('~'))
@@ -475,21 +461,37 @@ pub(crate) struct DirCaseCache {
     dirs: Mutex<HashMap<PathBuf, Option<HashMap<String, OsString>>>>,
 }
 
+fn resolve_windows_short_leaf(dir: &Path, link_path: &Path) -> Option<PathBuf> {
+    let base = link_path.file_name()?.to_string_lossy();
+    if !base.contains('~') {
+        return None;
+    }
+    let meta = fs::symlink_metadata(link_path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    // Never substitute GetFinalPathNameByHandle output across hardlinked entries.
+    if matches!(query_file_identity(link_path, false), Ok(Some(id)) if id.n_links > 1) {
+        return None;
+    }
+    let canon = strip_windows_verbatim(fs::canonicalize(link_path).ok()?);
+    let canon_parent = canon.parent()?;
+    let expected_parent = canonicalize_target_path(dir);
+    if normalize_path_key(canon_parent) != normalize_path_key(&expected_parent) {
+        return None;
+    }
+    let canon_name = canon.file_name()?;
+    Some(dir.join(canon_name))
+}
+
 impl DirCaseCache {
-    pub(crate) fn resolve_actual_disk_path(&self, link_path: &Path) -> Option<PathBuf> {
-        if !cfg!(windows) {
-            return fs::symlink_metadata(link_path)
-                .ok()
-                .map(|_| link_path.to_path_buf());
-        }
-        let dir = link_path.parent()?;
-        let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
+    fn lookup_dir_entry(&self, dir: &Path, base_lower: &str) -> Option<PathBuf> {
         {
             let guard = self.dirs.lock();
             if let Some(cached) = guard.get(dir) {
                 return cached
                     .as_ref()
-                    .and_then(|map| map.get(&base_lower))
+                    .and_then(|map| map.get(base_lower))
                     .map(|name| dir.join(name));
             }
         }
@@ -506,29 +508,61 @@ impl DirCaseCache {
         let entry_map = guard.entry(dir.to_path_buf()).or_insert(scanned);
         entry_map
             .as_ref()
-            .and_then(|map| map.get(&base_lower))
+            .and_then(|map| map.get(base_lower))
             .map(|name| dir.join(name))
+    }
+
+    pub(crate) fn resolve_actual_disk_path(&self, link_path: &Path) -> Option<PathBuf> {
+        let dir = link_path.parent()?;
+        let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
+        self.lookup_dir_entry(dir, &base_lower)
+            .or_else(|| resolve_windows_short_leaf(dir, link_path))
+    }
+
+    /// Resolves `link_path` to its on-disk long filename only when its leaf is a Windows 8.3
+    /// short-name alias (contains `'~'` and does not match any literal directory entry).
+    pub(crate) fn resolve_windows_short_alias_path(&self, link_path: &Path) -> Option<PathBuf> {
+        let dir = link_path.parent()?;
+        let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
+        if !base_lower.contains('~') || self.lookup_dir_entry(dir, &base_lower).is_some() {
+            return None;
+        }
+        resolve_windows_short_leaf(dir, link_path)
     }
 }
 
-/// Resolves the exact on-disk path without following leaf symlinks, returning the true
-/// directory-entry casing on Windows (or `None` if absent).
-pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return fs::symlink_metadata(link_path)
-            .ok()
-            .map(|_| link_path.to_path_buf());
-    }
+/// Resolves `link_path` to its on-disk long filename only when its leaf is a Windows 8.3
+/// short-name alias (contains `'~'` and does not match any literal directory entry).
+pub(crate) fn resolve_windows_short_alias_path(link_path: &Path) -> Option<PathBuf> {
     let dir = link_path.parent()?;
     let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().to_lowercase() == base_lower {
-            return Some(dir.join(name));
+    if !base_lower.contains('~') {
+        return None;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().to_lowercase() == base_lower {
+                return None;
+            }
         }
     }
-    None
+    resolve_windows_short_leaf(dir, link_path)
+}
+
+/// Resolves the exact on-disk path without following leaf symlinks, returning the true
+/// directory-entry casing (and long filename for 8.3 short aliases) on Windows, or `None` if absent.
+pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
+    let dir = link_path.parent()?;
+    let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().to_lowercase() == base_lower {
+                return Some(dir.join(name));
+            }
+        }
+    }
+    resolve_windows_short_leaf(dir, link_path)
 }
 
 pub(crate) fn create_file_symlink(original: &Path, link: &Path) -> io::Result<()> {

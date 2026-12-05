@@ -25,7 +25,6 @@ pub(crate) fn cas_meta_from_fs(meta: &Metadata) -> CasMetadata {
         len: meta.len(),
         modified: meta.modified().ok(),
         captured_at: std::time::SystemTime::now(),
-        permissions: Some(meta.permissions()),
     }
 }
 
@@ -418,9 +417,16 @@ pub(crate) fn plan_create_entry(
     let Some(create_text) = item.create.as_deref() else {
         return;
     };
-    let vacated_in_batch =
-        confirmed_vacated_keys.contains(&normalize_path_key(&item.write_target_path));
     let mut write_target_path = item.write_target_path.clone();
+    let mut vacated_in_batch =
+        confirmed_vacated_keys.contains(&normalize_path_key(&write_target_path));
+    if !vacated_in_batch
+        && let Some(actual) = dir_cache.resolve_windows_short_alias_path(&write_target_path)
+        && confirmed_vacated_keys.contains(&normalize_path_key(&actual))
+    {
+        write_target_path = actual;
+        vacated_in_batch = true;
+    }
     let info = if vacated_in_batch {
         ExistingCreateInspection::default()
     } else {

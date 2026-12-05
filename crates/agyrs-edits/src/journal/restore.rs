@@ -135,7 +135,7 @@ fn bytes_for(s: &Session, image: &Image) -> Result<Vec<u8>, String> {
         Image::Absent => Ok(Vec::new()),
         Image::Directory => Ok(b"(directory)\n".to_vec()),
         Image::Link(path) => Ok(format!("symlink -> {}\n", path.display()).into_bytes()),
-        Image::File { hash, .. } => {
+        Image::File(hash) => {
             let (bytes, _) = read_file_bytes_capped(&s.dir.join(hash), s.limit as u64)
                 .map_err(|_| "Unreadable checkpoint blob".to_owned())?;
             if digest(&bytes).map_err(|e| e.to_string())? != *hash {
@@ -258,7 +258,7 @@ impl Disk {
         Ok(Disk {
             bytes: Some(bytes),
             meta: Some(cas_meta_from_fs(&meta)),
-            image: Image::File { hash, mode: None },
+            image: Image::File(hash),
         })
     }
 }
@@ -322,11 +322,12 @@ fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, Str
     if kind == PlanKind::Rename {
         plan.rename_target_path = Some(c.before_path.clone());
         plan.rename_rel_path = Some(c.before_path.display().to_string());
-        plan.is_case_only_rename = true;
-        plan.hunk_count = usize::from(matches!(c.before, Image::File { .. }));
+        plan.is_case_only_rename =
+            normalize_path_key(&c.before_path) == normalize_path_key(&c.after_path);
+        plan.hunk_count = usize::from(matches!(c.before, Image::File(_)));
     }
     match &c.before {
-        Image::File { .. } => {
+        Image::File(_) => {
             plan.new_bytes = bytes_for(s, &c.before)?;
         }
         Image::Link(link) => {
@@ -345,13 +346,31 @@ pub(super) fn preflight_restore_size(
     changes: &[Change],
     budget: u64,
 ) -> Result<(), String> {
+    let vacated_after_keys: BTreeSet<String> = changes
+        .iter()
+        .filter(|c| {
+            matches!(c.before, Image::Absent | Image::Directory)
+                || normalize_path_key(&c.before_path) != normalize_path_key(&c.after_path)
+        })
+        .map(|c| normalize_path_key(&c.after_path))
+        .collect();
     let mut bytes = 0u64;
     for change in changes {
-        if let Image::File { hash, .. } = &change.before {
+        if let Image::File(hash) = &change.before {
             let (size, _) = s.blobs.get(hash).ok_or("Missing checkpoint blob")?;
             bytes = bytes.saturating_add(*size as u64);
         }
         if let Ok(meta) = fs::symlink_metadata(&change.after_path)
+            && meta.is_file()
+        {
+            bytes = bytes.saturating_add(meta.len());
+        }
+        let before_key = normalize_path_key(&change.before_path);
+        let after_key = normalize_path_key(&change.after_path);
+        if before_key != after_key
+            && !matches!(change.before, Image::Absent | Image::Directory)
+            && !vacated_after_keys.contains(&before_key)
+            && let Ok(meta) = fs::symlink_metadata(&change.before_path)
             && meta.is_file()
         {
             bytes = bytes.saturating_add(meta.len());
@@ -404,30 +423,37 @@ pub(super) fn rollback(
     }
     let restore_budget = (s.limit as u64).saturating_mul(2);
     preflight_restore_size(s, changes, restore_budget)?;
+    struct PreparedRestore<'a> {
+        change: &'a Change,
+        disk: Disk,
+        before_key: String,
+        is_cross_path: bool,
+    }
+
     let allowed = changes
         .iter()
         .filter(|c| {
             !matches!(c.after, Image::Absent)
-                && !matches!(c.before, Image::File { .. } | Image::Link(_))
+                && !matches!(c.before, Image::File(_) | Image::Link(_))
         })
         .map(|c| normalize_path_key(&c.after_path))
         .collect();
     let mut remove_dirs = Vec::new();
     let mut restore_dirs = Vec::new();
-    let mut plan_bytes = 0u64;
-    let mut plans = Vec::new();
+    let mut prepared = Vec::new();
+    let mut vacated_keys = BTreeSet::new();
     let mut conflicts = Vec::new();
     let mut diffs = String::new();
     for c in changes {
         let disk = Disk::read(&c.after_path)?;
-        let changed_case = cfg!(windows)
-            && resolve_actual_disk_path(&c.after_path).is_some_and(|actual| actual != c.after_path);
+        let changed_case =
+            resolve_actual_disk_path(&c.after_path).is_some_and(|actual| actual != c.after_path);
         if !force && (!disk.image.same_content(&c.after) || changed_case) {
             conflicts.push(c.after_path.display().to_string());
             let rem = cfg.inline_max_bytes.saturating_sub(diffs.len());
             if rem > 100 {
                 let current = match &disk.image {
-                    Image::File { .. } => disk.bytes.unwrap_or_default(),
+                    Image::File(_) => disk.bytes.unwrap_or_default(),
                     _ => bytes_for(s, &disk.image)?,
                 };
                 diffs.push_str(&preview(
@@ -458,15 +484,113 @@ pub(super) fn rollback(
         }
         if matches!(c.before, Image::Directory) {
             restore_dirs.push(c.before_path.clone());
-            if matches!(disk.image, Image::Absent) {
+            if matches!(disk.image, Image::Absent | Image::Directory) {
                 continue;
             }
         }
-        let plan = plan_restore(s, c, disk)?;
+        if matches!(c.before, Image::Absent) && matches!(disk.image, Image::Absent) {
+            continue;
+        }
+        let has_entry = !matches!(disk.image, Image::Absent | Image::Directory);
+        let after_key = normalize_path_key(&c.after_path);
+        let before_key = normalize_path_key(&c.before_path);
+        let is_cross_path = before_key != after_key;
+        let vacates_after =
+            has_entry && (matches!(c.before, Image::Absent | Image::Directory) || is_cross_path);
+        if vacates_after {
+            vacated_keys.insert(after_key);
+        }
+        prepared.push(PreparedRestore {
+            change: c,
+            disk,
+            before_key,
+            is_cross_path,
+        });
+    }
+    let dir_keys: BTreeSet<_> = remove_dirs.iter().map(|p| normalize_path_key(p)).collect();
+    let mut plan_bytes = 0u64;
+    let mut plans = Vec::new();
+    for item in prepared {
+        let c = item.change;
+        let restores_entry_to_other_path =
+            item.is_cross_path && !matches!(c.before, Image::Absent | Image::Directory);
+        let mut before_vacated = false;
+        let mut before_disk = None;
+        if restores_entry_to_other_path {
+            if vacated_keys.contains(&item.before_key) {
+                before_vacated = true;
+            } else if !dir_keys.contains(&item.before_key) {
+                let disk_at_before = Disk::read(&c.before_path)?;
+                if matches!(disk_at_before.image, Image::Directory) {
+                    return Err(format!(
+                        "Rollback conflict: {} is an external directory",
+                        c.before_path.display()
+                    ));
+                }
+                if !matches!(disk_at_before.image, Image::Absent) {
+                    if !force {
+                        conflicts.push(c.before_path.display().to_string());
+                        let rem = cfg.inline_max_bytes.saturating_sub(diffs.len());
+                        if rem > 100 {
+                            diffs.push_str(&format!(
+                                "External file exists at original path {}:\n",
+                                c.before_path.display()
+                            ));
+                            let rem = cfg.inline_max_bytes.saturating_sub(diffs.len());
+                            if rem > 80 {
+                                let current = match &disk_at_before.image {
+                                    Image::File(_) => disk_at_before.bytes.unwrap_or_default(),
+                                    _ => bytes_for(s, &disk_at_before.image)?,
+                                };
+                                let diff = preview(
+                                    &bytes_for(s, &c.before)?,
+                                    &current,
+                                    &c.before_path,
+                                    rem,
+                                );
+                                if !diff.is_empty() {
+                                    diffs.push_str(&diff);
+                                    diffs.push('\n');
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    before_disk = Some(disk_at_before);
+                }
+            }
+        }
+        let mut plan = plan_restore(s, c, item.disk)?;
+        if before_vacated {
+            plan.dest_was_vacated_in_batch = true;
+        } else if let Some(dest_disk) = before_disk {
+            if plan.kind == PlanKind::Rename {
+                plan.dest_existed = true;
+                plan.dest_original_path = resolve_actual_disk_path(&c.before_path);
+                plan.dest_original_bytes = dest_disk.bytes;
+                plan.dest_original_meta = dest_disk.meta;
+                if let Image::Link(link) = dest_disk.image {
+                    plan.dest_original_symlink_target = Some(link);
+                }
+            } else {
+                plan.existed = true;
+                plan.original_bytes = dest_disk.bytes;
+                plan.original_meta = dest_disk.meta;
+                if let Image::Link(link) = dest_disk.image {
+                    plan.original_symlink_target = Some(link);
+                    plan.replace_symlink_entry = true;
+                }
+            }
+        }
         plan_bytes = plan_bytes
             .saturating_add(plan.new_bytes.len() as u64)
             .saturating_add(
                 plan.original_bytes
+                    .as_ref()
+                    .map_or(0, |bytes| bytes.len() as u64),
+            )
+            .saturating_add(
+                plan.dest_original_bytes
                     .as_ref()
                     .map_or(0, |bytes| bytes.len() as u64),
             );
@@ -490,12 +614,14 @@ pub(super) fn rollback(
     }
     let locks = LockConflicts::default();
     let plans = checked.fresh_plans;
-    let dir_keys: BTreeSet<_> = remove_dirs.iter().map(|p| normalize_path_key(p)).collect();
     // Recheck file CAS before any mutation. Directory-to-file destinations are
     // checked as directories above, then checked for absence after removing the tree.
-    let (held_dirs, other): (Vec<_>, Vec<_>) = plans
-        .into_iter()
-        .partition(|p| dir_keys.contains(&normalize_path_key(&p.write_target_path)));
+    let (held_dirs, other): (Vec<_>, Vec<_>) = plans.into_iter().partition(|p| {
+        dir_keys.contains(&normalize_path_key(&p.write_target_path))
+            || p.rename_target_path
+                .as_deref()
+                .is_some_and(|dest| dir_keys.contains(&normalize_path_key(dest)))
+    });
     let checked = verify_plans_unchanged_on_disk(other, &locks);
     if checked.stale_count > 0 {
         return Err(checked.errors.join("\n"));
@@ -555,8 +681,12 @@ fn commit_with_directory_changes(
     }
     remove_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     restore_dirs.sort_by_key(|p| p.components().count());
-    let (mut early, later): (Vec<_>, Vec<_>) =
+    let (mut early, mut later): (Vec<_>, Vec<_>) =
         plans.into_iter().partition(|p| p.kind == PlanKind::Delete);
+    let early_vacated_keys: BTreeSet<String> = early
+        .iter()
+        .map(|p| normalize_path_key(&p.write_target_path))
+        .collect();
     let first = commit_planned_writes(&early, conflicts).map_err(|e| e.to_string())?;
     let mut removed = Vec::new();
     let mut created = Vec::new();
@@ -568,6 +698,17 @@ fn commit_with_directory_changes(
         for dir in restore_dirs.iter() {
             fs::create_dir(dir).map_err(|e| format!("Cannot restore {}: {e}", dir.display()))?;
             created.push(dir.clone());
+        }
+        for plan in &mut later {
+            if plan.dest_was_vacated_in_batch {
+                let dest = plan
+                    .rename_target_path
+                    .as_deref()
+                    .unwrap_or(&plan.write_target_path);
+                if early_vacated_keys.contains(&normalize_path_key(dest)) {
+                    plan.dest_was_vacated_in_batch = false;
+                }
+            }
         }
         let checked = verify_plans_unchanged_on_disk(later, conflicts);
         if checked.stale_count > 0 {

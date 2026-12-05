@@ -224,6 +224,13 @@ pub fn decode_text_buffer(
             );
         }
         RequestedEncoding::Gb18030 | RequestedEncoding::Gbk => {
+            if let Some(kind) = utf16_bom {
+                let enc = match kind {
+                    Utf16BomKind::Le => DetectedEncoding::Utf16Le,
+                    Utf16BomKind::Be => DetectedEncoding::Utf16Be,
+                };
+                return decode_utf16_payload(buf, enc, true, file_path);
+            }
             if is_likely_binary(buf) {
                 return Err(TextEncodingError::BinaryFile(format_binary_file_label(
                     buf, file_path,
@@ -812,6 +819,32 @@ mod tests {
         assert_eq!(decoded_gbk.encoding, DetectedEncoding::Gb18030);
         assert!(!decoded_gbk.has_bom);
         assert_eq!(decoded_gbk.raw_content, "中文 GBK");
+
+        // Pure non-ASCII (NUL-free) UTF-16LE/BE BOM buffers must preserve UTF-16 BOM identity
+        // under explicit GB18030/GBK instead of being mislabeled as GB18030 without BOM.
+        let le_cjk = encode_text_buffer("纯中文测试", DetectedEncoding::Utf16Le, true);
+        assert!(!is_likely_binary(&le_cjk));
+        let dec_le = decode_text_buffer(&le_cjk, "cjk_le.txt", RequestedEncoding::Gb18030, true)
+            .expect("decode nul-free utf16le bom under gb18030");
+        assert_eq!(dec_le.encoding, DetectedEncoding::Utf16Le);
+        assert!(dec_le.has_bom);
+        assert_eq!(dec_le.raw_content, "纯中文测试");
+        assert_eq!(
+            encode_text_buffer(&dec_le.raw_content, dec_le.encoding, dec_le.has_bom),
+            le_cjk
+        );
+
+        let be_cjk = encode_text_buffer("纯中文测试", DetectedEncoding::Utf16Be, true);
+        assert!(!is_likely_binary(&be_cjk));
+        let dec_be = decode_text_buffer(&be_cjk, "cjk_be.txt", RequestedEncoding::Gbk, true)
+            .expect("decode nul-free utf16be bom under gbk");
+        assert_eq!(dec_be.encoding, DetectedEncoding::Utf16Be);
+        assert!(dec_be.has_bom);
+        assert_eq!(dec_be.raw_content, "纯中文测试");
+        assert_eq!(
+            encode_text_buffer(&dec_be.raw_content, dec_be.encoding, dec_be.has_bom),
+            be_cjk
+        );
     }
 
     #[test]

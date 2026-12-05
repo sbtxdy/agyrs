@@ -353,7 +353,17 @@ pub(crate) fn run_fused_text_group(
             &mut filtered_entries,
             |(_, t)| t.abs.clone(),
             |(_, t)| t.rel.as_str(),
+            budget.cancel.as_ref(),
         );
+        if budget.is_cancelled() {
+            for item in active_items {
+                results.push((
+                    item.slot_idx,
+                    ExecutedQuerySection::err(item.header, "Search cancelled."),
+                ));
+            }
+            return results;
+        }
     } else {
         filtered_entries.sort_by(|a, b| a.1.rel.cmp(&b.1.rel));
     }

@@ -13,12 +13,15 @@ use crate::encoding::{
 use crate::paths::{DEFAULT_IGNORE_DIRS, to_posix_path};
 use ignore::{WalkBuilder, WalkState};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Maximum walk depth matching `agyrs-search` / `agyrs-analyze`.
 const MAX_WALK_DEPTH: usize = 32;
+/// Maximum sampled blind-spot / unreadable paths recorded per catalog walk (matching `agyrs-search`).
+const MAX_WALK_SKIP_SAMPLES: usize = 5;
 
 pub(super) struct LoadedFileContent {
     pub(super) decode_kind: IndexedDecodeKind,
@@ -57,7 +60,11 @@ pub(super) fn read_and_decode_for_index(
         Ok((decoded, used_non_utf8_auto)) => {
             let decode_kind = match decoded.encoding {
                 DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be => {
-                    IndexedDecodeKind::Utf16Bom
+                    if decoded.has_bom {
+                        IndexedDecodeKind::Utf16Bom
+                    } else {
+                        IndexedDecodeKind::Utf16Bomless
+                    }
                 }
                 DetectedEncoding::Gb18030 => IndexedDecodeKind::NonUtf8Auto,
                 DetectedEncoding::Utf8 if used_non_utf8_auto => IndexedDecodeKind::NonUtf8Auto,
@@ -88,6 +95,71 @@ pub(super) struct WalkedCatalog {
     pub(super) dirs: Vec<IndexedDir>,
     pub(super) has_symlinks: bool,
     pub(super) truncated: bool,
+    pub(super) unreachable_dirs: usize,
+    pub(super) unreachable_dir_samples: Vec<String>,
+    pub(super) skipped_errors: usize,
+    pub(super) skipped_samples: Vec<String>,
+}
+
+fn unwrap_ignore_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, err } => {
+            unwrap_ignore_error_path(err).or(Some(path.as_path()))
+        }
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            unwrap_ignore_error_path(err)
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_ignore_io_kind(err: &ignore::Error) -> Option<std::io::ErrorKind> {
+    match err {
+        ignore::Error::Io(io_err) => Some(io_err.kind()),
+        ignore::Error::WithPath { err, .. }
+        | ignore::Error::WithDepth { err, .. }
+        | ignore::Error::WithLineNumber { err, .. } => unwrap_ignore_io_kind(err),
+        _ => None,
+    }
+}
+
+fn classify_single_walk_error(err: &ignore::Error, search_root: &Path) -> Option<(bool, String)> {
+    if matches!(err, ignore::Error::Loop { .. }) {
+        return None;
+    }
+    let err_path = unwrap_ignore_error_path(err);
+    let is_dir = err_path.is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
+    if is_dir && let Some(p) = err_path {
+        let rel = p
+            .strip_prefix(search_root)
+            .ok()
+            .map(|r| to_posix_path(&r.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| to_posix_path(&p.to_string_lossy()));
+        let reason = match unwrap_ignore_io_kind(err) {
+            Some(std::io::ErrorKind::PermissionDenied) => "EACCES".to_string(),
+            Some(kind) => kind.to_string(),
+            None => err.to_string(),
+        };
+        return Some((true, format!("{rel}/ ({reason})")));
+    }
+    Some((false, err.to_string()))
+}
+
+fn collect_walk_errors(err: &ignore::Error, search_root: &Path, out: &mut Vec<(bool, String)>) {
+    match err {
+        ignore::Error::Loop { .. } => {}
+        ignore::Error::Partial(errs) => {
+            for sub in errs {
+                collect_walk_errors(sub, search_root, out);
+            }
+        }
+        other => {
+            if let Some(entry) = classify_single_walk_error(other, search_root) {
+                out.push(entry);
+            }
+        }
+    }
 }
 
 pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCatalog {
@@ -122,8 +194,11 @@ pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCa
         true
     });
 
+    type WalkErrorBatch = Vec<(bool, String)>;
+
     let file_batches: Arc<Mutex<Vec<Vec<WalkedCatalogFile>>>> = Arc::new(Mutex::new(Vec::new()));
     let dir_batches: Arc<Mutex<Vec<Vec<IndexedDir>>>> = Arc::new(Mutex::new(Vec::new()));
+    let error_batches: Arc<Mutex<Vec<WalkErrorBatch>>> = Arc::new(Mutex::new(Vec::new()));
     let has_symlinks = Arc::new(AtomicBool::new(false));
     let truncated = Arc::new(AtomicBool::new(false));
     let file_count = Arc::new(AtomicU64::new(0));
@@ -132,6 +207,7 @@ pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCa
     builder.build_parallel().run(|| {
         let f_batches = Arc::clone(&file_batches);
         let d_batches = Arc::clone(&dir_batches);
+        let e_batches = Arc::clone(&error_batches);
         let syms = Arc::clone(&has_symlinks);
         let trunc = Arc::clone(&truncated);
         let cnt = Arc::clone(&file_count);
@@ -140,8 +216,10 @@ pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCa
         struct LocalFlusher {
             files: Vec<WalkedCatalogFile>,
             dirs: Vec<IndexedDir>,
+            errors: WalkErrorBatch,
             f_batches: Arc<Mutex<Vec<Vec<WalkedCatalogFile>>>>,
             d_batches: Arc<Mutex<Vec<Vec<IndexedDir>>>>,
+            e_batches: Arc<Mutex<Vec<WalkErrorBatch>>>,
         }
         impl Drop for LocalFlusher {
             fn drop(&mut self) {
@@ -151,19 +229,28 @@ pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCa
                 if !self.dirs.is_empty() {
                     self.d_batches.lock().push(std::mem::take(&mut self.dirs));
                 }
+                if !self.errors.is_empty() {
+                    self.e_batches.lock().push(std::mem::take(&mut self.errors));
+                }
             }
         }
 
         let mut flusher = LocalFlusher {
             files: Vec::new(),
             dirs: Vec::new(),
+            errors: Vec::new(),
             f_batches,
             d_batches,
+            e_batches,
         };
 
         Box::new(move |entry_res| {
-            let Ok(entry) = entry_res else {
-                return WalkState::Continue;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    collect_walk_errors(&err, &root_ref, &mut flusher.errors);
+                    return WalkState::Continue;
+                }
             };
             if entry.depth() == 0 {
                 return WalkState::Continue;
@@ -211,8 +298,21 @@ pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCa
                 trunc.store(true, Ordering::Relaxed);
                 return WalkState::Quit;
             }
-            let Ok(meta) = entry.metadata() else {
-                return WalkState::Continue;
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if unwrap_ignore_io_kind(&err) != Some(std::io::ErrorKind::NotFound) {
+                        let reason = match unwrap_ignore_io_kind(&err) {
+                            Some(std::io::ErrorKind::PermissionDenied) => "EACCES".to_string(),
+                            Some(kind) => kind.to_string(),
+                            None => err.to_string(),
+                        };
+                        flusher
+                            .errors
+                            .push((false, format!("{rel_posix} ({reason})")));
+                    }
+                    return WalkState::Continue;
+                }
             };
             flusher.files.push(WalkedCatalogFile {
                 rel_posix,
@@ -229,10 +329,37 @@ pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCa
     let mut dirs: Vec<IndexedDir> = dir_batches.lock().drain(..).flatten().collect();
     dirs.sort_unstable_by(|a, b| cmp_dfs_posix(&a.rel_posix, &b.rel_posix));
 
+    let mut raw_errors: Vec<(bool, String)> = error_batches.lock().drain(..).flatten().collect();
+    raw_errors.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen_errors: HashSet<String> = HashSet::with_capacity(raw_errors.len());
+    let mut unreachable_dirs = 0usize;
+    let mut unreachable_dir_samples: Vec<String> = Vec::new();
+    let mut skipped_errors = 0usize;
+    let mut skipped_samples: Vec<String> = Vec::new();
+    for (is_unreachable_dir, label) in raw_errors {
+        if seen_errors.insert(label.clone()) {
+            if is_unreachable_dir {
+                unreachable_dirs += 1;
+                if unreachable_dir_samples.len() < MAX_WALK_SKIP_SAMPLES {
+                    unreachable_dir_samples.push(label);
+                }
+            } else {
+                skipped_errors += 1;
+                if skipped_samples.len() < MAX_WALK_SKIP_SAMPLES {
+                    skipped_samples.push(label);
+                }
+            }
+        }
+    }
+
     WalkedCatalog {
         files,
         dirs,
         has_symlinks: has_symlinks.load(Ordering::Relaxed),
         truncated: truncated.load(Ordering::Relaxed),
+        unreachable_dirs,
+        unreachable_dir_samples,
+        skipped_errors,
+        skipped_samples,
     }
 }

@@ -302,6 +302,7 @@ async fn walk_always_ignores_agyrs_edits_transient_files_even_with_include_ignor
     ws.write_file("src/.foo.rs.agy-tmp-123-1", "TRANSIENT_PROBE\n");
     ws.write_file("src/.foo.rs.agy-bak-123-2", "TRANSIENT_PROBE\n");
     ws.write_file("src/.foo.rs.agy-rb-123-3", "TRANSIENT_PROBE\n");
+    ws.write_file("src/.foo.rs.agy-link-123-4", "TRANSIENT_PROBE\n");
     ws.write_file("src/.agy-lock-42", "TRANSIENT_PROBE\n");
 
     let analyzer = Arc::new(NoopAstAnalyzer);
@@ -340,6 +341,10 @@ async fn walk_always_ignores_agyrs_edits_transient_files_even_with_include_ignor
         assert!(
             !section.contains(".agy-rb-"),
             "{label} leaked rb file:\n{section}"
+        );
+        assert!(
+            !section.contains(".agy-link-"),
+            "{label} leaked link temp file:\n{section}"
         );
         assert!(
             !section.contains(".agy-lock-"),
@@ -652,5 +657,153 @@ fn coverage_disclosure_separates_unreachable_dirs_from_reached_file_skips() {
     assert!(
         notes.contains("[note: skipped 4 reached binary files]"),
         "notes missing exact reached binary count:\n{notes}"
+    );
+}
+
+#[test]
+fn glob_incomplete_scan_banner_survives_budget_truncation() {
+    use crate::parse::types::{ExecutedQuerySection, OutputMode, QueryBudget};
+    use crate::render::batch_budget::format_batch_search_output;
+    use crate::scan::glob::{GlobFinalizeParams, finalize_glob_walk_output};
+    use crate::scan::glob_filter::parse_glob_filter_for_kind;
+    use crate::scan::walk::WalkResult;
+
+    let ws = TempWorkspace::new("glob-banner-budget");
+    let files: Vec<String> = (0..120)
+        .map(|i| format!("packages/services/module_{i:03}/handler_component_{i:03}.rs"))
+        .collect();
+    let walked = WalkResult {
+        files,
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        dirs_truncated: false,
+        unreachable_dirs: 2,
+        unreachable_dir_samples: vec![
+            "restricted_a/ (EACCES)".to_string(),
+            "restricted_b/ (EACCES)".to_string(),
+        ],
+        skipped_errors: 1,
+        skipped_samples: vec!["broken.gitignore (EACCES)".to_string()],
+    };
+    let expected_banner = "[incomplete scan: 2 unreachable dirs (blind spot), 1 unreadable; matches are a lower bound]";
+    let budget = QueryBudget::from_timeout_secs(10);
+    let pf = parse_glob_filter_for_kind(Some("**/*"), false, GlobKind::File)
+        .expect("parse glob")
+        .expect("some filter");
+
+    // 1. All glob output branches (`content`/list, truncated list, `count`, `summary`, and empty)
+    //    place `[incomplete scan: ...]` at the top and never duplicate `[note: ...]` at the tail.
+    for (mode, max_results) in [
+        (OutputMode::Content, 200usize),
+        (OutputMode::Content, 10usize),
+        (OutputMode::Count, 200usize),
+        (OutputMode::Summary, 200usize),
+    ] {
+        let mut q = SearchQuery::new(SearchQueryType::Glob, "**/*");
+        q.output_mode = mode;
+        q.max_results = max_results;
+        let body = finalize_glob_walk_output(
+            &walked,
+            &GlobFinalizeParams {
+                query: &q,
+                pattern: "**/*",
+                pattern_filter: &pf,
+                extra_glob_filter: None,
+                search_root: &ws.root,
+                base_cwd: &ws.root,
+                rel_prefix: None,
+                budget: &budget,
+                pre_mtimes: None,
+            },
+        );
+        assert!(
+            body.starts_with(expected_banner),
+            "mode={mode:?} max_results={max_results} must start with incomplete banner:\n{body}"
+        );
+        assert!(
+            !body.contains("[note:"),
+            "mode={mode:?} max_results={max_results} must not duplicate skip notes at tail:\n{body}"
+        );
+    }
+
+    let empty_budget_walk = WalkResult {
+        dirs_truncated: true,
+        truncated: true,
+        ..WalkResult::default()
+    };
+    let q_empty = SearchQuery::new(SearchQueryType::Glob, "**/*");
+    let empty_body = finalize_glob_walk_output(
+        &empty_budget_walk,
+        &GlobFinalizeParams {
+            query: &q_empty,
+            pattern: "**/*",
+            pattern_filter: &pf,
+            extra_glob_filter: None,
+            search_root: &ws.root,
+            base_cwd: &ws.root,
+            rel_prefix: None,
+            budget: &budget,
+            pre_mtimes: None,
+        },
+    );
+    assert!(
+        empty_body
+            .starts_with("[incomplete scan: scan budget reached; matches are a lower bound]\n"),
+        "empty budget-exceeded glob must start with incomplete banner:\n{empty_body}"
+    );
+
+    // 2. Single-query tight budget head-truncation preserves the top incomplete banner.
+    let mut q_list = SearchQuery::new(SearchQueryType::Glob, "**/*");
+    q_list.max_results = 200;
+    let glob_body = finalize_glob_walk_output(
+        &walked,
+        &GlobFinalizeParams {
+            query: &q_list,
+            pattern: "**/*",
+            pattern_filter: &pf,
+            extra_glob_filter: None,
+            search_root: &ws.root,
+            base_cwd: &ws.root,
+            rel_prefix: None,
+            budget: &budget,
+            pre_mtimes: None,
+        },
+    );
+    let glob_section = ExecutedQuerySection::ok("## Query 1 [glob] **/*".to_string(), &glob_body);
+    let (single_out, single_failed) =
+        format_batch_search_output(std::slice::from_ref(&glob_section), 240, 240);
+    assert!(!single_failed);
+    assert!(
+        single_out.chars().count() <= 240 && single_out.len() <= 240,
+        "exceeded single budget: {}c/{}B\n{single_out}",
+        single_out.chars().count(),
+        single_out.len()
+    );
+    assert!(
+        single_out.contains(expected_banner),
+        "single-query tight budget truncated incomplete banner:\n{single_out}"
+    );
+
+    // 3. Multi-query tight budget protects the banner via `compute_section_floors` even when
+    //    multiple sibling queries compete for space.
+    let sibling_body = "very/long/sibling/output/file_entry_padding_0123456789.txt\n".repeat(120);
+    let siblings = [
+        glob_section,
+        ExecutedQuerySection::ok("## Query 2 [glob] **/*.txt".to_string(), &sibling_body),
+        ExecutedQuerySection::ok("## Query 3 [glob] **/*.log".to_string(), &sibling_body),
+        ExecutedQuerySection::ok("## Query 4 [glob] **/*.tmp".to_string(), &sibling_body),
+    ];
+    let (multi_out, multi_failed) = format_batch_search_output(&siblings, 360, 360);
+    assert!(!multi_failed);
+    assert!(
+        multi_out.chars().count() <= 360 && multi_out.len() <= 360,
+        "exceeded multi budget: {}c/{}B\n{multi_out}",
+        multi_out.chars().count(),
+        multi_out.len()
+    );
+    assert!(
+        multi_out.contains(expected_banner),
+        "multi-query tight budget truncated glob incomplete banner:\n{multi_out}"
     );
 }

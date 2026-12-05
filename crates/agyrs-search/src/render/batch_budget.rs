@@ -27,6 +27,7 @@ fn compute_section_floors(
         }
         let header_cost = measure_cost(&ex.header);
         let (mut floor_chars, mut floor_bytes) = (header_cost.chars, header_cost.bytes);
+        let mut protected_head = false;
         if let Some(after_nl) = ex
             .text
             .strip_prefix(&ex.header)
@@ -37,13 +38,29 @@ fn compute_section_floors(
                     let c = measure_cost(line);
                     floor_chars += 1 + c.chars;
                     floor_bytes += 1 + c.bytes;
+                    protected_head = true;
                 } else {
                     break;
                 }
             }
         }
-        char_floors.push(raw_char_lens[idx].min(floor_chars + 16));
-        byte_floors.push(raw_byte_lens[idx].min(floor_bytes + 16));
+        let (extra_chars, extra_bytes) = if protected_head {
+            // Reserve room for `truncate_with_{char,byte}_notice`'s trailer so head-truncation
+            // never slices through `[incomplete scan: ...]` or `[Base: "..."]`, including
+            // `OutputMode::Content` fallback truncation under tight multi-query budgets.
+            let total_chars = raw_char_lens[idx];
+            let total_bytes = raw_byte_lens[idx];
+            (
+                format!("\n... [truncated: showed {total_chars} of {total_chars} chars]").len()
+                    + 16,
+                format!("\n... [truncated: showed {total_bytes} of {total_bytes} bytes]").len()
+                    + 16,
+            )
+        } else {
+            (16, 16)
+        };
+        char_floors.push(raw_char_lens[idx].min(floor_chars + extra_chars));
+        byte_floors.push(raw_byte_lens[idx].min(floor_bytes + extra_bytes));
     }
     (char_floors, byte_floors)
 }

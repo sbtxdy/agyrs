@@ -3,6 +3,7 @@
 use crate::commit::fs_ops::{
     CappedReadError, canonicalize_target_path, find_matching_read_only_dir, is_git_internal_path,
     is_path_within_dir, normalize_path_key, read_file_bytes_capped,
+    resolve_windows_short_alias_path,
 };
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
@@ -213,6 +214,13 @@ fn has_failed_vacated_ancestor(
     false
 }
 
+fn insert_vacator_keys(vacator_by_key: &mut HashMap<String, usize>, path: &Path, idx: usize) {
+    vacator_by_key.insert(normalize_path_key(path), idx);
+    if let Some(resolved) = resolve_windows_short_alias_path(path) {
+        vacator_by_key.insert(normalize_path_key(&resolved), idx);
+    }
+}
+
 fn plan_vacator_failed(
     plan: &PlannedWrite,
     vacator_by_key: &HashMap<String, usize>,
@@ -227,10 +235,11 @@ fn plan_vacator_failed(
     };
     if plan.dest_was_vacated_in_batch {
         let dep_key = normalize_path_key(dest_path);
-        if vacator_by_key
-            .get(&dep_key)
-            .is_none_or(|idx| failed_indices.contains(idx))
-        {
+        let matched = vacator_by_key.get(&dep_key).or_else(|| {
+            resolve_windows_short_alias_path(dest_path)
+                .and_then(|resolved| vacator_by_key.get(&normalize_path_key(&resolved)))
+        });
+        if matched.is_none_or(|idx| failed_indices.contains(idx)) {
             return true;
         }
     }
@@ -308,7 +317,7 @@ where
             && (plan.kind == PlanKind::Delete
                 || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename))
         {
-            vacator_by_key.insert(normalize_path_key(&plan.write_target_path), i);
+            insert_vacator_keys(&mut vacator_by_key, &plan.write_target_path, i);
         }
     }
 
@@ -374,10 +383,9 @@ fn check_target_boundary_under_lock(
 
     let leaf_meta = fs::symlink_metadata(target);
     let is_leaf_symlink = leaf_meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
-    let has_win_short_leaf = cfg!(windows)
-        && target
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().contains('~'));
+    let has_win_short_leaf = target
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().contains('~'));
     let leaf_needs_canonicalize = match &leaf_meta {
         Ok(m) => {
             m.file_type().is_symlink()
@@ -406,9 +414,9 @@ fn check_target_boundary_under_lock(
 
     if let Some(roots) = policy.writable_roots {
         let check_real = check_real_target || (!operates_on_link && is_leaf_symlink);
-        // Plans may carry either the lexical root spelling or canonical path (e.g. macOS
-        // /var -> /private/var or Windows 8.3 short paths). Both the entry and its resolved
-        // parent/leaf must still stay inside the same root captured at authorization time.
+        // Plans may carry either the lexical root spelling or canonical path (e.g. directory
+        // junctions or Windows 8.3 short paths). Both the entry and its resolved parent/leaf
+        // must still stay inside the same root captured at authorization time.
         let allowed = roots.iter().any(|(norm, canon)| {
             crate::commit::fs_ops::is_within_boundary_root(target, norm, canon, true)
                 && is_path_within_dir(&link_path, canon)
@@ -537,7 +545,7 @@ pub(crate) fn verify_plans_boundaries_under_lock(
             && (plan.kind == PlanKind::Delete
                 || (plan.kind == PlanKind::Rename && !plan.is_case_only_rename))
         {
-            vacator_by_key.insert(normalize_path_key(&plan.write_target_path), i);
+            insert_vacator_keys(&mut vacator_by_key, &plan.write_target_path, i);
         }
     }
 

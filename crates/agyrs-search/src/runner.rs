@@ -316,6 +316,15 @@ fn execute_indexed_batch(
         return (Vec::new(), candidates);
     }
     for (repo, want_content) in repo_plan.values() {
+        if budget.is_cancelled() {
+            let cancelled = candidates
+                .into_iter()
+                .map(|(idx, header, _, _, _)| {
+                    (idx, ExecutedQuerySection::err(header, "Search cancelled."))
+                })
+                .collect();
+            return (cancelled, Vec::new());
+        }
         repo.sync_if_needed(*want_content);
     }
 
