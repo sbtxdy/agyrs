@@ -295,6 +295,89 @@ fn rust_mod_has_body(node: Node<'_>) -> bool {
     }
 }
 
+fn parse_rust_path_attr(raw: &str) -> Option<String> {
+    let inner = raw.trim().strip_prefix("#[")?.strip_suffix(']')?.trim();
+    let after_key = inner.strip_prefix("path")?;
+    if after_key
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    let rhs = after_key.trim_start().strip_prefix('=')?.trim();
+    let unquoted = if let Some(s) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        s
+    } else {
+        let after_r = rhs.strip_prefix('r')?;
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let body = &after_r[hashes..];
+        let stripped = body.strip_prefix('"')?;
+        let suffix = format!("\"{}", "#".repeat(hashes));
+        stripped.strip_suffix(&suffix)?
+    };
+    let normalized = unquoted.trim().replace('\\', "/");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn rust_mod_path_attr(node: Node<'_>, src: &[u8]) -> Option<String> {
+    let mut prev = node.prev_named_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => {
+                if let Some(path) = parse_rust_path_attr(node_text(sib, src)) {
+                    return Some(path);
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        prev = sib.prev_named_sibling();
+    }
+    None
+}
+
+fn rust_mod_specifier(node: Node<'_>, src: &[u8]) -> Option<String> {
+    let leaf = if let Some(attr_path) = rust_mod_path_attr(node, src) {
+        attr_path
+    } else {
+        let name_node = node.child_by_field_name("name")?;
+        let raw_name = node_text(name_node, src).trim();
+        let name = raw_name.strip_prefix("r#").unwrap_or(raw_name);
+        if name.is_empty() {
+            return None;
+        }
+        name.to_string()
+    };
+
+    let mut prefixes = Vec::new();
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        if parent.kind() == "mod_item" && rust_mod_has_body(parent) {
+            if let Some(attr_path) = rust_mod_path_attr(parent, src) {
+                let trimmed = attr_path.trim_matches('/');
+                if !trimmed.is_empty() {
+                    prefixes.push(trimmed.to_string());
+                }
+            } else if let Some(name_node) = parent.child_by_field_name("name") {
+                let raw_name = node_text(name_node, src).trim();
+                let name = raw_name.strip_prefix("r#").unwrap_or(raw_name);
+                if !name.is_empty() {
+                    prefixes.push(name.to_string());
+                }
+            }
+        }
+        cur = parent;
+    }
+    prefixes.reverse();
+    if prefixes.is_empty() {
+        Some(leaf)
+    } else {
+        prefixes.push(leaf.trim_start_matches('/').to_string());
+        Some(prefixes.join("/"))
+    }
+}
+
 fn rust_inline_mod_depth(mut node: Node<'_>) -> usize {
     let mut depth = 0usize;
     while let Some(parent) = node.parent() {
@@ -415,11 +498,8 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
             if rust_mod_has_body(node) {
                 return WalkControl::Continue;
             }
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let spec = node_text(name_node, src).trim();
-                if !spec.is_empty() {
-                    push_import(out, spec, "mod", node, 0, false);
-                }
+            if let Some(spec) = rust_mod_specifier(node, src) {
+                push_import(out, spec, "mod", node, 0, false);
             }
             WalkControl::SkipChildren
         }

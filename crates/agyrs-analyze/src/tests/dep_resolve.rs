@@ -995,3 +995,101 @@ async fn dep_graph_discovers_python_monorepo_subpackages_end_to_end() {
         }
     }
 }
+
+#[tokio::test]
+async fn dep_graph_resolves_rust_inline_mod_prefixes_and_path_attributes() {
+    let dir = TempDirGuard::new("dep-graph-rust-inline-mod");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"inline-demo\"\nversion = \"0.1.0\"\n",
+    );
+    dir.write(
+        "src/lib.rs",
+        "\
+mod outer {
+    pub mod inner;
+    pub mod deep {
+        pub mod leaf;
+    }
+}
+#[path = \"custom_dir\"]
+mod aliased {
+    pub mod child;
+}
+#[path = \"alt/platform.rs\"]
+mod plat;
+",
+    );
+    dir.write("src/outer/inner.rs", "pub fn f() -> u32 { 1 }\n");
+    dir.write("src/outer/deep/leaf/mod.rs", "pub fn g() -> u32 { 2 }\n");
+    dir.write("src/custom_dir/child.rs", "pub fn h() -> u32 { 3 }\n");
+    dir.write("src/alt/platform.rs", "pub fn p() -> u32 { 4 }\n");
+    dir.write("src/foo.rs", "mod nested {\n    pub mod sub;\n}\n");
+    dir.write("src/foo/nested/sub.rs", "pub fn s() -> u32 { 5 }\n");
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let lib_out = run_dep_graph(
+        json!({
+            "paths": ["src/lib.rs"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!lib_out.is_error, "unexpected error: {}", lib_out.text);
+    for expected in [
+        "src/outer/inner.rs",
+        "src/outer/deep/leaf/mod.rs",
+        "src/custom_dir/child.rs",
+        "src/alt/platform.rs",
+        "External (0): (none)",
+    ] {
+        assert!(
+            lib_out.text.contains(expected),
+            "missing {expected:?} in inline-mod dep_graph:\n{}",
+            lib_out.text
+        );
+    }
+
+    let foo_out = run_dep_graph(
+        json!({
+            "paths": ["src/foo.rs"],
+            "direction": "deps",
+            "includeExternal": true
+        }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!foo_out.is_error, "unexpected error: {}", foo_out.text);
+    assert!(
+        foo_out.text.contains("src/foo/nested/sub.rs")
+            && foo_out.text.contains("External (0): (none)"),
+        "expected non-root file inline mod to resolve under src/foo/nested/sub.rs:\n{}",
+        foo_out.text
+    );
+
+    // Unresolved `outer/missing` must NOT falsely fall back to `src/outer.rs`.
+    let known: HashSet<String> = ["src/lib.rs", "src/outer.rs"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let resolver = ImportResolver::build(dir.path(), known);
+    assert_eq!(
+        resolver.resolve(
+            "src/lib.rs",
+            &ImportedModule {
+                specifier: "outer/missing".to_string(),
+                kind: "mod".to_string(),
+                line: 2,
+                end_line: 2,
+                is_reexport: false,
+            },
+        ),
+        ResolvedImport::External("outer/missing".to_string())
+    );
+}

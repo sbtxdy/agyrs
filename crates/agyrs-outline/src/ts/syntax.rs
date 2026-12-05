@@ -13,7 +13,7 @@ use super::walk::{
 };
 use crate::sfc::extract_sfc_script_blocks;
 
-const MAX_SYNTAX_ISSUES: usize = 20;
+const MAX_SYNTAX_ISSUES: usize = 512;
 const MAX_SNIPPET_CHARS: usize = 80;
 
 fn line_snippet(source: &str, line_index: &[LineByteSpan], row: usize) -> String {
@@ -161,6 +161,49 @@ fn make_issue(
     }
 }
 
+fn find_unclosed_direct_delimiter(
+    children: &[Node<'_>],
+    lang: FileLang,
+    source: &str,
+) -> Option<(char, tree_sitter::Point)> {
+    if !supports_delimiter_refinement(lang) {
+        return None;
+    }
+    let mut delim_stack: Vec<(char, tree_sitter::Point)> = Vec::new();
+    for &ch in children {
+        if ch.is_named() || ch.child_count() > 0 {
+            continue;
+        }
+        let Some(tok) = source.get(ch.start_byte()..ch.end_byte()) else {
+            continue;
+        };
+        match tok {
+            "{" | "(" | "[" => {
+                if let Some(open) = tok.chars().next() {
+                    delim_stack.push((open, ch.start_position()));
+                }
+            }
+            "}" | ")" | "]" => {
+                let expected = match tok {
+                    "}" => '{',
+                    ")" => '(',
+                    "]" => '[',
+                    _ => unreachable!(),
+                };
+                if delim_stack.last().is_some_and(|&(o, _)| o == expected) {
+                    delim_stack.pop();
+                } else if delim_stack.iter().any(|&(o, _)| o == expected)
+                    && let Some(&top) = delim_stack.last()
+                {
+                    return Some(top);
+                }
+            }
+            _ => {}
+        }
+    }
+    delim_stack.last().copied()
+}
+
 /// Refines a leaf-most `ERROR` node when Tree-sitter recovery wraps leading valid items or
 /// unclosed delimiters (e.g., an unclosed `{` causing a file-wide `ERROR` anchored at `1:1`).
 fn refine_error_node(
@@ -177,43 +220,8 @@ fn refine_error_node(
 
         // 1. Check unreduced delimiter tokens directly under `ERROR` (valid named subtrees are
         //    already balanced by the grammar, so unmatched `{`/`(`/`[` stay as direct leaf tokens).
-        if supports_delimiter_refinement(lang) {
-            let mut delim_stack: Vec<(char, tree_sitter::Point)> = Vec::new();
-            for &ch in &children {
-                if ch.is_named() || ch.child_count() > 0 {
-                    continue;
-                }
-                let Some(tok) = source.get(ch.start_byte()..ch.end_byte()) else {
-                    continue;
-                };
-                match tok {
-                    "{" | "(" | "[" => {
-                        if let Some(open) = tok.chars().next() {
-                            delim_stack.push((open, ch.start_position()));
-                        }
-                    }
-                    "}" | ")" | "]" => {
-                        let expected = match tok {
-                            "}" => '{',
-                            ")" => '(',
-                            "]" => '[',
-                            _ => unreachable!(),
-                        };
-                        if delim_stack.last().is_some_and(|&(o, _)| o == expected) {
-                            delim_stack.pop();
-                        } else if delim_stack.iter().any(|&(o, _)| o == expected)
-                            && let Some(&(unclosed_ch, pos)) = delim_stack.last()
-                        {
-                            // Report the innermost unclosed delimiter above the matched outer one.
-                            return issue(pos, &format!("unclosed {unclosed_ch}"));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(&(unclosed_ch, pos)) = delim_stack.last() {
-                return issue(pos, &format!("unclosed {unclosed_ch}"));
-            }
+        if let Some((unclosed_ch, pos)) = find_unclosed_direct_delimiter(&children, lang, source) {
+            return issue(pos, &format!("unclosed {unclosed_ch}"));
         }
 
         // 2. Skip leading complete, valid declarations/statements on earlier lines swallowed into
@@ -254,6 +262,23 @@ fn collect_syntax_issues(
         }
         if node.is_error() {
             if has_descendant_syntax_error(node) {
+                if node.child_count() > 0 {
+                    let mut cursor = node.walk();
+                    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+                    if let Some((unclosed_ch, pos)) =
+                        find_unclosed_direct_delimiter(&children, lang, source)
+                    {
+                        issues.push(make_issue(
+                            pos,
+                            format!("unclosed {unclosed_ch}"),
+                            source,
+                            line_index,
+                        ));
+                        if issues.len() >= max_issues {
+                            return WalkControl::Stop;
+                        }
+                    }
+                }
                 return WalkControl::Continue;
             }
             issues.push(refine_error_node(node, lang, source, line_index));

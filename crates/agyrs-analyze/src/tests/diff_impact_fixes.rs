@@ -851,3 +851,134 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
         sig_out.text
     );
 }
+
+#[tokio::test]
+async fn signature_and_diff_impact_detect_js_ts_private_hash_method_changes() {
+    let ts_priv_v1 = [
+        "  #compute(a: number): number {",
+        "    return a * 2;",
+        "  }",
+    ];
+    let ts_priv_v2 = [
+        "  #compute(a: number, b: string): number {",
+        "    return a * 2 + b.length;",
+        "  }",
+    ];
+    let (s1, _) =
+        extract_signature_fingerprint_with_lang(&ts_priv_v1, 1, 3, Some(FileLang::TypeScript));
+    let (s2, _) =
+        extract_signature_fingerprint_with_lang(&ts_priv_v2, 1, 3, Some(FileLang::TypeScript));
+    assert_eq!(s1, "#compute(a: number): number");
+    assert_eq!(s2, "#compute(a: number, b: string): number");
+    assert_ne!(s1, s2);
+
+    let js_async_v1 = ["  async #load(url) {", "    return url;", "  }"];
+    let js_async_v2 = ["  async #load(url, opts) {", "    return url;", "  }"];
+    let (j1, _) =
+        extract_signature_fingerprint_with_lang(&js_async_v1, 1, 3, Some(FileLang::JavaScript));
+    let (j2, _) =
+        extract_signature_fingerprint_with_lang(&js_async_v2, 1, 3, Some(FileLang::JavaScript));
+    assert_eq!(j1, "async #load(url)");
+    assert_eq!(j2, "async #load(url, opts)");
+    assert_ne!(j1, j2);
+
+    let ts_dec_priv = [
+        "  @memoize()",
+        "  #calc(x: number): number {",
+        "    return x;",
+        "  }",
+    ];
+    let (dec_sig, _) =
+        extract_signature_fingerprint_with_lang(&ts_dec_priv, 1, 4, Some(FileLang::TypeScript));
+    assert_eq!(dec_sig, "#calc(x: number): number");
+
+    let py_commented = [
+        "# leading python comment",
+        "def work(x: int) -> int: # inline comment",
+        "    return x",
+    ];
+    let (py_sig, _) =
+        extract_signature_fingerprint_with_lang(&py_commented, 1, 3, Some(FileLang::Python));
+    assert_eq!(py_sig, "def work(x: int) -> int:");
+
+    // E2E diff_impact: body-only vs signature edit on JS/TS `#method(...)`
+    let dir = TempDirGuard::new("diff-impact-ts-private-hash-method");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write(
+        "src/vault.ts",
+        "\
+export class Vault {
+  #compute(a: number): number {
+    return a * 2;
+  }
+
+  async #fetch(id: string): Promise<number> {
+    return id.length;
+  }
+}
+",
+    );
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "init"]);
+
+    dir.write(
+        "src/vault.ts",
+        "\
+export class Vault {
+  #compute(a: number): number {
+    return a * 3;
+  }
+
+  async #fetch(id: string): Promise<number> {
+    return id.length;
+  }
+}
+",
+    );
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let body_out = run_diff_impact(
+        json!({ "paths": ["src/vault.ts"], "withCallers": false }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!body_out.is_error, "unexpected error: {}", body_out.text);
+    assert!(
+        body_out.text.contains("method Vault::#compute [body]")
+            && !body_out.text.contains("[SIG CHANGED]"),
+        "body-only edit on #compute must stay [body]:\n{}",
+        body_out.text
+    );
+
+    dir.write(
+        "src/vault.ts",
+        "\
+export class Vault {
+  #compute(a: number, factor: number): number {
+    return a * factor;
+  }
+
+  async #fetch(id: string, strict: boolean): Promise<number> {
+    return strict ? id.length : 0;
+  }
+}
+",
+    );
+    let sig_out = run_diff_impact(
+        json!({ "paths": ["src/vault.ts"], "withCallers": false }),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!sig_out.is_error, "unexpected error: {}", sig_out.text);
+    assert!(
+        sig_out
+            .text
+            .contains("method Vault::#compute [SIG CHANGED]")
+            && sig_out.text.contains("method Vault::#fetch [SIG CHANGED]"),
+        "signature edits on JS/TS private #methods must report [SIG CHANGED]:\n{}",
+        sig_out.text
+    );
+}

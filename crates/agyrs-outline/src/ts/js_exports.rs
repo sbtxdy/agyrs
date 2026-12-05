@@ -211,8 +211,18 @@ fn record_deferred_exports(
                                     }
                                 }
                                 "pair" => {
-                                    if let Some(val) = ch.child_by_field_name("value") {
-                                        insert_ident(val, ctx, deferred);
+                                    if let (Some(key_node), Some(val_node)) = (
+                                        ch.child_by_field_name("key"),
+                                        ch.child_by_field_name("value"),
+                                    ) && let Some(key_name) = js_property_key_name(key_node, ctx)
+                                    {
+                                        let val = unwrap_js_parens(val_node);
+                                        if val.kind() == "identifier" {
+                                            let val_name = clean_name(ctx.text(val), 80);
+                                            if val_name == key_name && !val_name.is_empty() {
+                                                deferred.insert(val_name);
+                                            }
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -385,14 +395,29 @@ pub(super) fn try_extract_cjs_export(
                                 continue;
                             };
                             let val = unwrap_js_parens(val_node);
-                            if val.kind() == "identifier"
-                                && scope
+                            if val.kind() == "identifier" {
+                                let val_name = clean_name(ctx.text(val), 80);
+                                if val_name == key_name
+                                    && scope.declared_kinds.contains_key(&val_name)
+                                {
+                                    continue;
+                                }
+                                let kind = scope
                                     .declared_kinds
-                                    .contains_key(&clean_name(ctx.text(val), 80))
-                            {
-                                continue;
+                                    .get(&val_name)
+                                    .copied()
+                                    .unwrap_or("const");
+                                out.push(leaf_symbol(kind, key_name, ctx.span(ch), true));
+                            } else {
+                                emit_cjs_exported_value(
+                                    val,
+                                    key_name,
+                                    ctx.span(ch),
+                                    depth,
+                                    ctx,
+                                    out,
+                                );
                             }
-                            emit_cjs_exported_value(val, key_name, ctx.span(ch), depth, ctx, out);
                         }
                         _ => {}
                     }

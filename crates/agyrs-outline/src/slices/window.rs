@@ -1,5 +1,7 @@
 use super::request::Selector;
-use crate::render::filter::{FlatSymbol, SymbolFilter, filter_and_flatten_symbols};
+use crate::render::filter::{
+    FlatSymbol, SymbolFilter, filter_and_flatten_symbols, is_bare_top_level_symbol,
+};
 use agyrs_core::OutlineSymbol;
 use std::fmt::Write;
 
@@ -91,12 +93,26 @@ impl Window {
     }
 }
 
+fn is_bare_top_level_flat(sym: &FlatSymbol) -> bool {
+    sym.ancestors.is_empty() && is_bare_top_level_symbol(&[], &sym.name)
+}
+
 fn ambiguous_symbol(name: &str, flat: &[FlatSymbol], byte_cap: usize) -> String {
     let matches = flat.iter().filter(|s| s.is_match);
     let count = matches.clone().count();
-    let mut message = format!(
-        "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name) or choose startLine/endLine:"
-    );
+    let has_top_level = matches.clone().any(is_bare_top_level_flat);
+    let has_nested = matches.clone().any(|s| !is_bare_top_level_flat(s));
+    let disambiguate_top_level = has_top_level && has_nested;
+    let top_hint = name.strip_prefix("::").unwrap_or(name);
+    let mut message = if disambiguate_top_level {
+        format!(
+            "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name, or ::{top_hint} for top-level) or choose startLine/endLine:"
+        )
+    } else {
+        format!(
+            "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name) or choose startLine/endLine:"
+        )
+    };
     for s in matches {
         if message.len() >= byte_cap {
             break;
@@ -105,8 +121,12 @@ fn ambiguous_symbol(name: &str, flat: &[FlatSymbol], byte_cap: usize) -> String 
         if !s.kind.is_empty() {
             let _ = write!(message, "{} ", s.kind);
         }
-        for ancestor in &s.ancestors {
-            let _ = write!(message, "{ancestor}::");
+        if disambiguate_top_level && is_bare_top_level_flat(s) {
+            message.push_str("::");
+        } else {
+            for ancestor in &s.ancestors {
+                let _ = write!(message, "{ancestor}::");
+            }
         }
         message.push_str(&s.name);
         if let Some(detail) = s.detail.as_deref().filter(|d| !d.is_empty()) {

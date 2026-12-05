@@ -232,11 +232,13 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
     };
 
     let default_case_sensitive = query_type != SearchQueryType::Glob;
+    let case_sensitive_explicit = matches!(raw.get("caseSensitive"), Some(Value::Bool(_)));
 
     let context_lines =
         parse_strict_optional_usize(raw.get("contextLines"), "contextLines")?.unwrap_or(0);
-    let max_results = parse_strict_optional_usize(raw.get("maxResults"), "maxResults")?
-        .unwrap_or(DEFAULT_MAX_RESULTS);
+    let raw_max_results = parse_strict_optional_usize(raw.get("maxResults"), "maxResults")?;
+    let max_results_explicit = raw_max_results.is_some();
+    let max_results = raw_max_results.unwrap_or(DEFAULT_MAX_RESULTS);
     let max_line_chars = parse_strict_optional_usize(raw.get("maxLineChars"), "maxLineChars")?
         .unwrap_or(DEFAULT_MAX_LINE_CHARS);
 
@@ -250,8 +252,10 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         output_mode,
         sort_by,
         case_sensitive: parse_opt_bool(raw, "caseSensitive", default_case_sensitive)?,
+        case_sensitive_explicit,
         context_lines,
         max_results,
+        max_results_explicit,
         max_line_chars,
         include_ignored: parse_opt_bool(raw, "includeIgnored", false)?,
         with_stats: parse_opt_bool(raw, "withStats", false)?,

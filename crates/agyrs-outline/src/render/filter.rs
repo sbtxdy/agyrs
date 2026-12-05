@@ -150,6 +150,7 @@ pub const MAX_SYMBOLS_FILTER: usize = 40;
 
 pub(crate) enum ExactSymbolSpec {
     Name(String),
+    TopLevelName(String),
     Qualified {
         raw_lower: String,
         segments: Vec<String>,
@@ -161,6 +162,7 @@ pub(crate) enum SymbolFilter {
     Substring(String),
     AnySubstring(Vec<String>),
     ExactList(Vec<ExactSymbolSpec>),
+    TopLevel(String),
     QualifiedPath {
         raw_lower: String,
         segments: Vec<String>,
@@ -207,7 +209,9 @@ impl SymbolFilter {
             let specs = cleaned_symbols
                 .iter()
                 .map(|item| {
-                    if let Some(segments) = parse_qualified_path(item) {
+                    if let Some(top) = parse_top_level_symbol(item) {
+                        ExactSymbolSpec::TopLevelName(top.to_string())
+                    } else if let Some(segments) = parse_qualified_path(item) {
                         ExactSymbolSpec::Qualified {
                             raw_lower: item.to_lowercase(),
                             segments,
@@ -234,6 +238,12 @@ impl SymbolFilter {
                 return build_regex_with_flags(pattern, flags).map(|re| Some(Self::Regex(re)));
             }
             return Ok(Some(Self::Substring(trimmed.to_lowercase())));
+        }
+
+        if let Some(top) = parse_top_level_symbol(trimmed)
+            && !has_non_dot_regex_metachar(top)
+        {
+            return Ok(Some(Self::TopLevel(top.to_lowercase())));
         }
 
         if let Some(segments) = parse_qualified_path(trimmed) {
@@ -271,6 +281,10 @@ impl SymbolFilter {
             Self::ExactList(specs) => {
                 if specs.iter().any(|spec| match spec {
                     ExactSymbolSpec::Name(exact) => exact_leaf_name_matches(&sym.name, exact),
+                    ExactSymbolSpec::TopLevelName(exact) => {
+                        is_bare_top_level_symbol(ancestors, &sym.name)
+                            && exact_leaf_name_matches(&sym.name, exact)
+                    }
                     ExactSymbolSpec::Qualified {
                         raw_lower,
                         segments,
@@ -280,6 +294,17 @@ impl SymbolFilter {
                     }
                 }) {
                     MatchRank::ExactBoth
+                } else {
+                    MatchRank::None
+                }
+            }
+            Self::TopLevel(needle_lower) => {
+                if !is_bare_top_level_symbol(ancestors, &sym.name) {
+                    MatchRank::None
+                } else if seg_matches_exact(&sym.name, needle_lower) {
+                    MatchRank::ExactBoth
+                } else if seg_matches_substr(&sym.name, needle_lower) {
+                    MatchRank::SubstrBoth
                 } else {
                     MatchRank::None
                 }
@@ -307,7 +332,7 @@ pub(crate) fn filter_and_flatten_symbols(
     kind_filter: Option<&KindFilter>,
 ) -> Vec<FlatSymbol> {
     let min_rank = match filter {
-        Some(f @ SymbolFilter::QualifiedPath { .. }) => {
+        Some(f @ (SymbolFilter::QualifiedPath { .. } | SymbolFilter::TopLevel(_))) => {
             let mut ancestors = Vec::new();
             let best = max_match_rank(symbols, exported_only, f, kind_filter, &mut ancestors);
             if best == MatchRank::None {
@@ -593,6 +618,18 @@ fn split_qualified_delim(raw: &str, reject_empty: bool) -> Option<Vec<&str>> {
         parts.push(tail);
     }
     Some(parts)
+}
+
+fn parse_top_level_symbol(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("::")?.trim();
+    if rest.is_empty() || rest.contains("::") || rest.contains('.') {
+        return None;
+    }
+    Some(rest)
+}
+
+pub(crate) fn is_bare_top_level_symbol(ancestors: &[&str], sym_name: &str) -> bool {
+    ancestors.is_empty() && split_symbol_path_parts(sym_name).len() == 1
 }
 
 fn parse_qualified_path(raw: &str) -> Option<Vec<String>> {

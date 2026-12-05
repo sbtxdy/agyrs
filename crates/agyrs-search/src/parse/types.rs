@@ -167,8 +167,10 @@ pub struct SearchQuery {
     pub output_mode: OutputMode,
     pub sort_by: SortBy,
     pub case_sensitive: bool,
+    pub case_sensitive_explicit: bool,
     pub context_lines: usize,
     pub max_results: usize,
+    pub max_results_explicit: bool,
     pub max_line_chars: usize,
     pub include_ignored: bool,
     pub with_stats: bool,
@@ -195,8 +197,10 @@ impl SearchQuery {
             output_mode: OutputMode::Content,
             sort_by: SortBy::Path,
             case_sensitive: query_type != SearchQueryType::Glob,
+            case_sensitive_explicit: false,
             context_lines: 0,
             max_results: DEFAULT_MAX_RESULTS,
+            max_results_explicit: false,
             max_line_chars: DEFAULT_MAX_LINE_CHARS,
             include_ignored: false,
             with_stats: false,
@@ -214,6 +218,10 @@ impl SearchQuery {
 
     pub fn has_ast_filters(&self) -> bool {
         self.exclude_comments || self.exclude_strings || self.enclosing_role != EnclosingRole::All
+    }
+
+    pub fn has_explicit_max_results(&self) -> bool {
+        self.max_results_explicit || self.max_results != DEFAULT_MAX_RESULTS
     }
 }
 

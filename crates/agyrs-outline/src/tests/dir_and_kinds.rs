@@ -1232,3 +1232,115 @@ fn explicit_hidden_directory_outline_scans_files_while_skipping_nested_hidden_di
         proj_src.text
     );
 }
+
+#[test]
+fn names_view_private_hint_skips_folded_inner_methods_and_counts_visible_top_level_privates() {
+    let ws = TempWorkspace::new("names_folded_private_hint");
+    ws.write(
+        "folded_only/service.ts",
+        "\
+export class Service {
+  public run() {}
+  private secret() {}
+  #hidden() {}
+}
+",
+    );
+    ws.write(
+        "folded_only/worker.py",
+        "\
+class Worker:
+    def execute(self):
+        pass
+    def _internal(self):
+        pass
+",
+    );
+    ws.write(
+        "folded_only/User.cs",
+        "\
+namespace App {
+  public class User {
+    public void Save() {}
+    private void Audit() {}
+  }
+}
+",
+    );
+    ws.write(
+        "top_level_priv/service.ts",
+        "\
+export class Service {
+  private secret() {}
+}
+function helper() {}
+",
+    );
+
+    let cfg = OutlineRuntimeConfig::default();
+
+    // 1. Directory whose only private symbols are inner methods folded by `view: "names"`
+    // must NOT emit a misleading `exportedOnly: false` footer hint.
+    let folded_default = block_on(run_quick_outline(
+        json!({ "paths": ["folded_only"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!folded_default.is_error, "{}", folded_default.text);
+    assert!(
+        folded_default.text.contains("Service")
+            && folded_default.text.contains("Worker")
+            && folded_default.text.contains("App.User"),
+        "{}",
+        folded_default.text
+    );
+    assert!(
+        !folded_default.text.contains("exportedOnly: false")
+            && !folded_default.text.contains("private"),
+        "folded private class methods must not trigger exportedOnly hint in names view:\n{}",
+        folded_default.text
+    );
+
+    let folded_all = block_on(run_quick_outline(
+        json!({ "paths": ["folded_only"], "exportedOnly": false }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!folded_all.is_error, "{}", folded_all.text);
+    assert_eq!(
+        folded_default.text, folded_all.text,
+        "output should be identical when only folded private methods exist"
+    );
+
+    // 2. Directory with a top-level private function counts ONLY the visible top-level private
+    // symbol (1, not 2 including folded `Service.secret`) and emits the hint.
+    let top_priv = block_on(run_quick_outline(
+        json!({ "paths": ["top_level_priv"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!top_priv.is_error, "{}", top_priv.text);
+    assert!(
+        top_priv.text.contains("Service") && !top_priv.text.contains("helper"),
+        "{}",
+        top_priv.text
+    );
+    assert!(
+        top_priv.text.contains("1 private symbol omitted")
+            && top_priv.text.contains("exportedOnly: false"),
+        "expected accurate top-level private count and exportedOnly hint:\n{}",
+        top_priv.text
+    );
+
+    let top_priv_all = block_on(run_quick_outline(
+        json!({ "paths": ["top_level_priv"], "exportedOnly": false }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!top_priv_all.is_error, "{}", top_priv_all.text);
+    assert!(
+        top_priv_all.text.contains("helper") && !top_priv_all.text.contains("exportedOnly: false"),
+        "{}",
+        top_priv_all.text
+    );
+}

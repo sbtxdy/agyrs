@@ -150,7 +150,7 @@ fn collect_ts_js_statement<'tree>(
                     return;
                 }
                 collect_ts_default_value(
-                    val,
+                    inner,
                     ctx,
                     export_span,
                     &outer_decorators,
@@ -166,9 +166,10 @@ fn collect_ts_js_statement<'tree>(
                     if ch.kind() == "export_clause" {
                         emit_renamed_export_clause(ch, ctx, stmt_ctx.scope, out);
                         emitted_clause = true;
-                    } else if !emitted_clause
-                        && matches!(
-                            ch.kind(),
+                    } else if !emitted_clause {
+                        let inner = unwrap_js_parens(ch);
+                        if matches!(
+                            inner.kind(),
                             "class"
                                 | "class_declaration"
                                 | "abstract_class_declaration"
@@ -176,18 +177,19 @@ fn collect_ts_js_statement<'tree>(
                                 | "generator_function_declaration"
                                 | "function_expression"
                                 | "generator_function"
+                                | "function"
                                 | "arrow_function"
-                        )
-                    {
-                        collect_ts_default_value(
-                            ch,
-                            ctx,
-                            export_span,
-                            &outer_decorators,
-                            stmt_ctx.depth,
-                            out,
-                        );
-                        break;
+                        ) {
+                            collect_ts_default_value(
+                                inner,
+                                ctx,
+                                export_span,
+                                &outer_decorators,
+                                stmt_ctx.depth,
+                                out,
+                            );
+                            break;
+                        }
                     }
                 }
             }
@@ -471,11 +473,13 @@ pub(super) fn collect_ts_default_value<'tree>(
     depth: usize,
     out: &mut Vec<OutlineSymbol>,
 ) {
+    let val = unwrap_js_parens(val);
     match val.kind() {
         "function_declaration"
         | "generator_function_declaration"
         | "function_expression"
         | "generator_function"
+        | "function"
         | "arrow_function" => {
             let name = ctx
                 .field_text(val, "name")

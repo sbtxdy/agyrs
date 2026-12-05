@@ -13,6 +13,29 @@ enum SingleQuoteMode {
     Auto,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineScanOpts {
+    sq_mode: SingleQuoteMode,
+    hash_comments: bool,
+}
+
+fn lang_has_hash_comments(lang: Option<FileLang>) -> bool {
+    matches!(
+        lang,
+        Some(
+            FileLang::Python
+                | FileLang::Ruby
+                | FileLang::Bash
+                | FileLang::Yaml
+                | FileLang::Toml
+                | FileLang::Php
+                | FileLang::GdScript
+                | FileLang::Makefile
+                | FileLang::Dockerfile
+        ) | None
+    )
+}
+
 fn single_quote_mode_for_lang(lang: Option<FileLang>) -> SingleQuoteMode {
     if lang_uses_char_single_quote(lang) {
         return SingleQuoteMode::CharOnly;
@@ -140,13 +163,10 @@ fn scan_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
     i
 }
 
-/// Single-pass line scanner stripping `//`, inline `/* ... */`, and `#` comments while keeping
-/// string/char literals intact. Invokes `visit(chunk, is_literal)`; returning `false` stops early.
-fn scan_sig_line(
-    line: &str,
-    sq_mode: SingleQuoteMode,
-    mut visit: impl FnMut(usize, &str, bool) -> bool,
-) {
+/// Single-pass line scanner stripping `//`, inline `/* ... */`, and (for `#`-comment languages)
+/// `#` comments while keeping string/char literals intact. Invokes `visit(chunk, is_literal)`;
+/// returning `false` stops early.
+fn scan_sig_line(line: &str, opts: LineScanOpts, mut visit: impl FnMut(usize, &str, bool) -> bool) {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -161,7 +181,7 @@ fn scan_sig_line(
                 i = end;
                 continue;
             }
-            if should_skip_single_quote_as_non_string(bytes, i, sq_mode) {
+            if should_skip_single_quote_as_non_string(bytes, i, opts.sq_mode) {
                 if !visit(i, "'", false) {
                     return;
                 }
@@ -203,7 +223,8 @@ fn scan_sig_line(
             }
             break;
         }
-        if b == b'#'
+        if opts.hash_comments
+            && b == b'#'
             && (i == 0 || bytes[i - 1].is_ascii_whitespace())
             && !matches!(bytes.get(i + 1), Some(b'[' | b'!'))
             && !is_preprocessor_directive(&line[i..])
@@ -383,9 +404,9 @@ impl DelimDepths {
 
     /// Advances across `s` updating delimiter depths while ignoring strings, char literals, and
     /// comments. Returns `Some(consumed)` once all depths balance back to 0, or `None` if still open.
-    fn advance_to_balance(&mut self, s: &str, sq_mode: SingleQuoteMode) -> Option<usize> {
+    fn advance_to_balance(&mut self, s: &str, opts: LineScanOpts) -> Option<usize> {
         let mut stop_at = s.len();
-        scan_sig_line(s, sq_mode, |start, chunk, is_literal| {
+        scan_sig_line(s, opts, |start, chunk, is_literal| {
             if is_literal {
                 return true;
             }
@@ -414,7 +435,7 @@ impl DelimDepths {
 /// returning any declaration text that remains on the same line.
 fn strip_leading_attrs_and_comments<'a>(
     raw_line: &'a str,
-    sq_mode: SingleQuoteMode,
+    opts: LineScanOpts,
     in_block_comment: &mut bool,
     delims: &mut DelimDepths,
 ) -> &'a str {
@@ -428,7 +449,7 @@ fn strip_leading_attrs_and_comments<'a>(
         }
     }
     if delims.is_open() {
-        let Some(consumed) = delims.advance_to_balance(rest, sq_mode) else {
+        let Some(consumed) = delims.advance_to_balance(rest, opts) else {
             return "";
         };
         rest = &rest[consumed..];
@@ -451,14 +472,17 @@ fn strip_leading_attrs_and_comments<'a>(
         }
         if let Some(after_prefix) = rest.strip_prefix("#![").or_else(|| rest.strip_prefix("#[")) {
             let bracket_start = rest.len() - after_prefix.len() - 1;
-            let Some(consumed) = delims.advance_to_balance(&rest[bracket_start..], sq_mode) else {
+            let Some(consumed) = delims.advance_to_balance(&rest[bracket_start..], opts) else {
                 return "";
             };
             rest = &rest[bracket_start + consumed..];
             stripped_any = true;
             continue;
         }
-        if rest.starts_with('#') && !is_preprocessor_directive(rest) {
+        if rest.starts_with("#!") {
+            return "";
+        }
+        if opts.hash_comments && rest.starts_with('#') && !is_preprocessor_directive(rest) {
             return "";
         }
         if let Some(after_at) = rest.strip_prefix('@') {
@@ -468,7 +492,7 @@ fn strip_leading_attrs_and_comments<'a>(
                 .count();
             let after_ident = &after_at[ident_len..];
             if after_ident.starts_with('(') {
-                let Some(consumed) = delims.advance_to_balance(after_ident, sq_mode) else {
+                let Some(consumed) = delims.advance_to_balance(after_ident, opts) else {
                     return "";
                 };
                 rest = &after_ident[consumed..];
@@ -512,7 +536,10 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
     }
     let last_idx = end_line.min(lines.len()).saturating_sub(1);
     let mut idx = start_line.saturating_sub(1);
-    let base_sq_mode = single_quote_mode_for_lang(lang);
+    let base_scan_opts = LineScanOpts {
+        sq_mode: single_quote_mode_for_lang(lang),
+        hash_comments: lang_has_hash_comments(lang),
+    };
 
     let mut delims = DelimDepths::default();
     let mut in_block_comment = false;
@@ -521,7 +548,7 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
     while idx <= last_idx {
         let remaining = strip_leading_attrs_and_comments(
             lines[idx],
-            base_sq_mode,
+            base_scan_opts,
             &mut in_block_comment,
             &mut delims,
         );
@@ -545,7 +572,7 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
     let mut sig_end_line = idx + 1;
     let mut is_colon_header: Option<bool> = None;
     let mut decl_kind = DeclKind::Other;
-    let mut effective_sq_mode = base_sq_mode;
+    let mut effective_scan_opts = base_scan_opts;
     let track_angles = lang_has_angle_generics(lang);
     let js_ts_or_auto = is_js_ts_or_auto(lang);
     let mut in_type_annotation = false;
@@ -571,10 +598,10 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
         if is_colon_header.is_none() {
             let raw_trimmed = raw_line.trim();
             if !raw_trimmed.is_empty() {
-                if effective_sq_mode == SingleQuoteMode::Auto
+                if effective_scan_opts.sq_mode == SingleQuoteMode::Auto
                     && looks_like_char_only_decl(raw_trimmed)
                 {
-                    effective_sq_mode = SingleQuoteMode::CharOnly;
+                    effective_scan_opts.sq_mode = SingleQuoteMode::CharOnly;
                 }
                 decl_kind = classify_decl_kind(raw_trimmed, lang);
                 is_ruby_def = lang == Some(FileLang::Ruby) && is_ruby_def_decl(raw_trimmed);
@@ -589,7 +616,7 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
         let mut line_buf = String::new();
         let mut stopped = false;
 
-        scan_sig_line(raw_line, effective_sq_mode, |_, chunk, is_literal| {
+        scan_sig_line(raw_line, effective_scan_opts, |_, chunk, is_literal| {
             if is_literal {
                 line_buf.push_str(chunk);
                 if let Some(&b) = chunk

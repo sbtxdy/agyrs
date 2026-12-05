@@ -2,7 +2,9 @@
 
 use super::discover::{DIR_DISCOVERY_MAX_FILES, build_walk_options, map_walked_display_path};
 use super::fused::{BatchWalkCache, filter_shared_walk_for_glob, shared_walk_key_for_glob};
-use super::glob_filter::{build_glob_path_mismatch_hint, parse_glob_filter_for_kind};
+use super::glob_filter::{
+    build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter_for_kind,
+};
 use super::matcher::FileTypeMatcher;
 use super::stats::{StatItem, annotate_items_with_stats};
 use super::walk::{WalkResult, walk_files};
@@ -88,15 +90,19 @@ fn format_glob_walk_result(
         return prepend_walk_incomplete_banner(body, walked);
     }
     let mut sorted_files = walked.files.clone();
-    sorted_files.sort();
     if query.sort_by == SortBy::Mtime {
         if let Some(mtimes) = pre_mtimes {
-            sorted_files.sort_by(|a, b| {
-                let ma = mtimes.get(a).copied().unwrap_or(0);
-                let mb = mtimes.get(b).copied().unwrap_or(0);
-                mb.cmp(&ma).then_with(|| a.cmp(b))
-            });
+            let mut keyed: Vec<(String, i128)> = sorted_files
+                .into_iter()
+                .map(|f| {
+                    let m = mtimes.get(&f).copied().unwrap_or(0);
+                    (f, m)
+                })
+                .collect();
+            keyed.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            sorted_files = keyed.into_iter().map(|(f, _)| f).collect();
         } else {
+            sorted_files.sort();
             sort_by_mtime_desc(
                 &mut sorted_files,
                 |f| search_root.join(f.trim_end_matches('/')),
@@ -104,6 +110,8 @@ fn format_glob_walk_result(
                 budget.cancel.as_ref(),
             );
         }
+    } else {
+        sorted_files.sort();
     }
 
     let shown_count = sorted_files.len().min(query.max_results);
@@ -228,8 +236,7 @@ pub(crate) fn finalize_glob_walk_output(
         );
     }
 
-    let base_empty = glob_empty_message(pattern, is_single_positive, empty_noun);
-    let empty_hint = build_glob_path_mismatch_hint(
+    let mismatch_hint = build_glob_path_mismatch_hint(
         base_cwd,
         search_root,
         rel_prefix,
@@ -245,6 +252,19 @@ pub(crate) fn finalize_glob_walk_output(
             extra_glob_filter,
         )
     });
+    let bare_dir_hint = if mismatch_hint.is_none() && query.kind == GlobKind::File {
+        build_bare_dir_glob_hint(base_cwd, search_root, rel_prefix, Some(pattern_filter)).or_else(
+            || build_bare_dir_glob_hint(base_cwd, search_root, rel_prefix, extra_glob_filter),
+        )
+    } else {
+        None
+    };
+    let empty_hint = mismatch_hint.or(bare_dir_hint);
+    let base_empty = if empty_hint.is_some() {
+        format!("(no {empty_noun} matched)")
+    } else {
+        glob_empty_message(pattern, is_single_positive, empty_noun)
+    };
     let body = match empty_hint {
         Some(hint) => format!("{base_empty}\n{hint}"),
         None if !query.include_ignored && !base_empty.contains("hint:") => {

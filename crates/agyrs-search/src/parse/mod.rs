@@ -80,6 +80,9 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
             if query.encoding != RequestedEncoding::Auto {
                 bad.push("encoding");
             }
+            if query.max_line_chars != DEFAULT_MAX_LINE_CHARS {
+                bad.push("maxLineChars");
+            }
         }
         SearchQueryType::Glob => {
             if query.enclosing {
@@ -105,6 +108,9 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
             }
             if query.encoding != RequestedEncoding::Auto {
                 bad.push("encoding");
+            }
+            if query.max_line_chars != DEFAULT_MAX_LINE_CHARS {
+                bad.push("maxLineChars");
             }
         }
         SearchQueryType::Text | SearchQueryType::Regex => {}

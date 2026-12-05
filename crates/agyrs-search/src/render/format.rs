@@ -338,28 +338,50 @@ fn format_file_matches(res: &TextSearchResult, max_line_chars: usize) -> String 
 
 fn build_actionable_empty_hint(query: &SearchQuery) -> Option<String> {
     let mut tips: Vec<&'static str> = Vec::with_capacity(3);
-    if query.case_sensitive && query.pattern.bytes().any(|b| b.is_ascii_alphabetic()) {
-        tips.push("try caseSensitive: false");
+    let push_tip = |tips: &mut Vec<&'static str>, tip: &'static str| {
+        if tips.len() < 3 {
+            tips.push(tip);
+        }
+    };
+    let has_ascii_alpha = query.pattern.bytes().any(|b| b.is_ascii_alphabetic());
+
+    // Tier 1: filters explicitly narrowed by the caller.
+    if query.word_boundary {
+        push_tip(&mut tips, "disable wordBoundary");
     }
-    if !query.include_ignored {
-        tips.push("set includeIgnored: true to search gitignored/build dirs");
+    match (query.exclude_comments, query.exclude_strings) {
+        (true, true) => push_tip(&mut tips, "disable excludeComments/excludeStrings"),
+        (true, false) => push_tip(&mut tips, "disable excludeComments"),
+        (false, true) => push_tip(&mut tips, "disable excludeStrings"),
+        (false, false) => {}
+    }
+    if query.enclosing_role != EnclosingRole::All {
+        push_tip(&mut tips, "set enclosingRole: \"all\"");
     }
     if query.glob.is_some() || query.file_type.is_some() {
-        tips.push("widen 'glob'/'fileType'");
+        push_tip(&mut tips, "widen 'glob'/'fileType'");
     }
-    if query.path.is_some() && tips.len() < 3 {
-        tips.push("broaden 'path'");
+    if query.path.is_some() {
+        push_tip(&mut tips, "broaden 'path'");
     }
-    if query.word_boundary && tips.len() < 3 {
-        tips.push("disable wordBoundary");
+    if query.max_depth.is_some() {
+        push_tip(&mut tips, "increase or remove 'maxDepth'");
     }
-    if (query.exclude_comments || query.exclude_strings) && tips.len() < 3 {
-        tips.push("disable excludeComments/excludeStrings");
+    if query.case_sensitive && query.case_sensitive_explicit && has_ascii_alpha {
+        push_tip(&mut tips, "try caseSensitive: false");
     }
-    if query.enclosing_role != EnclosingRole::All && tips.len() < 3 {
-        tips.push("set enclosingRole: \"all\"");
+
+    // Tier 2: default-value tips only fill remaining slots.
+    if query.case_sensitive && !query.case_sensitive_explicit && has_ascii_alpha {
+        push_tip(&mut tips, "try caseSensitive: false");
     }
-    tips.truncate(3);
+    if !query.include_ignored {
+        push_tip(
+            &mut tips,
+            "set includeIgnored: true to search gitignored/build dirs",
+        );
+    }
+
     if tips.is_empty() {
         None
     } else {
@@ -378,14 +400,13 @@ pub(crate) fn format_empty_body(query: &SearchQuery, res: &TextSearchResult) -> 
     } else {
         "(no matches)"
     };
-    if let Some(hint) = res.empty_hint.as_deref() {
-        return format!("{base}\n{hint}");
-    }
-    if !res.budget_exceeded
-        && !res.truncated
-        && let Some(hint) = build_actionable_empty_hint(query)
-    {
-        return format!("{base}\n{hint}");
+    if !res.budget_exceeded && !res.truncated {
+        if let Some(hint) = res.empty_hint.as_deref() {
+            return format!("{base}\n{hint}");
+        }
+        if let Some(hint) = build_actionable_empty_hint(query) {
+            return format!("{base}\n{hint}");
+        }
     }
     base.to_string()
 }

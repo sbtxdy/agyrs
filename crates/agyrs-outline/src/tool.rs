@@ -27,7 +27,8 @@ use crate::render::filter::{
     filter_and_flatten_symbols,
 };
 use crate::render::names::{
-    assemble_names_sections, format_names_section, is_scope_container_kind,
+    assemble_names_sections, collect_names_by_kind, count_additional_names, format_names_groups,
+    is_scope_container_kind,
 };
 use crate::render::signatures::format_signature_item;
 use crate::tool_notes::{
@@ -551,32 +552,24 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                         p.rel_display.as_str(),
                     );
                     let flat = flat_opt.unwrap_or_default();
+                    let shown_groups = collect_names_by_kind(&flat, include_nested_matches);
                     let omitted_here = if implicit_dir_exported_only && p.from_dir {
                         let count_impl_as_private = opts
                             .kind_filter
                             .as_ref()
                             .is_some_and(|kf| kf.matches("impl"));
-                        let count_matches = |syms: &[FlatSymbol]| -> usize {
-                            syms.iter()
-                                .filter(|s| {
-                                    s.is_match && (count_impl_as_private || s.kind != "impl")
-                                })
-                                .count()
-                        };
-                        let exp_matches = count_matches(&flat);
-                        let all_matches = count_matches(&filter_and_flatten_symbols(
+                        let all_flat = filter_and_flatten_symbols(
                             &p.symbols,
                             false,
                             opts.filter_matcher.as_ref(),
                             opts.kind_filter.as_ref(),
-                        ));
-                        all_matches.saturating_sub(exp_matches)
+                        );
+                        let all_groups = collect_names_by_kind(&all_flat, include_nested_matches);
+                        count_additional_names(&shown_groups, &all_groups, count_impl_as_private)
                     } else {
                         0
                     };
-                    if let Some(sec) =
-                        format_names_section(display, p.line_count, &flat, include_nested_matches)
-                    {
+                    if let Some(sec) = format_names_groups(display, p.line_count, &shown_groups) {
                         if p.from_dir {
                             matched_dir_files += 1;
                             omitted_private_in_shown += omitted_here;

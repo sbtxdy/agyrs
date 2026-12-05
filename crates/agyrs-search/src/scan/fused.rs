@@ -11,7 +11,8 @@ use super::engine::{
     scan_decoded_content, with_pooled_searcher,
 };
 use super::glob_filter::{
-    ParsedGlobFilter, build_glob_path_mismatch_hint, parse_glob_filter, resolve_unignored_dirs,
+    ParsedGlobFilter, build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
+    resolve_unignored_dirs,
 };
 use super::matcher::{CompiledMatcher, FileTypeMatcher, compile_matcher};
 use super::walk::{WalkOptions, WalkResult, walk_files};
@@ -653,18 +654,33 @@ pub(crate) fn run_fused_text_group(
             ));
             continue;
         }
-        let empty_hint = if per_query_totals[q_idx] == 0
-            && !walked.truncated
-            && !walked.timed_out
-            && !walked.dirs_truncated
-        {
-            build_glob_path_mismatch_hint(
-                base_cwd,
-                &group_key.search_root,
-                rel_prefix.as_deref(),
-                item.query.glob.as_deref(),
-                item.glob_filter.as_ref(),
-            )
+        let empty_hint = if !walked.truncated && !walked.timed_out && !walked.dirs_truncated {
+            if per_query_totals[q_idx] == 0 {
+                build_glob_path_mismatch_hint(
+                    base_cwd,
+                    &group_key.search_root,
+                    rel_prefix.as_deref(),
+                    item.query.glob.as_deref(),
+                    item.glob_filter.as_ref(),
+                )
+                .or_else(|| {
+                    build_bare_dir_glob_hint(
+                        base_cwd,
+                        &group_key.search_root,
+                        rel_prefix.as_deref(),
+                        item.glob_filter.as_ref(),
+                    )
+                })
+            } else if acc.files.is_empty() && !acc.truncated {
+                build_bare_dir_glob_hint(
+                    base_cwd,
+                    &group_key.search_root,
+                    rel_prefix.as_deref(),
+                    item.glob_filter.as_ref(),
+                )
+            } else {
+                None
+            }
         } else {
             None
         };

@@ -23,12 +23,13 @@ impl RepoHandle {
     /// under a single brief write lock.
     #[cfg(test)]
     pub(super) fn apply_incremental_dirty_paths(&self, dirty_paths: &HashSet<PathBuf>) -> bool {
-        self.apply_incremental_dirty_paths_with_retries(dirty_paths, &HashMap::new())
+        self.apply_incremental_dirty_paths_with_retries(dirty_paths, dirty_paths, &HashMap::new())
     }
 
     pub(super) fn apply_incremental_dirty_paths_with_retries(
         &self,
         dirty_paths: &HashSet<PathBuf>,
+        structural_dirty_paths: &HashSet<PathBuf>,
         due_attempts: &HashMap<PathBuf, u8>,
     ) -> bool {
         struct PendingUpdate {
@@ -56,14 +57,20 @@ impl RepoHandle {
             }
         }
 
-        // Stat dirty paths in parallel when multiple files mutated simultaneously.
+        let structural_keys: HashSet<PathBuf> = structural_dirty_paths
+            .iter()
+            .map(|raw_path| abs_lookup_key(&normalize_event_path(raw_path, &self.root)))
+            .collect();
+
+        // Stat dirty paths in parallel using `symlink_metadata` so symlinks/junctions are never
+        // silently followed and indexed as regular files or directories.
         let stat_results: Vec<(PathBuf, PathBuf, Option<std::fs::Metadata>)> = if deduped.len() >= 4
         {
             run_on_sync_pool(move || {
                 deduped
                     .into_par_iter()
                     .map(|(norm, key)| {
-                        let meta = std::fs::metadata(&norm).ok();
+                        let meta = std::fs::symlink_metadata(&norm).ok();
                         (norm, key, meta)
                     })
                     .collect()
@@ -72,7 +79,7 @@ impl RepoHandle {
             deduped
                 .into_iter()
                 .map(|(norm, key)| {
-                    let meta = std::fs::metadata(&norm).ok();
+                    let meta = std::fs::symlink_metadata(&norm).ok();
                     (norm, key, meta)
                 })
                 .collect()
@@ -95,10 +102,19 @@ impl RepoHandle {
             let mut seen_remove_ids: HashSet<u32> = HashSet::new();
 
             for (norm, norm_key, maybe_meta) in stat_results {
-                if has_symlinks {
+                let is_symlink = maybe_meta
+                    .as_ref()
+                    .is_some_and(|m| m.file_type().is_symlink());
+                if has_symlinks || is_symlink {
                     self.ast_cache.invalidate_path(&norm);
                 } else {
                     self.ast_cache.invalidate_canonical_path(&norm);
+                }
+                if is_symlink {
+                    // Symlink or NTFS junction appeared or replaced a tracked entry: promote to
+                    // full catalog sync so `has_symlinks` is set and symlinked entries are never
+                    // indexed as regular files (matching `walk_workspace_catalog`).
+                    return true;
                 }
 
                 let maybe_idx = state.lookup_abs_idx(&norm);
@@ -124,10 +140,11 @@ impl RepoHandle {
                     }
                     Some(meta) if meta.is_dir() => {
                         if norm_key != root_key
-                            && !state
-                                .dirs
-                                .iter()
-                                .any(|d| abs_lookup_key(&d.abs_path) == norm_key)
+                            && (structural_keys.contains(&norm_key)
+                                || !state
+                                    .dirs
+                                    .iter()
+                                    .any(|d| abs_lookup_key(&d.abs_path) == norm_key))
                         {
                             return true;
                         }

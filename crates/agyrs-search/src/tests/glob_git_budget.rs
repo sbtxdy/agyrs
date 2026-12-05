@@ -274,3 +274,205 @@ async fn git_query_rejects_regular_file_path_with_actionable_error() {
         out.text
     );
 }
+
+#[tokio::test]
+async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
+    let ws = TempWorkspace::new("git-max-results");
+    let ci_active = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let init_status = match std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&ws.root)
+        .status()
+    {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !ci_active => {
+            eprintln!(
+                "[SKIP] git_query_honors_explicit_max_results_and_validates_max_line_chars: `git` not found in PATH"
+            );
+            return;
+        }
+        Err(err) => panic!("failed to launch `git init`: {err}"),
+    };
+    assert!(
+        init_status.success(),
+        "`git init -q` failed with status: {init_status}"
+    );
+
+    let run_git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&ws.root)
+            .output()
+            .unwrap_or_else(|e| panic!("spawn `git {:?}` failed: {e}", args));
+        assert!(
+            output.status.success(),
+            "`git {:?}` failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_git(&["config", "user.name", "agyrs-test"]);
+    run_git(&["config", "user.email", "agyrs-test@example.com"]);
+
+    ws.write_file("f1.txt", "alpha 1\n");
+    run_git(&["add", "f1.txt"]);
+    run_git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "commit 1",
+    ]);
+
+    ws.write_file("f2.txt", "alpha 2\n");
+    run_git(&["add", "f2.txt"]);
+    run_git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "commit 2",
+    ]);
+
+    ws.write_file("f3.txt", "alpha 3\n");
+    run_git(&["add", "f3.txt"]);
+    run_git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "commit 3",
+    ]);
+
+    ws.write_file("f4.txt", "line1\nline2\nline3\nline4\nline5\n");
+    ws.write_file("f5.txt", "b1\nb2\nb3\nb4\nb5\n");
+    run_git(&["add", "f4.txt", "f5.txt"]);
+    run_git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "commit 4",
+    ]);
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "git", "pattern": "ls-files", "maxResults": 2 },
+                { "type": "git", "pattern": "ls-files" },
+                { "type": "git", "pattern": "log --oneline", "maxResults": 2 },
+                { "type": "git", "pattern": "diff HEAD~1 HEAD", "maxResults": 2 },
+                { "type": "git", "pattern": "diff --name-only HEAD~1 HEAD", "maxResults": 1 }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected git error:\n{}", out.text);
+
+    let starts: Vec<usize> = (1..=5)
+        .map(|i| {
+            out.text
+                .find(&format!("## Query {i} "))
+                .unwrap_or_else(|| panic!("missing ## Query {i} in:\n{}", out.text))
+        })
+        .collect();
+    let sec = |idx: usize| -> &str {
+        let end = starts.get(idx + 1).copied().unwrap_or(out.text.len());
+        &out.text[starts[idx]..end]
+    };
+
+    let q1 = sec(0);
+    assert!(
+        q1.contains("f1.txt")
+            && q1.contains("f2.txt")
+            && !q1.contains("f3.txt")
+            && q1.contains("... [truncated: showed 2 of 5 lines (3 omitted)]"),
+        "q1 (explicit maxResults on ls-files):\n{q1}"
+    );
+    let q2 = sec(1);
+    assert!(
+        q2.contains("f1.txt") && q2.contains("f5.txt") && !q2.contains("[truncated:"),
+        "q2 (omitted maxResults must stay untruncated):\n{q2}"
+    );
+    let q3 = sec(2);
+    assert!(
+        q3.contains("commit 4")
+            && q3.contains("commit 3")
+            && !q3.contains("commit 1")
+            && q3.contains("... [truncated: showed 2 of 4 lines (2 omitted)]"),
+        "q3 (explicit maxResults on log --oneline):\n{q3}"
+    );
+    let q4 = sec(3);
+    assert!(
+        q4.contains("f4.txt")
+            && q4.contains("f5.txt")
+            && q4.contains("+b5")
+            && !q4.contains("[truncated: showed 2"),
+        "q4 (patch diff must not be line-chopped):\n{q4}"
+    );
+    let q5 = sec(4);
+    assert!(
+        q5.contains("f4.txt")
+            && !q5.contains("f5.txt")
+            && q5.contains("... [truncated: showed 1 of 2 lines (1 omitted)]"),
+        "q5 (diff --name-only with explicit maxResults):\n{q5}"
+    );
+
+    let invalid = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "git", "pattern": "status --short", "maxLineChars": 120 },
+                { "type": "glob", "pattern": "*.txt", "maxLineChars": 120 }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        invalid.is_error,
+        "expected maxLineChars rejection:\n{}",
+        invalid.text
+    );
+    assert!(
+        invalid
+            .text
+            .contains("Parameter(s) not supported for type: \"git\" queries: maxLineChars"),
+        "missing git maxLineChars error:\n{}",
+        invalid.text
+    );
+    assert!(
+        invalid
+            .text
+            .contains("Parameter(s) not supported for type: \"glob\" queries: maxLineChars"),
+        "missing glob maxLineChars error:\n{}",
+        invalid.text
+    );
+
+    let default_ok = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "git", "pattern": "ls-files", "maxLineChars": 240 }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        !default_ok.is_error && default_ok.text.contains("f5.txt"),
+        "default maxLineChars (240) must remain allowed for CLI IPC:\n{}",
+        default_ok.text
+    );
+}

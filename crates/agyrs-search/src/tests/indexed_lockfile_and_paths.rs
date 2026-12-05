@@ -1275,3 +1275,51 @@ async fn indexed_utf8_search_skips_bomless_utf16_like_cold_scan() {
     assert!(st.non_utf8_auto_indices.contains(&idx_le_bomless));
     assert!(st.non_utf8_auto_indices.contains(&idx_be_bomless));
 }
+
+#[tokio::test]
+async fn warm_glob_sort_by_mtime_scans_past_2000_entries_for_newest_file() {
+    let ws = TempWorkspace::new("warm-glob-mtime-2k");
+    let src_a = ws.root.join("src_a");
+    std::fs::create_dir_all(&src_a).expect("create src_a");
+    for i in 0..2_050 {
+        std::fs::write(src_a.join(format!("f_{i:04}.txt")), "old\n").expect("write old file");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    ws.write_file("zzz/newest.txt", "brand new\n");
+
+    static MTIME_2K_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = MTIME_2K_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "pattern": "**/*.txt", "sortBy": "mtime", "maxResults": 5 }
+            ]
+        }),
+        &ws.root,
+        hot_cfg,
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "warm glob mtime failed:\n{}", out.text);
+    let body_lines: Vec<&str> = out.text.lines().skip(1).collect();
+    assert_eq!(
+        body_lines.first().copied(),
+        Some("zzz/newest.txt"),
+        "newest file past 2,000 lexicographical entries must rank first:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("truncated at 5 of 2051 files"),
+        "expected exact total 2051 files without 2000+ cap:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("mtime ordering is partial"),
+        "warm mtime glob should not claim partial ordering:\n{}",
+        out.text
+    );
+}

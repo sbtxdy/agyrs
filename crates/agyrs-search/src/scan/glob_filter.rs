@@ -586,6 +586,54 @@ pub fn build_glob_path_mismatch_hint(
     }
 }
 
+fn is_literal_bare_dir_glob(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
+        && !pattern.split('/').any(|seg| seg == "..")
+}
+
+/// Detects a bare directory path passed to `glob` without `/**` (e.g. `glob: "src"` or
+/// `glob: "crates/foo"`) when that directory exists under `search_root` or `base_cwd`.
+pub fn build_bare_dir_glob_hint(
+    base_cwd: &Path,
+    search_root: &Path,
+    root_rel_prefix: Option<&str>,
+    filter: Option<&ParsedGlobFilter>,
+) -> Option<String> {
+    let gf = filter?;
+    let prefix = root_rel_prefix.filter(|p| !p.is_empty());
+    for rule in &gf.positives {
+        if rule.dir_only || !is_literal_bare_dir_glob(&rule.pattern) {
+            continue;
+        }
+        let dir = rule.pattern.as_str();
+        if search_root.join(dir).is_dir() {
+            let suggested_path = match prefix {
+                Some(p) => format!("{p}/{dir}"),
+                None => dir.to_string(),
+            };
+            return Some(format!(
+                "Hint: glob \"{dir}\" is a bare directory path — use path: \"{suggested_path}\" or glob: \"{dir}/**\"."
+            ));
+        }
+        if let Some(p) = prefix
+            && base_cwd.join(dir).is_dir()
+        {
+            if path_prefixes_overlap(p, dir) {
+                return Some(format!(
+                    "Hint: glob \"{dir}\" is a bare directory path — use path: \"{dir}\" or glob: \"{dir}/**\"."
+                ));
+            }
+            return Some(format!(
+                "Hint: glob \"{dir}\" targets directory outside path \"{p}\" — use path: \"{dir}\" or omit 'path' with glob: \"{dir}/**\"."
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::glob_explicitly_targets_lockfile;

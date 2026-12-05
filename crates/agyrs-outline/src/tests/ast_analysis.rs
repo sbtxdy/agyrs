@@ -929,3 +929,38 @@ main { content: 'styled'; }
         "'styled'",
     );
 }
+
+#[test]
+fn extract_imports_preserves_rust_inline_mod_prefixes_and_path_attrs() {
+    let analyzer = TreeSitterAstAnalyzer;
+    let rs_src = "\
+mod outer {
+    mod inner;
+    mod deep {
+        pub mod leaf;
+    }
+}
+#[path = \"custom_dir\"]
+mod aliased {
+    mod child;
+}
+#[path = \"win/impl.rs\"]
+mod platform;
+mod outer2 {
+    #[path = \"alt.rs\"]
+    mod renamed;
+}
+";
+    let imps = analyzer.extract_imports(Path::new("src/lib.rs"), rs_src);
+    assert_import(&imps, "outer/inner", "mod", Some(false), Some(2));
+    assert_import(&imps, "outer/deep/leaf", "mod", Some(false), Some(4));
+    assert_import(&imps, "custom_dir/child", "mod", Some(false), Some(9));
+    assert_import(&imps, "win/impl.rs", "mod", Some(false), Some(12));
+    assert_import(&imps, "outer2/alt.rs", "mod", Some(false), Some(15));
+    for bare in ["inner", "leaf", "child", "renamed"] {
+        assert!(
+            !imps.iter().any(|m| m.kind == "mod" && m.specifier == bare),
+            "bare inline-mod specifier {bare:?} must not drop enclosing module prefix: {imps:?}"
+        );
+    }
+}

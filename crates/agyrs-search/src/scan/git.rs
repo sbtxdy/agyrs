@@ -8,6 +8,82 @@ const MAX_GIT_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_GIT_TIMEOUT_MS: u64 = 10_000;
 const MIN_GIT_TIMEOUT_MS: u64 = 250;
 
+fn is_diff_summary_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--name-only"
+            | "--name-status"
+            | "--stat"
+            | "--numstat"
+            | "--shortstat"
+            | "--dirstat"
+            | "--summary"
+            | "--compact-summary"
+            | "--raw"
+    ) || arg.starts_with("--stat=")
+        || arg.starts_with("--dirstat=")
+}
+
+fn has_patch_flag(args: &[String]) -> bool {
+    args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+        matches!(a.as_str(), "-p" | "--patch" | "-u")
+            || a.starts_with("-U")
+            || a.starts_with("--unified")
+    })
+}
+
+fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
+    let subcmd = validated_args.first().map(String::as_str).unwrap_or("");
+    let rest = validated_args.get(1..).unwrap_or(&[]);
+    let flags_before_sep = || rest.iter().take_while(|a| a.as_str() != "--");
+    match subcmd {
+        "log" | "grep" | "ls-files" | "branch" | "tag" | "shortlog" | "rev-list" | "ls-tree"
+        | "show-ref" | "blame" | "remote" | "worktree" | "check-ignore" | "rev-parse"
+        | "describe" | "merge-base" => true,
+        "status" => !flags_before_sep().any(|a| matches!(a.as_str(), "-v" | "--verbose")),
+        "diff" => !has_patch_flag(rest) && flags_before_sep().any(|a| is_diff_summary_flag(a)),
+        "show" => {
+            !has_patch_flag(rest)
+                && flags_before_sep()
+                    .any(|a| is_diff_summary_flag(a) || matches!(a.as_str(), "-s" | "--no-patch"))
+        }
+        "diff-tree" => !has_patch_flag(rest) || flags_before_sep().any(|a| is_diff_summary_flag(a)),
+        "stash" => match rest.first().map(String::as_str) {
+            Some("list") => true,
+            Some("show") => {
+                let tail = rest.get(1..).unwrap_or(&[]);
+                !has_patch_flag(tail)
+                    || tail
+                        .iter()
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| is_diff_summary_flag(a))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn apply_git_max_results(out: &str, max_results: usize) -> String {
+    let lines: Vec<&str> = out.lines().collect();
+    if lines.len() <= max_results {
+        return out.to_string();
+    }
+    let shown = lines[..max_results].join("\n");
+    if out.contains("\n...[truncated ") {
+        format!(
+            "{shown}\n... [truncated: showed {max_results} of {}+ lines]",
+            lines.len()
+        )
+    } else {
+        let omitted = lines.len() - max_results;
+        format!(
+            "{shown}\n... [truncated: showed {max_results} of {} lines ({omitted} omitted)]",
+            lines.len()
+        )
+    }
+}
+
 pub async fn run_git_query(
     query: &SearchQuery,
     git_cwd: &Path,
@@ -47,6 +123,8 @@ pub async fn run_git_query(
             let out = res.stdout.trim_end();
             return Ok(if out.is_empty() {
                 "(not ignored)".to_string()
+            } else if query.has_explicit_max_results() {
+                apply_git_max_results(out, query.max_results)
             } else {
                 out.to_string()
             });
@@ -73,9 +151,11 @@ pub async fn run_git_query(
     }
 
     let out = res.stdout.trim_end();
-    Ok(if out.is_empty() {
-        "(empty output)".to_string()
-    } else {
-        out.to_string()
-    })
+    if out.is_empty() {
+        return Ok("(empty output)".to_string());
+    }
+    if query.has_explicit_max_results() && is_line_oriented_git_command(&validated) {
+        return Ok(apply_git_max_results(out, query.max_results));
+    }
+    Ok(out.to_string())
 }

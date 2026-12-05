@@ -110,6 +110,30 @@ impl ImportResolver {
         None
     }
 
+    fn probe_rust_mod_target(&self, base_dir: &str, mod_path: &str) -> Option<String> {
+        let normalized_mod = mod_path.trim().replace('\\', "/");
+        let trimmed = normalized_mod.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let primary = if trimmed.ends_with(".rs") {
+            join_posix(base_dir, trimmed)
+        } else {
+            join_posix(base_dir, &format!("{trimmed}.rs"))
+        };
+        let fallback =
+            (!trimmed.ends_with(".rs")).then(|| join_posix(base_dir, &format!("{trimmed}/mod.rs")));
+        for raw_cand in std::iter::once(primary).chain(fallback) {
+            let Some(cand) = normalize_rel_posix(&raw_cand) else {
+                continue;
+            };
+            if let Some(hit) = self.lookup_known(&cand) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     fn resolve_rust_mod(&self, source_rel: &str, raw_spec: &str) -> ResolvedImport {
         let cleaned = clean_specifier(raw_spec);
         let mod_name = cleaned
@@ -122,13 +146,29 @@ impl ImportResolver {
             return ResolvedImport::External(cleaned);
         }
 
-        if let Some(child_dir) = rust_child_module_dir(source_rel)
-            && let Some(hit) = self.probe_rust_module_from_dir(&child_dir, &[mod_name])
-        {
-            return ResolvedImport::Local(vec![hit]);
-        }
-        if let Some(hit) = self.probe_rust_module_from_dir(parent_posix(source_rel), &[mod_name]) {
-            return ResolvedImport::Local(vec![hit]);
+        let mod_path = mod_name.replace("::", "/");
+        let is_top_level_rs_path_attr = mod_path.ends_with(".rs")
+            && (!mod_path.contains('/')
+                || mod_path.starts_with("../")
+                || mod_path.starts_with("./"));
+        if is_top_level_rs_path_attr {
+            if let Some(hit) = self.probe_rust_mod_target(parent_posix(source_rel), &mod_path) {
+                return ResolvedImport::Local(vec![hit]);
+            }
+            if let Some(child_dir) = rust_child_module_dir(source_rel)
+                && let Some(hit) = self.probe_rust_mod_target(&child_dir, &mod_path)
+            {
+                return ResolvedImport::Local(vec![hit]);
+            }
+        } else {
+            if let Some(child_dir) = rust_child_module_dir(source_rel)
+                && let Some(hit) = self.probe_rust_mod_target(&child_dir, &mod_path)
+            {
+                return ResolvedImport::Local(vec![hit]);
+            }
+            if let Some(hit) = self.probe_rust_mod_target(parent_posix(source_rel), &mod_path) {
+                return ResolvedImport::Local(vec![hit]);
+            }
         }
         ResolvedImport::External(mod_name.to_string())
     }

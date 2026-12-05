@@ -15,6 +15,7 @@ use agyrs_core::paths::{
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
+use rayon::prelude::*;
 use render::{FileResult, SliceError};
 use request::Selector;
 use serde_json::Value;
@@ -325,9 +326,20 @@ fn execute(
             });
         group.items.push((index, slice.selector));
     }
-    let mut files = Vec::with_capacity(groups.len());
-    for group in groups.values() {
-        let outcome = read_group(group, request.encoding, cfg);
+    let group_list: Vec<Group> = groups.into_values().collect();
+    let outcomes: Vec<GroupOutcome> = if group_list.len() > 1 {
+        group_list
+            .par_iter()
+            .map(|group| read_group(group, request.encoding, cfg))
+            .collect()
+    } else {
+        group_list
+            .iter()
+            .map(|group| read_group(group, request.encoding, cfg))
+            .collect()
+    };
+    let mut files = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
         if let Some(file) = outcome.file {
             files.push(file);
         }

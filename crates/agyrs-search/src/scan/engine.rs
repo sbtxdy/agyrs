@@ -691,7 +691,7 @@ impl<'a> QueryAccumulator<'a> {
         self.ast_stats.filtered_refs += m.filtered_refs;
     }
 
-    /// Folds one `FileScanOutcome`. Returns `true` when the caller should break out of the current chunk early (on timeout).
+    /// Folds one `FileScanOutcome`. Returns `true` when the caller should break out of the current chunk early (on `Cancelled` or `TimedOut`).
     pub(crate) fn fold_outcome(
         &mut self,
         outcome: FileScanOutcome,

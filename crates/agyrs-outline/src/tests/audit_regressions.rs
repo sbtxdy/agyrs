@@ -789,3 +789,134 @@ fn filter_matches_code_symbol_literals_without_regex_misinterpretation() {
     assert!(path_lit.text.contains("Route /api/ui"), "{}", path_lit.text);
     assert!(!path_lit.text.contains("Engine"), "{}", path_lit.text);
 }
+
+#[test]
+fn cjs_object_aliased_pairs_export_key_without_exporting_private_local() {
+    let src = "\
+function foo() {}
+function same() {}
+function both() {}
+class Worker {
+  run() {}
+}
+const secret = 99;
+module.exports = {
+  bar: foo,
+  parenBar: (foo),
+  same: same,
+  both,
+  aliasBoth: both,
+  Service: Worker,
+  'quotedKey': secret,
+};
+";
+    let syms = extract("aliased_cjs.js", src);
+
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "function" && s.name == "bar" && s.exported),
+        "expected exported key `bar`: {syms:?}"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "function" && s.name == "parenBar" && s.exported),
+        "expected exported key `parenBar`: {syms:?}"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "function" && s.name == "foo" && !s.exported),
+        "private local `foo` referenced via `bar: foo` must stay unexported: {syms:?}"
+    );
+    assert_eq!(
+        syms.iter().filter(|s| s.name == "same").count(),
+        1,
+        "`same: same` must not emit duplicate symbols: {syms:?}"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "function" && s.name == "same" && s.exported),
+        "expected `same` exported: {syms:?}"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "function" && s.name == "both" && s.exported)
+            && syms
+                .iter()
+                .any(|s| s.kind == "function" && s.name == "aliasBoth" && s.exported),
+        "shorthand `both` + aliased `aliasBoth: both` should both be exported: {syms:?}"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "class" && s.name == "Service" && s.exported)
+            && syms
+                .iter()
+                .any(|s| s.kind == "class" && s.name == "Worker" && !s.exported),
+        "aliased `Service: Worker` must export `Service` without exporting `Worker`: {syms:?}"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.kind == "const" && s.name == "quotedKey" && s.exported)
+            && !syms.iter().any(|s| s.name == "secret" && s.exported),
+        "quoted aliased key must export `quotedKey` without exporting `secret`: {syms:?}"
+    );
+}
+
+#[test]
+fn js_ts_parenthesized_default_exports_preserve_function_and_class_symbols() {
+    for ext in ["ts", "js"] {
+        let arrow = extract(
+            &format!("arrow.{ext}"),
+            "export default (async () => {\n  return 1;\n});\n",
+        );
+        assert!(
+            arrow
+                .iter()
+                .any(|s| s.kind == "function" && s.name == "default" && s.exported),
+            "{ext}: parenthesized async arrow must emit [function] default: {arrow:?}"
+        );
+        assert!(
+            !arrow.iter().any(|s| s.kind == "default"),
+            "{ext}: must not degrade to [default] default: {arrow:?}"
+        );
+
+        let cls = extract(
+            &format!("cls.{ext}"),
+            "export default (class Foo {\n  run() {\n    return 1;\n  }\n});\n",
+        );
+        let foo = cls
+            .iter()
+            .find(|s| s.kind == "class" && s.name == "Foo" && s.exported)
+            .unwrap_or_else(|| panic!("{ext}: missing [class] Foo: {cls:?}"));
+        assert!(
+            foo.children
+                .iter()
+                .any(|m| m.kind == "method" && m.name == "run" && m.exported),
+            "{ext}: missing class method run: {foo:?}"
+        );
+
+        let named_fn = extract(
+            &format!("named.{ext}"),
+            "export default ((function myHandler() {\n  return 2;\n}));\n",
+        );
+        assert!(
+            named_fn
+                .iter()
+                .any(|s| s.kind == "function" && s.name == "myHandler" && s.exported),
+            "{ext}: nested parenthesized named function must emit [function] myHandler: {named_fn:?}"
+        );
+
+        let anon_cls = extract(
+            &format!("anon_cls.{ext}"),
+            "export default (class {\n  ping() {}\n});\n",
+        );
+        assert!(
+            anon_cls.iter().any(|s| {
+                s.kind == "class"
+                    && s.name == "default"
+                    && s.exported
+                    && s.children.iter().any(|m| m.name == "ping" && m.exported)
+            }),
+            "{ext}: parenthesized anonymous class must emit [class] default: {anon_cls:?}"
+        );
+    }
+}

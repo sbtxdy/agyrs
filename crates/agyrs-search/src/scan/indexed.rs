@@ -2,7 +2,7 @@
 //!
 //! Strictly conservative: any query using options outside the default workspace snapshot
 //! (`includeIgnored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
-//! repos, or repos exceeding the 512 MiB / 100_000-file engine cap (`catalog_truncated`))
+//! repos, or repos exceeding the 384 MiB content / 100_000-file engine cap (`catalog_truncated`))
 //! returns `None` and transparently falls back to the parallel disk scanner with zero
 //! behavioral change.
 
@@ -14,15 +14,15 @@ use super::engine::{
 };
 use super::glob::{GlobFinalizeParams, finalize_glob_walk_output, glob_scan_limit};
 use super::glob_filter::{
-    ParsedGlobFilter, build_glob_path_mismatch_hint, parse_glob_filter, parse_glob_filter_for_kind,
-    resolve_unignored_dirs,
+    ParsedGlobFilter, build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
+    parse_glob_filter_for_kind, resolve_unignored_dirs,
 };
 use super::matcher::{FileTypeMatcher, compile_matcher};
 use super::walk::{WalkResult, explicit_path_penetrates_ignored};
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches, AstPostprocessStats};
 use crate::parse::types::{
-    GlobKind, QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
-    abs_posix_display, relative_prefix,
+    GlobKind, OutputMode, QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy,
+    TextSearchResult, abs_posix_display, relative_prefix,
 };
 use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
@@ -341,6 +341,13 @@ pub(crate) fn try_run_indexed_glob(
     let rel_prefix = relative_prefix(base_cwd, search_root).filter(|p| !p.is_empty());
     let scan_limit = glob_scan_limit(query);
     let track_mtimes = query.sort_by == SortBy::Mtime;
+    // The warm catalog already holds every file's `mtime_ns` in RAM, so `sortBy: "mtime"`
+    // inspects all matching entries rather than pre-truncating at 2,000 in DFS/lexical order.
+    let unbounded_mtime_scan = track_mtimes
+        && matches!(
+            query.output_mode,
+            OutputMode::Content | OutputMode::FilesWithMatches
+        );
 
     let matches_entry = |rel_from_search: &str, is_dir: bool| -> bool {
         if !within_max_depth(rel_from_search, query.max_depth) {
@@ -391,7 +398,7 @@ pub(crate) fn try_run_indexed_glob(
             continue;
         };
         if matches_entry(rel_sub, is_dir) {
-            if matched.len() >= scan_limit {
+            if !unbounded_mtime_scan && matched.len() >= scan_limit {
                 truncated = true;
                 break;
             }
@@ -629,21 +636,21 @@ pub(crate) fn try_run_indexed_text_or_regex(
     let total_targets = filtered_indices.len();
     if total_targets == 0 {
         let empty_hint = if query.glob.is_some() {
-            let any_file = state
-                .files
-                .iter()
-                .any(|f| strip_sub_prefix(&f.rel_posix, &sub_prefix).is_some());
-            if any_file {
-                build_glob_path_mismatch_hint(
+            build_glob_path_mismatch_hint(
+                base_cwd,
+                search_root,
+                rel_prefix_non_empty,
+                query.glob.as_deref(),
+                glob_filter.as_ref(),
+            )
+            .or_else(|| {
+                build_bare_dir_glob_hint(
                     base_cwd,
                     search_root,
                     rel_prefix_non_empty,
-                    query.glob.as_deref(),
                     glob_filter.as_ref(),
                 )
-            } else {
-                None
-            }
+            })
         } else {
             None
         };
@@ -920,12 +927,23 @@ pub(crate) fn try_run_indexed_text_or_regex(
     }
     drop(eager_targets);
 
+    let empty_hint = if acc.files.is_empty() && !acc.truncated && query.glob.is_some() {
+        build_bare_dir_glob_hint(
+            base_cwd,
+            search_root,
+            rel_prefix_non_empty,
+            glob_filter.as_ref(),
+        )
+    } else {
+        None
+    };
+
     Some(Ok(acc.finish(
         total_targets,
         false,
         false,
         external_base,
-        None,
+        empty_hint,
     )))
 }
 

@@ -26,7 +26,7 @@ fn has_matched_descendant(symbols: &[FlatSymbol], idx: usize) -> bool {
     false
 }
 
-fn collect_names_by_kind(
+pub(crate) fn collect_names_by_kind(
     symbols: &[FlatSymbol],
     include_nested_matches: bool,
 ) -> Vec<(String, Vec<String>)> {
@@ -74,14 +74,31 @@ fn collect_names_by_kind(
     groups
 }
 
-/// Renders one file into compact grouped-names format, or `None` when no symbols qualify.
-pub(crate) fn format_names_section(
+/// Counts entries rendered by `all_groups` that are not already rendered in `shown_groups`,
+/// optionally excluding inherent `impl` containers unless explicitly requested by `kinds`.
+pub(crate) fn count_additional_names(
+    shown_groups: &[(String, Vec<String>)],
+    all_groups: &[(String, Vec<String>)],
+    count_impl: bool,
+) -> usize {
+    let shown: HashSet<(&str, &str)> = shown_groups
+        .iter()
+        .flat_map(|(kind, names)| names.iter().map(move |name| (kind.as_str(), name.as_str())))
+        .collect();
+    all_groups
+        .iter()
+        .filter(|(kind, _)| count_impl || kind != "impl")
+        .flat_map(|(kind, names)| names.iter().map(move |name| (kind.as_str(), name.as_str())))
+        .filter(|entry| !shown.contains(entry))
+        .count()
+}
+
+/// Renders pre-collected grouped names for one file, or `None` when empty.
+pub(crate) fn format_names_groups(
     display_path: &str,
     line_count: usize,
-    symbols: &[FlatSymbol],
-    include_nested_matches: bool,
+    groups: &[(String, Vec<String>)],
 ) -> Option<String> {
-    let groups = collect_names_by_kind(symbols, include_nested_matches);
     if groups.is_empty() {
         return None;
     }

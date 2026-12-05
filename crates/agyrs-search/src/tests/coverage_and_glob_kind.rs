@@ -807,3 +807,116 @@ fn glob_incomplete_scan_banner_survives_budget_truncation() {
         "multi-query tight budget truncated glob incomplete banner:\n{multi_out}"
     );
 }
+
+#[tokio::test]
+async fn empty_search_prioritizes_explicit_filters_and_bare_directory_glob_hint() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    let ws = TempWorkspace::new("empty-hint-priority");
+    ws.write_file("src/app.rs", "pub fn Alpha() {}\n");
+    ws.write_file("crates/foo/lib.rs", "pub fn beta() {}\n");
+
+    static HINT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = HINT_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    let payload = json!({
+        "queries": [
+            {
+                "type": "text",
+                "pattern": "missing",
+                "wordBoundary": true,
+                "excludeComments": true,
+                "enclosingRole": "def"
+            },
+            {
+                "type": "text",
+                "pattern": "missing",
+                "path": "src",
+                "maxDepth": 1
+            },
+            { "type": "text", "pattern": "Alpha", "glob": "src" },
+            { "type": "text", "pattern": "beta", "glob": "crates/foo" },
+            { "type": "glob", "pattern": "crates/foo" },
+            { "type": "text", "pattern": "beta", "path": "crates", "glob": "foo" }
+        ]
+    });
+
+    let cold = run_batch_search(
+        payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(payload, &ws.root, hot_cfg, analyzer).await;
+    assert!(!cold.is_error, "cold error:\n{}", cold.text);
+    assert!(!hot.is_error, "hot error:\n{}", hot.text);
+    assert_eq!(
+        hot.text, cold.text,
+        "warm/cold empty recovery hints must match exactly"
+    );
+
+    let starts: Vec<usize> = (1..=6)
+        .map(|i| {
+            hot.text
+                .find(&format!("## Query {i} "))
+                .unwrap_or_else(|| panic!("missing ## Query {i} in:\n{}", hot.text))
+        })
+        .collect();
+    let sec = |idx: usize| -> &str {
+        let end = starts.get(idx + 1).copied().unwrap_or(hot.text.len());
+        &hot.text[starts[idx]..end]
+    };
+
+    // 1) Three explicit filters fill all 3 hint slots; defaults do not crowd them out.
+    let q1 = sec(0);
+    assert!(
+        q1.contains(
+            "Hint: disable wordBoundary; disable excludeComments; set enclosingRole: \"all\"."
+        ),
+        "q1 explicit filter priority failed:\n{q1}"
+    );
+    assert!(
+        !q1.contains("caseSensitive: false") && !q1.contains("includeIgnored: true"),
+        "q1 default tips crowded out explicit filters:\n{q1}"
+    );
+
+    // 2) Two explicit filters appear BEFORE default `caseSensitive: false`.
+    let q2 = sec(1);
+    let pos_path = q2.find("broaden 'path'").expect("broaden path tip");
+    let pos_depth = q2
+        .find("increase or remove 'maxDepth'")
+        .expect("maxDepth tip");
+    let pos_case = q2
+        .find("try caseSensitive: false")
+        .expect("default caseSensitive tip");
+    assert!(
+        pos_path < pos_depth && pos_depth < pos_case,
+        "q2 explicit filters must precede default tips:\n{q2}"
+    );
+
+    // 3-6) Bare directory `glob` (and `type: "glob"` bare dir pattern) emit high-priority dir hints.
+    let q3 = sec(2);
+    assert!(
+        q3.contains("path: \"src\"") && q3.contains("glob: \"src/**\""),
+        "q3 missing bare-dir glob hint for src:\n{q3}"
+    );
+    let q4 = sec(3);
+    assert!(
+        q4.contains("path: \"crates/foo\"") && q4.contains("glob: \"crates/foo/**\""),
+        "q4 missing bare-dir glob hint for crates/foo:\n{q4}"
+    );
+    let q5 = sec(4);
+    assert!(
+        q5.contains("path: \"crates/foo\"") && q5.contains("glob: \"crates/foo/**\""),
+        "q5 missing bare-dir hint for type=glob crates/foo:\n{q5}"
+    );
+    let q6 = sec(5);
+    assert!(
+        q6.contains("path: \"crates/foo\"") && q6.contains("glob: \"foo/**\""),
+        "q6 missing bare-dir hint for path=crates glob=foo:\n{q6}"
+    );
+}

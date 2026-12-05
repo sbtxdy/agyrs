@@ -998,3 +998,151 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
         multi.text
     );
 }
+
+#[test]
+fn top_level_prefix_disambiguates_shadowed_symbols_in_rust_and_ts() {
+    let ws = TempWorkspace::new("read-top-level-disambig");
+    ws.write(
+        "dup.rs",
+        "\
+fn foo() -> i32 {
+    1
+}
+
+struct Bar;
+
+impl Bar {
+    fn foo(&self) -> i32 {
+        2
+    }
+}
+",
+    );
+    ws.write(
+        "dup.ts",
+        "\
+function foo() {
+  return 10;
+}
+class Bar {
+  foo() {
+    return 20;
+  }
+}
+",
+    );
+
+    // Rust: ambiguous `foo` lists `::foo` alongside `Bar::foo`.
+    let rs_ambig = read(&ws, json!({"slices":[{"path":"dup.rs","symbol":"foo"}]}));
+    assert!(
+        rs_ambig.is_error
+            && rs_ambig.text.contains("or ::foo for top-level")
+            && rs_ambig.text.contains("L1-L3  fn ::foo")
+            && rs_ambig.text.contains("L8-L10  fn Bar::foo"),
+        "{}",
+        rs_ambig.text
+    );
+
+    let rs_top = read(&ws, json!({"slices":[{"path":"dup.rs","symbol":"::foo"}]}));
+    assert!(
+        !rs_top.is_error
+            && rs_top.text.contains("1:fn foo() -> i32 {")
+            && rs_top.text.contains("2:    1")
+            && !rs_top.text.contains("impl Bar")
+            && !rs_top.text.contains("&self"),
+        "{}",
+        rs_top.text
+    );
+
+    let rs_method = read(
+        &ws,
+        json!({"slices":[{"path":"dup.rs","symbol":"Bar::foo"}]}),
+    );
+    assert!(
+        !rs_method.is_error
+            && rs_method.text.contains("8:    fn foo(&self) -> i32 {")
+            && rs_method.text.contains("9:        2")
+            && !rs_method.text.contains("1:fn foo"),
+        "{}",
+        rs_method.text
+    );
+
+    // TypeScript: same disambiguation for top-level function vs class method.
+    let ts_ambig = read(&ws, json!({"slices":[{"path":"dup.ts","symbol":"foo"}]}));
+    assert!(
+        ts_ambig.is_error
+            && ts_ambig.text.contains("or ::foo for top-level")
+            && ts_ambig.text.contains("L1-L3  function ::foo")
+            && ts_ambig.text.contains("L5-L7  method Bar::foo"),
+        "{}",
+        ts_ambig.text
+    );
+
+    let ts_top = read(&ws, json!({"slices":[{"path":"dup.ts","symbol":"::foo"}]}));
+    assert!(
+        !ts_top.is_error
+            && ts_top.text.contains("return 10;")
+            && !ts_top.text.contains("return 20;"),
+        "{}",
+        ts_top.text
+    );
+
+    let ts_method = read(
+        &ws,
+        json!({"slices":[{"path":"dup.ts","symbol":"Bar::foo"}]}),
+    );
+    assert!(
+        !ts_method.is_error
+            && ts_method.text.contains("return 20;")
+            && !ts_method.text.contains("return 10;"),
+        "{}",
+        ts_method.text
+    );
+}
+
+#[test]
+fn parallel_multi_file_reads_preserve_exact_input_order() {
+    let ws = TempWorkspace::new("read-parallel-order");
+    for i in 0..8 {
+        ws.write(
+            &format!("f{i}.rs"),
+            &format!("pub fn marker_{i}() -> usize {{\n    {i}\n}}\n"),
+        );
+    }
+
+    let order = [5usize, 1, 7, 0, 4, 2, 6, 3];
+    let mut slices = Vec::new();
+    for &idx in &order {
+        if idx == 4 {
+            slices.push(json!({"path": "missing_mid.rs", "startLine": 1}));
+        }
+        slices.push(json!({"path": format!("f{idx}.rs"), "symbol": format!("marker_{idx}")}));
+    }
+
+    let out = read(&ws, json!({"slices": slices}));
+    assert!(!out.is_error, "{}", out.text);
+
+    let mut expected_tokens = Vec::new();
+    for &idx in &order {
+        if idx == 4 {
+            expected_tokens.push("== missing_mid.rs ==\nERROR:".to_string());
+        }
+        expected_tokens.push(format!("1:pub fn marker_{idx}() -> usize {{"));
+    }
+
+    let mut prev_pos = None;
+    for token in &expected_tokens {
+        let pos = out
+            .text
+            .find(token.as_str())
+            .unwrap_or_else(|| panic!("missing {token:?} in:\n{}", out.text));
+        if let Some(prev) = prev_pos {
+            assert!(
+                prev < pos,
+                "out-of-order token {token:?} (prev={prev}, pos={pos}) in:\n{}",
+                out.text
+            );
+        }
+        prev_pos = Some(pos);
+    }
+}

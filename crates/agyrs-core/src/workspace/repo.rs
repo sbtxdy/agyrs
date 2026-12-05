@@ -7,7 +7,7 @@ use crate::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
     rel_posix_under, strip_windows_verbatim,
 };
-use notify::event::{CreateKind, RemoveKind};
+use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 pub const MAX_INDEXED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum number of files tracked in a single workspace snapshot.
 pub const MAX_INDEXED_FILES: usize = 100_000;
-/// If dirty paths exceed this threshold between syncs, switch to an incremental catalog diff.
+/// If dirty paths exceed this threshold between syncs, promote to a full catalog rescan (`full_rescan`).
 const DIRTY_PATH_PROMOTE_THRESHOLD: usize = 256;
 
 /// How a tracked file decoded under `RequestedEncoding::Auto`.
@@ -228,6 +228,9 @@ impl RepoState {
 pub(super) struct DirtyState {
     pub(super) full_rescan: bool,
     pub(super) dirty_paths: HashSet<PathBuf>,
+    /// Dirty paths from create/remove/rename or write-through events; a tracked directory in this
+    /// set promotes to `full_rescan` so same-name recreation/rename never leaves ghost files.
+    pub(super) structural_dirty_paths: HashSet<PathBuf>,
     pub(super) pending_unreadable: HashMap<PathBuf, (PathBuf, Instant, u8)>,
     pub(super) git_meta_dirty: bool,
     pub(super) worktree_event_dirty: bool,
@@ -497,6 +500,7 @@ impl RepoHandle {
                     let mut d = self.dirty.lock();
                     d.full_rescan = false;
                     d.dirty_paths.clear();
+                    d.structural_dirty_paths.clear();
                     let gm = d.git_meta_dirty;
                     let we = d.worktree_event_dirty;
                     d.git_meta_dirty = false;
@@ -515,17 +519,20 @@ impl RepoHandle {
                 }
                 want_content
             } else {
-                let (
-                    full_rescan,
-                    dirty_paths,
-                    git_meta_dirty,
-                    worktree_event_dirty,
-                    restart_watcher,
-                    due_unreadable_attempts,
-                ) = {
+                struct DrainedDirty {
+                    full_rescan: bool,
+                    dirty_paths: HashSet<PathBuf>,
+                    structural_dirty_paths: HashSet<PathBuf>,
+                    git_meta_dirty: bool,
+                    worktree_event_dirty: bool,
+                    restart_watcher: bool,
+                    due_unreadable_attempts: HashMap<PathBuf, u8>,
+                }
+                let drained = {
                     let mut d = self.dirty.lock();
                     let fr = d.full_rescan;
                     let mut dp = std::mem::take(&mut d.dirty_paths);
+                    let sp = std::mem::take(&mut d.structural_dirty_paths);
                     let gm = d.git_meta_dirty;
                     let we = d.worktree_event_dirty;
                     d.full_rescan = false;
@@ -552,54 +559,65 @@ impl RepoHandle {
                             }
                         }
                     }
-                    (
-                        fr,
-                        dp,
-                        gm,
-                        we,
-                        std::mem::take(&mut d.restart_watcher),
-                        due_attempts,
-                    )
+                    DrainedDirty {
+                        full_rescan: fr,
+                        dirty_paths: dp,
+                        structural_dirty_paths: sp,
+                        git_meta_dirty: gm,
+                        worktree_event_dirty: we,
+                        restart_watcher: std::mem::take(&mut d.restart_watcher),
+                        due_unreadable_attempts: due_attempts,
+                    }
                 };
 
-                if git_meta_dirty || worktree_event_dirty {
+                if drained.git_meta_dirty || drained.worktree_event_dirty {
                     let mut state = self.state.write();
-                    if git_meta_dirty {
+                    if drained.git_meta_dirty {
                         state.git_meta_generation += 1;
                     }
-                    if worktree_event_dirty {
+                    if drained.worktree_event_dirty {
                         state.worktree_event_generation += 1;
                     }
                 }
 
-                let watcher_restarted = !watcher_active && restart_watcher && self.start_watcher();
-                if !watcher_active && restart_watcher && !watcher_restarted {
+                let watcher_restarted =
+                    !watcher_active && drained.restart_watcher && self.start_watcher();
+                if !watcher_active && drained.restart_watcher && !watcher_restarted {
                     self.dirty.lock().restart_watcher = true;
                 }
                 let watcher_active = watcher_active || watcher_restarted;
                 if !watcher_active {
                     // A directory without a watcher uses a parallel diff walk on every access.
                     let load = want_content || content_loaded;
-                    self.full_catalog_sync_with_retries(false, load, &due_unreadable_attempts);
+                    self.full_catalog_sync_with_retries(
+                        false,
+                        load,
+                        &drained.due_unreadable_attempts,
+                    );
                     load
-                } else if full_rescan || watcher_restarted {
+                } else if drained.full_rescan || watcher_restarted {
                     let load = want_content || content_loaded;
-                    self.full_catalog_sync_with_retries(true, load, &due_unreadable_attempts);
+                    self.full_catalog_sync_with_retries(
+                        true,
+                        load,
+                        &drained.due_unreadable_attempts,
+                    );
                     load
                 } else {
                     let mut ran_full = false;
                     let mut updated_content = false;
-                    if !dirty_paths.is_empty() {
+                    if !drained.dirty_paths.is_empty() {
                         let need_full = self.apply_incremental_dirty_paths_with_retries(
-                            &dirty_paths,
-                            &due_unreadable_attempts,
+                            &drained.dirty_paths,
+                            &drained.structural_dirty_paths,
+                            &drained.due_unreadable_attempts,
                         );
                         if need_full {
                             let load = want_content || content_loaded;
                             self.full_catalog_sync_with_retries(
                                 true,
                                 load,
-                                &due_unreadable_attempts,
+                                &drained.due_unreadable_attempts,
                             );
                             ran_full = true;
                             updated_content = load;
@@ -674,13 +692,16 @@ impl RepoHandle {
             {
                 d.full_rescan = true;
                 d.dirty_paths.clear();
+                d.structural_dirty_paths.clear();
                 return;
             }
+            d.structural_dirty_paths.insert(norm.clone());
             d.dirty_paths.insert(norm);
         }
         if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
             d.full_rescan = true;
             d.dirty_paths.clear();
+            d.structural_dirty_paths.clear();
         }
     }
 
@@ -775,6 +796,11 @@ impl RepoHandle {
         self.apply_incremental_dirty_paths(dirty_paths)
     }
 
+    #[cfg(test)]
+    pub(super) fn deliver_notify_event_for_test(&self, event: Event) {
+        handle_notify_event(Ok(event), &self.root, &self.dirty);
+    }
+
     fn start_watcher(&self) -> bool {
         let dirty = Arc::clone(&self.dirty);
         let root_for_cb = self.root.clone();
@@ -816,6 +842,14 @@ pub(super) fn handle_notify_event(
     let is_structural = matches!(
         event.kind,
         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+    );
+    let is_lifecycle_or_rename = matches!(
+        event.kind,
+        EventKind::Any
+            | EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Name(_))
+            | EventKind::Other
     );
 
     let mut d = dirty.lock();
@@ -874,10 +908,14 @@ pub(super) fn handle_notify_event(
         }
 
         if !d.full_rescan {
+            if is_lifecycle_or_rename {
+                d.structural_dirty_paths.insert(path.clone());
+            }
             d.dirty_paths.insert(path);
             if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
                 d.full_rescan = true;
                 d.dirty_paths.clear();
+                d.structural_dirty_paths.clear();
             }
         }
     }

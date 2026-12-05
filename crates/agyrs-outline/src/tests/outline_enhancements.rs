@@ -356,7 +356,11 @@ module.exports = {
     assert!(
         cjs_obj
             .iter()
-            .any(|s| s.kind == "const" && s.name == "baz" && s.exported)
+            .any(|s| s.kind == "const" && s.name == "bar" && s.exported)
+    );
+    assert!(
+        !cjs_obj.iter().any(|s| s.name == "baz" && s.exported),
+        "aliased local `baz` in `bar: baz` must not be marked exported: {cjs_obj:?}"
     );
     assert!(
         cjs_obj

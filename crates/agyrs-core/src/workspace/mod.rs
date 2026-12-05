@@ -1568,4 +1568,274 @@ mod tests {
             usize::try_from(MAX_ENGINE_BYTES_U64).unwrap_or(usize::MAX)
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn dirty_refresh_marks_has_symlinks_when_tracked_entry_replaced_by_junction_or_symlink() {
+        use notify::event::ModifyKind;
+        use notify::{Event, EventKind};
+        use std::collections::HashSet;
+        use std::process::Command;
+
+        let root = make_local_test_dir("dirty-symlink");
+        let outside = make_local_test_dir("dirty-symlink-outside");
+        let canon_root = canonicalize_best_effort(&root);
+        let sub = canon_root.join("sub");
+        let keep = canon_root.join("keep.rs");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join("orig.rs"),
+            "pub fn orig_before_junction() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(&keep, "pub fn keep_regular() -> u32 { 2 }\n").unwrap();
+        let outside_secret = outside.join("secret.rs");
+        fs::write(
+            &outside_secret,
+            "pub fn outside_secret_sym() -> u32 { 9 }\n",
+        )
+        .unwrap();
+
+        let repo = RepoHandle::new(
+            canon_root.clone(),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        {
+            let st = repo.read_state();
+            assert!(!st.has_symlinks);
+            assert!(st.path_to_idx.contains_key("sub/orig.rs"));
+            assert!(st.dirs.iter().any(|d| d.rel_posix == "sub"));
+        }
+
+        // Replace tracked directory `sub` with an NTFS directory junction to `outside`.
+        fs::remove_dir_all(&sub).unwrap();
+        let mklink = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&sub)
+            .arg(&outside)
+            .output()
+            .expect("spawn mklink /J");
+        assert!(
+            mklink.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&mklink.stdout),
+            String::from_utf8_lossy(&mklink.stderr)
+        );
+
+        let dirty_set: HashSet<PathBuf> = HashSet::from([sub.clone()]);
+        assert!(
+            repo.apply_incremental_dirty_paths(&dirty_set),
+            "symlink_metadata must detect NTFS junction replacement and require full sync"
+        );
+
+        // Even a plain `Modify(Any)` event on `sub` must trigger full rescan & mark `has_symlinks`.
+        repo.deliver_notify_event_for_test(Event {
+            kind: EventKind::Modify(ModifyKind::Any),
+            paths: vec![sub.clone()],
+            attrs: Default::default(),
+        });
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            assert!(
+                st.has_symlinks,
+                "replacing tracked directory with NTFS junction must set has_symlinks"
+            );
+            assert!(!st.path_to_idx.contains_key("sub/orig.rs"));
+            assert!(!st.path_to_idx.contains_key("sub/secret.rs"));
+            assert!(!st.dirs.iter().any(|d| d.rel_posix == "sub"));
+            assert!(st.path_to_idx.contains_key("keep.rs"));
+        }
+
+        // Remove the junction cleanly before testing optional file-symlink replacement.
+        fs::remove_dir(&sub).unwrap();
+        repo.full_catalog_sync(true, true);
+        assert!(!repo.read_state().has_symlinks);
+
+        // Best-effort file symlink replacement when Developer Mode / SeCreateSymbolicLinkPrivilege is enabled.
+        fs::remove_file(&keep).unwrap();
+        if std::os::windows::fs::symlink_file(&outside_secret, &keep).is_ok() {
+            repo.deliver_notify_event_for_test(Event {
+                kind: EventKind::Modify(ModifyKind::Any),
+                paths: vec![keep.clone()],
+                attrs: Default::default(),
+            });
+            repo.sync_if_needed(true);
+            let st = repo.read_state();
+            assert!(
+                st.has_symlinks,
+                "replacing tracked file with symlink must set has_symlinks"
+            );
+            assert!(
+                !st.path_to_idx.contains_key("keep.rs"),
+                "symlinked file must not remain indexed as a regular file"
+            );
+            let _ = fs::remove_file(&keep);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn dirty_refresh_purges_ghost_files_on_same_name_directory_recreation_and_rename() {
+        use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+        use notify::{Event, EventKind};
+
+        let root = make_local_test_dir("dirty-dir-replace");
+        let staging_parent = make_local_test_dir("dirty-dir-staging");
+        let canon_root = canonicalize_best_effort(&root);
+        let gen_dir = canon_root.join("gen");
+        let keep = canon_root.join("keep.rs");
+        fs::create_dir_all(&gen_dir).unwrap();
+        fs::write(
+            gen_dir.join("ghost_v1.rs"),
+            "pub fn ghost_only_v1() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(&keep, "pub fn keep_stable() -> u32 { 2 }\n").unwrap();
+
+        let repo = RepoHandle::new(
+            canon_root.clone(),
+            8 * 1024 * 1024,
+            Arc::new(FileAstCache::new(1024 * 1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(true, true);
+        assert_eq!(repo.full_sync_count(), 1);
+        {
+            let st = repo.read_state();
+            assert!(st.path_to_idx.contains_key("gen/ghost_v1.rs"));
+            let tri = st.trigrams.as_ref().expect("trigrams present");
+            assert!(matches!(
+                tri.query_literal("ghost_only_v1", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // 1) Delete `gen/` and rapidly recreate `gen/` with different files; deliver only
+        //    directory-level `Remove(Any)` + `Create(Any)` (matching Windows ReadDirectoryChangesW).
+        fs::remove_dir_all(&gen_dir).unwrap();
+        fs::create_dir(&gen_dir).unwrap();
+        fs::write(
+            gen_dir.join("fresh_v2.rs"),
+            "pub fn fresh_only_v2() -> u32 { 2 }\n",
+        )
+        .unwrap();
+
+        repo.deliver_notify_event_for_test(Event {
+            kind: EventKind::Remove(RemoveKind::Any),
+            paths: vec![gen_dir.clone()],
+            attrs: Default::default(),
+        });
+        repo.deliver_notify_event_for_test(Event {
+            kind: EventKind::Create(CreateKind::Any),
+            paths: vec![gen_dir.clone()],
+            attrs: Default::default(),
+        });
+        repo.sync_if_needed(true);
+        assert_eq!(
+            repo.full_sync_count(),
+            2,
+            "same-name directory recreation must trigger full catalog sync"
+        );
+        {
+            let st = repo.read_state();
+            assert!(!st.path_to_idx.contains_key("gen/ghost_v1.rs"));
+            assert!(st.path_to_idx.contains_key("gen/fresh_v2.rs"));
+            let tri = st.trigrams.as_ref().expect("trigrams present");
+            assert_eq!(
+                tri.query_literal("ghost_only_v1", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("fresh_only_v2", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // 2) Directory rename/move overwrite (`mv gen bak && mv staging gen`) with only
+        //    `Modify(Name(_))` directory events must purge old descendants and index new ones.
+        let staging_dir = staging_parent.join("staging");
+        let bak_dir = staging_parent.join("bak");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(
+            staging_dir.join("moved_v3.rs"),
+            "pub fn moved_only_v3() -> u32 { 3 }\n",
+        )
+        .unwrap();
+        fs::rename(&gen_dir, &bak_dir).unwrap();
+        fs::rename(&staging_dir, &gen_dir).unwrap();
+
+        repo.deliver_notify_event_for_test(Event {
+            kind: EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            paths: vec![gen_dir.clone()],
+            attrs: Default::default(),
+        });
+        repo.deliver_notify_event_for_test(Event {
+            kind: EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            paths: vec![gen_dir.clone()],
+            attrs: Default::default(),
+        });
+        repo.sync_if_needed(true);
+        assert_eq!(
+            repo.full_sync_count(),
+            3,
+            "directory rename overwrite must trigger full catalog sync"
+        );
+        {
+            let st = repo.read_state();
+            assert!(!st.path_to_idx.contains_key("gen/fresh_v2.rs"));
+            assert!(st.path_to_idx.contains_key("gen/moved_v3.rs"));
+            let tri = st.trigrams.as_ref().expect("trigrams present");
+            assert_eq!(
+                tri.query_literal("fresh_only_v2", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("moved_only_v3", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // 3) Plain parent-dir `Modify(Any)` paired with atomic file rename inside `gen/` must stay
+        //    incremental without triggering a full catalog rescan.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let moved_file = gen_dir.join("moved_v3.rs");
+        fs::write(&moved_file, "pub fn edited_in_place_v4() -> u32 { 4 }\n").unwrap();
+        repo.deliver_notify_event_for_test(Event {
+            kind: EventKind::Modify(ModifyKind::Any),
+            paths: vec![gen_dir.clone()],
+            attrs: Default::default(),
+        });
+        repo.deliver_notify_event_for_test(Event {
+            kind: EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            paths: vec![moved_file],
+            attrs: Default::default(),
+        });
+        repo.sync_if_needed(true);
+        assert_eq!(
+            repo.full_sync_count(),
+            3,
+            "atomic rename of regular file with parent dir Modify(Any) must remain incremental"
+        );
+        {
+            let st = repo.read_state();
+            let idx = st.path_to_idx["gen/moved_v3.rs"];
+            assert!(
+                st.files[idx]
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("edited_in_place_v4"))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&staging_parent);
+    }
 }

@@ -1,7 +1,8 @@
 //! Target file discovery, shared walk setup, and single-file preflight for `text` / `regex` searches.
 
 use super::glob_filter::{
-    ParsedGlobFilter, build_glob_path_mismatch_hint, resolve_unignored_dirs, should_skip_lockfile,
+    ParsedGlobFilter, build_bare_dir_glob_hint, build_glob_path_mismatch_hint,
+    resolve_unignored_dirs, should_skip_lockfile,
 };
 use super::matcher::FileTypeMatcher;
 use super::walk::{WalkOptions, walk_files};
@@ -238,18 +239,31 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
         target_files.sort_by(|a, b| a.rel.cmp(&b.rel));
     }
 
-    let empty_hint = if target_files.is_empty()
-        && !walked.truncated
-        && !walked.timed_out
-        && !walked.dirs_truncated
-    {
-        build_glob_path_mismatch_hint(
-            p.base_cwd,
-            p.search_root,
-            rel_prefix.as_deref(),
-            p.query.glob.as_deref(),
-            p.glob_filter,
-        )
+    let empty_hint = if !walked.truncated && !walked.timed_out && !walked.dirs_truncated {
+        if target_files.is_empty() {
+            build_glob_path_mismatch_hint(
+                p.base_cwd,
+                p.search_root,
+                rel_prefix.as_deref(),
+                p.query.glob.as_deref(),
+                p.glob_filter,
+            )
+            .or_else(|| {
+                build_bare_dir_glob_hint(
+                    p.base_cwd,
+                    p.search_root,
+                    rel_prefix.as_deref(),
+                    p.glob_filter,
+                )
+            })
+        } else {
+            build_bare_dir_glob_hint(
+                p.base_cwd,
+                p.search_root,
+                rel_prefix.as_deref(),
+                p.glob_filter,
+            )
+        }
     } else {
         None
     };
