@@ -515,8 +515,96 @@ function checkDocsAndManifests(members) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Relative markdown link integrity
+// 2. Relative markdown link integrity, HTML media/logo & spec test anchors
 // ---------------------------------------------------------------------------
+function checkRelativeAssetPath(fromDir, rawUrl, rule, sourceLabel) {
+  const clean = rawUrl.split("#")[0].split("?")[0].trim();
+  if (!clean || /^(https?:|mailto:|data:)/i.test(clean)) return;
+  const target = path.resolve(fromDir, clean);
+  if (!fs.existsSync(target)) {
+    addError(
+      rule,
+      `${sourceLabel} -> (${rawUrl})`,
+      `Update or remove the broken relative reference in ${sourceLabel}.`
+    );
+  }
+}
+
+function checkNonGoalsTestAnchors() {
+  const nonGoalsPath = path.join(ROOT, "specs", "NON_GOALS.md");
+  if (!fs.existsSync(nonGoalsPath)) return;
+
+  const lines = splitFileLines(readUtf8(nonGoalsPath));
+  const headingIdx = lines.findIndex((line) => /^###\s+回归测试锚点/.test(line.trim()));
+  if (headingIdx === -1) {
+    addError(
+      "NON_GOALS_ANCHOR_SECTION",
+      "specs/NON_GOALS.md is missing the `### 回归测试锚点` table section",
+      "Keep the regression test anchor table in specs/NON_GOALS.md or update scripts/check-hygiene.mjs."
+    );
+    return;
+  }
+
+  const anchors = [];
+  for (let i = headingIdx + 1; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (/^#{1,3}\s+/.test(trimmed)) break;
+    if (!trimmed.startsWith("|")) continue;
+    const cols = trimmed
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+    if (cols.length < 2) continue;
+    if (/^:?-{3,}:?$/.test(cols[0]) || cols[0] === "编号") continue;
+    for (let colIdx = 1; colIdx < cols.length; colIdx += 1) {
+      for (const m of cols[colIdx].matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
+        anchors.push({ name: m[1], lineNo: i + 1 });
+      }
+    }
+  }
+
+  if (anchors.length === 0) {
+    addError(
+      "NON_GOALS_ANCHOR_PARSE",
+      "specs/NON_GOALS.md regression test anchor table yielded 0 function names",
+      "Keep backticked Rust test function names in the regression anchor table in specs/NON_GOALS.md."
+    );
+    return;
+  }
+
+  const remaining = new Set(anchors.map((a) => a.name));
+  const rsFiles = walkFiles(path.join(ROOT, "crates"), (_, name) => name.endsWith(".rs"));
+  for (const rsFile of rsFiles) {
+    if (remaining.size === 0) break;
+    const raw = readUtf8(rsFile);
+    let maybeHit = false;
+    for (const fnName of remaining) {
+      if (raw.includes(fnName)) {
+        maybeHit = true;
+        break;
+      }
+    }
+    if (!maybeHit) continue;
+    const stripped = stripRustCommentsAndStrings(raw);
+    for (const m of stripped.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()/g)) {
+      if (remaining.has(m[1])) {
+        remaining.delete(m[1]);
+      }
+    }
+  }
+
+  for (const { name, lineNo } of anchors) {
+    if (remaining.has(name)) {
+      addError(
+        "NON_GOALS_TEST_ANCHOR_MISSING",
+        `specs/NON_GOALS.md:${lineNo}: regression test anchor \`${name}\` not found as \`fn ${name}\` under crates/`,
+        `Restore \`fn ${name}\` in crates/ or update the renamed test in specs/NON_GOALS.md.`
+      );
+    }
+  }
+}
+
 function checkMarkdownLinksAndSpecs() {
   const mdFiles = [
     path.join(ROOT, "AGENTS.md"),
@@ -535,19 +623,48 @@ function checkMarkdownLinksAndSpecs() {
     if (!fs.existsSync(md)) continue;
     const text = readUtf8(md);
     const rel = toPosix(md);
+    const mdDir = path.dirname(md);
+
     for (const m of text.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
-      const href = m[1].split("#")[0].trim();
-      if (!href || /^(https?:|mailto:)/i.test(href)) continue;
-      const target = path.resolve(path.dirname(md), href);
-      if (!fs.existsSync(target)) {
+      checkRelativeAssetPath(mdDir, m[1], "BROKEN_LINK", rel);
+    }
+    for (const m of text.matchAll(/<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      checkRelativeAssetPath(mdDir, m[1] ?? m[2] ?? "", "BROKEN_MEDIA_LINK", rel);
+    }
+    for (const m of text.matchAll(/<source\b[^>]*\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      const srcset = m[1] ?? m[2] ?? "";
+      for (const candidate of srcset.split(",")) {
+        const url = candidate.trim().split(/\s+/)[0];
+        if (url) {
+          checkRelativeAssetPath(mdDir, url, "BROKEN_MEDIA_LINK", rel);
+        }
+      }
+    }
+  }
+
+  const pluginJsonPath = path.join(ROOT, "plugin", "plugin.json");
+  if (fs.existsSync(pluginJsonPath)) {
+    const pluginJson = JSON.parse(readUtf8(pluginJsonPath));
+    const logo = typeof pluginJson.logo === "string" ? pluginJson.logo.trim() : "";
+    if (!logo) {
+      addError(
+        "BROKEN_PLUGIN_LOGO",
+        "plugin/plugin.json is missing a non-empty `logo` path",
+        'Set "logo" in plugin/plugin.json to a valid relative asset path (e.g. "assets/logo.svg").'
+      );
+    } else if (!/^(https?:|data:)/i.test(logo)) {
+      const logoTarget = path.resolve(path.dirname(pluginJsonPath), logo);
+      if (!fs.existsSync(logoTarget) || !fs.statSync(logoTarget).isFile()) {
         addError(
-          "BROKEN_LINK",
-          `${rel} -> (${href})`,
-          `Update or remove the broken relative link in ${rel}.`
+          "BROKEN_PLUGIN_LOGO",
+          `plugin/plugin.json logo -> (${logo})`,
+          `Ensure ${toPosix(logoTarget)} exists or update "logo" in plugin/plugin.json.`
         );
       }
     }
   }
+
+  checkNonGoalsTestAnchors();
 }
 
 // ---------------------------------------------------------------------------
@@ -951,9 +1068,177 @@ function checkCrossPlatformScripts() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Reachable failure-hint exits, default tool-profile lockstep & build provenance
+// 5. Reachable failure-hint exits, Rust SSOT lockstep & build provenance
 // ---------------------------------------------------------------------------
-function checkReachableExitsAndProvenance() {
+function parseRustConstInt(src, name, fileRel) {
+  const re = new RegExp(`\\bpub\\s+const\\s+${name}\\s*:\\s*[a-z0-9_]+\\s*=\\s*([^;]+);`);
+  const m = src.match(re);
+  if (!m) {
+    addError(
+      "SSOT_CONST_PARSE",
+      `Could not parse \`pub const ${name}\` from ${fileRel}`,
+      `Keep \`pub const ${name}: ... = ...;\` in ${fileRel} or update scripts/check-hygiene.mjs.`
+    );
+    return null;
+  }
+  const expr = m[1].trim();
+  const parts = expr.split("*").map((s) => s.trim().replace(/_/g, ""));
+  if (parts.length === 0 || parts.some((p) => !/^\d+$/.test(p))) {
+    addError(
+      "SSOT_CONST_PARSE",
+      `Unsupported integer expression for \`${name}\` in ${fileRel}: ${expr}`,
+      `Use a plain integer literal or product expression in ${fileRel} or update parser in scripts/check-hygiene.mjs.`
+    );
+    return null;
+  }
+  return parts.reduce((acc, p) => acc * Number(p), 1);
+}
+
+function parsePsStringArray(src, varName, fileRel) {
+  const re = new RegExp(`\\$${varName}\\s*=\\s*@\\(([\\s\\S]*?)\\)`);
+  const m = src.match(re);
+  if (!m) {
+    addError(
+      "SYNC_CONST_PARSE",
+      `Could not parse \`$${varName} = @(...)\` from ${fileRel}`,
+      `Keep \`$${varName} = @(...)\` in ${fileRel} or update scripts/check-hygiene.mjs.`
+    );
+    return null;
+  }
+  return [...m[1].matchAll(/"([a-z0-9_]+)"/g)].map((x) => x[1]);
+}
+
+function diffSets(actualIterable, expectedIterable) {
+  const actual = new Set(actualIterable);
+  const expected = new Set(expectedIterable);
+  const missing = [...expected].filter((x) => !actual.has(x)).sort();
+  const extra = [...actual].filter((x) => !expected.has(x)).sort();
+  return { ok: missing.length === 0 && extra.length === 0, missing, extra };
+}
+
+function assertExactStringSet(rule, location, actualIterable, expectedIterable, fix) {
+  const diff = diffSets(actualIterable, expectedIterable);
+  if (!diff.ok) {
+    const details = [];
+    if (diff.missing.length > 0) details.push(`missing=[${diff.missing.join(", ")}]`);
+    if (diff.extra.length > 0) details.push(`extra=[${diff.extra.join(", ")}]`);
+    addError(rule, `${location} (${details.join("; ")})`, fix);
+  }
+}
+
+function loadRustSsot() {
+  const coreLimitsRel = "crates/agyrs-core/src/limits.rs";
+  const shellLimitsRel = "crates/agyrs-shell/src/shared/limits.rs";
+  const checkpointStorageRel = "crates/agyrs-edits/src/journal/storage.rs";
+  const codeToolsRel = "crates/agyrs-mcp/src/tools.rs";
+  const shellToolsRel = "crates/agyrs-shell/src/shared/tools.rs";
+  const appRegistryRel = "crates/agyrs-app/src/registry.rs";
+
+  const coreLimitsSrc = readUtf8(path.join(ROOT, ...coreLimitsRel.split("/")));
+  const shellLimitsSrc = readUtf8(path.join(ROOT, ...shellLimitsRel.split("/")));
+  const checkpointStorageSrc = readUtf8(path.join(ROOT, ...checkpointStorageRel.split("/")));
+  const codeToolsSrc = readUtf8(path.join(ROOT, ...codeToolsRel.split("/")));
+  const shellToolsSrc = readUtf8(path.join(ROOT, ...shellToolsRel.split("/")));
+  const appRegistrySrc = readUtf8(path.join(ROOT, ...appRegistryRel.split("/")));
+
+  const defaultInlineMaxBytes = parseRustConstInt(coreLimitsSrc, "DEFAULT_INLINE_MAX_BYTES", coreLimitsRel);
+  const defaultVerifyMaxChars = parseRustConstInt(coreLimitsSrc, "DEFAULT_VERIFY_MAX_CHARS", coreLimitsRel);
+  const maxSnapshotBytes = parseRustConstInt(coreLimitsSrc, "MAX_SNAPSHOT_BYTES", coreLimitsRel);
+
+  const defaultPluginPreviewBytes = parseRustConstInt(
+    shellLimitsSrc,
+    "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
+    shellLimitsRel
+  );
+  const maxCompactScreenBytes = parseRustConstInt(shellLimitsSrc, "MAX_COMPACT_SCREEN_BYTES", shellLimitsRel);
+  const foregroundMs = parseRustConstInt(shellLimitsSrc, "FOREGROUND_MS", shellLimitsRel);
+  const maxJobWaitMs = parseRustConstInt(shellLimitsSrc, "MAX_JOB_WAIT_MS", shellLimitsRel);
+  const maxBatchCommands = parseRustConstInt(shellLimitsSrc, "MAX_BATCH_COMMANDS", shellLimitsRel);
+  const maxConcurrency = parseRustConstInt(shellLimitsSrc, "MAX_CONCURRENCY", shellLimitsRel);
+  const maxBackgroundJobs = parseRustConstInt(shellLimitsSrc, "MAX_BACKGROUND_JOBS", shellLimitsRel);
+
+  const defaultCheckpointMaxBytes = parseRustConstInt(
+    checkpointStorageSrc,
+    "DEFAULT_CHECKPOINT_MAX_BYTES",
+    checkpointStorageRel
+  );
+  const defaultCheckpointMaxMiB =
+    defaultCheckpointMaxBytes !== null ? Math.floor(defaultCheckpointMaxBytes / (1024 * 1024)) : null;
+
+  if (
+    defaultInlineMaxBytes !== null &&
+    maxCompactScreenBytes !== null &&
+    defaultInlineMaxBytes !== maxCompactScreenBytes
+  ) {
+    addError(
+      "SSOT_LIMIT_MISMATCH",
+      `${coreLimitsRel} DEFAULT_INLINE_MAX_BYTES (${defaultInlineMaxBytes}) != ${shellLimitsRel} MAX_COMPACT_SCREEN_BYTES (${maxCompactScreenBytes})`,
+      "Keep code and shell inline screen caps synchronized."
+    );
+  }
+
+  const codeSpecsMatch = codeToolsSrc.match(/pub\s+const\s+TOOL_SPECS:\s*&\[ToolSpec\]\s*=\s*&\[([\s\S]*?)\];/);
+  const codeTools = codeSpecsMatch
+    ? [...codeSpecsMatch[1].matchAll(/\bname:\s*"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  if (codeTools.length === 0) {
+    addError(
+      "SSOT_TOOLS_PARSE",
+      `Could not parse TOOL_SPECS tool names from ${codeToolsRel}`,
+      `Keep pub const TOOL_SPECS in ${codeToolsRel} or update scripts/check-hygiene.mjs.`
+    );
+  }
+
+  const shellNamesMatch = shellToolsSrc.match(
+    /pub\s+const\s+TOOL_NAMES:\s*\[&str;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/
+  );
+  const shellTools = shellNamesMatch
+    ? [...shellNamesMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  if (shellTools.length === 0) {
+    addError(
+      "SSOT_TOOLS_PARSE",
+      `Could not parse TOOL_NAMES from ${shellToolsRel}`,
+      `Keep pub const TOOL_NAMES in ${shellToolsRel} or update scripts/check-hygiene.mjs.`
+    );
+  }
+
+  const codeEagerMatch = appRegistrySrc.match(/let\s+code\s*=\s*TOOL_SPECS[\s\S]*?default_eager:\s*([\s\S]*?)\n\s*\}\);/);
+  const codeEager = codeEagerMatch
+    ? [...codeEagerMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  const shellEagerMatch = appRegistrySrc.match(/let\s+shell\s*=\s*TOOL_NAMES[\s\S]*?default_eager:\s*([\s\S]*?)\n\s*\}\);/);
+  const shellEager = shellEagerMatch
+    ? [...shellEagerMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  if (codeEager.length === 0 || shellEager.length === 0) {
+    addError(
+      "SSOT_EAGER_PARSE",
+      `Could not parse default_eager code/shell tool sets from ${appRegistryRel}`,
+      `Keep default_eager declarations in ${appRegistryRel} or update scripts/check-hygiene.mjs.`
+    );
+  }
+
+  return {
+    defaultInlineMaxBytes,
+    defaultVerifyMaxChars,
+    maxSnapshotBytes,
+    defaultPluginPreviewBytes,
+    maxCompactScreenBytes,
+    foregroundMs,
+    maxJobWaitMs,
+    maxBatchCommands,
+    maxConcurrency,
+    maxBackgroundJobs,
+    defaultCheckpointMaxMiB,
+    codeTools,
+    shellTools,
+    codeEager,
+    shellEager,
+  };
+}
+
+function checkReachableExitsAndProvenance(ssot) {
   // 5a. Both binary crates must embed compile-time build provenance via build.rs.
   const requiredBuildEnvs = [
     "AGYRS_BUILD_GIT_SHA",
@@ -1006,12 +1291,182 @@ function checkReachableExitsAndProvenance() {
     }
   }
 
-  // 5c. sync-plugin.ps1 default -ShellTools/-ShellEagerTools must stay aligned with plugin/rules/AGENTS.windows.md.
+  // 5c. Rule templates (AGENTS.windows.md, AGENTS.windows-code.md, AGENTS.unix.md) must list
+  //     every code/shell tool from Rust SSOT with exact eager/lazy partitioning and CLI diag routes.
   const syncPs1Path = path.join(ROOT, "scripts", "sync-plugin.ps1");
   const winRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.windows.md");
-  if (fs.existsSync(syncPs1Path) && fs.existsSync(winRulePath)) {
-    const syncRaw = readUtf8(syncPs1Path);
+  const winCodeRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.windows-code.md");
+  const unixRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.unix.md");
+
+  const expectedUnifiedTools = [...ssot.codeTools, ...ssot.shellTools];
+  const expectedUnifiedEager = [...ssot.codeEager, ...ssot.shellEager];
+  const expectedUnifiedLazy = expectedUnifiedTools.filter((t) => !expectedUnifiedEager.includes(t));
+  const expectedCodeLazy = ssot.codeTools.filter((t) => !ssot.codeEager.includes(t));
+
+  if (fs.existsSync(winRulePath)) {
     const ruleRaw = readUtf8(winRulePath);
+    const mcpIntroLine = splitFileLines(ruleRaw).find((l) => l.includes("single `agyrs` MCP")) ?? "";
+    const eagerClause = mcpIntroLine.match(/Eager tools are ([^.]+)\./)?.[1] ?? "";
+    const lazyClause = mcpIntroLine.match(/Lazy tools are ([^.]+)\./)?.[1] ?? "";
+    const ruleEager = [...eagerClause.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]);
+    const ruleLazy = [...lazyClause.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]);
+
+    assertExactStringSet(
+      "RULE_EAGER_DRIFT",
+      "plugin/rules/AGENTS.windows.md eager tools disagree with Rust SSOT",
+      ruleEager,
+      expectedUnifiedEager,
+      "Keep the `Eager tools are ...` list in plugin/rules/AGENTS.windows.md aligned with crates/agyrs-app/src/registry.rs."
+    );
+    assertExactStringSet(
+      "RULE_TOOL_DRIFT",
+      "plugin/rules/AGENTS.windows.md lazy tools disagree with Rust SSOT",
+      ruleLazy,
+      expectedUnifiedLazy,
+      "Keep the `Lazy tools are ...` list in plugin/rules/AGENTS.windows.md aligned with TOOL_SPECS and TOOL_NAMES."
+    );
+
+    const shellToolSet = new Set(ssot.shellTools);
+    for (const [diagMcp, diagCli] of [
+      ["doctor", "doctor"],
+      ["wsl_doctor", "wsl-doctor"],
+      ["port_listeners", "port-listeners"],
+      ["file_locks", "file-locks"],
+    ]) {
+      if (!shellToolSet.has(diagMcp)) {
+        if (mcpIntroLine.includes(`\`${diagMcp}\``)) {
+          addError(
+            "UNREACHABLE_RULE_TOOL",
+            `plugin/rules/AGENTS.windows.md advertises hidden default MCP tool \`${diagMcp}\``,
+            `Route \`${diagMcp}\` to CLI \`agyrs ${diagCli} --json\` unless enabled in default shell tools.`
+          );
+        }
+        if (!ruleRaw.includes(diagCli)) {
+          addError(
+            "MISSING_CLI_DIAG_ROUTE",
+            `plugin/rules/AGENTS.windows.md omits CLI diagnostic subcommand \`${diagCli}\``,
+            `Document CLI \`agyrs ${diagCli} --json\` in plugin/rules/AGENTS.windows.md.`
+          );
+        }
+      }
+    }
+  }
+
+  for (const codeRulePath of [winCodeRulePath, unixRulePath]) {
+    if (!fs.existsSync(codeRulePath)) continue;
+    const rel = toPosix(codeRulePath);
+    const introLine =
+      splitFileLines(readUtf8(codeRulePath)).find((l) => l.includes("eager:") && l.includes("lazy:")) ?? "";
+    const m = introLine.match(/eager:\s*([^;)]+);\s*lazy:\s*([^)]+)/);
+    if (!m) {
+      addError(
+        "RULE_TOOL_PARSE",
+        `${rel} missing "(eager: ...; lazy: ...)" code tool inventory line`,
+        `Keep the eager/lazy code tool inventory in ${rel} aligned with crates/agyrs-mcp/src/tools.rs.`
+      );
+      continue;
+    }
+    const ruleEager = [...m[1].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
+    const ruleLazy = [...m[2].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
+    assertExactStringSet(
+      "RULE_EAGER_DRIFT",
+      `${rel} eager code tools disagree with Rust SSOT`,
+      ruleEager,
+      ssot.codeEager,
+      `Keep eager tools in ${rel} aligned with crates/agyrs-app/src/registry.rs.`
+    );
+    assertExactStringSet(
+      "RULE_TOOL_DRIFT",
+      `${rel} lazy code tools disagree with Rust SSOT`,
+      ruleLazy,
+      expectedCodeLazy,
+      `Keep all code tools from crates/agyrs-mcp/src/tools.rs listed across eager/lazy in ${rel}.`
+    );
+  }
+
+  // 5d. Plugin MCP templates & installer scripts must match Rust SSOT limits and tool catalogs.
+  const winTplPath = path.join(ROOT, "plugin", "mcp_config.template.json");
+  if (fs.existsSync(winTplPath)) {
+    const tpl = JSON.parse(readUtf8(winTplPath));
+    const agyrsSrv = tpl?.mcpServers?.agyrs ?? {};
+    const env = agyrsSrv.env ?? {};
+    if (ssot.defaultInlineMaxBytes !== null && env.AGYRS_MAX_INLINE_BYTES !== String(ssot.defaultInlineMaxBytes)) {
+      addError(
+        "TEMPLATE_LIMIT_DRIFT",
+        `plugin/mcp_config.template.json AGYRS_MAX_INLINE_BYTES=${JSON.stringify(env.AGYRS_MAX_INLINE_BYTES)} (SSOT ${ssot.defaultInlineMaxBytes})`,
+        `Set AGYRS_MAX_INLINE_BYTES to "${ssot.defaultInlineMaxBytes}" in plugin/mcp_config.template.json.`
+      );
+    }
+    if (
+      ssot.defaultPluginPreviewBytes !== null &&
+      env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES !== String(ssot.defaultPluginPreviewBytes)
+    ) {
+      addError(
+        "TEMPLATE_LIMIT_DRIFT",
+        `plugin/mcp_config.template.json AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=${JSON.stringify(env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES)} (SSOT ${ssot.defaultPluginPreviewBytes})`,
+        `Set AGYRS_SHELL_DEFAULT_PREVIEW_BYTES to "${ssot.defaultPluginPreviewBytes}" in plugin/mcp_config.template.json.`
+      );
+    }
+    const tplTools = Object.keys(agyrsSrv.tools ?? {});
+    const unifiedSet = new Set(expectedUnifiedTools);
+    for (const name of tplTools) {
+      if (!unifiedSet.has(name)) {
+        addError(
+          "TEMPLATE_UNKNOWN_TOOL",
+          `plugin/mcp_config.template.json lists unknown tool \`${name}\` in tools`,
+          "Keep plugin/mcp_config.template.json tools keys within Rust TOOL_SPECS + TOOL_NAMES."
+        );
+      }
+    }
+    const tplEager = Object.entries(agyrsSrv.tools ?? {})
+      .filter(([, cfg]) => cfg?.eager === true)
+      .map(([name]) => name);
+    assertExactStringSet(
+      "TEMPLATE_EAGER_DRIFT",
+      "plugin/mcp_config.template.json eager tools disagree with Rust SSOT",
+      tplEager,
+      expectedUnifiedEager,
+      "Align plugin/mcp_config.template.json tools.*.eager with crates/agyrs-app/src/registry.rs."
+    );
+  }
+
+  const unixTplPath = path.join(ROOT, "plugin", "mcp_config.unix.template.json");
+  if (fs.existsSync(unixTplPath)) {
+    const tpl = JSON.parse(readUtf8(unixTplPath));
+    const codeSrv = tpl?.mcpServers?.code ?? {};
+    const env = codeSrv.env ?? {};
+    if (ssot.defaultInlineMaxBytes !== null && env.AGYRS_MAX_INLINE_BYTES !== String(ssot.defaultInlineMaxBytes)) {
+      addError(
+        "TEMPLATE_LIMIT_DRIFT",
+        `plugin/mcp_config.unix.template.json AGYRS_MAX_INLINE_BYTES=${JSON.stringify(env.AGYRS_MAX_INLINE_BYTES)} (SSOT ${ssot.defaultInlineMaxBytes})`,
+        `Set AGYRS_MAX_INLINE_BYTES to "${ssot.defaultInlineMaxBytes}" in plugin/mcp_config.unix.template.json.`
+      );
+    }
+    const tplTools = Object.keys(codeSrv.tools ?? {});
+    const codeSet = new Set(ssot.codeTools);
+    for (const name of tplTools) {
+      if (!codeSet.has(name)) {
+        addError(
+          "TEMPLATE_UNKNOWN_TOOL",
+          `plugin/mcp_config.unix.template.json lists unknown tool \`${name}\` in tools`,
+          "Keep plugin/mcp_config.unix.template.json tools keys within Rust TOOL_SPECS."
+        );
+      }
+    }
+    const tplEager = Object.entries(codeSrv.tools ?? {})
+      .filter(([, cfg]) => cfg?.eager === true)
+      .map(([name]) => name);
+    assertExactStringSet(
+      "TEMPLATE_EAGER_DRIFT",
+      "plugin/mcp_config.unix.template.json eager tools disagree with Rust SSOT",
+      tplEager,
+      ssot.codeEager,
+      "Align plugin/mcp_config.unix.template.json tools.*.eager with crates/agyrs-app/src/registry.rs."
+    );
+  }
+
+  if (fs.existsSync(syncPs1Path)) {
+    const syncRaw = readUtf8(syncPs1Path);
     const toolsMatch = syncRaw.match(/\[string\]\$ShellTools\s*=\s*"([^"]+)"/);
     const eagerMatch = syncRaw.match(/\[string\]\$ShellEagerTools\s*=\s*"([^"]+)"/);
     if (!toolsMatch || !eagerMatch) {
@@ -1021,61 +1476,134 @@ function checkReachableExitsAndProvenance() {
         "Keep default [string]$ShellTools and [string]$ShellEagerTools literals in scripts/sync-plugin.ps1."
       );
     } else {
-      const defaultTools = new Set(
-        toolsMatch[1]
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
+      const psShellTools = toolsMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+      const psShellEager = eagerMatch[1]
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s && s.toLowerCase() !== "none");
+      assertExactStringSet(
+        "SYNC_TOOL_DRIFT",
+        "scripts/sync-plugin.ps1 default $ShellTools disagrees with Rust SSOT",
+        psShellTools,
+        ssot.shellTools,
+        "Align [string]$ShellTools in scripts/sync-plugin.ps1 with crates/agyrs-shell/src/shared/tools.rs TOOL_NAMES."
       );
-      const defaultEager = new Set(
-        eagerMatch[1]
-          .split(",")
-          .map((s) => s.trim())
-          .filter((s) => s && s.toLowerCase() !== "none")
+      assertExactStringSet(
+        "SYNC_EAGER_DRIFT",
+        "scripts/sync-plugin.ps1 default $ShellEagerTools disagrees with Rust SSOT",
+        psShellEager,
+        ssot.shellEager,
+        "Align [string]$ShellEagerTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs."
       );
-      const mcpIntroLine = splitFileLines(ruleRaw).find((l) => l.includes("single `agyrs` MCP")) ?? "";
-      const eagerClause = mcpIntroLine.match(/Eager tools are ([^.]+)\./)?.[1] ?? "";
-      const ruleEager = new Set([...eagerClause.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]));
-      for (const tool of defaultTools) {
-        if (!mcpIntroLine.includes(`\`${tool}\``)) {
-          addError(
-            "RULE_TOOL_DRIFT",
-            `plugin/rules/AGENTS.windows.md does not list default MCP shell tool \`${tool}\``,
-            "Keep plugin/rules/AGENTS.windows.md synchronized with scripts/sync-plugin.ps1 default -ShellTools."
-          );
-        }
+    }
+
+    const psDefaultCode = parsePsStringArray(syncRaw, "DefaultCodeTools", "scripts/sync-plugin.ps1");
+    if (psDefaultCode) {
+      assertExactStringSet(
+        "SYNC_TOOL_DRIFT",
+        "scripts/sync-plugin.ps1 $DefaultCodeTools disagrees with Rust SSOT",
+        psDefaultCode,
+        ssot.codeTools,
+        "Align $DefaultCodeTools in scripts/sync-plugin.ps1 with crates/agyrs-mcp/src/tools.rs TOOL_SPECS."
+      );
+    }
+    const psDefaultCodeEager = parsePsStringArray(syncRaw, "DefaultCodeEagerTools", "scripts/sync-plugin.ps1");
+    if (psDefaultCodeEager) {
+      assertExactStringSet(
+        "SYNC_EAGER_DRIFT",
+        "scripts/sync-plugin.ps1 $DefaultCodeEagerTools disagrees with Rust SSOT",
+        psDefaultCodeEager,
+        ssot.codeEager,
+        "Align $DefaultCodeEagerTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs."
+      );
+    }
+    const psDefaultShellEager = parsePsStringArray(syncRaw, "DefaultShellEagerTools", "scripts/sync-plugin.ps1");
+    if (psDefaultShellEager) {
+      assertExactStringSet(
+        "SYNC_EAGER_DRIFT",
+        "scripts/sync-plugin.ps1 $DefaultShellEagerTools disagrees with Rust SSOT",
+        psDefaultShellEager,
+        ssot.shellEager,
+        "Align $DefaultShellEagerTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs."
+      );
+    }
+    const psValidShell = parsePsStringArray(syncRaw, "ValidShellTools", "scripts/sync-plugin.ps1");
+    if (psValidShell) {
+      assertExactStringSet(
+        "SYNC_TOOL_DRIFT",
+        "scripts/sync-plugin.ps1 $ValidShellTools disagrees with Rust SSOT",
+        psValidShell,
+        ssot.shellTools,
+        "Align $ValidShellTools in scripts/sync-plugin.ps1 with crates/agyrs-shell/src/shared/tools.rs TOOL_NAMES."
+      );
+    }
+
+    if (ssot.defaultPluginPreviewBytes !== null) {
+      const expectedPreview = String(ssot.defaultPluginPreviewBytes);
+      const previewAssign = syncRaw.match(/\$envMap\["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"\]\s*=\s*"(\d+)"/);
+      if (!previewAssign || previewAssign[1] !== expectedPreview) {
+        addError(
+          "SYNC_LIMIT_DRIFT",
+          `scripts/sync-plugin.ps1 AGYRS_SHELL_DEFAULT_PREVIEW_BYTES assignment=${previewAssign?.[1] ?? "missing"} (SSOT ${expectedPreview})`,
+          `Set $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "${expectedPreview}" in scripts/sync-plugin.ps1.`
+        );
       }
-      for (const tool of defaultEager) {
-        if (!ruleEager.has(tool)) {
-          addError(
-            "RULE_EAGER_DRIFT",
-            `plugin/rules/AGENTS.windows.md does not mark default eager shell tool \`${tool}\` as eager`,
-            "Keep the eager tool list in plugin/rules/AGENTS.windows.md aligned with scripts/sync-plugin.ps1 -ShellEagerTools."
-          );
-        }
-      }
-      for (const [diagMcp, diagCli] of [
-        ["doctor", "doctor"],
-        ["wsl_doctor", "wsl-doctor"],
-        ["port_listeners", "port-listeners"],
-        ["file_locks", "file-locks"],
+      for (const [label, re] of [
+        ["missing-preview hint", /missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=(\d+)/],
+        ["legacy-4096 hint", /default is now (\d+)/],
       ]) {
-        if (!defaultTools.has(diagMcp)) {
-          if (mcpIntroLine.includes(`\`${diagMcp}\``)) {
-            addError(
-              "UNREACHABLE_RULE_TOOL",
-              `plugin/rules/AGENTS.windows.md advertises hidden default MCP tool \`${diagMcp}\``,
-              `Route \`${diagMcp}\` to CLI \`agyrs ${diagCli} --json\` unless enabled in default -ShellTools.`
-            );
-          }
-          if (!ruleRaw.includes(diagCli)) {
-            addError(
-              "MISSING_CLI_DIAG_ROUTE",
-              `plugin/rules/AGENTS.windows.md omits CLI diagnostic subcommand \`${diagCli}\``,
-              `Document CLI \`agyrs ${diagCli} --json\` in plugin/rules/AGENTS.windows.md.`
-            );
-          }
+        const hm = syncRaw.match(re);
+        if (!hm || hm[1] !== expectedPreview) {
+          addError(
+            "SYNC_LIMIT_DRIFT",
+            `scripts/sync-plugin.ps1 ${label} preview bytes=${hm?.[1] ?? "missing"} (SSOT ${expectedPreview})`,
+            `Update ${label} in scripts/sync-plugin.ps1 to ${expectedPreview}.`
+          );
         }
+      }
+    }
+  }
+
+  const installShPath = path.join(ROOT, "scripts", "install-plugin.sh");
+  if (fs.existsSync(installShPath)) {
+    const shRaw = readUtf8(installShPath);
+    const v31ToolsMatch = shRaw.match(/render_legacy_mcp_v31\(\)[\s\S]*?"--tools",\s*\n\s*"([^"]+)"/);
+    if (!v31ToolsMatch) {
+      addError(
+        "INSTALL_SH_PARSE",
+        "scripts/install-plugin.sh missing render_legacy_mcp_v31 --tools literal",
+        "Keep render_legacy_mcp_v31 code tool list in scripts/install-plugin.sh or update scripts/check-hygiene.mjs."
+      );
+    } else {
+      const shCodeTools = v31ToolsMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+      assertExactStringSet(
+        "INSTALL_SH_TOOL_DRIFT",
+        "scripts/install-plugin.sh render_legacy_mcp_v31 code tools disagree with Rust SSOT",
+        shCodeTools,
+        ssot.codeTools,
+        "Align code tool list in scripts/install-plugin.sh with crates/agyrs-mcp/src/tools.rs TOOL_SPECS."
+      );
+    }
+    if (ssot.defaultInlineMaxBytes !== null) {
+      const expectedInline = String(ssot.defaultInlineMaxBytes);
+      const hintMatch = shRaw.match(/missing_mcp\+\=\("AGYRS_MAX_INLINE_BYTES=(\d+)"\)/);
+      if (!hintMatch || hintMatch[1] !== expectedInline) {
+        addError(
+          "INSTALL_SH_LIMIT_DRIFT",
+          `scripts/install-plugin.sh AGYRS_MAX_INLINE_BYTES hint=${hintMatch?.[1] ?? "missing"} (SSOT ${expectedInline})`,
+          `Update AGYRS_MAX_INLINE_BYTES=${expectedInline} in scripts/install-plugin.sh.`
+        );
+      }
+      const legacyLoopMatches = [...shRaw.matchAll(/for\s+b\s+in\s+([^;]+);/g)];
+      if (
+        legacyLoopMatches.length === 0 ||
+        legacyLoopMatches.some((m) => !m[1].trim().split(/\s+/).includes(expectedInline))
+      ) {
+        addError(
+          "INSTALL_SH_LIMIT_DRIFT",
+          `scripts/install-plugin.sh matches_legacy_mcp_default inline-byte loops omit SSOT ${expectedInline}`,
+          `Include ${expectedInline} in matches_legacy_mcp_default byte loops in scripts/install-plugin.sh.`
+        );
       }
     }
   }
@@ -1084,7 +1612,7 @@ function checkReachableExitsAndProvenance() {
 // ---------------------------------------------------------------------------
 // 6. Orphan docs/scripts, stale doc patterns, and source-to-skill sync
 // ---------------------------------------------------------------------------
-function checkDocDriftAndOrphans() {
+function checkDocDriftAndOrphans(ssot) {
   const indexDocs = ["AGENTS.md", "README.md", "README.zh-CN.md", "CONTRIBUTING.md"]
     .map((rel) => path.join(ROOT, rel))
     .filter((p) => fs.existsSync(p));
@@ -1242,6 +1770,131 @@ function checkDocDriftAndOrphans() {
     const sigImpact = readUtf8(sigImpactPath);
     requireSkillFeature(sigImpact, "[api-impact:", "skills/agyrs-atomic-refactor/SKILL.md", "api-impact");
   }
+
+  // 6e. Anchored numeric limit drift checks across skills/ and plugin/rules/ against Rust SSOT.
+  const limitChecks = [
+    {
+      file: "skills/agyrs-cli/SKILL.md",
+      re: /Default\s+`(\d+)\s*B`\s+protects context windows/g,
+      expected: ssot.defaultInlineMaxBytes,
+      constName: "DEFAULT_INLINE_MAX_BYTES",
+    },
+    {
+      file: "skills/agyrs-cli/SKILL.md",
+      re: /\(`(\d+)\s*B`\s+cap;\s+`--stable-prefix`/g,
+      expected: ssot.maxSnapshotBytes,
+      constName: "MAX_SNAPSHOT_BYTES",
+    },
+    {
+      file: "skills/agyrs-atomic-refactor/SKILL.md",
+      re: /defaulting to\s+`(\d+)`\s+compacted chars/g,
+      expected: ssot.defaultVerifyMaxChars,
+      constName: "DEFAULT_VERIFY_MAX_CHARS",
+    },
+    {
+      file: "skills/agyrs-atomic-refactor/SKILL.md",
+      re: /Checkpoint journal storage defaults to\s+`(\d+)\s*MiB`/g,
+      expected: ssot.defaultCheckpointMaxMiB,
+      constName: "DEFAULT_CHECKPOINT_MAX_BYTES (MiB)",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=(\d+)/g,
+      expected: ssot.defaultPluginPreviewBytes,
+      constName: "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /unified plugin default\s+`(\d+)`/g,
+      expected: ssot.defaultPluginPreviewBytes,
+      constName: "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`\s*\(`(\d+)\s*B`\s+in the plugin/g,
+      expected: ssot.defaultPluginPreviewBytes,
+      constName: "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /1024\.\.=(\d+)/g,
+      expected: ssot.maxCompactScreenBytes,
+      constName: "MAX_COMPACT_SCREEN_BYTES",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /`foreground_wait_ms`\s*\(`0`[–-]`(\d+)`\)/g,
+      expected: ssot.foregroundMs,
+      constName: "FOREGROUND_MS",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /combine\s+2[–-](\d+)\s+independent commands/gi,
+      expected: ssot.maxBatchCommands,
+      constName: "MAX_BATCH_COMMANDS",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /`exec_batch`\s*\(1[–-](\d+)\s+`commands\[\]`\)/g,
+      expected: ssot.maxBatchCommands,
+      constName: "MAX_BATCH_COMMANDS",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /independent commands\s*\(up to\s+(\d+)\s+concurrent\)/g,
+      expected: ssot.maxConcurrency,
+      constName: "MAX_CONCURRENCY",
+    },
+    {
+      file: "skills/agyrs-shell/SKILL.md",
+      re: /Explicit background service\s*\(up to\s+(\d+)\s+concurrent\)/g,
+      expected: ssot.maxBackgroundJobs,
+      constName: "MAX_BACKGROUND_JOBS",
+    },
+    {
+      file: "plugin/rules/AGENTS.windows.md",
+      re: /batch\s+2[–-](\d+)\s+checks\s+in\s+lazy\s+`exec_batch`/g,
+      expected: ssot.maxBatchCommands,
+      constName: "MAX_BATCH_COMMANDS",
+    },
+    {
+      file: "plugin/rules/AGENTS.windows.md",
+      re: /`wait_ms:\s*(\d+)`\s+to\s+`job_wait`/g,
+      expected: ssot.maxJobWaitMs,
+      constName: "MAX_JOB_WAIT_MS",
+    },
+    {
+      file: "plugin/rules/AGENTS.windows.md",
+      re: /`>(\d+)s`\s+suites/g,
+      expected: ssot.maxJobWaitMs !== null ? Math.floor(ssot.maxJobWaitMs / 1000) : null,
+      constName: "MAX_JOB_WAIT_MS / 1000",
+    },
+  ];
+
+  for (const check of limitChecks) {
+    if (check.expected === null) continue;
+    const text = readSkill(check.file);
+    const matches = [...text.matchAll(check.re)];
+    if (matches.length === 0) {
+      addError(
+        "LIMIT_GUARD_STALE",
+        `${check.file}: anchored limit pattern ${check.re} for ${check.constName} matched 0 times`,
+        `Update the limit prose in ${check.file} or adjust the anchored regex in scripts/check-hygiene.mjs.`
+      );
+      continue;
+    }
+    for (const m of matches) {
+      const actual = Number(m[1]);
+      if (actual !== check.expected) {
+        const lineNo = text.slice(0, m.index).split("\n").length;
+        addError(
+          "LIMIT_DOC_DRIFT",
+          `${check.file}:${lineNo}: documented ${actual} disagrees with Rust SSOT ${check.constName}=${check.expected} (${m[0]})`,
+          `Update ${check.file}:${lineNo} to ${check.expected} (matching Rust SSOT ${check.constName}).`
+        );
+      }
+    }
+  }
 }
 
 function checkUtf8NoBomAndLf() {
@@ -1292,13 +1945,14 @@ function checkUtf8NoBomAndLf() {
 
 const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
 const members = parseWorkspaceMembers(rootCargo);
+const rustSsot = loadRustSsot();
 checkDocsAndManifests(members);
 checkMarkdownLinksAndSpecs();
 checkCratesAndRustHygiene(members);
 checkCrossPlatformScripts();
 checkUtf8NoBomAndLf();
-checkReachableExitsAndProvenance();
-checkDocDriftAndOrphans();
+checkReachableExitsAndProvenance(rustSsot);
+checkDocDriftAndOrphans(rustSsot);
 checkStaleExemptions();
 
 if (errors.length > 0) {

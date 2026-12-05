@@ -1055,6 +1055,39 @@ export async function s11PluginPackagingAndSync({
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs.args.includes("--hot-reload"), false);
 
+        // Adding AGYRS_HOT_RELOAD=0 to an existing --hot-reload config strips --hot-reload cleanly on sync.
+        const optOutStripRaw =
+          JSON.stringify(
+            {
+              mcpServers: {
+                agyrs: {
+                  ...preHotReloadUnified.mcpServers.agyrs,
+                  args: [...preHotReloadUnified.mcpServers.agyrs.args, "--hot-reload", "--ipc"],
+                  env: {
+                    ...preHotReloadUnified.mcpServers.agyrs.env,
+                    AGYRS_HOT_RELOAD: "0",
+                    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "9216",
+                  },
+                },
+              },
+            },
+            null,
+            2,
+          ) + "\n";
+        fs.writeFileSync(unifiedMcpPath, optOutStripRaw, "utf8");
+        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const strippedOptOutDoc = readJsonNoBom(unifiedMcpPath).parsed;
+        assert.equal(
+          strippedOptOutDoc.mcpServers.agyrs.args.includes("--hot-reload"),
+          false,
+          `AGYRS_HOT_RELOAD=0 must strip existing --hot-reload from args: ${JSON.stringify(strippedOptOutDoc.mcpServers.agyrs.args)}`,
+        );
+        assert.ok(
+          strippedOptOutDoc.mcpServers.agyrs.args.includes("--ipc"),
+          `Stripping --hot-reload must preserve other args: ${JSON.stringify(strippedOptOutDoc.mcpServers.agyrs.args)}`,
+        );
+        assert.equal(strippedOptOutDoc.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, "0");
+
         // Up-to-date unified mcp_config.json must not emit the upgrade NOTICE.
         runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, forceTemplates: true });
         const freshResyncOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });

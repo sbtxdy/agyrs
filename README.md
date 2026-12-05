@@ -104,7 +104,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | Benchmark Scenario | Native Tools | `agy-fast v0.3.4` (Node) | `agyrs v2.0.0` (Rust) |
 | :--- | :--- | :--- | :--- |
 | **MCP Cold Start + Handshake** | No daemon (`pwsh` ~276 ms/call) | `42.0 ms` | **`9.7 ms`** (**4.3×** faster) |
-| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (3 eager + 9 lazy; only `+1.4 KB`) |
+| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current: 3 eager + 11 lazy = 14 tools) |
 | **Single Text Search** (`crates/`) | `pwsh+rg` `275.8 ms` / `34.5 KB` | Cold `82.9 ms` / Warm `50.5 ms` / `3.2 KB` | Cold `29.1 ms` / Warm **`1.6 ms`** (AST filter **`2.7 ms`**) |
 | **4-Way Batch Search** (text+regex+glob+git) | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB` (no AST) | **`42.8 ms`** / `~4.6–6.6 KB` (with AST filter) |
 | **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
@@ -209,32 +209,19 @@ No. The bundled routing rules keep single-file reads (`≤800` lines), known lin
 <details>
 <summary><b>How do I safely upgrade <code>agyrs.exe</code> while an MCP session is running?</b></summary>
 
-Re-run `pwsh -File scripts/sync-plugin.ps1` (add `-Verify` for full manifest/binary reconciliation). The script performs a lock-safe rename hot-swap without killing live host processes, preserves customized rules and configs, and automatically signals active `--hot-reload` supervisors (enabled by default on Windows; opt out via `-NoReload` or `AGYRS_HOT_RELOAD=0`) to perform a graceful blue/green worker reload on idle without restarting the session (`agyrs reload --status` / `agyrs reload` for manual control).
+Re-run `pwsh -File scripts/sync-plugin.ps1` (add `-Verify` for full manifest/binary reconciliation). The script performs a lock-safe rename hot-swap without killing live host processes, preserves customized rules and configs, and automatically signals active `--hot-reload` supervisors (enabled by default on Windows; `-NoReload` skips only that sync run's reload signal, while disabling the persistent `--hot-reload` supervisor is done by setting `"AGYRS_HOT_RELOAD": "0"` in `mcp_config.json` `env`—re-running `sync-plugin.ps1` also strips `--hot-reload` from `args`) to perform a graceful blue/green worker reload on idle without restarting the session (`agyrs reload --status` / `agyrs reload` for manual control).
 
 </details>
 
 <details>
 <summary><b>Workspace Architecture, Developer Verification & Security</b></summary>
 
-Full architecture rules, crate navigation, and non-goals live in [`AGENTS.md`](AGENTS.md) and [`specs/NON_GOALS.md`](specs/NON_GOALS.md):
-
-- **Portable code engine (`unsafe_code = "forbid"`)**: `crates/agyrs-{core,verify,search,outline,edits,snapshot,analyze,mcp}` (portable binary `agyrs-code` on Unix/macOS).
-- **Windows host & Win32 isolation**: `crates/agyrs-app` builds `agyrs.exe` combining the code engine with `crates/agyrs-shell`; all Win32 FFI is quarantined in `crates/agyrs-win32/src/win32/`.
-- **Plugin & black-box suites**: `plugin/`, `skills/`, `scripts/`, `specs/`, and `tests/`.
+Full architecture guards, workflow boundaries, and non-goals live in [`AGENTS.md`](AGENTS.md) and [`specs/NON_GOALS.md`](specs/NON_GOALS.md).
 
 ```bash
-# Quick full-gate check (Windows: pwsh -File scripts/check.ps1 l3 -WithE2e / Unix: bash scripts/check.sh l3 --e2e)
-node scripts/check-hygiene.mjs
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p agyrs-shell --test architecture --test contract_snapshot
-cargo test --workspace
-cargo build --release
-node scripts/prefix-budget.mjs
-node tests/run-blackbox-stress.mjs
-# Windows:
-node --test tests/unified-blackbox.mjs
-AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
+# Full L3 verification gate (use `l1 <crate>` / `l2 <crate>` for fast crate-scoped checks)
+pwsh -File scripts/check.ps1 l3 -WithE2e   # Windows
+bash scripts/check.sh l3 --e2e            # macOS / Linux
 ```
 
 See [`SECURITY.md`](SECURITY.md) for trust boundaries & audit redaction, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution gates.

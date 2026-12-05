@@ -10,19 +10,12 @@
 
 ## 2. 自动化守卫与边界
 
-- **依赖与分层**：`check-hygiene.mjs` 与 `agyrs-shell/tests/architecture.rs` 强制守卫星型隔离（仅 `agyrs-mcp` 可依 `agyrs-outline`）、跨引擎零反向依赖、`agyrs-win32` 零内部依赖、`agyrs-shell` 7 层无环 DAG 与其它 crate 模块无环。
-- **安全与代码卫生**：全仓工作区 `unsafe_code = "forbid"`（仅 `crates/agyrs-win32/src/win32/mod.rs` 豁免）、`FreeConsole`/`AttachConsole` 仅限 `console_break.rs`、生产代码零 `#[allow]` / `.unwrap()` / 通配符导出、UTF-8 无 BOM + LF。
-- **契约与预算**：`contract_snapshot.rs`、`agyrs-mcp::contract_tests` 与 `prefix-budget.mjs` 锁死 Schema/CLI 键白名单、版本锁步、14 个统一工具（7 个代码、7 个 Shell）手写内联（禁 `$ref`/`anyOf`/`oneOf`/`outputSchema`）、`serde(flatten)` 禁混 `deny_unknown_fields` 及 Turn-0 前缀预算。
-- **人工边界与取舍**：所有无法由静态规则捕获的故意不变量与 Non-Goals 统一沉淀在 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
+- **静态架构与卫生**：[`scripts/check-hygiene.mjs`](scripts/check-hygiene.mjs) 与 [`crates/agyrs-shell/tests/architecture.rs`](crates/agyrs-shell/tests/architecture.rs)（依赖分层、模块无环 / 7 层 DAG、`unsafe_code = "forbid"`、代码卫生、UTF-8/LF、文档与限额防漂移）。
+- **契约与预算**：[`crates/agyrs-shell/tests/contract_snapshot.rs`](crates/agyrs-shell/tests/contract_snapshot.rs)、`agyrs-mcp::contract_tests` 与 [`scripts/prefix-budget.mjs`](scripts/prefix-budget.mjs)（Schema/CLI 白名单、版本锁步、内联工具契约与 Turn-0 前缀预算）。
+- **人工边界与取舍**：所有无法由自动化守卫推导的故意不变量与 Non-Goals 统一沉淀在 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ## 3. 校验与同步
 
 - **L1/L2**：`pwsh -File scripts/check.ps1 l1|l2 <crate>` ｜ **巡检**：`node scripts/check-hygiene.mjs`
 - **L3 终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e`（Unix `bash scripts/check.sh l3 --e2e`）
 - **本机同步**：`pwsh -File scripts/sync-plugin.ps1`（`-SkipShell` 纯代码）｜ Unix `bash scripts/install-plugin.sh`
-
-## 4. 模块目录速览
-
-- **代码引擎（跨平台）**：`crates/agyrs-core`（L0 索引/缓存/路径解码）、`crates/agyrs-verify`（校验压噪）、`crates/agyrs-search`（并行与融合检索）、`crates/agyrs-outline`（Tree-sitter 与轻量大纲）、`crates/agyrs-edits`（CAS 事务编辑）、`crates/agyrs-snapshot`（快速工作区速览）、`crates/agyrs-analyze`（`diff_impact` / `dep_graph`）、`crates/agyrs-mcp`（MCP 服务与代码引擎 CLI）。
-- **Windows Host & Win32**：`crates/agyrs-win32`（Win32 FFI 隔离层）、`crates/agyrs-shell`（执行、作业、分页解码、只读诊断、审计）、`crates/agyrs-app`（Windows 统一二进制 `agyrs.exe`）。
-- **插件与黑盒校验**：`plugin/`（规则与清单模板）、`skills/`（代理技能）、`scripts/`（校验与同步脚本）、`tests/`（跨平台与 Windows 黑盒套件）。

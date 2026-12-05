@@ -12,7 +12,7 @@ Run the platform installer from the repository root to compile and install into 
   ```
   Optional flags: `-BinaryPath <exe>`, `-SkipShell` (code-only install), `-ShellTools <csv>` (subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`; diagnostics run via `agyrs` CLI only), `-ShellEagerTools <csv|none>` (default `exec`), `-ShellBashPath <bash.exe>`, `-ScrubEnv` (enable `AGYRS_SHELL_SCRUB_ENV=1` credential scrubbing), `-PreserveEnv <csv>` (set `AGYRS_SHELL_PRESERVE_ENV` allowlist alongside `-ScrubEnv`), `-SkipChecks`, `-SkipSkills`, `-SkipRules`, `-ForceTemplates`, `-ForceRules`, `-NoReload` (skip signalling active `--hot-reload` supervisors), `-DryRun`, `-Verify`.
 
-  Windows MCP registrations enable `--hot-reload` by default (opt out via `AGYRS_HOT_RELOAD=0` in `mcp_config.json` `env`). You can inspect or trigger a live swap manually with `agyrs reload --status` or `agyrs reload`.
+  Windows MCP registrations enable `--hot-reload` by default. To disable the persistent `--hot-reload` supervisor, set `"AGYRS_HOT_RELOAD": "0"` in `mcp_config.json` `env` (takes effect immediately even if `--hot-reload` is still in `args`, and re-running `sync-plugin.ps1` automatically strips `--hot-reload` from `args`; `-NoReload` only skips signalling active supervisors during that sync run). You can inspect or trigger a live swap manually with `agyrs reload --status` or `agyrs reload`.
 
 - **macOS / Linux** — builds `agyrs-code` and atomically installs it as `bin/agyrs` (`mcpServers.code`), 3 cross-platform skills, and `rules/AGENTS.md` (from `plugin/rules/AGENTS.unix.md`):
   ```bash

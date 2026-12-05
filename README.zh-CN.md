@@ -104,7 +104,7 @@ node scripts/verify-install.mjs --check-source
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
 | **MCP 冷启 + 握手** | 无常驻（每次 `pwsh` ~276 ms） | `42.0 ms` | **`9.7 ms`**（快 **4.3×**） |
-| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（3 eager + 9 lazy，仅多 `1.4 KB`） |
+| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前为 3 eager + 11 lazy = 14 工具） |
 | **单路全文搜索**（`crates/`） | `pwsh+rg` `275.8 ms` / `34.5 KB` | 冷 `82.9 ms` / 热 `50.5 ms` / `3.2 KB` | 冷 `29.1 ms` / 热 **`1.6 ms`**（AST 去噪 **`2.7 ms`**） |
 | **4 路复合搜索**（文本+正则+glob+git） | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB`（无 AST） | **`42.8 ms`** / `~4.6–6.6 KB`（含 AST 去噪） |
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
@@ -209,32 +209,19 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>正在运行 MCP 服务时如何安全升级 <code>agyrs.exe</code>？</b></summary>
 
-直接再次运行 `pwsh -File scripts/sync-plugin.ps1`（可加 `-Verify` 做双层指纹对账）。脚本不会强杀运行中的宿主进程，而是通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置，并自动通知启用了 `--hot-reload`（Windows 模板默认开启，可通过 `-NoReload` 或 `AGYRS_HOT_RELOAD=0` 关闭）的常驻代理在空闲时无损蓝绿切换新进程，无需重启会话（也可通过 `agyrs reload --status` / `agyrs reload` 手动查看或触发）。
+直接再次运行 `pwsh -File scripts/sync-plugin.ps1`（可加 `-Verify` 做双层指纹对账）。脚本不会强杀运行中的宿主进程，而是通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置，并自动通知启用了 `--hot-reload`（Windows 模板默认开启；`-NoReload` 仅跳过本次同步发送 reload 信号，关闭常驻 `--hot-reload` 代理应在 `mcp_config.json` `env` 设置 `AGYRS_HOT_RELOAD=0`，重跑 `sync-plugin.ps1` 也会自动剥离 `args` 中的 `--hot-reload`）的常驻代理在空闲时无损蓝绿切换新进程，无需重启会话（也可通过 `agyrs reload --status` / `agyrs reload` 手动查看或触发）。
 
 </details>
 
 <details>
 <summary><b>Workspace 结构、开发者全检命令与安全规范</b></summary>
 
-完整架构约束、Crate 导航与边界规范由 [`AGENTS.md`](AGENTS.md) 与 [`specs/NON_GOALS.md`](specs/NON_GOALS.md) 统一维护：
-
-- **跨平台代码引擎（`unsafe_code = "forbid"`）**：`crates/agyrs-{core,verify,search,outline,edits,snapshot,analyze,mcp}`（Unix 便携入口 `agyrs-code`）。
-- **Windows 统一主机与 Win32 隔离**：`crates/agyrs-app` 构建 `agyrs.exe` 融合代码引擎与 `crates/agyrs-shell`；全仓 Win32 FFI 隔离在 `crates/agyrs-win32/src/win32/`。
-- **插件、技能与黑盒测试**：`plugin/`、`skills/`、`scripts/`、`specs/` 与 `tests/`。
+完整架构守卫、协作边界与不可退让契约见 [`AGENTS.md`](AGENTS.md) 与 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ```bash
-# 一键全检（Windows: pwsh -File scripts/check.ps1 l3 -WithE2e / Unix: bash scripts/check.sh l3 --e2e）
-node scripts/check-hygiene.mjs
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p agyrs-shell --test architecture --test contract_snapshot
-cargo test --workspace
-cargo build --release
-node scripts/prefix-budget.mjs
-node tests/run-blackbox-stress.mjs
-# Windows 统一跨引擎与终端黑盒测试：
-node --test tests/unified-blackbox.mjs
-AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
+# L3 全量门禁校验（日常按 crate 迭代可用 `l1 <crate>` / `l2 <crate>`）
+pwsh -File scripts/check.ps1 l3 -WithE2e   # Windows
+bash scripts/check.sh l3 --e2e            # macOS / Linux
 ```
 
 安全边界与凭据脱敏说明见 [`SECURITY.md`](SECURITY.md)，贡献门禁见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。

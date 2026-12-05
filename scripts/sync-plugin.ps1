@@ -611,7 +611,7 @@ function Render-McpConfigJson {
     $existingHotEnv = Get-ConfigField (Get-ConfigField $unified env) AGYRS_HOT_RELOAD
     $existingHotOptOut = ($null -ne $existingHotEnv) -and (([string]$existingHotEnv).Trim().ToLowerInvariant() -in @("0", "false", "no", "off"))
     if ($Existing -and $unified -and -not $legacy -and -not $ReplaceTemplates -and -not $override) {
-        # Upgrade only an exact former default allowlist and insert --hot-reload. Preserve custom filters and all other fields.
+        # Upgrade only an exact former default allowlist and sync --hot-reload. Preserve custom filters and all other fields.
         $argv = @((Get-ConfigField $unified args) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
         $index = [Array]::IndexOf($argv, "--tools")
         $updatedSelection = $false
@@ -645,7 +645,11 @@ function Render-McpConfigJson {
             $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
             $updatedSelection = $true
         }
-        if (-not $existingHotOptOut -and ($argv -cnotcontains "--hot-reload") -and ($argv -cnotcontains "--hot-reload-worker")) {
+        if ($existingHotOptOut -and ($argv -ccontains "--hot-reload")) {
+            $argv = @($argv | Where-Object { $_ -cne "--hot-reload" })
+            $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
+            $updatedSelection = $true
+        } elseif (-not $existingHotOptOut -and ($argv -cnotcontains "--hot-reload") -and ($argv -cnotcontains "--hot-reload-worker")) {
             $ipcIndex = [Array]::IndexOf($argv, "--ipc")
             if ($ipcIndex -ge 0) {
                 $prefix = if ($ipcIndex -gt 0) { @($argv[0..($ipcIndex - 1)]) } else { @() }
@@ -686,8 +690,10 @@ function Render-McpConfigJson {
         $readOnlyMerged = $current.ReadOnly
         $shellChoice.OtherArgs = @()
         $sourceEntries = @($unified)
-        $hasHotArg = ($current.OtherArgs -ccontains "--hot-reload") -or ($current.OtherArgs -ccontains "--hot-reload-worker")
-        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and ($existingHotOptOut -or $hasHotArg) -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy -and -not $updatedDefaults) { return $null }
+        $hasHotReloadFlag = $current.OtherArgs -ccontains "--hot-reload"
+        $hasHotArg = $hasHotReloadFlag -or ($current.OtherArgs -ccontains "--hot-reload-worker")
+        $hotStateAligned = if ($existingHotOptOut) { -not $hasHotReloadFlag } else { $hasHotArg }
+        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and $hotStateAligned -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy -and -not $updatedDefaults) { return $null }
     } elseif ($legacy -and -not $ReplaceTemplates) {
         $readOnlyMerged = $codeChoice.ReadOnly -or $shellChoice.ReadOnly
     }

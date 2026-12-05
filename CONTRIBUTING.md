@@ -16,21 +16,14 @@ Before making structural changes, read [`AGENTS.md`](AGENTS.md) and [`specs/NON_
 
 ## Verification Checklist
 
-Run all gates before opening a pull request (or use `pwsh -File scripts/check.ps1 l3 -WithE2e` / `bash scripts/check.sh l3 --e2e`):
+Run the full L3 gate (hygiene, formatting, Clippy, workspace/contract tests, release build, Turn-0 prefix budget, and E2E black-box suites) before opening a pull request:
 
 ```bash
-node scripts/check-hygiene.mjs
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p agyrs-shell --test architecture --test contract_snapshot
-cargo test --workspace
-cargo build --release   # Windows: target/release/agyrs.exe; Linux/macOS: target/release/agyrs-code
-node scripts/prefix-budget.mjs
-node tests/run-blackbox-stress.mjs
-# On Windows:
-node --test tests/unified-blackbox.mjs
-AGYRS_SHELL_BIN="./target/release/agyrs.exe" node --test tests/shell-blackbox/run.mjs
+pwsh -File scripts/check.ps1 l3 -WithE2e   # Windows
+bash scripts/check.sh l3 --e2e            # macOS / Linux
 ```
+
+For fast crate-scoped iteration during development, use `l1 <crate>` (`cargo check` + unit tests) or `l2 <crate>` (Clippy + all crate tests + `rustfmt` + hygiene), e.g. `pwsh -File scripts/check.ps1 l2 agyrs-edits` or `bash scripts/check.sh l2 agyrs-edits`.
 
 ## License
 
