@@ -14,7 +14,7 @@ use agyrs_core::paths::rel_posix_under;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
-pub(crate) const DIR_DISCOVERY_MAX_FILES: usize = 8_000;
+pub(crate) const DIR_DISCOVERY_MAX_FILES: usize = 50_000;
 
 pub(crate) struct TargetFile {
     pub(crate) abs: PathBuf,

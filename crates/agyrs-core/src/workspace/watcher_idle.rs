@@ -4,7 +4,7 @@ use super::RepoRegistry;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
 pub(super) fn configured_timeout() -> Duration {
     std::env::var("AGYRS_WATCHER_IDLE_SECS")
@@ -56,6 +56,11 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::time::Instant;
+
+    #[test]
+    fn default_watcher_idle_timeout_is_three_minutes() {
+        assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(180));
+    }
 
     #[test]
     fn idle_watcher_waits_for_leases_and_refreshes_files_with_preserved_timestamps() {

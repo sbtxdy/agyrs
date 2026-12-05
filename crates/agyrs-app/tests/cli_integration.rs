@@ -2376,3 +2376,18 @@ fn env_writable_dirs_authorizes_scoped_external_edits_and_rejects_unlisted_dirs(
         "before\n"
     );
 }
+
+#[test]
+fn long_path_aware_manifest_is_embedded_in_agyrs_binary() {
+    let bytes = std::fs::read(BIN).expect("read agyrs.exe binary");
+    let needle = b"longPathAware";
+    assert!(
+        bytes.windows(needle.len()).any(|w| w == needle),
+        "agyrs.exe PE binary must embed <longPathAware>true</longPathAware> manifest"
+    );
+    let true_needle = b">true</longPathAware>";
+    assert!(
+        bytes.windows(true_needle.len()).any(|w| w == true_needle),
+        "agyrs.exe PE manifest must set longPathAware to true"
+    );
+}
