@@ -5,60 +5,32 @@ description: Token-budgeted codebase reconnaissance and blast-radius mapping usi
 
 # Codebase Recon & Blast-Radius Mapping (`agyrs`)
 
-Use this workflow before planning or editing unfamiliar code. It works identically with **`agyrs` MCP tools** (preferred when loaded) or **`agyrs` CLI** (fallback in no-MCP environments).
+Read-only workflow before planning or editing unfamiliar code. Works with **`agyrs` MCP** (preferred when loaded) or **`agyrs` CLI**.
 
 ## 4-Step Recon Protocol
 
-### 1. Orient Once (Zero Shell Churn)
-- **MCP**: Read the injected `SessionStart` snapshot already in context.
-- **CLI**: Run `agyrs snapshot [DIR]`.
-- Extract: repo language/tooling, build/test scripts, top-level module layout, and current Git branch/dirty files. Do **not** run redundant `ls`, `find`, `git status`, or `cat package.json` calls.
+### 1. Orient Once
+- **MCP**: Read the injected `SessionStart` snapshot already in context. **CLI**: Run `agyrs snapshot [DIR]`.
+- Extract language/tooling, scripts, layout, and dirty Git files; skip redundant `ls`, `find`, `git status`, or manifest reads.
 
-### 2. Broad-to-Narrow File & Hit Discovery
-- Pack 2–6 independent probes into **one** batched call instead of serial searches:
-  - Use `type: "glob"` with `kind: "directory"` + `maxDepth` (`1..=32`, `--max-depth`) to discover module boundaries cleanly, and `withStats: true` to discover candidate files **and their line counts** before opening anything.
-  - Use `outputMode: "summary"`, `"files_with_matches"`, or `"count"` (combine `count` with `enclosing: true` for per-file top symbol hit counts) for wide text/regex scans first.
-  - Narrow noise immediately with `glob` exclusions (`"*.ts,!*.test.ts,!tests/"` including `!dir/` subtrees), `caseSensitive: false` (`-i`), `fileType`, or `maxDepth`.
-  - Pass `includeIgnored: true` only when intentionally inspecting `dist/`, `build/`, or generated output.
-- **Shared-prefix path folding**: When multi-file results share a deep common directory, output automatically folds the common prefix into `[Base: "<prefix>"]` followed by short relative paths to save tokens.
+### 2. Broad-to-Narrow Discovery
+- Pack 2–6 independent probes into **one** `batch_search` call (e.g. `kind: "directory"` + `maxDepth: 2` for layout, `withStats: true` for file line counts, and `outputMode: "summary"` / `"count"` for hit distribution before pulling `"content"`).
+- Combine `count` with `enclosing: true` for per-file top symbol hit counts; narrow noise with `glob` exclusions (`"*.ts,!*.test.ts,!tests/"`), `fileType`, `caseSensitive: false`, or `maxDepth`. Pass `includeIgnored: true` only when intentionally inspecting generated/build output.
+- Shared deep directory prefixes auto-fold under `[Base: "<prefix>"]`.
 
-### 3. AST-Guided Navigation (`outline` + `enclosing` + `dep_graph` + `diff_impact`)
-- **Files `<=800` lines**: Read directly in full (in parallel for related files).
-- **Unfamiliar directories & large files (`>800` lines)**: Pass a directory directly to `quick_outline({ paths: ["src/module"] })` / `agyrs outline src/module` for a single-turn compact `names` map of its exported surface (up to 200 files; auto-falls back to all symbols if internal-only; pass `kinds: "struct,enum,fn"` to narrow by symbol type or `view: "standard"` for line ranges). For specific large files, run `quick_outline` / `agyrs outline <files...> --exported --signatures` for API skeletons (including compact field/variant previews). Narrow the outline with `filter` or exact `symbols[]` (up to 40 names, CLI `-s`). Use `read_slices` or `agyrs read src/lib.rs:20-40 src/api.rs::Client::send` for source and revision IDs.
-- **Tracing a symbol across the repo**: Run `batch_search` / `agyrs search -w --enclosing <symbol>` with `enclosingRole: "def"|"ref"` (`--role`) and `excludeComments`/`excludeStrings` (`--code-only`) to isolate definitions vs real code callers without comment/string noise.
-- **Mapping cross-file architecture & cycles**: Call `dep_graph` (lazy MCP or `agyrs dep-graph <paths>`) to inspect upstream dependencies (including JS/TS monorepo `package.json` `workspaces` / `pnpm-workspace.yaml` and `tsconfig.json` `references`/`extends`/`.d.ts`), downstream reverse imports, and focus-scoped circular dependencies (filtering Rust parent-child `mod`/`super::` pairs) without spinning up an LSP; use `direction: "deps"` to parse only the forward-reachable subgraph on demand.
-- **Scoping active git changes / PRs**: Call `diff_impact` (lazy MCP or `agyrs diff-impact`; `base` accepts `ref`, `a..b`, `a...b`, or `main...WORKTREE` for merge-base to worktree) to see added/removed/modified AST symbols, `[SIG CHANGED]` alerts, and impacted cross-file callers in one call.
+### 3. AST-Guided Navigation
+- **Files `<=800` lines**: Read in full in parallel via `read_file`.
+- **Unfamiliar dirs & large files (`>800` lines)**: Pass dirs to `quick_outline` / `agyrs outline <dir>` for a compact `names` surface map (up to 200 files; pass `kinds` or `view: "standard"` to narrow). For large files, pass `exportedOnly` + `signatures`, or narrow via `filter` / exact `symbols[]` (`-s`). Read exact bodies + edit `rev` hashes with `read_slices` / `agyrs read src/lib.rs:20-40 src/api.rs::Client::send`.
+- **Symbol tracing**: Use `batch_search` / `agyrs search -w --enclosing <symbol>` with `enclosingRole: "def"|"ref"` and `excludeComments`/`excludeStrings` (`--code-only`).
+- **Architecture & active diffs**: Use `dep_graph` (`direction: "deps"` parses only the forward subgraph; detects focus-scoped cycles) and `diff_impact` (`base: "main...WORKTREE"` covers merge-base through worktree with `[SIG CHANGED]` and callers).
 
-### 4. Produce a Blast-Radius Map Before Any Edit
-Before writing code, summarize your verified findings concisely:
-- **Entrypoints & definitions**: `file:Lstart-Lend`
-- **Callers / consumers**: affected modules and tests
-- **Locked edit scope**: exact list of files allowed to change (and explicitly excluded areas)
-- **Fastest verification command**: narrowest unit/typecheck command (`<15s`) + full regression command
+### 4. Lock Blast-Radius Map Before Editing
+Summarize before writing code:
+- **Entrypoints & definitions** (`file:Lstart-Lend`), **callers/tests**, **locked edit scope**, and **narrowest `<15s` verify + full regression command**.
 
-## Batched Recon Trajectory
-
-Copy this single-call `batch_search` template to map module directories, candidate source files with line counts, and symbol hit distribution in one round-trip:
-
-```json
-{
-  "cwd": "/abs/path/to/repo", // e.g. "D:/projects/repo" on Windows
-  "queries": [
-    { "type": "glob", "pattern": "*", "kind": "directory", "maxDepth": 2 },
-    { "type": "glob", "pattern": "**/*.rs", "withStats": true },
-    { "type": "text", "pattern": "targetSymbol", "wordBoundary": true, "outputMode": "summary" }
-  ]
-}
-```
-
-- Query 1 maps top-level/module directory structure without shell `ls`/`find`.
-- Query 2 returns matching source files with line counts so you can decide between direct read (`<=800` lines) vs `quick_outline`.
-- Query 3 reveals whole-word hit distribution per file before pulling content matches (shared deep prefixes auto-fold under `[Base: "<prefix>"]`).
-
-## Coverage Honesty & Red Flags (Stop & Correct)
-
-- **Never claim exhaustive coverage ("no other callers") when `[incomplete scan: ...; matches are a lower bound]` appears** at the top of output (triggered by skipping `>8 MiB` files, unreadable paths, non-UTF-8 encodings, or scan budgets). First narrow `path`/`glob`, pass an explicit `encoding`, or target an oversized file directly via `path: "<file>"` (single-file limit: `50 MiB`).
-- **Never run unconstrained `outputMode: "content"` searches across a whole repo** before checking hit volume with `summary` or `count`.
-- **Never page through a 2,000-line file in arbitrary 200-line chunks**: Run `outline` once, then read full symbol-bounded ranges.
-- **Never claim a symbol has "no other callers"** without running a whole-word (`wordBoundary` / `-w`) search across the workspace (including tests and configs).
-- **Never mutate files during recon**: Recon is strictly read-only until scope is locked.
+## Coverage Honesty & Red Flags
+- Never claim exhaustive coverage when `[incomplete scan: ...; matches are a lower bound]` appears (triggered by `>8 MiB` files, unreadable paths, non-UTF-8, or scan budgets): narrow `path`/`glob`, pass explicit `encoding`, or target an oversized file directly via `path: "<file>"` (`50 MiB` single-file cap).
+- Never run unconstrained `outputMode: "content"` across a whole repo before checking hit volume with `summary`/`count`.
+- Never page a `>800`-line file in 200-line chunks: run `quick_outline` once, then read symbol-bounded ranges.
+- Never claim "no other callers" without a workspace-wide whole-word (`wordBoundary` / `-w`) search including tests and configs.
+- Keep recon strictly read-only until edit scope is locked.
