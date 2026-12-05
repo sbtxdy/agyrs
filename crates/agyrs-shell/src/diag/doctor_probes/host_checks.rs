@@ -2,6 +2,7 @@
 //! native Windows Job Object creation, and post-probe working directory validation.
 
 use super::available_tool_names;
+use super::parse::is_system32_path;
 use crate::audit::{AuditDirCheck, audit_dir, check_audit_directory_writable};
 use crate::diag::doctor::{DoctorReport, JobObjectCheck, WindowsHostChecks};
 use crate::diag::system_checks::host_error_hint;
@@ -9,13 +10,14 @@ use crate::diag::{BlockingOutcome, run_blocking_cancellable};
 use crate::exec::{PreflightError, check_windows_cwd};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::SPAWN_PATH_CHECK_MS;
-use crate::win32::CommandJob;
-use std::collections::BTreeMap;
+use crate::win32::{CommandJob, read_long_paths_enabled};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const AUDIT_DIR_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const SHADOWED_WINDOWS_TOOLS: [&str; 3] = ["link.exe", "find.exe", "sort.exe"];
 
 pub(crate) async fn check_post_probe_cwd_error(
     cwd_path: &Path,
@@ -94,7 +96,7 @@ async fn check_audit_dir_bounded(
     }
 }
 
-fn check_windows_job() -> WindowsHostChecks {
+fn check_windows_host() -> WindowsHostChecks {
     let job_check = match CommandJob::create() {
         Ok(_job) => JobObjectCheck {
             ok: true,
@@ -107,7 +109,63 @@ fn check_windows_job() -> WindowsHostChecks {
     };
     WindowsHostChecks {
         job_object: Some(job_check),
+        long_paths_enabled: read_long_paths_enabled(),
     }
+}
+
+fn is_unix_tools_bin_dir(raw: &str) -> bool {
+    let norm = raw
+        .trim()
+        .trim_matches('"')
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    norm.ends_with("/git/usr/bin")
+        || norm.ends_with("/msys64/usr/bin")
+        || norm.ends_with("/msys32/usr/bin")
+        || norm.ends_with("/cygwin64/bin")
+        || norm.ends_with("/cygwin/bin")
+}
+
+pub(crate) fn detect_path_shadowing_warnings(
+    host_path: &str,
+    native_tools: &BTreeMap<String, String>,
+    has_tool: impl Fn(&Path, &str) -> bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in host_path.split(';') {
+        let trimmed = entry.trim().trim_matches('"');
+        if trimmed.is_empty() || !is_unix_tools_bin_dir(trimmed) {
+            continue;
+        }
+        let key = trimmed.replace('\\', "/").to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let dir = Path::new(trimmed);
+        let shadowed: Vec<&str> = SHADOWED_WINDOWS_TOOLS
+            .iter()
+            .copied()
+            .filter(|exe| has_tool(dir, exe))
+            .collect();
+        if !shadowed.is_empty() {
+            warnings.push(format!(
+                "Host Windows PATH contains Unix tools directory '{trimmed}' shadowing {} (breaks MSVC link.exe or Windows find/sort in pwsh/cmd); keep Git\\cmd on Windows PATH instead of usr\\bin.",
+                shadowed.join(", ")
+            ));
+        }
+    }
+    for name in ["find", "sort"] {
+        if let Some(resolved) = native_tools.get(name)
+            && is_system32_path(resolved)
+        {
+            warnings.push(format!(
+                "In Git Bash, '{name}' resolves to Windows System32 ({resolved}) instead of GNU {name}; check PATH ordering."
+            ));
+        }
+    }
+    warnings
 }
 
 pub(crate) struct IndependentHostChecks {
@@ -126,7 +184,7 @@ pub(crate) async fn run_independent_host_checks(
             "Bash diagnosis cancelled.",
         )));
     };
-    let windows = Some(check_windows_job());
+    let windows = Some(check_windows_host());
     Ok(IndependentHostChecks {
         audit_directory,
         windows,
@@ -141,6 +199,7 @@ pub(crate) struct PostProbeChecks {
 
 pub(crate) async fn finalize_post_probe_checks(
     native_tools: &BTreeMap<String, String>,
+    host_path: &str,
     independent: IndependentHostChecks,
     cwd_display: &str,
     warnings: &mut Vec<String>,
@@ -157,15 +216,25 @@ pub(crate) async fn finalize_post_probe_checks(
     if let Some(ref err) = independent.audit_directory.error {
         warnings.push(format!("Audit directory write probe failed: {err}"));
     }
-    if let Some(job) = independent
-        .windows
-        .as_ref()
-        .and_then(|w| w.job_object.as_ref())
-        && !job.ok
-    {
-        let err = job.error.as_deref().unwrap_or("unknown error");
-        warnings.push(format!("Windows Job Object check failed: {err}"));
+    if let Some(win) = independent.windows.as_ref() {
+        if let Some(job) = win.job_object.as_ref()
+            && !job.ok
+        {
+            let err = job.error.as_deref().unwrap_or("unknown error");
+            warnings.push(format!("Windows Job Object check failed: {err}"));
+        }
+        if win.long_paths_enabled != Some(true) {
+            warnings.push(
+                "Windows LongPathsEnabled registry policy is not enabled (HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\\LongPathsEnabled != 1); paths over 260 chars may fail even though agyrs.exe is longPathAware."
+                    .to_string(),
+            );
+        }
     }
+    warnings.extend(detect_path_shadowing_warnings(
+        host_path,
+        native_tools,
+        |dir, exe| dir.join(exe).is_file(),
+    ));
 
     Ok(PostProbeChecks {
         available_tools,

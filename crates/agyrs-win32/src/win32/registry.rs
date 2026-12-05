@@ -5,8 +5,8 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 
 use super::handle::{from_wide_slice, to_wide_null};
@@ -14,6 +14,8 @@ use super::handle::{from_wide_slice, to_wide_null};
 const SYSTEM_ENV_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 const USER_ENV_SUBKEY: &str = "Environment";
 const PATH_VALUE_NAME: &str = "Path";
+const FILESYSTEM_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\FileSystem";
+const LONG_PATHS_VALUE_NAME: &str = "LongPathsEnabled";
 const MAX_REG_STRING_BYTES: u32 = 1024 * 1024;
 const MAX_EXPAND_CHARS: u32 = 512 * 1024;
 const MAX_QUERY_RETRIES: usize = 2;
@@ -143,6 +145,30 @@ fn read_string_value(root: HKEY, subkey: &str, value_name: &str) -> Option<Strin
     None
 }
 
+fn read_dword_value(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+    let key = OwnedHkey::open_read(root, subkey)?;
+    let wide_name = to_wide_null(value_name);
+    let mut value_type: REG_VALUE_TYPE = 0;
+    let mut buf = [0u8; 4];
+    let mut cb_data: u32 = 4;
+    // SAFETY: `key` is an open registry key handle, `wide_name` is NUL-terminated UTF-16, and
+    // `buf` provides 4 writable bytes matching `cb_data`.
+    let status = unsafe {
+        RegQueryValueExW(
+            key.as_raw(),
+            wide_name.as_ptr(),
+            ptr::null(),
+            &mut value_type,
+            buf.as_mut_ptr(),
+            &mut cb_data,
+        )
+    };
+    if status != ERROR_SUCCESS || value_type != REG_DWORD || cb_data != 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(buf))
+}
+
 /// Reads the current Windows system (`HKLM`) and user (`HKCU`) `Path` registry values, expanding
 /// `%VAR%` references for `REG_EXPAND_SZ` entries.
 pub fn read_registry_paths() -> RegistryPathSnapshot {
@@ -150,6 +176,12 @@ pub fn read_registry_paths() -> RegistryPathSnapshot {
         system_path: read_string_value(HKEY_LOCAL_MACHINE, SYSTEM_ENV_SUBKEY, PATH_VALUE_NAME),
         user_path: read_string_value(HKEY_CURRENT_USER, USER_ENV_SUBKEY, PATH_VALUE_NAME),
     }
+}
+
+/// Reads `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`.
+/// Returns `Some(true)` when non-zero, `Some(false)` when `0`, or `None` when absent/unreadable.
+pub fn read_long_paths_enabled() -> Option<bool> {
+    read_dword_value(HKEY_LOCAL_MACHINE, FILESYSTEM_SUBKEY, LONG_PATHS_VALUE_NAME).map(|v| v != 0)
 }
 
 #[cfg(test)]
@@ -196,5 +228,6 @@ mod tests {
             !sys.to_ascii_lowercase().contains("%systemroot%"),
             "expected %SystemRoot% to be expanded in system Path: {sys}"
         );
+        let _ = read_long_paths_enabled();
     }
 }

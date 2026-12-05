@@ -129,6 +129,8 @@ pub struct JobObjectCheck {
 pub struct WindowsHostChecks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_object: Option<JobObjectCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_paths_enabled: Option<bool>,
 }
 
 /// Host vs Bash `PATH` snapshot included in non-compact `doctor` reports.
@@ -475,6 +477,7 @@ async fn diagnose_host_pipeline(
     let independent = independent_res?;
     let post = finalize_post_probe_checks(
         &probe.native_tools,
+        &child_env.info.host_path_env,
         independent,
         &cwd_display,
         &mut warnings,

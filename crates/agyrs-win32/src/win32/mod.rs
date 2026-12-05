@@ -27,7 +27,7 @@ pub use handle::{OwnedHandle, from_wide_slice, to_wide_null};
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
 pub use proc_info::{ProcessMetadata, query_process_metadata, query_process_names};
-pub use registry::{RegistryPathSnapshot, read_registry_paths};
+pub use registry::{RegistryPathSnapshot, read_long_paths_enabled, read_registry_paths};
 pub use reparse::read_link_or_app_exec_target;
 pub use spawn::{
     SpawnSpec, SpawnedProcess, is_process_alive, quote_win32_arg, resolve_working_directory,

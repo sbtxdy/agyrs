@@ -312,6 +312,9 @@ pub fn compact_doctor_json(val: Value) -> Value {
                 .get("job_object")
                 .and_then(Value::as_object)
                 .is_some_and(|job| bool_at(job, "ok") == Some(true) && no_error(job))
+            && win
+                .get("long_paths_enabled")
+                .is_none_or(|v| v.as_bool() == Some(true))
     });
 
     Value::Object(map)

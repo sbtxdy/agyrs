@@ -71,6 +71,16 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
         "output fallback: {}",
         doc.legacy_fallback_encoding.as_deref().unwrap_or("")
     ));
+    if let Some(long_paths) = doc.windows.as_ref().and_then(|w| w.long_paths_enabled) {
+        lines.push(format!(
+            "long paths   : {}",
+            if long_paths {
+                "enabled"
+            } else {
+                "disabled (260-char MAX_PATH limit)"
+            }
+        ));
+    }
     lines.push(format!(
         "host git     : {}",
         doc.host_git_path.as_deref().unwrap_or("NOT FOUND")
