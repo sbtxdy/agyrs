@@ -530,50 +530,32 @@ function checkRelativeAssetPath(fromDir, rawUrl, rule, sourceLabel) {
   }
 }
 
-function checkNonGoalsTestAnchors() {
-  const nonGoalsPath = path.join(ROOT, "specs", "NON_GOALS.md");
-  if (!fs.existsSync(nonGoalsPath)) return;
+const REQUIRED_REGRESSION_TESTS = [
+  // Regression test anchors (moved out of prose in specs/NON_GOALS.md into executable guard)
+  { id: "#1", name: "wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup" },
+  { id: "#2", name: "transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_permanent_failures" },
+  { id: "#3", name: "local_apply_with_dir_policy_notifies_resident_ipc_cache" },
+  { id: "#4", name: "batch_cat_file_kills_stalled_child_without_stdin_pipe_deadlock" },
+  { id: "#5", name: "wsl_session_guard_marks_unhealthy_on_timeout_and_deducts_admission_budget" },
+  { id: "#6", name: "supervisor_recovers_from_active_worker_broken_pipe_without_exiting" },
+  { id: "#7a", name: "checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readonly_guards" },
+  { id: "#7b", name: "aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_paths" },
+  { id: "#7c", name: "reload_cli_warns_when_hot_reload_resets_checkpoints" },
+  { id: "#8", name: "job_list_sees_retained_job_immediately_after_exit_notification" },
+  { id: "#9", name: "hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir" },
+  { id: "#10a", name: "shared_walk_key_skips_caching_when_exclude_filters_present" },
+  { id: "#10b", name: "case_only_rename_restores_permissions_and_symlink_on_rollback" },
+  { id: "#11", name: "wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_reader_unstarted" },
+  { id: "#12", name: "binary_search_resource_paging_reconstructs_mixed_gb18030_utf16le_and_ansi_losslessly" },
+  { id: "#13", name: "ipc_forwards_client_workspace_roots_for_sibling_apply_and_checkpoint" },
+  { id: "#14", name: "hot_reload_env_explicit_disable_overrides_flag_without_affecting_worker" },
+  { id: "#15", name: "quota_eviction_advances_floor_baseline_expiry_hint_and_rollback" },
+  { id: "#16", name: "demotes_dependency_frames_and_falls_back_when_all_frames_are_in_deps" },
+  { id: "#17", name: "names_view_passes_through_scope_containers_and_excludes_impl_from_private_count" },
+];
 
-  const lines = splitFileLines(readUtf8(nonGoalsPath));
-  const headingIdx = lines.findIndex((line) => /^###\s+回归测试锚点/.test(line.trim()));
-  if (headingIdx === -1) {
-    addError(
-      "NON_GOALS_ANCHOR_SECTION",
-      "specs/NON_GOALS.md is missing the `### 回归测试锚点` table section",
-      "Keep the regression test anchor table in specs/NON_GOALS.md or update scripts/check-hygiene.mjs."
-    );
-    return;
-  }
-
-  const anchors = [];
-  for (let i = headingIdx + 1; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
-    if (/^#{1,3}\s+/.test(trimmed)) break;
-    if (!trimmed.startsWith("|")) continue;
-    const cols = trimmed
-      .replace(/^\|/, "")
-      .replace(/\|$/, "")
-      .split("|")
-      .map((c) => c.trim());
-    if (cols.length < 2) continue;
-    if (/^:?-{3,}:?$/.test(cols[0]) || cols[0] === "编号") continue;
-    for (let colIdx = 1; colIdx < cols.length; colIdx += 1) {
-      for (const m of cols[colIdx].matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
-        anchors.push({ name: m[1], lineNo: i + 1 });
-      }
-    }
-  }
-
-  if (anchors.length === 0) {
-    addError(
-      "NON_GOALS_ANCHOR_PARSE",
-      "specs/NON_GOALS.md regression test anchor table yielded 0 function names",
-      "Keep backticked Rust test function names in the regression anchor table in specs/NON_GOALS.md."
-    );
-    return;
-  }
-
-  const remaining = new Set(anchors.map((a) => a.name));
+function checkRequiredRegressionTests() {
+  const remaining = new Set(REQUIRED_REGRESSION_TESTS.map((a) => a.name));
   const rsFiles = walkFiles(path.join(ROOT, "crates"), (_, name) => name.endsWith(".rs"));
   for (const rsFile of rsFiles) {
     if (remaining.size === 0) break;
@@ -594,13 +576,208 @@ function checkNonGoalsTestAnchors() {
     }
   }
 
-  for (const { name, lineNo } of anchors) {
+  for (const { id, name } of REQUIRED_REGRESSION_TESTS) {
     if (remaining.has(name)) {
       addError(
-        "NON_GOALS_TEST_ANCHOR_MISSING",
-        `specs/NON_GOALS.md:${lineNo}: regression test anchor \`${name}\` not found as \`fn ${name}\` under crates/`,
-        `Restore \`fn ${name}\` in crates/ or update the renamed test in specs/NON_GOALS.md.`
+        "REGRESSION_TEST_ANCHOR_MISSING",
+        `Required regression test anchor ${id} (\`fn ${name}\`) not found under crates/`,
+        `Restore \`fn ${name}\` in crates/ or update REQUIRED_REGRESSION_TESTS in scripts/check-hygiene.mjs.`
       );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Executable Non-Goal invariants (replacing prose rules with static guards)
+// ---------------------------------------------------------------------------
+function checkEnforcedNonGoals() {
+  // 1. agyrs-core must stay free of MCP tool schema / registry definitions.
+  const coreSchemaRe = /\b(?:ToolSpec|TOOL_SPECS|ToolAnnotations)\b|"inputSchema"|"anthropic\/alwaysLoad"/;
+  const coreSrcDir = path.join(ROOT, "crates", "agyrs-core", "src");
+  for (const rs of walkFiles(coreSrcDir, (_, n) => n.endsWith(".rs"))) {
+    if (isTestOnlyRs(rs, coreSrcDir)) continue;
+    const rel = toPosix(rs);
+    for (const { lineNo, rawLine } of extractProdEntries(readUtf8(rs))) {
+      const trimmed = rawLine.trim();
+      if (trimmed.startsWith("//")) continue;
+      if (coreSchemaRe.test(rawLine)) {
+        addError(
+          "CORE_NO_TOOL_SCHEMAS",
+          `${rel}:${lineNo}: ${trimmed}`,
+          "Keep MCP tool schemas, ToolSpec, and ToolAnnotations out of L0 agyrs-core (define them in agyrs-mcp or agyrs-shell)."
+        );
+      }
+    }
+  }
+
+  // 2. One-shot CLI modules under crates/agyrs-mcp/src/cli must keep workspace_engine = None.
+  const cliSrcDir = path.join(ROOT, "crates", "agyrs-mcp", "src", "cli");
+  for (const rs of walkFiles(cliSrcDir, (_, n) => n.endsWith(".rs"))) {
+    if (isTestOnlyRs(rs, cliSrcDir)) continue;
+    const rel = toPosix(rs);
+    for (const { lineNo, rawLine, codeLine } of extractProdEntries(readUtf8(rs))) {
+      if (/\bWorkspaceEngine::global\b|\bworkspace_engine\s*:\s*Some\s*\(/.test(codeLine)) {
+        addError(
+          "CLI_NO_WORKSPACE_ENGINE",
+          `${rel}:${lineNo}: ${rawLine.trim()}`,
+          "Keep one-shot CLI calls on workspace_engine = None; reuse warm RAM indexes only via explicit `agyrs mcp --ipc`."
+        );
+      }
+    }
+  }
+
+  // 3. Production code across crates/ must never write/reference `.agyrs` hidden repo caches,
+  //    must never store `gix_odb::Store` in a struct/enum/static, and must bind
+  //    `ServerJob::attach_current_process` into a static OnceLock.
+  const allCratesDir = path.join(ROOT, "crates");
+  for (const crateEnt of fs.readdirSync(allCratesDir, { withFileTypes: true })) {
+    if (!crateEnt.isDirectory()) continue;
+    const crateName = crateEnt.name;
+    const srcDir = path.join(allCratesDir, crateName, "src");
+    if (!fs.existsSync(srcDir)) continue;
+
+    for (const rs of walkFiles(srcDir, (_, n) => n.endsWith(".rs"))) {
+      if (isTestOnlyRs(rs, srcDir)) continue;
+      const rel = toPosix(rs);
+      const rawText = readUtf8(rs);
+      const prodEntries = extractProdEntries(rawText);
+      const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
+
+      for (const { lineNo, rawLine } of prodEntries) {
+        const trimmed = rawLine.trim();
+        if (trimmed.startsWith("//")) continue;
+        if (/["'](?:[^"'\n]*[\\/])?\.agyrs(?:[\\/][^"'\n]*)?["']/.test(rawLine)) {
+          addError(
+            "NO_DOT_AGYRS_IN_PROD",
+            `${rel}:${lineNo}: ${trimmed}`,
+            "Keep all indexes/AST caches in RAM and checkpoints in user-private temp storage; never write `.agyrs` files into user repos."
+          );
+        }
+      }
+
+      if (prodCodeJoined.includes("gix_odb::Store")) {
+        for (const sm of prodCodeJoined.matchAll(
+          /\b(?:struct|enum)\s+([A-Za-z0-9_]+)[^{;]*\{([\s\S]*?)\n\}/g
+        )) {
+          if (/\bgix_odb::Store\b/.test(sm[2])) {
+            addError(
+              "NO_PERSISTENT_ODB_STORE",
+              `${rel}: type ${sm[1]} stores gix_odb::Store`,
+              "Construct gix_odb::Store ephemerally per request so packfile mmaps are never held across calls."
+            );
+          }
+        }
+        for (const { lineNo, rawLine, codeLine } of prodEntries) {
+          if (/\bstatic\b/.test(codeLine) && /\bgix_odb::Store\b/.test(codeLine)) {
+            addError(
+              "NO_PERSISTENT_ODB_STORE",
+              `${rel}:${lineNo}: ${rawLine.trim()}`,
+              "Never hold gix_odb::Store in a static; open and drop it within a single request."
+            );
+          }
+        }
+      }
+
+      if (crateName !== "agyrs-win32" && /\bServerJob::attach_current_process\b/.test(prodCodeJoined)) {
+        const hasStaticOnceLock =
+          /\bstatic\s+[A-Z0-9_]+\s*:\s*(?:std::sync::)?OnceLock\s*<[^>]*ServerJob[^>]*>/.test(
+            prodCodeJoined
+          );
+        if (!hasStaticOnceLock) {
+          addError(
+            "SERVER_JOB_GLOBAL_ONCELOCK",
+            `${rel}: calls ServerJob::attach_current_process without a static OnceLock<...ServerJob...>`,
+            "Bind process-wide ServerJob into a static OnceLock (e.g. OUTER_SERVER_JOB / SUPERVISOR_SERVER_JOB) so it is never dropped early."
+          );
+        }
+      }
+    }
+  }
+
+  // 4. MCP stdio server modules must never call print! / println! in production code.
+  const mcpServerFiles = [
+    ...walkFiles(path.join(ROOT, "crates", "agyrs-shell", "src", "mcp"), (_, n) => n.endsWith(".rs")),
+    path.join(ROOT, "crates", "agyrs-mcp", "src", "protocol.rs"),
+    path.join(ROOT, "crates", "agyrs-app", "src", "session.rs"),
+  ];
+  for (const rs of mcpServerFiles) {
+    if (!fs.existsSync(rs)) continue;
+    const srcDir = path.join(ROOT, "crates", path.relative(path.join(ROOT, "crates"), rs).split(path.sep)[0], "src");
+    if (isTestOnlyRs(rs, srcDir)) continue;
+    const rel = toPosix(rs);
+    for (const { lineNo, rawLine, codeLine } of extractProdEntries(readUtf8(rs))) {
+      if (/\b(?:print|println)!\s*\(/.test(codeLine)) {
+        addError(
+          "NO_STDOUT_PRINT_IN_MCP_SERVER",
+          `${rel}:${lineNo}: ${rawLine.trim()}`,
+          "Never write logs to MCP stdout via print!/println!; use structured JSON-RPC framing or stderr."
+        );
+      }
+    }
+  }
+
+  // 5. Binary entrypoints must intercept CONSOLE_BREAK_HELPER_ARG before initializing Tokio,
+  //    and CLI exit paths must flush stdio and call std::process::exit.
+  for (const rel of ["crates/agyrs-shell/src/main.rs", "crates/agyrs-app/src/windows.rs"]) {
+    const abs = path.join(ROOT, ...rel.split("/"));
+    const prodCode = extractProdEntries(readUtf8(abs))
+      .map((e) => e.codeLine)
+      .join("\n");
+    const breakIdx = prodCode.indexOf("CONSOLE_BREAK_HELPER_ARG");
+    const runtimeMatch = prodCode.match(/\b(?:tokio::runtime::|build_cli_runtime\s*\(|build_mcp_runtime\s*\()/);
+    const runtimeIdx = runtimeMatch ? runtimeMatch.index : -1;
+    if (breakIdx === -1 || (runtimeIdx !== -1 && breakIdx > runtimeIdx)) {
+      addError(
+        "CONSOLE_BREAK_BEFORE_TOKIO",
+        `${rel}: CONSOLE_BREAK_HELPER_ARG must be intercepted before Tokio runtime creation`,
+        `Check CONSOLE_BREAK_HELPER_ARG at the top of ${rel} before starting any Tokio runtime.`
+      );
+    }
+    if (!prodCode.includes("std::process::exit(")) {
+      addError(
+        "CLI_FLUSH_AND_EXIT",
+        `${rel}: missing explicit std::process::exit(...)`,
+        `Flush stdout/stderr and call std::process::exit(...) before exiting ${rel}.`
+      );
+    }
+  }
+  const mcpLibRel = "crates/agyrs-mcp/src/lib.rs";
+  const mcpLibProd = extractProdEntries(readUtf8(path.join(ROOT, ...mcpLibRel.split("/"))))
+    .map((e) => e.codeLine)
+    .join("\n");
+  if (!mcpLibProd.includes(".flush()") || !mcpLibProd.includes("std::process::exit(")) {
+    addError(
+      "CLI_FLUSH_AND_EXIT",
+      `${mcpLibRel}: CLI/MCP exit helper must flush stdio and call std::process::exit(...)`,
+      `Ensure ${mcpLibRel} flushes stdout/stderr and exits via std::process::exit(...).`
+    );
+  }
+
+  // 6. All async audit writes must go through audit::spawn_audit_append (barrier-registered).
+  const auditModRel = "crates/agyrs-shell/src/audit/mod.rs";
+  const auditModProd = extractProdEntries(readUtf8(path.join(ROOT, ...auditModRel.split("/"))))
+    .map((e) => e.codeLine)
+    .join("\n");
+  if (/\bappend_audit_to\b/.test(auditModProd)) {
+    addError(
+      "AUDIT_SPAWN_BARRIER_ONLY",
+      `${auditModRel}: must not re-export raw append_audit_to`,
+      "Export only spawn_audit_append from audit/mod.rs so every async audit write registers with the flush barrier synchronously."
+    );
+  }
+  const shellSrcDir = path.join(ROOT, "crates", "agyrs-shell", "src");
+  for (const rs of walkFiles(shellSrcDir, (_, n) => n.endsWith(".rs"))) {
+    if (isTestOnlyRs(rs, shellSrcDir)) continue;
+    const rel = toPosix(rs);
+    if (rel === "crates/agyrs-shell/src/audit/storage.rs") continue;
+    for (const { lineNo, rawLine, codeLine } of extractProdEntries(readUtf8(rs))) {
+      if (/\bappend_audit_to\b/.test(codeLine)) {
+        addError(
+          "AUDIT_SPAWN_BARRIER_ONLY",
+          `${rel}:${lineNo}: ${rawLine.trim()}`,
+          "Call audit::spawn_audit_append instead of append_audit_to so flush_audit barrier registration stays synchronous."
+        );
+      }
     }
   }
 }
@@ -664,7 +841,8 @@ function checkMarkdownLinksAndSpecs() {
     }
   }
 
-  checkNonGoalsTestAnchors();
+  checkRequiredRegressionTests();
+  checkEnforcedNonGoals();
 }
 
 // ---------------------------------------------------------------------------

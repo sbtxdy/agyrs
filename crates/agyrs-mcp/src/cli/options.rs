@@ -853,4 +853,13 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn one_shot_cli_runtime_config_keeps_workspace_engine_none() {
+        let cfg = super::CommonCliFlags::default().runtime_config();
+        assert!(
+            cfg.workspace_engine.is_none(),
+            "one-shot CLI must never implicitly attach a resident WorkspaceEngine"
+        );
+    }
 }

@@ -14,6 +14,15 @@ use serde_json::Value;
 const MAX_EAGER_SCHEMA_BYTES: usize = 12_000;
 const MAX_ALL_TOOLS_SCHEMA_BYTES: usize = 24_000;
 
+const RETIRED_IDENTIFIERS: &[&str] = &[
+    "job_output",
+    "approval",
+    "approval_mode",
+    "request_status",
+    "request_id",
+    "compact_mode",
+];
+
 fn walk_schema_invariants(tool: &str, path: &str, schema: &Value, violations: &mut Vec<String>) {
     let Some(obj) = schema.as_object() else {
         return;
@@ -34,6 +43,14 @@ fn walk_schema_invariants(tool: &str, path: &str, schema: &Value, violations: &m
     }
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         for (k, v) in props {
+            if RETIRED_IDENTIFIERS
+                .iter()
+                .any(|retired| k == retired || k.starts_with("approval"))
+            {
+                violations.push(format!(
+                    "{tool}{path}.{k} reintroduces retired v4/v5 schema field `{k}`"
+                ));
+            }
             walk_schema_invariants(tool, &format!("{path}.{k}"), v, violations);
         }
     }
@@ -56,6 +73,10 @@ fn locks_public_7_tool_mcp_contract() {
     let mut violations = Vec::new();
     for def in &defs {
         let name = def["name"].as_str().unwrap();
+        assert!(
+            !RETIRED_IDENTIFIERS.contains(&name),
+            "retired v4/v5 tool `{name}` must not be reintroduced"
+        );
         assert!(
             def["title"].as_str().is_some_and(|s| !s.is_empty()),
             "{name} missing title"
