@@ -277,14 +277,7 @@ fn splice_raw_bytes_lossless(
             return Ok(None);
         }
 
-        let rep_slice = if span.raw_start == 0 && has_bom {
-            span.rendered_replacement
-                .strip_prefix('\u{FEFF}')
-                .unwrap_or(&span.rendered_replacement)
-        } else {
-            span.rendered_replacement.as_str()
-        };
-        let encoded_rep = encode_span_payload(rep_slice, encoding, rel_path)?;
+        let encoded_rep = encode_span_payload(&span.rendered_replacement, encoding, rel_path)?;
         out.extend_from_slice(&encoded_rep);
 
         text_cursor = span.raw_end;
@@ -303,18 +296,11 @@ fn splice_raw_bytes_lossless(
 
 fn verify_roundtrip(
     bytes: &[u8],
-    expected_text: &str,
+    expected: &str,
     encoding: DetectedEncoding,
     has_bom: bool,
     rel_path: &str,
 ) -> Result<(), String> {
-    let expected = if has_bom {
-        expected_text
-            .strip_prefix('\u{FEFF}')
-            .unwrap_or(expected_text)
-    } else {
-        expected_text
-    };
     let ok = match encoding {
         DetectedEncoding::Utf8 => {
             let payload = if has_bom {
@@ -359,9 +345,16 @@ pub(crate) fn apply_spans_lossless_bytes(
     has_bom: bool,
     rel_path: &str,
 ) -> Result<Vec<u8>, String> {
-    let raw_spans = build_raw_text_spans(raw_content, normalized_original, spans);
+    let mut raw_spans = build_raw_text_spans(raw_content, normalized_original, spans);
     if raw_spans.is_empty() {
         return Ok(raw_bytes.to_vec());
+    }
+    if has_bom
+        && let Some(first) = raw_spans.first_mut()
+        && first.raw_start == 0
+        && let Some(stripped) = first.rendered_replacement.strip_prefix('\u{FEFF}')
+    {
+        first.rendered_replacement = stripped.to_string();
     }
 
     let mut expected_final_text = String::with_capacity(raw_content.len());

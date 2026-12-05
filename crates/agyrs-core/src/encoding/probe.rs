@@ -169,9 +169,13 @@ pub(super) fn first_invalid_gb18030_offset(buf: &[u8]) -> Option<usize> {
             encoding_rs::DecoderResult::OutputFull => {
                 offset = offset.saturating_add(read);
             }
-            encoding_rs::DecoderResult::Malformed(bad_len, _) => {
+            encoding_rs::DecoderResult::Malformed(bad_len, after_len) => {
                 let consumed = offset.saturating_add(read);
-                return Some(consumed.saturating_sub(usize::from(bad_len)));
+                return Some(
+                    consumed.saturating_sub(
+                        usize::from(bad_len).saturating_add(usize::from(after_len)),
+                    ),
+                );
             }
         }
     }
@@ -374,6 +378,8 @@ mod tests {
             auto_msg.contains("first invalid GB18030 byte at offset 4"),
             "{auto_msg}"
         );
+        // 4-byte GB18030 prefix with invalid 3rd byte (Malformed(1, 1)) must still report offset 4.
+        assert_eq!(first_invalid_gb18030_offset(b"abcd\x81\x30\x20"), Some(4));
 
         // Explicit non-UTF-8 on non-ASCII valid UTF-8 triggers confirmation hint.
         let valid_utf8 = "中文 UTF-8 文本".as_bytes();

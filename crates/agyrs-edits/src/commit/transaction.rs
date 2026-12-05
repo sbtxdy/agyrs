@@ -375,27 +375,30 @@ struct AtomicSwapTarget<'a> {
 /// Publishes a staged temp file exclusively at `target` without overwriting an existing entry:
 /// tries atomic `hard_link(tmp, target)` + unlink `tmp`, falling back to `create_new` only when
 /// the underlying filesystem does not support hard links.
+///
+/// Returns `Ok(Some(tmp))` if `hard_link` succeeded but immediate unlink of `tmp` failed, so
+/// the caller can queue `tmp` for end-of-transaction cleanup and warning reporting.
 fn publish_exclusive_new_file(
     tmp: &Path,
     target: &Path,
     bytes: &[u8],
     meta: Option<&CasMetadata>,
-) -> io::Result<()> {
+) -> io::Result<Option<PathBuf>> {
     match fs::hard_link(tmp, target) {
-        Ok(()) => {
-            let _ = remove_file_ignore_not_found(tmp);
-            Ok(())
-        }
+        Ok(()) => match remove_file_ignore_not_found(tmp) {
+            Ok(()) => Ok(None),
+            Err(_) => Ok(Some(tmp.to_path_buf())),
+        },
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             let _ = remove_file_ignore_not_found(tmp);
             Err(err)
         }
         Err(_) => {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)?;
             let write_res = (|| -> io::Result<()> {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(target)?;
                 file.write_all(bytes)?;
                 file.flush()?;
                 if !cfg!(windows)
@@ -410,9 +413,14 @@ fn publish_exclusive_new_file(
                 let _ = remove_file_ignore_not_found(target);
                 return Err(err);
             }
-            Ok(())
+            Ok(None)
         }
     }
+}
+
+struct SwapOutcomePaths {
+    backup_path: Option<PathBuf>,
+    extra_cleanup_path: Option<PathBuf>,
 }
 
 fn swap_staged_temp_into_target(
@@ -420,7 +428,7 @@ fn swap_staged_temp_into_target(
     tmp: &Path,
     fallback_bytes: Option<&[u8]>,
     fallback_meta: Option<&CasMetadata>,
-) -> Result<Option<PathBuf>, (io::Error, Vec<RollbackFailure>)> {
+) -> Result<SwapOutcomePaths, (io::Error, Vec<RollbackFailure>)> {
     // Use two-step `.agy-bak` swap only when replacing a symlink entry or a case-differing
     // Windows destination. Regular same-path replacements use a single atomic rename so
     // concurrent readers never observe a transient ENOENT gap.
@@ -436,25 +444,38 @@ fn swap_staged_temp_into_target(
             undo_rename_or_record(&bak, dst.restore_target, dst.label, &mut inline_failures);
             return Err((err, inline_failures));
         }
-        return Ok(Some(bak));
+        return Ok(SwapOutcomePaths {
+            backup_path: Some(bak),
+            extra_cleanup_path: None,
+        });
     }
 
     if dst.exclusive_create
         && !dst.existed_on_disk
         && let Some(bytes) = fallback_bytes
     {
-        if let Err(err) = publish_exclusive_new_file(tmp, dst.target, bytes, fallback_meta) {
-            let _ = remove_file_ignore_not_found(tmp);
-            return Err((err, Vec::new()));
+        match publish_exclusive_new_file(tmp, dst.target, bytes, fallback_meta) {
+            Ok(extra_cleanup_path) => {
+                return Ok(SwapOutcomePaths {
+                    backup_path: None,
+                    extra_cleanup_path,
+                });
+            }
+            Err(err) => {
+                let _ = remove_file_ignore_not_found(tmp);
+                return Err((err, Vec::new()));
+            }
         }
-        return Ok(None);
     }
 
     if let Err(err) = rename_with_retry(tmp, dst.target) {
         let _ = remove_file_ignore_not_found(tmp);
         return Err((err, Vec::new()));
     }
-    Ok(None)
+    Ok(SwapOutcomePaths {
+        backup_path: None,
+        extra_cleanup_path: None,
+    })
 }
 
 fn build_staged_meta(plan: &PlannedWrite) -> Option<CasMetadata> {
@@ -476,7 +497,7 @@ fn write_atomic_with_backup(
     bytes: &[u8],
     meta: Option<&CasMetadata>,
     tx: &mut TxState,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<SwapOutcomePaths> {
     if dst.existed_on_disk {
         reject_if_readonly_file(dst.target)?;
     }
@@ -571,7 +592,7 @@ fn commit_parallel_writes<'a>(
         .zip(staged.into_iter().filter_map(Result::ok))
         .collect();
 
-    type SwapOutcome = Result<Option<PathBuf>, (io::Error, Vec<RollbackFailure>)>;
+    type SwapOutcome = Result<SwapOutcomePaths, (io::Error, Vec<RollbackFailure>)>;
     let swap_results: Vec<(usize, SwapOutcome)> = staged_paths
         .par_iter()
         .map(|(idx, tmp)| {
@@ -598,13 +619,16 @@ fn commit_parallel_writes<'a>(
     let mut first_err: Option<io::Error> = None;
     for (idx, res) in swap_results {
         match res {
-            Ok(bak) => {
-                if let Some(ref b) = bak {
+            Ok(outcome) => {
+                if let Some(ref b) = outcome.backup_path {
                     backups_to_clean.push(b.clone());
+                }
+                if let Some(extra) = outcome.extra_cleanup_path {
+                    backups_to_clean.push(extra);
                 }
                 tx.committed.push(CommittedStep::Written {
                     plan_idx: idx,
-                    backup_path: bak,
+                    backup_path: outcome.backup_path,
                 });
             }
             Err((err, inline_failures)) => {
@@ -795,12 +819,16 @@ where
                     is_symlink: plan.dest_original_symlink_target.is_some(),
                     exclusive_create: false,
                 };
-                write_atomic_with_backup(
+                let outcome = write_atomic_with_backup(
                     &dst,
                     &plan.new_bytes,
                     plan.original_meta.as_ref(),
                     &mut tx,
-                )?
+                )?;
+                if let Some(extra) = outcome.extra_cleanup_path {
+                    backups_to_clean.push(extra);
+                }
+                outcome.backup_path
             };
             if let Some(ref bak) = dest_bak {
                 backups_to_clean.push(bak.clone());
@@ -839,7 +867,7 @@ where
                     is_symlink: plan.original_symlink_target.is_some(),
                     exclusive_create: plan.created && !plan.existed && plan.restore_link.is_none(),
                 };
-                let bak = if let Some(link) = &plan.restore_link {
+                let outcome = if let Some(link) = &plan.restore_link {
                     if dst.existed_on_disk {
                         reject_if_readonly_file(dst.target)?;
                     }
@@ -858,12 +886,15 @@ where
                     let staged_meta = build_staged_meta(plan);
                     write_atomic_with_backup(&dst, &plan.new_bytes, staged_meta.as_ref(), &mut tx)?
                 };
-                if let Some(ref b) = bak {
+                if let Some(ref b) = outcome.backup_path {
                     backups_to_clean.push(b.clone());
+                }
+                if let Some(extra) = outcome.extra_cleanup_path {
+                    backups_to_clean.push(extra);
                 }
                 tx.committed.push(CommittedStep::Written {
                     plan_idx: idx,
-                    backup_path: bak,
+                    backup_path: outcome.backup_path,
                 });
                 #[cfg(windows)]
                 if plan.restore_link.is_none()
