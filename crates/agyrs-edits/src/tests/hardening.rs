@@ -549,3 +549,112 @@ async fn long_filename_edit_and_delete_avoid_enametoolong() {
     assert!(!target.exists(), "long filename should be deleted");
     assert_no_temp_residue(dir.path());
 }
+
+#[tokio::test]
+async fn mixed_eol_context_hunk_preserves_untouched_line_endings_and_bomless_utf16_roundtrips() {
+    let dir = TestDir::new("wave2-mixed-eol-utf16");
+
+    // 1. Mixed LF/CRLF file edited with a multi-line context hunk must keep untouched EOLs exact.
+    let mixed = dir.path().join("mixed.txt");
+    fs::write(&mixed, b"alpha\r\nbeta\ngamma_old\r\ndelta\nepsilon\r\n").expect("write mixed");
+    let out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "mixed.txt",
+                "hunks": [{
+                    "target": "alpha\nbeta\ngamma_old\ndelta\nepsilon",
+                    "replacement": "alpha\nbeta\ngamma_new\ndelta\nepsilon"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "mixed EOL edit failed: {}", out.text);
+    assert_eq!(
+        fs::read(&mixed).expect("read mixed"),
+        b"alpha\r\nbeta\ngamma_new\r\ndelta\nepsilon\r\n"
+    );
+
+    // 2. BOM-less UTF-16LE file edit preserves BOM-less UTF-16LE encoding and line endings.
+    let utf16 = dir.path().join("nobom_utf16.txt");
+    let orig_utf16 = encode_text_buffer(
+        "first line\r\nsecond 中文\r\nthird line\r\n",
+        DetectedEncoding::Utf16Le,
+        false,
+    );
+    fs::write(&utf16, &orig_utf16).expect("write bomless utf16le");
+    let out_u16 = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "nobom_utf16.txt",
+                "hunks": [{
+                    "target": "second 中文",
+                    "replacement": "second 更新"
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !out_u16.is_error,
+        "bomless utf16le edit failed: {}",
+        out_u16.text
+    );
+    let updated_raw = fs::read(&utf16).expect("read updated utf16le");
+    assert_eq!(
+        updated_raw,
+        encode_text_buffer(
+            "first line\r\nsecond 更新\r\nthird line\r\n",
+            DetectedEncoding::Utf16Le,
+            false
+        )
+    );
+    assert_no_temp_residue(dir.path());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_case_and_trailing_dot_aliases_dedup_and_block_duplicate_creates() {
+    let dir = TestDir::new("wave2-win-aliases");
+    let file = dir.path().join("sample.txt");
+    fs::write(&file, "one\ntwo\n").expect("write sample");
+
+    // Same existing file referenced via different case and trailing dot merges cleanly.
+    let merged = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "sample.txt", "hunks": [{ "target": "one", "replacement": "ONE" }] },
+                { "path": "SAMPLE.TXT.", "hunks": [{ "target": "two", "replacement": "TWO" }] }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!merged.is_error, "alias merge failed: {}", merged.text);
+    assert_eq!(fs::read_to_string(&file).expect("read"), "ONE\nTWO\n");
+
+    // Duplicate creates for trailing-dot alias must collide and fail cleanly.
+    let dup_create = run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "fresh.txt", "create": "a\n" },
+                { "path": "FRESH.TXT.", "create": "b\n" }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        dup_create.is_error,
+        "duplicate alias create should fail: {}",
+        dup_create.text
+    );
+    assert!(!dir.path().join("fresh.txt").exists());
+    assert_no_temp_residue(dir.path());
+}

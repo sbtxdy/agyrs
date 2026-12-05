@@ -1,8 +1,8 @@
 //! Mixed-encoding text decoding and binary detection for `batch_search` and AST analysis.
 
 use agyrs_core::encoding::{
-    DecodedText, RequestedEncoding, TextEncodingError, decode_text_buffer, detect_utf16_bom,
-    has_utf8_bom, is_likely_binary, is_likely_binary_text_buffer,
+    DecodedText, RequestedEncoding, TextEncodingError, decode_text_buffer, detect_bomless_utf16,
+    detect_utf16_bom, has_utf8_bom, is_likely_binary, is_likely_binary_text_buffer,
 };
 use std::borrow::Cow;
 use std::fs::File;
@@ -95,6 +95,13 @@ pub(crate) fn decode_bytes_for_search<'a>(
     ) {
         return map_decode_result(
             decode_text_buffer(raw_bytes, rel_file, encoding, true),
+            rel_file,
+        );
+    }
+
+    if encoding == RequestedEncoding::Auto && detect_bomless_utf16(raw_bytes).is_some() {
+        return map_decode_result(
+            decode_text_buffer(raw_bytes, rel_file, RequestedEncoding::Auto, true),
             rel_file,
         );
     }

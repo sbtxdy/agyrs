@@ -1,6 +1,8 @@
 //! Decode and normalize a cold file in chunks. Ambiguous BOM-less Auto input retries
 //! GB18030 on the same handle if strict UTF-8 fails anywhere in the file.
-use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
+use agyrs_core::encoding::{
+    RequestedEncoding, Utf16BomKind, detect_bomless_utf16_sample, normalize_crlf_cow,
+};
 use encoding_rs::{DecoderResult, Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -16,16 +18,25 @@ pub(super) fn read_normalized<T>(
     make: impl Fn() -> T,
     push: impl Fn(&mut T, &str) -> Result<(), String>,
 ) -> Result<T, String> {
+    let file_size = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok());
     let mut reader = BufReader::with_capacity(32 * 1024, file);
     let prefix = reader.fill_buf().map_err(|e| e.to_string())?;
     let bom = Encoding::for_bom(prefix);
     let (encoding, skip) = match (requested, bom) {
         (RequestedEncoding::Auto, Some(b)) => b,
+        (RequestedEncoding::Auto, None) => match detect_bomless_utf16_sample(prefix, file_size) {
+            Some(Utf16BomKind::Le) => (UTF_16LE, 0),
+            Some(Utf16BomKind::Be) => (UTF_16BE, 0),
+            None => (UTF_8, 0),
+        },
         (RequestedEncoding::Gb18030 | RequestedEncoding::Gbk, Some(b)) if b.0 == UTF_8 => b,
         (RequestedEncoding::Utf8, Some(b)) if b.0 == UTF_8 => b,
         (RequestedEncoding::Utf16Le, Some(b)) if b.0 == UTF_16LE => b,
         (RequestedEncoding::Utf16Be, Some(b)) if b.0 == UTF_16BE => b,
-        (RequestedEncoding::Auto | RequestedEncoding::Utf8, _) => (UTF_8, 0),
+        (RequestedEncoding::Utf8, _) => (UTF_8, 0),
         (RequestedEncoding::Utf16Le, _) => (UTF_16LE, 0),
         (RequestedEncoding::Utf16Be, _) => (UTF_16BE, 0),
         (RequestedEncoding::Gb18030 | RequestedEncoding::Gbk, _) => (GB18030, 0),

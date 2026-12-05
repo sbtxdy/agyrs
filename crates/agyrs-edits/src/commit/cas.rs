@@ -4,6 +4,7 @@ use crate::commit::fs_ops::{
     CappedReadError, canonicalize_target_path, find_matching_read_only_dir, is_git_internal_path,
     is_path_within_dir, normalize_path_key, read_file_bytes_capped,
 };
+use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use agyrs_core::paths::to_posix_path;
@@ -149,6 +150,24 @@ fn check_single_plan_cas(
         return Some(error);
     }
 
+    let replaces_source_inode = match plan.kind {
+        PlanKind::Write => {
+            plan.existed
+                && !plan.dest_was_vacated_in_batch
+                && plan.original_symlink_target.is_none()
+        }
+        PlanKind::Rename => {
+            (!plan.is_case_only_rename || plan.hunk_count > 0)
+                && plan.original_symlink_target.is_none()
+        }
+        PlanKind::Delete => false,
+    };
+    if replaces_source_inode
+        && let Err(err) = reject_if_hardlinked(path, false, &plan.rel_path, "modify")
+    {
+        return Some(err);
+    }
+
     if plan.kind == PlanKind::Rename
         && !plan.is_case_only_rename
         && !plan.dest_was_vacated_in_batch
@@ -164,7 +183,15 @@ fn check_single_plan_cas(
             !plan.dest_existed,
             now,
         );
-        return describe_cas_mismatch(dest, dest_path, label, conflicts);
+        if let Some(err) = describe_cas_mismatch(dest, dest_path, label, conflicts) {
+            return Some(err);
+        }
+        if plan.dest_existed
+            && plan.dest_original_symlink_target.is_none()
+            && let Err(err) = reject_if_hardlinked(dest_path, false, label, "overwrite")
+        {
+            return Some(err);
+        }
     }
     None
 }

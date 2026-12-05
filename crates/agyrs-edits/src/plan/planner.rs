@@ -4,18 +4,17 @@ use crate::commit::fs_ops::{
     DirCaseCache, format_capped_read_error, normalize_path_key, read_file_bytes_capped,
     read_overwrite_original,
 };
+use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::LockConflicts;
-use crate::plan::hunk_plan::{
-    apply_spans_preserving_mixed_eol, count_lines, plan_hunks_for_content,
-};
+use crate::plan::eol_splice::apply_spans_lossless_bytes;
+use crate::plan::hunk_plan::{count_lines, plan_hunks_for_content};
 use crate::plan::rename_plan::plan_rename_batch;
 use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, MergedEditEntry, PlanKind, PlannedWrite};
 use agyrs_core::encoding::{
-    DetectedEncoding, RequestedEncoding, decode_text_buffer_with_gb_fallback, detect_eol_info,
-    encode_text_buffer, encode_text_buffer_strict,
+    DetectedEncoding, RequestedEncoding, decode_text_buffer_with_gb_fallback, encode_text_buffer,
+    encode_text_buffer_strict,
 };
 use rayon::prelude::*;
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::io;
@@ -69,6 +68,7 @@ pub(crate) fn read_and_plan_text_hunks(
                 conflicts,
             )]
         })?;
+    reject_if_hardlinked(src_path, true, &item.rel_path, "modify").map_err(|e| vec![e])?;
 
     let decoded = match decode_text_buffer_with_gb_fallback(
         &raw_bytes,
@@ -86,7 +86,7 @@ pub(crate) fn read_and_plan_text_hunks(
                     "hunk edits would corrupt non-UTF-8/GB18030 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true"
                 };
                 return Err(vec![format!(
-                    "{}: file is not valid UTF-8 or GB18030 ({detail})",
+                    "{}: file is not valid UTF-8 or GB18030 ({detail}; {msg})",
                     item.rel_path
                 )]);
             }
@@ -94,19 +94,13 @@ pub(crate) fn read_and_plan_text_hunks(
         }
     };
 
-    let (eol, raw_for_mixed, normalized_original) =
-        if !decoded.raw_content.as_bytes().contains(&b'\r') {
-            ("\n", None, decoded.raw_content)
-        } else {
-            let info = detect_eol_info(&decoded.raw_content);
-            if !info.mixed_eol && info.eol != "\r\n" {
-                (info.eol, None, decoded.raw_content)
-            } else {
-                let norm = decoded.raw_content.replace("\r\n", "\n");
-                let raw = info.mixed_eol.then_some(decoded.raw_content);
-                (info.eol, raw, norm)
-            }
-        };
+    let (raw_for_splice, normalized_original) = if !decoded.raw_content.as_bytes().contains(&b'\r')
+    {
+        (None, decoded.raw_content)
+    } else {
+        let norm = decoded.raw_content.replace("\r\n", "\n");
+        (Some(decoded.raw_content), norm)
+    };
     let stale = item.expected_rev.as_deref().and_then(|expected| {
         let actual = agyrs_core::rev::content_rev(&normalized_original);
         (actual != expected).then_some((expected, actual))
@@ -128,27 +122,19 @@ pub(crate) fn read_and_plan_text_hunks(
 
     let normalized_unchanged = planned.new_normalized == normalized_original;
     let (new_bytes, is_no_op) = if !normalized_unchanged {
-        let final_text: Cow<'_, str> = if let Some(ref raw_content) = raw_for_mixed {
-            Cow::Owned(apply_spans_preserving_mixed_eol(
-                raw_content,
-                normalized_original.len(),
-                &planned.spans,
-                eol,
-            ))
-        } else if eol == "\r\n" {
-            Cow::Owned(planned.new_normalized.replace('\n', "\r\n"))
-        } else {
-            Cow::Borrowed(planned.new_normalized.as_str())
-        };
-        let encoded = match encode_text_buffer_strict(
-            &final_text,
+        let raw_text_ref = raw_for_splice
+            .as_deref()
+            .unwrap_or(normalized_original.as_str());
+        let encoded = apply_spans_lossless_bytes(
+            &raw_bytes,
+            raw_text_ref,
+            &normalized_original,
+            &planned.spans,
             decoded.encoding,
             decoded.has_bom,
             &item.rel_path,
-        ) {
-            Ok(bytes) => bytes,
-            Err(err) => return Err(vec![format!("{}: {err}", item.rel_path)]),
-        };
+        )
+        .map_err(|err| vec![err])?;
         let unchanged = encoded == raw_bytes;
         (encoded, unchanged)
     } else {
@@ -406,6 +392,7 @@ fn inspect_existing_create_target(
             item.rel_path
         ));
     }
+    reject_if_hardlinked(&item.write_target_path, false, &item.rel_path, "overwrite")?;
     let (orig_bytes, read_meta) = read_overwrite_original(
         &item.write_target_path,
         lst.len(),

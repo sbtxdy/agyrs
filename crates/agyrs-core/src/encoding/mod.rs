@@ -1,5 +1,16 @@
 //! Multi-encoding text decoding/encoding with UTF-16 BOM, GB18030, and EOL preservation.
 
+mod probe;
+
+use probe::{
+    candidate_encodings_for_buffer, first_invalid_gb18030_offset, format_auto_gb_decode_error,
+    format_binary_file_label, format_utf8_decode_error,
+};
+pub use probe::{
+    detect_binary_magic_label, detect_bomless_utf16, detect_bomless_utf16_sample,
+    diagnose_explicit_encoding_ambiguity,
+};
+
 use std::borrow::Cow;
 use std::io::Read;
 use std::path::Path;
@@ -124,6 +135,8 @@ pub fn is_likely_binary_text_buffer(
                     return true;
                 }
                 has_utf16_nul_code_unit(&buf[2..])
+            } else if detect_bomless_utf16_sample(buf, file_size).is_some() {
+                false
             } else {
                 is_likely_binary(buf)
             }
@@ -162,7 +175,9 @@ fn decode_utf16_payload(
         )));
     }
     if has_utf16_nul_code_unit(payload) {
-        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+        return Err(TextEncodingError::BinaryFile(format_binary_file_label(
+            buf, file_path,
+        )));
     }
     let units: Vec<u16> = payload
         .as_chunks::<2>()
@@ -210,7 +225,9 @@ pub fn decode_text_buffer(
         }
         RequestedEncoding::Gb18030 | RequestedEncoding::Gbk => {
             if is_likely_binary(buf) {
-                return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+                return Err(TextEncodingError::BinaryFile(format_binary_file_label(
+                    buf, file_path,
+                )));
             }
             let (cow, actual_encoding, had_errors) = encoding_rs::GB18030.decode(buf);
             if had_errors {
@@ -219,8 +236,20 @@ pub fn decode_text_buffer(
                 } else {
                     "GB18030"
                 };
+                let off = first_invalid_gb18030_offset(buf)
+                    .map(|o| format!(" at byte offset {o}"))
+                    .unwrap_or_default();
+                let candidates = candidate_encodings_for_buffer(buf, requested);
+                let cand_hint = if candidates.is_empty() {
+                    String::new()
+                } else {
+                    format!("; candidates: {}", candidates.join(", "))
+                };
+                let utf8_note = diagnose_explicit_encoding_ambiguity(buf, requested)
+                    .map(|n| format!("; {n}"))
+                    .unwrap_or_default();
                 return Err(TextEncodingError::Encoding(format!(
-                    "Failed to decode {label} file (invalid byte sequence): {file_path}"
+                    "Failed to decode {label} file (invalid byte sequence{off}{cand_hint}{utf8_note}): {file_path}"
                 )));
             }
             let (encoding, has_bom) = if actual_encoding == encoding_rs::UTF_8 {
@@ -242,18 +271,27 @@ pub fn decode_text_buffer(
                 };
                 return decode_utf16_payload(buf, enc, true, file_path);
             }
+            if let Some(kind) = detect_bomless_utf16(buf) {
+                let enc = match kind {
+                    Utf16BomKind::Le => DetectedEncoding::Utf16Le,
+                    Utf16BomKind::Be => DetectedEncoding::Utf16Be,
+                };
+                return decode_utf16_payload(buf, enc, false, file_path);
+            }
         }
         RequestedEncoding::Utf8 => {}
     }
 
     if is_likely_binary(buf) {
-        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+        return Err(TextEncodingError::BinaryFile(format_binary_file_label(
+            buf, file_path,
+        )));
     }
 
     let valid_utf8 = std::str::from_utf8(buf).is_ok();
     if !valid_utf8 && fatal_non_utf8 {
-        return Err(TextEncodingError::Encoding(format!(
-            "File is not valid UTF-8 (pass encoding: \"gb18030\" or convert to UTF-8): {file_path}"
+        return Err(TextEncodingError::Encoding(format_utf8_decode_error(
+            buf, file_path,
         )));
     }
     let has_bom = valid_utf8 && has_utf8_bom(buf);
@@ -306,6 +344,41 @@ pub fn encode_text_buffer(
         DetectedEncoding::Gb18030 => {
             let (cow, _, _) = encoding_rs::GB18030.encode(body);
             cow.into_owned()
+        }
+    }
+}
+
+/// Strict payload encoder for in-place text fragments (does not prepend a BOM and does not
+/// strip mid-file `U+FEFF` scalars).
+pub fn encode_text_fragment_strict(
+    text: &str,
+    encoding: DetectedEncoding,
+    file_path: &str,
+) -> Result<Vec<u8>, TextEncodingError> {
+    match encoding {
+        DetectedEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
+        DetectedEncoding::Utf16Le => {
+            let mut out = Vec::with_capacity(text.len().saturating_mul(2));
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            Ok(out)
+        }
+        DetectedEncoding::Utf16Be => {
+            let mut out = Vec::with_capacity(text.len().saturating_mul(2));
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            Ok(out)
+        }
+        DetectedEncoding::Gb18030 => {
+            let (cow, _, had_unmappable) = encoding_rs::GB18030.encode(text);
+            if had_unmappable {
+                return Err(TextEncodingError::Encoding(format!(
+                    "Failed to encode GB18030 file without data loss (contains unmappable Unicode characters): {file_path}"
+                )));
+            }
+            Ok(cow.into_owned())
         }
     }
 }
@@ -364,12 +437,15 @@ pub(crate) fn decode_text_vec_core(
 ) -> Result<(DecodedText, bool), TextEncodingError> {
     if !matches!(requested, RequestedEncoding::Auto | RequestedEncoding::Utf8)
         || detect_utf16_bom(&buf).is_some()
+        || (requested == RequestedEncoding::Auto && detect_bomless_utf16(&buf).is_some())
     {
         return decode_text_buffer(&buf, file_path, requested, fatal_non_utf8).map(|d| (d, false));
     }
 
     if is_likely_binary(&buf) {
-        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+        return Err(TextEncodingError::BinaryFile(format_binary_file_label(
+            &buf, file_path,
+        )));
     }
 
     let utf8_bom = has_utf8_bom(&buf);
@@ -407,8 +483,9 @@ pub(crate) fn decode_text_vec_core(
             Ok(decoded) => return Ok((decoded, true)),
             Err(TextEncodingError::BinaryFile(p)) => return Err(TextEncodingError::BinaryFile(p)),
             Err(_) if fatal_non_utf8 => {
-                return Err(TextEncodingError::Encoding(format!(
-                    "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
+                return Err(TextEncodingError::Encoding(format_auto_gb_decode_error(
+                    &non_utf8_buf,
+                    file_path,
                 )));
             }
             Err(_) => {
@@ -430,8 +507,9 @@ pub(crate) fn decode_text_vec_core(
     }
 
     if fatal_non_utf8 {
-        return Err(TextEncodingError::Encoding(format!(
-            "File is not valid UTF-8 (pass encoding: \"gb18030\" or convert to UTF-8): {file_path}"
+        return Err(TextEncodingError::Encoding(format_utf8_decode_error(
+            &non_utf8_buf,
+            file_path,
         )));
     }
     let raw_content = String::from_utf8_lossy(&non_utf8_buf).into_owned();
@@ -475,11 +553,16 @@ pub fn decode_text_buffer_with_gb_fallback(
     requested: RequestedEncoding,
     fatal_non_utf8: bool,
 ) -> Result<DecodedText, TextEncodingError> {
-    if !matches!(requested, RequestedEncoding::Auto) || detect_utf16_bom(buf).is_some() {
+    if !matches!(requested, RequestedEncoding::Auto)
+        || detect_utf16_bom(buf).is_some()
+        || detect_bomless_utf16(buf).is_some()
+    {
         return decode_text_buffer(buf, file_path, requested, fatal_non_utf8);
     }
     if is_likely_binary(buf) {
-        return Err(TextEncodingError::BinaryFile(file_path.to_string()));
+        return Err(TextEncodingError::BinaryFile(format_binary_file_label(
+            buf, file_path,
+        )));
     }
     let utf8_bom = has_utf8_bom(buf);
     let utf8_slice = if utf8_bom { &buf[3..] } else { buf };
@@ -493,8 +576,8 @@ pub fn decode_text_buffer_with_gb_fallback(
     match decode_text_buffer(buf, file_path, RequestedEncoding::Gb18030, true) {
         Ok(decoded) => Ok(decoded),
         Err(TextEncodingError::BinaryFile(p)) => Err(TextEncodingError::BinaryFile(p)),
-        Err(_) if fatal_non_utf8 => Err(TextEncodingError::Encoding(format!(
-            "File is not valid UTF-8 or GB18030 (pass explicit encoding or convert to UTF-8): {file_path}"
+        Err(_) if fatal_non_utf8 => Err(TextEncodingError::Encoding(format_auto_gb_decode_error(
+            buf, file_path,
         ))),
         Err(_) => Ok(DecodedText {
             encoding: DetectedEncoding::Utf8,

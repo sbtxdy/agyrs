@@ -2,8 +2,9 @@
 
 use crate::commit::fs_ops::{
     canonicalize_link_path, canonicalize_target_path, find_matching_read_only_dir,
-    is_git_internal_path, is_path_within_dir, normalize_path_key,
+    is_git_internal_path, is_path_within_dir,
 };
+use crate::commit::identity::{PathIdentity, resolve_path_identity};
 use crate::types::{EditHunk, FileEditInput, MergedEditEntry};
 use agyrs_core::paths::{
     is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical, rel_posix_under,
@@ -175,10 +176,10 @@ fn resolve_safe_paths(
 }
 
 fn collect_entries_and_check_collisions(
-    merged_order: &[String],
-    mut merged_by_path: HashMap<String, MergedEditEntry>,
-    create_order: &[String],
-    mut creates_by_path: HashMap<String, MergedEditEntry>,
+    merged_order: &[PathIdentity],
+    mut merged_by_path: HashMap<PathIdentity, MergedEditEntry>,
+    create_order: &[PathIdentity],
+    mut creates_by_path: HashMap<PathIdentity, MergedEditEntry>,
     errors: &mut Vec<String>,
 ) -> Vec<MergedEditEntry> {
     let mut vacated_keys = HashSet::new();
@@ -186,7 +187,7 @@ fn collect_entries_and_check_collisions(
         if item.delete {
             vacated_keys.insert(src_key.clone());
         } else if let Some(ref ren_target) = item.rename_target_path
-            && normalize_path_key(ren_target) != *src_key
+            && resolve_path_identity(ren_target, false) != *src_key
         {
             vacated_keys.insert(src_key.clone());
         }
@@ -230,16 +231,16 @@ fn collect_entries_and_check_collisions(
     all_entries.extend(hunks_only);
     all_entries.extend(creates);
 
-    let mut claimed_dest_owners: HashMap<String, String> = HashMap::new();
+    let mut claimed_dest_owners: HashMap<PathIdentity, String> = HashMap::new();
     for item in &all_entries {
         if item.delete {
             continue;
         }
-        let final_dest = item
-            .rename_target_path
-            .as_deref()
-            .unwrap_or(&item.write_target_path);
-        let dest_key = normalize_path_key(final_dest);
+        let (final_dest, follow_symlinks) = match item.rename_target_path.as_deref() {
+            Some(ren) => (ren, false),
+            None => (item.write_target_path.as_path(), item.create.is_none()),
+        };
+        let dest_key = resolve_path_identity(final_dest, follow_symlinks);
         if let Some(prev_owner) = claimed_dest_owners.get(&dest_key) {
             let dest_label = item.rename_rel_path.as_deref().unwrap_or(&item.rel_path);
             errors.push(format!(
@@ -258,7 +259,7 @@ struct ValidatedEntry {
     expected_rev: Option<String>,
     abs_path: PathBuf,
     write_target_path: PathBuf,
-    path_key: String,
+    path_key: PathIdentity,
     rel_path: String,
     create: Option<String>,
     overwrite: bool,
@@ -355,7 +356,7 @@ fn validate_single_entry(
         boundary,
         read_only_dirs,
     )?;
-    let path_key = normalize_path_key(&write_target_path);
+    let path_key = resolve_path_identity(&write_target_path, !operates_on_link);
 
     if has_create {
         return Ok(ValidatedEntry {
@@ -433,10 +434,10 @@ pub(crate) fn merge_and_validate_entries(
             .collect()
     };
 
-    let mut merged_by_path: HashMap<String, MergedEditEntry> = HashMap::new();
-    let mut merged_order: Vec<String> = Vec::new();
-    let mut creates_by_path: HashMap<String, MergedEditEntry> = HashMap::new();
-    let mut create_order: Vec<String> = Vec::new();
+    let mut merged_by_path: HashMap<PathIdentity, MergedEditEntry> = HashMap::new();
+    let mut merged_order: Vec<PathIdentity> = Vec::new();
+    let mut creates_by_path: HashMap<PathIdentity, MergedEditEntry> = HashMap::new();
+    let mut create_order: Vec<PathIdentity> = Vec::new();
     let mut errors = Vec::new();
 
     for outcome in validated {
@@ -502,7 +503,9 @@ pub(crate) fn merge_and_validate_entries(
             }
             if has_rename {
                 if let Some(ref prev_ren) = existing.rename_target_path
-                    && entry.rename_target_path.as_deref() != Some(prev_ren.as_path())
+                    && entry.rename_target_path.as_deref().is_none_or(|cur| {
+                        resolve_path_identity(cur, false) != resolve_path_identity(prev_ren, false)
+                    })
                 {
                     errors.push(format!(
                         "{}: conflicting 'renameTo' destinations across duplicate entries",

@@ -443,12 +443,7 @@ pub(crate) fn is_git_internal_path(file_path: &Path) -> bool {
 }
 
 pub(crate) fn normalize_path_key(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s.into_owned()
-    }
+    crate::commit::identity::normalize_identity_path_key(path)
 }
 
 pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {

@@ -5,6 +5,7 @@ use crate::commit::fs_ops::{
     DirCaseCache, canonicalize_target_path, format_capped_read_error,
     has_windows_parent_dir_case_change, normalize_path_key, read_file_bytes_capped,
 };
+use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::{
     build_write_plan_from_hunks, cas_meta_from_fs, check_max_edit_file_size,
@@ -105,6 +106,12 @@ fn inspect_rename_destination(
             dst_lst.len()
         ));
     }
+    reject_if_hardlinked(
+        effective_dest_path,
+        false,
+        &item.rel_path,
+        &format!("overwrite rename destination '{rename_rel}' on"),
+    )?;
     let (bytes, read_meta) = read_file_bytes_capped(effective_dest_path, MAX_EDIT_FILE_BYTES)
         .map_err(|err| {
             format_capped_read_error(
@@ -128,6 +135,7 @@ fn inspect_rename_destination(
 fn inspect_rename_source(
     item: &MergedEditEntry,
     effective_src_path: PathBuf,
+    is_pure_case_only: bool,
     conflicts: &LockConflicts,
 ) -> Result<MoveSourceState, Vec<String>> {
     let src_lst = match fs::symlink_metadata(&effective_src_path) {
@@ -177,6 +185,10 @@ fn inspect_rename_source(
             });
         }
         check_max_edit_file_size(&item.rel_path, src_lst.len()).map_err(|e| vec![e])?;
+        if !is_pure_case_only {
+            reject_if_hardlinked(&effective_src_path, false, &item.rel_path, "rename")
+                .map_err(|e| vec![e])?;
+        }
         let (orig_buf, read_meta) =
             read_file_bytes_capped(&effective_src_path, MAX_EDIT_FILE_BYTES).map_err(|err| {
                 vec![format_capped_read_error(
@@ -303,7 +315,7 @@ fn plan_same_key_rename(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(&dst_base);
-        match inspect_rename_source(item, src_path, conflicts) {
+        match inspect_rename_source(item, src_path, item.hunks.is_empty(), conflicts) {
             Ok(source) => plans.push(build_rename_plan(
                 item,
                 source,
@@ -318,7 +330,7 @@ fn plan_same_key_rename(
 
     if item.hunks.is_empty() {
         if item.expected_rev.is_some() {
-            match inspect_rename_source(item, src_path.clone(), conflicts) {
+            match inspect_rename_source(item, src_path.clone(), true, conflicts) {
                 Ok(source) => {
                     let mut plan =
                         build_rename_plan(item, source, src_path, false, RenameDestInfo::default());
@@ -451,7 +463,7 @@ pub(crate) fn plan_rename_batch(
         let actual_src = dir_cache
             .resolve_actual_disk_path(&state.item.write_target_path)
             .unwrap_or_else(|| state.item.write_target_path.clone());
-        match inspect_rename_source(state.item, actual_src, conflicts) {
+        match inspect_rename_source(state.item, actual_src, false, conflicts) {
             Ok(source) => state.source = Some(source),
             Err(errs) => {
                 state.status = MoveStatus::Failed;

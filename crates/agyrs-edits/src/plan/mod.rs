@@ -3,6 +3,7 @@
 pub(crate) mod anchored;
 pub(crate) mod closest_region;
 pub(crate) mod diagnostics;
+pub(crate) mod eol_splice;
 pub(crate) mod hunk_plan;
 pub(crate) mod matcher;
 pub(crate) mod planner;

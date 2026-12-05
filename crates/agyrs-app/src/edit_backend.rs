@@ -359,4 +359,134 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn apply_edits_refuses_hardlinked_modifications_until_unlinked() {
+        super::install_windows_platform_fs();
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-app-hardlink-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "hello = 1\n").expect("write a");
+        std::fs::hard_link(&a, &b).expect("hardlink");
+
+        let cfg = agyrs_core::ToolRuntimeConfig::default();
+
+        // 1. Hunk edit on hardlinked file is rejected without breaking hard link.
+        let edit_err = agyrs_edits::run_apply_edits(
+            serde_json::json!({
+                "edits": [{
+                    "path": "a.txt",
+                    "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }]
+                }]
+            }),
+            &dir,
+            cfg,
+        )
+        .await;
+        assert!(
+            edit_err.is_error,
+            "hardlinked edit must fail: {}",
+            edit_err.text
+        );
+        assert!(
+            edit_err.text.contains("hardlinked file (2 links)"),
+            "{}",
+            edit_err.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&a).expect("a intact"),
+            "hello = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).expect("b intact"),
+            "hello = 1\n"
+        );
+        assert_eq!(
+            agyrs_edits::query_file_identity(&a, true)
+                .expect("id")
+                .expect("some")
+                .n_links,
+            2
+        );
+
+        // 2. create + overwrite: true on hardlinked file is also rejected.
+        let ow_err = agyrs_edits::run_apply_edits(
+            serde_json::json!({
+                "edits": [{ "path": "a.txt", "create": "replaced\n", "overwrite": true }]
+            }),
+            &dir,
+            cfg,
+        )
+        .await;
+        assert!(
+            ow_err.is_error,
+            "hardlinked overwrite must fail: {}",
+            ow_err.text
+        );
+        assert!(
+            ow_err.text.contains("hardlinked file (2 links)"),
+            "{}",
+            ow_err.text
+        );
+
+        // 3. renameTo on hardlinked source is rejected.
+        let ren_err = agyrs_edits::run_apply_edits(
+            serde_json::json!({
+                "edits": [{ "path": "a.txt", "renameTo": "c.txt" }]
+            }),
+            &dir,
+            cfg,
+        )
+        .await;
+        assert!(
+            ren_err.is_error,
+            "hardlinked rename must fail: {}",
+            ren_err.text
+        );
+        assert!(
+            ren_err.text.contains("hardlinked file (2 links)"),
+            "{}",
+            ren_err.text
+        );
+
+        // 4. Explicit delete of the extra hardlink succeeds, after which editing a.txt succeeds.
+        let del_ok = agyrs_edits::run_apply_edits(
+            serde_json::json!({
+                "edits": [{ "path": "b.txt", "delete": true }]
+            }),
+            &dir,
+            cfg,
+        )
+        .await;
+        assert!(
+            !del_ok.is_error,
+            "delete extra hardlink failed: {}",
+            del_ok.text
+        );
+        let edit_ok = agyrs_edits::run_apply_edits(
+            serde_json::json!({
+                "edits": [{
+                    "path": "a.txt",
+                    "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }]
+                }]
+            }),
+            &dir,
+            cfg,
+        )
+        .await;
+        assert!(
+            !edit_ok.is_error,
+            "edit after unlink failed: {}",
+            edit_ok.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&a).expect("a updated"),
+            "hello = 2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
