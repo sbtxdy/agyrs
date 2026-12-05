@@ -1,13 +1,22 @@
 //! Root and per-subcommand CLI help text.
 
-pub fn root_help_text() -> String {
+use crate::tools::TOOL_SPECS;
+use std::sync::OnceLock;
+
+fn code_tool_names() -> Vec<&'static str> {
+    TOOL_SPECS.iter().map(|spec| spec.name).collect()
+}
+
+pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
+    let tools_csv = tool_names.join(",");
     format!(
         "agyrs {} — Windows unified MCP, code tools and terminal\n\
          \n\
          Usage:\n\
-           agyrs [--profile all|code|shell] [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--eager-tools CSV|none] [--read-only] [--workspace DIR] [--ipc] [--hot-reload]  Start unified MCP stdio server\n\
-           agyrs mcp [--profile all|code|shell] [--tools ...] [--eager-tools CSV|none] [--read-only] [--workspace DIR] [--ipc] [--hot-reload]  Start unified MCP stdio server explicitly\n\
+           agyrs [MCP_OPTIONS]                                      Start unified MCP stdio server\n\
+           agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
+           agyrs hook-post-tool                                     PostToolUse cache-invalidation hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
@@ -26,6 +35,11 @@ pub fn root_help_text() -> String {
            agyrs --build-info                                       Print compile-time build provenance JSON\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
+         MCP server options:\n\
+           --profile all|code|shell  --tools CSV  --eager-tools CSV|none  --read-only\n\
+           --read-only-dir DIR  --writable-dir DIR  --workspace DIR  --ipc  --hot-reload\n\
+           Available --tools: {tools_csv}\n\
+         \n\
          Exit codes:\n\
            0  Success (result on stdout)\n\
            1  Tool/business failure (diagnostics on stderr)\n\
@@ -34,31 +48,55 @@ pub fn root_help_text() -> String {
     )
 }
 
+pub fn root_help_text() -> String {
+    root_help_text_for_tools(&code_tool_names())
+}
+
+pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
+    let tools_csv = tool_names.join(",");
+    format!(
+        "Usage: agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]\n\
+         \n\
+         Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
+         Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
+         Equivalent to invoking `agyrs` with no subcommand.\n\
+         \n\
+         Options:\n\
+           --profile <MODE>         Tool surface profile: all (default) | code | shell\n\
+           --tools <CSV>            Comma-separated subset of MCP tools to expose:\n\
+                                    {tools_csv}\n\
+           --eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)\n\
+           --read-only              Expose only read-only tools (annotations.readOnlyHint == true)\n\
+           --read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
+           --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)\n\
+           --workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)\n\
+           --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
+           --hot-reload             Run a thin stdio supervisor supporting zero-disconnect worker hot-reloads\n\
+           -h, --help               Show this help"
+    )
+}
+
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
+    static MCP_HELP: OnceLock<String> = OnceLock::new();
     match subcmd {
         "mcp" => Some(
-            "Usage: agyrs mcp [--profile all|code|shell] [--tools batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]\n\
-             \n\
-             Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
-             Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
-             Equivalent to invoking `agyrs` with no subcommand.\n\
-             \n\
-             Options:\n\
-               --profile <MODE>         Tool surface profile: all (default) | code | shell\n\
-               --tools <CSV>            Comma-separated subset of MCP tools to expose\n\
-               --eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)\n\
-               --read-only              Expose only read-only tools (annotations.readOnlyHint == true)\n\
-               --read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
-               --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)\n\
-               --workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)\n\
-               --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
-               --hot-reload             Run a thin stdio supervisor supporting zero-disconnect worker hot-reloads\n\
-               -h, --help               Show this help",
+            MCP_HELP
+                .get_or_init(|| mcp_help_text_for_tools(&code_tool_names()))
+                .as_str(),
         ),
         "session-start" => Some(
             "Usage: agyrs session-start\n\
              \n\
              Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) JSON to stdout.",
+        ),
+        "hook-post-tool" => Some(
+            "Usage: agyrs hook-post-tool\n\
+             \n\
+             Reads PostToolUse hook JSON from stdin and invalidates modified file caches in a resident\n\
+             `agyrs mcp --ipc` session. Writes `{}` to stdout and fails open on errors.\n\
+             \n\
+             Options:\n\
+               -h, --help               Show this help",
         ),
         "snapshot" => Some(
             "Usage: agyrs snapshot [DIR] [OPTIONS]\n\
@@ -97,14 +135,53 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "checkpoint" => Some(
-            "Usage: agyrs checkpoint [--cwd DIR] mark LABEL | list | diff TARGET [--path FILE]... | rollback TARGET [--path FILE]... [--dry-run] [--force]\nAccepts --json-stdin / --json-file. Connect to the same resident agyrs mcp --ipc session as the edits; rollback restores changes after TARGET. Journal budget defaults to 128 MiB (AGYRS_CHECKPOINT_MAX_BYTES, 16 MiB..=1 GiB).",
+            "Usage: agyrs checkpoint [OPTIONS] mark LABEL | list | diff TARGET [--path FILE]... | rollback TARGET [--path FILE]... [--dry-run] [--force]\n\
+             \n\
+             Inspects or undoes edits recorded in a resident `agyrs mcp --ipc` session.\n\
+             TARGET is a transaction ID, checkpoint label, or `last` (exclusive baseline; rollback restores changes after TARGET).\n\
+             Journal budget defaults to 128 MiB (AGYRS_CHECKPOINT_MAX_BYTES, 16 MiB..=1 GiB).\n\
+             \n\
+             Options:\n\
+               --cwd <DIR>              Workspace root (default: current dir)\n\
+               --path <FILE>            Limit diff or rollback to specific path(s) (repeatable)\n\
+               --dry-run                Preview rollback without modifying disk\n\
+               --force                  Overwrite manual changes on rollback\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --json-file <FILE>       Read checkpoint action JSON object from file\n\
+               --json-stdin             Read checkpoint action JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               -h, --help               Show this help",
         ),
         "affected-tests" => Some(
             "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [--max-bytes N] [--timeout SEC] [PATHS...]\nExplicit paths work without Git. With --base, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
         ),
         "read" => Some(
-            "Usage: agyrs read [--cwd DIR] [--encoding ENC] [--max-chars N] [--max-bytes N] [--no-ipc] <SLICES...>\n\
-             Use path to read from line 1, path:42 (default radius 8), path:10- to resume, path:10-40, path:42~8 or path::Parent::member. For structured slices, pass --json-stdin or --json-file FILE.",
+            "Usage: agyrs read [OPTIONS] <SLICES...>\n\
+                    agyrs read --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Reads files, line ranges, hits, or exact AST symbols with edit revs.\n\
+             \n\
+             Slice locators:\n\
+               path                     Read from line 1\n\
+               path:42                  Read around line 42 (default radius 8)\n\
+               path:42~8                Read around line 42 with explicit radius 8\n\
+               path:10-                 Resume reading from line 10\n\
+               path:10-40               Read inclusive line range 10..=40\n\
+               path::Symbol             Read exact symbol (or path::Parent::member)\n\
+               path::Symbol~N           Read exact symbol with N lines of surrounding context\n\
+               path::::TopSym           Select top-level symbol unambiguously when nested methods share the name\n\
+             \n\
+             Options:\n\
+               --cwd <DIR>              Workspace root (default: current dir)\n\
+               -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
+               --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload ({slices,...} or array) from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               -h, --help               Show this help",
         ),
         "search" => Some(
             "Usage: agyrs search [OPTIONS] <PATTERN>\n\
@@ -239,19 +316,20 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "schema" => Some(
-            "Usage: agyrs schema [TOOL] [--pretty]\n\
+            "Usage: agyrs schema [TOOL] [--pretty[=true|false]]\n\
              \n\
              Prints single-source MCP tool JSON schemas without starting Tokio.\n\
-             Accepts an MCP tool name (e.g. batch_search) or a CLI subcommand name (e.g. search).\n\
-             With no [TOOL], prints {\"tools\":[...]} for all tools in registration order.\n\
+             Accepts an MCP tool name (e.g. batch_search or agyrs_agyrs_batch_search) or a CLI subcommand name (e.g. search).\n\
+             With no [TOOL], prints {\"tools\":[...]} for all enabled tools in registration order.\n\
              \n\
              Options:\n\
-               --pretty                 Pretty-print indented JSON (default: compact single-line JSON)\n\
+               --pretty[=true|false]    Pretty-print indented JSON (default: compact single-line JSON)\n\
                -h, --help               Show this help\n\
              \n\
              Examples:\n\
                agyrs schema\n\
                agyrs schema batch_search\n\
+               agyrs schema agyrs_agyrs_batch_search --pretty=true\n\
                agyrs schema search --pretty",
         ),
         _ => None,

@@ -1,4 +1,4 @@
-//! Global host switches shared by serve, schema, and apply.
+//! Global host switches shared by serve and schema.
 use crate::registry::Profile;
 use agyrs_core::paths::{canonicalize_best_effort, resolve_path};
 use agyrs_mcp::cli::split_flag;
@@ -74,29 +74,6 @@ impl Options {
                 break;
             }
             let (flag, inline) = split_flag(&arg);
-            if options.command.as_deref() == Some("apply")
-                && inline.is_none()
-                && matches!(
-                    flag,
-                    "--syntax-check"
-                        | "--verify"
-                        | "--verify-cwd"
-                        | "--verify-timeout"
-                        | "--max-verify-chars"
-                        | "--read-only-dir"
-                        | "--writable-dir"
-                        | "--cwd"
-                        | "--max-bytes"
-                        | "--json-file"
-                )
-            {
-                // Values belong to the edit command even when they resemble host flags.
-                options.args.push(arg);
-                if let Some(value) = iter.next() {
-                    options.args.push(value);
-                }
-                continue;
-            }
             let mut take = || {
                 inline
                     .map(str::to_owned)
@@ -131,7 +108,7 @@ impl Options {
                             "--help" | "-h" | "--version" | "-v" | "-V" | "--build-info"
                         )) =>
                 {
-                    let parse_host_options = matches!(arg.as_str(), "mcp" | "apply" | "schema");
+                    let parse_host_options = matches!(arg.as_str(), "mcp" | "schema");
                     options.command = Some(arg);
                     if !parse_host_options {
                         // All remaining tokens belong to this command (including its child argv).
@@ -219,10 +196,19 @@ mod tests {
             "--json-file",
             "--help",
         ]);
-        assert_eq!(apply.tools.as_deref(), Some("apply_edits"));
+        assert_eq!(apply.profile, Profile::All);
+        assert_eq!(apply.tools, None);
+        assert!(!apply.read_only);
         assert_eq!(
             apply.args,
-            ["--verify", "--profile", "--json-file", "--help"]
+            [
+                "--verify",
+                "--profile",
+                "--tools",
+                "apply_edits",
+                "--json-file",
+                "--help",
+            ]
         );
 
         let sup = parse(&["mcp", "--ipc", "--hot-reload"]);
@@ -305,5 +291,53 @@ mod tests {
                 "AGYRS_HOT_RELOAD={disabled} must not suppress --hot-reload-worker"
             );
         }
+    }
+
+    #[test]
+    fn apply_subcommand_does_not_swallow_mcp_server_flags() {
+        let parse = |args: &[&str]| {
+            Options::parse(args.iter().map(|s| (*s).to_owned()).collect()).expect("valid")
+        };
+
+        let trailing = parse(&[
+            "apply",
+            "--read-only",
+            "--profile",
+            "code",
+            "--tools",
+            "apply_edits",
+            "--eager-tools",
+            "none",
+        ]);
+        assert_eq!(trailing.command.as_deref(), Some("apply"));
+        assert!(!trailing.read_only);
+        assert_eq!(trailing.profile, Profile::All);
+        assert_eq!(trailing.tools, None);
+        assert_eq!(trailing.eager, None);
+        assert_eq!(
+            trailing.args,
+            [
+                "--read-only",
+                "--profile",
+                "code",
+                "--tools",
+                "apply_edits",
+                "--eager-tools",
+                "none",
+            ]
+        );
+
+        let leading = parse(&[
+            "--profile",
+            "code",
+            "--tools",
+            "apply_edits",
+            "apply",
+            "--dry-run",
+        ]);
+        assert_eq!(leading.command.as_deref(), Some("apply"));
+        assert_eq!(leading.profile, Profile::Code);
+        assert_eq!(leading.tools.as_deref(), Some("apply_edits"));
+        assert_eq!(leading.args, ["--dry-run"]);
     }
 }

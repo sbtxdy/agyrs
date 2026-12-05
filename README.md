@@ -64,7 +64,7 @@ pwsh -File scripts/sync-plugin.ps1
 
 #### Minimal Generic MCP Configuration (Windows Unified Binary)
 
-Full templates and default budget env vars live in [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json):
+Full templates (including `"--hot-reload"` and default budget env vars) live in [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json):
 
 ```json
 {
@@ -156,7 +156,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | `exec_batch` | Parallel or sequential command gates | Concurrent runs or sequential gates (`concurrency: 1`, `fail_fast`, `omit_passing_output`, `options.verify_compact`) |
 | `log_read` | Snapshot, byte paging & RE2 regex filtering | Spill-backed logs, dynamic compact screen fit, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
-| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | Read-only Windows & WSL 2 diagnostics | Use `agyrs doctor`, `wsl-doctor`, `port-listeners` or `file-locks` with `--json` |
+| `agyrs doctor` / `wsl-doctor` / `port-listeners` / `file-locks` | Read-only Windows & WSL 2 diagnostics | Native CLI subcommands (`--json`) for host, WSL 2, TCP ports, and file locks |
 
 ## Dual-Shell CLI Quickstart
 

@@ -104,11 +104,7 @@ async fn dispatch_tool(
                 .apply(args, &cwd, cfg, ctx.analyzer, ctx.call)
                 .await
         }
-        "checkpoint" => {
-            let writable_dirs =
-                crate::protocol::sibling_workspace_roots(&cwd, &ctx.call.client_workspace_roots);
-            agyrs_edits::run_checkpoint_with_writable_dirs(args, &cwd, cfg, &writable_dirs).await
-        }
+        "checkpoint" => ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await,
         "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
         "quick_outline" => run_quick_outline(args, &cwd, cfg).await,
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
@@ -178,7 +174,7 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
             "cwd":s_str("Workspace used for the edits."),
             "action":s_enum(&["mark","list","diff","rollback"],"Checkpoint operation."),
             "label":s_str("Name for mark."),
-            "target":s_str("Transaction ID or label for diff/rollback (exclusive baseline)."),
+            "target":s_str("Transaction ID, label, or 'last' (undo latest) for diff/rollback."),
             "paths":s_str_array(Some(1),500,"Optional path selection for diff or rollback."),
             "dryRun":s_bool("Preview rollback; default false."),
             "force":s_bool("Overwrite manual changes on rollback; default false.")

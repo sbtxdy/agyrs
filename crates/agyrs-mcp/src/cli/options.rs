@@ -317,7 +317,9 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--caseSensitive" if subcmd == "search" => {
             Some("Hint: use '--case-sensitive' (-s) or '--ignore-case' (-i).")
         }
-        "--contextLines" if subcmd == "search" => Some("Hint: use '-C' / '--context'."),
+        "--contextLines" if matches!(subcmd, "search" | "read") => {
+            Some("Hint: use '-C' / '--context'.")
+        }
         "--maxResults" if subcmd == "search" => Some("Hint: use '--max-results'."),
         "--maxLineChars" if subcmd == "search" => Some("Hint: use '--max-line-chars'."),
         "--maxDepth" if subcmd == "search" => Some("Hint: use '--max-depth'."),
@@ -333,6 +335,9 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         }
         "--exportedOnly" if subcmd == "outline" => Some("Hint: use '-e' / '--exported'."),
         "--dryRun" if matches!(subcmd, "apply" | "checkpoint") => Some("Hint: use '--dry-run'."),
+        "--read-only" if subcmd == "apply" => Some(
+            "Hint: use '--dry-run' to preview edits without modifying disk, or '--read-only-dir <DIR>' to guard a directory.",
+        ),
         "--bestEffort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
         "--showDiff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
         "--syntaxCheck" if subcmd == "apply" => {

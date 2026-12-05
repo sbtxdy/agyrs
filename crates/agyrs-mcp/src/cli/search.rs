@@ -221,7 +221,7 @@ fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOu
     Ok(SearchCliParseOutcome::Ready(Box::new(parsed)))
 }
 
-fn search_query_to_ipc_value(query: &SearchQuery) -> Value {
+fn search_query_to_ipc_value(query: &SearchQuery, max_line_chars_explicit: bool) -> Value {
     let kind_str = match query.kind {
         GlobKind::File => "file",
         GlobKind::Directory => "directory",
@@ -248,11 +248,18 @@ fn search_query_to_ipc_value(query: &SearchQuery) -> Value {
         ("kind".to_string(), json!(kind_str)),
         ("outputMode".to_string(), json!(mode_str)),
         ("sortBy".to_string(), json!(sort_str)),
-        ("caseSensitive".to_string(), json!(query.case_sensitive)),
         ("contextLines".to_string(), json!(query.context_lines)),
-        ("maxResults".to_string(), json!(query.max_results)),
-        ("maxLineChars".to_string(), json!(query.max_line_chars)),
     ]);
+    let default_case = query.query_type != SearchQueryType::Glob;
+    if query.case_sensitive_explicit || query.case_sensitive != default_case {
+        q_obj.insert("caseSensitive".to_string(), json!(query.case_sensitive));
+    }
+    if query.has_explicit_max_results() {
+        q_obj.insert("maxResults".to_string(), json!(query.max_results));
+    }
+    if max_line_chars_explicit {
+        q_obj.insert("maxLineChars".to_string(), json!(query.max_line_chars));
+    }
     insert_opt(&mut q_obj, "path", query.path.as_deref());
     insert_opt(&mut q_obj, "glob", query.glob.as_deref());
     insert_opt(&mut q_obj, "maxDepth", query.max_depth);
@@ -407,12 +414,15 @@ pub(crate) async fn run_search_cli(
     query.output_mode = parsed_mode;
     query.sort_by = parsed_sort;
     query.case_sensitive = case_sensitive.unwrap_or(parsed_type != SearchQueryType::Glob);
+    query.case_sensitive_explicit = case_sensitive.is_some();
     if let Some(c) = context_lines {
         query.context_lines = c;
     }
     if let Some(mr) = max_results {
         query.max_results = mr;
+        query.max_results_explicit = true;
     }
+    let max_line_chars_explicit = max_line_chars.is_some();
     if let Some(mlc) = max_line_chars {
         query.max_line_chars = mlc;
     }
@@ -432,7 +442,10 @@ pub(crate) async fn run_search_cli(
     if !common.no_ipc {
         let mut ipc_args = Map::from_iter([(
             "queries".to_string(),
-            Value::Array(vec![search_query_to_ipc_value(&query)]),
+            Value::Array(vec![search_query_to_ipc_value(
+                &query,
+                max_line_chars_explicit,
+            )]),
         )]);
         insert_opt(&mut ipc_args, "maxChars", common.max_chars);
         if let Some(out) = try_forward_cli_ipc(

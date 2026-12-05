@@ -213,6 +213,11 @@ impl Registry {
         )
     }
 
+    pub fn all_tool_names() -> Vec<&'static str> {
+        catalog().map(|entry| entry.name).collect()
+    }
+
+    #[cfg(test)]
     pub fn tool_names(&self) -> Vec<&'static str> {
         self.enabled.iter().map(|entry| entry.name).collect()
     }
@@ -249,17 +254,39 @@ impl Registry {
         let mut target = None;
         let mut literal = false;
         for arg in args {
-            match arg.as_str() {
-                "--" if !literal => literal = true,
-                "--pretty" if !literal => pretty = true,
-                "-h" | "--help" if !literal => {
+            if literal {
+                if target.is_none() {
+                    target = Some(arg.as_str());
+                    continue;
+                }
+                return CliOutcome::usage_err(format!("Unexpected schema argument '{arg}'."));
+            }
+            if arg == "--" {
+                literal = true;
+                continue;
+            }
+            let (flag, inline) = agyrs_mcp::cli::split_flag(arg);
+            match flag {
+                "--pretty" => match inline {
+                    None => pretty = true,
+                    Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" => pretty = true,
+                        "false" | "0" => pretty = false,
+                        _ => {
+                            return CliOutcome::usage_err(format!(
+                                "Invalid --pretty value '{raw}'. Expected true or false."
+                            ));
+                        }
+                    },
+                },
+                "-h" | "--help" if inline.is_none() => {
                     return CliOutcome::ok(
                         agyrs_mcp::cli::subcommand_help_text("schema")
                             .unwrap_or("Usage: agyrs schema [TOOL] [--pretty]"),
                     );
                 }
-                s if !literal && s.starts_with('-') => {
-                    return CliOutcome::usage_err(format!("Unknown schema option '{s}'."));
+                s if s.starts_with('-') => {
+                    return CliOutcome::usage_err(format!("Unknown schema option '{arg}'."));
                 }
                 s if target.is_none() => target = Some(s),
                 s => return CliOutcome::usage_err(format!("Unexpected schema argument '{s}'.")),
@@ -275,9 +302,11 @@ impl Registry {
         };
         let value = match target {
             Some(raw) => {
-                let normalized = raw.replace('-', "_");
-                let Some(entry) = catalog().find(|e| e.name == normalized || e.cli == Some(raw))
-                else {
+                let unprefixed = raw.strip_prefix("agyrs_agyrs_").unwrap_or(raw);
+                let normalized = unprefixed.replace('-', "_");
+                let Some(entry) = catalog().find(|e| {
+                    e.name == normalized || e.cli == Some(unprefixed) || e.cli == Some(raw)
+                }) else {
                     return CliOutcome::usage_err(format!(
                         "Unknown tool or subcommand '{raw}'. Valid tools: {}",
                         catalog().map(|e| e.name).collect::<Vec<_>>().join(", ")
@@ -493,5 +522,85 @@ mod tests {
         );
         let raised_lazy = read_slices.definition(false, 65_536);
         assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
+    }
+
+    #[test]
+    fn schema_cli_stays_aligned_with_catalog_aliases_and_pretty_flags() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
+        let definitions = defaults.definitions();
+
+        let all_out = defaults.schema(&[]);
+        assert_eq!(all_out.exit_code, 0, "stderr: {}", all_out.stderr);
+        assert!(
+            !all_out.stdout.contains('\n'),
+            "default schema output must be single-line compact JSON"
+        );
+        let all_json: Value = serde_json::from_str(&all_out.stdout).expect("valid schema json");
+        let entries = all_json["tools"].as_array().expect("tools array");
+        assert_eq!(entries.len(), definitions.len());
+        assert_eq!(entries.len(), Registry::all_tool_names().len());
+
+        for ((entry, spec), def) in entries
+            .iter()
+            .zip(defaults.enabled.iter())
+            .zip(definitions.iter())
+        {
+            assert_eq!(entry["name"], spec.name);
+            assert_eq!(entry["description"], def["description"]);
+            assert_eq!(entry["inputSchema"], def["inputSchema"]);
+            assert_eq!(entry["annotations"], def["annotations"]);
+            if let Some(cli) = spec.cli {
+                assert_eq!(entry["cli_subcommand"], cli);
+                let by_cli = defaults.schema(&to_args(&[cli]));
+                assert_eq!(by_cli.exit_code, 0, "cli={cli}, stderr={}", by_cli.stderr);
+                let cli_json: Value = serde_json::from_str(&by_cli.stdout).expect("cli json");
+                assert_eq!(&cli_json, entry);
+            } else {
+                assert!(entry.get("cli_subcommand").is_none());
+            }
+
+            let prefixed = format!("agyrs_agyrs_{}", spec.name);
+            let by_prefixed = defaults.schema(&to_args(&[&prefixed]));
+            assert_eq!(
+                by_prefixed.exit_code, 0,
+                "prefixed={prefixed}, stderr={}",
+                by_prefixed.stderr
+            );
+            let prefixed_json: Value =
+                serde_json::from_str(&by_prefixed.stdout).expect("prefixed json");
+            assert_eq!(&prefixed_json, entry);
+        }
+
+        // Hyphenated shell tool name and inline --pretty=true / --pretty=false variants.
+        let pretty_true = defaults.schema(&to_args(&["agyrs_agyrs_job_wait", "--pretty=true"]));
+        assert_eq!(pretty_true.exit_code, 0, "stderr: {}", pretty_true.stderr);
+        assert!(pretty_true.stdout.contains("\n  "));
+        let pretty_json: Value = serde_json::from_str(&pretty_true.stdout).expect("pretty json");
+        assert_eq!(pretty_json["name"], "job_wait");
+
+        let by_hyphen = defaults.schema(&to_args(&["job-wait", "--pretty=false"]));
+        assert_eq!(by_hyphen.exit_code, 0, "stderr: {}", by_hyphen.stderr);
+        assert!(!by_hyphen.stdout.contains('\n'));
+        let hyphen_json: Value = serde_json::from_str(&by_hyphen.stdout).expect("hyphen json");
+        assert_eq!(hyphen_json, pretty_json);
+
+        let override_false =
+            defaults.schema(&to_args(&["batch_search", "--pretty", "--pretty=false"]));
+        assert_eq!(override_false.exit_code, 0);
+        assert!(!override_false.stdout.contains('\n'));
+
+        let bad_pretty = defaults.schema(&to_args(&["batch_search", "--pretty=maybe"]));
+        assert_eq!(bad_pretty.exit_code, 2);
+
+        let bad_prefixed = defaults.schema(&to_args(&["agyrs_agyrs_unknown"]));
+        assert_eq!(bad_prefixed.exit_code, 2);
+        assert!(bad_prefixed.stderr.contains("batch_search"));
+
+        let extra = defaults.schema(&to_args(&["search", "outline"]));
+        assert_eq!(extra.exit_code, 2);
+
+        let literal_flag = defaults.schema(&to_args(&["--", "--pretty"]));
+        assert_eq!(literal_flag.exit_code, 2);
     }
 }

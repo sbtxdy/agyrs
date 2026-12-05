@@ -1,10 +1,7 @@
 //! Contract anti-drift tests ensuring MCP schemas, tool registry, CLI subcommands,
 //! help text, and domain SSOT constants stay strictly synchronized.
 
-use crate::cli::{
-    EXTRA_CLI_SUBCOMMANDS, is_cli_subcommand, root_help_text, run_cli_subcommand, run_schema_cli,
-    subcommand_help_text,
-};
+use crate::cli::{EXTRA_CLI_SUBCOMMANDS, is_cli_subcommand, root_help_text, subcommand_help_text};
 use crate::parse_tool_filter;
 use crate::tools::{TOOL_SPECS, register_default_tools, register_tools_with_mode};
 use agyrs_analyze::{
@@ -117,6 +114,8 @@ fn registry_tools_filter_and_cli_help_stay_aligned() {
         }
     }
     assert!(subcommand_help_text("session-start").is_some());
+    assert!(subcommand_help_text("hook-post-tool").is_some());
+    assert!(root_help.contains("hook-post-tool"));
 }
 
 #[test]
@@ -691,10 +690,12 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
         "checkpoint paths description should advertise diff and rollback: {checkpoint_paths_desc}"
     );
     let checkpoint_help = subcommand_help_text("checkpoint").expect("checkpoint help");
-    assert!(
-        checkpoint_help.contains("diff TARGET [--path FILE]..."),
-        "checkpoint help missing diff --path usage: {checkpoint_help}"
-    );
+    for token in ["diff TARGET [--path FILE]...", "--max-bytes", "--no-ipc"] {
+        assert!(
+            checkpoint_help.contains(token),
+            "checkpoint help missing '{token}': {checkpoint_help}"
+        );
+    }
     let affected_help = subcommand_help_text("affected-tests").expect("affected-tests help");
     for token in ["--cwd", "--max-bytes", "--timeout"] {
         assert!(
@@ -703,10 +704,19 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
         );
     }
     let read_help = subcommand_help_text("read").expect("read help");
-    assert!(
-        read_help.contains("path:42"),
-        "read help missing path:42 example: {read_help}"
-    );
+    for token in [
+        "path:42",
+        "path::Symbol~N",
+        "path::::TopSym",
+        "--context",
+        "--max-bytes",
+        "--no-ipc",
+    ] {
+        assert!(
+            read_help.contains(token),
+            "read help missing '{token}': {read_help}"
+        );
+    }
 }
 
 #[test]
@@ -993,34 +1003,5 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             skill_names.contains(expected_skill),
             "expected skill directory skills/{expected_skill} missing (found: {skill_names:?})"
         );
-    }
-}
-
-#[tokio::test]
-async fn schema_cli_stays_aligned_with_tool_specs_and_registered_definitions() {
-    let registered = register_default_tools(None, None);
-    let all_out = run_schema_cli(&[]);
-    assert_eq!(all_out.exit_code, 0, "stderr: {}", all_out.stderr);
-    let all_json: Value = serde_json::from_str(&all_out.stdout).expect("valid schema json");
-    let entries = all_json["tools"].as_array().expect("tools array");
-    assert_eq!(entries.len(), TOOL_SPECS.len());
-    assert_eq!(entries.len(), registered.len());
-
-    for ((entry, spec), reg) in entries.iter().zip(TOOL_SPECS.iter()).zip(registered.iter()) {
-        assert_eq!(entry["name"], spec.name);
-        assert_eq!(entry["cli_subcommand"], spec.cli_subcommand);
-        assert_eq!(entry["description"], reg.definition["description"]);
-        assert_eq!(entry["inputSchema"], reg.definition["inputSchema"]);
-        assert_eq!(entry["annotations"], reg.definition["annotations"]);
-
-        let by_mcp = run_schema_cli(&[spec.name.to_string()]);
-        assert_eq!(by_mcp.exit_code, 0);
-        let mcp_json: Value = serde_json::from_str(&by_mcp.stdout).expect("single mcp json");
-        assert_eq!(&mcp_json, entry);
-
-        let by_cli = run_cli_subcommand("schema", &[spec.cli_subcommand.to_string()], None).await;
-        assert_eq!(by_cli.exit_code, 0);
-        let cli_json: Value = serde_json::from_str(&by_cli.stdout).expect("single cli json");
-        assert_eq!(&cli_json, entry);
     }
 }

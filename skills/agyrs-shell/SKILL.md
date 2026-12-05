@@ -54,7 +54,7 @@ agyrs port-listeners <PORT> --check-excluded --json # Windows TCP listeners + ex
 agyrs file-locks "<ABS_PATH>" --json                # up to 16 processes holding file handles
 ```
 
-- **MCP subsetting & log resources**: Start with `--tools`, `--eager-tools`, `--read-only`, or `--workspace <DIR>`. MCP `resources/read` on `agyrs-shell://logs/{id}` without `?limit=` caps to `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` (`9216 B` in the plugin, `16 KiB` standalone); pass `?offset=<N>&limit=<N>` (up to `1 MiB`) or use `log_read`.
+- **MCP subsetting & log paging**: Start with `--tools`, `--eager-tools`, `--read-only`, or `--workspace <DIR>`. Compact screen previews cap to `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` (`9216 B` in the plugin, `16 KiB` standalone); use `log_read` (supporting `options.output_encoding` `auto|utf-16le|gb18030` on retained bytes) and `job_wait` (`offset_bytes` / `stderr_offset_bytes`, with auto diagnostic tail on `ready` timeouts) for paging.
 - **Direct CLI**: `agyrs schema [TOOL] [--pretty]`, `agyrs audit [clean]`, or `agyrs exec` (mutually exclusive: named flags, single JSON arg, or `--stdin-json` / `-`; optional `--pretty`, `--log-dir DIR`).
 
 ## Anti-Patterns

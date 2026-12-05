@@ -143,6 +143,29 @@ impl EditServices {
         .await
     }
 
+    pub async fn checkpoint(
+        &self,
+        args: Value,
+        cwd: &Path,
+        config: ToolRuntimeConfig,
+        call: ToolCallOverrides,
+    ) -> ToolOutput {
+        let writable_dirs =
+            crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
+        let lock_diagnostics = self
+            .backend
+            .as_ref()
+            .map(|b| b as &dyn agyrs_edits::LockDiagnostics);
+        agyrs_edits::run_checkpoint_with_services(
+            args,
+            cwd,
+            config,
+            &writable_dirs,
+            lock_diagnostics,
+        )
+        .await
+    }
+
     pub(crate) async fn standalone_verify(
         &self,
         command: &str,

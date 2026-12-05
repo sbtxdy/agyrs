@@ -2240,3 +2240,124 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn reload_control_propagates_and_respects_custom_timeout_ms() {
+    use super::control::{
+        MAX_RELOAD_TIMEOUT_MS, MIN_RELOAD_TIMEOUT_MS, ReloadOutcome, handle_control_conn,
+        resolve_reload_wait_timeout,
+    };
+    use super::reload_cli::{build_control_frame, parse_reload_args};
+    use agyrs_mcp::ipc::{read_bounded_ndjson_line_buf, write_ndjson_value};
+
+    // 1. CLI parser + frame builder serialize caller --timeout-ms into control request.
+    let opts = parse_reload_args(&["--timeout-ms".into(), "45000".into(), "--force".into()])
+        .expect("valid reload args")
+        .expect("opts");
+    assert_eq!(opts.timeout_ms, 45_000);
+    let token = "0123456789abcdef0123456789abcdef";
+    let frame = build_control_frame(token, &opts);
+    assert_eq!(frame["op"], "reload");
+    assert_eq!(frame["timeout_ms"], 45_000);
+    assert_eq!(frame["force"], true);
+
+    // 2. Server timeout resolver clamps to [MIN, MAX] and preserves 22s default for older clients.
+    assert_eq!(
+        resolve_reload_wait_timeout(&json!({"op": "reload"})),
+        Duration::from_millis(22_000)
+    );
+    assert_eq!(
+        resolve_reload_wait_timeout(&frame),
+        Duration::from_millis(45_000)
+    );
+    assert_eq!(
+        resolve_reload_wait_timeout(&json!({"timeout_ms": 10})),
+        Duration::from_millis(MIN_RELOAD_TIMEOUT_MS)
+    );
+    assert_eq!(
+        resolve_reload_wait_timeout(&json!({"timeout_ms": 999_999})),
+        Duration::from_millis(MAX_RELOAD_TIMEOUT_MS)
+    );
+
+    // 3. Control server honors short caller timeout_ms instead of waiting 22s.
+    let short_opts = parse_reload_args(&["--timeout-ms".into(), "250".into()])
+        .expect("valid short timeout")
+        .expect("opts");
+    let short_frame = build_control_frame(token, &short_opts);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        handle_control_conn(server_io, token, &cmd_tx).await;
+    });
+    let (client_read, mut client_write) = tokio::io::split(client_io);
+    let mut client_reader = BufReader::new(client_read);
+    write_ndjson_value(&mut client_write, &short_frame)
+        .await
+        .expect("write short reload frame");
+    let _held_req = timeout(Duration::from_secs(1), cmd_rx.recv())
+        .await
+        .expect("control command received")
+        .expect("command");
+    let reply_line = timeout(
+        Duration::from_secs(2),
+        read_bounded_ndjson_line_buf(&mut client_reader, 4096),
+    )
+    .await
+    .expect("short custom timeout_ms must time out well before 22s")
+    .expect("read line")
+    .expect("response line");
+    let reply: Value = serde_json::from_str(&reply_line).expect("json reply");
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["status"], "failed");
+    assert_eq!(reply["error"], "reload request timed out");
+    timeout(Duration::from_secs(1), server_task)
+        .await
+        .expect("server task finished")
+        .expect("server join");
+
+    // 4. Control server delivers reload outcome cleanly when custom long timeout_ms is supplied.
+    let (cmd_tx2, mut cmd_rx2) = mpsc::channel(4);
+    let (client_io2, server_io2) = tokio::io::duplex(4096);
+    let server_task2 = tokio::spawn(async move {
+        handle_control_conn(server_io2, token, &cmd_tx2).await;
+    });
+    let (client_read2, mut client_write2) = tokio::io::split(client_io2);
+    let mut client_reader2 = BufReader::new(client_read2);
+    write_ndjson_value(&mut client_write2, &frame)
+        .await
+        .expect("write long reload frame");
+    let Some(ControlCommand::Reload(req)) = timeout(Duration::from_secs(1), cmd_rx2.recv())
+        .await
+        .expect("control command 2 received")
+    else {
+        panic!("expected Reload control command");
+    };
+    let _ = req.reply.send(ReloadOutcome {
+        ok: true,
+        status: "reloaded",
+        pid: 1,
+        old_worker_pid: 10,
+        new_worker_pid: Some(20),
+        active_jobs: 0,
+        running_foreground: 0,
+        checkpoints_reset: false,
+        elapsed_ms: 25,
+        error: None,
+    });
+    let ok_line = timeout(
+        Duration::from_secs(2),
+        read_bounded_ndjson_line_buf(&mut client_reader2, 4096),
+    )
+    .await
+    .expect("ok reply timeout")
+    .expect("read ok line")
+    .expect("ok line");
+    let ok_val: Value = serde_json::from_str(&ok_line).expect("ok json");
+    assert_eq!(ok_val["ok"], true);
+    assert_eq!(ok_val["status"], "reloaded");
+    assert_eq!(ok_val["new_worker_pid"], 20);
+    timeout(Duration::from_secs(1), server_task2)
+        .await
+        .expect("server task 2 finished")
+        .expect("server join 2");
+}

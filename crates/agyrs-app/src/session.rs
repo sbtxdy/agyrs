@@ -16,6 +16,7 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::BufReader;
@@ -30,6 +31,7 @@ struct UnifiedSession {
     workspace: Option<PathBuf>,
     plugin_root: Option<PathBuf>,
     worker_mode: bool,
+    ipc_in_flight: OnceLock<Arc<AtomicUsize>>,
 }
 
 impl UnifiedSession {
@@ -75,7 +77,12 @@ impl UnifiedSession {
             plugin_root,
             worker_mode,
             tools_json_cache: OnceLock::new(),
+            ipc_in_flight: OnceLock::new(),
         }
+    }
+
+    fn attach_ipc_in_flight(&self, counter: Arc<AtomicUsize>) {
+        let _ = self.ipc_in_flight.set(counter);
     }
 
     fn tools_json_pair(&self) -> &(String, String) {
@@ -196,9 +203,18 @@ impl McpHandler for UnifiedSession {
         if !self.worker_mode {
             return None;
         }
+        let shell_fg = self.shell.execution().in_flight_count();
+        let verify_in_flight = self.shell.execution().verify_in_flight_count();
+        let verify_pending = self.shell.execution().verify_untracked_in_flight_count();
+        let ipc_in_flight = self
+            .ipc_in_flight
+            .get()
+            .map_or(0, |counter| counter.load(Ordering::Acquire));
         Some(json!({
             "active_jobs": self.shell.execution().jobs().active_total(),
-            "running_foreground": self.shell.execution().in_flight_count(),
+            "running_foreground": shell_fg + verify_pending + ipc_in_flight,
+            "running_ipc": ipc_in_flight,
+            "running_inline_verify": verify_in_flight,
             "has_checkpoints": agyrs_edits::has_active_checkpoints(),
             "pid": std::process::id(),
             "build_git_sha": agyrs_mcp::build_git_sha(),
@@ -332,7 +348,10 @@ pub async fn serve(
         )
         .await
         {
-            Ok(handle) => Some(handle),
+            Ok(handle) => {
+                session.attach_ipc_in_flight(handle.in_flight_counter());
+                Some(handle)
+            }
             Err(err) => {
                 eprintln!("Warning: failed to start agyrs session IPC listener: {err}");
                 None
@@ -362,9 +381,18 @@ pub async fn serve(
             session,
         )
         .await;
-    peer.shutdown();
-    if let Some(handle) = listener {
-        handle.shutdown().await;
+    if worker_mode {
+        // Under supervisor hot-reload, stop IPC discovery/accepts first and let any IPC calls
+        // that slipped in during `Swapping` finish before cancelling shell verify processes.
+        if let Some(handle) = listener {
+            handle.drain_then_shutdown().await;
+        }
+        peer.shutdown();
+    } else {
+        peer.shutdown();
+        if let Some(handle) = listener {
+            handle.shutdown().await;
+        }
     }
     const SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
     if tokio::time::timeout(SHUTDOWN_CLEANUP_TIMEOUT, cleanup)
@@ -447,7 +475,12 @@ mod tests {
         let all_res = all.list_resources();
         let all_uris = resource_uris(&all_res);
         assert!(all_uris.contains(&"skill://agyrs-shell/SKILL.md"));
-        assert!(template_uris(&all.list_resource_templates()).contains(&"agyrs-shell://logs/{id}"));
+        assert!(template_uris(&all.list_resource_templates()).is_empty());
+        let all_log_err = all
+            .read_resource_async("agyrs-shell://logs/log-1", all_ctx.clone())
+            .await
+            .expect_err("removed agyrs-shell://logs resource must return not found");
+        assert_eq!(all_log_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         assert!(
             all.read_resource_async("skill://agyrs-shell/SKILL.md", all_ctx.clone())
                 .await
@@ -497,9 +530,12 @@ mod tests {
         assert!(!shell_uris.contains(&"skill://agyrs-recon/SKILL.md"));
         assert!(!shell_uris.contains(&"skill://agyrs-atomic-refactor/SKILL.md"));
         assert!(!shell_uris.contains(&"skill://agyrs-cli/SKILL.md"));
-        assert!(
-            template_uris(&shell.list_resource_templates()).contains(&"agyrs-shell://logs/{id}")
-        );
+        assert!(template_uris(&shell.list_resource_templates()).is_empty());
+        let shell_log_err = shell
+            .read_resource_async("agyrs-shell://logs/log-1", shell_ctx.clone())
+            .await
+            .expect_err("Profile::Shell must reject removed shell log resource");
+        assert_eq!(shell_log_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         let snap_err = shell
             .read_resource_async("agyrs://snapshot", shell_ctx.clone())
             .await
@@ -559,12 +595,90 @@ mod tests {
         let status = worker.drain_status().expect("worker drain status");
         assert_eq!(status["active_jobs"], 0);
         assert_eq!(status["running_foreground"], 0);
+        assert_eq!(status["running_ipc"], 0);
+        assert_eq!(status["running_inline_verify"], 0);
         assert_eq!(status["pid"], std::process::id());
         assert!(
             status["build_git_sha"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         );
+        worker.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn drain_status_counts_active_ipc_and_inline_verify_calls() {
+        use agyrs_shell::session::InlineVerifyRequest;
+
+        let (worker, _ctx) = test_session_with_worker(Profile::All, true);
+        let ipc_counter = Arc::new(AtomicUsize::new(0));
+        worker.attach_ipc_in_flight(Arc::clone(&ipc_counter));
+
+        let idle = worker.drain_status().expect("worker drain status");
+        assert_eq!(idle["running_foreground"], 0);
+        assert_eq!(idle["running_ipc"], 0);
+        assert_eq!(idle["running_inline_verify"], 0);
+
+        // 1. Active IPC call increments both running_ipc and running_foreground.
+        ipc_counter.fetch_add(1, Ordering::AcqRel);
+        let during_ipc = worker.drain_status().expect("drain status during ipc");
+        assert_eq!(during_ipc["running_ipc"], 1);
+        assert_eq!(during_ipc["running_inline_verify"], 0);
+        assert_eq!(during_ipc["running_foreground"], 1);
+
+        // 2. Concurrent inline apply_edits --verify increments running_inline_verify and running_foreground.
+        let cancel = CancellationToken::new();
+        let exec = Arc::clone(worker.shell.execution());
+        let verify_cancel = cancel.clone();
+        let verify_task = tokio::spawn(async move {
+            exec.execute_inline_verify(
+                InlineVerifyRequest {
+                    command: "sleep 10".to_string(),
+                    cwd: std::env::temp_dir(),
+                    deadline: Instant::now() + Duration::from_secs(15),
+                    capture_bytes: 4096,
+                    retain_log: false,
+                },
+                verify_cancel,
+            )
+            .await
+        });
+
+        let verify_observed = tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.shell.execution().verify_in_flight_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            verify_observed.is_ok(),
+            "inline verify call should increment verify_in_flight_count()"
+        );
+
+        let during_both = worker
+            .drain_status()
+            .expect("drain status during ipc + inline verify");
+        assert_eq!(during_both["running_ipc"], 1);
+        assert_eq!(during_both["running_inline_verify"], 1);
+        assert_eq!(during_both["running_foreground"], 2);
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), verify_task)
+            .await
+            .expect("cancelled inline verify exits promptly")
+            .expect("verify task join");
+
+        let after_verify = worker.drain_status().expect("drain status after verify");
+        assert_eq!(after_verify["running_inline_verify"], 0);
+        assert_eq!(after_verify["running_ipc"], 1);
+        assert_eq!(after_verify["running_foreground"], 1);
+
+        ipc_counter.fetch_sub(1, Ordering::AcqRel);
+        let drained = worker.drain_status().expect("drain status after ipc");
+        assert_eq!(drained["running_inline_verify"], 0);
+        assert_eq!(drained["running_ipc"], 0);
+        assert_eq!(drained["running_foreground"], 0);
+
         worker.shell.close().await;
     }
 }

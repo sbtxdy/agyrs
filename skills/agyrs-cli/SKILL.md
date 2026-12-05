@@ -1,11 +1,11 @@
 ---
 name: agyrs-cli
-description: Use the standalone `agyrs` CLI (`snapshot`, `search`, `outline`, `read`, `apply`, `checkpoint`, `verify`, `diff-impact`, `dep-graph`, `affected-tests`) without MCP tools, in subagents, shell sandboxes, or Unix pipelines for search, AST outlines/slices, atomic CAS edits with checkpoints, diff impact, dependency graphs, and compact verification.
+description: Use the standalone `agyrs` CLI (`snapshot`, `search`, `outline`, `read`, `apply`, `checkpoint`, `verify`, `diff-impact`, `dep-graph`, `affected-tests`) without MCP tools, in subagents, shell sandboxes, or shell pipelines for search, AST outlines/slices, atomic CAS edits with checkpoints, diff impact, dependency graphs, and compact verification.
 ---
 
 # `agyrs` CLI Playbook (No-MCP / Shell Fallback)
 
-Use when **`agyrs` MCP tools are unavailable** (standalone CLI agents, subagents without MCP, sandboxes, CI, Unix pipes). When MCP tools are loaded, prefer MCP directly for lower Windows latency and schema checks.
+Use when **`agyrs` MCP tools are unavailable** (standalone CLI agents, subagents without MCP, sandboxes, CI, shell pipes). When MCP tools are loaded, prefer MCP directly for lower Windows latency and schema checks.
 
 ## Command Selection
 
@@ -13,10 +13,10 @@ Use when **`agyrs` MCP tools are unavailable** (standalone CLI agents, subagents
 | :--- | :--- | :--- |
 | Orient in repo (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + 2-level tree, then Git (`3600 B` cap; `--stable-prefix` omits Git) |
 | Map symbols / dirs / APIs | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; dirs auto-use compact `--view names` (<=200 files); `-k/--kinds`, `--signatures`, `-f`, exact `-s/--symbol Parent::member` |
-| Read slices / symbols + `rev` | `agyrs read <LOCATORS...>` | Ranges (`file:10-40`), hit windows (`file:42` / `file:42~8`), or symbol bodies (`file::Sym`) with `rev` hashes |
+| Read slices / symbols + `rev` | `agyrs read <LOCATORS...>` | Ranges (`file:10-40`), hit windows (`file:42` / `file:42~8`), or symbol bodies (`file::Sym`, `file::Sym~5`, `file::::TopSym`, `-C N`) with `rev` hashes |
 | Search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 queries via `--json-stdin` |
 | Atomic edits (1–100 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | CAS + rollback, flat single-hunk shorthand or `hunks[]`, whole-line `endTarget`/`insert`, `--syntax-check strict\|warn`, `--rollback-on-verify-fail`, `[api-impact]` |
-| Session checkpoint / undo | `agyrs checkpoint <mark\|list\|diff\|rollback>` | Resident IPC session edits (`diff TARGET [--path FILE]...`, selective `rollback TARGET --path FILE --dry-run`) |
+| Session checkpoint / undo | `agyrs checkpoint <mark\|list\|diff\|rollback>` | Resident IPC session edits (`rollback last`, `diff TARGET [--path FILE]...`, selective `rollback TARGET --path FILE --dry-run`) |
 | AST diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | `+`/`-`/`[SIG CHANGED]` + cross-file callers (`--base ref\|a..b\|a...b\|main...WORKTREE`, `--with-tests`) |
 | Suggest affected tests | `agyrs affected-tests [FLAGS] [PATHS...]` | Narrow Cargo/JS/Py/Go test commands for diff or paths (`--base`, `--cwd`, `--max-bytes`, `--timeout`) |
 | Static module dep graph | `agyrs dep-graph [FLAGS] <PATHS...>` | Zero-LSP deps/rdeps & focus cycles (TS/JS workspaces + tsconfig refs/extends, Rust/Py/Go/C/C++/Vue/Svelte; `-d deps` forward-only) |

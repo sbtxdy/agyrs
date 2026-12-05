@@ -427,6 +427,14 @@ pub fn build_mcp_runtime() -> tokio::runtime::Runtime {
         .expect("build MCP tokio runtime")
 }
 
+fn try_hook_help(cmd: &str, args: &[String]) -> Option<CliOutcome> {
+    if args.get(1).is_some_and(|a| a == "-h" || a == "--help") {
+        Some(CliOutcome::ok(subcommand_help_text(cmd).unwrap_or("")))
+    } else {
+        None
+    }
+}
+
 pub fn run_code_entry(args: Vec<String>) -> ! {
     match args.first().map(String::as_str) {
         Some("-V" | "--version") => {
@@ -452,6 +460,9 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             emit_cli_outcome_sync(CliOutcome::ok(payload.to_string()));
         }
         Some("hook-post-tool") => {
+            if let Some(outcome) = try_hook_help("hook-post-tool", &args) {
+                emit_cli_outcome_sync(outcome);
+            }
             let rt = build_cli_runtime();
             rt.block_on(async {
                 let input =
@@ -463,10 +474,8 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             emit_cli_outcome_sync(CliOutcome::ok("{}"));
         }
         Some("session-start") => {
-            if args.get(1).is_some_and(|a| a == "-h" || a == "--help") {
-                emit_cli_outcome_sync(CliOutcome::ok(
-                    subcommand_help_text("session-start").unwrap_or(""),
-                ));
+            if let Some(outcome) = try_hook_help("session-start", &args) {
+                emit_cli_outcome_sync(outcome);
             }
             let rt = build_cli_runtime();
             rt.block_on(async {
@@ -644,5 +653,20 @@ mod contract_snapshot_tests {
         assert_eq!(resolve_hook_post_tool_target(&failed), None);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hook_post_tool_help_returns_usage_without_reading_stdin() {
+        for flag in ["--help", "-h"] {
+            let out = try_hook_help(
+                "hook-post-tool",
+                &["hook-post-tool".to_string(), flag.to_string()],
+            )
+            .expect("hook-post-tool help outcome");
+            assert_eq!(out.exit_code, 0);
+            assert!(out.stderr.is_empty());
+            assert!(out.stdout.contains("Usage: agyrs hook-post-tool"));
+        }
+        assert!(try_hook_help("hook-post-tool", &["hook-post-tool".to_string()]).is_none());
     }
 }

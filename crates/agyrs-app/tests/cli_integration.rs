@@ -1549,7 +1549,11 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
             Some(ws.path()),
             input,
             &[("AGYRS_IPC_DIR", ipc)],
-            &["AGYRS_ALLOW_OUTSIDE_CWD"],
+            &[
+                "AGYRS_ALLOW_OUTSIDE_CWD",
+                "AGYRS_READ_ONLY_DIRS",
+                "AGYRS_WRITABLE_DIRS",
+            ],
         )
     };
     let mark = scoped(&["checkpoint", "mark", "before-external"], None);
@@ -2390,4 +2394,182 @@ fn long_path_aware_manifest_is_embedded_in_agyrs_binary() {
         bytes.windows(true_needle.len()).any(|w| w == true_needle),
         "agyrs.exe PE manifest must set longPathAware to true"
     );
+}
+
+#[test]
+fn unified_help_and_hook_post_tool_help_work_without_blocking() {
+    let root_help = run_bin(&["--help"], None, None);
+    assert_eq!(root_help.status.code(), Some(0));
+    let root_out = stdout_str(&root_help);
+    for token in [
+        "hook-post-tool",
+        "batch_search",
+        "checkpoint",
+        "exec",
+        "exec_batch",
+        "job_start",
+        "log_read",
+        "job_wait",
+        "job_list",
+        "job_kill",
+        "--hot-reload",
+    ] {
+        assert!(
+            root_out.contains(token),
+            "unified --help missing '{token}': {root_out}"
+        );
+    }
+
+    for args in [&["mcp", "--help"][..], &["help", "mcp"][..]] {
+        let mcp_help = run_bin(args, None, None);
+        assert_eq!(
+            mcp_help.status.code(),
+            Some(0),
+            "args={args:?}, stderr={}",
+            stderr_str(&mcp_help)
+        );
+        let mcp_out = stdout_str(&mcp_help);
+        for token in [
+            "Usage: agyrs mcp",
+            "--profile <MODE>",
+            "--hot-reload",
+            "batch_search",
+            "checkpoint",
+            "exec",
+            "job_kill",
+        ] {
+            assert!(
+                mcp_out.contains(token),
+                "args={args:?} missing '{token}': {mcp_out}"
+            );
+        }
+    }
+
+    let help_cmd = run_bin(&["help", "hook-post-tool"], None, None);
+    assert_eq!(
+        help_cmd.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&help_cmd)
+    );
+    assert!(
+        stdout_str(&help_cmd).contains("Usage: agyrs hook-post-tool"),
+        "{}",
+        stdout_str(&help_cmd)
+    );
+
+    for flag in ["--help", "-h"] {
+        let mut child = Command::new(BIN)
+            .args(["hook-post-tool", flag])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook-post-tool help");
+        let _keep_stdin_open = child.stdin.take().expect("piped stdin");
+        let out = child.wait_with_output().expect("wait hook-post-tool help");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "flag={flag}, stderr={}",
+            stderr_str(&out)
+        );
+        let text = stdout_str(&out);
+        assert!(
+            text.contains("Usage: agyrs hook-post-tool"),
+            "flag={flag}, stdout={text}"
+        );
+        assert_ne!(
+            text.trim(),
+            "{}",
+            "hook-post-tool {flag} must not fall through to stdin hook handler"
+        );
+    }
+}
+
+#[test]
+fn apply_rejects_mcp_server_flags_as_usage_errors() {
+    let ws = TempDirGuard::new("apply-reject-mcp-flags");
+    let patch = br#"{"edits":[{"path":"a.txt","create":"hi"}]}"#;
+
+    let ro = run_bin(
+        &["apply", "--read-only", "--json-stdin"],
+        Some(ws.path()),
+        Some(patch),
+    );
+    assert_eq!(
+        ro.status.code(),
+        Some(2),
+        "apply --read-only must exit 2 (usage error), stderr={}",
+        stderr_str(&ro)
+    );
+    let ro_err = stderr_str(&ro);
+    assert!(ro_err.contains("--read-only"), "{ro_err}");
+    assert!(ro_err.contains("--dry-run"), "{ro_err}");
+    assert!(
+        !ro_err.contains("disabled on this tool surface"),
+        "apply must not swallow --read-only as a server flag: {ro_err}"
+    );
+    assert!(!ws.path().join("a.txt").exists());
+
+    for extra_args in [
+        &["apply", "--profile", "code", "--json-stdin"][..],
+        &["apply", "--tools", "apply_edits", "--json-stdin"][..],
+        &["apply", "--eager-tools", "none", "--json-stdin"][..],
+    ] {
+        let out = run_bin(extra_args, Some(ws.path()), Some(patch));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={extra_args:?}, stderr={}",
+            stderr_str(&out)
+        );
+        assert!(
+            !stderr_str(&out).contains("disabled on this tool surface"),
+            "args={extra_args:?}, stderr={}",
+            stderr_str(&out)
+        );
+    }
+}
+
+#[test]
+fn schema_supports_prefixed_aliases_and_inline_pretty_flags() {
+    let by_prefixed = run_bin(&["schema", "agyrs_agyrs_batch_search"], None, None);
+    assert_eq!(
+        by_prefixed.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&by_prefixed)
+    );
+    let parsed: Value =
+        serde_json::from_str(stdout_str(&by_prefixed).trim()).expect("prefixed json");
+    assert_eq!(parsed["name"], "batch_search");
+
+    let pretty_true = run_bin(&["schema", "agyrs_agyrs_exec", "--pretty=true"], None, None);
+    assert_eq!(
+        pretty_true.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&pretty_true)
+    );
+    let pretty_out = stdout_str(&pretty_true);
+    assert!(pretty_out.lines().count() > 5, "{pretty_out}");
+    let pretty_json: Value = serde_json::from_str(&pretty_out).expect("pretty json");
+    assert_eq!(pretty_json["name"], "exec");
+
+    let pretty_false = run_bin(&["schema", "batch_search", "--pretty=false"], None, None);
+    assert_eq!(
+        pretty_false.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&pretty_false)
+    );
+    assert!(
+        !stdout_str(&pretty_false)
+            .trim_end_matches(['\r', '\n'])
+            .contains('\n')
+    );
+
+    let bad_pretty = run_bin(&["schema", "batch_search", "--pretty=maybe"], None, None);
+    assert_eq!(bad_pretty.status.code(), Some(2));
 }

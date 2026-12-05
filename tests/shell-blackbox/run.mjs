@@ -123,13 +123,19 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       ['exec', { command: 'true', options: { stdout_encoding: 'utf-16le' } }],
       ['job_start', { command: 'true', options: { stderr_encoding: 'gb18030' } }],
       ['exec_batch', { commands: [{ command: 'true', options: { tail_lines: 1 } }] }],
-      ['job_wait', { job_id: 'unused', offset_bytes: 0 }],
+      ['job_wait', { job_id: 'unused', legacy_cursor: 0 }],
+      ['log_read', { log_id: 'unused', options: { output_encoding: 'latin1' } }],
       ['job_list', { page_size: 1 }],
     ]) {
       const denied = await session.call(name, args)
       assert.equal(denied.raw.isError, true, JSON.stringify({ name, args }))
       assert.match(denied.text, /-32602/)
     }
+
+    const validWaitCursor = await session.call('job_wait', { job_id: 'unused', offset_bytes: 0 })
+    assert.notEqual(validWaitCursor.raw.isError, true)
+    assert.doesNotMatch(validWaitCursor.text, /-32602/)
+    assert.equal(JSON.parse(validWaitCursor.text).error_code, 'JOB_NOT_FOUND')
 
     for (const args of [['doctor', '--which', '   '], ['doctor', '--which-shell', 'pwsh']]) {
       const result = spawnSync(binPath, args, { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
@@ -844,7 +850,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
   }
 })
 
-test('17. MCP resources/list, resources/templates/list, and bounded resources/read for skill & session logs', async () => {
+test('17. MCP resources/list, empty resources/templates/list, and embedded skill resources/read', async () => {
   const session = await openClient({
     AGYRS_SHELL_COMPACT_DEFAULT: '1',
     AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '4096',
@@ -856,36 +862,30 @@ test('17. MCP resources/list, resources/templates/list, and bounded resources/re
     assert.match(skillMeta._meta?.sha256 || '', /^[0-9a-f]{64}$/)
 
     const templates = await session.client.request('resources/templates/list', {})
-    assert.ok(
-      templates.resourceTemplates?.some(t => t.uriTemplate === 'agyrs-shell://logs/{id}'),
-      JSON.stringify(templates),
-    )
+    assert.deepEqual(templates.resourceTemplates, [])
 
     const skillRead = await session.client.request('resources/read', {
       uri: 'skill://agyrs-shell/SKILL.md',
     })
     assert.match(skillRead.contents?.[0]?.text || '', /# agyrs-shell/)
 
-    // Produce a retained log_id and verify exact bounded chunk read via resource URI.
+    // Produce a retained log_id and verify session logs are served via log_read, not MCP resources.
     const longOut = await session.call('exec', {
       cwd: repoRoot,
       command: 'python -c "print(\'RES_HEADER_\' + \'Z\'*4500)"',
     })
     assert.ok(longOut.json.log_id, 'expected retained log_id')
     const listedAfter = await session.client.request('resources/list', {})
-    assert.equal(
-      listedAfter.resources?.some(r => r.uri.startsWith('agyrs-shell://logs/')),
-      false,
-      `resources/list must not expose session logs across workspaces: ${JSON.stringify(listedAfter)}`,
-    )
-    const logSlice = await session.client.request('resources/read', {
-      uri: `agyrs-shell://logs/${longOut.json.log_id}?stream=stdout&offset=0&limit=64`,
-    })
-    const sliceText = logSlice.contents?.[0]?.text || ''
-    assert.equal(Buffer.byteLength(sliceText, 'utf8'), 64)
-    assert.ok(sliceText.startsWith('RES_HEADER_'), sliceText)
+    assert.equal(listedAfter.resources?.length, 1, JSON.stringify(listedAfter))
+    assert.equal(listedAfter.resources?.[0]?.uri, 'skill://agyrs-shell/SKILL.md')
 
-    // Unknown/traversal URIs return -32002; invalid query returns -32602.
+    // Retired log URIs and unknown/traversal URIs return -32002.
+    await assert.rejects(
+      () => session.client.request('resources/read', {
+        uri: `agyrs-shell://logs/${longOut.json.log_id}?stream=stdout&offset=0&limit=64`,
+      }),
+      (err) => err?.code === -32002,
+    )
     await assert.rejects(
       () => session.client.request('resources/read', { uri: 'agyrs-shell://logs/not-found' }),
       (err) => err?.code === -32002,
@@ -893,12 +893,6 @@ test('17. MCP resources/list, resources/templates/list, and bounded resources/re
     await assert.rejects(
       () => session.client.request('resources/read', { uri: 'file:///C:/Windows/win.ini' }),
       (err) => err?.code === -32002,
-    )
-    await assert.rejects(
-      () => session.client.request('resources/read', {
-        uri: `agyrs-shell://logs/${longOut.json.log_id}?limit=0`,
-      }),
-      (err) => err?.code === -32602,
     )
   } finally {
     await session.close()

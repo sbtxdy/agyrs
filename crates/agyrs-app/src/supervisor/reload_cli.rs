@@ -21,16 +21,16 @@ use tokio::io::BufReader;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{Duration, Instant, timeout};
 
-struct CliOpts {
-    plugin_dir: Option<PathBuf>,
-    expected_sha256: Option<String>,
-    force: bool,
-    status_only: bool,
-    timeout_ms: u64,
-    json: bool,
+pub(super) struct CliOpts {
+    pub(super) plugin_dir: Option<PathBuf>,
+    pub(super) expected_sha256: Option<String>,
+    pub(super) force: bool,
+    pub(super) status_only: bool,
+    pub(super) timeout_ms: u64,
+    pub(super) json: bool,
 }
 
-fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, String> {
+pub(super) fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, String> {
     let mut opts = CliOpts {
         plugin_dir: None,
         expected_sha256: None,
@@ -181,6 +181,25 @@ async fn connect_pipe(endpoint: &str, deadline: Instant) -> Result<NamedPipeClie
     }
 }
 
+pub(super) fn build_control_frame(token: &str, opts: &CliOpts) -> Value {
+    if opts.status_only {
+        json!({
+            "v": IPC_PROTOCOL_VERSION,
+            "op": "status",
+            "token": token,
+        })
+    } else {
+        json!({
+            "v": IPC_PROTOCOL_VERSION,
+            "op": "reload",
+            "token": token,
+            "expected_sha256": opts.expected_sha256,
+            "force": opts.force,
+            "timeout_ms": opts.timeout_ms,
+        })
+    }
+}
+
 async fn send_control_request(
     path: &Path,
     rec: &SupervisorDiscoveryRecord,
@@ -206,21 +225,7 @@ async fn send_control_request(
 
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    let frame = if opts.status_only {
-        json!({
-            "v": IPC_PROTOCOL_VERSION,
-            "op": "status",
-            "token": rec.token,
-        })
-    } else {
-        json!({
-            "v": IPC_PROTOCOL_VERSION,
-            "op": "reload",
-            "token": rec.token,
-            "expected_sha256": opts.expected_sha256,
-            "force": opts.force,
-        })
-    };
+    let frame = build_control_frame(&rec.token, opts);
 
     let total_budget = Duration::from_millis(opts.timeout_ms);
     let exchange = timeout(total_budget, async {

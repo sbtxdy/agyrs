@@ -546,7 +546,6 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#10a", name: "shared_walk_key_skips_caching_when_exclude_filters_present" },
   { id: "#10b", name: "case_only_rename_restores_permissions_and_symlink_on_rollback" },
   { id: "#11", name: "wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_reader_unstarted" },
-  { id: "#12", name: "binary_search_resource_paging_reconstructs_mixed_gb18030_utf16le_and_ansi_losslessly" },
   { id: "#13", name: "ipc_forwards_client_workspace_roots_for_sibling_apply_and_checkpoint" },
   { id: "#14", name: "hot_reload_env_explicit_disable_overrides_flag_without_affecting_worker" },
   { id: "#15", name: "quota_eviction_advances_floor_baseline_expiry_hint_and_rollback" },
@@ -558,6 +557,15 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#21", name: "indexed_utf8_search_skips_bomless_utf16_like_cold_scan" },
   { id: "#22", name: "ipc_client_disconnect_cancels_in_flight_tool_call" },
   { id: "#23", name: "log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits" },
+  { id: "#24", name: "drain_status_counts_active_ipc_and_inline_verify_calls" },
+  { id: "#25", name: "ipc_server_handle_tracks_in_flight_calls_across_request_lifecycle" },
+  { id: "#26", name: "wsl_short_grace_window_timeout_does_not_mark_shared_guard_unhealthy" },
+  { id: "#27", name: "port_wait_waits_for_job_finalization_on_fast_crash" },
+  { id: "#28", name: "exec_batch_fits_multiple_handoffs_within_compact_screen_budget" },
+  { id: "#29", name: "compacts_rust_173_non_assertion_panic_keeping_payload_line" },
+  { id: "#30", name: "git_query_honors_explicit_max_results_and_validates_max_line_chars" },
+  { id: "#31", name: "log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filter_and_verify_compact" },
+  { id: "#32", name: "job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail" },
 ];
 
 function checkRequiredRegressionTests() {
@@ -1704,16 +1712,17 @@ function checkReachableExitsAndProvenance(ssot) {
           `Set $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "${expectedPreview}" in scripts/sync-plugin.ps1.`
         );
       }
-      for (const [label, re] of [
-        ["missing-preview hint", /missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=(\d+)/],
-        ["legacy-4096 hint", /default is now (\d+)/],
+      for (const [label, re, expectedVal] of [
+        ["missing-preview hint", /missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=(\d+)/, expectedPreview],
+        ["legacy-preview hint", /legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=[^\n]*\(default is now (\d+)\)/, expectedPreview],
+        ["legacy-inline hint", /legacy AGYRS_MAX_INLINE_BYTES=[^\n]*\(default is now (\d+)\)/, String(ssot.defaultInlineMaxBytes)],
       ]) {
         const hm = syncRaw.match(re);
-        if (!hm || hm[1] !== expectedPreview) {
+        if (!hm || hm[1] !== expectedVal) {
           addError(
             "SYNC_LIMIT_DRIFT",
-            `scripts/sync-plugin.ps1 ${label} preview bytes=${hm?.[1] ?? "missing"} (SSOT ${expectedPreview})`,
-            `Update ${label} in scripts/sync-plugin.ps1 to ${expectedPreview}.`
+            `scripts/sync-plugin.ps1 ${label} bytes=${hm?.[1] ?? "missing"} (SSOT ${expectedVal})`,
+            `Update ${label} in scripts/sync-plugin.ps1 to ${expectedVal}.`
           );
         }
       }
@@ -1832,8 +1841,13 @@ function checkDocDriftAndOrphans(ssot) {
       fix: "Diagnostics are CLI-only (`agyrs doctor|wsl-doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
     },
     {
-      re: /\b(?:agyrs-code|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b/,
-      fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`) and retired Claude Code hook adapters.",
+      re: /\b(?:agyrs-code|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
+      fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
+    },
+    {
+      re: /`(?:wsl_doctor|port_listeners|file_locks)`/,
+      only: new Set(["README.md", "README.zh-CN.md"]),
+      fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
     },
   ];
 
@@ -1844,6 +1858,7 @@ function checkDocDriftAndOrphans(ssot) {
       const line = lines[i];
       for (const rule of stalePatterns) {
         if (rule.exclude?.has(rel)) continue;
+        if (rule.only && !rule.only.has(rel)) continue;
         if (rule.re.test(line)) {
           addError("STALE_DOC_REF", `${rel}:${i + 1}: ${line.trim()}`, rule.fix);
         }

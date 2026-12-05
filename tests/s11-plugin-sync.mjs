@@ -883,6 +883,44 @@ export async function s11PluginPackagingAndSync({
           `Expected non-destructive upgrade NOTICE for missing --ipc, 4096 preview bytes, and missing AGYRS_SHELL_SCRUB_ENV, got:\n${staleNoticeOut}`,
         );
 
+        // Legacy v3.1.0/v3.1.1 configs carrying 16384 inline/preview caps stay untouched on disk
+        // without -ForceTemplates while emitting non-destructive upgrade NOTICE hints for both caps.
+        const legacy16kRaw =
+          JSON.stringify(
+            {
+              mcpServers: {
+                agyrs: {
+                  ...preHotReloadUnified.mcpServers.agyrs,
+                  args: ["mcp", "--ipc", "--hot-reload"],
+                  env: {
+                    ...preHotReloadUnified.mcpServers.agyrs.env,
+                    AGYRS_MAX_INLINE_BYTES: "16384",
+                    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "16384",
+                    AGYRS_SHELL_SCRUB_ENV: "1",
+                  },
+                },
+              },
+            },
+            null,
+            2,
+          ) + "\n";
+        fs.writeFileSync(unifiedMcpPath, legacy16kRaw, "utf8");
+        const legacy16kOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        assert.equal(
+          fs.readFileSync(unifiedMcpPath, "utf8"),
+          legacy16kRaw,
+          "Legacy 16384 mcp_config.json must stay untouched on disk without -ForceTemplates",
+        );
+        assert.ok(
+          legacy16kOut.includes("NOTICE:") &&
+            legacy16kOut.includes("AGYRS_MAX_INLINE_BYTES=16384") &&
+            legacy16kOut.includes("9800") &&
+            legacy16kOut.includes("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=16384") &&
+            legacy16kOut.includes("9216") &&
+            legacy16kOut.includes("-ForceTemplates"),
+          `Expected non-destructive upgrade NOTICE for legacy 16384 inline/preview caps, got:\n${legacy16kOut}`,
+        );
+
         // AGYRS_HOT_RELOAD=0 opt-out keeps args free of --hot-reload across syncs.
         const optOutRaw =
           JSON.stringify(

@@ -64,7 +64,7 @@ pwsh -File scripts/sync-plugin.ps1
 
 #### 标准 MCP 客户端最简配置（Windows 统一双引擎）
 
-完整模板与预算环境变量见 [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json)：
+完整模板（含默认 `"--hot-reload"` 与预算环境变量）见 [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json)：
 
 ```json
 {
@@ -156,7 +156,7 @@ node scripts/verify-install.mjs --check-source
 | `exec_batch` | 并行或串行命令门禁 | 并发执行或串行门禁（`concurrency: 1`、`fail_fast`、`omit_passing_output`、`options.verify_compact`） |
 | `log_read` | 日志快照、分页续读与 RE2 正则筛选 | 磁盘转存分页、动态紧凑首屏拟合、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
-| `doctor` / `wsl_doctor` / `port_listeners` / `file_locks` | 原生只读体检与故障排查 | 通过 CLI 子命令 `doctor`、`wsl-doctor`、`port-listeners`、`file-locks` 调用，支持 `--json` |
+| `agyrs doctor` / `wsl-doctor` / `port-listeners` / `file-locks` | 原生只读体检与故障排查 | 原生 CLI 子命令（支持 `--json`），覆盖宿主环境、WSL 2、端口占用与文件锁 |
 
 ## 双壳 CLI 速查
 

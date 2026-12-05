@@ -17,11 +17,12 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout};
 
 pub(super) const SUPERVISOR_DISCOVERY_PREFIX: &str = "supervisor-";
 const MAX_CONTROL_CONNS: usize = 8;
 pub(super) const DEFAULT_RELOAD_TIMEOUT_MS: u64 = 20_000;
+const DEFAULT_SERVER_RELOAD_TIMEOUT_MS: u64 = 22_000;
 pub(super) const MIN_RELOAD_TIMEOUT_MS: u64 = 200;
 pub(super) const MAX_RELOAD_TIMEOUT_MS: u64 = 60_000;
 pub(super) const PIPE_CONNECT_BUDGET_MS: u64 = 300;
@@ -313,7 +314,16 @@ async fn run_accept_loop(
     }
 }
 
-async fn handle_control_conn<S>(
+pub(super) fn resolve_reload_wait_timeout(req: &Value) -> Duration {
+    let ms = req
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .map(|raw| raw.clamp(MIN_RELOAD_TIMEOUT_MS, MAX_RELOAD_TIMEOUT_MS))
+        .unwrap_or(DEFAULT_SERVER_RELOAD_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+pub(super) async fn handle_control_conn<S>(
     stream: S,
     expected_token: &str,
     cmd_tx: &mpsc::Sender<ControlCommand>,
@@ -383,6 +393,8 @@ async fn handle_control_conn<S>(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let force = req.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let wait_timeout = resolve_reload_wait_timeout(&req);
+            let started = Instant::now();
             let (tx, rx) = oneshot::channel();
             let send_res = cmd_tx
                 .send_timeout(
@@ -391,13 +403,14 @@ async fn handle_control_conn<S>(
                         force,
                         reply: tx,
                     }),
-                    Duration::from_secs(1),
+                    wait_timeout.min(Duration::from_secs(1)),
                 )
                 .await;
             if send_res.is_err() {
                 json!({"ok": false, "status": "failed", "error": "supervisor shutting down"})
             } else {
-                match timeout(Duration::from_secs(22), rx).await {
+                let remaining = wait_timeout.saturating_sub(started.elapsed());
+                match timeout(remaining, rx).await {
                     Ok(Ok(outcome)) => serde_json::to_value(&outcome)
                         .unwrap_or_else(|_| json!({"ok": false, "status": "failed"})),
                     _ => {

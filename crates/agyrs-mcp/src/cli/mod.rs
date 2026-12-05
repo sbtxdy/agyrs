@@ -17,14 +17,14 @@ mod help;
 mod options;
 mod outline;
 mod read;
-mod schema;
 mod search;
 mod snapshot;
 mod verify;
 
-pub use help::{root_help_text, subcommand_help_text};
+pub use help::{
+    mcp_help_text_for_tools, root_help_text, root_help_text_for_tools, subcommand_help_text,
+};
 pub use options::{CliOutcome, split_flag};
-pub use schema::run_schema_cli;
 
 use crate::tools::TOOL_SPECS;
 
@@ -71,7 +71,6 @@ pub fn try_run_cli_subcommand_sync(subcmd: &str, args: &[String]) -> Option<CliO
                 Some(CliOutcome::ok(root_help_text()))
             }
         }
-        "schema" => Some(run_schema_cli(args)),
         _ if matches!(args, [arg] if matches!(arg.as_str(), "-h" | "--help")) => {
             subcommand_help_text(subcmd).map(CliOutcome::ok)
         }
@@ -99,7 +98,6 @@ pub async fn run_cli_subcommand(
             }
         }
         "snapshot" => unwrap_outcome(snapshot::run_snapshot_cli(args).await),
-        "schema" => run_schema_cli(args),
         "affected-tests" => {
             unwrap_outcome(affected_tests::run_affected_tests_cli(args, stdin_override).await)
         }

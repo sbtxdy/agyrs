@@ -5,29 +5,20 @@ use crate::registry::{Engine, Profile, Registry};
 use crate::session;
 use crate::supervisor;
 use agyrs_mcp::cli::{
-    CliOutcome, is_cli_subcommand, run_apply_with_services, run_cli_subcommand,
-    run_verify_with_services, try_run_cli_subcommand_sync,
+    CliOutcome, is_cli_subcommand, mcp_help_text_for_tools, root_help_text_for_tools,
+    run_apply_with_services, run_cli_subcommand, run_verify_with_services,
+    try_run_cli_subcommand_sync,
 };
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
 use agyrs_shell::cli::{CliAction, run_cli_as_with_compactor};
 use agyrs_win32::win32;
 use std::io::Write;
 
-const HOST_USAGE: &str = "agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]";
-
 static SUPERVISOR_SERVER_JOB: std::sync::OnceLock<Option<win32::ServerJob>> =
     std::sync::OnceLock::new();
 
 fn usage(message: impl Into<String>) -> ! {
     emit_cli_outcome_sync(CliOutcome::usage_err(message))
-}
-
-fn help(registry: &Registry) -> String {
-    let names = registry.tool_names().join(", ");
-    format!(
-        "agyrs {} — Windows MCP, code tools and terminal\n\nUsage: {HOST_USAGE}\n\nDefault tool selection: {names}\n\nCommands: search, read, outline, apply, checkpoint, affected-tests, diff-impact, dep-graph, snapshot, verify, session-start, schema, exec, doctor, wsl-doctor, port-listeners, file-locks, audit, reload.\nUse agyrs help COMMAND for command options.",
-        env!("CARGO_PKG_VERSION")
-    )
 }
 
 pub fn run(args: Vec<String>) -> ! {
@@ -58,7 +49,9 @@ pub fn run(args: Vec<String>) -> ! {
     .unwrap_or_else(|err| usage(err));
     let mut sub = options.command.as_deref().unwrap_or("mcp").to_owned();
     if matches!(sub.as_str(), "-h" | "--help") || sub == "help" && options.args.is_empty() {
-        emit_cli_outcome_sync(CliOutcome::ok(help(&registry)));
+        emit_cli_outcome_sync(CliOutcome::ok(root_help_text_for_tools(
+            &Registry::all_tool_names(),
+        )));
     }
     if sub == "help" {
         if options.args.len() != 1 {
@@ -72,7 +65,7 @@ pub fn run(args: Vec<String>) -> ! {
     }
     if matches!(
         sub.as_str(),
-        "--version" | "-v" | "-V" | "--build-info" | "session-start"
+        "--version" | "-v" | "-V" | "--build-info" | "session-start" | "hook-post-tool"
     ) {
         let mut args = vec![if sub == "-v" { "--version".into() } else { sub }];
         args.extend(options.args);
@@ -92,7 +85,9 @@ pub fn run(args: Vec<String>) -> ! {
             .first()
             .is_some_and(|s| matches!(s.as_str(), "--help" | "-h"))
         {
-            emit_cli_outcome_sync(CliOutcome::ok(format!("Usage: {HOST_USAGE}")));
+            emit_cli_outcome_sync(CliOutcome::ok(mcp_help_text_for_tools(
+                &Registry::all_tool_names(),
+            )));
         }
         if !options.args.is_empty() {
             usage(format!(

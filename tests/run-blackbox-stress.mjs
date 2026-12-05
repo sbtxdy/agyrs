@@ -794,18 +794,17 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(schemaUnknown.status, 2);
     assert.ok(schemaUnknown.stderr.includes("batch_search"));
 
-    // Only the Windows shell contributes MCP resources, and session logs must not be enumerated in resources/list.
+    // Only the Windows shell contributes MCP resources (skill://agyrs-shell/SKILL.md); log templates are retired.
     const resList = await client.request("resources/list", {});
     const resources = resList.result?.resources || [];
-    assert.equal(
-      resources.some((r) => r.uri.startsWith("agyrs-shell://logs/")),
-      false,
-      `resources/list must not enumerate session log handles: ${JSON.stringify(resources)}`,
-    );
     assert.equal(resources.length, 1, JSON.stringify(resources));
+    assert.equal(resources[0].uri, "skill://agyrs-shell/SKILL.md");
     const resTpls = await client.request("resources/templates/list", {});
     const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
-    assert.deepEqual(templates, ["agyrs-shell://logs/{id}"]);
+    assert.deepEqual(templates, []);
+
+    const retiredLog = await client.request("resources/read", { uri: "agyrs-shell://logs/log-1" });
+    assert.equal(retiredLog.error?.code, -32002);
 
     const retired = await client.request("resources/read", { uri: "skill://agyrs-cli/SKILL.md" });
     assert.equal(retired.error?.code, -32002);

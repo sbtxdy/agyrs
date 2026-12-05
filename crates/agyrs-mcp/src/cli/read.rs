@@ -1,15 +1,55 @@
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, split_flag, take_value,
+    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, split_flag, take_int_flag, take_value,
     try_forward_cli_ipc, unknown_option_error,
 };
+use agyrs_outline::MAX_SLICE_CONTEXT_LINES;
 use serde_json::{Map, Value, json};
+
+fn parse_symbol_locator(raw: &str, path: &str, raw_symbol: &str) -> Result<Value, CliOutcome> {
+    if raw_symbol == "::" {
+        return Err(CliOutcome::usage_err(format!(
+            "Invalid slice '{raw}'. Missing symbol name after '::::'."
+        )));
+    }
+    if let Some((sym, ctx_raw)) = raw_symbol.rsplit_once('~') {
+        // Preserve C++ destructor names like `~Foo`, `Foo::~Foo`, or `Foo.~Foo` while treating
+        // trailing `~N` after a symbol identifier as surrounding context lines.
+        let is_destructor_tilde = sym.is_empty() || sym.ends_with("::") || sym.ends_with('.');
+        if !is_destructor_tilde {
+            let ctx = if !ctx_raw.is_empty() && ctx_raw.bytes().all(|b| b.is_ascii_digit()) {
+                ctx_raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n <= MAX_SLICE_CONTEXT_LINES)
+            } else {
+                None
+            };
+            let Some(context_lines) = ctx else {
+                return Err(CliOutcome::usage_err(format!(
+                    "Invalid symbol context '~{ctx_raw}' in '{raw}'. Expected integer 0..={MAX_SLICE_CONTEXT_LINES}."
+                )));
+            };
+            return Ok(json!({
+                "path": path,
+                "symbol": sym,
+                "contextLines": context_lines,
+            }));
+        }
+        if sym == "::" {
+            return Err(CliOutcome::usage_err(format!(
+                "Invalid slice '{raw}'. Missing symbol name after '::::'."
+            )));
+        }
+    }
+    Ok(json!({"path": path, "symbol": raw_symbol}))
+}
 
 fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
     if let Some((path, symbol)) = raw.split_once("::")
         && !path.is_empty()
         && !symbol.is_empty()
     {
-        return Ok(json!({"path":path, "symbol":symbol}));
+        return parse_symbol_locator(raw, path, symbol);
     }
     if let Some((path, range)) = raw.rsplit_once(':')
         && !path.is_empty()
@@ -58,8 +98,32 @@ fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
         return Ok(json!({"path":raw}));
     }
     Err(CliOutcome::usage_err(format!(
-        "Invalid slice '{raw}'. Use path, path:42, path:10-, path:10-40, path:42~8 or path::Symbol."
+        "Invalid slice '{raw}'. Use path, path:42, path:10-, path:10-40, path:42~8, path::Symbol, path::Symbol~N, or path::::TopSymbol."
     )))
+}
+
+fn apply_default_symbol_context(
+    slices: &mut [Value],
+    context_lines: Option<usize>,
+) -> Result<(), CliOutcome> {
+    let Some(ctx) = context_lines else {
+        return Ok(());
+    };
+    let mut applied_any = false;
+    for slice in slices.iter_mut() {
+        if let Some(obj) = slice.as_object_mut()
+            && obj.contains_key("symbol")
+        {
+            applied_any = true;
+            obj.entry("contextLines").or_insert_with(|| json!(ctx));
+        }
+    }
+    if !applied_any {
+        return Err(CliOutcome::usage_err(
+            "Error: --context (-C) only applies to symbol slices (path::Symbol). Use path:LINE~RADIUS for line slices.",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn run_read_cli(
@@ -69,6 +133,7 @@ pub(super) async fn run_read_cli(
     let mut common = CommonCliFlags::new();
     let mut slices = Vec::new();
     let mut encoding = None;
+    let mut context_lines = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--" {
@@ -80,6 +145,16 @@ pub(super) async fn run_read_cli(
         let (flag, inline) = split_flag(&args[i]);
         match flag {
             "--encoding" => encoding = Some(take_value(args, &mut i, inline, flag)?),
+            "-C" | "--context" => {
+                context_lines = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline,
+                    flag,
+                    0,
+                    MAX_SLICE_CONTEXT_LINES,
+                )?);
+            }
             "-h" | "--help" => {
                 return Ok(CliOutcome::ok(
                     super::subcommand_help_text("read").unwrap_or_default(),
@@ -97,6 +172,11 @@ pub(super) async fn run_read_cli(
                 "Use positional slices or JSON input separately.",
             ));
         }
+        if context_lines.is_some() {
+            return Err(CliOutcome::usage_err(
+                "Error: --context (-C) cannot be combined with JSON input; set contextLines on each symbol slice.",
+            ));
+        }
         common
             .load_json_object(
                 stdin,
@@ -112,6 +192,7 @@ pub(super) async fn run_read_cli(
                 "Error: read requires at least one slice locator or --json-stdin/--json-file. Run `agyrs read --help`.",
             ));
         }
+        apply_default_symbol_context(&mut slices, context_lines)?;
         (Map::from_iter([("slices".into(), json!(slices))]), None)
     };
     common.raise_default_max_bytes_for_json_max_chars(&payload);
@@ -219,5 +300,180 @@ mod tests {
             .expect_err("flags-only read args must fail with usage error");
         assert_eq!(flags_only.exit_code, 2);
         assert!(flags_only.stderr.contains("at least one slice locator"));
+    }
+
+    #[test]
+    fn locators_parse_symbol_context_top_level_and_destructors() {
+        assert_eq!(
+            parse_locator("a.rs::foo~5").expect("symbol with context"),
+            json!({"path": "a.rs", "symbol": "foo", "contextLines": 5})
+        );
+        assert_eq!(
+            parse_locator("a.rs::::foo").expect("top-level symbol"),
+            json!({"path": "a.rs", "symbol": "::foo"})
+        );
+        assert_eq!(
+            parse_locator("a.rs::::foo~5").expect("top-level symbol with context"),
+            json!({"path": "a.rs", "symbol": "::foo", "contextLines": 5})
+        );
+        assert_eq!(
+            parse_locator("a.rs::Point::new~0").expect("qualified symbol with zero context"),
+            json!({"path": "a.rs", "symbol": "Point::new", "contextLines": 0})
+        );
+        assert_eq!(
+            parse_locator(r"C:\src\a.rs::::foo~3").expect("windows abs top-level with context"),
+            json!({"path": r"C:\src\a.rs", "symbol": "::foo", "contextLines": 3})
+        );
+        assert_eq!(
+            parse_locator("a.cpp::Foo::~Foo").expect("cpp destructor preserved"),
+            json!({"path": "a.cpp", "symbol": "Foo::~Foo"})
+        );
+        assert_eq!(
+            parse_locator("a.cpp::Foo::~Foo~4").expect("cpp destructor with context"),
+            json!({"path": "a.cpp", "symbol": "Foo::~Foo", "contextLines": 4})
+        );
+        assert_eq!(
+            parse_locator("a.cpp::~Foo").expect("bare destructor preserved"),
+            json!({"path": "a.cpp", "symbol": "~Foo"})
+        );
+
+        for invalid in [
+            "a.rs::foo~",
+            "a.rs::foo~abc",
+            "a.rs::foo~-1",
+            "a.rs::foo~201",
+            "a.rs::::",
+            "a.rs::::~5",
+        ] {
+            let err = parse_locator(invalid).expect_err("invalid symbol context locator");
+            assert_eq!(err.exit_code, 2, "raw={invalid}, stderr={}", err.stderr);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_cli_context_flag_applies_to_symbol_slices_and_validates_misuse() {
+        let mut mixed = vec![
+            parse_locator("a.rs::foo").expect("plain sym"),
+            parse_locator("a.rs::::top").expect("top-level sym"),
+            parse_locator("a.rs::bar~1").expect("explicit ctx sym"),
+            parse_locator("a.rs:10-20").expect("range"),
+        ];
+        apply_default_symbol_context(&mut mixed, Some(4)).expect("apply default context");
+        assert_eq!(
+            mixed[0],
+            json!({"path": "a.rs", "symbol": "foo", "contextLines": 4})
+        );
+        assert_eq!(
+            mixed[1],
+            json!({"path": "a.rs", "symbol": "::top", "contextLines": 4})
+        );
+        assert_eq!(
+            mixed[2],
+            json!({"path": "a.rs", "symbol": "bar", "contextLines": 1})
+        );
+        assert_eq!(
+            mixed[3],
+            json!({"path": "a.rs", "startLine": 10, "endLine": 20})
+        );
+
+        let mut non_symbol = vec![parse_locator("a.rs:10-20").expect("range")];
+        let err = apply_default_symbol_context(&mut non_symbol, Some(4))
+            .expect_err("--context without symbol slice must fail");
+        assert_eq!(err.exit_code, 2);
+        assert!(err.stderr.contains("--context"));
+
+        let dir = std::env::temp_dir().join(format!("agyrs-read-ctx-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("sample.rs"),
+            "// before-line-1\n// before-line-2\nfn target() {\n    let x = 1;\n}\n// after-line-1\n// after-line-2\n",
+        )
+        .expect("write sample.rs");
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let by_flag = run_read_cli(
+            &[
+                "--no-ipc".into(),
+                "--cwd".into(),
+                cwd.clone(),
+                "--context".into(),
+                "1".into(),
+                "sample.rs::target".into(),
+            ],
+            None,
+        )
+        .await
+        .expect("read --context 1");
+        assert_eq!(by_flag.exit_code, 0, "stderr: {}", by_flag.stderr);
+        assert!(
+            by_flag.stdout.contains("before-line-2"),
+            "{}",
+            by_flag.stdout
+        );
+        assert!(
+            by_flag.stdout.contains("after-line-1"),
+            "{}",
+            by_flag.stdout
+        );
+        assert!(
+            !by_flag.stdout.contains("before-line-1"),
+            "context=1 should not include line 1: {}",
+            by_flag.stdout
+        );
+
+        let by_short_and_inline = run_read_cli(
+            &[
+                "--no-ipc".into(),
+                "--cwd".into(),
+                cwd.clone(),
+                "-C".into(),
+                "2".into(),
+                "sample.rs::target~1".into(),
+            ],
+            None,
+        )
+        .await
+        .expect("per-slice ~1 overrides -C 2");
+        assert_eq!(by_short_and_inline.exit_code, 0);
+        assert!(
+            !by_short_and_inline.stdout.contains("before-line-1"),
+            "explicit ~1 must override -C 2: {}",
+            by_short_and_inline.stdout
+        );
+
+        let by_eq = run_read_cli(
+            &[
+                "--no-ipc".into(),
+                "--cwd".into(),
+                cwd.clone(),
+                "--context=2".into(),
+                "sample.rs::target".into(),
+            ],
+            None,
+        )
+        .await
+        .expect("read --context=2");
+        assert_eq!(by_eq.exit_code, 0, "stderr: {}", by_eq.stderr);
+        assert!(by_eq.stdout.contains("before-line-1"), "{}", by_eq.stdout);
+        assert!(by_eq.stdout.contains("after-line-2"), "{}", by_eq.stdout);
+
+        let bad_ctx = run_read_cli(
+            &["--context".into(), "201".into(), "sample.rs::target".into()],
+            None,
+        )
+        .await
+        .expect_err("out-of-range context must fail");
+        assert_eq!(bad_ctx.exit_code, 2);
+
+        let json_mix = run_read_cli(
+            &["--context".into(), "2".into(), "--json-stdin".into()],
+            Some(r#"{"slices":[{"path":"sample.rs","symbol":"target"}]}"#),
+        )
+        .await
+        .expect_err("--context with JSON must fail");
+        assert_eq!(json_mix.exit_code, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

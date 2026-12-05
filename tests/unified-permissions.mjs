@@ -70,9 +70,15 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
 
     const input = JSON.stringify(base);
     for (const flags of [["--profile", "code"], ["--tools", "apply_edits"]]) {
-      const out = runBin(["apply", ...flags, "--json-stdin", "--verify", "echo checked", "--no-ipc"], { cwd, input });
+      const out = runBin([...flags, "apply", "--json-stdin", "--verify", "echo checked", "--no-ipc"], { cwd, input });
       assert.equal(out.status, 1);
       assert.match(out.stderr + out.stdout, /\[effects: none\]/);
+      assert.equal(fs.existsSync(proof), false);
+    }
+    // MCP host surface switches passed AFTER `apply` are usage errors (exit 2), not silently swallowed as host flags.
+    for (const badFlags of [["--read-only"], ["--profile", "code"], ["--tools", "apply_edits"]]) {
+      const bad = runBin(["apply", ...badFlags, "--json-stdin", "--no-ipc"], { cwd, input });
+      assert.equal(bad.status, 2, `expected exit 2 for apply ${badFlags.join(" ")}, got ${bad.status}: ${bad.stderr}`);
       assert.equal(fs.existsSync(proof), false);
     }
     const preview = runBin(["--profile", "code", "apply", "--json-stdin", "--dry-run", "--verify", "echo checked"], { cwd, input });

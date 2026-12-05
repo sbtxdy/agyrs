@@ -817,12 +817,17 @@ function Get-PreservedMcpUpgradeHints {
     if (($existingArgs -cnotcontains "--ipc") -and (-not $ipcEnabledByEnv)) {
         $hints += "missing --ipc"
     }
+    $maxInlineBytes = Get-ConfigField $existingEnv AGYRS_MAX_INLINE_BYTES
+    if ($null -ne $maxInlineBytes -and ([string]$maxInlineBytes).Trim() -eq "16384") {
+        $hints += "legacy AGYRS_MAX_INLINE_BYTES=16384 (default is now 9800)"
+    }
     if ($ShellEnabled) {
         $previewBytes = Get-ConfigField $existingEnv AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
         if ($null -eq $previewBytes -or [string]::IsNullOrWhiteSpace([string]$previewBytes)) {
             $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216"
-        } elseif (([string]$previewBytes).Trim() -eq "4096") {
-            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=4096 (default is now 9216)"
+        } elseif (([string]$previewBytes).Trim() -in @("4096", "16384")) {
+            $trimmedPreview = ([string]$previewBytes).Trim()
+            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=$trimmedPreview (default is now 9216)"
         }
         $scrubRaw = Get-ConfigField $existingEnv AGYRS_SHELL_SCRUB_ENV
         if ($null -eq $scrubRaw -or [string]::IsNullOrWhiteSpace([string]$scrubRaw)) {
