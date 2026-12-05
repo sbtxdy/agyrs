@@ -61,7 +61,7 @@ fn normalize_env_plugin_root(raw: &str) -> Option<PathBuf> {
 
 fn collect_env_plugin_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for key in ["PLUGIN_ROOT", "AGY_PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"] {
+    for key in ["PLUGIN_ROOT", "AGY_PLUGIN_ROOT"] {
         if let Ok(val) = std::env::var(key)
             && let Some(root) = normalize_env_plugin_root(&val)
         {

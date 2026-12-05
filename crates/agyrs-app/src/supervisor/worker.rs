@@ -234,7 +234,7 @@ pub(crate) fn cleanup_stale_old_binaries_in_dir(bin_dir: &Path) {
             continue;
         };
         let lower = name_str.to_ascii_lowercase();
-        if lower.starts_with("agyrs.exe.old.") || lower.starts_with("agyrs-shell.exe.old.") {
+        if lower.starts_with("agyrs.exe.old.") {
             let _ = fs::remove_file(entry.path());
         }
     }

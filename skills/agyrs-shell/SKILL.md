@@ -19,7 +19,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs.
 **Path & env rules**:
 - Each call starts a fresh process; set `cwd` to the project and use relative paths.
 - Native switches like `/probe` pass literally (`MSYS_NO_PATHCONV=1` by default); convert Windows paths for native tools with `cygpath -m` / `cygpath -w`.
-- Host children inherit credentials by default; set `AGYRS_SHELL_SCRUB_ENV=1` (or sync with `scripts/sync-plugin.ps1 -ScrubEnv -PreserveEnv "GH_TOKEN,..."`) to scrub credential-shaped vars and `AGYRS_SHELL_PRESERVE_ENV` for exceptions.
+- Plugin installs enable `AGYRS_SHELL_SCRUB_ENV=1` by default to scrub credential-shaped host vars from child processes; use `AGYRS_SHELL_PRESERVE_ENV` (or `scripts/sync-plugin.ps1 -PreserveEnv "GH_TOKEN,..."`) for allowlisted exceptions, or `-ScrubEnv:$false` to opt out.
 - Commands that depend on dynamic host-injected session tokens (such as `ANTIGRAVITY_*`) or perform remote/irreversible operations (`git push`, history rewrites, bulk deletes, global config edits) should run on the host's built-in `run_command` rather than inside `exec`.
 
 ## Output & Filtering

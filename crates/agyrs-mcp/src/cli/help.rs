@@ -51,7 +51,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "session-start" => Some(
             "Usage: agyrs session-start\n\
              \n\
-             Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) or Claude Code (`hookSpecificOutput`) JSON to stdout.",
+             Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) JSON to stdout.",
         ),
         "snapshot" => Some(
             "Usage: agyrs snapshot [DIR] [OPTIONS]\n\

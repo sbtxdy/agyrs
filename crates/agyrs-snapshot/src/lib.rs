@@ -25,12 +25,6 @@ pub struct SnapshotOptions {
     pub stable_prefix_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HookProtocol {
-    Antigravity,
-    ClaudeCode { event_name: String },
-}
-
 #[derive(Serialize)]
 struct SessionStartResponse {
     #[serde(rename = "injectSteps")]
@@ -47,20 +41,6 @@ struct InjectStep {
 struct SystemMessagePayload {
     #[serde(rename = "systemMessage")]
     system_message: String,
-}
-
-#[derive(Serialize)]
-struct ClaudeHookResponse {
-    #[serde(rename = "hookSpecificOutput")]
-    hook_specific_output: ClaudeHookSpecificOutput,
-}
-
-#[derive(Serialize)]
-struct ClaudeHookSpecificOutput {
-    #[serde(rename = "hookEventName")]
-    hook_event_name: String,
-    #[serde(rename = "additionalContext")]
-    additional_context: String,
 }
 
 fn parse_env_bool(raw: Option<&str>) -> Option<bool> {
@@ -105,14 +85,12 @@ fn payload_is_subagent(payload: &Map<String, Value>) -> bool {
             return true;
         }
     }
-    for key in ["hook_event_name", "event"] {
-        if payload
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("SubagentStart"))
-        {
-            return true;
-        }
+    if payload
+        .get("event")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("SubagentStart"))
+    {
+        return true;
     }
     false
 }
@@ -129,69 +107,20 @@ fn resolve_snapshot_options(
     SnapshotOptions { stable_prefix_only }
 }
 
-fn detect_hook_protocol(payload: &Map<String, Value>, protocol_env: Option<&str>) -> HookProtocol {
-    let event_name = payload
-        .get("hook_event_name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("SessionStart")
-        .to_string();
-
-    if let Some(raw) = protocol_env.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw.eq_ignore_ascii_case("claude") || raw.eq_ignore_ascii_case("claude-code") {
-            return HookProtocol::ClaudeCode { event_name };
-        }
-        if raw.eq_ignore_ascii_case("antigravity") || raw.eq_ignore_ascii_case("agy") {
-            return HookProtocol::Antigravity;
-        }
-    }
-
-    let has_agy_roots = [
-        "workspacePaths",
-        "workspace_paths",
-        "workspaceRoots",
-        "workspace_roots",
-    ]
-    .iter()
-    .any(|k| payload.contains_key(*k));
-
-    if payload.contains_key("hook_event_name")
-        || (payload.contains_key("session_id") && !has_agy_roots)
-    {
-        HookProtocol::ClaudeCode { event_name }
-    } else {
-        HookProtocol::Antigravity
-    }
-}
-
-fn format_hook_response(protocol: HookProtocol, snapshot: String) -> String {
-    match protocol {
-        HookProtocol::Antigravity => {
-            let response = SessionStartResponse {
-                inject_steps: vec![InjectStep {
-                    system_message: SystemMessagePayload {
-                        system_message: snapshot,
-                    },
-                }],
-            };
-            serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
-        }
-        HookProtocol::ClaudeCode { event_name } => {
-            let response = ClaudeHookResponse {
-                hook_specific_output: ClaudeHookSpecificOutput {
-                    hook_event_name: event_name,
-                    additional_context: snapshot,
-                },
-            };
-            serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
-        }
-    }
+fn format_hook_response(snapshot: String) -> String {
+    let response = SessionStartResponse {
+        inject_steps: vec![InjectStep {
+            system_message: SystemMessagePayload {
+                system_message: snapshot,
+            },
+        }],
+    };
+    serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
 }
 
 async fn collect_project_and_tree(
     workspace_dir: &Path,
     timeout_ms: u64,
-    rule_cap_audience: rules_limit::RuleCapAudience,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let budget = Duration::from_millis(timeout_ms.max(1));
     let deadline = std::time::Instant::now() + budget;
@@ -215,7 +144,6 @@ async fn collect_project_and_tree(
             let rule_warning = rules_limit::format_rule_limit_notice(
                 &oversized,
                 rules_limit::ANTIGRAVITY_RULE_FILE_MAX_BYTES,
-                rule_cap_audience,
             );
             let project = manifest::build_manifest_summary_from_scan(&dir, &mut scan, deadline);
             let layout = tree::format_two_level_tree_from_scan(&dir, &scan, deadline);
@@ -264,7 +192,6 @@ pub async fn build_workspace_snapshot_with_options(
         max_bytes,
         git_timeout_ms,
         options,
-        rules_limit::RuleCapAudience::Antigravity,
     )
     .await
 }
@@ -275,7 +202,6 @@ async fn build_workspace_snapshot_inner(
     max_bytes: usize,
     git_timeout_ms: u64,
     options: SnapshotOptions,
-    rule_cap_audience: rules_limit::RuleCapAudience,
 ) -> Option<String> {
     if max_bytes == 0 {
         return None;
@@ -297,12 +223,12 @@ async fn build_workspace_snapshot_inner(
     {
         (
             None,
-            collect_project_and_tree(workspace_dir, scan_timeout_ms, rule_cap_audience).await,
+            collect_project_and_tree(workspace_dir, scan_timeout_ms).await,
         )
     } else {
         tokio::join!(
             git_summary::collect_git_summary(workspace_dir, git_timeout_ms),
-            collect_project_and_tree(workspace_dir, scan_timeout_ms, rule_cap_audience),
+            collect_project_and_tree(workspace_dir, scan_timeout_ms),
         )
     };
 
@@ -448,7 +374,6 @@ async fn run_session_start_with_env(
     raw_stdin: &str,
     stable_env: Option<&str>,
     subagent_env: bool,
-    protocol_env: Option<&str>,
 ) -> String {
     let trimmed = raw_stdin.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -464,11 +389,6 @@ async fn run_session_start_with_env(
     };
 
     let options = resolve_snapshot_options(&payload, stable_env, subagent_env);
-    let protocol = detect_hook_protocol(&payload, protocol_env);
-    let rule_cap_audience = match protocol {
-        HookProtocol::Antigravity => rules_limit::RuleCapAudience::Antigravity,
-        HookProtocol::ClaudeCode { .. } => rules_limit::RuleCapAudience::ClaudeCode,
-    };
 
     let Some(mut snapshot) = build_workspace_snapshot_inner(
         &resolved.primary,
@@ -476,7 +396,6 @@ async fn run_session_start_with_env(
         MAX_SNAPSHOT_BYTES,
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
         options,
-        rule_cap_audience,
     )
     .await
     else {
@@ -487,24 +406,14 @@ async fn run_session_start_with_env(
         snapshot = truncate_with_byte_notice(&snapshot, MAX_SNAPSHOT_BYTES);
     }
 
-    format_hook_response(protocol, snapshot)
+    format_hook_response(snapshot)
 }
 
-/// Processes SessionStart hook stdin JSON and always returns valid fail-open JSON (`{}` on failure).
-/// Supports both Antigravity (`injectSteps`) and Claude Code (`hookSpecificOutput`) protocols.
+/// Processes SessionStart hook stdin JSON and always returns valid fail-open Antigravity JSON (`{}` on failure).
 pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
     let stable_env = std::env::var("AGYRS_STABLE_PREFIX_ONLY").ok();
-    let subagent_env = ["AGY_SUBAGENT", "CLAUDE_SUBAGENT", "CODEX_SUBAGENT"]
-        .iter()
-        .any(|k| parse_env_bool(std::env::var(k).ok().as_deref()) == Some(true));
-    let protocol_env = std::env::var("AGYRS_HOOK_PROTOCOL").ok();
-    run_session_start_with_env(
-        raw_stdin,
-        stable_env.as_deref(),
-        subagent_env,
-        protocol_env.as_deref(),
-    )
-    .await
+    let subagent_env = parse_env_bool(std::env::var("AGY_SUBAGENT").ok().as_deref()) == Some(true);
+    run_session_start_with_env(raw_stdin, stable_env.as_deref(), subagent_env).await
 }
 
 #[cfg(test)]
@@ -935,7 +844,7 @@ mod tests {
             "parent_session_id": "parent-123"
         })
         .to_string();
-        let sub_raw = run_session_start_with_env(&subagent_payload, None, false, None).await;
+        let sub_raw = run_session_start_with_env(&subagent_payload, None, false).await;
         let sub_msg = extract_system_message(&sub_raw).expect("subagent snapshot");
         assert!(
             !sub_msg.contains("Git: branch"),
@@ -944,8 +853,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_supports_claude_code_protocol_antigravityignore_and_multi_subrepo_balance() {
-        let ws = TempDirGuard::new("multi-claude");
+    async fn snapshot_respects_antigravityignore_and_multi_subrepo_balance() {
+        let ws = TempDirGuard::new("multi-subrepo");
         let root = ws.path();
         std::fs::write(
             root.join(".antigravityignore"),
@@ -974,26 +883,9 @@ mod tests {
         )
         .expect("write ignored subdir cargo");
 
-        let claude_in = json!({
-            "hook_event_name": "SessionStart",
-            "session_id": "sess-42",
-            "cwd": root
-        })
-        .to_string();
-        let claude_out = run_session_start_with_env(&claude_in, None, false, None).await;
-        let parsed: Value = serde_json::from_str(&claude_out).expect("valid json");
-        assert!(parsed.get("injectSteps").is_none());
-        let hso = parsed
-            .get("hookSpecificOutput")
-            .expect("hookSpecificOutput");
-        assert_eq!(
-            hso.get("hookEventName").and_then(Value::as_str),
-            Some("SessionStart")
-        );
-        let ctx = hso
-            .get("additionalContext")
-            .and_then(Value::as_str)
-            .expect("additionalContext");
+        let agy_in = json!({ "workspacePaths": [root] }).to_string();
+        let agy_out = run_session_start_with_env(&agy_in, None, false).await;
+        let ctx = extract_system_message(&agy_out).expect("systemMessage");
         assert!(ctx.contains("apps/"), "missing apps: {ctx}");
         assert!(ctx.contains("services/"), "missing services: {ctx}");
         assert!(ctx.contains("web/"), "missing web: {ctx}");
@@ -1002,55 +894,6 @@ mod tests {
         assert!(
             !ctx.contains("hidden-svc"),
             "leaked ignored subdir manifest: {ctx}"
-        );
-    }
-
-    #[tokio::test]
-    async fn claude_code_protocol_and_claude_md_omit_antigravity_cap_label() {
-        let ws = TempDirGuard::new("claude-cap-label");
-        let root = ws.path();
-        std::fs::write(root.join("AGENTS.md"), "a".repeat(24_001)).expect("write AGENTS.md");
-
-        let claude_in = json!({
-            "hook_event_name": "SessionStart",
-            "session_id": "sess-cap",
-            "cwd": root,
-        })
-        .to_string();
-        let claude_out = run_session_start_with_env(&claude_in, None, false, None).await;
-        let parsed: Value = serde_json::from_str(&claude_out).expect("valid json");
-        let ctx = parsed
-            .get("hookSpecificOutput")
-            .and_then(|v| v.get("additionalContext"))
-            .and_then(Value::as_str)
-            .expect("additionalContext");
-        assert!(
-            ctx.contains(
-                "Warning: rule file exceeds 24,000 B rule truncation cap: AGENTS.md (24,001 B)"
-            ),
-            "expected protocol-neutral rule cap label for Claude Code: {ctx}"
-        );
-        assert!(
-            !ctx.contains("Antigravity truncation cap"),
-            "Claude Code output must not mention Antigravity truncation cap: {ctx}"
-        );
-
-        let ws_claude_md = TempDirGuard::new("claude-md-label");
-        let root_claude_md = ws_claude_md.path();
-        std::fs::write(root_claude_md.join("CLAUDE.md"), "c".repeat(24_001))
-            .expect("write CLAUDE.md");
-        let snap = build_workspace_snapshot(root_claude_md, MAX_SNAPSHOT_BYTES, 500)
-            .await
-            .expect("snapshot with oversized CLAUDE.md");
-        assert!(
-            snap.contains(
-                "Warning: rule file exceeds 24,000 B rule truncation cap: CLAUDE.md (24,001 B)"
-            ),
-            "expected neutral rule cap label when CLAUDE.md is oversized: {snap}"
-        );
-        assert!(
-            !snap.contains("Antigravity truncation cap"),
-            "CLAUDE.md warning must not mention Antigravity truncation cap: {snap}"
         );
     }
 

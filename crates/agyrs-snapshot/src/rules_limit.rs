@@ -7,16 +7,10 @@ use std::time::Instant;
 
 pub(crate) const ANTIGRAVITY_RULE_FILE_MAX_BYTES: u64 = 24_000;
 
-const WORKSPACE_RULE_FILES: &[&str] = &["agents.md", "gemini.md", "claude.md"];
+const WORKSPACE_RULE_FILES: &[&str] = &["agents.md", "gemini.md"];
 const WORKSPACE_RULE_DIR_ROOTS: &[&str] = &[".agent", ".agents", ".gemini"];
 const MAX_RULE_FILES_PER_DIR: usize = 16;
 const MAX_DISPLAYED_OVERSIZED: usize = 3;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuleCapAudience {
-    Antigravity,
-    ClaudeCode,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OversizedRuleFile {
@@ -156,7 +150,6 @@ pub(crate) fn detect_oversized_workspace_rule_files(
 pub(crate) fn format_rule_limit_notice(
     oversized: &[OversizedRuleFile],
     limit_bytes: u64,
-    audience: RuleCapAudience,
 ) -> Option<String> {
     if oversized.is_empty() {
         return None;
@@ -172,16 +165,8 @@ pub(crate) fn format_rule_limit_notice(
             oversized.len() - MAX_DISPLAYED_OVERSIZED
         ));
     }
-    let has_claude_rule = oversized
-        .iter()
-        .any(|f| f.rel_path.eq_ignore_ascii_case("claude.md"));
-    let cap_label = match audience {
-        RuleCapAudience::ClaudeCode => "rule truncation cap",
-        RuleCapAudience::Antigravity if has_claude_rule => "rule truncation cap",
-        RuleCapAudience::Antigravity => "Antigravity truncation cap",
-    };
     Some(format!(
-        "Warning: rule file exceeds {} B {cap_label}: {} — split or trim to prevent silent truncation",
+        "Warning: rule file exceeds {} B Antigravity truncation cap: {} — split or trim to prevent silent truncation",
         format_u64_commas(limit_bytes),
         items.join(", ")
     ))
@@ -192,48 +177,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_rule_limit_notice_label_for_protocol_and_claude_md() {
+    fn formats_rule_limit_notice_for_antigravity() {
         let agents_only = vec![OversizedRuleFile {
             rel_path: "AGENTS.md".to_string(),
             bytes: 24_001,
         }];
-        let agy_notice = format_rule_limit_notice(
-            &agents_only,
-            ANTIGRAVITY_RULE_FILE_MAX_BYTES,
-            RuleCapAudience::Antigravity,
-        )
-        .expect("antigravity notice");
+        let agy_notice = format_rule_limit_notice(&agents_only, ANTIGRAVITY_RULE_FILE_MAX_BYTES)
+            .expect("antigravity notice");
         assert!(
             agy_notice.contains("24,000 B Antigravity truncation cap: AGENTS.md (24,001 B)"),
             "notice={agy_notice}"
         );
-
-        let claude_proto_notice = format_rule_limit_notice(
-            &agents_only,
-            ANTIGRAVITY_RULE_FILE_MAX_BYTES,
-            RuleCapAudience::ClaudeCode,
-        )
-        .expect("claude protocol notice");
-        assert!(
-            claude_proto_notice.contains("24,000 B rule truncation cap: AGENTS.md (24,001 B)"),
-            "notice={claude_proto_notice}"
-        );
-        assert!(!claude_proto_notice.contains("Antigravity"));
-
-        let claude_md = vec![OversizedRuleFile {
-            rel_path: "CLAUDE.md".to_string(),
-            bytes: 25_000,
-        }];
-        let claude_md_notice = format_rule_limit_notice(
-            &claude_md,
-            ANTIGRAVITY_RULE_FILE_MAX_BYTES,
-            RuleCapAudience::Antigravity,
-        )
-        .expect("claude.md notice");
-        assert!(
-            claude_md_notice.contains("24,000 B rule truncation cap: CLAUDE.md (25,000 B)"),
-            "notice={claude_md_notice}"
-        );
-        assert!(!claude_md_notice.contains("Antigravity"));
     }
 }

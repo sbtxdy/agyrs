@@ -7,7 +7,7 @@
  * 2. Skill frontmatters stay compact (injected into Turn-0 system prompt across hosts).
  * 3. Two cold MCP handshakes yield byte-identical canonical `tools/list` SHA-256 and zero stderr.
  * 4. Two cold subagent/stable-prefix `session-start` runs yield byte-identical SHA-256 without Git,
- *    and Claude Code hook payloads emit valid `hookSpecificOutput.additionalContext` with static-first order.
+ *    and main-session `session-start` payloads emit valid Antigravity `injectSteps` with static-first order.
  * 5. Combined Turn-0 prefix budget stays strictly bounded.
  */
 
@@ -66,10 +66,9 @@ function resolveBinary(explicitBin) {
     const abs = path.resolve(ROOT, explicitBin);
     return fs.existsSync(abs) ? abs : null;
   }
-  const binName = process.platform === "win32" ? "agyrs.exe" : "agyrs-code";
   const candidates = [
-    path.join(ROOT, "target", "release", binName),
-    path.join(ROOT, "target", "debug", binName),
+    path.join(ROOT, "target", "release", "agyrs.exe"),
+    path.join(ROOT, "target", "debug", "agyrs.exe"),
   ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -197,7 +196,6 @@ function main() {
     "AGENTS.md",
     "plugin/rules/AGENTS.windows.md",
     "plugin/rules/AGENTS.windows-code.md",
-    "plugin/rules/AGENTS.unix.md",
   ];
   for (const rel of rulePaths) {
     const abs = path.join(ROOT, rel);
@@ -315,19 +313,15 @@ function main() {
         failures.push(`SessionStart snapshot text is ${ssBytes} B (limit ${LIMITS.snapshotPayloadBytes} B)`);
       }
 
-      // Claude Code protocol dual-hook verification + static-before-git ordering check
-      const claudeSnap = runSessionStart(binPath, {
-        hook_event_name: "SessionStart",
-        session_id: "prefix-gate-claude",
-        cwd: ROOT,
-      });
-      const claudeCtx = claudeSnap.parsed?.hookSpecificOutput?.additionalContext || "";
-      if (claudeSnap.parsed?.injectSteps !== undefined || !claudeCtx) {
-        failures.push("Claude Code SessionStart payload did not emit hookSpecificOutput.additionalContext");
+      // Main-session Antigravity SessionStart static-before-git ordering check
+      const mainSnap = runSessionStart(binPath, { workspacePaths: [ROOT] });
+      const mainCtx = mainSnap.parsed?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+      if (!mainCtx) {
+        failures.push("Main-session SessionStart payload did not emit injectSteps[0].systemMessage");
       } else {
-        const projIdx = claudeCtx.indexOf("Project:");
-        const layoutIdx = claudeCtx.indexOf("Layout (2 levels):");
-        const gitIdx = claudeCtx.indexOf("Git: branch");
+        const projIdx = mainCtx.indexOf("Project:");
+        const layoutIdx = mainCtx.indexOf("Layout (2 levels):");
+        const gitIdx = mainCtx.indexOf("Git: branch");
         if (projIdx < 0 || layoutIdx < 0 || projIdx > layoutIdx) {
           failures.push("SessionStart static section ordering broken (expected Project before Layout)");
         }
@@ -340,13 +334,10 @@ function main() {
         stableBytes: ssBytes,
         stableSha256: ssHash1,
         deterministic: ssHash1 === ssHash2,
-        claudeProtocolOk: Boolean(claudeCtx) && claudeSnap.parsed?.injectSteps === undefined,
+        staticBeforeGitOk: Boolean(mainCtx),
       };
 
-      const activeRuleKey =
-        process.platform === "win32"
-          ? "plugin/rules/AGENTS.windows.md"
-          : "plugin/rules/AGENTS.unix.md";
+      const activeRuleKey = "plugin/rules/AGENTS.windows.md";
       const ruleBytes = report.rules[activeRuleKey]?.bytes || 0;
       const totalTurn0Bytes = ruleBytes + report.skills.totalBytes + eagerBytes + ssBytes;
       report.turn0Summary = {
@@ -385,7 +376,7 @@ function main() {
     }
     if (report.sessionStart) {
       console.log(
-        `  Hook  SessionStart (stable + Claude dual)`.padEnd(46) +
+        `  Hook  SessionStart (stable + main)`.padEnd(46) +
           `${String(report.sessionStart.stableBytes).padStart(6)} B  sha256=${report.sessionStart.stableSha256.slice(0, 12)}`,
       );
     }

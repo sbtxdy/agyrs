@@ -843,6 +843,7 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         ("AGYRS_SHELL_STRUCTURED_CONTENT", "0"),
         ("AGYRS_SHELL_REQUIRE_CWD", "1"),
         ("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", "9216"),
+        ("AGYRS_SHELL_SCRUB_ENV", "1"),
     ] {
         assert_eq!(
             win_env.get(key).and_then(Value::as_str),

@@ -301,11 +301,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let old_code = dir.join("agyrs.exe.old.20261203111219063-8172");
-        let old_shell = dir.join("agyrs-shell.exe.old.20261203111219101-8172");
         let keep_exe = dir.join("agyrs.exe");
         let keep_other = dir.join("notes.old.txt");
         std::fs::write(&old_code, b"old1").unwrap();
-        std::fs::write(&old_shell, b"old2").unwrap();
         std::fs::write(&keep_exe, b"live").unwrap();
         std::fs::write(&keep_other, b"keep").unwrap();
 
@@ -314,10 +312,6 @@ mod tests {
         assert!(
             !old_code.exists(),
             "unlocked agyrs.exe.old.* must be removed"
-        );
-        assert!(
-            !old_shell.exists(),
-            "unlocked agyrs-shell.exe.old.* must be removed"
         );
         assert!(keep_exe.exists(), "live agyrs.exe must remain untouched");
         assert!(keep_other.exists(), "unrelated files must remain untouched");

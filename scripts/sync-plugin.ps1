@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Install the Windows agyrs plugin and migrate its code and shell MCP entries.
+    Install or sync the Windows agyrs Antigravity plugin.
 .DESCRIPTION
-    Hot-swap bin/agyrs.exe, render the session hook, and sync skills and routing rules.
+    Hot-swap bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
     -SkipShell selects the code profile. -Verify checks an existing install.
 #>
 [CmdletBinding()]
@@ -105,7 +105,6 @@ $SourceAssetsDir = Join-Path $SourcePluginDir "assets"
 $SourceMcpTemplate = Join-Path $SourcePluginDir "mcp_config.template.json"
 $SourceHooksTemplate = Join-Path $SourcePluginDir "hooks.template.json"
 $SourceRulesDir = Join-Path $SourcePluginDir "rules"
-$SourceUnixRulePath = Join-Path $SourceRulesDir "AGENTS.unix.md"
 $SourceWindowsRulePath = Join-Path $SourceRulesDir "AGENTS.windows.md"
 $SourceWindowsCodeRulePath = Join-Path $SourceRulesDir "AGENTS.windows-code.md"
 $SourceLicensePath = Join-Path $RepoRoot "LICENSE"
@@ -124,7 +123,6 @@ if ($BinaryPath) {
 
 $PluginBinDir = Join-Path $PluginDir "bin"
 $TargetExe = Join-Path $PluginBinDir "agyrs.exe"
-$TargetShellExe = Join-Path $PluginBinDir "agyrs-shell.exe"
 $TargetManifestPath = Join-Path $PluginDir "plugin.json"
 $TargetAssetsDir = Join-Path $PluginDir "assets"
 $TargetMcpConfig = Join-Path $PluginDir "mcp_config.json"
@@ -592,39 +590,15 @@ function Render-McpConfigJson {
     }
     $servers = $doc.mcpServers
     $base = $Template.mcpServers.agyrs
-    $code = Get-ConfigField $servers code
-    $shell = Get-ConfigField $servers shell
-    $legacy = $null -ne $code -or $null -ne $shell
     $unified = Get-ConfigField $servers agyrs
-    $updatedDefaults = $false
-    foreach ($entry in @($unified, $code, $shell)) {
-        $envSettings = Get-ConfigField $entry env
-        foreach ($oldDefault in @{ AGYRS_MAX_INLINE_BYTES = "16384"; AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = "16384" }.GetEnumerator()) {
-            if ((Get-ConfigField $envSettings $oldDefault.Key) -eq $oldDefault.Value) {
-                $envSettings.PSObject.Properties[$oldDefault.Key].Value = Get-ConfigField $base.env $oldDefault.Key
-                $updatedDefaults = $true
-            }
-        }
-    }
     $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $ExplicitScrubEnv -or $ExplicitPreserveEnv -or $SkipShell
     $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
     $existingHotEnv = Get-ConfigField (Get-ConfigField $unified env) AGYRS_HOT_RELOAD
     $existingHotOptOut = ($null -ne $existingHotEnv) -and (([string]$existingHotEnv).Trim().ToLowerInvariant() -in @("0", "false", "no", "off"))
-    if ($Existing -and $unified -and -not $legacy -and -not $ReplaceTemplates -and -not $override) {
-        # Upgrade only an exact former default allowlist and sync --hot-reload. Preserve custom filters and all other fields.
+    if ($Existing -and $unified -and -not $ReplaceTemplates -and -not $override) {
+        # Preserve existing unified mcpServers.agyrs; only strip CLI-only diagnostic names and sync --hot-reload.
         $argv = @((Get-ConfigField $unified args) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
-        $index = [Array]::IndexOf($argv, "--tools")
         $updatedSelection = $false
-        if ($index -ge 0 -and $index + 1 -lt $argv.Count) {
-            $oldCode = "batch_search,apply_edits,quick_outline,diff_impact,dep_graph"
-            $oldShell = ",exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"
-            $value = $argv[$index + 1]
-            if ($value -ceq $oldCode -or $value -ceq ($oldCode + $oldShell)) {
-                $argv[$index + 1] = $value.Replace($oldCode, "$oldCode,read_slices,checkpoint")
-                $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
-                $updatedSelection = $true
-            }
-        }
         for ($i = 0; $i -lt $argv.Count; $i++) {
             $flag, $csv = $argv[$i] -split "=", 2
             if ($flag -notin @("--tools", "--eager-tools")) { continue }
@@ -668,16 +642,24 @@ function Render-McpConfigJson {
                 $updatedSelection = $true
             }
         }
-        if ($correctCommand -and -not $updatedSelection -and -not $updatedDefaults) { return $null }
+        if ($correctCommand -and -not $updatedSelection) { return $null }
         $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
         return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
     }
     $defaultCode = Read-ToolSelection $base ($DefaultCodeTools + $ValidShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
     $defaultCode.Enabled = @($defaultCode.Enabled | Where-Object { $_ -notin $ValidShellTools })
     $defaultCode.Eager = @($defaultCode.Eager | Where-Object { $_ -notin $ValidShellTools })
-    $codeChoice = Read-ToolSelection $code $defaultCode.Enabled $defaultCode.Eager
-    $shellChoice = Read-ToolSelection $shell $ShellToolList $ShellEagerList
-    $sourceEntries = @($code, $shell)
+    $codeChoice = @{
+        Enabled = @($defaultCode.Enabled)
+        Eager = @($defaultCode.Eager)
+        OtherArgs = @()
+        Workspace = $null
+    }
+    $shellChoice = @{
+        Enabled = @($ShellToolList)
+        Eager = @($ShellEagerList)
+    }
+    $sourceEntry = $null
     $readOnlyMerged = $false
     if ($Existing -and $unified -and -not $ReplaceTemplates) {
         $current = Read-ToolSelection $unified (@($defaultCode.Enabled) + $ShellToolList) (@($defaultCode.Eager) + $ShellEagerList)
@@ -688,17 +670,12 @@ function Render-McpConfigJson {
         $codeChoice.OtherArgs = @($current.OtherArgs)
         $codeChoice.Workspace = $current.Workspace
         $readOnlyMerged = $current.ReadOnly
-        $shellChoice.OtherArgs = @()
-        $sourceEntries = @($unified)
+        $sourceEntry = $unified
         $hasHotReloadFlag = $current.OtherArgs -ccontains "--hot-reload"
         $hasHotArg = $hasHotReloadFlag -or ($current.OtherArgs -ccontains "--hot-reload-worker")
         $hotStateAligned = if ($existingHotOptOut) { -not $hasHotReloadFlag } else { $hasHotArg }
-        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and $hotStateAligned -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and -not $legacy -and -not $updatedDefaults) { return $null }
-    } elseif ($legacy -and -not $ReplaceTemplates) {
-        $readOnlyMerged = $codeChoice.ReadOnly -or $shellChoice.ReadOnly
+        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and $hotStateAligned -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash) { return $null }
     }
-    if ($legacy -and -not $code -and -not $ReplaceTemplates -and -not $unified) { $codeChoice.Enabled = @() }
-    if ($legacy -and -not $shell -and -not $ReplaceTemplates -and -not $unified) { $shellChoice.Enabled = @() }
     if ($ExplicitShellTools) { $shellChoice.Enabled = $ShellToolList }
     if ($ExplicitShellEager) { $shellChoice.Eager = $ShellEagerList }
     if ($SkipShell) { $shellChoice.Enabled = @() }
@@ -708,16 +685,14 @@ function Render-McpConfigJson {
         $extras += @($defaultCode.OtherArgs)
     }
     # Preserve option/value pairs, including repeated directory grants, while deduplicating standalone flags.
-    $extras = @(Merge-ExtraArgs (@($extras) + @($codeChoice.OtherArgs) + @($shellChoice.OtherArgs)))
+    $extras = @(Merge-ExtraArgs (@($extras) + @($codeChoice.OtherArgs)))
     if ($readOnlyMerged) {
         $enabled = @($enabled | Where-Object { $_ -notin $ReadOnlyDeniedTools })
         if ($extras -notcontains "--read-only") { $extras += "--read-only" }
     }
-    if (-not $enabled) { throw "Migrated tool filter has no enabled tools." }
+    if (-not $enabled) { throw "Configured tool filter has no enabled tools." }
     $eager = @(@($codeChoice.Eager) + @($shellChoice.Eager) | Where-Object { $_ -in $enabled } | Select-Object -Unique)
-    $roots = @(@($codeChoice.Workspace, $shellChoice.Workspace) | Where-Object { $_ } | Select-Object -Unique)
-    if ($roots.Count -gt 1) { throw "The two legacy MCP entries set different --workspace roots ($($roots -join ', ')). Select a shared workspace in mcp_config.json before migrating." }
-    if ($roots.Count) { $extras += @("--workspace", $roots[0]) }
+    if ($codeChoice.Workspace) { $extras += @("--workspace", $codeChoice.Workspace) }
     $hasEnabledShell = @($enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0
     $hasEnabledCode = @($enabled | Where-Object { $_ -notin $ValidShellTools }).Count -gt 0
     $profile = if ($SkipShell -or -not $hasEnabledShell) { "code" } elseif (-not $hasEnabledCode) { "shell" } else { "all" }
@@ -729,6 +704,7 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
         $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "9216"
+        $envMap["AGYRS_SHELL_SCRUB_ENV"] = "1"
     }
     if ($null -ne (Get-ConfigField $base env)) {
         foreach ($property in $base.env.PSObject.Properties) {
@@ -738,19 +714,13 @@ function Render-McpConfigJson {
             $envMap[$property.Name] = $property.Value
         }
     }
-    foreach ($entry in $sourceEntries) {
-        if ($null -ne (Get-ConfigField $entry env)) {
-            foreach ($property in $entry.env.PSObject.Properties) {
-                if ($profile -eq "code" -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
-                    continue
-                }
-                $envMap[$property.Name] = $property.Value
+    if ($null -ne (Get-ConfigField $sourceEntry env)) {
+        foreach ($property in $sourceEntry.env.PSObject.Properties) {
+            if ($profile -eq "code" -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
+                continue
             }
+            $envMap[$property.Name] = $property.Value
         }
-    }
-    if ($envMap.Contains("AGYRS_SHELL_BASH")) {
-        if (-not $envMap.Contains("AGYRS_BASH")) { $envMap["AGYRS_BASH"] = $envMap["AGYRS_SHELL_BASH"] }
-        $envMap.Remove("AGYRS_SHELL_BASH")
     }
     if ($ShellBashPath) { $envMap["AGYRS_BASH"] = $ShellBashPath }
     elseif ($profile -ne "code" -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
@@ -764,9 +734,7 @@ function Render-McpConfigJson {
         if ($ScrubEnv) {
             $envMap["AGYRS_SHELL_SCRUB_ENV"] = "1"
         } elseif ($ExplicitScrubEnv) {
-            if ($envMap.Contains("AGYRS_SHELL_SCRUB_ENV")) {
-                $envMap.Remove("AGYRS_SHELL_SCRUB_ENV")
-            }
+            $envMap["AGYRS_SHELL_SCRUB_ENV"] = "0"
             if (-not $ExplicitPreserveEnv -and $envMap.Contains("AGYRS_SHELL_PRESERVE_ENV")) {
                 $envMap.Remove("AGYRS_SHELL_PRESERVE_ENV")
             }
@@ -774,7 +742,7 @@ function Render-McpConfigJson {
         if ($ExplicitPreserveEnv) {
             $scrubActive = $ScrubEnv -or ($envMap.Contains("AGYRS_SHELL_SCRUB_ENV") -and (([string]$envMap["AGYRS_SHELL_SCRUB_ENV"]).Trim().ToLowerInvariant() -in @("1", "true")))
             if ($PreserveEnvList.Count -gt 0 -and -not $scrubActive) {
-                throw "-PreserveEnv requires -ScrubEnv (or an existing AGYRS_SHELL_SCRUB_ENV=1 setting)."
+                throw "-PreserveEnv requires AGYRS_SHELL_SCRUB_ENV=1 (pass -ScrubEnv to re-enable)."
             }
             if ($PreserveEnvList.Count -gt 0) {
                 $envMap["AGYRS_SHELL_PRESERVE_ENV"] = ($PreserveEnvList -join ",")
@@ -808,24 +776,20 @@ function Render-McpConfigJson {
     $argsList = $coreArgs + $extrasWithoutHotReload
 
     $server = [ordered]@{ command = $TargetExe; args = $argsList; env = $envMap }
-    foreach ($entry in $sourceEntries) {
-        if ($null -ne $entry) {
-            foreach ($property in $entry.PSObject.Properties) {
-                if ($property.Name -notin @("command", "args", "env", "tools")) { $server[$property.Name] = $property.Value }
-            }
+    if ($null -ne $sourceEntry) {
+        foreach ($property in $sourceEntry.PSObject.Properties) {
+            if ($property.Name -notin @("command", "args", "env", "tools")) { $server[$property.Name] = $property.Value }
         }
     }
     $toolMap = [ordered]@{}
-    foreach ($entry in $sourceEntries) {
-        if ($null -ne (Get-ConfigField $entry tools)) {
-            foreach ($property in $entry.tools.PSObject.Properties) {
-                if ($property.Name -in $enabled) {
-                    $metadata = [ordered]@{}
-                    foreach ($setting in $property.Value.PSObject.Properties) {
-                        if ($setting.Name -ne "eager") { $metadata[$setting.Name] = $setting.Value }
-                    }
-                    if ($metadata.Count) { $toolMap[$property.Name] = $metadata }
+    if ($null -ne (Get-ConfigField $sourceEntry tools)) {
+        foreach ($property in $sourceEntry.tools.PSObject.Properties) {
+            if ($property.Name -in $enabled) {
+                $metadata = [ordered]@{}
+                foreach ($setting in $property.Value.PSObject.Properties) {
+                    if ($setting.Name -ne "eager") { $metadata[$setting.Name] = $setting.Value }
                 }
+                if ($metadata.Count) { $toolMap[$property.Name] = $metadata }
             }
         }
     }
@@ -834,8 +798,6 @@ function Render-McpConfigJson {
         $toolMap[$name]["eager"] = $true
     }
     if ($toolMap.Count) { $server["tools"] = $toolMap }
-    $servers.PSObject.Properties.Remove("code")
-    $servers.PSObject.Properties.Remove("shell")
     $servers | Add-Member -NotePropertyName agyrs -NotePropertyValue $server -Force
     return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
 }
@@ -864,21 +826,6 @@ function Get-PreservedMcpUpgradeHints {
         }
     }
     return $hints
-}
-
-function Retire-ShellBinary {
-    # Windows permits renaming a mapped executable while its previous MCP session drains.
-    if (Test-Path -LiteralPath $TargetShellExe -PathType Leaf) {
-        $retired = "$TargetShellExe.old.$(Get-Date -Format yyyyMMddHHmmssfff)-$PID"
-        try {
-            Move-Item -LiteralPath $TargetShellExe -Destination $retired
-        } catch {
-            Write-Warning "Could not retire legacy $TargetShellExe`: $_"
-        }
-    }
-    Get-ChildItem -LiteralPath $PluginBinDir -Filter "agyrs-shell.exe.old.*" -File | ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-    }
 }
 
 $ExplicitShellTools = $PSBoundParameters.ContainsKey("ShellTools")
@@ -925,38 +872,15 @@ try {
         }
     }
 
-    $EffectiveRulePath = if ($HasShell -and (Test-Path -LiteralPath $SourceWindowsRulePath -PathType Leaf)) {
+    $EffectiveRulePath = if ($HasShell) {
         $SourceWindowsRulePath
-    } elseif (Test-Path -LiteralPath $SourceWindowsCodeRulePath -PathType Leaf) {
-        $SourceWindowsCodeRulePath
     } else {
-        $SourceUnixRulePath
+        $SourceWindowsCodeRulePath
     }
 
     $hookCmdBin = if ($TargetExe -match '\s') { "`"$TargetExe`"" } else { $TargetExe }
     $jsonHookBin = ConvertTo-JsonStringContent -Value $hookCmdBin
-
-    $upgradeDefaultHook = $false
-    if (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
-        $previousDefault = [ordered]@{
-            "agyrs-snapshot" = [ordered]@{
-                SessionStart = @([ordered]@{
-                    type = "command"; command = "$hookCmdBin session-start"; timeout = 5
-                })
-                PostToolUse = @([ordered]@{
-                    matcher = "^(edit_file|write_file)$"
-                    hooks = @([ordered]@{
-                        type = "command"; command = "$hookCmdBin hook-post-tool"; timeout = 2
-                    })
-                })
-            }
-        } | ConvertTo-Json -Depth 16 -Compress
-        try {
-            $existingHook = Get-Content -LiteralPath $TargetHooksConfig -Raw -Encoding UTF8 | ConvertFrom-Json
-            $upgradeDefaultHook = ($existingHook | ConvertTo-Json -Depth 64 -Compress) -ceq $previousDefault
-        } catch { $upgradeDefaultHook = $false }
-    }
-    $renderHooks = ((Test-Path -LiteralPath $SourceHooksTemplate) -and ($ForceTemplates -or $upgradeDefaultHook -or -not (Test-Path -LiteralPath $TargetHooksConfig)))
+    $renderHooks = ((Test-Path -LiteralPath $SourceHooksTemplate) -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)))
 
     if ($DryRun) {
         if ($AutoDetectedSiblingBinary) {
@@ -972,9 +896,6 @@ try {
             Write-Host "[DryRun] Would run $buildCmd" -ForegroundColor Yellow
         }
         Write-Host "[DryRun] Would swap $ReleaseExe -> $TargetExe" -ForegroundColor Yellow
-        if (Test-Path -LiteralPath $TargetShellExe -PathType Leaf) {
-            Write-Host "[DryRun] Would retire legacy $TargetShellExe" -ForegroundColor Yellow
-        }
         Write-Host "[DryRun] Would sync plugin manifest/assets/LICENSE -> $PluginDir" -ForegroundColor Yellow
         if ($null -ne $renderedConfig) {
             $modeNote = if ($HasShell) { " (unified)" } else { " (code only)" }
@@ -1106,7 +1027,6 @@ try {
         }
     }
     if ($previousExe) { Remove-Item -LiteralPath $previousExe -Force -ErrorAction SilentlyContinue }
-    Retire-ShellBinary
 
     if (Test-Path -LiteralPath $SourceManifestPath) {
         Copy-Item -LiteralPath $SourceManifestPath -Destination $TargetManifestPath -Force
