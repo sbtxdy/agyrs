@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 mod attr_list;
+mod codepage;
 mod console_break;
 mod file_locks;
 mod fs_native;
@@ -18,6 +19,7 @@ mod reparse;
 mod spawn;
 mod tcp;
 
+pub use codepage::{WindowsCodePages, active_code_page, oem_code_page, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FileLockOwner, FileLocksInfo, query_file_locks};
 pub use fs_native::{WinFileIdentity, file_identity_and_links, replace_file_posix};
@@ -40,7 +42,6 @@ pub use tcp::{
 pub use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, FALSE, STILL_ACTIVE, WAIT_TIMEOUT};
-use windows_sys::Win32::Globalization::GetACP;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
 };
@@ -61,12 +62,6 @@ pub fn suppress_wer_dialogs() {
         let previous = SetErrorMode(mask);
         SetErrorMode(previous | mask);
     }
-}
-
-/// Returns the system's active Windows ANSI code page (`GetACP`).
-pub fn active_code_page() -> u32 {
-    // SAFETY: `GetACP` takes no arguments and returns the current ANSI code page identifier.
-    unsafe { GetACP() }
 }
 
 /// Checks whether a Windows process with `pid` is currently alive.

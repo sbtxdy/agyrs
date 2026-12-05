@@ -6,14 +6,14 @@ mod preview;
 
 pub use preview::preview_head_and_tail;
 
-use crate::output::ansi::{AnsiMode, AnsiState, scan_ansi, strip_ansi_streaming};
+use crate::output::ansi::{AnsiMode, AnsiState, scan_ansi};
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::legacy_fallback_encoding;
 use crate::output::line_scan::RawReader;
 use crate::output::sanitize::{
-    BINARY_PROBE_BYTES, collapse_bare_cr, detect_binary_decoded_text, detect_binary_stream,
-    format_binary_placeholder,
+    BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
 };
+use crate::output::terminal_line::render_terminal_line_streaming;
 use crate::shared::limits::OUTPUT_CAP_BYTES;
 use decoders::{WindowSliceOpts, dispatch_window_read};
 use encoding_rs::Encoding;
@@ -339,16 +339,15 @@ pub fn read_window_with_fallback(
         };
     }
     let text = if strip_ansi && !raw_page.text.is_empty() {
-        let stripped = if channel
+        let mut state = if channel
             .first_ansi_offset()
             .is_none_or(|first| raw_page.next_offset <= first)
         {
-            raw_page.text
+            AnsiState::default()
         } else {
-            let mut state = ansi_state_at_with_fallback(channel, raw_page.offset, fallback);
-            strip_ansi_streaming(&raw_page.text, &mut state)
+            ansi_state_at_with_fallback(channel, raw_page.offset, fallback)
         };
-        collapse_bare_cr(&stripped).into_owned()
+        render_terminal_line_streaming(&raw_page.text, &mut state).into_owned()
     } else {
         raw_page.text
     };
@@ -479,8 +478,7 @@ pub fn read_retained_tail_text(
     let mut state = AnsiState {
         mode: page.tail_ansi_mode.unwrap_or(AnsiMode::Normal),
     };
-    let stripped = strip_ansi_streaming(&page.text, &mut state);
-    Some(collapse_bare_cr(&stripped).into_owned())
+    Some(render_terminal_line_streaming(&page.text, &mut state).into_owned())
 }
 
 #[cfg(test)]

@@ -8,7 +8,9 @@ use crate::paths::{
     rel_posix_under, strip_windows_verbatim,
 };
 use notify::event::{CreateKind, RemoveKind};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind};
+#[cfg(not(target_os = "linux"))]
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
 use std::borrow::Cow;
@@ -254,6 +256,15 @@ impl Drop for SyncInFlightGuard<'_> {
     }
 }
 
+/// Platform-specific live repository watcher handle.
+///
+/// On Linux this uses a process-wide shared `inotify` hub with pruned non-recursive directory
+/// registration and automatic low-frequency polling fallback on watch-limit exhaustion.
+#[cfg(not(target_os = "linux"))]
+pub(super) type RepoWatcher = RecommendedWatcher;
+#[cfg(target_os = "linux")]
+pub(super) type RepoWatcher = super::linux_watch::LinuxWatchLease;
+
 /// Live handle to one tracked repository inside `WorkspaceEngine`.
 pub struct RepoHandle {
     pub(super) root: PathBuf,
@@ -268,7 +279,7 @@ pub struct RepoHandle {
     sync_in_flight: AtomicBool,
     pub(super) state: RwLock<RepoState>,
     dirty: Arc<Mutex<DirtyState>>,
-    watcher: Mutex<Option<RecommendedWatcher>>,
+    watcher: Mutex<Option<RepoWatcher>>,
     dep_graph_ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     last_access_tick: AtomicU64,
     last_watcher_access: Mutex<Instant>,
@@ -382,7 +393,7 @@ impl RepoHandle {
         self.state.read().watcher_active || self.dirty.lock().restart_watcher
     }
 
-    pub(super) fn take_idle_watcher(&self, idle: Duration) -> Option<RecommendedWatcher> {
+    pub(super) fn take_idle_watcher(&self, idle: Duration) -> Option<RepoWatcher> {
         if self.last_watcher_access.lock().elapsed() < idle {
             return None;
         }
@@ -567,6 +578,13 @@ impl RepoHandle {
                     self.full_catalog_sync_with_retries(false, load, &due_unreadable_attempts);
                     load
                 } else if full_rescan || watcher_restarted {
+                    #[cfg(target_os = "linux")]
+                    if full_rescan
+                        && !watcher_restarted
+                        && let Some(ref mut lease) = *self.watcher.lock()
+                    {
+                        lease.refresh_dirs();
+                    }
                     let load = want_content || content_loaded;
                     self.full_catalog_sync_with_retries(true, load, &due_unreadable_attempts);
                     load
@@ -760,19 +778,33 @@ impl RepoHandle {
     }
 
     fn start_watcher(&self) -> bool {
-        let dirty = Arc::clone(&self.dirty);
-        let root_for_cb = self.root.clone();
-        let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            handle_notify_event(res, &root_for_cb, &dirty);
-        });
-        let Ok(mut watcher) = watcher_res else {
-            return false;
-        };
-        if watcher.watch(&self.root, RecursiveMode::Recursive).is_err() {
-            return false;
+        #[cfg(target_os = "linux")]
+        {
+            let Some(lease) = super::linux_watch::LinuxWatchLease::start(
+                self.root.clone(),
+                Arc::clone(&self.dirty),
+            ) else {
+                return false;
+            };
+            *self.watcher.lock() = Some(lease);
+            true
         }
-        *self.watcher.lock() = Some(watcher);
-        true
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dirty = Arc::clone(&self.dirty);
+            let root_for_cb = self.root.clone();
+            let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
+                handle_notify_event(res, &root_for_cb, &dirty);
+            });
+            let Ok(mut watcher) = watcher_res else {
+                return false;
+            };
+            if watcher.watch(&self.root, RecursiveMode::Recursive).is_err() {
+                return false;
+            }
+            *self.watcher.lock() = Some(watcher);
+            true
+        }
     }
 }
 

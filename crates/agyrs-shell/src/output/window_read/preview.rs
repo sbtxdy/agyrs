@@ -1,14 +1,14 @@
 //! Foreground head+tail previews with overlap tracking for compact formatting.
 
 use super::{read_head_preview_raw, read_retained_tail_raw};
-use crate::output::ansi::{
-    AnsiMode, AnsiState, strip_ansi as strip_ansi_clean, strip_ansi_streaming,
-};
+use crate::output::ansi::{AnsiMode, AnsiState, strip_ansi_streaming};
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::legacy_fallback_encoding;
 use crate::output::sanitize::{
-    BINARY_PROBE_BYTES, collapse_bare_cr, detect_binary_decoded_text, detect_binary_stream,
-    format_binary_placeholder, has_bare_cr,
+    BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
+};
+use crate::output::terminal_line::{
+    has_terminal_cursor_control, render_terminal_line, render_terminal_line_streaming,
 };
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES};
 use encoding_rs::Encoding;
@@ -106,9 +106,9 @@ pub fn preview_head_and_tail_with_fallback(
             spill_error,
         };
     }
-    let head_had_bare_cr = strip_ansi && has_bare_cr(&head_page.text);
+    let head_had_cursor_edit = strip_ansi && has_terminal_cursor_control(&head_page.text);
     let head = if strip_ansi {
-        collapse_bare_cr(&strip_ansi_clean(&head_page.text)).into_owned()
+        render_terminal_line(&head_page.text).into_owned()
     } else {
         head_page.text
     };
@@ -136,7 +136,7 @@ pub fn preview_head_and_tail_with_fallback(
     });
     let tail_page = read_retained_tail_raw(channel, tail_limit, fallback);
 
-    let tail_had_bare_cr = strip_ansi && has_bare_cr(&tail_page.text);
+    let tail_had_cursor_edit = strip_ansi && has_terminal_cursor_control(&tail_page.text);
     let mut preview_overlap = None;
     let tail_text = if strip_ansi && let Some(report) = detect_binary_decoded_text(&tail_page.text)
     {
@@ -160,12 +160,16 @@ pub fn preview_head_and_tail_with_fallback(
             }
         };
         let cleaned_tail = if strip_ansi {
-            collapse_bare_cr(&strip_ansi_streaming(&tail_page.text, &mut ansi_state)).into_owned()
+            render_terminal_line_streaming(&tail_page.text, &mut ansi_state).into_owned()
         } else {
             tail_page.text
         };
         let to = head.len();
-        if !head_had_bare_cr && !tail_had_bare_cr && from < to && head.is_char_boundary(from) {
+        if !head_had_cursor_edit
+            && !tail_had_cursor_edit
+            && from < to
+            && head.is_char_boundary(from)
+        {
             preview_overlap = Some((from, to));
         }
         cleaned_tail
@@ -173,7 +177,7 @@ pub fn preview_head_and_tail_with_fallback(
         let mut state = AnsiState {
             mode: tail_page.tail_ansi_mode.unwrap_or(AnsiMode::Normal),
         };
-        collapse_bare_cr(&strip_ansi_streaming(&tail_page.text, &mut state)).into_owned()
+        render_terminal_line_streaming(&tail_page.text, &mut state).into_owned()
     } else {
         tail_page.text
     };

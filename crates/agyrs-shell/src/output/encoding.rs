@@ -33,7 +33,7 @@ impl fmt::Display for StreamEncoding {
     }
 }
 
-/// Map a Windows ANSI code page number to a WHATWG canonical encoding label.
+/// Map a Windows ANSI or OEM code page number to a WHATWG canonical encoding label.
 pub fn windows_fallback_encoding(code_page: u32) -> &'static str {
     match code_page {
         65001 => "utf-8",
@@ -43,6 +43,14 @@ pub fn windows_fallback_encoding(code_page: u32) -> &'static str {
         949 => "euc-kr",
         874 => "windows-874",
         866 => "ibm866",
+        // Common legacy console OEM code pages mapped to their closest WHATWG decoders.
+        437 | 850 | 858 => "windows-1252",
+        852 => "windows-1250",
+        855 => "windows-1251",
+        857 => "windows-1254",
+        862 => "windows-1255",
+        864 => "windows-1256",
+        869 => "windows-1253",
         1250 => "windows-1250",
         1251 => "windows-1251",
         1252 => "windows-1252",
@@ -64,7 +72,22 @@ pub fn windows_fallback_encoding(code_page: u32) -> &'static str {
 }
 
 /// Resolve the active legacy fallback decoder from an explicit override string and Windows code page.
+#[cfg(test)]
 pub fn resolve_fallback_encoding(configured: &str, code_page: u32) -> &'static Encoding {
+    resolve_fallback_encoding_with_oem(configured, code_page, 65001)
+}
+
+/// Resolve the active legacy fallback decoder from an explicit override string plus both
+/// Windows ANSI (`GetACP`) and OEM (`GetOEMCP`) code pages.
+///
+/// When `ansi_code_page` is UTF-8 (`65001`, e.g. Windows Beta UTF-8 mode) while `oem_code_page`
+/// is still a legacy console code page, non-UTF-8 bytes fall back to the OEM decoder instead of
+/// emitting U+FFFD replacement noise.
+pub fn resolve_fallback_encoding_with_oem(
+    configured: &str,
+    ansi_code_page: u32,
+    oem_code_page: u32,
+) -> &'static Encoding {
     let trimmed = configured.trim();
     if !trimmed.is_empty()
         && let Some(enc) = Encoding::for_label(trimmed.as_bytes())
@@ -72,13 +95,23 @@ pub fn resolve_fallback_encoding(configured: &str, code_page: u32) -> &'static E
     {
         return enc;
     }
-    Encoding::for_label(windows_fallback_encoding(code_page).as_bytes()).unwrap_or(UTF_8)
+    let ansi =
+        Encoding::for_label(windows_fallback_encoding(ansi_code_page).as_bytes()).unwrap_or(UTF_8);
+    if ansi != UTF_8 {
+        return ansi;
+    }
+    if ansi_code_page == 65001 && oem_code_page != 65001 {
+        return Encoding::for_label(windows_fallback_encoding(oem_code_page).as_bytes())
+            .unwrap_or(UTF_8);
+    }
+    UTF_8
 }
 
 /// Resolve the effective legacy fallback encoding for the current process.
 pub fn legacy_fallback_encoding() -> &'static Encoding {
     let configured = configured_output_encoding();
-    resolve_fallback_encoding(&configured, crate::win32::active_code_page())
+    let cps = crate::win32::system_code_pages();
+    resolve_fallback_encoding_with_oem(&configured, cps.ansi, cps.oem)
 }
 
 /// Canonical lowercase name of the process's active legacy fallback encoding.

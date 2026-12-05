@@ -57,6 +57,74 @@ fn maps_windows_code_pages_and_overrides() {
     assert_eq!(resolved_name("UTF8", 936), "utf-8");
     assert_eq!(resolved_name("latin1", 936), "windows-1252");
     assert_eq!(resolved_name("not-a-real-enc", 936), "gb18030");
+
+    // OEM fallback when ACP is UTF-8 (65001) while console OEM tools emit legacy bytes.
+    assert_eq!(
+        resolve_fallback_encoding_with_oem("", 65001, 932)
+            .name()
+            .to_ascii_lowercase(),
+        "shift_jis"
+    );
+    assert_eq!(
+        resolve_fallback_encoding_with_oem("", 65001, 949)
+            .name()
+            .to_ascii_lowercase(),
+        "euc-kr"
+    );
+    assert_eq!(
+        resolve_fallback_encoding_with_oem("", 65001, 437)
+            .name()
+            .to_ascii_lowercase(),
+        "windows-1252"
+    );
+    assert_eq!(
+        resolve_fallback_encoding_with_oem("", 65001, 936)
+            .name()
+            .to_ascii_lowercase(),
+        "gb18030"
+    );
+    // Explicit ACP takes precedence over OEM when ACP is non-UTF-8.
+    assert_eq!(
+        resolve_fallback_encoding_with_oem("", 936, 437)
+            .name()
+            .to_ascii_lowercase(),
+        "gb18030"
+    );
+
+    // Non-Chinese code pages decode cleanly under StreamEncoding::Auto fallback.
+    let (sjis_bytes, _, sjis_err) = encoding_rs::SHIFT_JIS.encode("テスト完了");
+    assert!(!sjis_err);
+    assert_eq!(
+        decode_bytes_with_fallback(
+            &sjis_bytes,
+            StreamEncoding::Auto,
+            true,
+            resolve_fallback_encoding_with_oem("", 932, 932)
+        ),
+        "テスト完了"
+    );
+    let (euckr_bytes, _, euckr_err) = encoding_rs::EUC_KR.encode("빌드 성공");
+    assert!(!euckr_err);
+    assert_eq!(
+        decode_bytes_with_fallback(
+            &euckr_bytes,
+            StreamEncoding::Auto,
+            true,
+            resolve_fallback_encoding_with_oem("", 949, 949)
+        ),
+        "빌드 성공"
+    );
+    let (w1252_bytes, _, w1252_err) = encoding_rs::WINDOWS_1252.encode("café naïve");
+    assert!(!w1252_err);
+    assert_eq!(
+        decode_bytes_with_fallback(
+            &w1252_bytes,
+            StreamEncoding::Auto,
+            true,
+            resolve_fallback_encoding_with_oem("", 1252, 437)
+        ),
+        "café naïve"
+    );
 }
 
 #[test]

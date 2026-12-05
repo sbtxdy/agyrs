@@ -4,6 +4,8 @@
 pub mod ast_cache;
 mod catalog;
 mod dirty;
+#[cfg(any(target_os = "linux", test))]
+mod linux_watch;
 pub mod repo;
 mod sync;
 pub mod trigram;

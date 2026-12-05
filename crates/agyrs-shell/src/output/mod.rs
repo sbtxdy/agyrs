@@ -14,6 +14,7 @@ mod sanitize;
 mod silence;
 mod spill;
 mod tail_ring;
+mod terminal_line;
 mod window_read;
 
 pub use ansi::{AnsiMode, AnsiState, VisibleText, strip_ansi, visible_line_with_byte_map};
@@ -44,6 +45,9 @@ pub use silence::{SilenceDiagnosis, probe_silence, probe_silence_with_elapsed};
 pub use spill::{
     SpillCleanReport, clean_orphaned_spill_dir, clean_spill_dir, clean_spill_dir_at,
     write_command_script,
+};
+pub use terminal_line::{
+    has_terminal_cursor_control, render_terminal_line, render_terminal_line_streaming,
 };
 pub(crate) use window_read::ansi_state_at_with_fallback;
 pub use window_read::{

@@ -314,6 +314,22 @@ fn preview_and_window_collapse_progress_bars_and_guard_binary_streams_while_pres
         "strip_ansi: false must preserve raw CR bytes"
     );
 
+    // 1b. Horizontal cursor overwrite sequences (BS, CSI K/G/D/C) collapse cleanly under
+    //     strip_ansi: true while strip_ansi: false retains exact raw bytes.
+    let ch_cursor = OutputChannel::new(StreamEncoding::Auto, true);
+    let cursor_raw =
+        "Step 1 (pending)\x1b[1GStep 2\x1b[K\nLoading.....\x1b[5Ddone!\nabc\x08\x08XY\n";
+    ch_cursor.push(cursor_raw.as_bytes());
+    ch_cursor.finish();
+    let cursor_clean = preview_head_and_tail(&ch_cursor, 4096, false, true);
+    assert_eq!(cursor_clean.head, "Step 2\nLoadingdone!\naXY\n");
+    let cursor_lossless = preview_head_and_tail(&ch_cursor, 4096, false, false);
+    assert_eq!(cursor_lossless.head, cursor_raw);
+    let cursor_win = read_window(&ch_cursor, Some(0), 4096, false, true);
+    assert_eq!(cursor_win.text, "Step 2\nLoadingdone!\naXY\n");
+    let cursor_win_raw = read_window(&ch_cursor, Some(0), 4096, false, false);
+    assert_eq!(cursor_win_raw.text, cursor_raw);
+
     // 2. Binary PNG/NUL payload: strip_ansi: true emits clean placeholder + truncated: true,
     //    while strip_ansi: false still reads retained raw bytes.
     let ch_bin = OutputChannel::new(StreamEncoding::Auto, true);
