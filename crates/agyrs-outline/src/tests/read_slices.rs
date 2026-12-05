@@ -932,3 +932,69 @@ fn ambiguous_symbol_hint_mentions_qualified_name_and_truncation_includes_total_l
         page.text
     );
 }
+
+#[test]
+fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets() {
+    let ws = TempWorkspace::new("read-overlong-and-next");
+    let minified = format!(
+        "const payload = \"{}\";\nconst second = 2;\n",
+        "x".repeat(600)
+    );
+    let total_line1_chars = minified.lines().next().expect("line 1").chars().count();
+    ws.write("bundle.min.js", &minified);
+
+    let clipped = read(
+        &ws,
+        json!({"slices": [{"path": "bundle.min.js", "startLine": 1, "endLine": 2}], "maxChars": 220}),
+    );
+    assert!(
+        !clipped.is_error && clipped.text.chars().count() <= 220,
+        "{}",
+        clipped.text
+    );
+    assert!(
+        clipped.text.contains("[L1: chars 1-")
+            && clipped.text.contains(&format!(
+                " of {total_line1_chars}; clipped to output budget"
+            ))
+            && clipped.text.contains("continue from startLine=2"),
+        "expected L1 char-range annotation:\n{}",
+        clipped.text
+    );
+
+    // Multi-slice budget truncation with spare headroom emits `[next: ...]` without dropping lines.
+    ws.write(
+        "first.rs",
+        &(1..=20)
+            .map(|n| {
+                format!(
+                    "pub fn realistic_handler_{n:02}(input: &str) -> usize {{ input.len() + {n:02} }}\n"
+                )
+            })
+            .collect::<String>(),
+    );
+    ws.write("second.rs", "fn beta() {}\n".repeat(15).as_str());
+    ws.write("third.rs", "fn gamma() {}\n".repeat(25).as_str());
+    let multi = read(
+        &ws,
+        json!({
+            "slices": [
+                {"path": "first.rs", "startLine": 1, "endLine": 20},
+                {"path": "second.rs", "startLine": 10, "endLine": 15},
+                {"path": "third.rs", "startLine": 20, "endLine": 25}
+            ],
+            "maxChars": 440
+        }),
+    );
+    assert!(
+        !multi.is_error && multi.text.chars().count() <= 440,
+        "{}",
+        multi.text
+    );
+    assert!(
+        multi.text.contains("continue from startLine=")
+            && multi.text.contains("[next: second.rs:L10, third.rs:L20]"),
+        "expected compact next-slices continuation hint:\n{}",
+        multi.text
+    );
+}

@@ -198,6 +198,17 @@ pub fn format_incomplete_scan_banner(
     if discovery_truncated {
         reasons.push("file discovery capped".to_string());
     }
+    if skip_notes.unreachable_dirs > 0 {
+        let noun = if skip_notes.unreachable_dirs == 1 {
+            "dir"
+        } else {
+            "dirs"
+        };
+        reasons.push(format!(
+            "{} unreachable {noun} (blind spot)",
+            skip_notes.unreachable_dirs
+        ));
+    }
     if skip_notes.oversized_skipped > 0 {
         reasons.push(format!("{} oversized", skip_notes.oversized_skipped));
     }
@@ -232,6 +243,14 @@ pub fn format_skip_notes(info: &SkipNotesInfo, include_samples: bool) -> String 
         if n == 1 { one } else { many }
     }
     let mut lines = Vec::new();
+    if info.unreachable_dirs > 0 {
+        let n = info.unreachable_dirs;
+        let noun = plural(n, "directory", "directories");
+        let sample_part = format_skip_samples(&info.unreachable_dir_samples, include_samples);
+        lines.push(format!(
+            "[note: {n} unreachable {noun} (not entered — coverage blind spot){sample_part}]"
+        ));
+    }
     if info.skipped_errors > 0 {
         let n = info.skipped_errors;
         let noun = plural(n, "path", "paths");
@@ -262,6 +281,12 @@ pub fn format_skip_notes(info: &SkipNotesInfo, include_samples: bool) -> String 
         lines.push(format!(
             "[note: skipped {n} oversized {noun} (>{mib} MiB){sample_part} — search directly with path: \"<file>\" (50 MiB cap)]"
         ));
+    }
+    // Disclose exact reached-binary skips alongside coverage gaps without adding noise to clean scans.
+    if info.binary_skipped > 0 && !info.is_empty() {
+        let n = info.binary_skipped;
+        let noun = plural(n, "file", "files");
+        lines.push(format!("[note: skipped {n} reached binary {noun}]"));
     }
     lines.join("\n")
 }

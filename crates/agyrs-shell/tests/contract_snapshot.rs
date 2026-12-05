@@ -1,8 +1,9 @@
 #![cfg(windows)]
 //! Lightweight public MCP contract guard locking external tool names, eager metadata,
 //! `--tools`/`--eager-tools` filtering, strict inline JSON schemas
-//! (no `$ref`/`$defs`/`outputSchema`, `additionalProperties: false`),
-//! annotations, and the embedded `agyrs-shell-guide` prompt.
+//! (no `$ref`/`$defs`/`outputSchema`, `additionalProperties: false`, no JSON Schema `format`
+//! keywords; note that Gemini direct function-calling APIs may strip `additionalProperties`
+//! at the host adapter layer), annotations, and the embedded `agyrs-shell-guide` prompt.
 
 use agyrs_shell::mcp::{tool_definitions, tool_definitions_for};
 use agyrs_shell::shared::tools::{

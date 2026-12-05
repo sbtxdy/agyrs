@@ -13,6 +13,9 @@ pub async fn run_git_query(
     git_cwd: &Path,
     budget: &QueryBudget,
 ) -> Result<String, String> {
+    if budget.is_cancelled() {
+        return Err("Search cancelled.".to_string());
+    }
     let validated = validate_readonly_git_args(&query.pattern)?;
     let subcmd = validated.first().map(String::as_str).unwrap_or("");
     let exec_args = harden_git_exec_args(&validated);
@@ -23,7 +26,15 @@ pub async fn run_git_query(
     }
     let timeout_ms = remaining_ms.clamp(MIN_GIT_TIMEOUT_MS, MAX_GIT_TIMEOUT_MS);
 
-    let res = exec_hardened_git_async(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES).await;
+    let res = if let Some(ref cancel) = budget.cancel {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err("Search cancelled.".to_string()),
+            out = exec_hardened_git_async(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES) => out,
+        }
+    } else {
+        exec_hardened_git_async(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES).await
+    };
 
     if let Some(err) = res.error {
         return Err(format!("git execution error: {err}"));

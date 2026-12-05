@@ -58,7 +58,10 @@ pub struct WalkResult {
     pub files: Vec<String>,
     pub truncated: bool,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub dirs_truncated: bool,
+    pub unreachable_dirs: usize,
+    pub unreachable_dir_samples: Vec<String>,
     pub skipped_errors: usize,
     pub skipped_samples: Vec<String>,
 }
@@ -176,11 +179,84 @@ fn classify_walk_entry(entry: &DirEntry, search_root: &Path, kind: GlobKind) -> 
     (!rel_posix.is_empty()).then_some(WalkEntry::File(rel_posix))
 }
 
-fn record_walk_error(result: &mut WalkResult, seen_errors: &mut HashSet<String>, label: String) {
+fn record_walk_error(
+    result: &mut WalkResult,
+    seen_errors: &mut HashSet<String>,
+    is_unreachable_dir: bool,
+    label: String,
+) {
     if seen_errors.insert(label.clone()) {
-        result.skipped_errors += 1;
-        if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
-            result.skipped_samples.push(label);
+        if is_unreachable_dir {
+            result.unreachable_dirs += 1;
+            if result.unreachable_dir_samples.len() < MAX_SKIP_SAMPLES {
+                result.unreachable_dir_samples.push(label);
+            }
+        } else {
+            result.skipped_errors += 1;
+            if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
+                result.skipped_samples.push(label);
+            }
+        }
+    }
+}
+
+fn unwrap_ignore_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, err } => {
+            unwrap_ignore_error_path(err).or(Some(path.as_path()))
+        }
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            unwrap_ignore_error_path(err)
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_ignore_io_kind(err: &ignore::Error) -> Option<std::io::ErrorKind> {
+    match err {
+        ignore::Error::Io(io_err) => Some(io_err.kind()),
+        ignore::Error::WithPath { err, .. }
+        | ignore::Error::WithDepth { err, .. }
+        | ignore::Error::WithLineNumber { err, .. } => unwrap_ignore_io_kind(err),
+        _ => None,
+    }
+}
+
+fn classify_single_walk_error(err: &ignore::Error, search_root: &Path) -> Option<(bool, String)> {
+    if matches!(err, ignore::Error::Loop { .. }) {
+        return None;
+    }
+    let err_path = unwrap_ignore_error_path(err);
+    let is_dir = err_path.is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
+    if is_dir && let Some(p) = err_path {
+        let rel = p
+            .strip_prefix(search_root)
+            .ok()
+            .map(|r| to_posix_path(&r.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| to_posix_path(&p.to_string_lossy()));
+        let reason = match unwrap_ignore_io_kind(err) {
+            Some(std::io::ErrorKind::PermissionDenied) => "EACCES".to_string(),
+            Some(kind) => kind.to_string(),
+            None => err.to_string(),
+        };
+        return Some((true, format!("{rel}/ ({reason})")));
+    }
+    Some((false, err.to_string()))
+}
+
+fn collect_walk_errors(err: &ignore::Error, search_root: &Path, out: &mut Vec<(bool, String)>) {
+    match err {
+        ignore::Error::Loop { .. } => {}
+        ignore::Error::Partial(errs) => {
+            for sub in errs {
+                collect_walk_errors(sub, search_root, out);
+            }
+        }
+        other => {
+            if let Some(entry) = classify_single_walk_error(other, search_root) {
+                out.push(entry);
+            }
         }
     }
 }
@@ -190,6 +266,11 @@ where
     F: Fn(&str, bool) -> bool + Sync,
 {
     let mut result = WalkResult::default();
+    if opts.budget.is_cancelled() {
+        result.cancelled = true;
+        result.truncated = true;
+        return result;
+    }
     let walk_deadline = opts.budget.effective_walk_deadline();
     if Instant::now() >= walk_deadline {
         result.truncated = true;
@@ -260,6 +341,7 @@ where
                                 record_walk_error(
                                     &mut result,
                                     &mut seen_ig_errors,
+                                    false,
                                     err.to_string(),
                                 );
                             }
@@ -300,6 +382,8 @@ where
     let deadline_ticks = Arc::new(AtomicUsize::new(0));
     let dirs_truncated_flag = Arc::new(AtomicBool::new(false));
     let timed_out_flag = Arc::new(AtomicBool::new(false));
+    let cancelled_flag = Arc::new(AtomicBool::new(false));
+    let cancel_token = opts.budget.cancel.clone();
 
     let filter_search_root = opts.search_root.to_path_buf();
     let filter_canon_root = canon_root.clone();
@@ -317,10 +401,20 @@ where
     let filter_deadline_ticks = Arc::clone(&deadline_ticks);
     let filter_dirs_trunc = Arc::clone(&dirs_truncated_flag);
     let filter_timed_out = Arc::clone(&timed_out_flag);
+    let filter_cancelled = Arc::clone(&cancelled_flag);
+    let filter_cancel_token = cancel_token.clone();
 
     builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
+        }
+        if filter_cancelled.load(Ordering::Relaxed)
+            || filter_cancel_token
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            filter_cancelled.store(true, Ordering::Relaxed);
+            return false;
         }
         if filter_deadline_ticks
             .fetch_add(1, Ordering::Relaxed)
@@ -421,6 +515,11 @@ where
         let mut seen_errors: HashSet<String> = HashSet::new();
 
         for entry_res in builder.build() {
+            if opts.budget.is_cancelled() {
+                result.cancelled = true;
+                result.truncated = true;
+                break;
+            }
             if Instant::now() >= walk_deadline {
                 result.timed_out = true;
                 result.truncated = true;
@@ -465,8 +564,10 @@ where
                     }
                 },
                 Err(err) => {
-                    if !matches!(err, ignore::Error::Loop { .. }) {
-                        record_walk_error(&mut result, &mut seen_errors, err.to_string());
+                    let mut classified = Vec::new();
+                    collect_walk_errors(&err, opts.search_root, &mut classified);
+                    for (is_dir, label) in classified {
+                        record_walk_error(&mut result, &mut seen_errors, is_dir, label);
                     }
                 }
             }
@@ -477,7 +578,7 @@ where
             .unwrap_or(4);
         builder.threads(walk_threads);
 
-        type WorkerBatch = (Vec<(String, Option<PathBuf>)>, Vec<String>);
+        type WorkerBatch = (Vec<(String, Option<PathBuf>)>, Vec<(bool, String)>);
         let batches: Arc<Mutex<Vec<WorkerBatch>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_any_symlink = Arc::new(AtomicBool::new(false));
         let matched_count = Arc::new(AtomicUsize::new(0));
@@ -489,6 +590,8 @@ where
         let worker_cap = opts.max_files.saturating_mul(4).max(16_384);
         let filter_ref = &file_filter;
         let timed_out_ref = &timed_out_flag;
+        let cancelled_ref = &cancelled_flag;
+        let cancel_token_ref = &cancel_token;
 
         builder.build_parallel().run(|| {
             let batches = Arc::clone(&batches);
@@ -496,11 +599,13 @@ where
             let matched = Arc::clone(&matched_count);
             let trunc = Arc::clone(&files_truncated);
             let timed_out = Arc::clone(timed_out_ref);
+            let cancelled = Arc::clone(cancelled_ref);
+            let cancel_tok = cancel_token_ref.clone();
             let mut ticks: usize = 0;
 
             struct FlushOnDrop {
                 items: Vec<(String, Option<PathBuf>)>,
-                errors: Vec<String>,
+                errors: Vec<(bool, String)>,
                 batches: Arc<Mutex<Vec<WorkerBatch>>>,
             }
             impl Drop for FlushOnDrop {
@@ -522,6 +627,14 @@ where
 
             Box::new(move |entry_res| {
                 ticks = ticks.wrapping_add(1);
+                if cancelled.load(Ordering::Relaxed)
+                    || cancel_tok
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
                 if (ticks & 63) == 0 && Instant::now() >= walk_deadline {
                     timed_out.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
@@ -565,9 +678,7 @@ where
                         }
                     },
                     Err(err) => {
-                        if !matches!(err, ignore::Error::Loop { .. }) {
-                            state.errors.push(err.to_string());
-                        }
+                        collect_walk_errors(&err, search_root_ref, &mut state.errors);
                     }
                 }
                 WalkState::Continue
@@ -582,8 +693,8 @@ where
             all_items.reserve(total_items);
             for (items, errs) in guard.drain(..) {
                 all_items.extend(items);
-                for label in errs {
-                    record_walk_error(&mut result, &mut seen_errors, label);
+                for (is_dir, label) in errs {
+                    record_walk_error(&mut result, &mut seen_errors, is_dir, label);
                 }
             }
         }
@@ -624,6 +735,10 @@ where
         }
     }
 
+    if cancelled_flag.load(Ordering::Relaxed) || opts.budget.is_cancelled() {
+        result.cancelled = true;
+        result.truncated = true;
+    }
     if timed_out_flag.load(Ordering::Relaxed) {
         result.timed_out = true;
         result.truncated = true;

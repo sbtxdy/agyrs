@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime};
+use tokio_util::sync::CancellationToken;
 
 pub const MAX_QUERIES_PER_CALL: usize = 20;
 pub const MAX_CONTEXT_LINES: usize = 10;
@@ -233,12 +234,13 @@ pub(crate) fn encoding_cache_key(encoding: RequestedEncoding) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct QueryBudget {
     pub deadline: Instant,
     pub walk_timeout: Duration,
     pub walk_max_dirs: usize,
     pub with_stats_max_scan_bytes: usize,
+    pub cancel: Option<CancellationToken>,
 }
 
 impl QueryBudget {
@@ -248,7 +250,13 @@ impl QueryBudget {
             walk_timeout: Duration::from_millis(DEFAULT_WALK_TIMEOUT_MS),
             walk_max_dirs: DEFAULT_WALK_MAX_DIRS,
             with_stats_max_scan_bytes: DEFAULT_WITH_STATS_MAX_SCAN_BYTES,
+            cancel: None,
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: Option<CancellationToken>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     pub fn remaining(&self) -> Duration {
@@ -261,6 +269,13 @@ impl QueryBudget {
 
     pub fn effective_walk_deadline(&self) -> Instant {
         (Instant::now() + self.walk_timeout).min(self.deadline)
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     pub fn is_expired(&self) -> bool {
@@ -379,6 +394,9 @@ pub struct FileMatches {
 
 #[derive(Debug, Clone, Default)]
 pub struct SkipNotesInfo {
+    /// Directories that could not be entered (permission/IO blind spots — unknown file count).
+    pub unreachable_dirs: usize,
+    pub unreachable_dir_samples: Vec<String>,
     pub skipped_errors: usize,
     pub skipped_samples: Vec<String>,
     pub encoding_skipped: usize,
@@ -386,11 +404,16 @@ pub struct SkipNotesInfo {
     pub encoding_skipped_for: Option<String>,
     pub oversized_skipped: usize,
     pub oversized_samples: Vec<String>,
+    /// Exact count of reached binary files skipped during text/regex scans.
+    pub binary_skipped: usize,
 }
 
 impl SkipNotesInfo {
     pub fn is_empty(&self) -> bool {
-        self.skipped_errors == 0 && self.encoding_skipped == 0 && self.oversized_skipped == 0
+        self.unreachable_dirs == 0
+            && self.skipped_errors == 0
+            && self.encoding_skipped == 0
+            && self.oversized_skipped == 0
     }
 }
 
@@ -431,9 +454,11 @@ impl SkipBucket {
 #[derive(Debug, Default)]
 pub struct SkipTracker {
     encoding_skipped_for: Option<String>,
+    unreachable_dirs: SkipBucket,
     unreadable: SkipBucket,
     encoding: SkipBucket,
     oversized: SkipBucket,
+    binary_skipped: usize,
 }
 
 impl SkipTracker {
@@ -460,12 +485,22 @@ impl SkipTracker {
         self.oversized.record(sample);
     }
 
+    pub fn record_binary(&mut self) {
+        self.binary_skipped += 1;
+    }
+
     pub fn merge_unreadable(&mut self, count: usize, samples: &[String]) {
         self.unreadable.merge(count, samples);
     }
 
+    pub fn merge_unreachable_dirs(&mut self, count: usize, samples: &[String]) {
+        self.unreachable_dirs.merge(count, samples);
+    }
+
     pub fn to_info(&self) -> SkipNotesInfo {
         SkipNotesInfo {
+            unreachable_dirs: self.unreachable_dirs.count,
+            unreachable_dir_samples: self.unreachable_dirs.samples.clone(),
             skipped_errors: self.unreadable.count,
             skipped_samples: self.unreadable.samples.clone(),
             encoding_skipped: self.encoding.count,
@@ -475,6 +510,7 @@ impl SkipTracker {
                 .flatten(),
             oversized_skipped: self.oversized.count,
             oversized_samples: self.oversized.samples.clone(),
+            binary_skipped: self.binary_skipped,
         }
     }
 }

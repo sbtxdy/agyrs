@@ -1,5 +1,5 @@
 //! Profile selection, dispatch ownership and CLI/schema metadata for one host.
-use agyrs_core::limits::resolve_inline_max_bytes;
+use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, resolve_inline_max_bytes};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::protocol::CodeTools;
 use agyrs_mcp::tools::{TOOL_SPECS, ToolSpec};
@@ -45,12 +45,25 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn apply_eager_meta(value: &mut Value, eager: bool) {
+    fn apply_meta(value: &mut Value, eager: bool, inline_max_bytes: usize) {
         if let Some(map) = value.as_object_mut() {
+            let mut meta = serde_json::Map::new();
             if eager {
-                map.insert("_meta".into(), json!({"anthropic/alwaysLoad": true}));
-            } else {
+                meta.insert("anthropic/alwaysLoad".into(), Value::Bool(true));
+            }
+            // Only emit `anthropic/maxResultSizeChars` when the user explicitly raised the
+            // inline budget above the default 9.8 KB ceiling; default Turn-0 schema bytes stay
+            // unchanged while high-budget hosts avoid premature disk spilling.
+            if inline_max_bytes > DEFAULT_INLINE_MAX_BYTES {
+                meta.insert(
+                    "anthropic/maxResultSizeChars".into(),
+                    json!(inline_max_bytes),
+                );
+            }
+            if meta.is_empty() {
                 map.remove("_meta");
+            } else {
+                map.insert("_meta".into(), Value::Object(meta));
             }
         }
     }
@@ -62,7 +75,7 @@ impl Entry {
                 tool_definition_by_name(self.name).expect("shell catalog entry has a schema")
             }
         };
-        Self::apply_eager_meta(&mut value, eager);
+        Self::apply_meta(&mut value, eager, inline_max_bytes);
         value
     }
 
@@ -214,7 +227,7 @@ impl Registry {
     }
 
     pub fn definitions_reusing_code(&self, code: &CodeTools) -> Vec<Value> {
-        let mut fallback_max_bytes: Option<usize> = None;
+        let max_bytes = resolve_inline_max_bytes(None);
         self.enabled
             .iter()
             .map(|entry| {
@@ -223,11 +236,9 @@ impl Registry {
                     && let Some(def) = code.tool_definition(entry.name)
                 {
                     let mut value = def.clone();
-                    Entry::apply_eager_meta(&mut value, eager);
+                    Entry::apply_meta(&mut value, eager, max_bytes);
                     return value;
                 }
-                let max_bytes =
-                    *fallback_max_bytes.get_or_insert_with(|| resolve_inline_max_bytes(None));
                 entry.definition(eager, max_bytes)
             })
             .collect()
@@ -455,5 +466,32 @@ mod tests {
             assert!(out.stdout.contains("Examples:"));
             assert!(out.stdout.contains("--pretty"));
         }
+    }
+
+    #[test]
+    fn max_result_size_meta_emits_only_above_default_inline_budget() {
+        let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
+        let batch_search = defaults.find("batch_search").expect("batch_search");
+        let read_slices = defaults.find("read_slices").expect("read_slices");
+
+        let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES);
+        assert_eq!(default_eager["_meta"]["anthropic/alwaysLoad"], true);
+        assert!(
+            default_eager["_meta"]
+                .get("anthropic/maxResultSizeChars")
+                .is_none(),
+            "default inline budget must not inflate Turn-0 schema bytes"
+        );
+        let default_lazy = read_slices.definition(false, DEFAULT_INLINE_MAX_BYTES);
+        assert!(default_lazy.get("_meta").is_none());
+
+        let raised_eager = batch_search.definition(true, 65_536);
+        assert_eq!(raised_eager["_meta"]["anthropic/alwaysLoad"], true);
+        assert_eq!(
+            raised_eager["_meta"]["anthropic/maxResultSizeChars"],
+            65_536
+        );
+        let raised_lazy = read_slices.definition(false, 65_536);
+        assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
     }
 }

@@ -8,6 +8,10 @@ use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use std::collections::BTreeMap;
+use tokio_util::sync::CancellationToken;
+
+const SINK_CANCEL_CHECK_HITS: usize = 256;
+const SINK_CANCEL_CHECK_BYTES: usize = 64 * 1024;
 
 pub enum CompiledMatcher {
     SingleLine {
@@ -121,15 +125,44 @@ pub struct LineCollectSink<'a> {
     pub output_mode: OutputMode,
     pub collect_lines: bool,
     pub per_file_cap: usize,
+    pub cancel: Option<&'a CancellationToken>,
     pub lines: Vec<SearchLine>,
     pub match_count: usize,
     pub file_truncated: bool,
+    pub cancelled: bool,
+    pub checked_hits: usize,
+    pub checked_bytes: usize,
+}
+
+impl LineCollectSink<'_> {
+    #[inline]
+    fn poll_cancelled(&mut self, bytes_added: usize) -> bool {
+        let Some(token) = self.cancel else {
+            return false;
+        };
+        self.checked_hits += 1;
+        self.checked_bytes += bytes_added;
+        if self.checked_hits >= SINK_CANCEL_CHECK_HITS
+            || self.checked_bytes >= SINK_CANCEL_CHECK_BYTES
+        {
+            self.checked_hits = 0;
+            self.checked_bytes = 0;
+            if token.is_cancelled() {
+                self.cancelled = true;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 impl Sink for LineCollectSink<'_> {
     type Error = std::io::Error;
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        if self.poll_cancelled(mat.bytes().len()) {
+            return Ok(false);
+        }
         if !self.collect_lines {
             if self.output_mode == OutputMode::FilesWithMatches {
                 self.match_count = 1;
@@ -171,6 +204,9 @@ impl Sink for LineCollectSink<'_> {
         _searcher: &Searcher,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
+        if self.poll_cancelled(ctx.bytes().len()) {
+            return Ok(false);
+        }
         if self.output_mode != OutputMode::Content {
             return Ok(true);
         }
@@ -236,11 +272,19 @@ struct MatchedLineSpans {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct MultilineScanParams {
+pub struct MultilineScanParams<'a> {
     pub output_mode: OutputMode,
     pub collect_lines: bool,
     pub limit: usize,
     pub context_lines: usize,
+    pub cancel: Option<&'a CancellationToken>,
+}
+
+pub struct MultilineScanOutcome {
+    pub lines: Vec<SearchLine>,
+    pub count: usize,
+    pub file_truncated: bool,
+    pub cancelled: bool,
 }
 
 enum MultilineStep {
@@ -271,14 +315,22 @@ fn classify_multiline_match(
 pub fn scan_multiline_content(
     content: &str,
     regex: &SpanRegex,
-    params: MultilineScanParams,
-) -> (Vec<SearchLine>, usize, bool) {
+    params: MultilineScanParams<'_>,
+) -> MultilineScanOutcome {
     let bytes = content.as_bytes();
     let mut previous_end: Option<usize> = None;
 
     if !params.collect_lines && params.output_mode.is_summary_like() {
         let mut count = 0usize;
-        for m in regex.spans(content) {
+        for (idx, m) in regex.spans(content).enumerate() {
+            if (idx & 255) == 0 && params.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return MultilineScanOutcome {
+                    lines: Vec::new(),
+                    count: 0,
+                    file_truncated: false,
+                    cancelled: true,
+                };
+            }
             match classify_multiline_match(content, m, &mut previous_end) {
                 MultilineStep::Break => break,
                 MultilineStep::Skip => continue,
@@ -290,7 +342,12 @@ pub fn scan_multiline_content(
                 }
             }
         }
-        return (Vec::new(), count, false);
+        return MultilineScanOutcome {
+            lines: Vec::new(),
+            count,
+            file_truncated: false,
+            cancelled: false,
+        };
     }
 
     // In summary-like modes (`count`, `summary`, `files_with_matches`), emit one `SearchLine` per
@@ -302,7 +359,15 @@ pub fn scan_multiline_content(
         let mut line_start = 0usize;
         let mut next_break = content.find('\n');
 
-        for m in regex.spans(content) {
+        for (idx, m) in regex.spans(content).enumerate() {
+            if (idx & 255) == 0 && params.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return MultilineScanOutcome {
+                    lines: Vec::new(),
+                    count: 0,
+                    file_truncated: false,
+                    cancelled: true,
+                };
+            }
             let (start, raw_end) = match classify_multiline_match(content, m, &mut previous_end) {
                 MultilineStep::Break => break,
                 MultilineStep::Skip => continue,
@@ -358,7 +423,12 @@ pub fn scan_multiline_content(
             }
         }
         let count = lines.len();
-        return (lines, count, false);
+        return MultilineScanOutcome {
+            lines,
+            count,
+            file_truncated: false,
+            cancelled: false,
+        };
     }
 
     let mut matched_spans: Vec<MatchedLineSpans> = Vec::new();
@@ -367,7 +437,15 @@ pub fn scan_multiline_content(
     let mut next_break = content.find('\n');
     let mut file_truncated = false;
 
-    for m in regex.spans(content) {
+    for (idx, m) in regex.spans(content).enumerate() {
+        if (idx & 255) == 0 && params.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return MultilineScanOutcome {
+                lines: Vec::new(),
+                count: 0,
+                file_truncated: false,
+                cancelled: true,
+            };
+        }
         let (start, raw_end) = match classify_multiline_match(content, m, &mut previous_end) {
             MultilineStep::Break => break,
             MultilineStep::Skip => continue,
@@ -423,7 +501,12 @@ pub fn scan_multiline_content(
     }
 
     if matched_spans.is_empty() {
-        return (Vec::new(), 0, false);
+        return MultilineScanOutcome {
+            lines: Vec::new(),
+            count: 0,
+            file_truncated: false,
+            cancelled: false,
+        };
     }
 
     let mut all_lines: Vec<&str> = content
@@ -471,5 +554,10 @@ pub fn scan_multiline_content(
     }
 
     let count = matched_spans.len();
-    (line_map.into_values().collect(), count, file_truncated)
+    MultilineScanOutcome {
+        lines: line_map.into_values().collect(),
+        count,
+        file_truncated,
+        cancelled: false,
+    }
 }

@@ -21,7 +21,8 @@ use agyrs_outline::{
 };
 use agyrs_search::{
     DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS,
-    MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, run_batch_search,
+    MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS,
+    run_batch_search_with_cancel,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -95,7 +96,9 @@ async fn dispatch_tool(
     ctx: DispatchContext,
 ) -> ToolOutput {
     match name {
-        "batch_search" => run_batch_search(args, &cwd, cfg, ctx.analyzer).await,
+        "batch_search" => {
+            run_batch_search_with_cancel(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel).await
+        }
         "apply_edits" => {
             ctx.edits
                 .apply(args, &cwd, cfg, ctx.analyzer, ctx.call)

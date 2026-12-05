@@ -204,6 +204,15 @@ pub(crate) fn run_fused_text_group(
     walk_cache: &BatchWalkCache,
 ) -> Vec<(usize, ExecutedQuerySection)> {
     let mut results: Vec<(usize, ExecutedQuerySection)> = Vec::with_capacity(items.len());
+    if budget.is_cancelled() {
+        for item in items {
+            results.push((
+                item.slot_idx,
+                ExecutedQuerySection::err(item.header, "Search cancelled."),
+            ));
+        }
+        return results;
+    }
     let mut active_items: Vec<PreparedFusedQuery> = Vec::with_capacity(items.len());
     let mut standalone_items: Vec<PreparedFusedQuery> = Vec::new();
 
@@ -260,6 +269,15 @@ pub(crate) fn run_fused_text_group(
     };
     let shared_cell = walk_cache.get_or_walk(walk_key, DIR_DISCOVERY_MAX_FILES, budget);
     let walked = shared_cell.get().expect("walk cache initialized");
+    if walked.cancelled || budget.is_cancelled() {
+        for item in standalone_items.into_iter().chain(active_items) {
+            results.push((
+                item.slot_idx,
+                ExecutedQuerySection::err(item.header, "Search cancelled."),
+            ));
+        }
+        return results;
+    }
 
     if walked.truncated {
         let mut kept = Vec::with_capacity(active_items.len());
@@ -380,6 +398,7 @@ pub(crate) fn run_fused_text_group(
         .enumerate()
         .map(|(q_idx, item)| {
             let mut skips = SkipTracker::new(item.query.encoding_label.as_deref());
+            skips.merge_unreachable_dirs(walked.unreachable_dirs, &walked.unreachable_dir_samples);
             skips.merge_unreadable(walked.skipped_errors, &walked.skipped_samples);
             let run_enclosing = ast_filters[q_idx]
                 .as_ref()
@@ -408,6 +427,12 @@ pub(crate) fn run_fused_text_group(
         .collect();
 
     for chunk in indexed_files.chunks(SCAN_BATCH_SIZE) {
+        if budget.is_cancelled() {
+            for acc in &mut accumulators {
+                acc.cancelled = true;
+            }
+            break;
+        }
         if (active_mask | probe_mask) == 0 {
             break;
         }
@@ -438,6 +463,12 @@ pub(crate) fn run_fused_text_group(
                 }
 
                 let mut out = Vec::with_capacity((want_active | want_probe).count_ones() as usize);
+                if budget.is_cancelled() {
+                    push_for_masks(&mut out, want_active, want_probe, || {
+                        FileScanOutcome::Cancelled
+                    });
+                    return out;
+                }
                 if budget.is_expired() {
                     push_for_masks(&mut out, want_active, want_probe, || {
                         FileScanOutcome::TimedOut
@@ -469,7 +500,12 @@ pub(crate) fn run_fused_text_group(
                 let content =
                     match decode_bytes_for_search(&raw_bytes, &target.rel, group_key.encoding) {
                         Ok(Some(text)) => text,
-                        Ok(None) => return out,
+                        Ok(None) => {
+                            push_for_masks(&mut out, want_active, want_probe, || {
+                                FileScanOutcome::BinarySkip
+                            });
+                            return out;
+                        }
                         Err(DecodeSkip::Encoding(s)) => {
                             push_for_masks(&mut out, want_active, want_probe, || {
                                 FileScanOutcome::EncodingSkip(s.clone())
@@ -600,6 +636,13 @@ pub(crate) fn run_fused_text_group(
     drop(ast_filters);
 
     for (q_idx, (item, acc)) in active_items.iter().zip(accumulators).enumerate() {
+        if acc.cancelled || budget.is_cancelled() {
+            results.push((
+                item.slot_idx,
+                ExecutedQuerySection::err(item.header.clone(), "Search cancelled."),
+            ));
+            continue;
+        }
         let empty_hint = if per_query_totals[q_idx] == 0
             && !walked.truncated
             && !walked.timed_out
@@ -661,7 +704,10 @@ pub(crate) fn filter_shared_walk_for_glob(
         files,
         truncated,
         timed_out: walked.timed_out,
+        cancelled: walked.cancelled,
         dirs_truncated: walked.dirs_truncated,
+        unreachable_dirs: walked.unreachable_dirs,
+        unreachable_dir_samples: walked.unreachable_dir_samples.clone(),
         skipped_errors: walked.skipped_errors,
         skipped_samples: walked.skipped_samples.clone(),
     }

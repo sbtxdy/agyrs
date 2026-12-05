@@ -141,6 +141,7 @@ dependencies = [
  "regex-syntax",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

@@ -24,6 +24,7 @@ regex.workspace = true
 regex-syntax.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 agyrs-outline.workspace = true

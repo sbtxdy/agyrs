@@ -36,10 +36,12 @@ fn glob_empty_message(pattern: &str, is_single_positive: bool, noun: &str) -> St
 }
 
 fn append_walk_skip_notes(text: String, walked: &WalkResult) -> String {
-    if walked.skipped_errors == 0 {
+    if walked.skipped_errors == 0 && walked.unreachable_dirs == 0 {
         return text;
     }
     let info = SkipNotesInfo {
+        unreachable_dirs: walked.unreachable_dirs,
+        unreachable_dir_samples: walked.unreachable_dir_samples.clone(),
         skipped_errors: walked.skipped_errors,
         skipped_samples: walked.skipped_samples.clone(),
         ..SkipNotesInfo::default()
@@ -265,6 +267,9 @@ pub(crate) fn run_glob_query(
     budget: &QueryBudget,
     walk_cache: Option<&BatchWalkCache>,
 ) -> Result<String, String> {
+    if budget.is_cancelled() {
+        return Err("Search cancelled.".to_string());
+    }
     let trimmed_pattern = query.pattern.trim();
     let pattern = if trimmed_pattern.is_empty() {
         "**/*"
@@ -361,6 +366,9 @@ pub(crate) fn run_glob_query(
         walk_files(&walk_opts, matches_entry)
     };
 
+    if walked.cancelled || budget.is_cancelled() {
+        return Err("Search cancelled.".to_string());
+    }
     Ok(finalize_glob_walk_output(
         &walked,
         &GlobFinalizeParams {

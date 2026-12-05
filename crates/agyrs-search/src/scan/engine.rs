@@ -76,10 +76,12 @@ pub(crate) struct MatchedFileOutcome {
 pub(crate) enum FileScanOutcome {
     Matched(Box<MatchedFileOutcome>),
     NoMatch,
+    BinarySkip,
     Oversized(String),
     EncodingSkip(String),
     Unreadable(String),
     TimedOut,
+    Cancelled,
 }
 
 pub(crate) enum RawReadResult {
@@ -263,6 +265,9 @@ pub(crate) fn scan_decoded_content_with_seed(
     ctx: &ScanContext<'_>,
     searcher: &mut Searcher,
 ) -> FileScanOutcome {
+    if ctx.budget.is_cancelled() {
+        return FileScanOutcome::Cancelled;
+    }
     if content.is_empty() {
         return FileScanOutcome::NoMatch;
     }
@@ -302,12 +307,19 @@ pub(crate) fn scan_decoded_content_with_seed(
                 output_mode: effective_output_mode,
                 collect_lines: effective_collect_lines,
                 per_file_cap: ctx.per_file_cap,
+                cancel: ctx.budget.cancel.as_ref(),
                 lines: Vec::new(),
                 match_count: 0,
                 file_truncated: false,
+                cancelled: false,
+                checked_hits: 0,
+                checked_bytes: 0,
             };
             if let Err(err) = searcher.search_slice(matcher, content.as_bytes(), &mut sink) {
                 return FileScanOutcome::Unreadable(format!("{} ({err})", target.rel));
+            }
+            if sink.cancelled {
+                return FileScanOutcome::Cancelled;
             }
             if sink.match_count == 0 {
                 return FileScanOutcome::NoMatch;
@@ -328,7 +340,7 @@ pub(crate) fn scan_decoded_content_with_seed(
             } else {
                 0
             };
-            let (lines, count, file_truncated) = scan_multiline_content(
+            let ml = scan_multiline_content(
                 content,
                 regex,
                 MultilineScanParams {
@@ -336,12 +348,16 @@ pub(crate) fn scan_decoded_content_with_seed(
                     collect_lines: effective_collect_lines,
                     limit: ctx.raw_multiline_limit,
                     context_lines,
+                    cancel: ctx.budget.cancel.as_ref(),
                 },
             );
-            if count == 0 {
+            if ml.cancelled {
+                return FileScanOutcome::Cancelled;
+            }
+            if ml.count == 0 {
                 return FileScanOutcome::NoMatch;
             }
-            (lines, count, file_truncated)
+            (ml.lines, ml.count, ml.file_truncated)
         }
     };
 
@@ -365,6 +381,9 @@ pub(crate) fn scan_decoded_content_with_seed(
     let (mut filtered_noise, mut filtered_defs, mut filtered_refs) = (0, 0, 0);
     let (mut kept_defs, mut kept_refs) = (0, 0);
     if let Some(af) = ctx.ast_filter {
+        if ctx.budget.is_cancelled() {
+            return FileScanOutcome::Cancelled;
+        }
         if ctx.budget.is_expired() {
             return FileScanOutcome::TimedOut;
         }
@@ -399,6 +418,9 @@ pub(crate) fn scan_decoded_content_with_seed(
 }
 
 fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutcome {
+    if ctx.budget.is_cancelled() {
+        return FileScanOutcome::Cancelled;
+    }
     if ctx.budget.is_expired() {
         return FileScanOutcome::TimedOut;
     }
@@ -411,7 +433,7 @@ fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutco
 
     let content = match decode_bytes_for_search(&raw_bytes, &target.rel, ctx.query.encoding) {
         Ok(Some(text)) => text,
-        Ok(None) => return FileScanOutcome::NoMatch,
+        Ok(None) => return FileScanOutcome::BinarySkip,
         Err(DecodeSkip::Encoding(s)) => return FileScanOutcome::EncodingSkip(s),
         Err(DecodeSkip::Unreadable(s)) => return FileScanOutcome::Unreadable(s),
     };
@@ -428,7 +450,7 @@ fn probe_omitted_content_files(
 ) {
     let probe_deadline = (Instant::now() + Duration::from_millis(CONTENT_OMITTED_PROBE_TIMEOUT_MS))
         .min(base_ctx.budget.deadline);
-    let mut probe_budget = *base_ctx.budget;
+    let mut probe_budget = base_ctx.budget.clone();
     probe_budget.deadline = probe_deadline;
     let probe_ctx = base_ctx.for_probe(&probe_budget);
     let probe_limit = remaining.len().min(CONTENT_OMITTED_PROBE_MAX_FILES);
@@ -436,6 +458,10 @@ fn probe_omitted_content_files(
         acc.probe_incomplete = true;
     }
     for probe_chunk in remaining[..probe_limit].chunks(SCAN_BATCH_SIZE) {
+        if base_ctx.budget.is_cancelled() {
+            acc.cancelled = true;
+            break;
+        }
         if Instant::now() >= probe_deadline {
             acc.probe_incomplete = true;
             break;
@@ -446,6 +472,9 @@ fn probe_omitted_content_files(
             .collect();
         for outcome in outcomes {
             acc.fold_probe_outcome(outcome);
+            if acc.cancelled {
+                return;
+            }
         }
     }
 }
@@ -471,6 +500,9 @@ pub fn run_text_or_regex_search(
         params.budget,
     );
 
+    if budget.is_cancelled() {
+        return Err("Search cancelled.".to_string());
+    }
     let compiled = compile_matcher(query)?;
     let type_matcher = FileTypeMatcher::build(query.file_type.as_deref())?;
     let glob_filter = parse_glob_filter(query.glob.as_deref(), false)?;
@@ -501,7 +533,14 @@ pub fn run_text_or_regex_search(
         })
     };
 
+    if discovery.cancelled || budget.is_cancelled() {
+        return Err("Search cancelled.".to_string());
+    }
     let mut skips = SkipTracker::new(query.encoding_label.as_deref());
+    skips.merge_unreachable_dirs(
+        discovery.unreachable_dirs,
+        &discovery.unreachable_dir_samples,
+    );
     skips.merge_unreadable(discovery.skipped_errors, &discovery.skipped_samples);
 
     let ast_filter = query
@@ -530,6 +569,9 @@ pub fn run_text_or_regex_search(
     acc.next_unscanned_offset = discovery.target_files.len();
 
     for (chunk_idx, chunk) in discovery.target_files.chunks(SCAN_BATCH_SIZE).enumerate() {
+        if budget.is_cancelled() || acc.cancelled {
+            return Err("Search cancelled.".to_string());
+        }
         if acc.truncated {
             acc.next_unscanned_offset = chunk_idx * SCAN_BATCH_SIZE;
             break;
@@ -551,6 +593,9 @@ pub fn run_text_or_regex_search(
                 break;
             }
         }
+        if acc.cancelled || budget.is_cancelled() {
+            return Err("Search cancelled.".to_string());
+        }
     }
 
     if !acc.summary_like && acc.truncated && !acc.scan_timed_out {
@@ -563,6 +608,9 @@ pub fn run_text_or_regex_search(
                 acc.probe_incomplete = true;
             } else {
                 probe_omitted_content_files(remaining, &scan_ctx, &mut acc);
+                if acc.cancelled || budget.is_cancelled() {
+                    return Err("Search cancelled.".to_string());
+                }
             }
         }
     }
@@ -595,6 +643,7 @@ pub(crate) struct QueryAccumulator<'a> {
     pub(crate) truncated: bool,
     pub(crate) any_file_truncated: bool,
     pub(crate) scan_timed_out: bool,
+    pub(crate) cancelled: bool,
     pub(crate) probe_incomplete: bool,
     pub(crate) next_unscanned_offset: usize,
 }
@@ -630,6 +679,7 @@ impl<'a> QueryAccumulator<'a> {
             truncated: false,
             any_file_truncated: false,
             scan_timed_out: false,
+            cancelled: false,
             probe_incomplete: false,
             next_unscanned_offset: 0,
         }
@@ -649,9 +699,15 @@ impl<'a> QueryAccumulator<'a> {
     ) -> bool {
         match outcome {
             FileScanOutcome::NoMatch => {}
+            FileScanOutcome::BinarySkip => self.skips.record_binary(),
             FileScanOutcome::Oversized(rel) => self.skips.record_oversized(rel),
             FileScanOutcome::EncodingSkip(rel) => self.skips.record_encoding_skip(rel),
             FileScanOutcome::Unreadable(s) => self.skips.record_unreadable(s),
+            FileScanOutcome::Cancelled => {
+                self.cancelled = true;
+                self.truncated = true;
+                return true;
+            }
             FileScanOutcome::TimedOut => {
                 if !self.truncated {
                     self.next_unscanned_offset = chunk_end_offset;
@@ -774,10 +830,12 @@ impl<'a> QueryAccumulator<'a> {
     pub(crate) fn fold_probe_outcome(&mut self, outcome: FileScanOutcome) {
         match outcome {
             FileScanOutcome::Matched(m) if m.count > 0 => self.omitted_names.push(m.rel_file),
+            FileScanOutcome::BinarySkip => self.skips.record_binary(),
             FileScanOutcome::Oversized(rel) => self.skips.record_oversized(rel),
             FileScanOutcome::EncodingSkip(rel) => self.skips.record_encoding_skip(rel),
             FileScanOutcome::Unreadable(s) => self.skips.record_unreadable(s),
             FileScanOutcome::TimedOut => self.probe_incomplete = true,
+            FileScanOutcome::Cancelled => self.cancelled = true,
             FileScanOutcome::NoMatch | FileScanOutcome::Matched(_) => {}
         }
     }

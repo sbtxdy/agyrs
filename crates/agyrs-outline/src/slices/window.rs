@@ -44,6 +44,8 @@ pub(super) struct Window {
     pub hits: Vec<usize>,
     pub rows: Vec<String>,
     pub clipped_first: bool,
+    /// Exact Unicode scalar count of the first line (`start`), even when clipped mid-line.
+    pub first_line_total_chars: usize,
     members: Vec<SliceMember>,
     remaining: usize,
     stopped: bool,
@@ -56,10 +58,13 @@ impl Window {
 
     // Bound retained line bytes while keeping a first-line prefix for paging progress.
     fn collect(&mut self, number: usize, fragment: &str) {
+        let index = number - self.start;
+        if index == 0 {
+            self.first_line_total_chars += fragment.chars().count();
+        }
         if self.stopped {
             return;
         }
-        let index = number - self.start;
         if index == self.rows.len() {
             if self.remaining == 0 {
                 self.stopped = true;
@@ -155,6 +160,7 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
             hits: member.hit.into_iter().collect(),
             rows: Vec::new(),
             clipped_first: false,
+            first_line_total_chars: 0,
             members: vec![member],
             remaining: byte_cap,
             stopped: false,
@@ -332,6 +338,7 @@ impl Scan {
                 let drain = drop_front.min(w.rows.len());
                 w.rows.drain(..drain);
                 w.clipped_first = false;
+                w.first_line_total_chars = w.rows.first().map_or(0, |r| r.chars().count());
             }
             if self.lines == 0 {
                 w.rows.clear();

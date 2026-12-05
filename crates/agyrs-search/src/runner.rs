@@ -36,6 +36,16 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+/// Cancels a request-scoped child token when dropped so aborted search futures stop Rayon work.
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 pub type SearchRuntimeConfig = agyrs_core::ToolRuntimeConfig;
 
@@ -320,6 +330,12 @@ fn execute_indexed_batch(
 
     let run_one =
         |(idx, header, query, search_root, target_meta): IndexedCandidate| -> IndexedOutcome {
+            if budget.is_cancelled() {
+                return IndexedOutcome::Done(
+                    idx,
+                    Box::new(ExecutedQuerySection::err(header, "Search cancelled.")),
+                );
+            }
             let resolved = (!query_requires_cold_scan(&query))
                 .then(|| search_root_map.get(&search_root).and_then(|o| o.as_ref()))
                 .flatten();
@@ -407,7 +423,16 @@ async fn run_prepared_queries(
     max_chars: usize,
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
 ) -> ToolOutput {
+    let work_token = match cancel {
+        Some(parent) => parent.child_token(),
+        None => CancellationToken::new(),
+    };
+    let _cancel_guard = CancelOnDrop(work_token.clone());
+    if work_token.is_cancelled() {
+        return ToolOutput::err("Search cancelled.");
+    }
     let checked_cwd = match base_cwd.to_str() {
         Some(raw_cwd) => match resolve_search_path(raw_cwd, Path::new(".")) {
             Ok(path) => path,
@@ -420,7 +445,8 @@ async fn run_prepared_queries(
         Err(err) => return ToolOutput::err(err),
     };
     let inline_max_bytes = config.inline_max_bytes.max(1);
-    let budget = QueryBudget::from_timeout_secs(config.call_timeout_secs);
+    let budget = QueryBudget::from_timeout_secs(config.call_timeout_secs)
+        .with_cancel(Some(work_token.clone()));
     let workspace_engine = config.workspace_engine;
     let ast_caches = AstCaches::with_workspace_engine(workspace_engine);
     let walk_cache = BatchWalkCache::new();
@@ -457,7 +483,7 @@ async fn run_prepared_queries(
                             header,
                             query,
                             validated_cwd.clone(),
-                            budget,
+                            budget.clone(),
                             Arc::clone(&ast_analyzer),
                             ast_caches.clone(),
                             walk_cache.clone(),
@@ -516,11 +542,12 @@ async fn run_prepared_queries(
         let base_cwd_owned = validated_cwd.clone();
         let ast_owned = Arc::clone(&ast_analyzer);
         let caches_owned = ast_caches.clone();
+        let budget_owned = budget.clone();
         let (done_list, fallbacks) = spawn_rayon(move || {
             execute_indexed_batch(
                 indexed_candidates,
                 &base_cwd_owned,
-                &budget,
+                &budget_owned,
                 ast_owned.as_ref(),
                 &caches_owned,
                 engine,
@@ -528,6 +555,9 @@ async fn run_prepared_queries(
         })
         .await
         .unwrap_or_default();
+        if work_token.is_cancelled() {
+            return ToolOutput::err("Search cancelled.");
+        }
 
         for (idx, section) in done_list {
             executed[idx] = Some(section);
@@ -547,7 +577,7 @@ async fn run_prepared_queries(
                 search_root,
                 target_meta,
                 base_cwd: validated_cwd.clone(),
-                budget,
+                budget: budget.clone(),
                 ast_analyzer: Arc::clone(&ast_analyzer),
                 ast_caches: ast_caches.clone(),
                 walk_cache: walk_cache.clone(),
@@ -572,12 +602,13 @@ async fn run_prepared_queries(
             let ast_owned = Arc::clone(&ast_analyzer);
             let caches_owned = ast_caches.clone();
             let walk_owned = walk_cache.clone();
+            let budget_owned = budget.clone();
             fused_tasks.push(tokio::task::spawn_blocking(move || {
                 run_fused_text_group(
                     group_key,
                     group_items,
                     &base_cwd_owned,
-                    &budget,
+                    &budget_owned,
                     ast_owned.as_ref(),
                     &caches_owned,
                     &walk_owned,
@@ -629,6 +660,16 @@ async fn run_prepared_queries(
         single_tasks.push(spawn_single(cand));
     }
 
+    if work_token.is_cancelled() {
+        for task in &fused_tasks {
+            task.abort();
+        }
+        for (_, handle) in &single_tasks {
+            handle.abort();
+        }
+        return ToolOutput::err("Search cancelled.");
+    }
+
     for task in fused_tasks {
         if let Ok(sections) = task.await {
             for (idx, section) in sections {
@@ -647,6 +688,10 @@ async fn run_prepared_queries(
                 ));
             }
         }
+    }
+
+    if work_token.is_cancelled() {
+        return ToolOutput::err("Search cancelled.");
     }
 
     let final_executed: Vec<ExecutedQuerySection> = executed
@@ -693,6 +738,16 @@ pub async fn run_batch_search_request(
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
+    run_batch_search_request_with_cancel(request, base_cwd, config, ast_analyzer, None).await
+}
+
+pub async fn run_batch_search_request_with_cancel(
+    request: BatchSearchRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
+) -> ToolOutput {
     if request.queries.is_empty() {
         return ToolOutput::err(with_validation_example(
             "Error: 'queries' must be a non-empty array of search queries.",
@@ -720,7 +775,7 @@ pub async fn run_batch_search_request(
             }
         })
         .collect();
-    run_prepared_queries(prepared, base_cwd, max_chars, config, ast_analyzer).await
+    run_prepared_queries(prepared, base_cwd, max_chars, config, ast_analyzer, cancel).await
 }
 
 pub async fn run_batch_search(
@@ -728,6 +783,16 @@ pub async fn run_batch_search(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    run_batch_search_with_cancel(args, base_cwd, config, ast_analyzer, None).await
+}
+
+pub async fn run_batch_search_with_cancel(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
 ) -> ToolOutput {
     let Value::Object(args_obj) = args else {
         return ToolOutput::err(with_validation_example(
@@ -766,5 +831,5 @@ pub async fn run_batch_search(
             }
         })
         .collect();
-    run_prepared_queries(prepared, base_cwd, max_chars, config, ast_analyzer).await
+    run_prepared_queries(prepared, base_cwd, max_chars, config, ast_analyzer, cancel).await
 }

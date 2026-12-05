@@ -533,3 +533,124 @@ async fn empty_search_results_emit_actionable_hints() {
         "q3 missing glob includeIgnored hint:\n{q3}"
     );
 }
+
+#[tokio::test]
+async fn batch_search_cancellation_stops_text_glob_and_sink_cleanly() {
+    let ws = TempWorkspace::new("search-cancel");
+    let big_file: String = (1..=600)
+        .map(|i| format!("row_{i:04} CANCEL_NEEDLE payload\n"))
+        .collect();
+    ws.write_file("src/a.txt", &big_file);
+    ws.write_file("src/b.txt", &big_file);
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+
+    let out = crate::run_batch_search_with_cancel(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "CANCEL_NEEDLE" },
+                { "type": "glob", "pattern": "**/*.txt" }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+        Some(cancelled.clone()),
+    )
+    .await;
+    assert!(
+        out.is_error,
+        "cancelled search must report error: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Search cancelled."),
+        "expected cancellation text, got:\n{}",
+        out.text
+    );
+
+    // Verify ripgrep sink stops mid-file once the 256-hit checkpoint sees cancellation.
+    let q = SearchQuery::new(SearchQueryType::Text, "CANCEL_NEEDLE");
+    let compiled = crate::scan::matcher::compile_matcher(&q).expect("compile");
+    let crate::scan::matcher::CompiledMatcher::SingleLine { matcher, .. } = compiled else {
+        panic!("expected single line matcher");
+    };
+    let mut searcher =
+        crate::scan::matcher::build_searcher(0, crate::parse::types::OutputMode::Count);
+    let mut sink = crate::scan::matcher::LineCollectSink {
+        matcher: &matcher,
+        word_scan_regex: None,
+        output_mode: crate::parse::types::OutputMode::Count,
+        collect_lines: false,
+        per_file_cap: usize::MAX,
+        cancel: Some(&cancelled),
+        lines: Vec::new(),
+        match_count: 0,
+        file_truncated: false,
+        cancelled: false,
+        checked_hits: 0,
+        checked_bytes: 0,
+    };
+    grep_searcher::Searcher::search_slice(&mut searcher, &matcher, big_file.as_bytes(), &mut sink)
+        .expect("search_slice");
+    assert!(sink.cancelled, "sink must stop on cancelled token");
+    assert!(
+        sink.match_count < 300,
+        "sink should stop at the 256-hit checkpoint instead of scanning all 600 hits (got {})",
+        sink.match_count
+    );
+}
+
+#[test]
+fn coverage_disclosure_separates_unreachable_dirs_from_reached_file_skips() {
+    use crate::parse::types::SkipNotesInfo;
+    use crate::render::summary::{format_incomplete_scan_banner, format_skip_notes};
+
+    // Binary skips alone on a clean repo must NOT emit an incomplete banner or skip noise.
+    let clean_with_bin = SkipNotesInfo {
+        binary_skipped: 3,
+        ..SkipNotesInfo::default()
+    };
+    assert!(clean_with_bin.is_empty());
+    assert!(format_incomplete_scan_banner(false, false, &clean_with_bin).is_none());
+    assert!(format_skip_notes(&clean_with_bin, true).is_empty());
+
+    // Unreachable directories (blind spots) must be distinguished clearly from file-level skips.
+    let mixed = SkipNotesInfo {
+        unreachable_dirs: 2,
+        unreachable_dir_samples: vec![
+            "secret/ (EACCES)".to_string(),
+            "locked/ (EACCES)".to_string(),
+        ],
+        skipped_errors: 1,
+        skipped_samples: vec!["broken.txt (EACCES)".to_string()],
+        oversized_skipped: 1,
+        oversized_samples: vec!["dump.log".to_string()],
+        binary_skipped: 4,
+        ..SkipNotesInfo::default()
+    };
+    let banner = format_incomplete_scan_banner(false, false, &mixed).expect("incomplete banner");
+    assert!(
+        banner.contains("2 unreachable dirs (blind spot)"),
+        "banner missing blind-spot dir disclosure: {banner}"
+    );
+    assert!(
+        banner.contains("1 oversized") && banner.contains("1 unreadable"),
+        "banner missing reached-file skips: {banner}"
+    );
+    let notes = format_skip_notes(&mixed, true);
+    assert!(
+        notes.contains("[note: 2 unreachable directories (not entered — coverage blind spot): secret/ (EACCES), locked/ (EACCES)]"),
+        "notes missing unreachable dir detail:\n{notes}"
+    );
+    assert!(
+        notes.contains("[note: skipped 1 unreadable path: broken.txt (EACCES)]"),
+        "notes missing unreadable file detail:\n{notes}"
+    );
+    assert!(
+        notes.contains("[note: skipped 4 reached binary files]"),
+        "notes missing exact reached binary count:\n{notes}"
+    );
+}

@@ -17,4 +17,7 @@ pub use crate::parse::{
     MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode,
     SearchQuery, SearchQueryType, SortBy,
 };
-pub use crate::runner::{SearchRuntimeConfig, run_batch_search, run_batch_search_request};
+pub use crate::runner::{
+    SearchRuntimeConfig, run_batch_search, run_batch_search_request,
+    run_batch_search_request_with_cancel, run_batch_search_with_cancel,
+};

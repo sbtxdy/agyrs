@@ -277,6 +277,9 @@ pub(crate) fn try_run_indexed_glob(
     pre_synced_repo: Option<&Arc<RepoHandle>>,
     pre_sub_prefix: Option<&str>,
 ) -> Option<Result<String, String>> {
+    if budget.is_cancelled() {
+        return Some(Err("Search cancelled.".to_string()));
+    }
     let trimmed_pattern = query.pattern.trim();
     let pattern = if trimmed_pattern.is_empty() {
         "**/*"
@@ -346,6 +349,9 @@ pub(crate) fn try_run_indexed_glob(
     // Two-pointer DFS merge keeps directories interleaved with files (matching `WalkBuilder`)
     // so `kind: "all"` never skips alphabetically earlier directories when files reach `scan_limit`.
     while fi < state.files.len() || di < state.dirs.len() {
+        if ((fi + di) & 255) == 0 && budget.is_cancelled() {
+            return Some(Err("Search cancelled.".to_string()));
+        }
         let take_dir = match (state.files.get(fi), state.dirs.get(di)) {
             (Some(f), Some(d)) => {
                 cmp_dfs_posix(&d.rel_posix, &f.rel_posix) != std::cmp::Ordering::Greater
@@ -389,7 +395,10 @@ pub(crate) fn try_run_indexed_glob(
         files: matched,
         truncated,
         timed_out: false,
+        cancelled: false,
         dirs_truncated: false,
+        unreachable_dirs: 0,
+        unreachable_dir_samples: Vec::new(),
         skipped_errors: 0,
         skipped_samples: Vec::new(),
     };
@@ -444,6 +453,9 @@ pub(crate) fn try_run_indexed_text_or_regex(
         pre_synced_repo,
         pre_sub_prefix,
     } = *p;
+    if budget.is_cancelled() {
+        return Some(Err("Search cancelled.".to_string()));
+    }
     if !matches!(
         query.encoding,
         RequestedEncoding::Auto | RequestedEncoding::Utf8
@@ -671,6 +683,9 @@ pub(crate) fn try_run_indexed_text_or_regex(
 
     let rel_prefix_ref = rel_prefix.as_deref();
     let scan_one = |cand: &CandidateTarget, scan_ctx: &ScanContext<'_>| -> FileScanOutcome {
+        if scan_ctx.budget.is_cancelled() {
+            return FileScanOutcome::Cancelled;
+        }
         if Instant::now() >= scan_ctx.budget.deadline {
             return FileScanOutcome::TimedOut;
         }
@@ -680,7 +695,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
             _ if cand.fingerprint.len > scan_ctx.max_file_bytes as u64 => {
                 FileScanOutcome::Oversized(make_display())
             }
-            IndexedDecodeKind::Binary => FileScanOutcome::NoMatch,
+            IndexedDecodeKind::Binary => FileScanOutcome::BinarySkip,
             IndexedDecodeKind::Unreadable | IndexedDecodeKind::Unloaded => {
                 FileScanOutcome::Unreadable(make_display())
             }
@@ -744,6 +759,9 @@ pub(crate) fn try_run_indexed_text_or_regex(
     let mut cursor = 0usize;
     let mut lazy_batch_buf: Vec<CandidateTarget> = Vec::new();
     while cursor < total_targets {
+        if budget.is_cancelled() || acc.cancelled {
+            return Some(Err("Search cancelled.".to_string()));
+        }
         if acc.truncated {
             acc.next_unscanned_offset = cursor;
             break;
@@ -800,6 +818,9 @@ pub(crate) fn try_run_indexed_text_or_regex(
             }
         }
         cursor = end;
+        if acc.cancelled || budget.is_cancelled() {
+            return Some(Err("Search cancelled.".to_string()));
+        }
         if broke_on_timeout {
             break;
         }
@@ -820,7 +841,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 let probe_deadline = budget
                     .deadline
                     .min(Instant::now() + Duration::from_millis(CONTENT_OMITTED_PROBE_TIMEOUT_MS));
-                let mut probe_budget = *budget;
+                let mut probe_budget = budget.clone();
                 probe_budget.deadline = probe_deadline;
                 let probe_ctx = ctx.for_probe(&probe_budget);
                 let probe_slice: &[CandidateTarget] = if eager_all {
@@ -863,6 +884,9 @@ pub(crate) fn try_run_indexed_text_or_regex(
                     };
                     for outcome in probe_outcomes {
                         acc.fold_probe_outcome(outcome);
+                        if acc.cancelled {
+                            return Some(Err("Search cancelled.".to_string()));
+                        }
                     }
                 }
             }

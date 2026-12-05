@@ -34,6 +34,9 @@ pub(crate) struct DiscoveryOutcome {
     pub(crate) target_files: Vec<TargetFile>,
     pub(crate) truncated: bool,
     pub(crate) budget_exceeded: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) unreachable_dirs: usize,
+    pub(crate) unreachable_dir_samples: Vec<String>,
     pub(crate) skipped_errors: usize,
     pub(crate) skipped_samples: Vec<String>,
     pub(crate) external_base: Option<String>,
@@ -138,6 +141,9 @@ pub(crate) fn prepare_single_file_target(
         }],
         truncated: false,
         budget_exceeded: false,
+        cancelled: false,
+        unreachable_dirs: 0,
+        unreachable_dir_samples: Vec::new(),
         skipped_errors: 0,
         skipped_samples: Vec::new(),
         external_base: None,
@@ -190,6 +196,20 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
         p.budget,
     );
     let walked = walk_files(&walk_opts, matches_file);
+    if walked.cancelled {
+        return DiscoveryOutcome {
+            target_files: Vec::new(),
+            truncated: true,
+            budget_exceeded: false,
+            cancelled: true,
+            unreachable_dirs: walked.unreachable_dirs,
+            unreachable_dir_samples: walked.unreachable_dir_samples,
+            skipped_errors: walked.skipped_errors,
+            skipped_samples: walked.skipped_samples,
+            external_base: None,
+            empty_hint: None,
+        };
+    }
 
     let external_base = rel_prefix
         .is_none()
@@ -233,6 +253,9 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
         target_files,
         truncated: walked.truncated,
         budget_exceeded: walked.timed_out || walked.dirs_truncated,
+        cancelled: walked.cancelled,
+        unreachable_dirs: walked.unreachable_dirs,
+        unreachable_dir_samples: walked.unreachable_dir_samples,
         skipped_errors: walked.skipped_errors,
         skipped_samples: walked.skipped_samples,
         external_base,

@@ -223,9 +223,20 @@ pub fn annotate_items_with_stats(items: &[StatItem], budget: &QueryBudget) -> Ve
     }
 
     let deadline = budget.deadline;
+    let cancel = budget.cancel.as_ref();
     let scanned: Vec<(usize, String)> = to_scan
         .par_iter()
         .map(|entry| {
+            if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                return (
+                    entry.index,
+                    format!(
+                        "{} (? lines, {})",
+                        entry.display,
+                        format_compact_bytes(entry.size as u64)
+                    ),
+                );
+            }
             let suffix = count_lines_within_deadline(&entry.abs, entry.size, deadline);
             (entry.index, format!("{}{suffix}", entry.display))
         })

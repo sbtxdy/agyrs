@@ -37,8 +37,33 @@ pub struct ToolCallOverrides {
     pub call_timeout_secs: Option<u64>,
     pub entered_at: Option<std::time::Instant>,
     pub client_workspace_roots: Vec<PathBuf>,
-    #[cfg(windows)]
     pub cancel: Option<CancellationToken>,
+}
+
+/// Cancels a request-scoped child [`CancellationToken`] on drop so timed-out, cancelled, or
+/// abandoned MCP tool futures stop background Rayon / blocking scan work immediately.
+pub struct RequestWorkGuard {
+    token: CancellationToken,
+}
+
+impl RequestWorkGuard {
+    pub fn new(parent: Option<&CancellationToken>) -> Self {
+        let token = match parent {
+            Some(p) => p.child_token(),
+            None => CancellationToken::new(),
+        };
+        Self { token }
+    }
+
+    pub fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for RequestWorkGuard {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
 }
 
 /// Authorizes disjoint sibling roots from a multi-root MCP workspace when `cwd` itself lies
@@ -405,9 +430,12 @@ impl CodeTools {
             } else {
                 base_budget
             };
+        let mut call = overrides;
+        let work_guard = RequestWorkGuard::new(call.cancel.as_ref());
+        call.cancel = Some(work_guard.token());
         match timeout(
             effective_budget.saturating_sub(elapsed),
-            (tool.handler)(args, default_root, overrides),
+            (tool.handler)(args, default_root, call),
         )
         .await
         {
@@ -713,7 +741,6 @@ impl McpHandler for McpServer {
             let overrides = ToolCallOverrides {
                 entered_at: Some(ctx.entered_at),
                 client_workspace_roots,
-                #[cfg(windows)]
                 cancel: Some(ctx.cancel),
                 ..Default::default()
             };
@@ -1680,5 +1707,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&locked_ws);
+    }
+
+    #[test]
+    fn request_work_guard_cancels_child_on_drop_and_parent_cancel() {
+        let parent = CancellationToken::new();
+        let child = {
+            let guard = RequestWorkGuard::new(Some(&parent));
+            let tok = guard.token();
+            assert!(!tok.is_cancelled());
+            tok
+        };
+        assert!(
+            child.is_cancelled(),
+            "dropping RequestWorkGuard must cancel child token"
+        );
+        assert!(
+            !parent.is_cancelled(),
+            "dropping RequestWorkGuard must not cancel parent token"
+        );
+
+        let guard2 = RequestWorkGuard::new(Some(&parent));
+        let child2 = guard2.token();
+        parent.cancel();
+        assert!(
+            child2.is_cancelled(),
+            "cancelling parent token must propagate to RequestWorkGuard child"
+        );
     }
 }

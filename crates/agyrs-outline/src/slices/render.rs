@@ -204,7 +204,7 @@ impl<'a> Writer<'a> {
         true
     }
 
-    fn truncate(mut self, mut loc: Location<'a>) -> Option<String> {
+    fn truncate(mut self, entries: &[Entry<'_>], mut loc: Location<'a>) -> Option<String> {
         loop {
             if loc.kind.is_omitted() {
                 while self
@@ -225,11 +225,37 @@ impl<'a> Writer<'a> {
             }
             let prefix = if self.output.is_empty() { "" } else { "\n" };
             let notes = format_truncation_notes(loc, prefix);
+            let next_hint = format_remaining_slices_hint(entries, loc.entry_idx);
+            let next_hint_chars = next_hint.as_deref().map_or(0, |h| h.chars().count());
+            // Prefer keeping the compact `[next: ...]` target list on normal budgets without
+            // popping source lines; on tiny budgets (<350 chars) keep the richest single-line note.
+            if self.char_cap >= 350
+                && let Some(ref hint) = next_hint
+            {
+                for note in &notes {
+                    let note_chars = note.chars().count();
+                    if self.output.len() + note.len() + hint.len() <= self.byte_cap
+                        && self.chars + note_chars + next_hint_chars <= self.char_cap
+                    {
+                        self.output.push_str(note);
+                        self.output.push_str(hint);
+                        return Some(self.output);
+                    }
+                }
+            }
             for note in &notes {
+                let note_chars = note.chars().count();
                 if self.output.len() + note.len() <= self.byte_cap
-                    && self.chars + note.chars().count() <= self.char_cap
+                    && self.chars + note_chars <= self.char_cap
                 {
                     self.output.push_str(note);
+                    self.chars += note_chars;
+                    if let Some(ref hint) = next_hint
+                        && self.output.len() + hint.len() <= self.byte_cap
+                        && self.chars + next_hint_chars <= self.char_cap
+                    {
+                        self.output.push_str(hint);
+                    }
                     return Some(self.output);
                 }
             }
@@ -244,6 +270,33 @@ impl<'a> Writer<'a> {
             self.chars = boundary.chars;
             loc = boundary.loc;
         }
+    }
+}
+
+fn format_remaining_slices_hint(entries: &[Entry<'_>], current_idx: usize) -> Option<String> {
+    const MAX_LISTED_NEXT_SLICES: usize = 4;
+    let tail = entries.get(current_idx.saturating_add(1)..)?;
+    if tail.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut omitted_total = 0usize;
+    for entry in tail {
+        if let Entry::Slice(file, win) = entry {
+            omitted_total += 1;
+            if parts.len() < MAX_LISTED_NEXT_SLICES {
+                parts.push(format!("{}:L{}", file.display, win.start));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let extra = omitted_total.saturating_sub(parts.len());
+    if extra > 0 {
+        Some(format!("\n[next: {}, +{extra} more]", parts.join(", ")))
+    } else {
+        Some(format!("\n[next: {}]", parts.join(", ")))
     }
 }
 
@@ -304,7 +357,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Str
     } else {
         None
     };
-    let (prefix, content, notes) = match first {
+    let (prefix, content, slice_line_meta, suffixes) = match first {
         Entry::Slice(file, window) => {
             let line = window.start;
             let prefix = format!(
@@ -314,82 +367,102 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Str
                 file.lines,
                 row_prefix(window, line)
             );
-            let base =
-                format!("\n[L{line} clipped to output budget ({bytes} bytes, {chars} chars)");
-            let mut notes = Vec::new();
+            let row = window.rows.first().map(String::as_str);
+            let total_chars = window
+                .first_line_total_chars
+                .max(row.map_or(0, |r| r.chars().count()));
+            let mut suffixes = Vec::new();
             if line < window.end {
                 if let Some(more) = &more_suffix {
-                    notes.push(format!(
-                        "{base}; continue from startLine={}{more}]",
-                        line + 1
-                    ));
+                    suffixes.push(format!("; continue from startLine={}{more}]", line + 1));
                 }
-                notes.push(format!("{base}; continue from startLine={}]", line + 1));
+                suffixes.push(format!("; continue from startLine={}]", line + 1));
             } else if let Some(next) = entries.get(1) {
                 match next {
                     Entry::Slice(_, next_win) => {
                         let extra = entries.len().saturating_sub(2);
                         if extra > 0 {
-                            notes.push(format!(
-                                "{base}; continue slices[{}] from startLine={} (+{extra} more)]",
+                            suffixes.push(format!(
+                                "; continue slices[{}] from startLine={} (+{extra} more)]",
                                 next_win.order, next_win.start
                             ));
                         }
-                        notes.push(format!(
-                            "{base}; continue slices[{}] from startLine={}]",
+                        suffixes.push(format!(
+                            "; continue slices[{}] from startLine={}]",
                             next_win.order, next_win.start
                         ));
                     }
                     Entry::Error(_) => {
                         if let Some(more) = &more_suffix {
-                            notes.push(format!("{base}{more}]"));
+                            suffixes.push(format!("{more}]"));
                         }
-                        notes.push(format!("{base}]"));
+                        suffixes.push("]".to_string());
                     }
                 }
             } else {
-                notes.push(format!("{base}]"));
+                suffixes.push("]".to_string());
             }
-            (prefix, window.rows.first().map(String::as_str), notes)
+            (prefix, row, Some((line, total_chars)), suffixes)
         }
         Entry::Error(err) => {
             let prefix = format!("== {} ==\nERROR: ", err.display);
-            let base = format!(
-                "\n[slices[{}] clipped to output budget ({bytes} bytes, {chars} chars)",
-                err.order
-            );
-            let mut notes = Vec::new();
+            let mut suffixes = Vec::new();
             if let Some(Entry::Slice(_, next_win)) = entries.get(1) {
                 let extra = entries.len().saturating_sub(2);
                 if extra > 0 {
-                    notes.push(format!(
-                        "{base}; continue slices[{}] from startLine={} (+{extra} more)]",
+                    suffixes.push(format!(
+                        "; continue slices[{}] from startLine={} (+{extra} more)]",
                         next_win.order, next_win.start
                     ));
                 }
-                notes.push(format!(
-                    "{base}; continue slices[{}] from startLine={}]",
+                suffixes.push(format!(
+                    "; continue slices[{}] from startLine={}]",
                     next_win.order, next_win.start
                 ));
             } else if let Some(more) = &more_suffix {
-                notes.push(format!("{base}{more}]"));
-                notes.push(format!("{base}]"));
+                suffixes.push(format!("{more}]"));
+                suffixes.push("]".to_string());
             } else {
-                notes.push(format!("{base}]"));
+                suffixes.push("]".to_string());
             }
-            (prefix, Some(err.message.as_str()), notes)
+            (prefix, Some(err.message.as_str()), None, suffixes)
         }
     };
     if let Some(row) = content {
-        for note in &notes {
-            let header_bytes = prefix.len() + note.len();
-            let header_chars = prefix.chars().count() + note.chars().count();
+        let prefix_chars = prefix.chars().count();
+        for suffix in &suffixes {
+            let make_note = |shown_chars: usize| -> String {
+                match slice_line_meta {
+                    Some((line, total_chars)) => {
+                        let range_label = if shown_chars == 0 {
+                            format!("chars 0 of {total_chars}")
+                        } else {
+                            format!("chars 1-{shown_chars} of {total_chars}")
+                        };
+                        format!(
+                            "\n[L{line}: {range_label}; clipped to output budget ({bytes} bytes, {chars} chars){suffix}"
+                        )
+                    }
+                    None => match first {
+                        Entry::Error(err) => format!(
+                            "\n[slices[{}] clipped to output budget ({bytes} bytes, {chars} chars){suffix}",
+                            err.order
+                        ),
+                        Entry::Slice(_, _) => String::new(),
+                    },
+                }
+            };
+            // Reserve worst-case digit width for `shown_chars` using `total_chars`, then fit exact.
+            let max_note = make_note(slice_line_meta.map_or(0, |(_, total)| total));
+            let header_bytes = prefix.len() + max_note.len();
+            let header_chars = prefix_chars + max_note.chars().count();
             if header_bytes <= bytes && header_chars <= chars {
-                let row = slice_safe_chars(
+                let fitted_row = slice_safe_chars(
                     slice_utf8_bytes(row, bytes - header_bytes),
                     chars - header_chars,
                 );
-                return format!("{prefix}{row}{note}");
+                let note = make_note(fitted_row.chars().count());
+                return format!("{prefix}{fitted_row}{note}");
             }
         }
     }
@@ -442,7 +515,7 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                     }
                 }
                 if !writer.append(&header, base_loc, file.lines > 0) {
-                    return writer.truncate(base_loc);
+                    return writer.truncate(entries, base_loc);
                 }
                 has_output = true;
                 for (index, row) in w.rows.iter().enumerate() {
@@ -458,7 +531,7 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                     };
                     let loc = Location { kind, ..base_loc };
                     if (index == 0 && w.clipped_first) || !writer.append(&line, loc, false) {
-                        return writer.truncate(loc);
+                        return writer.truncate(entries, loc);
                     }
                 }
                 let next = w.start + w.rows.len();
@@ -471,7 +544,7 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                             total_lines: file.lines,
                         }
                     };
-                    return writer.truncate(Location { kind, ..base_loc });
+                    return writer.truncate(entries, Location { kind, ..base_loc });
                 }
             }
             Entry::Error(err) => {
@@ -485,7 +558,7 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                 let separator = if has_output { "\n\n" } else { "" };
                 let header = format!("{separator}== {} ==", err.display);
                 if !writer.append(&header, base_loc, true) {
-                    return writer.truncate(base_loc);
+                    return writer.truncate(entries, base_loc);
                 }
                 has_output = true;
                 previous_slice_file = None;
@@ -493,7 +566,7 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                 let first = lines.next().unwrap_or("");
                 let first_line = format!("\nERROR: {first}");
                 if !writer.append(&first_line, base_loc, false) {
-                    return writer.truncate(base_loc);
+                    return writer.truncate(entries, base_loc);
                 }
                 let cont_loc = Location {
                     kind: LocKind::ErrorMid,
@@ -502,7 +575,7 @@ fn render_whole_lines(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opti
                 for extra in lines {
                     let line = format!("\n{extra}");
                     if !writer.append(&line, cont_loc, false) {
-                        return writer.truncate(cont_loc);
+                        return writer.truncate(entries, cont_loc);
                     }
                 }
             }
