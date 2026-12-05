@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Cross-platform installed-plugin verification & source-tree reconciliation tool for `agyrs`.
+ * Installed-plugin verification & source-tree reconciliation tool for `agyrs` on Windows.
  *
  * Verifies:
  *   1. `.install-manifest.json` integrity (UTF-8 no BOM, schema v1, plugin identity/version).

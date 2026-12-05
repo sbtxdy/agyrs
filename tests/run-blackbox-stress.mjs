@@ -201,7 +201,13 @@ async function s1McpFramingAndConcurrency() {
       "dep_graph",
       "read_slices",
       "checkpoint",
-      ...(process.platform === "win32" ? ["exec", "exec_batch", "job_start", "log_read", "job_wait", "job_list", "job_kill"] : []),
+      "exec",
+      "exec_batch",
+      "job_start",
+      "log_read",
+      "job_wait",
+      "job_list",
+      "job_kill",
     ]);
 
     const t0 = performance.now();
@@ -796,10 +802,10 @@ async function s12SchemaResourcesAndIpcBridge(client) {
       false,
       `resources/list must not enumerate session log handles: ${JSON.stringify(resources)}`,
     );
-    assert.equal(resources.length, process.platform === "win32" ? 1 : 0, JSON.stringify(resources));
+    assert.equal(resources.length, 1, JSON.stringify(resources));
     const resTpls = await client.request("resources/templates/list", {});
     const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
-    assert.deepEqual(templates, process.platform === "win32" ? ["agyrs-shell://logs/{id}"] : []);
+    assert.deepEqual(templates, ["agyrs-shell://logs/{id}"]);
 
     const retired = await client.request("resources/read", { uri: "skill://agyrs-cli/SKILL.md" });
     assert.equal(retired.error?.code, -32002);
@@ -913,9 +919,7 @@ async function main() {
     await client.close();
   }
 
-  const permissions = process.platform === "win32"
-    ? await unifiedExecutionPermissions({ binary: RUST_BIN, McpClient, runBin, makeTmpDir })
-    : undefined;
+  const permissions = await unifiedExecutionPermissions({ binary: RUST_BIN, McpClient, runBin, makeTmpDir });
   const s7 = s7SessionStartHook();
   const s8 = s8CliDualShellContracts();
   const s11 = await s11PluginPackagingAndSync({

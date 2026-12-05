@@ -291,24 +291,22 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     assert.equal(vShort.status, 0, vShort.stderr);
     assert.ok(vShort.stdout.includes("line1") && vShort.stdout.includes("line4"), vShort.stdout);
 
-    if (process.platform === "win32") {
-      const msysFile = toMsysPath(path.join(outDir, "attrs.rs"));
-      const msysOut = runBin(["outline", msysFile], { cwd: dir });
-      assert.equal(msysOut.status, 0, msysOut.stderr);
-      assert.ok(msysOut.stdout.includes("Item") && msysOut.stdout.includes("it_works"), msysOut.stdout);
-      const msysSnap = runBin(["snapshot", toMsysPath(repoA)], { cwd: dir });
-      assert.equal(msysSnap.status, 0, msysSnap.stderr);
-      assert.ok(msysSnap.stdout.includes("Untracked (1):"), msysSnap.stdout);
+    const msysFile = toMsysPath(path.join(outDir, "attrs.rs"));
+    const msysOut = runBin(["outline", msysFile], { cwd: dir });
+    assert.equal(msysOut.status, 0, msysOut.stderr);
+    assert.ok(msysOut.stdout.includes("Item") && msysOut.stdout.includes("it_works"), msysOut.stdout);
+    const msysSnap = runBin(["snapshot", toMsysPath(repoA)], { cwd: dir });
+    assert.equal(msysSnap.status, 0, msysSnap.stderr);
+    assert.ok(msysSnap.stdout.includes("Untracked (1):"), msysSnap.stdout);
 
-      // Drive-relative paths must be rejected in apply_edits (never resolve to drive root).
-      for (const badPath of ["/src/index.ts", "D:foo.txt"]) {
-        const drvRes = await client.callTool("apply_edits", {
-          cwd: edDir,
-          dryRun: true,
-          edits: [{ path: badPath, create: "x\n" }],
-        });
-        assert.equal(drvRes.isError, true, `expected drive-relative rejection for ${badPath}: ${drvRes.text}`);
-      }
+    // Drive-relative paths must be rejected in apply_edits (never resolve to drive root).
+    for (const badPath of ["/src/index.ts", "D:foo.txt"]) {
+      const drvRes = await client.callTool("apply_edits", {
+        cwd: edDir,
+        dryRun: true,
+        edits: [{ path: badPath, create: "x\n" }],
+      });
+      assert.equal(drvRes.isError, true, `expected drive-relative rejection for ${badPath}: ${drvRes.text}`);
     }
 
     // Deep-audit regressions: LIFO dir rollback, regex Windows path preservation, endTarget reindent

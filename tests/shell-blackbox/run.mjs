@@ -200,7 +200,7 @@ test('3. Bash, PowerShell 7, and Python runtimes with UTF-8 stdin, cmd switch wa
   }
 })
 
-test('4. Opt-in credential scrubbing filters secrets and preserves public config names', async () => {
+test('4. Credential scrubbing (AGYRS_SHELL_SCRUB_ENV=1) filters secrets and preserves public config names', async () => {
   const scrubEnv = {
     AGYRS_SHELL_SCRUB_ENV: '1',
     AGYRS_SHELL_PRESERVE_ENV: '',

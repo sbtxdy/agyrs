@@ -552,6 +552,12 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#15", name: "quota_eviction_advances_floor_baseline_expiry_hint_and_rollback" },
   { id: "#16", name: "demotes_dependency_frames_and_falls_back_when_all_frames_are_in_deps" },
   { id: "#17", name: "names_view_passes_through_scope_containers_and_excludes_impl_from_private_count" },
+  { id: "#18", name: "checkpoint_cross_path_rename_rollback_protects_external_before_path" },
+  { id: "#19", name: "indexed_search_discloses_walk_blind_spots_like_cold_scan" },
+  { id: "#20", name: "glob_incomplete_scan_banner_survives_budget_truncation" },
+  { id: "#21", name: "indexed_utf8_search_skips_bomless_utf16_like_cold_scan" },
+  { id: "#22", name: "ipc_client_disconnect_cancels_in_flight_tool_call" },
+  { id: "#23", name: "log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits" },
 ];
 
 function checkRequiredRegressionTests() {
@@ -882,7 +888,7 @@ function checkCratesAndRustHygiene(members) {
           addError(
             "CROSS_ENGINE_REVERSE_DEP",
             `${member}/Cargo.toml reverse-depends on Windows-only crate ${dep}`,
-            "Remove Windows-only dependencies from cross-platform code-engine crates; wire Windows integrations in agyrs-app."
+            "Remove Windows-only dependencies from code-engine crates; wire Windows integrations in agyrs-app."
           );
         }
       }
@@ -954,6 +960,14 @@ function checkCratesAndRustHygiene(members) {
       for (const { lineNo, rawLine, codeLine } of prodEntries) {
         const trimmedCode = codeLine.trim();
         if (!trimmedCode) continue;
+
+        if (/\bcfg\s*\(\s*unix\s*\)|\btarget_os\s*=\s*"(?:linux|macos)"/.test(trimmedCode)) {
+          addError(
+            "WINDOWS_ONLY_CFG",
+            `${rel}:${lineNo}: ${rawLine.trim()}`,
+            "agyrs is Windows-only; remove Linux/macOS/Unix conditional compilation branches from production code."
+          );
+        }
 
         if (/\bpub\s+use\s+[^;]*::\*/.test(trimmedCode)) {
           addError(
@@ -1394,7 +1408,8 @@ function loadRustSsot() {
 }
 
 function checkReachableExitsAndProvenance(ssot) {
-  // 5a. Both binary crates must embed compile-time build provenance via build.rs.
+  // 5a. Provenance-providing crates must emit compile-time build metadata, and agyrs-app must embed
+  //     the Windows longPathAware application manifest via build.rs.
   const requiredBuildEnvs = [
     "AGYRS_BUILD_GIT_SHA",
     "AGYRS_BUILD_GIT_DIRTY",
@@ -1417,15 +1432,31 @@ function checkReachableExitsAndProvenance(ssot) {
         addError(
           "BUILD_PROVENANCE_ENV",
           `${crateRel}/build.rs does not emit ${envKey}`,
-          `Emit cargo:rustc-env=${envKey}=... in ${crateRel}/build.rs so both binaries expose identical provenance.`
+          `Emit cargo:rustc-env=${envKey}=... in ${crateRel}/build.rs so build provenance stays complete.`
         );
       }
     }
   }
+  const appBuildRs = path.join(ROOT, "crates", "agyrs-app", "build.rs");
+  const appManifest = path.join(ROOT, "crates", "agyrs-app", "agyrs.exe.manifest");
+  if (!fs.existsSync(appBuildRs) || !readUtf8(appBuildRs).includes("agyrs.exe.manifest")) {
+    addError(
+      "APP_MANIFEST_EMBED_MISSING",
+      "crates/agyrs-app/build.rs must embed agyrs.exe.manifest",
+      "Keep crates/agyrs-app/build.rs embedding agyrs.exe.manifest into agyrs.exe."
+    );
+  }
+  if (!fs.existsSync(appManifest) || !/<longPathAware\b[^>]*>true<\/longPathAware>/.test(readUtf8(appManifest))) {
+    addError(
+      "APP_MANIFEST_LONG_PATH",
+      "crates/agyrs-app/agyrs.exe.manifest is missing <longPathAware ...>true</longPathAware>",
+      "Keep <longPathAware ...>true</longPathAware> in crates/agyrs-app/agyrs.exe.manifest."
+    );
+  }
 
   // 5b. Code engine production string literals must never point at MCP diagnostic tools hidden by default.
   const hiddenDiagHintRe =
-    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:file_locks|port_listeners|wsl_doctor)`?\b[^"\n]*"/i;
+    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|wsl_doctor)`?\b[^"\n]*"/i;
   for (const crateName of CODE_ENGINE_CRATES) {
     const srcDir = path.join(ROOT, "crates", crateName, "src");
     for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
@@ -1506,11 +1537,10 @@ function checkReachableExitsAndProvenance(ssot) {
     }
   }
 
-  for (const codeRulePath of [winCodeRulePath]) {
-    if (!fs.existsSync(codeRulePath)) continue;
-    const rel = toPosix(codeRulePath);
+  if (fs.existsSync(winCodeRulePath)) {
+    const rel = toPosix(winCodeRulePath);
     const introLine =
-      splitFileLines(readUtf8(codeRulePath)).find((l) => l.includes("eager:") && l.includes("lazy:")) ?? "";
+      splitFileLines(readUtf8(winCodeRulePath)).find((l) => l.includes("eager:") && l.includes("lazy:")) ?? "";
     const m = introLine.match(/eager:\s*([^;)]+);\s*lazy:\s*([^)]+)/);
     if (!m) {
       addError(
@@ -1518,24 +1548,24 @@ function checkReachableExitsAndProvenance(ssot) {
         `${rel} missing "(eager: ...; lazy: ...)" code tool inventory line`,
         `Keep the eager/lazy code tool inventory in ${rel} aligned with crates/agyrs-mcp/src/tools.rs.`
       );
-      continue;
+    } else {
+      const ruleEager = [...m[1].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
+      const ruleLazy = [...m[2].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
+      assertExactStringSet(
+        "RULE_EAGER_DRIFT",
+        `${rel} eager code tools disagree with Rust SSOT`,
+        ruleEager,
+        ssot.codeEager,
+        `Keep eager tools in ${rel} aligned with crates/agyrs-app/src/registry.rs.`
+      );
+      assertExactStringSet(
+        "RULE_TOOL_DRIFT",
+        `${rel} lazy code tools disagree with Rust SSOT`,
+        ruleLazy,
+        expectedCodeLazy,
+        `Keep all code tools from crates/agyrs-mcp/src/tools.rs listed across eager/lazy in ${rel}.`
+      );
     }
-    const ruleEager = [...m[1].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
-    const ruleLazy = [...m[2].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
-    assertExactStringSet(
-      "RULE_EAGER_DRIFT",
-      `${rel} eager code tools disagree with Rust SSOT`,
-      ruleEager,
-      ssot.codeEager,
-      `Keep eager tools in ${rel} aligned with crates/agyrs-app/src/registry.rs.`
-    );
-    assertExactStringSet(
-      "RULE_TOOL_DRIFT",
-      `${rel} lazy code tools disagree with Rust SSOT`,
-      ruleLazy,
-      expectedCodeLazy,
-      `Keep all code tools from crates/agyrs-mcp/src/tools.rs listed across eager/lazy in ${rel}.`
-    );
   }
 
   // 5d. Plugin MCP templates & installer scripts must match Rust SSOT limits and tool catalogs.
@@ -1559,6 +1589,13 @@ function checkReachableExitsAndProvenance(ssot) {
         "TEMPLATE_LIMIT_DRIFT",
         `plugin/mcp_config.template.json AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=${JSON.stringify(env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES)} (SSOT ${ssot.defaultPluginPreviewBytes})`,
         `Set AGYRS_SHELL_DEFAULT_PREVIEW_BYTES to "${ssot.defaultPluginPreviewBytes}" in plugin/mcp_config.template.json.`
+      );
+    }
+    if (env.AGYRS_SHELL_SCRUB_ENV !== "1") {
+      addError(
+        "TEMPLATE_SCRUB_ENV_DRIFT",
+        `plugin/mcp_config.template.json AGYRS_SHELL_SCRUB_ENV=${JSON.stringify(env.AGYRS_SHELL_SCRUB_ENV)} (expected "1")`,
+        'Keep AGYRS_SHELL_SCRUB_ENV set to "1" by default in plugin/mcp_config.template.json.'
       );
     }
     const tplTools = Object.keys(agyrsSrv.tools ?? {});
@@ -1681,6 +1718,17 @@ function checkReachableExitsAndProvenance(ssot) {
         }
       }
     }
+
+    if (
+      !syncRaw.includes('$envMap["AGYRS_SHELL_SCRUB_ENV"] = "1"') ||
+      !syncRaw.includes('$envMap["AGYRS_SHELL_SCRUB_ENV"] = "0"')
+    ) {
+      addError(
+        "SYNC_SCRUB_ENV_DRIFT",
+        'scripts/sync-plugin.ps1 must support both enabling ("1") and disabling ("0") AGYRS_SHELL_SCRUB_ENV',
+        'Keep both AGYRS_SHELL_SCRUB_ENV="1" (-ScrubEnv) and "0" (-ScrubEnv:$false) branches in scripts/sync-plugin.ps1.'
+      );
+    }
   }
 }
 
@@ -1754,9 +1802,12 @@ function checkDocDriftAndOrphans(ssot) {
     }
   }
 
-  // 6c. Ratchet stale command/path patterns out of evergreen docs & issue templates.
+  // 6c. Ratchet stale command/path patterns out of evergreen docs, SVGs, templates, scripts & issue templates.
   const staleDocTargets = [
     ...managedDocFiles.filter((p) => toPosix(p) !== "CHANGELOG.md"),
+    ...walkFiles(path.join(ROOT, "docs", "assets"), (_, n) => /\.svg$/i.test(n)),
+    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => /\.json$/i.test(n)),
+    ...allScripts.filter((p) => toPosix(p) !== "scripts/check-hygiene.mjs"),
     ...walkFiles(path.join(ROOT, ".github", "ISSUE_TEMPLATE"), (_, n) => /\.ya?ml$/i.test(n)),
   ];
   const stalePatterns = [
@@ -1779,6 +1830,10 @@ function checkDocDriftAndOrphans(ssot) {
     {
       re: /diagnostics.*re-enabled on MCP/i,
       fix: "Diagnostics are CLI-only (`agyrs doctor|wsl-doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
+    },
+    {
+      re: /\b(?:agyrs-code|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b/,
+      fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`) and retired Claude Code hook adapters.",
     },
   ];
 

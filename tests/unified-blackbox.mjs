@@ -15,7 +15,7 @@ import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/release/agyrs.exe'))
-const options = { skip: process.platform !== 'win32', timeout: 45_000 }
+const options = { timeout: 45_000 }
 const original = 'original\n'
 const edited = 'edited\n'
 

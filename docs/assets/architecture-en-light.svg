@@ -75,7 +75,7 @@
   <!-- Bottom Left: Code Engine -->
   <g transform="translate(36, 310)">
     <rect x="0" y="0" width="508" height="282" rx="16" fill="#FFFBEB" stroke="#D97706" stroke-width="1.8"/>
-    <text x="22" y="30" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="17" font-weight="800" fill="#0F172A">Code Engine (Cross-Platform)</text>
+    <text x="22" y="30" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="17" font-weight="800" fill="#0F172A">Code Engine (agyrs)</text>
     <rect x="330" y="12" width="156" height="24" rx="12" fill="rgba(245,158,11,0.14)" stroke="rgba(217,119,6,0.45)" stroke-width="1"/>
     <text x="408" y="28" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#B45309">8 Crates · Zero unsafe</text>
 
@@ -151,5 +151,5 @@
   </g>
 
   <!-- Footer -->
-  <text x="560" y="620" text-anchor="middle" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12" fill="#64748B">macOS / Linux builds portable agyrs-code · Windows ships unified agyrs.exe · Non-goals in specs/NON_GOALS.md</text>
+  <text x="560" y="620" text-anchor="middle" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12" fill="#64748B">Windows unified single binary (agyrs.exe) · Optional code-only profile (-SkipShell) · Non-goals in specs/NON_GOALS.md</text>
 </svg>

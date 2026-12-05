@@ -90,6 +90,9 @@ try {
             if (Has-Command "cargo-machete") {
                 Invoke-Step "L3 unused dependency check (cargo-machete)" { cargo machete }
             }
+            if (Has-Command "cargo-deny") {
+                Invoke-Step "L3 dependency policy & advisory check (cargo-deny)" { cargo deny check }
+            }
             if ($WithE2e) {
                 Invoke-Step "L3 release build" { cargo build --release }
                 Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe" }

@@ -272,7 +272,7 @@ export async function s11PluginPackagingAndSync({
   let lockHolder = null;
   let sourceLockHolder = null;
   try {
-    // 1. Dry-run (code-only on Windows via -SkipShell; standard on Unix) must not mutate disk.
+    // 1. Dry-run (code-only via -SkipShell) must not mutate disk.
     const dryOut = runSyncScript({
       repoRoot,
       pluginDir,
@@ -339,22 +339,20 @@ export async function s11PluginPackagingAndSync({
     assert.equal(
       fs.existsSync(path.join(pluginDir, "skills", "agyrs-shell")),
       false,
-      "Code-only / Unix install must omit Windows-only agyrs-shell skill",
+      "Code-only (-SkipShell) install must omit agyrs-shell skill",
     );
 
     const { raw: mcpRaw, parsed: mcpJson } = readJsonNoBom(mcpConfigPath);
     assert.ok(!mcpRaw.includes("__AGYRS_BIN__"), "Unrendered __AGYRS_BIN__ placeholder");
     assert.equal(mcpJson.mcpServers[serviceName].command, targetBin);
     assert.equal(mcpJson.mcpServers.shell, undefined);
-    if (process.platform === "win32") {
-      const codeOnlyEnv = mcpJson.mcpServers[serviceName].env || {};
-      assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "9800");
-      assert.deepEqual(
-        Object.keys(codeOnlyEnv).filter((k) => k.startsWith("AGYRS_SHELL_")),
-        [],
-        `Windows -SkipShell mcp_config.json must not contain AGYRS_SHELL_* env vars: ${JSON.stringify(codeOnlyEnv)}`,
-      );
-    }
+    const codeOnlyEnv = mcpJson.mcpServers[serviceName].env || {};
+    assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "9800");
+    assert.deepEqual(
+      Object.keys(codeOnlyEnv).filter((k) => k.startsWith("AGYRS_SHELL_")),
+      [],
+      `Windows -SkipShell mcp_config.json must not contain AGYRS_SHELL_* env vars: ${JSON.stringify(codeOnlyEnv)}`,
+    );
 
     const { raw: hooksRaw, parsed: hooksJson } = readJsonNoBom(hooksConfigPath);
     assert.ok(!hooksRaw.includes("__AGYRS_BIN_CMD__"), "Unrendered __AGYRS_BIN_CMD__ placeholder");
@@ -385,11 +383,8 @@ export async function s11PluginPackagingAndSync({
     fs.writeFileSync(path.join(staleSkillDir, "SKILL.md"), "# stale\n", "utf8");
     fs.writeFileSync(staleRulePath, "# stale\n", "utf8");
 
-    let lockedHotSwapTested = false;
-    if (process.platform === "win32") {
-      lockHolder = await spawnLockedMcpProcess(targetBin, ["mcp"]);
-      lockedHotSwapTested = true;
-    }
+    lockHolder = await spawnLockedMcpProcess(targetBin, ["mcp"]);
+    const lockedHotSwapTested = true;
 
     const upgradeOut = runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true });
 
@@ -485,14 +480,12 @@ export async function s11PluginPackagingAndSync({
       "force-rules must restore rules/AGENTS.md to the repository default",
     );
 
-    if (process.platform === "win32") {
-      const binEntriesAfter = fs.readdirSync(path.join(pluginDir, "bin"));
-      assert.equal(
-        binEntriesAfter.some((name) => name.startsWith("agyrs.exe.old.")),
-        false,
-        `Stale .old.* binaries should be cleaned on subsequent sync, saw: ${binEntriesAfter.join(", ")}`,
-      );
-    }
+    const binEntriesAfter = fs.readdirSync(path.join(pluginDir, "bin"));
+    assert.equal(
+      binEntriesAfter.some((name) => name.startsWith("agyrs.exe.old.")),
+      false,
+      `Stale .old.* binaries should be cleaned on subsequent sync, saw: ${binEntriesAfter.join(", ")}`,
+    );
 
     // 5. Simulated prebuilt release archive (no Cargo.toml):
     //    auto-detects the sibling binary, resolves relative paths
@@ -501,9 +494,6 @@ export async function s11PluginPackagingAndSync({
     fs.mkdirSync(releasePkgDir, { recursive: true });
     const pkgSiblingBin = path.join(releasePkgDir, binName);
     fs.copyFileSync(binPath, pkgSiblingBin);
-    if (process.platform !== "win32") {
-      fs.chmodSync(pkgSiblingBin, 0o755);
-    }
     fs.copyFileSync(path.join(repoRoot, "LICENSE"), path.join(releasePkgDir, "LICENSE"));
     for (const dirName of ["plugin", "skills", "scripts"]) {
       fs.cpSync(path.join(repoRoot, dirName), path.join(releasePkgDir, dirName), { recursive: true });
@@ -543,10 +533,8 @@ export async function s11PluginPackagingAndSync({
       expectedAbsBin,
       "Relative pluginDir must resolve to absolute command path in mcp_config.json",
     );
-    if (process.platform === "win32") {
-      assert.equal(fs.existsSync(path.join(expectedAbsPluginDir, "bin", "agyrs-shell.exe")), false);
-      assert.deepEqual(Object.keys(relMcp.mcpServers), ["agyrs"]);
-    }
+    assert.equal(fs.existsSync(path.join(expectedAbsPluginDir, "bin", "agyrs-shell.exe")), false);
+    assert.deepEqual(Object.keys(relMcp.mcpServers), ["agyrs"]);
     const { parsed: relHooks } = readJsonNoBom(path.join(expectedAbsPluginDir, "hooks.json"));
     assert.equal(
       relHooks["agyrs-snapshot"].SessionStart[0].command,
@@ -585,7 +573,7 @@ export async function s11PluginPackagingAndSync({
     // 6. Windows copy-failure fault injection: when Copy-Item throws while replacing an active
     //    binary, sync-plugin.ps1 catch block must restore the renamed .old.* backup to targetBin.
     let rollbackFaultInjected = false;
-    if (process.platform === "win32") {
+    {
       const originalHash = sha256File(targetBin);
       const lockedSourceExe = path.join(baseTmp, "unreadable-source.exe");
       fs.writeFileSync(lockedSourceExe, "corrupted-locked-payload", "utf8");
@@ -627,7 +615,7 @@ export async function s11PluginPackagingAndSync({
     // 7. Unified Windows install, filtered upgrade, locked old executable and installer verification.
     let windowsUnifiedTested = false;
     let shellLockHolder = null;
-    if (process.platform === "win32") {
+    {
       try {
         const repoWinRuleRaw = fs.readFileSync(
           path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md"),
