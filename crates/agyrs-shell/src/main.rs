@@ -1,12 +1,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(windows))]
-fn main() {
-    eprintln!("agyrs-shell only supports Windows.");
-    std::process::exit(2);
-}
+compile_error!("agyrs-shell only supports Windows.");
 
-#[cfg(windows)]
 fn main() {
     use agyrs_shell::cli::{self, CliAction};
     use agyrs_shell::mcp;

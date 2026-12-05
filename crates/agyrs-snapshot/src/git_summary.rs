@@ -182,13 +182,10 @@ pub(crate) fn to_workspace_relative_status_line(
         let matches_ws_prefix = |count: usize| -> bool {
             ws_segs.is_empty()
                 || (ws_segs.len() >= count
-                    && segs[..count].iter().zip(&ws_segs[..count]).all(|(a, b)| {
-                        if cfg!(any(windows, target_os = "macos")) {
-                            a.eq_ignore_ascii_case(b)
-                        } else {
-                            a == b
-                        }
-                    }))
+                    && segs[..count]
+                        .iter()
+                        .zip(&ws_segs[..count])
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b)))
         };
         if name_count <= nesting_depth {
             if is_dir_entry && matches_ws_prefix(name_count) {

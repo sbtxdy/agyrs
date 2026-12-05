@@ -587,43 +587,21 @@ pub fn decode_text_buffer_with_gb_fallback(
     }
 }
 
-/// Result of opening a path without blocking on non-regular files (such as Unix FIFOs).
+/// Result of opening a path and confirming it is a regular file.
 pub enum OpenRegularOutcome {
     File(std::fs::File, std::fs::Metadata),
     NotRegularFile,
 }
 
-#[cfg(unix)]
-fn is_unix_enxio(err: &std::io::Error) -> bool {
-    err.raw_os_error() == Some(libc::ENXIO)
-}
-
-#[cfg(not(unix))]
-fn is_unix_enxio(_err: &std::io::Error) -> bool {
-    false
-}
-
-/// Opens `path` for reading without blocking on Unix FIFOs/named pipes (`O_NONBLOCK`) and
-/// verifies via `fstat` (`file.metadata()`) that the opened descriptor refers to a regular file.
+/// Opens `path` for reading and verifies via `file.metadata()` that the handle refers to a regular file.
 pub fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<OpenRegularOutcome> {
-    #[cfg(unix)]
-    let open_res = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)
-    };
-    #[cfg(not(unix))]
-    let open_res = std::fs::File::open(path);
-
-    let file = match open_res {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(err) => {
             let maybe_non_regular = matches!(
                 err.kind(),
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory
-            ) || is_unix_enxio(&err);
+            );
             if maybe_non_regular && std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
                 return Ok(OpenRegularOutcome::NotRegularFile);
             }

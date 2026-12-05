@@ -10,10 +10,6 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[[bin]]
-name = "agyrs-code"
-path = "src/main.rs"
-
 [lints]
 workspace = true
 

@@ -17,5 +17,5 @@
 ## 3. 校验与同步
 
 - **L1/L2**：`pwsh -File scripts/check.ps1 l1|l2 <crate>` ｜ **巡检**：`node scripts/check-hygiene.mjs`
-- **L3 终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e`（Unix `bash scripts/check.sh l3 --e2e`）
-- **本机同步**：`pwsh -File scripts/sync-plugin.ps1`（`-SkipShell` 纯代码）｜ Unix `bash scripts/install-plugin.sh`
+- **L3 终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e`
+- **本机同步**：`pwsh -File scripts/sync-plugin.ps1`（`-SkipShell` 纯代码）

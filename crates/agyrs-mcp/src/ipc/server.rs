@@ -40,10 +40,6 @@ pub struct IpcServerHandle {
     #[cfg(test)]
     token: String,
     discovery_path: PathBuf,
-    #[cfg(unix)]
-    unix_socket_path: PathBuf,
-    #[cfg(unix)]
-    unix_fallback_dir: Option<PathBuf>,
     server: Arc<CodeTools>,
     roots_sync: Arc<SessionRootsSync>,
     sem: Arc<Semaphore>,
@@ -94,13 +90,6 @@ impl IpcServerHandle {
 
     fn cleanup_files(&self) {
         let _ = fs::remove_file(&self.discovery_path);
-        #[cfg(unix)]
-        {
-            let _ = fs::remove_file(&self.unix_socket_path);
-            if let Some(ref dir) = self.unix_fallback_dir {
-                let _ = fs::remove_dir(dir);
-            }
-        }
     }
 }
 
@@ -278,32 +267,17 @@ fn unsafe_workspace_reason(dir: &Path, plugin_root: Option<&Path>) -> Option<Str
             canon_dir.display()
         ));
     }
-    #[cfg(windows)]
+    if let Some(sys_root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
     {
-        if let Some(sys_root) = std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("WINDIR"))
-            .filter(|v| !v.is_empty())
-        {
-            let canon_sys = canonicalize_best_effort(Path::new(&sys_root));
-            if rel_posix_under(&canon_sys, &canon_dir).is_some() {
-                return Some(format!(
-                    "the directory ({}) is inside the OS system directory ({})",
-                    canon_dir.display(),
-                    canon_sys.display()
-                ));
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        for sys in ["/etc", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin"] {
-            let sys_path = Path::new(sys);
-            if rel_posix_under(sys_path, &canon_dir).is_some() {
-                return Some(format!(
-                    "the directory ({}) is inside a system directory ({sys})",
-                    canon_dir.display()
-                ));
-            }
+        let canon_sys = canonicalize_best_effort(Path::new(&sys_root));
+        if rel_posix_under(&canon_sys, &canon_dir).is_some() {
+            return Some(format!(
+                "the directory ({}) is inside the OS system directory ({})",
+                canon_dir.display(),
+                canon_sys.display()
+            ));
         }
     }
     if let Some(home) = std::env::var_os("HOME")
@@ -478,7 +452,6 @@ pub async fn start_ipc_server_for_tools(
         push_unique_root(&mut initial_roots, root);
     }
 
-    #[cfg(windows)]
     let (endpoint, first_pipe) = {
         use tokio::net::windows::named_pipe::ServerOptions;
         let pipe_name = format!(r"\\.\pipe\agyrs-ipc-{pid}-{short_id}");
@@ -487,27 +460,6 @@ pub async fn start_ipc_server_for_tools(
             .reject_remote_clients(true)
             .create(&pipe_name)?;
         (pipe_name, pipe)
-    };
-
-    #[cfg(unix)]
-    let (endpoint, unix_socket_path, unix_fallback_dir, listener) = {
-        use std::os::unix::fs::PermissionsExt;
-        use tokio::net::UnixListener;
-
-        let candidate = runtime_dir.join(format!("agyrs-ipc-{pid}-{short_id}.sock"));
-        let (sock_path, fallback_dir) = if candidate.as_os_str().len() > 96 {
-            let fallback = std::env::temp_dir().join(format!("agyrs-ipc-{pid}-{short_id}"));
-            ensure_private_dir(&fallback)?;
-            let sp = fallback.join("s.sock");
-            (sp, Some(fallback))
-        } else {
-            (candidate, None)
-        };
-        let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)?;
-        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
-        let ep = sock_path.to_string_lossy().into_owned();
-        (ep, sock_path, fallback_dir, listener)
     };
 
     let base_record = SessionDiscoveryRecord {
@@ -552,14 +504,10 @@ pub async fn start_ipc_server_for_tools(
         shutdown_rx,
     };
 
-    #[cfg(windows)]
-    let source = IpcAcceptSource::Windows {
+    let source = IpcAcceptSource {
         pipe_name: endpoint.clone(),
         current_pipe: Some(first_pipe),
     };
-
-    #[cfg(unix)]
-    let source = IpcAcceptSource::Unix(listener);
 
     let task = tokio::spawn(run_accept_loop(source, ctx));
 
@@ -569,10 +517,6 @@ pub async fn start_ipc_server_for_tools(
         #[cfg(test)]
         token,
         discovery_path,
-        #[cfg(unix)]
-        unix_socket_path,
-        #[cfg(unix)]
-        unix_fallback_dir,
         server,
         roots_sync,
         sem,
@@ -620,14 +564,9 @@ fn spawn_connection_handler<S>(
     }
 }
 
-enum IpcAcceptSource {
-    #[cfg(windows)]
-    Windows {
-        pipe_name: String,
-        current_pipe: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
-    },
-    #[cfg(unix)]
-    Unix(tokio::net::UnixListener),
+struct IpcAcceptSource {
+    pipe_name: String,
+    current_pipe: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
 }
 
 impl IpcAcceptSource {
@@ -638,57 +577,32 @@ impl IpcAcceptSource {
         token: &Arc<str>,
         sem: &Arc<Semaphore>,
     ) -> bool {
-        match self {
-            #[cfg(windows)]
-            Self::Windows {
-                pipe_name,
-                current_pipe,
-            } => {
-                use tokio::net::windows::named_pipe::ServerOptions;
-                let Some(pipe) = current_pipe.as_mut() else {
-                    return false;
-                };
-                let connected = pipe.connect().await.is_ok();
-                let prev = current_pipe.take();
-                let keep_going = match ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(pipe_name.as_str())
-                {
-                    Ok(next_pipe) => {
-                        *current_pipe = Some(next_pipe);
-                        true
-                    }
-                    Err(_) => false,
-                };
-                if connected && let Some(stream) = prev {
-                    spawn_connection_handler(
-                        stream,
-                        Arc::clone(server),
-                        roots_rx.clone(),
-                        Arc::clone(token),
-                        Arc::clone(sem),
-                    );
-                }
-                keep_going
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let Some(pipe) = self.current_pipe.as_mut() else {
+            return false;
+        };
+        let connected = pipe.connect().await.is_ok();
+        let prev = self.current_pipe.take();
+        let keep_going = match ServerOptions::new()
+            .reject_remote_clients(true)
+            .create(self.pipe_name.as_str())
+        {
+            Ok(next_pipe) => {
+                self.current_pipe = Some(next_pipe);
+                true
             }
-            #[cfg(unix)]
-            Self::Unix(listener) => match listener.accept().await {
-                Ok((stream, _addr)) => {
-                    spawn_connection_handler(
-                        stream,
-                        Arc::clone(server),
-                        roots_rx.clone(),
-                        Arc::clone(token),
-                        Arc::clone(sem),
-                    );
-                    true
-                }
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    true
-                }
-            },
+            Err(_) => false,
+        };
+        if connected && let Some(stream) = prev {
+            spawn_connection_handler(
+                stream,
+                Arc::clone(server),
+                roots_rx.clone(),
+                Arc::clone(token),
+                Arc::clone(sem),
+            );
         }
+        keep_going
     }
 }
 

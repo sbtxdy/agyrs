@@ -2,8 +2,7 @@
 //! resident `agyrs` MCP session's warm `WorkspaceEngine` and `FileAstCache`.
 //!
 //! Security and lifecycle invariants:
-//! - Pure Safe Rust (`unsafe_code = "forbid"`): Windows Named Pipe (`reject_remote_clients`)
-//!   and Unix Domain Socket (`0o700` dir / `0o600` socket & discovery file).
+//! - Pure Safe Rust (`unsafe_code = "forbid"`): Windows Named Pipe (`reject_remote_clients`).
 //! - Opt-in only (`--ipc` or `AGYRS_SESSION_IPC=1`); CLI never spawns a daemon and never
 //!   writes hidden files into user repositories.
 //! - Bounded framing (`<= 4 MiB`), 128-bit random session token checked in constant time,
@@ -83,17 +82,8 @@ pub fn generate_session_token() -> String {
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha256);
 
-    #[cfg(unix)]
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let mut os_bytes = [0u8; 32];
-        if f.read_exact(&mut os_bytes).is_ok() {
-            hasher.update(&os_bytes);
-        }
-    }
-
     // `RandomState::new()` seeds thread-local SipHash keys from OS CSPRNG (`ProcessPrng` on
-    // Windows, `getrandom` on Unix) and advances state per call without spawning an OS thread.
+    // Windows) and advances state per call without spawning an OS thread.
     let s1 = RandomState::new();
     let s2 = RandomState::new();
     let mut h1 = s1.build_hasher();
@@ -175,7 +165,7 @@ impl SessionDiscoveryRecord {
     }
 }
 
-/// Resolves the private per-user runtime directory for IPC discovery files (and Unix sockets).
+/// Resolves the private per-user runtime directory for IPC discovery files.
 /// Never writes inside user project repositories.
 pub fn resolve_ipc_runtime_dir() -> Option<PathBuf> {
     if let Ok(override_dir) = std::env::var(ENV_IPC_DIR) {
@@ -185,51 +175,13 @@ pub fn resolve_ipc_runtime_dir() -> Option<PathBuf> {
         }
     }
 
-    #[cfg(windows)]
-    {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let trimmed = local_app_data.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join("agyrs").join("ipc"));
-            }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("agyrs").join("ipc"));
         }
-        Some(std::env::temp_dir().join("agyrs-ipc"))
     }
-
-    #[cfg(unix)]
-    {
-        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join("agyrs").join("ipc"));
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return Some(
-                    PathBuf::from(trimmed)
-                        .join(".cache")
-                        .join("agyrs")
-                        .join("ipc"),
-                );
-            }
-        }
-        let user_tag = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "user".to_string());
-        let sanitized: String = user_tag
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-            .take(32)
-            .collect();
-        let suffix = if sanitized.is_empty() {
-            "user".to_string()
-        } else {
-            sanitized
-        };
-        Some(std::env::temp_dir().join(format!("agyrs-ipc-{suffix}")))
-    }
+    Some(std::env::temp_dir().join("agyrs-ipc"))
 }
 
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -241,47 +193,19 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
             "refusing to use symlinked IPC runtime directory",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)?;
-        let meta = fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "IPC runtime directory is not a regular directory",
-            ));
-        }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)?;
-    }
+    fs::create_dir_all(dir)?;
     Ok(())
 }
 
-/// Validates that an IPC discovery directory is a real directory (not a symlink) and on Unix
-/// has no group/other permissions (0o077 bits clear).
+/// Validates that an IPC discovery directory is a real directory (not a symlink).
 pub fn is_safe_discovery_dir(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
-    let is_regular_dir = !meta.file_type().is_symlink() && meta.is_dir();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        is_regular_dir && (meta.permissions().mode() & 0o077) == 0
-    }
-    #[cfg(not(unix))]
-    {
-        is_regular_dir
-    }
+    !meta.file_type().is_symlink() && meta.is_dir()
 }
 
-/// Atomically writes a private (`0o600` on Unix) discovery JSON file.
+/// Atomically writes a discovery JSON file.
 pub(crate) fn write_discovery_file_atomic(
     path: &Path,
     record: &SessionDiscoveryRecord,
@@ -307,11 +231,6 @@ pub(crate) fn write_discovery_file_atomic(
         use std::io::Write;
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
         let mut file = opts.open(&tmp_path)?;
         file.write_all(&bytes)?;
         file.flush()?;
@@ -576,28 +495,11 @@ mod tests {
         );
     }
 
-    /// Keeps test Unix socket paths well below macOS's 104-byte `sockaddr_un.sun_path` limit
-    /// (where `std::env::temp_dir()` is already ~49 bytes under `/var/folders/.../T/`).
     fn short_ipc_test_base(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = {
-            #[cfg(unix)]
-            {
-                let tmp = std::env::temp_dir();
-                if tmp.as_os_str().len() > 24 && Path::new("/tmp").is_dir() {
-                    PathBuf::from("/tmp")
-                } else {
-                    tmp
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                std::env::temp_dir()
-            }
-        };
-        root.join(format!(
+        std::env::temp_dir().join(format!(
             "ag-{tag}-{}-{}-{seq}",
             std::process::id(),
             now_unix_ms() % 100_000
@@ -821,18 +723,6 @@ mod tests {
                 });
                 pipe
             }
-            #[cfg(unix)]
-            {
-                use tokio::net::UnixListener;
-                let sock = ipc_dir.join("stall.sock");
-                let listener = UnixListener::bind(&sock).expect("bind stall sock");
-                tokio::spawn(async move {
-                    if let Ok((_stream, _)) = listener.accept().await {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    }
-                });
-                sock.to_string_lossy().into_owned()
-            }
         };
 
         let rec = SessionDiscoveryRecord {
@@ -968,27 +858,6 @@ mod tests {
                     }
                 });
                 pipe
-            }
-            #[cfg(unix)]
-            {
-                use tokio::net::UnixListener;
-                let sock = drop_dir.join("drop.sock");
-                let listener = UnixListener::bind(&sock).expect("bind drop sock");
-                tokio::spawn(async move {
-                    if let Ok((stream, _)) = listener.accept().await {
-                        let (r, mut w) = tokio::io::split(stream);
-                        let mut br = BufReader::new(r);
-                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
-                        let _ = write_ndjson_value(&mut w, &json!({"v": 1, "ok": true})).await;
-                        let _ = read_bounded_ndjson_line_buf(&mut br, 4096).await;
-                        let _ = write_ndjson_value(
-                            &mut w,
-                            &json!({"v": 1, "ok": false, "fallback": false, "error": "strict protocol reject"}),
-                        )
-                        .await;
-                    }
-                });
-                sock.to_string_lossy().into_owned()
             }
         };
         let drop_rec = SessionDiscoveryRecord {
@@ -1429,7 +1298,6 @@ mod tests {
         fs::create_dir_all(&outside).expect("mkdir outside");
 
         let junc_dir = ws.join("junc_sub");
-        #[cfg(windows)]
         {
             let out = std::process::Command::new("cmd")
                 .args(["/c", "mklink", "/J"])
@@ -1439,8 +1307,6 @@ mod tests {
                 .expect("spawn mklink /J");
             assert!(out.status.success(), "mklink /J failed");
         }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&ext, &junc_dir).expect("symlink dir");
 
         let junc_file = junc_dir.join("mod.rs");
         fs::write(&junc_file, "pub fn junc_v1() {}\n").expect("write junc mod.rs");
@@ -1562,10 +1428,7 @@ mod tests {
         );
 
         handle.shutdown().await;
-        #[cfg(windows)]
         let _ = fs::remove_dir(&junc_dir);
-        #[cfg(unix)]
-        let _ = fs::remove_file(&junc_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -26,17 +26,8 @@ impl<'a> Capture<'a> {
         };
         let hash = digest(bytes)?;
         self.blobs.entry(hash.clone()).or_insert(bytes);
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            meta.and_then(|m| m.permissions.as_ref()).map(|p| p.mode())
-        };
-        #[cfg(not(unix))]
-        let mode = {
-            let _ = meta;
-            None
-        };
-        Ok(Image::File { hash, mode })
+        let _ = meta;
+        Ok(Image::File { hash, mode: None })
     }
 
     pub fn from_plans(
@@ -100,13 +91,6 @@ impl<'a> Capture<'a> {
                 .expect("destination registered");
             change.after_path = dest.clone();
             change.after = new;
-            #[cfg(unix)]
-            if let Image::File { mode, .. } = &mut change.after
-                && let Some(perms) = &p.restore_permissions
-            {
-                use std::os::unix::fs::PermissionsExt;
-                *mode = Some(perms.mode());
-            }
         }
         for dir in created_dirs {
             let change = paths

@@ -90,13 +90,9 @@ impl ImportResolver {
         if self.known_files.contains(cleaned) {
             return Some(cleaned.to_string());
         }
-        if cfg!(any(windows, target_os = "macos")) {
-            return self
-                .known_files_lower
-                .get(&cleaned.to_ascii_lowercase())
-                .cloned();
-        }
-        None
+        self.known_files_lower
+            .get(&cleaned.to_ascii_lowercase())
+            .cloned()
     }
 
     pub(crate) fn resolve(&self, source_rel: &str, imp: &ImportedModule) -> ResolvedImport {

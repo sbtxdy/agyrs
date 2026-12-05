@@ -543,18 +543,14 @@ fn literal_leading_dir_prefix(pattern: &str, include_last_seg: bool) -> Option<S
 }
 
 fn path_prefixes_overlap(a: &str, b: &str) -> bool {
-    let eq = |x: &str, y: &str| {
-        if cfg!(any(windows, target_os = "macos")) {
-            x.eq_ignore_ascii_case(y)
-        } else {
-            x == y
-        }
-    };
     let a_segs: Vec<&str> = a.split('/').filter(|s| !s.is_empty()).collect();
     let b_segs: Vec<&str> = b.split('/').filter(|s| !s.is_empty()).collect();
     !a_segs.is_empty()
         && !b_segs.is_empty()
-        && a_segs.iter().zip(b_segs.iter()).all(|(sa, sb)| eq(sa, sb))
+        && a_segs
+            .iter()
+            .zip(b_segs.iter())
+            .all(|(sa, sb)| sa.eq_ignore_ascii_case(sb))
 }
 
 pub fn build_glob_path_mismatch_hint(

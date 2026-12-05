@@ -45,7 +45,6 @@ dependencies = [
  "encoding_rs",
  "gix-hash",
  "ignore",
- "libc",
  "notify",
  "parking_lot 0.13.0",
  "rayon",

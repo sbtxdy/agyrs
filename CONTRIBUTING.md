@@ -18,12 +18,11 @@ Before making structural changes, read [`AGENTS.md`](AGENTS.md) and [`specs/NON_
 
 Run the full L3 gate (hygiene, formatting, Clippy, workspace/contract tests, release build, Turn-0 prefix budget, and E2E black-box suites) before opening a pull request:
 
-```bash
-pwsh -File scripts/check.ps1 l3 -WithE2e   # Windows
-bash scripts/check.sh l3 --e2e            # macOS / Linux
+```powershell
+pwsh -File scripts/check.ps1 l3 -WithE2e
 ```
 
-For fast crate-scoped iteration during development, use `l1 <crate>` (`cargo check` + unit tests) or `l2 <crate>` (Clippy + all crate tests + `rustfmt` + hygiene), e.g. `pwsh -File scripts/check.ps1 l2 agyrs-edits` or `bash scripts/check.sh l2 agyrs-edits`.
+For fast crate-scoped iteration during development, use `l1 <crate>` (`cargo check` + unit tests) or `l2 <crate>` (Clippy + all crate tests + `rustfmt` + hygiene), e.g. `pwsh -File scripts/check.ps1 l2 agyrs-edits`.
 
 ## License
 

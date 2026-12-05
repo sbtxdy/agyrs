@@ -293,15 +293,12 @@ fn clean_spill_dir_refuses_symlink_or_junction_root() {
     let victim = target.join(format!("{dead_pid}-{now}-feedface.log"));
     fs::write(&victim, b"must-not-be-deleted").unwrap();
 
-    #[cfg(windows)]
     let created = std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])
         .arg(&link)
         .arg(&target)
         .output()
         .is_ok_and(|o| o.status.success());
-    #[cfg(unix)]
-    let created = std::os::unix::fs::symlink(&target, &link).is_ok();
 
     if created {
         let report = clean_spill_dir_at_with(

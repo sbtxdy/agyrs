@@ -256,14 +256,8 @@ impl Drop for SyncInFlightGuard<'_> {
     }
 }
 
-/// Platform-specific live repository watcher handle.
-///
-/// On Linux this uses a process-wide shared `inotify` hub with pruned non-recursive directory
-/// registration and automatic low-frequency polling fallback on watch-limit exhaustion.
-#[cfg(not(target_os = "linux"))]
+/// Live repository watcher handle (`ReadDirectoryChangesW` on Windows).
 pub(super) type RepoWatcher = RecommendedWatcher;
-#[cfg(target_os = "linux")]
-pub(super) type RepoWatcher = super::linux_watch::LinuxWatchLease;
 
 /// Live handle to one tracked repository inside `WorkspaceEngine`.
 pub struct RepoHandle {
@@ -578,13 +572,6 @@ impl RepoHandle {
                     self.full_catalog_sync_with_retries(false, load, &due_unreadable_attempts);
                     load
                 } else if full_rescan || watcher_restarted {
-                    #[cfg(target_os = "linux")]
-                    if full_rescan
-                        && !watcher_restarted
-                        && let Some(ref mut lease) = *self.watcher.lock()
-                    {
-                        lease.refresh_dirs();
-                    }
                     let load = want_content || content_loaded;
                     self.full_catalog_sync_with_retries(true, load, &due_unreadable_attempts);
                     load
@@ -597,10 +584,6 @@ impl RepoHandle {
                             &due_unreadable_attempts,
                         );
                         if need_full {
-                            #[cfg(target_os = "linux")]
-                            if let Some(ref mut lease) = *self.watcher.lock() {
-                                lease.refresh_dirs();
-                            }
                             let load = want_content || content_loaded;
                             self.full_catalog_sync_with_retries(
                                 true,
@@ -782,33 +765,19 @@ impl RepoHandle {
     }
 
     fn start_watcher(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let Some(lease) = super::linux_watch::LinuxWatchLease::start(
-                self.root.clone(),
-                Arc::clone(&self.dirty),
-            ) else {
-                return false;
-            };
-            *self.watcher.lock() = Some(lease);
-            true
+        let dirty = Arc::clone(&self.dirty);
+        let root_for_cb = self.root.clone();
+        let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            handle_notify_event(res, &root_for_cb, &dirty);
+        });
+        let Ok(mut watcher) = watcher_res else {
+            return false;
+        };
+        if watcher.watch(&self.root, RecursiveMode::Recursive).is_err() {
+            return false;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let dirty = Arc::clone(&self.dirty);
-            let root_for_cb = self.root.clone();
-            let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
-                handle_notify_event(res, &root_for_cb, &dirty);
-            });
-            let Ok(mut watcher) = watcher_res else {
-                return false;
-            };
-            if watcher.watch(&self.root, RecursiveMode::Recursive).is_err() {
-                return false;
-            }
-            *self.watcher.lock() = Some(watcher);
-            true
-        }
+        *self.watcher.lock() = Some(watcher);
+        true
     }
 }
 
@@ -919,57 +888,43 @@ pub(super) fn abs_lookup_key(path: &Path) -> PathBuf {
 }
 
 pub(super) fn platform_path_key(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        PathBuf::from(crate::paths::to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        path
-    }
+    PathBuf::from(crate::paths::to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
 }
 
 pub(super) fn path_is_under_dir(path: &Path, dir: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let p_lossy = path.to_string_lossy();
-        let d_lossy = dir.to_string_lossy();
-        let pb = p_lossy.as_bytes();
-        let db = d_lossy.as_bytes();
-        let mut d_len = db.len();
-        while d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/') {
-            if d_len == 3 && db[1] == b':' {
-                break;
-            }
-            d_len -= 1;
+    let p_lossy = path.to_string_lossy();
+    let d_lossy = dir.to_string_lossy();
+    let pb = p_lossy.as_bytes();
+    let db = d_lossy.as_bytes();
+    let mut d_len = db.len();
+    while d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/') {
+        if d_len == 3 && db[1] == b':' {
+            break;
         }
-        if pb.len() < d_len {
+        d_len -= 1;
+    }
+    if pb.len() < d_len {
+        return false;
+    }
+    for i in 0..d_len {
+        let a = if pb[i] == b'/' {
+            b'\\'
+        } else {
+            pb[i].to_ascii_lowercase()
+        };
+        let b = if db[i] == b'/' {
+            b'\\'
+        } else {
+            db[i].to_ascii_lowercase()
+        };
+        if a != b {
             return false;
         }
-        for i in 0..d_len {
-            let a = if pb[i] == b'/' {
-                b'\\'
-            } else {
-                pb[i].to_ascii_lowercase()
-            };
-            let b = if db[i] == b'/' {
-                b'\\'
-            } else {
-                db[i].to_ascii_lowercase()
-            };
-            if a != b {
-                return false;
-            }
-        }
-        pb.len() == d_len
-            || pb[d_len] == b'\\'
-            || pb[d_len] == b'/'
-            || (d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/'))
     }
-    #[cfg(not(windows))]
-    {
-        path.starts_with(dir)
-    }
+    pb.len() == d_len
+        || pb[d_len] == b'\\'
+        || pb[d_len] == b'/'
+        || (d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/'))
 }
 
 pub(super) fn normalize_event_path(path: &Path, root: &Path) -> PathBuf {

@@ -15,19 +15,9 @@ env:
 
 jobs:
   check-and-test:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    name: Windows (x86_64)
+    runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux (x86_64)
-            os: ubuntu-latest
-          - name: macOS (arm64)
-            os: macos-latest
-          - name: Windows (x86_64)
-            os: windows-latest
 
     steps:
       - name: Checkout repository
@@ -78,13 +68,7 @@ jobs:
         run: cargo build --release
 
       - name: Run Turn-0 prefix determinism and budget gate
-        shell: bash
-        run: |
-          if [ -x "./target/release/agyrs.exe" ]; then
-            node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"
-          else
-            node scripts/prefix-budget.mjs --bin "./target/release/agyrs-code"
-          fi
+        run: node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"
 
       - name: Run code engine E2E black-box suite (S1-S12)
         env:
@@ -95,7 +79,6 @@ jobs:
         run: node tests/run-blackbox-stress.mjs
 
       - name: Run Windows shell engine E2E black-box suite
-        if: runner.os == 'Windows'
         shell: bash
         env:
           AGYRS_SHELL_BIN: "./target/release/agyrs.exe"

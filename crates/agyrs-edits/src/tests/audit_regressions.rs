@@ -310,10 +310,6 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
     );
 
     // 6. Symlink & directory-alias checks.
-    #[cfg(unix)]
-    let mk_file_link =
-        |orig: &std::path::Path, link: &std::path::Path| std::os::unix::fs::symlink(orig, link);
-    #[cfg(windows)]
     let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
         std::os::windows::fs::symlink_file(orig, link)
     };
@@ -1378,10 +1374,6 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
     let out_file = outside.join("secret.txt");
     fs::write(&out_file, "secret = 1\n").expect("seed outside");
 
-    #[cfg(unix)]
-    let mk_file_link =
-        |orig: &std::path::Path, link: &std::path::Path| std::os::unix::fs::symlink(orig, link);
-    #[cfg(windows)]
     let mk_file_link = |orig: &std::path::Path, link: &std::path::Path| {
         std::os::windows::fs::symlink_file(orig, link)
     };
@@ -1529,11 +1521,6 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
         };
         let mut perms = meta.permissions();
         perms.set_readonly(readonly);
-        #[cfg(unix)]
-        if !readonly {
-            use std::os::unix::fs::PermissionsExt;
-            perms.set_mode(0o644);
-        }
         let _ = fs::set_permissions(path, perms);
     }
 
@@ -1555,11 +1542,6 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
     fs::write(&src_path, "new-content\n").expect("seed src");
     let mut readonly_perms = fs::metadata(&src_path).expect("meta").permissions();
     readonly_perms.set_readonly(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        readonly_perms.set_mode(0o444);
-    }
 
     let mut perm_plan = PlannedWrite::new(
         PlanKind::Rename,
@@ -1584,11 +1566,6 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
         dest_meta.permissions().readonly(),
         "case-only rename rollback must restore readonly permission"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(dest_meta.permissions().mode() & 0o777, 0o444);
-    }
     assert_eq!(
         fs::read(&dest_path).expect("read dest"),
         b"restored-content\n"

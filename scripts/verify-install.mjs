@@ -167,9 +167,7 @@ function collectSourceManagedFiles(repoRoot, mode) {
   const ruleSrc =
     mode === "unified"
       ? path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md")
-      : process.platform === "win32"
-        ? path.join(repoRoot, "plugin", "rules", "AGENTS.windows-code.md")
-        : path.join(repoRoot, "plugin", "rules", "AGENTS.unix.md");
+      : path.join(repoRoot, "plugin", "rules", "AGENTS.windows-code.md");
   addFile("rules/AGENTS.md", ruleSrc);
 
   const assetsDir = path.join(repoRoot, "plugin", "assets");
@@ -242,8 +240,7 @@ function runBinaryCapture(binPath, args) {
 }
 
 function normalizeComparePath(p) {
-  const resolved = path.resolve(p);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return path.resolve(p).toLowerCase();
 }
 
 // Force the MCP command and issue only initialize/tools-list. A bad registration fails
@@ -275,8 +272,7 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     if (!Array.isArray(tools) || !tools.length) throw new Error("tools/list returned no tools");
     for (const [name, settings] of Object.entries(server.tools ?? {})) {
       const tool = tools.find((entry) => entry.name === name);
-      if (!tool || (process.platform === "win32" && settings.eager === true &&
-          tool._meta?.["anthropic/alwaysLoad"] !== true)) {
+      if (!tool || (settings.eager === true && tool._meta?.["anthropic/alwaysLoad"] !== true)) {
         throw new Error(`Configured tool '${name}' or its eager setting disagrees with tools/list`);
       }
     }
@@ -469,7 +465,7 @@ function main() {
       errors.push(`Install mode mismatch: manifest='${manifest.mode}', requested='${resolvedMode}'`);
     }
   } else if (resolvedMode === "auto") {
-    resolvedMode = process.platform === "win32" ? "unified" : "code-only";
+    resolvedMode = "unified";
   }
 
   const expectedVersion = pluginJson?.version ?? manifest?.plugin_version ?? null;
@@ -537,8 +533,8 @@ function main() {
     const mcpPath = path.join(pluginDir, "mcp_config.json");
     const mcp = readJsonNoBom(mcpPath, errors, "mcp_config.json");
     const servers = mcp?.mcpServers || {};
-    const expectedBin = path.join(pluginDir, "bin", process.platform === "win32" ? "agyrs.exe" : "agyrs");
-    const serverName = process.platform === "win32" ? "agyrs" : "code";
+    const expectedBin = path.join(pluginDir, "bin", "agyrs.exe");
+    const serverName = "agyrs";
     const registration = servers[serverName];
     if (typeof registration?.command !== "string" ||
         normalizeComparePath(registration.command) !== normalizeComparePath(expectedBin) || !fs.existsSync(expectedBin)) {
@@ -546,7 +542,7 @@ function main() {
     } else {
       verifyToolRegistration(expectedBin, registration, errors, serverName);
     }
-    if ("shell" in servers || (process.platform === "win32" && "code" in servers)) {
+    if ("shell" in servers || "code" in servers) {
       errors.push("mcp_config.json still contains a legacy Windows code or shell registration");
     }
     if (fs.existsSync(path.join(pluginDir, "bin", "agyrs-shell.exe"))) {
@@ -628,9 +624,8 @@ function main() {
         }
       }
 
-      // If local target/release binaries exist, detect unsynced rebuilds immediately.
-      const releaseName = process.platform === "win32" ? "agyrs.exe" : "agyrs-code";
-      const releaseBin = path.join(REPO_ROOT, "target", "release", releaseName);
+      // If local target/release binary exists, detect unsynced rebuilds immediately.
+      const releaseBin = path.join(REPO_ROOT, "target", "release", "agyrs.exe");
       if (fs.existsSync(releaseBin) && liveBinaries.agyrs?.sha256 &&
           sha256RawFile(releaseBin) !== liveBinaries.agyrs.sha256) {
         (opts.strictSource ? errors : warnings).push(

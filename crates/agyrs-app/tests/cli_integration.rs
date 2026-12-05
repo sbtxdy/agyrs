@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_agyrs-code");
+const BIN: &str = env!("CARGO_BIN_EXE_agyrs");
 
 struct TempDirGuard {
     path: PathBuf,
@@ -142,7 +142,11 @@ fn help_version_and_unknown_subcommand_exit_codes() {
 
     let unknown = run_bin(&["does-not-exist"], None, None);
     assert_eq!(unknown.status.code(), Some(2));
-    assert!(stderr_str(&unknown).contains("unknown subcommand"));
+    assert!(
+        stderr_str(&unknown)
+            .to_ascii_lowercase()
+            .contains("unknown subcommand")
+    );
 }
 
 #[test]
@@ -462,7 +466,7 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
             .as_array()
             .expect("tools")
             .len(),
-        agyrs_mcp::tools::TOOL_SPECS.len()
+        agyrs_mcp::tools::TOOL_SPECS.len() + agyrs_shell::shared::tools::TOOL_NAMES.len()
     );
 
     // Explicit `mcp --tools quick_outline,diff_impact` registers only those 2 tools.
@@ -1064,10 +1068,7 @@ fn cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries() {
         stderr_str(&verify_blocked)
     );
     assert!(!ws.join("new.txt").exists());
-    #[cfg(windows)]
     let alias = std::os::windows::fs::symlink_dir(ws.join("../deny"), ws.join("../lib/link"));
-    #[cfg(unix)]
-    let alias = std::os::unix::fs::symlink(ws.join("../deny"), ws.join("../lib/link"));
     if require_or_skip_symlink(
         alias,
         "cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries",
@@ -1293,7 +1294,7 @@ fn schema_subcommand_end_to_end() {
     );
     let parsed_all: Value = serde_json::from_str(trimmed_all).expect("valid schema json");
     let tools = parsed_all["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 14);
     assert_eq!(tools[0]["name"], "batch_search");
     assert_eq!(tools[0]["cli_subcommand"], "search");
 
@@ -1333,15 +1334,14 @@ fn schema_subcommand_end_to_end() {
     let unk_err = stderr_str(&unk);
     for token in [
         "batch_search",
-        "search",
         "apply_edits",
-        "apply",
         "quick_outline",
-        "outline",
         "diff_impact",
-        "diff-impact",
         "dep_graph",
-        "dep-graph",
+        "read_slices",
+        "checkpoint",
+        "exec",
+        "job_kill",
     ] {
         assert!(
             unk_err.contains(token),
@@ -1352,7 +1352,10 @@ fn schema_subcommand_end_to_end() {
     let extra = run_bin(&["schema", "search", "outline"], None, None);
     assert_eq!(extra.status.code(), Some(2));
     assert!(
-        stderr_str(&extra).contains("unexpected extra argument"),
+        stderr_str(&extra)
+            .to_ascii_lowercase()
+            .contains("unexpected")
+            && stderr_str(&extra).contains("outline"),
         "{}",
         stderr_str(&extra)
     );
@@ -1383,7 +1386,11 @@ fn mcp_resources_protocol_end_to_end() {
         "\n",
     );
 
-    let out = run_bin(&["mcp"], Some(ws.path()), Some(wire.as_bytes()));
+    let out = run_bin(
+        &["mcp", "--profile", "code"],
+        Some(ws.path()),
+        Some(wire.as_bytes()),
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
     let replies: Vec<Value> = stdout_str(&out)
         .lines()
@@ -1450,10 +1457,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     let grant = TempDirGuard::new("ipc-writable-root");
     let alias_dir = TempDirGuard::new("ipc-grant-alias");
     let alias = alias_dir.path().join("sibling");
-    #[cfg(windows)]
     let link_dir = std::os::windows::fs::symlink_dir;
-    #[cfg(unix)]
-    let link_dir = std::os::unix::fs::symlink;
     let grant_name = if link_dir(grant.path(), &alias).is_ok() {
         alias.as_path()
     } else {
@@ -1564,10 +1568,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
         external_file.to_str().expect("UTF-8 file"),
     ];
     if grant_name == alias {
-        #[cfg(windows)]
         std::fs::remove_dir(&alias).expect("remove directory symlink");
-        #[cfg(unix)]
-        std::fs::remove_file(&alias).expect("remove directory symlink");
         link_dir(alias_dir.path(), &alias).expect("retarget grant alias");
         let denied = scoped(
             &[
@@ -1584,10 +1585,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
             "changed alias must not select a tracked file"
         );
         assert!(grant.path().join("child/file.txt").exists());
-        #[cfg(windows)]
         std::fs::remove_dir(&alias).expect("remove redirected symlink");
-        #[cfg(unix)]
-        std::fs::remove_file(&alias).expect("remove redirected symlink");
         link_dir(grant.path(), &alias).expect("restore original alias");
     }
     let rolled = scoped(
@@ -2030,7 +2028,6 @@ fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
     std::fs::create_dir_all(&ext).expect("mkdir ext");
 
     let junc = root_b.join("junc_sub");
-    #[cfg(windows)]
     {
         let out = Command::new("cmd")
             .args(["/c", "mklink", "/J"])
@@ -2045,8 +2042,6 @@ fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
             stderr_str(&out)
         );
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&ext, &junc).expect("create symlink subdir");
 
     std::fs::write(
         root_a.join("src/only_a.rs"),
@@ -2314,10 +2309,7 @@ fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
     drop(host_stdin);
     let host_out = host.wait_with_output().expect("wait host exit");
     assert!(host_out.status.success(), "{}", stderr_str(&host_out));
-    #[cfg(windows)]
     let _ = std::fs::remove_dir(&junc);
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&junc);
 }
 
 #[test]

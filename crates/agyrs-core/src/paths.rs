@@ -45,26 +45,24 @@ pub fn find_git_root(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Computes a root-relative POSIX path if `target` lies inside `root`.
-/// Handles Windows/macOS drive-letter and case-insensitive prefix differences on UTF-8 boundaries.
+/// Handles Windows drive-letter and case-insensitive prefix differences on UTF-8 boundaries.
 pub fn rel_posix_under(root: &Path, target: &Path) -> Option<String> {
     if let Ok(rel) = target.strip_prefix(root) {
         let posix = to_posix_path(&rel.to_string_lossy());
         return Some(posix.trim_start_matches('/').to_string());
     }
-    if cfg!(any(windows, target_os = "macos")) {
-        let root_norm = to_posix_path(&root.to_string_lossy());
-        let target_norm = to_posix_path(&target.to_string_lossy());
-        let root_trimmed = root_norm.trim_end_matches('/');
-        let target_trimmed = target_norm.trim_end_matches('/');
-        if target_trimmed.eq_ignore_ascii_case(root_trimmed) {
-            return Some(String::new());
-        }
-        if target_trimmed.len() > root_trimmed.len()
-            && target_trimmed.as_bytes()[root_trimmed.len()] == b'/'
-            && target_trimmed[..root_trimmed.len()].eq_ignore_ascii_case(root_trimmed)
-        {
-            return Some(target_trimmed[root_trimmed.len() + 1..].to_string());
-        }
+    let root_norm = to_posix_path(&root.to_string_lossy());
+    let target_norm = to_posix_path(&target.to_string_lossy());
+    let root_trimmed = root_norm.trim_end_matches('/');
+    let target_trimmed = target_norm.trim_end_matches('/');
+    if target_trimmed.eq_ignore_ascii_case(root_trimmed) {
+        return Some(String::new());
+    }
+    if target_trimmed.len() > root_trimmed.len()
+        && target_trimmed.as_bytes()[root_trimmed.len()] == b'/'
+        && target_trimmed[..root_trimmed.len()].eq_ignore_ascii_case(root_trimmed)
+    {
+        return Some(target_trimmed[root_trimmed.len() + 1..].to_string());
     }
     None
 }
@@ -180,41 +178,29 @@ pub fn extract_common_base_dir<'a>(paths: &[&'a str]) -> Option<(String, Vec<&'a
 }
 
 pub fn get_home_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        if let Ok(v) = std::env::var("USERPROFILE") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
+    if let Ok(v) = std::env::var("USERPROFILE") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
         }
-        if let (Ok(d), Ok(p)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
-            let combined = format!("{}{}", d.trim(), p.trim());
-            if !combined.is_empty() {
-                return Some(PathBuf::from(combined));
-            }
-        }
-        std::env::var("HOME")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    } else {
-        std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
     }
+    if let (Ok(d), Ok(p)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+        let combined = format!("{}{}", d.trim(), p.trim());
+        if !combined.is_empty() {
+            return Some(PathBuf::from(combined));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
-/// On Windows, converts Git Bash / MSYS2 drive paths such as `/d/repo/src` or `/c`
+/// Converts Git Bash / MSYS2 drive paths such as `/d/repo/src` or `/c`
 /// into standard Windows drive paths (`D:\repo\src`, `C:\`).
 /// Leaves non-MSYS paths (e.g. `/foo/bar`, `//server/share`, `C:\foo`) untouched.
 pub fn normalize_msys_path(p: &str) -> Cow<'_, str> {
-    if !cfg!(windows) {
-        return Cow::Borrowed(p);
-    }
     let b = p.as_bytes();
     if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
     {
@@ -229,26 +215,19 @@ pub fn normalize_msys_path(p: &str) -> Cow<'_, str> {
 }
 
 pub fn is_full_abs_path(p: &str) -> bool {
-    if cfg!(windows) {
-        let norm = normalize_msys_path(p);
-        let b = norm.as_bytes();
-        let drive = b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && (b[2] == b'\\' || b[2] == b'/');
-        let unc = b.len() >= 3
-            && ((b[0] == b'\\' && b[1] == b'\\' && b[2] != b'\\')
-                || (b[0] == b'/' && b[1] == b'/' && b[2] != b'/'));
-        drive || unc
-    } else {
-        p.starts_with('/')
-    }
+    let norm = normalize_msys_path(p);
+    let b = norm.as_bytes();
+    let drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    let unc = b.len() >= 3
+        && ((b[0] == b'\\' && b[1] == b'\\' && b[2] != b'\\')
+            || (b[0] == b'/' && b[1] == b'/' && b[2] != b'/'));
+    drive || unc
 }
 
 pub fn is_windows_drive_relative_path(p: &str) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let norm = normalize_msys_path(p);
     if (norm.starts_with('/') || norm.starts_with('\\')) && !is_full_abs_path(&norm) {
         return true;
@@ -261,9 +240,6 @@ pub fn is_windows_drive_relative_path(p: &str) -> bool {
 }
 
 pub fn is_windows_unc_path(path: &str) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let bytes = path.as_bytes();
     if bytes.len() < 3 {
         return false;
@@ -287,9 +263,6 @@ pub fn is_windows_unc_path(path: &str) -> bool {
 }
 
 pub fn is_windows_reserved_device_path(file_path: &str) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     for raw_seg in file_path.split(['\\', '/']) {
         if raw_seg.is_empty() {
             continue;
@@ -422,9 +395,6 @@ pub fn validate_existing_dir(dir: &Path, label: &str) -> Result<PathBuf, String>
 
 /// Strips Windows `\\?\` verbatim prefix from `canonicalize` results for clean comparisons/display.
 pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    if !cfg!(windows) {
-        return path;
-    }
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));
@@ -466,18 +436,14 @@ pub fn is_same_dir(a: &Path, b: &Path) -> bool {
     let sb = to_posix_path(&canonicalize_best_effort(b).to_string_lossy());
     let sa = sa.trim_end_matches('/');
     let sb = sb.trim_end_matches('/');
-    if cfg!(any(windows, target_os = "macos")) {
-        sa.eq_ignore_ascii_case(sb)
-    } else {
-        sa == sb
-    }
+    sa.eq_ignore_ascii_case(sb)
 }
 
 /// Parses an RFC 8089 `file://` URI into a local or UNC filesystem path.
 ///
 /// Handles Windows drive letters (`file:///D:/repo`, `file://localhost/D:/repo`, `file:///D:` -> `D:\`),
-/// UNC hosts (`file://server/share/dir`), Unix paths on non-Windows, and UTF-8 `%XX` decoding while
-/// stripping `#fragment`/`?query` and rejecting invalid percent sequences, NUL bytes, or encoded path separators.
+/// UNC hosts (`file://server/share/dir`), and UTF-8 `%XX` decoding while stripping
+/// `#fragment`/`?query` and rejecting invalid percent sequences, NUL bytes, or encoded path separators.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let prefix = uri.get(..7)?;
     if !prefix.eq_ignore_ascii_case("file://") {
@@ -494,40 +460,34 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let decoded_path = percent_decode(raw_path)?;
     let is_local_host = host.is_empty() || host.eq_ignore_ascii_case("localhost");
 
-    if cfg!(windows) {
-        if is_local_host {
-            let stripped = decoded_path.strip_prefix('/')?;
-            let bytes = stripped.as_bytes();
-            let is_windows_drive = bytes.len() >= 2
-                && bytes[0].is_ascii_alphabetic()
-                && bytes[1] == b':'
-                && matches!(bytes.get(2), None | Some(b'/'));
-            if is_windows_drive {
-                let mut win = stripped.replace('/', "\\");
-                if win.len() == 2 {
-                    win.push('\\');
-                }
-                return Some(PathBuf::from(win));
+    if is_local_host {
+        let stripped = decoded_path.strip_prefix('/')?;
+        let bytes = stripped.as_bytes();
+        let is_windows_drive = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes.get(2), None | Some(b'/'));
+        if is_windows_drive {
+            let mut win = stripped.replace('/', "\\");
+            if win.len() == 2 {
+                win.push('\\');
             }
-            return None;
+            return Some(PathBuf::from(win));
         }
-        let decoded_host = percent_decode(host)?;
-        if decoded_host.is_empty() || decoded_host.contains('\\') {
-            return None;
-        }
-        let share_tail = decoded_path.strip_prefix('/')?;
-        if share_tail.is_empty() {
-            return None;
-        }
-        Some(PathBuf::from(format!(
-            r"\\{decoded_host}\{}",
-            share_tail.replace('/', "\\")
-        )))
-    } else if is_local_host && decoded_path.starts_with('/') {
-        Some(PathBuf::from(decoded_path))
-    } else {
-        None
+        return None;
     }
+    let decoded_host = percent_decode(host)?;
+    if decoded_host.is_empty() || decoded_host.contains('\\') {
+        return None;
+    }
+    let share_tail = decoded_path.strip_prefix('/')?;
+    if share_tail.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(format!(
+        r"\\{decoded_host}\{}",
+        share_tail.replace('/', "\\")
+    )))
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -606,9 +566,6 @@ fn is_windows_system_dir_with(
     system_root_env: Option<&str>,
     windir_env: Option<&str>,
 ) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let canon = canonicalize_best_effort(dir);
     windows_system_dirs_from(system_root_env, windir_env)
         .iter()
@@ -618,9 +575,6 @@ fn is_windows_system_dir_with(
 /// Returns true on Windows when `dir` resolves to `%SystemRoot%` (e.g. `C:\Windows`) or
 /// `%SystemRoot%\System32` (e.g. `C:\Windows\System32`).
 pub fn is_windows_system_dir(dir: &Path) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let system_root = std::env::var("SystemRoot").ok();
     let windir = std::env::var("WINDIR").ok();
     is_windows_system_dir_with(dir, system_root.as_deref(), windir.as_deref())
@@ -721,12 +675,7 @@ fn find_common_ancestor_dir(dirs: &[PathBuf]) -> Option<PathBuf> {
         while k < common.len() && k < comps.len() {
             let a = common[k].as_os_str().to_string_lossy();
             let b = comps[k].as_os_str().to_string_lossy();
-            let eq = if cfg!(any(windows, target_os = "macos")) {
-                a.eq_ignore_ascii_case(&b)
-            } else {
-                a == b
-            };
-            if !eq {
+            if !a.eq_ignore_ascii_case(&b) {
                 break;
             }
             k += 1;

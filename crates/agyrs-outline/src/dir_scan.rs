@@ -67,15 +67,7 @@ struct DirWalkOutcome {
 
 #[inline]
 pub(crate) fn dedup_key_from_canonical(canon: &Path) -> String {
-    let raw = canon.to_string_lossy();
-    #[cfg(windows)]
-    {
-        raw.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        raw.into_owned()
-    }
+    canon.to_string_lossy().to_ascii_lowercase()
 }
 
 fn canon_dedup_key(path: &Path) -> (PathBuf, String) {

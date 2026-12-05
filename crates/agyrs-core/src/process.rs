@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Human-readable description for well-known fatal POSIX / Windows crash exit codes.
@@ -29,14 +28,7 @@ pub fn describe_fatal_exit_code(exit_code: Option<i32>) -> Option<&'static str> 
 }
 
 fn configure_command_platform(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 /// Bounded head + circular ring-tail byte buffer so large build/test logs keep both
@@ -231,23 +223,6 @@ async fn kill_process_tree(pid: Option<u32>) {
         if let Ok(mut tk_child) = tk.spawn() {
             let _ = tokio::time::timeout(Duration::from_millis(2000), tk_child.wait()).await;
         }
-    }
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        let mut kill_cmd = Command::new("kill");
-        kill_cmd
-            .args(["-9", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if let Ok(mut k_child) = kill_cmd.spawn() {
-            let _ = tokio::time::timeout(Duration::from_millis(500), k_child.wait()).await;
-        }
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = pid;
     }
 }
 
@@ -739,11 +714,6 @@ fn run_windows_reg_query(key: &str) -> Option<Vec<u8>> {
         }
         Some(output.stdout)
     }
-    #[cfg(not(windows))]
-    {
-        let _ = key;
-        None
-    }
 }
 
 fn current_env_case_insensitive_map() -> HashMap<String, String> {
@@ -757,9 +727,6 @@ fn current_env_case_insensitive_map() -> HashMap<String, String> {
 }
 
 fn query_windows_registry_path_dirs_uncached() -> Vec<PathBuf> {
-    if !cfg!(windows) {
-        return Vec::new();
-    }
     let env_map = current_env_case_insensitive_map();
     let lookup = |name: &str| env_map.get(&name.to_ascii_lowercase()).cloned();
     let system_dirs = run_windows_reg_query(WINDOWS_SYSTEM_ENV_REG_KEY)

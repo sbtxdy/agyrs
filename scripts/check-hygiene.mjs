@@ -1020,31 +1020,8 @@ function checkStaleExemptions() {
   }
 }
 
-function checkCrossPlatformScripts() {
+function checkWindowsScripts() {
   const scriptsDir = path.join(ROOT, "scripts");
-  const shFiles = walkFiles(scriptsDir, (_, name) => name.endsWith(".sh") || name.endsWith(".bash"));
-  const bash32NonAsciiVarRe = /\$[A-Za-z_][A-Za-z_0-9]*(?![A-Za-z_0-9{])[^\x00-\x7F]/g;
-
-  for (const file of shFiles) {
-    const rel = toPosix(file);
-    const lines = splitFileLines(readUtf8(file));
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      if (/^\s*#/.test(line)) continue;
-      // Strip trailing comments preceded by whitespace so `${#arr}` and `"#..."` stay intact.
-      const codeOnly = line.replace(/\s+#.*$/, "");
-      bash32NonAsciiVarRe.lastIndex = 0;
-      const m = bash32NonAsciiVarRe.exec(codeOnly);
-      if (m) {
-        addError(
-          "BASH32_CJK_VAR",
-          `${rel}:${i + 1} (${m[0]})`,
-          "Wrap shell variables before non-ASCII characters in braces (e.g. `${VAR}中文`) to avoid macOS bash 3.2 parsing the non-ASCII bytes as part of the variable name."
-        );
-      }
-    }
-  }
-
   const ps1Files = walkFiles(scriptsDir, (_, name) => name.endsWith(".ps1"));
   for (const file of ps1Files) {
     const rel = toPosix(file);
@@ -1291,12 +1268,11 @@ function checkReachableExitsAndProvenance(ssot) {
     }
   }
 
-  // 5c. Rule templates (AGENTS.windows.md, AGENTS.windows-code.md, AGENTS.unix.md) must list
+  // 5c. Rule templates (AGENTS.windows.md, AGENTS.windows-code.md) must list
   //     every code/shell tool from Rust SSOT with exact eager/lazy partitioning and CLI diag routes.
   const syncPs1Path = path.join(ROOT, "scripts", "sync-plugin.ps1");
   const winRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.windows.md");
   const winCodeRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.windows-code.md");
-  const unixRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.unix.md");
 
   const expectedUnifiedTools = [...ssot.codeTools, ...ssot.shellTools];
   const expectedUnifiedEager = [...ssot.codeEager, ...ssot.shellEager];
@@ -1352,7 +1328,7 @@ function checkReachableExitsAndProvenance(ssot) {
     }
   }
 
-  for (const codeRulePath of [winCodeRulePath, unixRulePath]) {
+  for (const codeRulePath of [winCodeRulePath]) {
     if (!fs.existsSync(codeRulePath)) continue;
     const rel = toPosix(codeRulePath);
     const introLine =
@@ -1427,41 +1403,6 @@ function checkReachableExitsAndProvenance(ssot) {
       tplEager,
       expectedUnifiedEager,
       "Align plugin/mcp_config.template.json tools.*.eager with crates/agyrs-app/src/registry.rs."
-    );
-  }
-
-  const unixTplPath = path.join(ROOT, "plugin", "mcp_config.unix.template.json");
-  if (fs.existsSync(unixTplPath)) {
-    const tpl = JSON.parse(readUtf8(unixTplPath));
-    const codeSrv = tpl?.mcpServers?.code ?? {};
-    const env = codeSrv.env ?? {};
-    if (ssot.defaultInlineMaxBytes !== null && env.AGYRS_MAX_INLINE_BYTES !== String(ssot.defaultInlineMaxBytes)) {
-      addError(
-        "TEMPLATE_LIMIT_DRIFT",
-        `plugin/mcp_config.unix.template.json AGYRS_MAX_INLINE_BYTES=${JSON.stringify(env.AGYRS_MAX_INLINE_BYTES)} (SSOT ${ssot.defaultInlineMaxBytes})`,
-        `Set AGYRS_MAX_INLINE_BYTES to "${ssot.defaultInlineMaxBytes}" in plugin/mcp_config.unix.template.json.`
-      );
-    }
-    const tplTools = Object.keys(codeSrv.tools ?? {});
-    const codeSet = new Set(ssot.codeTools);
-    for (const name of tplTools) {
-      if (!codeSet.has(name)) {
-        addError(
-          "TEMPLATE_UNKNOWN_TOOL",
-          `plugin/mcp_config.unix.template.json lists unknown tool \`${name}\` in tools`,
-          "Keep plugin/mcp_config.unix.template.json tools keys within Rust TOOL_SPECS."
-        );
-      }
-    }
-    const tplEager = Object.entries(codeSrv.tools ?? {})
-      .filter(([, cfg]) => cfg?.eager === true)
-      .map(([name]) => name);
-    assertExactStringSet(
-      "TEMPLATE_EAGER_DRIFT",
-      "plugin/mcp_config.unix.template.json eager tools disagree with Rust SSOT",
-      tplEager,
-      ssot.codeEager,
-      "Align plugin/mcp_config.unix.template.json tools.*.eager with crates/agyrs-app/src/registry.rs."
     );
   }
 
@@ -1560,50 +1501,6 @@ function checkReachableExitsAndProvenance(ssot) {
             `Update ${label} in scripts/sync-plugin.ps1 to ${expectedPreview}.`
           );
         }
-      }
-    }
-  }
-
-  const installShPath = path.join(ROOT, "scripts", "install-plugin.sh");
-  if (fs.existsSync(installShPath)) {
-    const shRaw = readUtf8(installShPath);
-    const v31ToolsMatch = shRaw.match(/render_legacy_mcp_v31\(\)[\s\S]*?"--tools",\s*\n\s*"([^"]+)"/);
-    if (!v31ToolsMatch) {
-      addError(
-        "INSTALL_SH_PARSE",
-        "scripts/install-plugin.sh missing render_legacy_mcp_v31 --tools literal",
-        "Keep render_legacy_mcp_v31 code tool list in scripts/install-plugin.sh or update scripts/check-hygiene.mjs."
-      );
-    } else {
-      const shCodeTools = v31ToolsMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
-      assertExactStringSet(
-        "INSTALL_SH_TOOL_DRIFT",
-        "scripts/install-plugin.sh render_legacy_mcp_v31 code tools disagree with Rust SSOT",
-        shCodeTools,
-        ssot.codeTools,
-        "Align code tool list in scripts/install-plugin.sh with crates/agyrs-mcp/src/tools.rs TOOL_SPECS."
-      );
-    }
-    if (ssot.defaultInlineMaxBytes !== null) {
-      const expectedInline = String(ssot.defaultInlineMaxBytes);
-      const hintMatch = shRaw.match(/missing_mcp\+\=\("AGYRS_MAX_INLINE_BYTES=(\d+)"\)/);
-      if (!hintMatch || hintMatch[1] !== expectedInline) {
-        addError(
-          "INSTALL_SH_LIMIT_DRIFT",
-          `scripts/install-plugin.sh AGYRS_MAX_INLINE_BYTES hint=${hintMatch?.[1] ?? "missing"} (SSOT ${expectedInline})`,
-          `Update AGYRS_MAX_INLINE_BYTES=${expectedInline} in scripts/install-plugin.sh.`
-        );
-      }
-      const legacyLoopMatches = [...shRaw.matchAll(/for\s+b\s+in\s+([^;]+);/g)];
-      if (
-        legacyLoopMatches.length === 0 ||
-        legacyLoopMatches.some((m) => !m[1].trim().split(/\s+/).includes(expectedInline))
-      ) {
-        addError(
-          "INSTALL_SH_LIMIT_DRIFT",
-          `scripts/install-plugin.sh matches_legacy_mcp_default inline-byte loops omit SSOT ${expectedInline}`,
-          `Include ${expectedInline} in matches_legacy_mcp_default byte loops in scripts/install-plugin.sh.`
-        );
       }
     }
   }
@@ -1949,7 +1846,7 @@ const rustSsot = loadRustSsot();
 checkDocsAndManifests(members);
 checkMarkdownLinksAndSpecs();
 checkCratesAndRustHygiene(members);
-checkCrossPlatformScripts();
+checkWindowsScripts();
 checkUtf8NoBomAndLf();
 checkReachableExitsAndProvenance(rustSsot);
 checkDocDriftAndOrphans(rustSsot);

@@ -632,16 +632,9 @@ mod tests {
         let specs: Vec<&str> = specs_owned.iter().map(String::as_str).collect();
 
         // Child holds stdin open without reading while sleeping much longer than the timeout.
-        #[cfg(windows)]
         let mut stalled_cmd = {
             let mut c = tokio::process::Command::new("cmd.exe");
             c.args(["/d", "/c", "ping -n 11 127.0.0.1 >NUL"]);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut stalled_cmd = {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-c", "sleep 10"]);
             c
         };
         stalled_cmd.kill_on_drop(true);

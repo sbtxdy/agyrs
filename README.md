@@ -42,7 +42,7 @@ pwsh -File scripts/sync-plugin.ps1
 
 The installer verifies versions, performs a lock-safe hot-swap of `agyrs.exe`, renders `mcp_config.json` / `hooks.json`, and syncs rules & skills into `~/.gemini/config/plugins/agyrs/`.
 
-### Option 2: Build from Source (Windows / macOS / Linux)
+### Option 2: Build from Source (Windows)
 
 Requires **Rust 1.96+** (Edition 2024) and a C compiler (for bundled Tree-sitter grammars):
 
@@ -56,11 +56,6 @@ cd agyrs
 pwsh -File scripts/sync-plugin.ps1
 ```
 
-```bash
-# macOS / Linux (portable code engine agyrs-code)
-bash scripts/install-plugin.sh
-```
-
 > [!TIP]
 > **Activating in Antigravity**: Open **Customizations → Installed**, confirm `agyrs` is enabled, and start a **new session** to activate the `SessionStart` snapshot hook and MCP tools.
 
@@ -69,7 +64,7 @@ bash scripts/install-plugin.sh
 
 #### Minimal Generic MCP Configuration (Windows Unified Binary)
 
-Full templates and default budget env vars live in [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json) (Unix: [`plugin/mcp_config.unix.template.json`](plugin/mcp_config.unix.template.json)):
+Full templates and default budget env vars live in [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json):
 
 ```json
 {
@@ -220,8 +215,7 @@ Full architecture guards, workflow boundaries, and non-goals live in [`AGENTS.md
 
 ```bash
 # Full L3 verification gate (use `l1 <crate>` / `l2 <crate>` for fast crate-scoped checks)
-pwsh -File scripts/check.ps1 l3 -WithE2e   # Windows
-bash scripts/check.sh l3 --e2e            # macOS / Linux
+pwsh -File scripts/check.ps1 l3 -WithE2e
 ```
 
 See [`SECURITY.md`](SECURITY.md) for trust boundaries & audit redaction, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution gates.

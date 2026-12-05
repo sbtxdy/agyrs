@@ -814,29 +814,12 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "plugin logo asset missing: plugin/{logo_rel}"
     );
 
-    // 2. plugin/mcp_config.unix.template.json stays aligned with TOOL_SPECS and inline byte budget.
-    let (mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.unix.template.json");
-    let mcp_tpl: Value = serde_json::from_str(&mcp_tpl_raw)
-        .expect("plugin/mcp_config.unix.template.json valid JSON");
-    let code_srv = &mcp_tpl["mcpServers"]["code"];
-    assert_eq!(code_srv["command"].as_str(), Some("__AGYRS_BIN__"));
-
-    let args = code_srv["args"]
-        .as_array()
-        .expect("mcp_config.unix.template.json args array");
-    assert!(
-        !args.iter().any(|v| v.as_str() == Some("--tools")),
-        "plugin/mcp_config.unix.template.json should rely on binary defaults instead of pinning a static --tools list"
-    );
-    assert!(
-        args.iter().any(|v| v.as_str() == Some("--ipc")),
-        "plugin/mcp_config.unix.template.json must enable --ipc by default"
-    );
-
+    // 2. plugin/mcp_config.template.json stays aligned with TOOL_SPECS and inline byte budget.
     let (win_mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.template.json");
     let win_mcp_tpl: Value =
         serde_json::from_str(&win_mcp_tpl_raw).expect("plugin/mcp_config.template.json valid JSON");
     let win_srv = &win_mcp_tpl["mcpServers"]["agyrs"];
+    assert_eq!(win_srv["command"].as_str(), Some("__AGYRS_BIN__"));
     let win_args = win_srv["args"]
         .as_array()
         .expect("mcp_config.template.json args array");
@@ -869,25 +852,25 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     }
 
     let spec_names: BTreeSet<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
-    let eager_tools: BTreeSet<&str> = code_srv["tools"]
+    let code_eager_tools: BTreeSet<&str> = win_srv["tools"]
         .as_object()
-        .expect("mcp_config.unix.template.json tools map")
+        .expect("mcp_config.template.json tools map")
         .iter()
         .filter_map(|(name, cfg)| {
-            assert!(
-                spec_names.contains(name.as_str()),
-                "unknown tool '{name}' in plugin/mcp_config.unix.template.json"
-            );
-            cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str())
+            if spec_names.contains(name.as_str()) {
+                cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str())
+            } else {
+                None
+            }
         })
         .collect();
     let expected_eager: BTreeSet<&str> = ["apply_edits", "batch_search"].into_iter().collect();
     assert_eq!(
-        eager_tools, expected_eager,
-        "plugin/mcp_config.unix.template.json eager tool set drifted"
+        code_eager_tools, expected_eager,
+        "plugin/mcp_config.template.json eager code tool set drifted"
     );
 
-    let max_inline_env = code_srv["env"]["AGYRS_MAX_INLINE_BYTES"]
+    let max_inline_env = win_srv["env"]["AGYRS_MAX_INLINE_BYTES"]
         .as_str()
         .expect("AGYRS_MAX_INLINE_BYTES env string")
         .parse::<usize>()
@@ -909,10 +892,9 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "plugin/hooks.template.json SessionStart timeout must be >= 1"
     );
 
-    // 4. Root AGENTS.md, plugin/rules/AGENTS.{unix,windows,windows-code}.md, and all skills/*/SKILL.md stay under 24,000 B.
+    // 4. Root AGENTS.md, plugin/rules/AGENTS.{windows,windows-code}.md, and all skills/*/SKILL.md stay under 24,000 B.
     for rel in [
         "AGENTS.md",
-        "plugin/rules/AGENTS.unix.md",
         "plugin/rules/AGENTS.windows.md",
         "plugin/rules/AGENTS.windows-code.md",
     ] {

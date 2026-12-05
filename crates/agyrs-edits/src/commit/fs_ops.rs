@@ -40,33 +40,13 @@ pub fn register_platform_fs_backend<B: PlatformFsBackend>(backend: B) {
     let _ = PLATFORM_FS.set(Box::new(backend));
 }
 
-/// Queries cross-platform volume-scoped file identity and hardlink count.
-///
-/// Uses the registered `PlatformFsBackend` when available (Windows `GetFileInformationByHandle`),
-/// falling back to POSIX `MetadataExt` on Unix.
+/// Queries volume-scoped file identity and hardlink count via the registered Windows `PlatformFsBackend`.
 pub fn query_file_identity(path: &Path, follow_symlinks: bool) -> io::Result<Option<FileIdentity>> {
     if let Some(backend) = PLATFORM_FS.get() {
         return backend.file_identity(path, follow_symlinks).map(Some);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = if follow_symlinks {
-            fs::metadata(path)?
-        } else {
-            fs::symlink_metadata(path)?
-        };
-        Ok(Some(FileIdentity {
-            device_id: meta.dev(),
-            file_id: meta.ino(),
-            n_links: u32::try_from(meta.nlink()).unwrap_or(u32::MAX),
-        }))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, follow_symlinks);
-        Ok(None)
-    }
+    let _ = (path, follow_symlinks);
+    Ok(None)
 }
 
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
@@ -552,33 +532,20 @@ pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn create_file_symlink(original: &Path, link: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(original, link)
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_file(original, link)
-    }
+    std::os::windows::fs::symlink_file(original, link)
 }
 
-#[cfg(windows)]
 fn clear_readonly_for_windows_remove(path: &Path, meta: &fs::Metadata) -> bool {
     let mut perms = meta.permissions();
     if perms.readonly() {
         #[expect(
             clippy::permissions_set_readonly_false,
-            reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY before unlink; never compiled on Unix"
+            reason = "Windows-only: clears FILE_ATTRIBUTE_READONLY before unlink"
         )]
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
         return true;
     }
-    false
-}
-
-#[cfg(not(windows))]
-fn clear_readonly_for_windows_remove(_path: &Path, _meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -590,8 +557,7 @@ pub(crate) fn remove_file_ignore_not_found(path: &Path) -> io::Result<()> {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => {
-                if cfg!(windows)
-                    && err.kind() == io::ErrorKind::PermissionDenied
+                if err.kind() == io::ErrorKind::PermissionDenied
                     && let Ok(meta) = fs::symlink_metadata(path)
                 {
                     if meta.is_dir() {
@@ -647,9 +613,6 @@ pub(crate) fn read_overwrite_original(
 }
 
 pub(crate) fn has_windows_parent_dir_case_change(src_abs: &Path, dst_abs: &Path) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let (Some(src_dir), Some(dst_dir)) = (src_abs.parent(), dst_abs.parent()) else {
         return false;
     };
@@ -671,37 +634,23 @@ pub(crate) fn has_windows_parent_dir_case_change(src_abs: &Path, dst_abs: &Path)
 
 #[cfg(test)]
 pub(crate) fn create_dir_alias(target: &Path, link: &Path) {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).expect("create symlink dir");
-    }
-    #[cfg(windows)]
-    {
-        let output = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .expect("spawn mklink /J");
-        assert!(
-            output.status.success(),
-            "mklink /J failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn mklink /J");
+    assert!(
+        output.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(test)]
 pub(crate) fn remove_dir_alias(link: &Path) {
-    #[cfg(unix)]
-    {
-        let _ = fs::remove_file(link);
-    }
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_dir(link);
-    }
+    let _ = fs::remove_dir(link);
 }
 
 pub(crate) fn resolve_and_validate_verify_cwd(

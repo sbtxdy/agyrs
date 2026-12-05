@@ -16,15 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
-#[cfg(windows)]
 const NULL_DEVICE: &str = "NUL";
-#[cfg(not(windows))]
-const NULL_DEVICE: &str = "/dev/null";
-
-#[cfg(windows)]
 const HARDENED_HOOKS_PATH_KV: &str = "core.hooksPath=NUL";
-#[cfg(not(windows))]
-const HARDENED_HOOKS_PATH_KV: &str = "core.hooksPath=/dev/null";
 
 const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_GIT_CONFIG_RAW_BYTES: usize = 4 * 1024 * 1024;

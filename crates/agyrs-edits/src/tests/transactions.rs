@@ -694,10 +694,7 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
     assert!(warm_bytes_with_five > 0);
 
     // Now verify FAILS with rollbackOnVerifyFail: true -> must roll back AND invalidate cache!
-    #[cfg(windows)]
     let fail_cmd = "echo verify-fail 1>&2 & exit /b 1";
-    #[cfg(not(windows))]
-    let fail_cmd = "echo verify-fail >&2; exit 1";
 
     let failed = run_apply_edits_with_services(
         json!({

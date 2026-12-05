@@ -128,7 +128,6 @@ impl EditServices {
         analyzer: Arc<dyn AstAnalyzer>,
         call: ToolCallOverrides,
     ) -> ToolOutput {
-        #[cfg(windows)]
         let services = {
             let mut services = self.clone();
             if let (Some(bound), Some(cancel)) = (&mut services.backend, call.cancel) {
@@ -136,8 +135,6 @@ impl EditServices {
             }
             services
         };
-        #[cfg(not(windows))]
-        let services = self;
         let writable_dirs =
             crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
         agyrs_edits::run_apply_edits_with_services(

@@ -326,15 +326,8 @@ fn plan_restore(s: &Session, c: &Change, disk: Disk) -> Result<PlannedWrite, Str
         plan.hunk_count = usize::from(matches!(c.before, Image::File { .. }));
     }
     match &c.before {
-        Image::File { mode, .. } => {
+        Image::File { .. } => {
             plan.new_bytes = bytes_for(s, &c.before)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                plan.restore_permissions = mode.map(fs::Permissions::from_mode);
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
         }
         Image::Link(link) => {
             plan.restore_link = Some(link.clone());

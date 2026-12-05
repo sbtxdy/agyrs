@@ -347,9 +347,6 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
     std::thread::sleep(Duration::from_millis(40));
 
     let link_path = ws.root.join("a_link_to_old.txt");
-    #[cfg(unix)]
-    let link_res = std::os::unix::fs::symlink(&old_target, &link_path);
-    #[cfg(windows)]
     let link_res = std::os::windows::fs::symlink_file(&old_target, &link_path);
 
     if !require_or_skip_symlink(link_res, "sort_by_mtime_follows_symlink_target_mtime") {
@@ -366,10 +363,6 @@ fn sort_by_mtime_follows_symlink_target_mtime() {
 
     // Broken symlink must not panic (falls back to symlink_metadata).
     let broken_path = ws.root.join("m_broken_link.txt");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(ws.root.join("missing.txt"), &broken_path)
-        .expect("create broken symlink");
-    #[cfg(windows)]
     std::os::windows::fs::symlink_file(ws.root.join("missing.txt"), &broken_path)
         .expect("create broken symlink");
 

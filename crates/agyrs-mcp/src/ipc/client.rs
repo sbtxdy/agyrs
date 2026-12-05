@@ -100,13 +100,6 @@ fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<Ip
         if !meta.file_type().is_file() || meta.len() > MAX_DISCOVERY_FILE_BYTES {
             continue;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if (meta.permissions().mode() & 0o077) != 0 {
-                continue;
-            }
-        }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -290,7 +283,6 @@ fn maybe_reclaim_stale_discovery(candidate: &IpcCandidate) {
     }
 }
 
-#[cfg(windows)]
 async fn connect_endpoint(
     endpoint: &str,
     deadline: Instant,
@@ -313,21 +305,6 @@ async fn connect_endpoint(
             }
             Err(err) => return Err(err.kind()),
         }
-    }
-}
-
-#[cfg(unix)]
-async fn connect_endpoint(
-    endpoint: &str,
-    deadline: Instant,
-) -> Result<tokio::net::UnixStream, ErrorKind> {
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return Err(ErrorKind::TimedOut);
-    };
-    match timeout(remaining, tokio::net::UnixStream::connect(endpoint)).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(err)) => Err(err.kind()),
-        Err(_) => Err(ErrorKind::TimedOut),
     }
 }
 

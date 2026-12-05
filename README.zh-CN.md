@@ -42,7 +42,7 @@ pwsh -File scripts/sync-plugin.ps1
 
 脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json` 并同步规则与技能至 `~/.gemini/config/plugins/agyrs/`。
 
-### 方式二：源码一键编译安装（Windows / macOS / Linux）
+### 方式二：源码一键编译安装（Windows）
 
 需 **Rust 1.96+**（Edition 2024）及 C 编译器（编译内置 Tree-sitter 语法）：
 
@@ -56,11 +56,6 @@ cd agyrs
 pwsh -File scripts/sync-plugin.ps1
 ```
 
-```bash
-# macOS / Linux（便携跨平台代码引擎 agyrs-code）
-bash scripts/install-plugin.sh
-```
-
 > [!TIP]
 > **Antigravity 启用提示**：安装完成后打开侧边栏 **Customizations → Installed** 确认 `agyrs` 已开启，开启一个**新会话**即可自动激活 `SessionStart` 快照钩子与 MCP 工具。
 
@@ -69,7 +64,7 @@ bash scripts/install-plugin.sh
 
 #### 标准 MCP 客户端最简配置（Windows 统一双引擎）
 
-完整模板与预算环境变量见 [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json)（Unix 见 [`plugin/mcp_config.unix.template.json`](plugin/mcp_config.unix.template.json)）：
+完整模板与预算环境变量见 [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json)：
 
 ```json
 {
@@ -220,8 +215,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 
 ```bash
 # L3 全量门禁校验（日常按 crate 迭代可用 `l1 <crate>` / `l2 <crate>`）
-pwsh -File scripts/check.ps1 l3 -WithE2e   # Windows
-bash scripts/check.sh l3 --e2e            # macOS / Linux
+pwsh -File scripts/check.ps1 l3 -WithE2e
 ```
 
 安全边界与凭据脱敏说明见 [`SECURITY.md`](SECURITY.md)，贡献门禁见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。

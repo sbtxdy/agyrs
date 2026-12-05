@@ -22,7 +22,7 @@
 ## 3. 插件同步与分发（`plugin` / `scripts`）
 
 - **锁安全热替换**：Windows 同步通过同目录改名旧 `.exe` 实现安全替换，绝不暴力强杀正在服务的宿主或其他会话进程；启用 `--hot-reload` 后，存在未完成前台调用或运行中 `job_start`/evicted 后代作业时延迟切换直到空闲再无损交接，不静默截断正在运行的子进程树。
-- **配置隔离与可移植渲染**：默认仅注册 `SessionStart` 钩子（`hook-post-tool` 可由用户按需在 `hooks.json` 手动启用）；不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`（未修改默认规则自动升级）；模板一律使用 `__AGYRS_BIN__` / `__AGYRS_BIN_CMD__` 占位符，渲染 JSON 必须 UTF-8 无 BOM，Unix 打包须保留二进制与 `scripts/install-plugin.sh` 可执行权限。
+- **配置隔离与可移植渲染**：默认仅注册 `SessionStart` 钩子（`hook-post-tool` 可由用户按需在 `hooks.json` 手动启用）；不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`（未修改默认规则自动升级）；模板一律使用 `__AGYRS_BIN__` / `__AGYRS_BIN_CMD__` 占位符，渲染 JSON 必须 UTF-8 无 BOM。
 
 ## 4. 热重启检查点边界与 OS 窄竞态取舍
 

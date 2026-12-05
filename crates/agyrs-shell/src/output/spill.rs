@@ -13,9 +13,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-#[cfg(not(windows))]
-use std::io::{Read, Seek, SeekFrom};
-#[cfg(windows)]
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 pub const SPILL_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -349,8 +346,6 @@ impl SpillSink {
             path,
             file: shared,
             len,
-            #[cfg(not(windows))]
-            pos: 0,
         })
     }
 
@@ -380,8 +375,6 @@ pub struct SpillReader {
     path: PathBuf,
     file: Arc<File>,
     len: u64,
-    #[cfg(not(windows))]
-    pos: u64,
 }
 
 impl SpillReader {
@@ -395,43 +388,17 @@ impl SpillReader {
             return Ok(0);
         }
         let want = (self.len - start).min(dst.len() as u64) as usize;
-        #[cfg(windows)]
-        {
-            let mut read_total = 0usize;
-            while read_total < want {
-                let off = start.saturating_add(read_total as u64);
-                match self.file.seek_read(&mut dst[read_total..want], off) {
-                    Ok(0) => break,
-                    Ok(n) => read_total += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(format_read_error(&self.path, &e)),
-                }
+        let mut read_total = 0usize;
+        while read_total < want {
+            let off = start.saturating_add(read_total as u64);
+            match self.file.seek_read(&mut dst[read_total..want], off) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format_read_error(&self.path, &e)),
             }
-            Ok(read_total)
         }
-        #[cfg(not(windows))]
-        {
-            let mut file = &*self.file;
-            if self.pos != start {
-                file.seek(SeekFrom::Start(start))
-                    .map_err(|e| format_read_error(&self.path, &e))?;
-                self.pos = start;
-            }
-            let mut read_total = 0usize;
-            while read_total < want {
-                match file.read(&mut dst[read_total..want]) {
-                    Ok(0) => break,
-                    Ok(n) => read_total += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        self.pos = u64::MAX;
-                        return Err(format_read_error(&self.path, &e));
-                    }
-                }
-            }
-            self.pos = start.saturating_add(read_total as u64);
-            Ok(read_total)
-        }
+        Ok(read_total)
     }
 
     pub fn read_at_into(

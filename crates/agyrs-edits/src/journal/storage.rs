@@ -42,24 +42,12 @@ fn format_byte_limit(bytes: usize) -> String {
 fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(recursive);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
     builder.create(path)?;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(io::Error::other(
             "checkpoint directory is not a real directory",
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::other("checkpoint directory must be private"));
-        }
     }
     Ok(())
 }
@@ -116,15 +104,10 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 impl Session {
     pub fn open(root: &Path) -> io::Result<Self> {
-        let base = if cfg!(windows) {
-            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-        } else {
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        }
-        .filter(|p| p.is_absolute())
-        .ok_or_else(|| io::Error::other("private runtime directory unavailable"))?;
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("private runtime directory unavailable"))?;
         let store = base.join("agyrs").join("tx");
         if crate::commit::fs_ops::inside_writable_workspace(
             &agyrs_core::paths::canonicalize_best_effort(&store),

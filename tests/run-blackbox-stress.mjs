@@ -3,7 +3,7 @@
  * Self-contained black-box regression & performance stress suite for `agyrs`.
  *
  * Zero external repo or npm dependencies — exercises the compiled release binary
- * (`target/release/agyrs.exe` or `target/release/agyrs-code`) end-to-end across:
+ * (`target/release/agyrs.exe`) end-to-end across:
  *   S1: MCP stdio framing (NDJSON + Content-Length + malformed recovery + 40-way concurrency)
  *   S2: `batch_search` 20-query parallel mix + AST def/ref & comment/string noise filtering
  *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + symbol source reads
@@ -34,12 +34,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUST_ROOT = path.resolve(__dirname, "..");
 
 function parseArgs(argv) {
-  let binPath = path.join(
-    RUST_ROOT,
-    "target",
-    "release",
-    process.platform === "win32" ? "agyrs.exe" : "agyrs-code",
-  );
+  let binPath = path.join(RUST_ROOT, "target", "release", "agyrs.exe");
   let jsonMode = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
