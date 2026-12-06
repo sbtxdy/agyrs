@@ -109,7 +109,7 @@ impl DelimiterTally {
     }
 }
 
-/// When an analyzer caps pre-existing syntax issues (e.g. at 20), fixing an earlier error
+/// When an analyzer caps pre-existing syntax issues (at ANALYZER_ISSUE_CAP, 512), fixing an earlier error
 /// can expose pre-existing errors beyond the old report's cutoff line. Suppress at most
 /// `max_suppress` unchanged post-cutoff issues unless the edit introduced unclosed structure.
 fn suppress_horizon_exposed_issues(

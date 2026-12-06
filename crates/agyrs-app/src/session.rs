@@ -19,8 +19,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 struct UnifiedSession {
     registry: Registry,
@@ -329,6 +330,29 @@ pub async fn serve(
     ipc: bool,
     worker_mode: bool,
 ) -> io::Result<()> {
+    serve_io(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        registry,
+        workspace,
+        ipc.then(IpcServerOptions::default),
+        worker_mode,
+    )
+    .await
+}
+
+async fn serve_io<R, W>(
+    reader: R,
+    writer: W,
+    registry: Registry,
+    workspace: Option<PathBuf>,
+    ipc_options: Option<IpcServerOptions>,
+    worker_mode: bool,
+) -> io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let (peer, driver) = create_peer();
     let session = Arc::new(UnifiedSession::new(
         peer.clone(),
@@ -336,11 +360,12 @@ pub async fn serve(
         workspace,
         worker_mode,
     ));
-    let listener = if ipc && session.has_code() {
-        let options = IpcServerOptions {
-            plugin_root: session.plugin_root.clone(),
-            ..Default::default()
-        };
+    let listener = if session.has_code()
+        && let Some(mut options) = ipc_options
+    {
+        if options.plugin_root.is_none() {
+            options.plugin_root = session.plugin_root.clone();
+        }
         match start_ipc_server_for_tools(
             Arc::clone(&session.code),
             session.shell.workspace().subscribe_roots(),
@@ -360,33 +385,36 @@ pub async fn serve(
     } else {
         None
     };
+    let shell_shutdown = if worker_mode {
+        CancellationToken::new()
+    } else {
+        peer.shutdown_token()
+    };
     let signal = peer.clone();
+    let signal_shell_shutdown = shell_shutdown.clone();
     let signal_task = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             signal.shutdown();
+            signal_shell_shutdown.cancel();
         }
     });
-    // Close running process trees as soon as the wire closes, while existing code calls unwind
-    // their verify/rollback transactions. Draining an unrelated search cannot delay cleanup.
+    // Close running process trees as soon as the wire closes (or after IPC drain completes in
+    // worker mode), while existing code calls unwind their verify/rollback transactions.
+    // Draining an unrelated search cannot delay cleanup.
     let shell = Arc::clone(&session.shell);
-    let shutdown = peer.shutdown_token();
+    let cleanup_shutdown = shell_shutdown.clone();
     let cleanup = tokio::spawn(async move {
-        shutdown.cancelled().await;
+        cleanup_shutdown.cancelled().await;
         shell.close().await;
     });
-    let result = driver
-        .run(
-            BufReader::new(tokio::io::stdin()),
-            tokio::io::stdout(),
-            session,
-        )
-        .await;
+    let result = driver.run(reader, writer, session).await;
     if worker_mode {
         // Under supervisor hot-reload, stop IPC discovery/accepts first and let any IPC calls
         // that slipped in during `Swapping` finish before cancelling shell verify processes.
         if let Some(handle) = listener {
             handle.drain_then_shutdown().await;
         }
+        shell_shutdown.cancel();
         peer.shutdown();
     } else {
         peer.shutdown();
@@ -412,7 +440,6 @@ mod tests {
     use crate::registry::Profile;
     use agyrs_shell::mcp::JSONRPC_RESOURCE_NOT_FOUND;
     use std::time::Instant;
-    use tokio_util::sync::CancellationToken;
 
     fn test_session_with_worker(
         profile: Profile,
@@ -680,5 +707,155 @@ mod tests {
         assert_eq!(drained["running_foreground"], 0);
 
         worker.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn worker_mode_stdin_eof_drains_in_flight_ipc_inline_verify_before_closing_shell() {
+        use agyrs_mcp::ipc::client::try_forward_tool_in_dir;
+        use agyrs_shell::env::detect_bash;
+        use serde_json::Map;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-session-worker-eof-ipc-drain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ipc_dir = base.join("ipc");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(&ipc_dir).expect("mkdir ipc");
+        let _guard = TempDirGuard(base.clone());
+
+        let target_file = ws.join("target.txt");
+        let started_marker = ws.join("verify_started.txt");
+        let done_marker = ws.join("verify_done.txt");
+        std::fs::write(&target_file, "before\n").expect("seed target.txt");
+
+        let has_bash = detect_bash(false, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .is_ok();
+        let verify_cmd = if has_bash {
+            "echo started > verify_started.txt && sleep 0.4 && echo done > verify_done.txt"
+        } else {
+            "echo started > verify_started.txt && ping -n 2 127.0.0.1 > nul && echo done > verify_done.txt"
+        };
+
+        let (stdin_client, stdin_server) = tokio::io::duplex(4096);
+        let (stdout_server, _stdout_client) = tokio::io::duplex(4096);
+        let registry = Registry::select(Profile::All, None, None, false).expect("valid profile");
+        let serve_task = tokio::spawn(serve_io(
+            BufReader::new(stdin_server),
+            stdout_server,
+            registry,
+            Some(ws.clone()),
+            Some(IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![ws.clone()]),
+                plugin_root: None,
+            }),
+            true,
+        ));
+
+        let discovery_ready = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let found = std::fs::read_dir(&ipc_dir).ok().is_some_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.file_name().to_str().is_some_and(|name| {
+                            name.starts_with("session-") && name.ends_with(".json")
+                        })
+                    })
+                });
+                if found {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            discovery_ready.is_ok(),
+            "worker IPC discovery file must appear"
+        );
+
+        let mut args = Map::new();
+        args.insert(
+            "edits".to_string(),
+            json!([{
+                "path": "target.txt",
+                "hunks": [{ "target": "before", "replacement": "after" }]
+            }]),
+        );
+        args.insert("verify".to_string(), json!(verify_cmd));
+        args.insert("rollbackOnVerifyFail".to_string(), json!(true));
+
+        let ws_for_ipc = ws.clone();
+        let ipc_dir_for_ipc = ipc_dir.clone();
+        let ipc_task = tokio::spawn(async move {
+            try_forward_tool_in_dir(
+                "apply_edits",
+                &args,
+                &ws_for_ipc,
+                9_800,
+                30,
+                Some(&ipc_dir_for_ipc),
+            )
+            .await
+        });
+
+        let verify_started = tokio::time::timeout(Duration::from_secs(5), async {
+            while !started_marker.is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            verify_started.is_ok(),
+            "inline verify subprocess must start"
+        );
+        assert!(
+            !done_marker.exists(),
+            "inline verify should still be running when worker stdin hits EOF"
+        );
+
+        // Simulate supervisor closing worker stdin during Blue-Green swap while IPC verify is in flight.
+        drop(stdin_client);
+
+        let ipc_out = tokio::time::timeout(Duration::from_secs(10), ipc_task)
+            .await
+            .expect("IPC apply_edits timed out")
+            .expect("IPC task join")
+            .expect("IPC call must be handled rather than falling back");
+        assert!(
+            !ipc_out.is_error,
+            "in-flight IPC apply_edits --verify must complete without being killed or rolled back: {}",
+            ipc_out.text
+        );
+        assert!(
+            ipc_out.text.contains("Verify [PASS"),
+            "expected Verify [PASS badge in IPC output: {}",
+            ipc_out.text
+        );
+        assert!(
+            done_marker.is_file(),
+            "inline verify command must finish writing completion marker"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_file).expect("read target.txt"),
+            "after\n",
+            "committed edit must remain intact without spurious rollback"
+        );
+
+        let serve_res = tokio::time::timeout(Duration::from_secs(10), serve_task)
+            .await
+            .expect("serve_io must exit cleanly after draining IPC")
+            .expect("serve_io task join");
+        assert!(serve_res.is_ok(), "serve_io returned error: {serve_res:?}");
     }
 }

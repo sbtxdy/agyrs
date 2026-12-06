@@ -37,9 +37,10 @@ fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
     let rest = validated_args.get(1..).unwrap_or(&[]);
     let flags_before_sep = || rest.iter().take_while(|a| a.as_str() != "--");
     match subcmd {
-        "log" | "grep" | "ls-files" | "branch" | "tag" | "shortlog" | "rev-list" | "ls-tree"
+        "grep" | "ls-files" | "branch" | "tag" | "shortlog" | "rev-list" | "ls-tree"
         | "show-ref" | "blame" | "remote" | "worktree" | "check-ignore" | "rev-parse"
         | "describe" | "merge-base" => true,
+        "log" => !has_patch_flag(rest),
         "status" => !flags_before_sep().any(|a| matches!(a.as_str(), "-v" | "--verbose")),
         "diff" => !has_patch_flag(rest) && flags_before_sep().any(|a| is_diff_summary_flag(a)),
         "show" => {
@@ -47,13 +48,13 @@ fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
                 && flags_before_sep()
                     .any(|a| is_diff_summary_flag(a) || matches!(a.as_str(), "-s" | "--no-patch"))
         }
-        "diff-tree" => !has_patch_flag(rest) || flags_before_sep().any(|a| is_diff_summary_flag(a)),
+        "diff-tree" => !has_patch_flag(rest) && flags_before_sep().any(|a| is_diff_summary_flag(a)),
         "stash" => match rest.first().map(String::as_str) {
             Some("list") => true,
             Some("show") => {
                 let tail = rest.get(1..).unwrap_or(&[]);
                 !has_patch_flag(tail)
-                    || tail
+                    && tail
                         .iter()
                         .take_while(|a| a.as_str() != "--")
                         .any(|a| is_diff_summary_flag(a))
@@ -158,4 +159,44 @@ pub async fn run_git_query(
         return Ok(apply_git_max_results(out, query.max_results));
     }
     Ok(out.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn line_oriented_git_commands_exclude_patch_outputs() {
+        assert!(is_line_oriented_git_command(&args(&["log", "--oneline"])));
+        assert!(is_line_oriented_git_command(&args(&["log", "--", "-p"])));
+        assert!(!is_line_oriented_git_command(&args(&["log", "-p"])));
+        assert!(!is_line_oriented_git_command(&args(&["log", "--patch"])));
+        assert!(!is_line_oriented_git_command(&args(&["log", "-u"])));
+
+        assert!(is_line_oriented_git_command(&args(&[
+            "diff-tree",
+            "--name-only",
+            "HEAD"
+        ])));
+        assert!(!is_line_oriented_git_command(&args(&["diff-tree", "HEAD"])));
+        assert!(!is_line_oriented_git_command(&args(&[
+            "diff-tree",
+            "-p",
+            "--stat",
+            "HEAD"
+        ])));
+
+        assert!(is_line_oriented_git_command(&args(&["stash", "list"])));
+        assert!(is_line_oriented_git_command(&args(&[
+            "stash", "show", "--stat"
+        ])));
+        assert!(!is_line_oriented_git_command(&args(&["stash", "show"])));
+        assert!(!is_line_oriented_git_command(&args(&[
+            "stash", "show", "-p", "--stat"
+        ])));
+    }
 }

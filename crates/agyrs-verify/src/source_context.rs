@@ -463,10 +463,14 @@ fn resolve_workspace_file(
         }
         return None;
     }
-    if let Some(canon) = verify_candidate_under_root(&cwd.join(path), canon_cwd) {
+    let cwd_candidate = cwd.join(path);
+    if let Some(canon) = verify_candidate_under_root(&cwd_candidate, canon_cwd) {
         return Some((canon, canon_cwd.to_path_buf()));
     }
     for root in fallback_roots {
+        if let Some(canon) = verify_candidate_under_root(&cwd_candidate, root) {
+            return Some((canon, root.clone()));
+        }
         if let Some(canon) = verify_candidate_under_root(&root.join(path), root) {
             return Some((canon, root.clone()));
         }
@@ -1733,6 +1737,43 @@ mod tests {
         assert!(
             extract_first_error_source_context(&outside_log, &sub).is_none(),
             "absolute path outside enclosing workspace root must still be rejected"
+        );
+    }
+
+    #[test]
+    fn subdir_verify_cwd_resolves_sibling_relative_paths_and_rejects_outside_escape() {
+        let base = TempDir::new("sibling_rel");
+        let repo = base.path().join("repo");
+        let web = repo.join("packages").join("web");
+        let shared_src = repo.join("packages").join("shared").join("src");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(&web).expect("mkdir web");
+        fs::create_dir_all(&shared_src).expect("mkdir shared_src");
+
+        let util_content = "export const answer: number = 'bad';\n";
+        fs::write(shared_src.join("util.ts"), util_content).expect("write util.ts");
+        fs::write(base.path().join("outside.ts"), "export const secret = 1;\n")
+            .expect("write outside.ts");
+
+        let ts_log = "../shared/src/util.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let ctx = extract_first_error_source_context(ts_log, &web)
+            .expect("sibling relative path under enclosing repo root must resolve");
+        assert!(
+            ctx.contains(&format!(
+                "Source context (packages/shared/src/util.ts:1): [rev:{}]",
+                content_rev(util_content)
+            )),
+            "unexpected sibling context:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("> 1 | export const answer: number = 'bad';"),
+            "{ctx}"
+        );
+
+        let escape_log = "../../../outside.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        assert!(
+            extract_first_error_source_context(escape_log, &web).is_none(),
+            "relative path escaping enclosing repo root must be rejected"
         );
     }
 }

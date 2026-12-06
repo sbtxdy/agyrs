@@ -43,8 +43,10 @@ fn is_git_extended_header(line: &str) -> bool {
 
 pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
     let mut lines = patch.lines().peekable();
+    while lines.next_if(|s| s.is_empty()).is_some() {}
     let _ = lines.next_if(|s| s.starts_with("diff --git "));
     while lines.next_if(|s| is_git_extended_header(s)).is_some() {}
+    while lines.next_if(|s| s.is_empty()).is_some() {}
     if let Some(old) = lines.next_if(|s| s.starts_with("--- ")) {
         let new = lines
             .next_if(|s| s.starts_with("+++ "))
@@ -59,6 +61,9 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
     let mut hunks = Vec::new();
     let (mut old_eof, mut new_eof) = (false, false);
     while let Some(header) = lines.next() {
+        if header.is_empty() {
+            continue;
+        }
         if header.starts_with("--- ") || header.starts_with("diff --git ") {
             return Err(MULTI_FILE.into());
         }

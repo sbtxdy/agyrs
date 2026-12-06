@@ -1763,3 +1763,60 @@ async fn checkpoint_force_rollback_restores_external_windows_filename_casing() {
         "force rollback must still restore Foo.rs casing even when file content already matches"
     );
 }
+
+#[tokio::test]
+async fn checkpoint_mark_rejects_reserved_initial_and_rollback_initial_hits_t000() {
+    let dir = TestDir::new("checkpoint-mark-initial-reserved");
+    let root = dir.path();
+    fs::write(root.join("file.txt"), "v0\n").expect("seed file.txt");
+
+    let reserved = run_checkpoint(json!({"action": "mark", "label": "initial"}), root, cfg()).await;
+    assert!(
+        reserved.is_error
+            && reserved.text.contains("\"initial\"")
+            && reserved.text.contains("\"last\""),
+        "mark with reserved label \"initial\" must fail mentioning both \"initial\" and \"last\": {}",
+        reserved.text
+    );
+
+    apply(
+        root,
+        json!([{"path": "file.txt", "target": "v0", "replacement": "v1"}]),
+    )
+    .await;
+    apply(
+        root,
+        json!([{"path": "file.txt", "target": "v1", "replacement": "v2"}]),
+    )
+    .await;
+    assert_eq!(
+        fs::read_to_string(root.join("file.txt")).expect("read v2"),
+        "v2\n"
+    );
+
+    let rb = checkpoint(root, json!({"action": "rollback", "target": "initial"})).await;
+    assert!(
+        rb.contains("initial baseline kept"),
+        "expected rollback to initial baseline t000: {rb}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("file.txt")).expect("restored to v0"),
+        "v0\n"
+    );
+
+    // Defense-in-depth: even if a label named `"initial"` existed in `Session.labels`,
+    // `Session::resolve` still resolves `"initial"` to `0` (`t000`).
+    let ws = dir.path().join("defense_ws");
+    fs::create_dir_all(&ws).expect("mkdir defense_ws");
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
+    session
+        .labels
+        .insert((canon_ws.clone(), "initial".into()), 2);
+    assert_eq!(
+        session
+            .resolve(&canon_ws, "initial")
+            .expect("resolve initial"),
+        0
+    );
+}

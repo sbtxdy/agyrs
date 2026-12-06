@@ -439,23 +439,27 @@ async fn syntax_check_delta_avoids_false_positives_on_preexisting_errors() {
 async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexisting_errors() {
     let dir = TestDir::new("syntax-over-20-preexisting");
 
-    // 1. Real Tree-sitter analyzer (which caps per-file reported issues at 20):
-    //    fixing error #1 in a 25-error Rust file must NOT false-positive on error #21 sliding in.
+    // 1. Real Tree-sitter analyzer (which caps per-file reported issues at 512):
+    //    fixing error #1 in a 520-error Rust file must NOT false-positive on error #513 sliding in.
     let rs_path = dir.path().join("many_errors.rs");
     let mut rs_src = String::new();
-    for i in 0..25 {
-        rs_src.push_str(&format!("fn f_{i:02}() {{ let v_{i:02} = ; }}\n"));
+    for i in 0..520 {
+        rs_src.push_str(&format!("fn f_{i:03}() {{ let v_{i:03} = ; }}\n"));
     }
     fs::write(&rs_path, &rs_src).expect("seed many_errors.rs");
     let ts_analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    assert_eq!(
+        ts_analyzer.check_syntax(&rs_path, &rs_src).issues.len(),
+        512
+    );
 
     let fix_first = run_apply_edits_with_provider(
         json!({
             "syntaxCheck": "strict",
             "edits": [{
                 "path": "many_errors.rs",
-                "target": "fn f_00() { let v_00 = ; }",
-                "replacement": "fn f_00() { let v_00 = 0; }"
+                "target": "fn f_000() { let v_000 = ; }",
+                "replacement": "fn f_000() { let v_000 = 0; }"
             }]
         }),
         dir.path(),
@@ -465,7 +469,7 @@ async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexistin
     .await;
     assert!(
         !fix_first.is_error,
-        "fixing error #1 in >20-error file must pass strict syntax check: {}",
+        "fixing error #1 in >512-error file must pass strict syntax check: {}",
         fix_first.text
     );
 
@@ -475,8 +479,8 @@ async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexistin
             "syntaxCheck": "strict",
             "edits": [{
                 "path": "many_errors.rs",
-                "target": "fn f_01() { let v_01 = ; }",
-                "replacement": "fn f_01() { let v_01 = 1;"
+                "target": "fn f_001() { let v_001 = ; }",
+                "replacement": "fn f_001() { let v_001 = 1;"
             }]
         }),
         dir.path(),

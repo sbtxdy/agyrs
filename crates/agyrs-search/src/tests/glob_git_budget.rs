@@ -467,12 +467,51 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
         }),
         &ws.root,
         SearchRuntimeConfig::default(),
-        analyzer,
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
         !default_ok.is_error && default_ok.text.contains("f5.txt"),
         "default maxLineChars (240) must remain allowed for CLI IPC:\n{}",
         default_ok.text
+    );
+
+    let patch_queries = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "git", "pattern": "log -p", "maxResults": 2 },
+                { "type": "git", "pattern": "diff-tree -p --stat HEAD", "maxResults": 2 }
+            ]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        !patch_queries.is_error,
+        "unexpected git patch query error:\n{}",
+        patch_queries.text
+    );
+    let q2_pos = patch_queries
+        .text
+        .find("## Query 2 ")
+        .unwrap_or_else(|| panic!("missing ## Query 2 in:\n{}", patch_queries.text));
+    let log_p_sec = &patch_queries.text[..q2_pos];
+    let diff_tree_sec = &patch_queries.text[q2_pos..];
+    assert!(
+        log_p_sec.contains("f4.txt")
+            && log_p_sec.contains("+b5")
+            && log_p_sec.contains("alpha 1")
+            && !log_p_sec.contains("[truncated: showed 2"),
+        "log -p must not be line-chopped when maxResults is provided:\n{log_p_sec}"
+    );
+    assert!(
+        diff_tree_sec.contains("f4.txt")
+            && diff_tree_sec.contains("f5.txt")
+            && diff_tree_sec.contains("+line5")
+            && diff_tree_sec.contains("+b5")
+            && !diff_tree_sec.contains("[truncated: showed 2"),
+        "diff-tree -p --stat must not be line-chopped when maxResults is provided:\n{diff_tree_sec}"
     );
 }

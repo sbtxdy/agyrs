@@ -401,3 +401,89 @@ async fn whole_file_expected_rev_mismatch_strips_cr_on_crlf_files() {
         out.text
     );
 }
+
+#[tokio::test]
+async fn patch_tolerates_blank_lines_outside_hunk_bodies_and_keeps_strict_guards() {
+    let dir = TestDir::new("patch-outside-blanks");
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "alpha\nkeep1\nkeep2\nbeta\n").expect("seed a.txt");
+
+    // Leading blanks, blank between extended headers and `---`, blank after `+++`,
+    // blank between hunks, and trailing blanks are all outside hunk bodies and tolerated.
+    let patch = concat!(
+        "\n\n",
+        "diff --git a/a.txt b/a.txt\n",
+        "index 1111111..2222222 100644\n",
+        "\n",
+        "--- a/a.txt\n",
+        "+++ b/a.txt\n",
+        "\n",
+        "@@ -1,2 +1,2 @@\n",
+        "-alpha\n",
+        "+ALPHA\n",
+        " keep1\n",
+        "\n\n",
+        "@@ -3,2 +3,2 @@\n",
+        " keep2\n",
+        "-beta\n",
+        "+BETA\n",
+        "\n\n",
+    );
+    let ok = apply(&dir, json!({"path": "a.txt", "patch": patch})).await;
+    assert!(
+        !ok.is_error,
+        "blank lines outside hunk bodies must be tolerated: {}",
+        ok.text
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("patched a.txt"),
+        "ALPHA\nkeep1\nkeep2\nBETA\n"
+    );
+
+    // Blank line separating multiple file diffs must still fail with MULTI_FILE.
+    let multi = apply(
+        &dir,
+        json!({
+            "path": "a.txt",
+            "patch": "@@ -1 +1 @@\n-ALPHA\n+alpha\n\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n"
+        }),
+    )
+    .await;
+    assert!(
+        multi.is_error
+            && multi.text.contains("multiple file sections")
+            && multi.text.contains("[effects: none]"),
+        "blank-separated multi-file diff must fail: {}",
+        multi.text
+    );
+
+    // A single-space `" "` context line overflowing the declared hunk count must NOT be skipped.
+    let overflow_space = apply(
+        &dir,
+        json!({
+            "path": "a.txt",
+            "patch": "@@ -1,1 +1,1 @@\n-ALPHA\n+alpha\n \n"
+        }),
+    )
+    .await;
+    assert!(
+        overflow_space.is_error && overflow_space.text.contains("[effects: none]"),
+        "trailing single-space context line past hunk count must fail: {}",
+        overflow_space.text
+    );
+
+    // Blank-only patch still fails with empty-hunk error.
+    let blanks_only = apply(&dir, json!({"path": "a.txt", "patch": "\n\n\n"})).await;
+    assert!(
+        blanks_only.is_error
+            && blanks_only
+                .text
+                .contains("patch requires at least one unified diff hunk"),
+        "blank-only patch must fail: {}",
+        blanks_only.text
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("a.txt unchanged after failures"),
+        "ALPHA\nkeep1\nkeep2\nBETA\n"
+    );
+}

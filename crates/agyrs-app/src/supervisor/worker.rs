@@ -13,6 +13,9 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+pub(crate) const WORKER_SHUTDOWN_GRACE: Duration =
+    Duration::from_secs(agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS + 5);
+
 pub enum WorkerFrame {
     Message(Vec<u8>),
     Invalid,
@@ -154,7 +157,7 @@ impl WorkerSpawner for ProcessWorkerSpawner {
                 Box::new(move |stdin_handle: BoxAsyncWrite| {
                     Box::pin(async move {
                         drop(stdin_handle);
-                        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+                        if tokio::time::timeout(WORKER_SHUTDOWN_GRACE, child.wait())
                             .await
                             .is_err()
                         {
@@ -237,5 +240,19 @@ pub(crate) fn cleanup_stale_old_binaries_in_dir(bin_dir: &Path) {
         if lower.starts_with("agyrs.exe.old.") {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_shutdown_grace_exceeds_ipc_drain_timeout() {
+        assert!(
+            WORKER_SHUTDOWN_GRACE
+                > Duration::from_secs(agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS),
+            "WORKER_SHUTDOWN_GRACE ({WORKER_SHUTDOWN_GRACE:?}) must exceed IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS"
+        );
     }
 }

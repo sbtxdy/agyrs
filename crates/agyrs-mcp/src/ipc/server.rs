@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_IPC_CALL_MAX_BYTES: usize = 1_048_576;
 const MAX_IPC_CALL_TIMEOUT_SECS: u64 = 600;
-const IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 15;
+pub const IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 15;
 
 /// Options for configuring an IPC server instance (supports isolated directories in tests).
 #[derive(Debug, Clone, Default)]

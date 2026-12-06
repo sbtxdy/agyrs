@@ -242,16 +242,16 @@ impl Session {
                 return Err(format!("Unknown transaction {target} in this workspace"));
             }
             id
-        } else if let Some(&id) = self.labels.get(&(root.to_owned(), target.to_owned())) {
-            if id < self.floor {
-                return Err("Checkpoint has expired".into());
-            }
-            id
         } else if target == "initial" {
             if self.floor > 0 {
                 return Err("Checkpoint has expired".into());
             }
             0
+        } else if let Some(&id) = self.labels.get(&(root.to_owned(), target.to_owned())) {
+            if id < self.floor {
+                return Err("Checkpoint has expired".into());
+            }
+            id
         } else {
             return Err(format!("Unknown checkpoint {target} in this workspace"));
         };
@@ -538,10 +538,10 @@ impl Request {
                             && s.len() <= 128
                             && !s.chars().any(char::is_control)
                             && parse_id(s).is_none()
-                            && s != "last"
+                            && !matches!(s.as_str(), "initial" | "last")
                     })
                     .ok_or_else(|| {
-                        "mark requires a label of 1-128 bytes distinct from a transaction ID or reserved target (\"last\")"
+                        "mark requires a label of 1-128 bytes distinct from a transaction ID or reserved target (\"initial\" or \"last\")"
                             .to_string()
                     })?;
                 if s.labels.len() >= 1024 {
