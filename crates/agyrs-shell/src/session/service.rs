@@ -473,13 +473,13 @@ impl ExecutionService {
             no_roots: !call.allow_roots,
         };
 
-        let admitted = match admit_execution(
+        let admitted = match Box::pin(admit_execution(
             &admit_req,
             self.workspace.as_ref(),
             &self.audit_target,
             call.cancel.clone(),
             self.shutdown.clone(),
-        )
+        ))
         .await
         {
             AdmissionOutcome::Admitted(a) => a,
@@ -499,12 +499,10 @@ impl ExecutionService {
         }
 
         let (mut result, clean_success, deferred) = if run_in_background {
-            let v = self
-                .run_background(req, &admitted, ready_pattern, call)
-                .await;
+            let v = Box::pin(self.run_background(req, &admitted, ready_pattern, call)).await;
             (v, false, None)
         } else {
-            self.run_foreground(req, &admitted, call, fg_opts).await
+            Box::pin(self.run_foreground(req, &admitted, call, fg_opts)).await
         };
 
         // Attach WSL distro and Linux cwd metadata uniformly across foreground/background outcomes.

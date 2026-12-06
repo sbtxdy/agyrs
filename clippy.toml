@@ -1,4 +1,6 @@
-# Workspace Clippy policy: prevent lock poisoning and keep sync locks uniform on parking_lot.
+# Workspace Clippy policy: prevent lock poisoning, keep sync locks uniform on parking_lot,
+# and allow .unwrap() inside tests while keeping production paths strict.
+allow-unwrap-in-tests = true
 disallowed-types = [
   { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex (non-poisoning, smaller, faster)" },
   { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock (non-poisoning, smaller, faster)" },

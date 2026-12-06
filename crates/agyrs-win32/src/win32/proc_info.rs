@@ -171,9 +171,11 @@ fn query_command_line(handle: &OwnedHandle) -> String {
         return String::new();
     }
 
-    // SAFETY: `offset..offset + byte_len` lies inside `buf[header..returned]`, `offset` is 2-byte aligned
-    // (derived from `text.Buffer.is_aligned()` and `buf`'s 8-byte alignment), and `byte_len` is even.
+    // SAFETY: `offset` lies inside `buf[header..returned]` and is 2-byte aligned (derived from
+    // `text.Buffer.is_aligned()` and `buf`'s 8-byte alignment).
     let ptr = unsafe { buf.as_ptr().cast::<u8>().add(offset).cast::<u16>() };
+    // SAFETY: `ptr` is non-null, 2-byte aligned, and valid for `byte_len / 2` initialized `u16`
+    // elements because `offset + byte_len <= returned` and `byte_len` is even.
     let units = unsafe { std::slice::from_raw_parts(ptr, byte_len / 2) };
     String::from_utf16_lossy(units)
 }
