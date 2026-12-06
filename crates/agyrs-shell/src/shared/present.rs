@@ -61,13 +61,8 @@ const HOST_DOCTOR_PRIORITY_KEYS: &[&str] = &[
     "candidates",
 ];
 const DIAGNOSTIC_LEADING_KEYS: &[&str] = &["ok", "error_code", "hint"];
-const DIAGNOSTIC_TRAILING_PRIORITY_KEYS: &[&str] = &[
-    "warnings",
-    "port",
-    "excluded",
-    "pid_summary",
-    "port_listeners",
-];
+const DIAGNOSTIC_TRAILING_PRIORITY_KEYS: &[&str] =
+    &["warnings", "port", "excluded", "port_listeners"];
 
 /// Options configuring the unified presentation pipeline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

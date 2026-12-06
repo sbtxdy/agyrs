@@ -469,24 +469,55 @@ impl JobRegistry {
 /// between inspecting buffers and registering `Notify` listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputSnapshot {
-    pub stdout_bytes: u64,
-    pub stderr_bytes: u64,
+    pub stdout_readable: u64,
+    pub stderr_readable: u64,
     pub stdout_finished: bool,
     pub stderr_finished: bool,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub watch_stdout: bool,
+    pub watch_stderr: bool,
 }
 
 impl OutputSnapshot {
     pub fn capture(stdout: &OutputChannel, stderr: &OutputChannel) -> Self {
+        Self::capture_watched(stdout, stderr, true, true)
+    }
+
+    pub fn capture_watched(
+        stdout: &OutputChannel,
+        stderr: &OutputChannel,
+        watch_stdout: bool,
+        watch_stderr: bool,
+    ) -> Self {
+        let stdout_truncated = stdout.log_truncated();
+        let stderr_truncated = stderr.log_truncated();
         Self {
-            stdout_bytes: stdout.total_bytes(),
-            stderr_bytes: stderr.total_bytes(),
+            stdout_readable: stdout.readable_bytes(),
+            stderr_readable: stderr.readable_bytes(),
             stdout_finished: stdout.is_finished(),
             stderr_finished: stderr.is_finished(),
+            stdout_truncated,
+            stderr_truncated,
+            watch_stdout: watch_stdout && !stdout_truncated,
+            watch_stderr: watch_stderr && !stderr_truncated,
         }
     }
 
     pub fn from_job(job: &JobRecord) -> Self {
         Self::capture(job.handle.stdout(), job.handle.stderr())
+    }
+
+    pub fn has_changed(&self, stdout: &OutputChannel, stderr: &OutputChannel) -> bool {
+        let stdout_changed = self.watch_stdout
+            && (stdout.readable_bytes() != self.stdout_readable
+                || stdout.is_finished() != self.stdout_finished
+                || stdout.log_truncated() != self.stdout_truncated);
+        let stderr_changed = self.watch_stderr
+            && (stderr.readable_bytes() != self.stderr_readable
+                || stderr.is_finished() != self.stderr_finished
+                || stderr.log_truncated() != self.stderr_truncated);
+        stdout_changed || stderr_changed
     }
 }
 
@@ -523,14 +554,20 @@ pub async fn wait_for_job_event_since(
     tokio::pin!(sleep);
 
     if let Some(prev) = observed {
-        let out_notified = job.handle.stdout().notified();
-        let err_notified = job.handle.stderr().notified();
+        let stdout = job.handle.stdout();
+        let stderr = job.handle.stderr();
+        let out_notified = prev.watch_stdout.then(|| stdout.notified());
+        let err_notified = prev.watch_stderr.then(|| stderr.notified());
         tokio::pin!(out_notified);
         tokio::pin!(err_notified);
-        out_notified.as_mut().enable();
-        err_notified.as_mut().enable();
+        if let Some(n) = out_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        if let Some(n) = err_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
 
-        if !job.is_running() || cancel.is_cancelled() || OutputSnapshot::from_job(job) != prev {
+        if !job.is_running() || cancel.is_cancelled() || prev.has_changed(stdout, stderr) {
             return;
         }
 
@@ -538,8 +575,14 @@ pub async fn wait_for_job_event_since(
             biased;
             () = cancel.cancelled() => {}
             _ = finished_rx.wait_for(|&done| done) => {}
-            () = &mut out_notified => {}
-            () = &mut err_notified => {}
+            () = std::future::poll_fn(|cx| match out_notified.as_mut().as_pin_mut() {
+                Some(n) => std::future::Future::poll(n, cx),
+                None => std::task::Poll::Pending,
+            }), if prev.watch_stdout => {}
+            () = std::future::poll_fn(|cx| match err_notified.as_mut().as_pin_mut() {
+                Some(n) => std::future::Future::poll(n, cx),
+                None => std::task::Poll::Pending,
+            }), if prev.watch_stderr => {}
             () = &mut sleep => {}
         }
     } else {

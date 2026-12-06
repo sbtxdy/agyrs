@@ -2,14 +2,19 @@
 
 mod bash;
 mod native;
+mod retry;
 
 pub use bash::{detect_bash, direct_git_bash, is_git_bin_bash_wrapper, is_wsl_bash_path};
 pub use native::{
     detect_pwsh, detect_python, has_windowsapps_on_path, inspect_windowsapps_python_alias,
     is_windowsapps_dir,
 };
+pub(crate) use retry::retry_unchecked_candidates;
+#[cfg(test)]
+use retry::retry_unchecked_candidates_with;
+use retry::{ProbeResult, parent_dir_key, stat_local_sync};
 
-use super::path_stat::{PathKindInfo, StatError, is_network_path, shared_stat_info};
+use super::path_stat::{StatError, is_network_path, shared_stat_info};
 use super::registry_path::{append_missing_registry_paths, cached_registry_paths};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::settings::DEFAULT_PATHEXT;
@@ -428,26 +433,6 @@ impl EnvSnapshot {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ProbeResult {
-    Present(PathKindInfo),
-    Absent,
-    Unchecked,
-}
-
-fn parent_dir_key(path: &Path) -> String {
-    path.parent()
-        .map(|p| p.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
-}
-
-fn stat_local_sync(path: &Path) -> ProbeResult {
-    match std::fs::metadata(path) {
-        Ok(meta) => ProbeResult::Present(PathKindInfo::from(&meta)),
-        Err(_) => ProbeResult::Absent,
-    }
-}
-
 async fn probe_path(
     path: &Path,
     budget: Duration,
@@ -640,6 +625,7 @@ async fn probe_ordered_with(
 
 struct PathLookupResult {
     paths: Vec<PathBuf>,
+    unchecked: Vec<PathBuf>,
     incomplete: bool,
 }
 
@@ -673,17 +659,25 @@ async fn lookup_path_async(
     let results =
         probe_candidates_ordered(&candidates, deadline, cancel, skipped_dirs, stop).await?;
     let mut paths = Vec::new();
+    let mut unchecked = Vec::new();
     let mut incomplete = false;
     for (candidate, pr) in candidates.into_iter().zip(results) {
         match pr {
-            ProbeResult::Unchecked => incomplete = true,
+            ProbeResult::Unchecked => {
+                incomplete = true;
+                unchecked.push(candidate);
+            }
             ProbeResult::Present(info) if info.is_file && info.len >= min_len => {
                 paths.push(candidate)
             }
             _ => {}
         }
     }
-    Ok(PathLookupResult { paths, incomplete })
+    Ok(PathLookupResult {
+        paths,
+        unchecked,
+        incomplete,
+    })
 }
 
 #[cfg(test)]

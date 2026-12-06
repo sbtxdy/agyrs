@@ -447,3 +447,97 @@ fn auto_window_preserves_gb18030_0xb0_to_0xbf_lead_bytes_and_skips_utf8_cont() {
     assert_eq!(tail_u8.offset, 74_997);
     assert_eq!(tail_u8.text, "中");
 }
+
+#[test]
+fn tail_and_nonzero_window_read_ignore_leading_binary_prefix_while_preserving_binary_guards() {
+    // 1. Binary PNG/NUL prefix followed by >1 KiB of normal multi-line text.
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let prefix = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01\x02\x03\n";
+    let text_start = prefix.len() as u64;
+    ch.push(prefix);
+    for i in 0..40 {
+        ch.push(
+            format!("INFO line {i:03}: clean tail log output after binary header\n").as_bytes(),
+        );
+    }
+    ch.finish();
+    assert!(ch.total_bytes() > 1024);
+
+    let head = read_window(&ch, Some(0), 512, false, true);
+    assert!(
+        head.text.starts_with("[binary output omitted:"),
+        "offset Some(0) head read must still guard binary header: {:?}",
+        head.text
+    );
+    assert!(head.truncated);
+
+    let tail_default = read_window(&ch, None, 512, true, true);
+    assert!(
+        !tail_default.text.starts_with("[binary output omitted:"),
+        "default tail snapshot must not probe byte 0: {:?}",
+        tail_default.text
+    );
+    assert!(
+        tail_default
+            .text
+            .contains("INFO line 039: clean tail log output")
+    );
+
+    let tail_from_tail_false = read_window(&ch, None, 512, false, true);
+    assert!(
+        !tail_from_tail_false
+            .text
+            .starts_with("[binary output omitted:"),
+        "offset None with from_tail=false must also inspect tail window: {:?}",
+        tail_from_tail_false.text
+    );
+    assert!(
+        tail_from_tail_false
+            .text
+            .contains("INFO line 039: clean tail log output")
+    );
+
+    let after_prefix = read_window(&ch, Some(text_start), 512, false, true);
+    assert!(after_prefix.text.starts_with("INFO line 000:"));
+
+    // 2. Small pure-binary stream and large stream with NUL bytes in tail remain guarded.
+    let ch_small_bin = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_small_bin.push(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01\x02\x03");
+    ch_small_bin.finish();
+    let small_tail = read_window(&ch_small_bin, None, 512, true, true);
+    assert!(small_tail.text.starts_with("[binary output omitted:"));
+    assert!(small_tail.truncated);
+
+    let ch_tail_bin = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_tail_bin.push(&vec![b'T'; 2048]);
+    ch_tail_bin.push(b"\n\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01\x02\x03");
+    ch_tail_bin.finish();
+    let bin_tail = read_window(&ch_tail_bin, None, 512, true, true);
+    assert!(bin_tail.text.starts_with("[binary output omitted:"));
+    assert!(bin_tail.truncated);
+
+    // 3. Small UTF-16LE BOM stream preserves encoding hint under Auto and decodes cleanly under Utf16Le.
+    let mut u16_bytes = vec![0xFF, 0xFE];
+    for unit in "line0\nline1 utf16\n".encode_utf16() {
+        u16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let ch_u16 = OutputChannel::new(StreamEncoding::Auto, true);
+    ch_u16.push(&u16_bytes);
+    ch_u16.finish();
+    let u16_auto_tail = read_window(&ch_u16, None, 512, true, true);
+    assert!(u16_auto_tail.text.starts_with("[binary output omitted:"));
+    assert!(
+        u16_auto_tail.text.contains("utf-16le"),
+        "expected UTF-16LE encoding hint: {:?}",
+        u16_auto_tail.text
+    );
+    let u16_decoded_tail = read_window_with_encoding(
+        &ch_u16,
+        None,
+        512,
+        true,
+        true,
+        Some(StreamEncoding::Utf16Le),
+    );
+    assert_eq!(u16_decoded_tail.text, "line0\nline1 utf16\n");
+}

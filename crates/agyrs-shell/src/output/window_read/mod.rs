@@ -346,7 +346,8 @@ fn read_window_with_fallback_encoding(
     let total_bytes = channel.total_bytes();
     if strip_ansi
         && total_bytes > 0
-        && (offset.is_none() || offset == Some(0))
+        && !from_tail
+        && offset == Some(0)
         && let Some(report) =
             detect_binary_stream(&channel.memory_head_range(0, BINARY_PROBE_BYTES), encoding)
     {
@@ -362,14 +363,16 @@ fn read_window_with_fallback_encoding(
         };
     }
 
-    let (raw_page, readable_bytes, log_truncated, spill_error) =
-        read_channel_raw_page_with_fallback(
-            channel, offset, max_bytes, from_tail, fallback, encoding,
+    let (raw_page, readable_bytes, log_truncated, spill_error, raw_bytes) =
+        read_channel_raw_page_inner(
+            channel, offset, max_bytes, from_tail, fallback, encoding, strip_ansi,
         );
     let total_bytes = channel.total_bytes();
     if strip_ansi
-        && !raw_page.text.is_empty()
-        && let Some(report) = detect_binary_decoded_text(&raw_page.text)
+        && let Some(report) = raw_bytes
+            .as_deref()
+            .and_then(|raw| detect_binary_stream(raw, encoding))
+            .or_else(|| detect_binary_decoded_text(&raw_page.text))
     {
         return WindowPage {
             text: format_binary_placeholder(total_bytes, report),

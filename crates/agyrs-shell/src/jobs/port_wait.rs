@@ -122,7 +122,8 @@ pub async fn wait_for_port(
                 port_out.search_resume = abort_out.search_resume;
                 return port_out;
             }
-            if matches!(port_out.wait_reason, "listening" | "exited")
+            if abort_out.wait_reason != "log_truncated"
+                && matches!(port_out.wait_reason, "listening" | "exited")
                 && let Some((fail_match, reason)) =
                     drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
             {
@@ -141,7 +142,8 @@ pub async fn wait_for_port(
                 port_out.search_resume = abort_out.search_resume;
                 return port_out;
             }
-            if matches!(port_out.wait_reason, "listening" | "exited")
+            if abort_out.wait_reason != "log_truncated"
+                && matches!(port_out.wait_reason, "listening" | "exited")
                 && let Some((fail_match, reason)) =
                     drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
             {

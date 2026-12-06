@@ -557,7 +557,11 @@ async fn read_target_body(
                     .is_some_and(|r| {
                         matches!(
                             r,
-                            "exited" | "aborted_on_text" | "aborted_on_error" | "timeout"
+                            "exited"
+                                | "aborted_on_text"
+                                | "aborted_on_error"
+                                | "timeout"
+                                | "log_truncated"
                         )
                     });
             observation = obs;

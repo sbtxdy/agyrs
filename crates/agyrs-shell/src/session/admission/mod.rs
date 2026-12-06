@@ -507,7 +507,14 @@ async fn resolve_runtime_stage(
                     detect_pwsh(false, detect_budget, tok)
                 })
                 .await?;
-            (exe, None, None)
+            // Opportunistically demote WindowsApps placeholder ahead of a real Python install.
+            let py_dir = probe_real_python_dir_for_env(
+                ctx.remaining_budget().min(Duration::from_millis(500)),
+                cancel,
+                shutdown,
+            )
+            .await;
+            (exe, None, py_dir)
         }
         Runtime::Python => {
             let exe =

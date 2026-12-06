@@ -1,4 +1,4 @@
-//! High-signal failure and spawn diagnostics: `apply_patch`, Windows DLL/MSYS crashes,
+//! High-signal failure and spawn diagnostics: `apply_patch` shell misuse, Windows DLL/MSYS crashes,
 //! file locks, access denied, long paths, WSL/Bash CRLF, Windows 10013/10048 socket errors,
 //! Store Python alias detection, TAP filtering, standalone sleep advice, and encoding hints.
 

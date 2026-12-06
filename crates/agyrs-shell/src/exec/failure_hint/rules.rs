@@ -135,7 +135,7 @@ pub(super) fn match_apply_patch_hint(
         && APPLY_PATCH_RE.is_match(detail)
     {
         return Some(
-            "Use the file-editing tool apply_patch directly, or run git apply with a unified diff."
+            "Use apply_edits (with patch) or edit_file directly instead of running apply_patch in the shell, or run git apply with a unified diff."
                 .to_string(),
         );
     }

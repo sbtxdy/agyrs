@@ -3,6 +3,7 @@ use crate::output::{ChannelConfig, StreamEncoding};
 use crate::shared::limits::MAX_REGEX_LINE;
 use encoding_rs::GB18030;
 use scanner::CONTEXT_UTF16_UNITS;
+use std::time::Duration;
 
 struct TestChannels<'a> {
     stdout: &'a OutputChannel,
@@ -31,14 +32,20 @@ impl WaitTarget for TestChannels<'_> {
         if wait_ms == 0 || cancel.is_cancelled() || !self.is_running() {
             return;
         }
-        let out_notified = self.stdout.notified();
-        let err_notified = self.stderr.notified();
+        let out_notified = observed.watch_stdout.then(|| self.stdout.notified());
+        let err_notified = observed.watch_stderr.then(|| self.stderr.notified());
         tokio::pin!(out_notified);
         tokio::pin!(err_notified);
-        out_notified.as_mut().enable();
-        err_notified.as_mut().enable();
-        let current = OutputSnapshot::capture(self.stdout, self.stderr);
-        if !self.is_running() || cancel.is_cancelled() || current != observed {
+        if let Some(n) = out_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        if let Some(n) = err_notified.as_mut().as_pin_mut() {
+            n.enable();
+        }
+        if !self.is_running()
+            || cancel.is_cancelled()
+            || observed.has_changed(self.stdout, self.stderr)
+        {
             return;
         }
         let sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
@@ -46,8 +53,14 @@ impl WaitTarget for TestChannels<'_> {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {}
-            () = &mut out_notified => {}
-            () = &mut err_notified => {}
+            () = std::future::poll_fn(|cx| match out_notified.as_mut().as_pin_mut() {
+                Some(n) => std::future::Future::poll(n, cx),
+                None => std::task::Poll::Pending,
+            }), if observed.watch_stdout => {}
+            () = std::future::poll_fn(|cx| match err_notified.as_mut().as_pin_mut() {
+                Some(n) => std::future::Future::poll(n, cx),
+                None => std::task::Poll::Pending,
+            }), if observed.watch_stderr => {}
             () = &mut sleep => {}
         }
     }
@@ -915,4 +928,390 @@ async fn abort_on_error_wakes_immediately_on_first_error_and_ignores_green_lines
     let m = outcome.matched.expect("error match");
     assert_eq!(m.stream, "stderr");
     assert!(m.line.contains("error[E0308]: mismatched types"));
+}
+
+#[tokio::test]
+async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abort_wait() {
+    use crate::exec::{ProcessHandle, ProcessHandleArgs, Runtime};
+    use crate::jobs::port_wait::{ReadyPortSpec, wait_for_port};
+    use crate::jobs::registry::{
+        AuditTarget, JobMode, JobRegistration, JobRegistry, RegistryLimits,
+    };
+    use crate::jobs::service::test_support::system_exe;
+    use crate::win32::{SpawnSpec, spawn_process};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingTarget<'a> {
+        job: &'a JobRecord,
+        wait_calls: AtomicUsize,
+    }
+
+    impl WaitTarget for CountingTarget<'_> {
+        fn stdout(&self) -> &OutputChannel {
+            self.job.stdout()
+        }
+
+        fn stderr(&self) -> &OutputChannel {
+            self.job.stderr()
+        }
+
+        fn merge_stderr(&self) -> bool {
+            self.job.merge_stderr()
+        }
+
+        fn is_running(&self) -> bool {
+            WaitTarget::is_running(self.job)
+        }
+
+        fn wait_event(
+            &self,
+            wait_ms: u64,
+            cancel: &CancellationToken,
+            observed: OutputSnapshot,
+        ) -> impl Future<Output = ()> + Send {
+            self.wait_calls.fetch_add(1, Ordering::Relaxed);
+            self.job.wait_event(wait_ms, cancel, observed)
+        }
+    }
+
+    let ping_exe = system_exe("ping.exe");
+    assert!(ping_exe.is_file(), "ping.exe must exist");
+
+    let reg = JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    });
+    let spawned = spawn_process(&SpawnSpec {
+        executable: ping_exe,
+        args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .expect("spawn sleeping ping process");
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Pwsh,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+        wsl: None,
+    })
+    .expect("wrap handle");
+    let job = reg
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: None,
+            runtime: Runtime::Pwsh,
+            distro: None,
+            command: "text wait spill saturation".into(),
+            cwd: std::env::temp_dir().display().to_string(),
+            handle,
+            requested_timeout_ms: 15_000,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .expect("register job");
+
+    // Pre-cap stdout contains a complete line hit and an unsealed trailing marker at the cap.
+    let mut pre_cap = b"PRE_CAP_MARKER\n".to_vec();
+    pre_cap.resize(4096 - b"READY_AT_CAP".len(), b'A');
+    pre_cap.extend_from_slice(b"READY_AT_CAP");
+    job.handle
+        .stdout()
+        .saturate_without_spill_for_test(&pre_cap);
+    assert!(job.handle.stdout().log_truncated());
+
+    let spam_job = Arc::clone(&job);
+    let stop_spam = CancellationToken::new();
+    let spam_cancel = stop_spam.clone();
+    let spammer = tokio::spawn(async move {
+        while !spam_cancel.is_cancelled() {
+            spam_job.handle.stdout().push(b"noisy-bytes-past-cap\n");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    // 1a. Target already inside pre-truncation readable region still matches accurately.
+    let hit_spec = ReadyTextSpec {
+        pattern: "PRE_CAP_MARKER".to_string(),
+        is_regex: false,
+        case_insensitive: false,
+        line_end: Some(true),
+        stream: StreamSelection::Stdout,
+        abort_on_text: Vec::new(),
+        abort_on_error: false,
+    };
+    let hit_res = wait_for_text(
+        &job,
+        &hit_spec,
+        None,
+        &WaitOptions {
+            wait_ms: 5_000,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(hit_res.wait_reason, "matched");
+    assert_eq!(
+        hit_res.matched.expect("pre-cap match").text,
+        "PRE_CAP_MARKER"
+    );
+
+    // 1b. Unsealed trailing literal at cap with `line_end: Some(true)` settles immediately.
+    let cap_hit_spec = ReadyTextSpec {
+        pattern: "READY_AT_CAP".to_string(),
+        is_regex: false,
+        case_insensitive: false,
+        line_end: Some(true),
+        stream: StreamSelection::Stdout,
+        abort_on_text: Vec::new(),
+        abort_on_error: false,
+    };
+    let cap_hit = wait_for_text(
+        &job,
+        &cap_hit_spec,
+        None,
+        &WaitOptions {
+            wait_ms: 5_000,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(cap_hit.wait_reason, "matched");
+    let cap_match = cap_hit.matched.expect("cap pending match");
+    assert_eq!(cap_match.text, "READY_AT_CAP");
+    assert!(cap_match.line_truncated);
+
+    // 1c. Missing target on saturated stdout exits early as `"log_truncated"` without spinning.
+    let miss_spec = ReadyTextSpec {
+        pattern: "NEVER_APPEARS".to_string(),
+        is_regex: false,
+        case_insensitive: false,
+        line_end: None,
+        stream: StreamSelection::Stdout,
+        abort_on_text: vec!["FATAL_NEVER".to_string()],
+        abort_on_error: true,
+    };
+    let t_miss = Instant::now();
+    let miss_res = wait_for_text(
+        &job,
+        &miss_spec,
+        None,
+        &WaitOptions {
+            wait_ms: 5_000,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(miss_res.wait_reason, "log_truncated");
+    assert!(miss_res.matched.is_none());
+    assert!(
+        t_miss.elapsed() < Duration::from_secs(1),
+        "saturated wait_for_text must exit early instead of spinning: {:?}",
+        t_miss.elapsed()
+    );
+    let resume_off = miss_res
+        .search_resume
+        .and_then(|sr| sr.offset_bytes)
+        .expect("log_truncated must preserve search_resume");
+    assert!(
+        resume_off > 0 && resume_off <= pre_cap.len() as u64,
+        "unexpected search_resume offset: {resume_off} (cap={})",
+        pre_cap.len()
+    );
+
+    // 2. Dual-stream Both: saturated stdout keeps spamming while stderr emits target after 80ms;
+    //    wait_event count stays minimal (no busy wakeup loop on stdout).
+    let err_job = Arc::clone(&job);
+    let err_writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        err_job.handle.stderr().push(b"READY_ON_STDERR\n");
+    });
+    let both_matcher =
+        TextMatcher::Literal(LiteralFinder::new(&["READY_ON_STDERR".to_string()], false));
+    let both_abort_finder = LiteralFinder::new(&["FATAL_BOTH".to_string()], false);
+    let both_plan = WaitPlan {
+        ready_stream: Some(StreamSelection::Both),
+        abort_stream: Some(StreamSelection::Both),
+        query: ScanQuery {
+            ready: Some(&both_matcher),
+            ready_line_end: None,
+            abort: AbortQuery {
+                literals: Some(&both_abort_finder),
+                error_regex: Some(error_abort_regex()),
+            },
+            strip_ansi: true,
+            fallback: legacy_fallback_encoding(),
+        },
+    };
+    let counting = CountingTarget {
+        job: &job,
+        wait_calls: AtomicUsize::new(0),
+    };
+    let both_res = run_wait_loop(
+        &counting,
+        &both_plan,
+        &WaitOptions {
+            wait_ms: 5_000,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(both_res.wait_reason, "matched");
+    let bm = both_res.matched.expect("stderr ready match");
+    assert_eq!(bm.stream, "stderr");
+    assert_eq!(bm.text, "READY_ON_STDERR");
+    let wait_calls = counting.wait_calls.load(Ordering::Relaxed);
+    assert!(
+        wait_calls <= 4,
+        "expected minimal wait_event calls with capped stdout, got {wait_calls}"
+    );
+
+    let _ = err_writer.await;
+    stop_spam.cancel();
+    let _ = spammer.await;
+    reg.kill_all_jobs().await;
+
+    // 3. `wait_for_port` + `abort_on_text` with saturated spamming stdout continues waiting for
+    //    the TCP port and returns `"listening"` when the port binds ~80ms later.
+    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    if !ps_exe.is_file() {
+        let _ = crate::shared::require_env_test(
+            "text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abort_wait: Windows PowerShell unavailable",
+        );
+        return;
+    }
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe port");
+    let port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+
+    let script = format!(
+        "Start-Sleep -Milliseconds 80; \
+         $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, {port}); \
+         $l.Start(); Start-Sleep -Seconds 15; $l.Stop()"
+    );
+    let spawned_ps = spawn_process(&SpawnSpec {
+        executable: ps_exe,
+        args: vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            script,
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .expect("spawn powershell listener");
+    let ps_handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned: spawned_ps,
+        runtime: Runtime::Pwsh,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+        wsl: None,
+    })
+    .expect("wrap ps handle");
+    let port_job = reg
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: None,
+            runtime: Runtime::Pwsh,
+            distro: None,
+            command: "port wait spill saturation".into(),
+            cwd: std::env::temp_dir().display().to_string(),
+            handle: ps_handle,
+            requested_timeout_ms: 20_000,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .expect("register port job");
+
+    port_job
+        .handle
+        .stdout()
+        .saturate_without_spill_for_test(b"SATURATED_PORT_STDOUT\n");
+    let port_spam_job = Arc::clone(&port_job);
+    let stop_port_spam = CancellationToken::new();
+    let port_spam_cancel = stop_port_spam.clone();
+    let port_spammer = tokio::spawn(async move {
+        while !port_spam_cancel.is_cancelled() {
+            port_spam_job
+                .handle
+                .stdout()
+                .push(b"noisy-port-bytes-past-cap\n");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let port_spec_stdout = ReadyPortSpec {
+        port,
+        abort_on_text: vec!["FATAL_PORT_ABORT".to_string()],
+        abort_on_error: true,
+        abort_stream: StreamSelection::Stdout,
+        case_insensitive: false,
+    };
+    let port_out = wait_for_port(
+        &port_job,
+        &port_spec_stdout,
+        &WaitOptions {
+            wait_ms: 10_000,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        port_out.wait_reason, "listening",
+        "log_truncated abort monitor must not abort or short-circuit port wait: {port_out:?}"
+    );
+    assert_eq!(port_out.port, port);
+    assert_eq!(port_out.owned_by_job, Some(true));
+
+    let port_spec_both = ReadyPortSpec {
+        abort_stream: StreamSelection::Both,
+        ..port_spec_stdout
+    };
+    let port_out_both = wait_for_port(
+        &port_job,
+        &port_spec_both,
+        &WaitOptions {
+            wait_ms: 5_000,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(port_out_both.wait_reason, "listening");
+
+    stop_port_spam.cancel();
+    let _ = port_spammer.await;
+    reg.kill_all_jobs().await;
 }

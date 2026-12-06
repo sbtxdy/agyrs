@@ -4,7 +4,7 @@ use super::{
     BashCandidate, BashDetection, DetectError, EnvSnapshot, MSYS_SUBDIRS, NETWORK_PROBE_CAP,
     PathLookupFilter, ProbeResult, RuntimeCache, RuntimeKind, clean_configured_path,
     lookup_path_async, parent_dir_key, probe_candidates_ordered, probe_path,
-    probe_paths_concurrent, resolve_absolute,
+    probe_paths_concurrent, resolve_absolute, retry_unchecked_candidates,
 };
 use crate::env::path_stat::is_network_path;
 use regex::Regex;
@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-const MSYS_TOOLS_BUDGET: Duration = Duration::from_millis(200);
+const MSYS_TOOLS_BUDGET: Duration = Duration::from_millis(500);
 
 static WSL_BASH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -226,6 +226,8 @@ struct BashScanState<'a> {
     hit: Option<(String, PathBuf)>,
     env_directory: bool,
     incomplete: bool,
+    unchecked_bash: Vec<(usize, PathBuf)>,
+    unchecked_git: Vec<PathBuf>,
 }
 
 impl<'a> BashScanState<'a> {
@@ -240,6 +242,8 @@ impl<'a> BashScanState<'a> {
             hit: None,
             env_directory: false,
             incomplete: false,
+            unchecked_bash: Vec::new(),
+            unchecked_git: Vec::new(),
         }
     }
 
@@ -266,6 +270,120 @@ impl<'a> BashScanState<'a> {
         self.is_done()
     }
 
+    fn backfill_retry_hit(&mut self, from_unchecked_idx: usize, hit_path: &Path) -> Option<usize> {
+        let hit_lower = hit_path.to_string_lossy().to_ascii_lowercase();
+        let cand_idx = self.unchecked_bash[from_unchecked_idx..]
+            .iter()
+            .find(|(_, p)| p.to_string_lossy().to_ascii_lowercase() == hit_lower)
+            .map(|(idx, _)| *idx)?;
+        self.candidates[cand_idx].resolved = Some(hit_path.to_path_buf());
+        self.candidates[cand_idx].incomplete = false;
+        Some(cand_idx)
+    }
+
+    async fn retry_unchecked_pass2(
+        &mut self,
+        git_path: &mut Option<PathBuf>,
+        bash_cand_before_git: usize,
+    ) -> Result<(), DetectError> {
+        if self.hit.is_some() || !self.incomplete || self.remaining().is_zero() {
+            return Ok(());
+        }
+
+        let mut bash_still_unresolved = !self.unchecked_bash.is_empty();
+        if !self.unchecked_bash.is_empty() {
+            let retry_paths: Vec<PathBuf> =
+                self.unchecked_bash.iter().map(|(_, p)| p.clone()).collect();
+            let (retry_hit, retry_unresolved) =
+                retry_unchecked_candidates(&retry_paths, 0, self.deadline, self.cancel).await?;
+            bash_still_unresolved = retry_unresolved;
+            if let Some(hit_path) = retry_hit {
+                let mut scoop_incomplete = false;
+                let mut hit_after_git = true;
+                if let Some(cand_idx) = self.backfill_retry_hit(0, &hit_path) {
+                    hit_after_git = cand_idx >= bash_cand_before_git;
+                    let label = self.candidates[cand_idx].label.clone();
+                    if label == "PATH (bash)"
+                        && let Some(shim_root) = scoop_root_from_shim(&hit_path)
+                    {
+                        let scoop_git_roots = [shim_root.join("apps").join("git").join("current")];
+                        self.incomplete = false;
+                        self.probe_candidates(install_bash_candidates(&scoop_git_roots))
+                            .await?;
+                        scoop_incomplete = self.incomplete;
+                    }
+                    if self.hit.is_none() {
+                        self.hit = Some((label, hit_path));
+                    }
+                } else {
+                    self.hit = Some((hit_path.to_string_lossy().into_owned(), hit_path));
+                }
+                self.incomplete = retry_unresolved
+                    || scoop_incomplete
+                    || (hit_after_git && !self.unchecked_git.is_empty());
+            } else if !retry_unresolved {
+                for (idx, _) in &self.unchecked_bash {
+                    self.candidates[*idx].incomplete = false;
+                }
+            }
+        }
+
+        if self.hit.is_none() && !self.unchecked_git.is_empty() && !self.remaining().is_zero() {
+            let (git_hit, git_unresolved) =
+                retry_unchecked_candidates(&self.unchecked_git, 0, self.deadline, self.cancel)
+                    .await?;
+            let mut derived_incomplete = false;
+            if let Some(found_git) = git_hit {
+                if git_path.is_none() {
+                    *git_path = Some(found_git.clone());
+                }
+                if let Some(root) = git_install_root(&found_git) {
+                    let before_unchecked = self.unchecked_bash.len();
+                    self.incomplete = false;
+                    self.probe_candidates(install_bash_candidates(&[root]))
+                        .await?;
+                    derived_incomplete = self.incomplete;
+                    if self.hit.is_none()
+                        && self.unchecked_bash.len() > before_unchecked
+                        && !self.remaining().is_zero()
+                    {
+                        let derived_paths: Vec<PathBuf> = self.unchecked_bash[before_unchecked..]
+                            .iter()
+                            .map(|(_, p)| p.clone())
+                            .collect();
+                        let (derived_hit, derived_unresolved) = retry_unchecked_candidates(
+                            &derived_paths,
+                            0,
+                            self.deadline,
+                            self.cancel,
+                        )
+                        .await?;
+                        derived_incomplete = derived_unresolved;
+                        if let Some(hit_path) = derived_hit {
+                            if let Some(cand_idx) =
+                                self.backfill_retry_hit(before_unchecked, &hit_path)
+                            {
+                                let label = self.candidates[cand_idx].label.clone();
+                                self.hit = Some((label, hit_path));
+                            } else {
+                                self.hit =
+                                    Some((hit_path.to_string_lossy().into_owned(), hit_path));
+                            }
+                        } else if !derived_unresolved {
+                            for (idx, _) in &self.unchecked_bash[before_unchecked..] {
+                                self.candidates[*idx].incomplete = false;
+                            }
+                        }
+                    }
+                }
+            }
+            self.incomplete = bash_still_unresolved || git_unresolved || derived_incomplete;
+        } else if self.hit.is_none() && !bash_still_unresolved && self.unchecked_git.is_empty() {
+            self.incomplete = false;
+        }
+        Ok(())
+    }
+
     async fn probe_env_override(&mut self, name: &str, raw: &str) -> Result<(), DetectError> {
         let cleaned = clean_configured_path(raw);
         if cleaned.is_empty() {
@@ -285,11 +403,15 @@ impl<'a> BashScanState<'a> {
             }
             ProbeResult::Present(info) => {
                 self.env_directory = info.is_dir;
-                (info.is_file.then_some(resolved), false)
+                (info.is_file.then_some(resolved.clone()), false)
             }
             ProbeResult::Absent => (None, false),
         };
+        let cand_idx = self.candidates.len();
         self.record(format!("{name} env"), found, unchecked);
+        if unchecked {
+            self.unchecked_bash.push((cand_idx, resolved));
+        }
         Ok(())
     }
 
@@ -313,11 +435,16 @@ impl<'a> BashScanState<'a> {
         .await?;
         for ((label, path), pr) in items.into_iter().zip(results) {
             let (found, unchecked) = match pr {
-                ProbeResult::Present(info) if info.is_file => (Some(path), false),
+                ProbeResult::Present(info) if info.is_file => (Some(path.clone()), false),
                 ProbeResult::Unchecked => (None, true),
                 _ => (None, false),
             };
-            if self.record(label, found, unchecked) {
+            let cand_idx = self.candidates.len();
+            let done = self.record(label, found, unchecked);
+            if unchecked {
+                self.unchecked_bash.push((cand_idx, path));
+            }
+            if done {
                 break;
             }
         }
@@ -400,6 +527,7 @@ pub(super) async fn detect_bash_with_cache(
     }
 
     // 3. Infer Git install roots from `git` on PATH (checking subsequent git entries if the first has no bash)
+    let bash_cand_before_git = state.candidates.len();
     if !state.is_done() {
         let git_lookup = lookup_path_async(
             "git",
@@ -412,6 +540,7 @@ pub(super) async fn detect_bash_with_cache(
         )
         .await?;
         state.incomplete |= git_lookup.incomplete;
+        state.unchecked_git.extend(git_lookup.unchecked);
         git_path = git_lookup.paths.first().cloned();
         let inferred_roots: Vec<PathBuf> = git_lookup
             .paths
@@ -446,11 +575,17 @@ pub(super) async fn detect_bash_with_cache(
                 .await?;
         }
         if !state.is_done() {
+            let cand_idx = state.candidates.len();
             state.record(
                 "PATH (bash)".to_string(),
                 found_path,
                 bash_lookup.incomplete,
             );
+            if bash_lookup.incomplete {
+                for p in bash_lookup.unchecked {
+                    state.unchecked_bash.push((cand_idx, p));
+                }
+            }
         } else {
             state.incomplete |= bash_lookup.incomplete;
         }
@@ -480,6 +615,10 @@ pub(super) async fn detect_bash_with_cache(
         extra_paths.push(PathBuf::from(&drive).join(r"cygwin64\bin\bash.exe"));
         state.probe_candidates(extra_paths).await?;
     }
+
+    state
+        .retry_unchecked_pass2(&mut git_path, bash_cand_before_git)
+        .await?;
 
     let Some((source, bash_path)) = state.hit else {
         if state.incomplete {

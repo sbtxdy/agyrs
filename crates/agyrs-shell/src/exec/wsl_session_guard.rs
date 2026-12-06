@@ -63,6 +63,12 @@ impl SessionWslGuard {
         !self.unhealthy.load(Ordering::Acquire) && !*self.ended_rx.borrow()
     }
 
+    fn has_live_watchers(&self) -> bool {
+        let mut map = self.watchers.lock();
+        map.retain(|_, weak| weak.strong_count() > 0);
+        !map.is_empty()
+    }
+
     pub(super) fn register_scope(&self, unit_name: &str, control: &Arc<WslScopeControl>) {
         let mut map = self.watchers.lock();
         if map.len() >= 64 {
@@ -127,7 +133,9 @@ impl SessionWslGuard {
     }
 
     pub(super) async fn stop_scope(&self, unit_name: &str, timeout: Duration) -> Option<String> {
-        let reply = self.rpc("STOP", unit_name, timeout, true).await?;
+        let reply = self
+            .rpc("STOP", unit_name, timeout, timeout >= WSL_CONTROL_TIMEOUT)
+            .await?;
         let mut parts = reply.splitn(2, ' ');
         let rc: i32 = parts.next()?.parse().ok()?;
         let state = parts.next().unwrap_or("").trim();
@@ -140,7 +148,8 @@ impl SessionWslGuard {
         timeout: Duration,
     ) -> Option<Result<String, ()>> {
         let encoded = BASE64_STANDARD.encode(linux_candidate.as_bytes());
-        let reply = self.rpc("CWD", &encoded, timeout, true).await?;
+        let evict_on_timeout = timeout >= WSL_CONTROL_TIMEOUT || !self.has_live_watchers();
+        let reply = self.rpc("CWD", &encoded, timeout, evict_on_timeout).await?;
         let mut parts = reply.splitn(2, ' ');
         let rc: i32 = parts.next()?.parse().ok()?;
         if rc != 0 {

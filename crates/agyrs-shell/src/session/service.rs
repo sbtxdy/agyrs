@@ -292,7 +292,7 @@ impl ExecutionService {
         .await
     }
 
-    /// Paginated `job_list` query against this session's jobs and retained foreground logs.
+    /// `job_list` query against this session's jobs and retained foreground logs.
     pub fn list_jobs(&self, req: &JobListRequest, compact_screen_budget: Option<usize>) -> Value {
         list_job_summaries(&self.jobs, req, compact_screen_budget)
     }

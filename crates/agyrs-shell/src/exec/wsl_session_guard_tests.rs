@@ -455,3 +455,182 @@ async fn acquire_session_guard_handles_cancel_missing_exe_and_sync_drain_kills_h
         "hung session guard pid {hung_pid} must be terminated on sync drain"
     );
 }
+
+#[tokio::test]
+async fn wsl_short_cwd_budget_with_active_sibling_does_not_evict_shared_guard() {
+    let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    if !ps_exe.is_file() {
+        let _ = crate::shared::require_env_test(
+            "wsl_short_cwd_budget_with_active_sibling_does_not_evict_shared_guard: Windows PowerShell unavailable",
+        );
+        return;
+    }
+
+    let script = r#"
+[Console]::Out.Write("ready`n"); [Console]::Out.Flush()
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $parts = $line.Split(' ', 3)
+  if ($parts[0] -eq 'CWD') {
+    $seq = $parts[1]
+    $raw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[2]))
+    if ($raw -eq '/slow/cwd') {
+      Start-Sleep -Milliseconds 300
+    }
+    $out = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('/real/cwd'))
+    [Console]::Out.Write("REPLY $seq 0 $out`n")
+    [Console]::Out.Flush()
+  }
+}
+"#;
+
+    let session_id = 910_000_006;
+    let distro = "MockShortCwdSiblingDistro";
+    let mock = spawn_mock_session_guard_for_test(
+        session_id,
+        distro,
+        ps_exe,
+        vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            script.to_string(),
+        ],
+    );
+    assert!(
+        mock.wait_ready_blocking(Duration::from_secs(8)),
+        "mock session guard must become ready"
+    );
+
+    let sibling = mock.bind_control(
+        PathBuf::from(r"C:\__agyrs_nonexistent_fake_wsl__.exe"),
+        distro,
+        "agyrs-shell-cwd-sibling",
+    );
+
+    let short_res =
+        probe_wsl_cwd_via_session_guard(session_id, distro, "/slow/cwd", Duration::from_millis(80))
+            .await;
+    assert_eq!(short_res, None);
+    assert!(
+        mock.is_alive(),
+        "short CWD timeout with an active sibling must not mark shared guard unhealthy"
+    );
+    assert!(is_session_guard_registered_for_test(session_id, distro));
+    assert!(
+        !sibling.is_session_aborted(),
+        "active sibling scope must not be aborted on short CWD budget timeout"
+    );
+
+    let recovered =
+        probe_wsl_cwd_via_session_guard(session_id, distro, "/fast/cwd", Duration::from_secs(2))
+            .await;
+    assert_eq!(recovered, Some(Ok("/real/cwd".to_string())));
+
+    drop(sibling);
+    drain_session_daemons(session_id).await;
+    mock.monitor
+        .join()
+        .expect("mock session guard monitor must exit cleanly");
+}
+
+#[tokio::test]
+async fn session_guard_py_uses_sub_5s_timeouts_cwd_isolation_and_thread_locks() {
+    fn parse_py_float(src: &str, name: &str) -> f64 {
+        let prefix = format!("{name} = ");
+        src.lines()
+            .find_map(|line| line.trim().strip_prefix(&prefix))
+            .and_then(|val| val.trim().parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("missing float constant {name} in SESSION_GUARD_PY"))
+    }
+
+    fn extract_call_args(after_open: &str) -> &str {
+        let mut depth = 1usize;
+        for (idx, ch) in after_open.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after_open[..idx];
+                    }
+                }
+                _ => {}
+            }
+        }
+        after_open
+    }
+
+    let query_timeout = parse_py_float(SESSION_GUARD_PY, "SYSTEMCTL_QUERY_TIMEOUT_SECS");
+    let stop_timeout = parse_py_float(SESSION_GUARD_PY, "STOP_TOTAL_TIMEOUT_SECS");
+    let control_secs = WSL_CONTROL_TIMEOUT.as_secs_f64();
+    assert!(
+        query_timeout > 0.0 && query_timeout < control_secs,
+        "SYSTEMCTL_QUERY_TIMEOUT_SECS ({query_timeout}) must be < {control_secs}"
+    );
+    assert!(
+        stop_timeout > 0.0 && stop_timeout < control_secs,
+        "STOP_TOTAL_TIMEOUT_SECS ({stop_timeout}) must be < {control_secs}"
+    );
+    assert!(query_timeout <= stop_timeout);
+
+    let run_calls: Vec<&str> = SESSION_GUARD_PY.split("subprocess.run(").skip(1).collect();
+    assert!(!run_calls.is_empty());
+    for call in run_calls {
+        let call_args = extract_call_args(call);
+        assert!(
+            call_args.contains("cwd=\"/\""),
+            "subprocess.run call missing cwd=\"/\": {call_args}"
+        );
+    }
+
+    for required in [
+        "threading",
+        "emit_lock = threading.Lock()",
+        "watched_lock = threading.Lock()",
+        "poll_lock = threading.Lock()",
+        "rpc_slots = threading.BoundedSemaphore(16)",
+        "daemon=True",
+    ] {
+        assert!(
+            SESSION_GUARD_PY.contains(required),
+            "SESSION_GUARD_PY missing required concurrency guard: {required}"
+        );
+    }
+
+    if let Ok(py_exe) =
+        crate::env::detect_python(false, Duration::from_secs(2), CancellationToken::new()).await
+    {
+        let output = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            use std::os::windows::process::CommandExt;
+
+            let mut cmd = std::process::Command::new(py_exe);
+            cmd.args([
+                "-I",
+                "-S",
+                "-c",
+                "import ast, sys, threading; ast.parse(sys.stdin.read())",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(crate::win32::CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().expect("spawn host python for ast.parse check");
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(SESSION_GUARD_PY.as_bytes())
+                    .expect("write SESSION_GUARD_PY to python stdin");
+            }
+            child
+                .wait_with_output()
+                .expect("wait_with_output for python ast.parse")
+        })
+        .await
+        .expect("python ast.parse task panicked");
+        assert!(
+            output.status.success(),
+            "python -I -S validation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

@@ -91,6 +91,7 @@ struct ChannelInner {
     spill_path: Option<PathBuf>,
     spill_bytes_written: u64,
     spill_truncated: bool,
+    spill_opening: bool,
     spill_write_error: Option<String>,
     spill_read_error: Option<String>,
     total_bytes: u64,
@@ -105,6 +106,7 @@ impl ChannelInner {
     fn apply_spill_meta(&mut self, meta: SpillMeta) {
         self.spill_bytes_written = meta.bytes_written;
         self.spill_truncated = meta.truncated;
+        self.spill_opening = false;
         if meta.write_error.is_some() {
             self.spill_write_error = meta.write_error;
         }
@@ -151,6 +153,7 @@ impl OutputChannel {
             spill_path: None,
             spill_bytes_written: 0,
             spill_truncated: false,
+            spill_opening: false,
             spill_write_error: None,
             spill_read_error: None,
             total_bytes: 0,
@@ -243,6 +246,9 @@ impl OutputChannel {
                         inner.tail_ring.push(&inner.memory);
                     }
                     let captured = (self.shared.spill_cap > 0).then(|| inner.memory.clone());
+                    if captured.is_some() {
+                        inner.spill_opening = true;
+                    }
                     let room = self.shared.memory_cap.saturating_sub(inner.memory.len());
                     if room > 0 {
                         let take = room.min(chunk.len());
@@ -351,6 +357,7 @@ impl OutputChannel {
         inner.tail_ring.push(data);
         inner.total_bytes = data.len() as u64;
         inner.head_truncated = true;
+        inner.spill_opening = false;
         self.shared
             .total_bytes
             .store(inner.total_bytes, Ordering::Release);
@@ -366,6 +373,8 @@ impl OutputChannel {
         }
         if inner.spill_path.is_some() || inner.spill_bytes_written > 0 {
             inner.spill_truncated
+        } else if inner.spill_opening {
+            false
         } else {
             inner.head_truncated
         }

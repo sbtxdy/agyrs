@@ -161,12 +161,16 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_ordering_places_pid_summary_ahead_of_owners_and_listeners() {
+    fn diagnostic_ordering_places_priority_keys_ahead_of_body_and_strips_false_truncated() {
         let payload = json!({
             "owners": [{ "pid": 42 }],
-            "server": { "pid": 1 },
-            "ok": true,
-            "pid_summary": { "total": 1, "pids": [42] },
+            "port_listeners": [{ "pid": 7, "port": 8080 }],
+            "excluded": ["system"],
+            "port": 8080,
+            "warnings": ["partial scan"],
+            "hint": "stop owner",
+            "error_code": "PORT_IN_USE",
+            "ok": false,
             "path": "C:\\demo.txt",
             "truncated": false
         });
@@ -177,10 +181,20 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        let pid_pos = keys.iter().position(|k| *k == "pid_summary").unwrap();
-        let owners_pos = keys.iter().position(|k| *k == "owners").unwrap();
-        assert_eq!(keys[0], "ok");
-        assert!(pid_pos < owners_pos);
+        assert_eq!(
+            keys,
+            vec![
+                "ok",
+                "error_code",
+                "hint",
+                "warnings",
+                "port",
+                "excluded",
+                "port_listeners",
+                "owners",
+                "path",
+            ]
+        );
         assert!(!keys.contains(&"truncated"));
     }
 

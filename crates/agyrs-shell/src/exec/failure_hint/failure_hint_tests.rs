@@ -29,7 +29,11 @@ fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
     // apply_patch hint
     let mut patch = base_ctx("apply_patch", "bash: apply_patch: command not found\n");
     patch.exit_code = 127;
-    assert!(diagnose_failure_hint(&patch).unwrap().contains("git apply"));
+    let hint = diagnose_failure_hint(&patch).expect("apply_patch misuse hint expected");
+    assert!(hint.contains("apply_edits"), "hint={hint}");
+    assert!(hint.contains("edit_file"), "hint={hint}");
+    assert!(hint.contains("git apply"), "hint={hint}");
+    assert!(!hint.contains("tool apply_patch"), "hint={hint}");
 }
 
 #[test]

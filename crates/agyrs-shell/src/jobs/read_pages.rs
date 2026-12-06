@@ -357,7 +357,7 @@ pub(super) fn attach_job_read_hint(
             .is_some_and(|r| {
                 matches!(
                     r,
-                    "exited" | "aborted_on_text" | "aborted_on_error" | "timeout"
+                    "exited" | "aborted_on_text" | "aborted_on_error" | "timeout" | "log_truncated"
                 )
             });
     let paging = !diagnostic_tail

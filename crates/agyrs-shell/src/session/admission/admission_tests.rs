@@ -394,3 +394,85 @@ async fn wsl_session_guard_marks_unhealthy_on_timeout_and_deducts_admission_budg
     let _ = guard_slow.monitor.join();
     drain_session_daemons_sync(sid_deduct);
 }
+
+#[tokio::test]
+async fn pwsh_admission_probes_real_python_and_demotes_windowsapps_on_path() {
+    let host_path = effective_process_path(false);
+    if !has_windowsapps_on_path(&host_path) {
+        let _ = crate::shared::require_env_test(
+            "admission_tests: Microsoft\\WindowsApps not present on host PATH",
+        );
+        return;
+    }
+    let Ok(expected_py) =
+        detect_python(false, Duration::from_secs(2), CancellationToken::new()).await
+    else {
+        let _ = crate::shared::require_env_test(
+            "admission_tests: real Python unavailable for Pwsh WindowsApps demotion test",
+        );
+        return;
+    };
+    let Some(expected_py_dir) = expected_py.parent().map(Path::to_path_buf) else {
+        return;
+    };
+
+    let ws = StaticWorkspaceProvider::new(std::env::temp_dir());
+    let mut req = sample_req("python --version", None);
+    req.runtime = Runtime::Pwsh;
+
+    let out = admit_execution(
+        &req,
+        &ws,
+        &AuditTarget::Disabled,
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    let launch = match out {
+        AdmissionOutcome::Admitted(launch) => launch,
+        AdmissionOutcome::Rejected(v) if v["error_code"] == "PWSH_NOT_FOUND" => {
+            let _ = crate::shared::require_env_test(
+                "admission_tests: PowerShell 7 unavailable (PWSH_NOT_FOUND)",
+            );
+            return;
+        }
+        AdmissionOutcome::Rejected(v) => panic!("unexpected Pwsh admission rejection: {v}"),
+    };
+
+    assert_eq!(launch.known_python_dir.as_ref(), Some(&expected_py_dir));
+
+    let path_val = launch
+        .env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())
+        .expect("launch.env must contain PATH");
+    let norm = |s: &str| {
+        s.trim()
+            .trim_matches('"')
+            .trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let expected_norm = norm(&expected_py_dir.to_string_lossy());
+    let entries: Vec<&str> = path_val
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let py_pos = entries
+        .iter()
+        .position(|e| norm(e) == expected_norm)
+        .expect("real Python directory must appear in launch.env PATH");
+    let wa_pos = entries
+        .iter()
+        .position(|e| has_windowsapps_on_path(e))
+        .expect("WindowsApps directory must appear in launch.env PATH");
+    assert!(
+        py_pos < wa_pos,
+        "expected real Python dir ({}) before WindowsApps ({}) in PATH: {path_val}",
+        expected_py_dir.display(),
+        entries[wa_pos]
+    );
+}

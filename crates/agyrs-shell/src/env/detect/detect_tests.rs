@@ -925,3 +925,102 @@ fn configured_bash_prefers_canonical_name_and_falls_back_to_legacy_alias() {
     assert_eq!(blank.bash_override(), Some(("AGYRS_SHELL_BASH", "legacy")));
     assert_ne!(configured.bash_cache_key(), blank.bash_cache_key());
 }
+
+#[tokio::test]
+async fn detect_retries_transiently_slow_local_dir_within_remaining_budget() {
+    let root =
+        std::env::temp_dir().join(format!("gitbash-retry-slow-local-{}", uuid::Uuid::new_v4()));
+    let slow_ok_dir = root.join("SlowOkGit").join("usr").join("bin");
+    std::fs::create_dir_all(&slow_ok_dir).unwrap();
+    let slow_ok_exe = slow_ok_dir.join("bash.exe");
+    std::fs::write(&slow_ok_exe, b"real-bash").unwrap();
+
+    let hung_dir = PathBuf::from(r"Z:\offline-hung");
+    let hung_exe = hung_dir.join("bash.exe");
+    assert!(!is_network_path(&hung_exe.to_string_lossy()));
+
+    let hung_key = parent_dir_key(&hung_exe);
+    let slow_ok_key = parent_dir_key(&slow_ok_exe);
+    let hung_key_cb = hung_key.clone();
+    let slow_ok_key_cb = slow_ok_key.clone();
+    let stat_fn = move |p: &Path| {
+        let key = parent_dir_key(p);
+        if key == hung_key_cb {
+            std::thread::sleep(Duration::from_millis(3_000));
+            return ProbeResult::Absent;
+        }
+        if key == slow_ok_key_cb {
+            std::thread::sleep(Duration::from_millis(320));
+        }
+        stat_local_sync(p)
+    };
+
+    let total_deadline = Instant::now() + Duration::from_millis(1_500);
+    let candidates = vec![hung_exe.clone(), slow_ok_exe.clone()];
+    let mut skipped_dirs = HashSet::new();
+
+    let pass1 = probe_ordered_with(
+        &candidates,
+        total_deadline,
+        &CancellationToken::new(),
+        &mut skipped_dirs,
+        Some(0),
+        stat_fn.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass1.len(), 2);
+    assert!(matches!(pass1[0], ProbeResult::Unchecked));
+    assert!(matches!(pass1[1], ProbeResult::Unchecked));
+    assert!(skipped_dirs.contains(&hung_key));
+    assert!(skipped_dirs.contains(&slow_ok_key));
+
+    let pass2_start = Instant::now();
+    let (hit, higher_unresolved) = retry_unchecked_candidates_with(
+        &candidates,
+        0,
+        total_deadline,
+        &CancellationToken::new(),
+        stat_fn.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hit.as_ref(), Some(&slow_ok_exe));
+    assert!(
+        higher_unresolved,
+        "pending 3s hung directory ahead of hit must report higher_priority_unresolved = true"
+    );
+    assert!(
+        pass2_start.elapsed() < Duration::from_millis(900),
+        "Pass 2 took {:?}, must not wait for 3s hung directory",
+        pass2_start.elapsed()
+    );
+
+    let hung_only = retry_unchecked_candidates_with(
+        &[hung_exe],
+        0,
+        Instant::now() + Duration::from_millis(200),
+        &CancellationToken::new(),
+        stat_fn,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hung_only, (None, true));
+
+    let missing_exe = root.join("SlowMissing").join("bash.exe");
+    let slow_absent_res = retry_unchecked_candidates_with(
+        &[missing_exe],
+        0,
+        Instant::now() + Duration::from_millis(500),
+        &CancellationToken::new(),
+        |_p| {
+            std::thread::sleep(Duration::from_millis(80));
+            ProbeResult::Absent
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(slow_absent_res, (None, false));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

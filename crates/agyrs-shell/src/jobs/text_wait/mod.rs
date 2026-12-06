@@ -3,7 +3,9 @@
 //! cursor mapping, and lossless `search_resume`.
 
 mod error_abort;
+mod regex_scanner;
 mod scanner;
+mod wait_loop;
 
 use crate::jobs::registry::{JobRecord, OutputSnapshot, wait_for_job_event_since};
 use crate::jobs::service::StreamSelection;
@@ -14,8 +16,9 @@ use regex::{Regex, RegexBuilder};
 use scanner::{LiteralStreamState, PageCfg, RegexLineState, utf16_len};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+use wait_loop::{WaitPlan, build_scanners, run_wait_loop};
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -386,8 +389,10 @@ impl<'a> ReadyEngine<'a> {
 
 struct StreamScanner<'a> {
     stream: &'static str,
+    channel: &'a OutputChannel,
     ready: Option<ReadyEngine<'a>>,
     abort: Option<AbortEngine<'a>>,
+    capped: bool,
 }
 
 impl<'a> StreamScanner<'a> {
@@ -420,9 +425,19 @@ impl<'a> StreamScanner<'a> {
         };
         Self {
             stream,
+            channel,
             ready,
             abort,
+            capped: false,
         }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.is_some()
+    }
+
+    fn has_pending(&self) -> bool {
+        matches!(&self.ready, Some(ReadyEngine::Literal(l)) if l.has_pending())
     }
 
     fn skipped(&self) -> usize {
@@ -504,179 +519,6 @@ impl<'a> StreamScanner<'a> {
             return (hit.map(ScanHit::Abort), more);
         }
         (None, false)
-    }
-}
-
-struct WaitPlan<'a> {
-    ready_stream: Option<StreamSelection>,
-    abort_stream: Option<StreamSelection>,
-    query: ScanQuery<'a>,
-}
-
-fn build_scanners<'a, T: WaitTarget>(
-    target: &'a T,
-    plan: &WaitPlan<'_>,
-    opts: &WaitOptions,
-) -> Vec<StreamScanner<'a>> {
-    let mut scanners = Vec::with_capacity(2);
-    for (name, ch, start) in [
-        ("stdout", target.stdout(), opts.offset_bytes.unwrap_or(0)),
-        (
-            "stderr",
-            target.stderr(),
-            opts.stderr_offset_bytes.unwrap_or(0),
-        ),
-    ] {
-        if name == "stderr" && target.merge_stderr() {
-            continue;
-        }
-        let watch_ready = plan.ready_stream.is_some_and(|s| s.includes_name(name));
-        let watch_abort = plan.abort_stream.is_some_and(|s| s.includes_name(name));
-        if watch_ready || watch_abort {
-            scanners.push(StreamScanner::new(
-                name,
-                ch,
-                start,
-                watch_ready,
-                watch_abort,
-                &plan.query,
-            ));
-        }
-    }
-    scanners
-}
-
-async fn run_wait_loop<T: WaitTarget>(
-    target: &T,
-    plan: &WaitPlan<'_>,
-    opts: &WaitOptions,
-    cancel: CancellationToken,
-) -> TextWaitOutcome {
-    let mut scanners = build_scanners(target, plan, opts);
-
-    let page_cfg = PageCfg {
-        strip_ansi: plan.query.strip_ansi,
-        fallback: plan.query.fallback,
-        limit: None,
-    };
-    let deadline = Instant::now() + Duration::from_millis(opts.wait_ms);
-    let mut found: Option<TextMatch> = None;
-    let reason: &'static str;
-
-    loop {
-        if cancel.is_cancelled() {
-            reason = "cancelled";
-            break;
-        }
-        let before_scan = OutputSnapshot::capture(target.stdout(), target.stderr());
-        let mut backlog = false;
-        let mut ready_hit: Option<(usize, TextMatch)> = None;
-        let mut abort_hit: Option<AbortHit> = None;
-
-        for (idx, scanner) in scanners.iter_mut().enumerate() {
-            let (hit, has_more) = scanner.scan_page(&plan.query, page_cfg);
-            match hit {
-                Some(ScanHit::Abort(m)) => {
-                    abort_hit = Some(m);
-                    break;
-                }
-                Some(ScanHit::Ready(m)) => {
-                    ready_hit = Some((idx, m));
-                    break;
-                }
-                None => backlog |= has_more,
-            }
-        }
-
-        let mut wake_at = deadline;
-        let exited = !backlog && !target.is_running();
-        if abort_hit.is_none()
-            && ready_hit.is_none()
-            && (exited || plan.query.ready_line_end.is_none())
-        {
-            let now = Instant::now();
-            for (idx, scanner) in scanners.iter_mut().enumerate() {
-                match scanner.poll_pending(now, &mut wake_at, exited, &plan.query, page_cfg) {
-                    Some(ScanHit::Abort(m)) => {
-                        abort_hit = Some(m);
-                        break;
-                    }
-                    Some(ScanHit::Ready(m)) => {
-                        ready_hit = Some((idx, m));
-                        break;
-                    }
-                    None => {}
-                }
-            }
-        }
-
-        // Cross-stream abort always beats ready: drain any already-buffered bytes on other
-        // abort-watching streams from their current cursor before finalizing a ready hit.
-        if abort_hit.is_none()
-            && let Some((winner_idx, _)) = ready_hit.as_ref()
-        {
-            for (idx, scanner) in scanners.iter_mut().enumerate() {
-                if idx != *winner_idx
-                    && let Some(m) = scanner.drain_buffered_abort(&plan.query, page_cfg)
-                {
-                    abort_hit = Some(m);
-                    break;
-                }
-            }
-        }
-
-        if let Some(hit) = abort_hit {
-            found = Some(hit.matched);
-            reason = hit.reason;
-            break;
-        }
-        if let Some((_, m)) = ready_hit {
-            found = Some(m);
-            reason = "matched";
-            break;
-        }
-        if !backlog && !target.is_running() {
-            reason = "exited";
-            break;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            reason = "timeout";
-            break;
-        }
-        if backlog {
-            tokio::task::yield_now().await;
-        } else {
-            let wait_ms = wake_at
-                .saturating_duration_since(now)
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
-            target
-                .wait_event(wait_ms.max(1), &cancel, before_scan)
-                .await;
-        }
-    }
-
-    let skipped: usize = scanners.iter().map(StreamScanner::skipped).sum();
-    let search_resume = if matches!(reason, "timeout" | "cancelled") {
-        let mut sr = SearchResume::default();
-        for s in &scanners {
-            if s.stream == "stdout" {
-                sr.offset_bytes = Some(s.resume_offset());
-            } else {
-                sr.stderr_offset_bytes = Some(s.resume_offset());
-            }
-        }
-        (!sr.is_empty()).then_some(sr)
-    } else {
-        None
-    };
-
-    TextWaitOutcome {
-        wait_reason: reason,
-        matched: found,
-        long_lines_skipped: skipped,
-        search_resume,
     }
 }
 

@@ -3,7 +3,7 @@
 use super::{
     DetectError, EnvSnapshot, PathLookupFilter, ProbeResult, PythonAliasStatus, RuntimeCache,
     RuntimeKind, cached_registry_paths, clean_configured_path, expand_path_candidates,
-    lookup_path_async, probe_path,
+    lookup_path_async, probe_path, retry_unchecked_candidates,
 };
 use crate::env::path_stat::is_network_path;
 use crate::win32::CREATE_NO_WINDOW;
@@ -270,6 +270,7 @@ pub(super) async fn detect_native_with_snapshot(
         RuntimeKind::Python => ("python.exe", PathLookupFilter::PythonNonWindowsApps),
         RuntimeKind::Bash => unreachable!(),
     };
+    let min_len = u64::from(filter_mode == PathLookupFilter::PythonNonWindowsApps);
 
     let lookup = lookup_path_async(
         exe_name,
@@ -283,7 +284,22 @@ pub(super) async fn detect_native_with_snapshot(
     .await?;
 
     let mut found = lookup.paths.into_iter().next();
+    let mut incomplete = lookup.incomplete;
     let mut timed_out = lookup.incomplete;
+
+    if found.is_none()
+        && !lookup.unchecked.is_empty()
+        && !deadline.saturating_duration_since(Instant::now()).is_zero()
+    {
+        let (retry_hit, retry_incomplete) =
+            retry_unchecked_candidates(&lookup.unchecked, min_len, deadline, &cancel).await?;
+        incomplete = retry_incomplete;
+        if let Some(hit) = retry_hit {
+            found = Some(hit);
+        } else {
+            timed_out = retry_incomplete;
+        }
+    }
 
     // If no non-WindowsApps python.exe was found, check whether a WindowsApps entry points to a
     // verified official Python runtime or pymanager.exe installation (never executing Store stubs).
@@ -329,7 +345,7 @@ pub(super) async fn detect_native_with_snapshot(
         return Err(DetectError::not_found(kind));
     };
 
-    if use_global_cache && !lookup.incomplete && !is_network_path(&resolved.to_string_lossy()) {
+    if use_global_cache && !incomplete && !is_network_path(&resolved.to_string_lossy()) {
         cache.set(settings_key, Some(resolved.clone()));
     }
 
