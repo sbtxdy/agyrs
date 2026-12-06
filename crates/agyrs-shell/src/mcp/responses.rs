@@ -199,7 +199,7 @@ pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
     false
 }
 
-/// Format a structured JSON tool error (used for `doctor` and `wsl-doctor` working directory timeouts).
+/// Format a structured JSON tool error payload.
 /// Always sets `isError: true` and omits `structuredContent`.
 pub fn tool_error_json(payload: Value, compact: Option<bool>) -> Value {
     let presented = present_mcp_payload(payload, use_compact(compact), false, None);
@@ -212,13 +212,13 @@ mod tests {
 
     #[test]
     fn tool_invalid_params_matches_sdk_format_without_structured_content() {
-        let err = tool_invalid_params("doctor", "doctor.which expects one program name.");
+        let err = tool_invalid_params("exec", "command must be a non-empty string.");
         assert_eq!(err["isError"], Value::Bool(true));
         assert!(err.get("structuredContent").is_none());
         let text = err["content"][0]["text"].as_str().unwrap();
         assert_eq!(
             text,
-            "MCP error -32602: Invalid arguments for tool doctor: doctor.which expects one program name."
+            "MCP error -32602: Invalid arguments for tool exec: command must be a non-empty string."
         );
     }
 

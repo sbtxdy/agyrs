@@ -279,7 +279,8 @@ pub(crate) fn assemble_completed_result(
                     tail_bytes: Some(preview_budget),
                     context_lines: options.context_lines.unwrap_or(0),
                     max_matches: 0,
-                    offset: None,
+                    offset: (options.tail_lines.is_none() && options.tail_bytes.is_none())
+                        .then_some(0),
                     strip_ansi: strip_ansi_out,
                     encoding: None,
                 },

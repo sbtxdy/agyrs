@@ -1907,3 +1907,134 @@ async fn exec_non_head_tail_lines_and_filter_regex_fit_compact_screen_budget() {
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn exec_filter_regex_keeps_earliest_matches_when_exceeding_preview_budget() {
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir =
+        std::env::temp_dir().join(format!("gitbash-filter-preview-budget-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // >20 KiB of matching output, exceeding both plugin (9,216 B) and standalone (16,384 B)
+    // preview budgets so `select_log_lines` itself must keep the earliest matches.
+    let cmd = r#"awk 'BEGIN { for (i=1; i<=400; i++) printf "MATCH_%d: payload_0123456789_payload_0123456789_payload\n", i }'"#;
+
+    // (a1) Plugin compact screen budget (9,216 B) with filter_regex and no tail_lines/tail_bytes.
+    let plugin_res = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd.to_string(),
+                compact: Some(true),
+                options: ExecOptions {
+                    filter_regex: Some("MATCH_".to_string()),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let (plugin_compact, plugin_wire) =
+        present_to_json_string(plugin_res, PresentOptions::new(true, false, None));
+    assert!(
+        plugin_wire.len() <= DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        "filter_regex must fit <= {} B, got {}",
+        DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        plugin_wire.len()
+    );
+    assert_eq!(plugin_compact["truncated"], true);
+    assert!(plugin_compact["log_id"].as_str().is_some());
+    let plugin_out = plugin_compact["stdout"].as_str().unwrap_or("");
+    assert!(
+        plugin_out.contains("MATCH_1:"),
+        "must keep earliest match under plugin budget: {plugin_out}"
+    );
+    assert!(
+        !plugin_out.contains("MATCH_400:"),
+        "must trim tail under plugin budget: {plugin_out}"
+    );
+
+    // (a2) Default standalone preview budget (16,384 B, no compact_screen_budget shrink) also
+    // keeps earliest matches.
+    let default_res = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd.to_string(),
+                compact: Some(true),
+                options: ExecOptions {
+                    filter_regex: Some("MATCH_".to_string()),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (default_compact, _) =
+        present_to_json_string(default_res, PresentOptions::new(true, false, None));
+    assert_eq!(default_compact["truncated"], true);
+    assert!(default_compact["log_id"].as_str().is_some());
+    let default_out = default_compact["stdout"].as_str().unwrap_or("");
+    assert!(
+        default_out.contains("MATCH_1:"),
+        "must keep earliest match under default preview budget: {default_out}"
+    );
+    assert!(
+        !default_out.contains("MATCH_400:"),
+        "must trim tail under default preview budget: {default_out}"
+    );
+
+    // (b) Explicit tail_bytes keeps tail matches even with filter_regex.
+    let tail_res = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd.to_string(),
+                compact: Some(true),
+                options: ExecOptions {
+                    filter_regex: Some("MATCH_".to_string()),
+                    tail_bytes: Some(2048),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    let (tail_compact, tail_wire) =
+        present_to_json_string(tail_res, PresentOptions::new(true, false, None));
+    assert!(
+        tail_wire.len() <= DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        "tail_bytes filter_regex must fit <= {} B, got {}",
+        DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        tail_wire.len()
+    );
+    assert_eq!(tail_compact["truncated"], true);
+    assert!(tail_compact["log_id"].as_str().is_some());
+    let tail_out = tail_compact["stdout"].as_str().unwrap_or("");
+    assert!(
+        tail_out.contains("MATCH_400:"),
+        "must keep tail matches when tail_bytes is set: {tail_out}"
+    );
+    assert!(
+        !tail_out.contains("MATCH_1:"),
+        "must trim head matches when tail_bytes is set: {tail_out}"
+    );
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
