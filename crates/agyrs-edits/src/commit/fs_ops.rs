@@ -378,10 +378,18 @@ pub(crate) fn is_path_within_dir(target: &Path, root: &Path) -> bool {
 }
 
 /// Returns true if `target` is lexically within `root`, or on Windows when `canon_ok` holds
-/// and either path contains an 8.3 short-path segment (e.g. `RUNNER~1` vs `runneradmin`).
+/// and expanding genuine non-reparse-point 8.3 short-path segments (e.g. `RUNNER~1` ->
+/// `runneradmin`) places `target` within `root` without following symlinks or junctions.
 pub(crate) fn is_lexical_boundary_ok(target: &Path, root: &Path, canon_ok: bool) -> bool {
-    is_path_within_dir(target, root)
-        || (canon_ok && (has_windows_short_segment(target) || has_windows_short_segment(root)))
+    if is_path_within_dir(target, root) {
+        return true;
+    }
+    if canon_ok && (has_windows_short_segment(target) || has_windows_short_segment(root)) {
+        let expanded_target = expand_windows_short_segments(target);
+        let expanded_root = expand_windows_short_segments(root);
+        return is_path_within_dir(&expanded_target, &expanded_root);
+    }
+    false
 }
 
 pub(crate) fn is_within_boundary_root(
@@ -397,6 +405,31 @@ pub(crate) fn is_within_boundary_root(
 fn has_windows_short_segment(path: &Path) -> bool {
     path.components()
         .any(|c| c.as_os_str().to_string_lossy().contains('~'))
+}
+
+fn expand_windows_short_segments(path: &Path) -> PathBuf {
+    let norm = strip_windows_verbatim(normalize_lexical(path));
+    if !has_windows_short_segment(&norm) {
+        return norm;
+    }
+    let mut expanded = PathBuf::new();
+    for comp in norm.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            expanded.push(comp.as_os_str());
+            continue;
+        };
+        if !seg.to_string_lossy().contains('~') {
+            expanded.push(seg);
+            continue;
+        }
+        let candidate = expanded.join(seg);
+        if let Some(long_path) = resolve_windows_short_alias_path(&candidate) {
+            expanded = long_path;
+        } else {
+            expanded = candidate;
+        }
+    }
+    expanded
 }
 
 /// Returns true if any path segment targets Git internal metadata (`.git`),
@@ -461,13 +494,19 @@ pub(crate) struct DirCaseCache {
     dirs: Mutex<HashMap<PathBuf, Option<HashMap<String, OsString>>>>,
 }
 
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
 fn resolve_windows_short_leaf(dir: &Path, link_path: &Path) -> Option<PathBuf> {
     let base = link_path.file_name()?.to_string_lossy();
     if !base.contains('~') {
         return None;
     }
     let meta = fs::symlink_metadata(link_path).ok()?;
-    if meta.file_type().is_symlink() {
+    if is_windows_reparse_point(&meta) {
         return None;
     }
     // Never substitute GetFinalPathNameByHandle output across hardlinked entries.

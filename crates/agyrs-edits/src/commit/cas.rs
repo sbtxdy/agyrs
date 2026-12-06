@@ -418,12 +418,13 @@ fn check_target_boundary_under_lock(
         // junctions or Windows 8.3 short paths). Both the entry and its resolved parent/leaf
         // must still stay inside the same root captured at authorization time.
         let allowed = roots.iter().any(|(norm, canon)| {
-            crate::commit::fs_ops::is_within_boundary_root(target, norm, canon, true)
-                && is_path_within_dir(&link_path, canon)
+            let canon_ok = is_path_within_dir(&link_path, canon)
                 && parent_real
                     .as_deref()
                     .is_none_or(|parent| is_path_within_dir(parent, canon))
-                && (!check_real || same_real_and_link || is_path_within_dir(&real_path, canon))
+                && (!check_real || same_real_and_link || is_path_within_dir(&real_path, canon));
+            canon_ok
+                && crate::commit::fs_ops::is_within_boundary_root(target, norm, canon, canon_ok)
         });
         if !allowed {
             return Some(format!(
@@ -692,5 +693,148 @@ mod tests {
         remove_dir_alias(&escape_dir);
         remove_dir_alias(&alias_ws);
         remove_dir_alias(&alias_other);
+    }
+
+    #[test]
+    fn verify_plans_boundaries_blocks_cross_root_escape_under_tilde_ancestor() {
+        use super::{LockBoundaryPolicy, verify_plans_boundaries_under_lock};
+        use crate::commit::fs_ops::{
+            anchor_workspace_boundary, create_dir_alias, remove_dir_alias,
+        };
+        use crate::tests::TestDir;
+        use std::fs;
+
+        let dir = TestDir::new("cas-tilde-ancestor");
+        let tilde_parent = dir.path().join("runner~1");
+        let real_ws = tilde_parent.join("real_ws");
+        let real_other = tilde_parent.join("real_other");
+        let alias_ws = tilde_parent.join("alias_ws");
+        let alias_other = tilde_parent.join("alias_other");
+        fs::create_dir_all(&real_ws).expect("mkdir real_ws");
+        fs::create_dir_all(&real_other).expect("mkdir real_other");
+        create_dir_alias(&real_ws, &alias_ws);
+        create_dir_alias(&real_other, &alias_other);
+
+        let (norm_ws, canon_ws) = anchor_workspace_boundary(&alias_ws);
+        let (norm_other, canon_other) = anchor_workspace_boundary(&alias_other);
+
+        fs::write(real_ws.join("ok.txt"), "hello").expect("seed ok");
+        let mut ok_plan = PlannedWrite::new(
+            PlanKind::Write,
+            alias_ws.join("ok.txt"),
+            "ok.txt".to_string(),
+        );
+        ok_plan.hunk_count = 1;
+        let ok_res = verify_plans_boundaries_under_lock(
+            vec![ok_plan],
+            &LockBoundaryPolicy {
+                writable_roots: Some(&[(norm_ws.clone(), canon_ws.clone())]),
+                read_only_dirs: &[],
+            },
+        );
+        assert_eq!(ok_res.stale_count, 0, "errors={:?}", ok_res.errors);
+
+        let escape_dir = real_ws.join("escape_dir");
+        create_dir_alias(&real_other, &escape_dir);
+        fs::write(real_other.join("secret.txt"), "secret").expect("seed secret");
+        let mut escape_plan = PlannedWrite::new(
+            PlanKind::Write,
+            alias_ws.join("escape_dir").join("secret.txt"),
+            "escape_dir/secret.txt".to_string(),
+        );
+        escape_plan.hunk_count = 1;
+        let escape_res = verify_plans_boundaries_under_lock(
+            vec![escape_plan],
+            &LockBoundaryPolicy {
+                writable_roots: Some(&[(norm_ws, canon_ws), (norm_other, canon_other)]),
+                read_only_dirs: &[],
+            },
+        );
+        assert_eq!(escape_res.stale_count, 1);
+        assert!(
+            escape_res.errors[0].contains("TOCTOU boundary guard"),
+            "unexpected errors: {:?}",
+            escape_res.errors
+        );
+
+        remove_dir_alias(&escape_dir);
+        remove_dir_alias(&alias_ws);
+        remove_dir_alias(&alias_other);
+    }
+
+    #[test]
+    fn is_lexical_boundary_ok_handles_genuine_8dot3_short_ancestors_without_junction_escape() {
+        use crate::commit::fs_ops::{create_dir_alias, is_lexical_boundary_ok, remove_dir_alias};
+        use crate::tests::TestDir;
+        use std::fs;
+        use std::path::Path;
+
+        fn query_short_leaf(dir: &Path, long_leaf: &str) -> Option<String> {
+            let cmd = format!("for %I in ({long_leaf}) do @echo %~sI");
+            let output = std::process::Command::new("cmd")
+                .args(["/d", "/c", &cmd])
+                .current_dir(dir)
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let line = output
+                .stdout
+                .split(|&b| b == b'\r' || b == b'\n')
+                .find(|s| !s.is_empty())?;
+            let leaf_bytes = line.rsplit(|&b| b == b'\\' || b == b'/').next()?;
+            let short_leaf = std::str::from_utf8(leaf_bytes).ok()?.trim().to_owned();
+            if !short_leaf.contains('~') || short_leaf.eq_ignore_ascii_case(long_leaf) {
+                return None;
+            }
+            fs::symlink_metadata(dir.join(&short_leaf))
+                .is_ok()
+                .then_some(short_leaf)
+        }
+
+        let dir = TestDir::new("fs-8dot3-boundary");
+        let canon_dir = agyrs_core::paths::canonicalize_best_effort(dir.path());
+        let long_ws = canon_dir.join("verylongworkspace_8dot3_dir");
+        let long_other = canon_dir.join("verylongother_8dot3_dir");
+        fs::create_dir_all(long_ws.join("sub")).expect("mkdir long_ws");
+        fs::create_dir_all(&long_other).expect("mkdir long_other");
+
+        let junc_tilde = canon_dir.join("junc~1");
+        create_dir_alias(&long_other, &junc_tilde);
+        assert!(!is_lexical_boundary_ok(
+            &junc_tilde.join("escape.txt"),
+            &long_other,
+            true
+        ));
+        remove_dir_alias(&junc_tilde);
+
+        let Some(short_leaf) = query_short_leaf(&canon_dir, "verylongworkspace_8dot3_dir") else {
+            eprintln!(
+                "[SKIP] is_lexical_boundary_ok_handles_genuine_8dot3_short_ancestors_without_junction_escape: volume has 8.3 short names disabled"
+            );
+            return;
+        };
+        let short_ws = canon_dir.join(short_leaf);
+        assert!(is_lexical_boundary_ok(
+            &short_ws.join("sub").join("file.txt"),
+            &long_ws,
+            true
+        ));
+        assert!(is_lexical_boundary_ok(
+            &long_ws.join("sub").join("file.txt"),
+            &short_ws,
+            true
+        ));
+        assert!(!is_lexical_boundary_ok(
+            &short_ws.join("sub").join("file.txt"),
+            &long_ws,
+            false
+        ));
+        assert!(!is_lexical_boundary_ok(
+            &short_ws.join("escape.txt"),
+            &long_other,
+            true
+        ));
     }
 }
