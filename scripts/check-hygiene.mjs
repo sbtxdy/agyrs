@@ -566,6 +566,10 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#30", name: "git_query_honors_explicit_max_results_and_validates_max_line_chars" },
   { id: "#31", name: "log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filter_and_verify_compact" },
   { id: "#32", name: "job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail" },
+  { id: "#33", name: "detect_retries_transiently_slow_local_dir_within_remaining_budget" },
+  { id: "#34", name: "worker_mode_stdin_eof_drains_in_flight_ipc_inline_verify_before_closing_shell" },
+  { id: "#35", name: "wsl_short_cwd_budget_with_active_sibling_does_not_evict_shared_guard" },
+  { id: "#36", name: "text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abort_wait" },
 ];
 
 function checkRequiredRegressionTests() {
