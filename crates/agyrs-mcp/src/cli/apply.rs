@@ -177,7 +177,8 @@ async fn prepare_apply_cli(
             .any(|key| ipc_payload.get(*key).is_some_and(|v| !v.is_null()));
     if let Some(out) = agyrs_edits::check_verify_permission(
         command_execution_allowed,
-        dry_run.unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true)),
+        dry_run
+            .unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true)),
         verify_present,
     ) {
         return Ok(PrepareApplyOutcome::Immediate(
@@ -597,7 +598,8 @@ mod tests {
         );
 
         // 4. F3: JSON max_verify_chars raises default max_bytes unless --max-bytes is explicit.
-        let big_mvc_stdin = r#"{"max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#;
+        let big_mvc_stdin =
+            r#"{"max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Ready(raised) =
             prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(big_mvc_stdin), true)
                 .await

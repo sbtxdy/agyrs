@@ -120,14 +120,14 @@ node scripts/verify-install.mjs --check-source
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.svg" />
-    <img alt="agyrs v3.1.1 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
+    <img alt="agyrs v4.0.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
   </picture>
 </p>
 
 - **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
 - **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`diff_impact` 调用方影响面与 `dep_graph` Tarjan 环检测。
-- **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 净增语法门禁、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verifyCwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify` 与可选自动回滚。
-- **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
+- **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 净增语法门禁、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verify_cwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify` 与可选自动回滚。
+- **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、布尔环境变量失败即闭（fail-closed）校验、按 profile 与只读权限作用域裁剪的 4 份 MCP Skill Prompt/Resource（`skill://agyrs-*/SKILL.md`）、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
 
 ## 工具能力一览
 
@@ -138,11 +138,11 @@ node scripts/verify-install.mjs --check-source
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | 文本、正则、Glob 与只读 Git 并行检索 | 进程内 ripgrep、MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref` 与注释/字符串去噪）、目录 Glob、自动 UTF-8/GB18030 回退 |
-| `read_slices` / `agyrs read` | 按路径分页读文件，也可指定行范围、命中行或符号名；同名候选附行范围 | 返回行号与内容版本；编辑时可传 `expectedRev` 或单文件统一补丁 `patch` |
+| `read_slices` / `agyrs read` | 按路径分页读文件，也可指定行范围、命中行或符号名；同名候选附行范围 | 返回行号与内容版本；编辑时可传 `expected_rev` 或单文件统一补丁 `patch` |
 | `checkpoint` / `agyrs checkpoint` | 标记、查看或撤回当前会话的编辑 | `mark/list/diff/rollback`，支持按路径预演，手改文件默认报冲突 |
 | `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | `diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
 | `quick_outline` / `agyrs outline` | 符号大纲与 API 签名骨架 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures` |
-| `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `endTarget` 与 `insert`、正则 `$1`/`\1`、`syntaxCheck`、`verify` + `rollbackOnVerifyFail`、改后 `[api-impact]` 轻预警 |
+| `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`syntax_check`、`strict_rev`、`verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、改后 `[api-impact]` 轻预警 |
 | `diff_impact` / `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
 | `dep_graph` / `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
 | `agyrs verify` | 压缩噪声的构建/测试校验器 | 受控 `CI=1 NO_COLOR=1` 捕获、短通过原样保留、Cargo 多目标汇总、按根因折叠重复诊断，附多处源码上下文 |

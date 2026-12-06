@@ -777,7 +777,10 @@ async fn checkpoint_diff_filters_by_paths_and_rejects_invalid_action_flags() {
     ] {
         let out = run_checkpoint(bad_diff, root, cfg()).await;
         assert!(
-            out.is_error && out.text.contains("dry_run and force apply only to rollback"),
+            out.is_error
+                && out
+                    .text
+                    .contains("dry_run and force apply only to rollback"),
             "{}",
             out.text
         );
@@ -1839,7 +1842,10 @@ async fn checkpoint_rejects_legacy_dry_run_key_loudly() {
     )
     .await;
     assert!(
-        out.is_error && out.text.contains("Unknown parameter 'dryRun' (did you mean 'dry_run'?)"),
+        out.is_error
+            && out
+                .text
+                .contains("Unknown parameter 'dryRun' (did you mean 'dry_run'?)"),
         "expected loud dryRun hint: {}",
         out.text
     );

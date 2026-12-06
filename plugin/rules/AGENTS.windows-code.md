@@ -5,10 +5,10 @@ Use the single `agyrs` MCP service (`mcpServers.agyrs`, prefix `agyrs_agyrs`) wi
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
 | Read `<=800` lines or known ranges | Built-in `read_file` | Read in parallel in full; avoid 200-line slicing |
-| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_slices` | Use slice revs as `expectedRev` |
+| Explore unknown dirs or `>800`-line files | Lazy `quick_outline` → `read_slices` | Use slice revs as `expected_rev` |
 | Run `>=2` text/regex/glob/read-only `git` queries | `batch_search` | Pack into 1 call; start wide scans with `summary`/`count` |
 | Edit/create 1 file (no rename/CAS/syntax gate) | Built-in `edit_file` / `write_file` | Fast path (supports `Edits[]`) |
-| Edit `>=2` files, rename/delete, or CAS/syntax gate | `apply_edits` | Atomic CAS + rollback (`bestEffort: false`); prefer `syntaxCheck: "strict"`; omit `verify`/`verifyCwd` |
+| Edit `>=2` files, rename/delete, or CAS/syntax gate | `apply_edits` | Atomic CAS + rollback (`best_effort: false`); prefer `syntax_check: "strict"`; omit `verify`/`verify_cwd` |
 | Git diff impact or module deps/cycles | Lazy `diff_impact` / `dep_graph` | `dep_graph` before refactors; `diff_impact` before review/handoff |
 | Builds, tests, git writes | Host shell | Shell tools and inline/CLI verify execution are disabled under `-SkipShell` |
 

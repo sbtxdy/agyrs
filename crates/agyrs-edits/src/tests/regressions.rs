@@ -112,7 +112,10 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
         default_cfg(),
     )
     .await;
-    assert!(locked_same.is_error, "locked same-line end_target must fail");
+    assert!(
+        locked_same.is_error,
+        "locked same-line end_target must fail"
+    );
     assert_eq!(
         fs::read_to_string(&same_line_file).expect("read single"),
         orig_single

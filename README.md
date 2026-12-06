@@ -120,14 +120,14 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-en-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-en-light.svg" />
-    <img alt="agyrs v3.1.1 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
+    <img alt="agyrs v4.0.0 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
   </picture>
 </p>
 
 - **Persistent RAM Workspace Engine**: OS file watcher (`notify`) + sharded trigram index + LRU content & AST caches with synchronous write-through invalidation on edits and rollbacks.
 - **Zero-LSP Code Intelligence**: Bundled Tree-sitter grammars + lightweight scanners for 32-language symbol outlines, API signature skeletons, comment/string AST filtering, `diff_impact` caller blast radius, and `dep_graph` Tarjan cycle detection.
-- **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit net-new Tree-sitter syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write & `verifyCwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root workspace siblings, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), configurable session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`), and inline `verify` with optional rollback.
-- **Native Windows Process & Handle Isolation**: Clean cold-spawn execution across 4 runtimes (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, and sub-millisecond Win32 port/file-lock diagnostics.
+- **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit net-new Tree-sitter syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write & `verify_cwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root workspace siblings, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), configurable session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`), and inline `verify` with optional rollback.
+- **Native Windows Process & Handle Isolation**: Clean cold-spawn execution across 4 runtimes (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, fail-closed boolean env gates, 4 profile-scoped MCP Skill Prompts & Resources (`skill://agyrs-*/SKILL.md`), and sub-millisecond Win32 port/file-lock diagnostics.
 
 ## Tool Reference
 
@@ -138,11 +138,11 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | Parallel text, regex, glob & read-only Git search | In-process ripgrep, RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref` + comment/string exclusion), directory globs, auto UTF-8/GB18030 fallback |
-| `read_slices` / `agyrs read` | Page through a file by path, or read ranges, search hits and symbol bodies. Ambiguous names list candidate ranges | Returns line numbers and a content revision for guarded edits with `expectedRev` or a single-file unified `patch` |
+| `read_slices` / `agyrs read` | Page through a file by path, or read ranges, search hits and symbol bodies. Ambiguous names list candidate ranges | Returns line numbers and a content revision for guarded edits with `expected_rev` or a single-file unified `patch` |
 | `checkpoint` / `agyrs checkpoint` | Mark, inspect and restore resident session edits | Path-selective rollback, dry runs and conflict detection for manual changes |
 | `agyrs affected-tests` | Suggest tests for paths or a Git diff | Also available via `diff-impact --with-tests`; names the evidence for each suggestion |
 | `quick_outline` / `agyrs outline` | Symbol outlines and API skeletons | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures` |
-| `apply_edits` / `agyrs apply` | Atomic multi-file edits, renames, creates & deletes | Flat single-hunk shorthand or `hunks[]`, whole-line `endTarget` & `insert`, regex `$1`/`\1`, `syntaxCheck`, `verify` + `rollbackOnVerifyFail`, post-edit `[api-impact]` hint |
+| `apply_edits` / `agyrs apply` | Atomic multi-file edits, renames, creates & deletes | Flat single-hunk shorthand or `hunks[]`, whole-line `end_target` & `insert`, regex `$1`/`\1`, `syntax_check`, `strict_rev`, `verify` (`verify_timeout_ms`) + `rollback_on_verify_fail`, post-edit `[api-impact]` hint |
 | `diff_impact` / `agyrs diff-impact` | AST Git diff summary & caller blast radius | Pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
 | `dep_graph` / `agyrs dep-graph` | Static module dependency graph & cycle detection | Incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
 | `agyrs verify` | Noise-compacted build/test runner | Controlled `CI=1 NO_COLOR=1` capture, verbatim short passes, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts |

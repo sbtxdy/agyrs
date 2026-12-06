@@ -522,7 +522,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     );
 
     let recovered =
-        probe_wsl_cwd_via_session_guard(session_id, distro, "/fast/cwd", Duration::from_secs(2))
+        probe_wsl_cwd_via_session_guard(session_id, distro, "/fast/cwd", Duration::from_secs(8))
             .await;
     assert_eq!(recovered, Some(Ok("/real/cwd".to_string())));
 

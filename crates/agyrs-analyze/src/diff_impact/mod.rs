@@ -210,12 +210,10 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
     let with_tests = parse_strict_optional_bool(obj.get("with_tests"), "with_tests")
         .map_err(ToolOutput::err)?
         .unwrap_or(false);
-    let max_callers_per_symbol = parse_strict_optional_usize(
-        obj.get("max_callers_per_symbol"),
-        "max_callers_per_symbol",
-    )
-    .map_err(ToolOutput::err)?
-    .unwrap_or(DEFAULT_CALLERS_PER_SYMBOL);
+    let max_callers_per_symbol =
+        parse_strict_optional_usize(obj.get("max_callers_per_symbol"), "max_callers_per_symbol")
+            .map_err(ToolOutput::err)?
+            .unwrap_or(DEFAULT_CALLERS_PER_SYMBOL);
     let max_chars =
         parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
 

@@ -279,13 +279,7 @@ mod tests {
         assert_eq!(parse_hot_reload_env(Some("")), Ok(HotReloadEnv::Unset));
         assert!(parse_hot_reload_env(Some("invalid")).is_err());
         assert!(
-            Options::parse_with_env(
-                vec!["mcp".to_string()],
-                false,
-                Some("banana"),
-                None,
-            )
-            .is_err()
+            Options::parse_with_env(vec!["mcp".to_string()], false, Some("banana"), None,).is_err()
         );
         for enabled in ["1", "true", " TRUE ", "yes", "On"] {
             assert_eq!(

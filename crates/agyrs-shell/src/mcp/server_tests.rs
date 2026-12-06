@@ -1643,9 +1643,21 @@ async fn tool_level_errors_return_is_error_true_while_nonzero_exit_stays_false()
 
             // Missing log/job handles -> isError: true without structuredContent.
             for (tool, args, code) in [
-                ("log_read", json!({ "log_id": "log-missing" }), "LOG_NOT_FOUND"),
-                ("job_wait", json!({ "job_id": "job-missing" }), "JOB_NOT_FOUND"),
-                ("job_kill", json!({ "job_id": "job-missing" }), "JOB_NOT_FOUND"),
+                (
+                    "log_read",
+                    json!({ "log_id": "log-missing" }),
+                    "LOG_NOT_FOUND",
+                ),
+                (
+                    "job_wait",
+                    json!({ "job_id": "job-missing" }),
+                    "JOB_NOT_FOUND",
+                ),
+                (
+                    "job_kill",
+                    json!({ "job_id": "job-missing" }),
+                    "JOB_NOT_FOUND",
+                ),
                 (
                     "job_kill",
                     json!({ "job_ids": ["job-missing-1", "job-missing-2"] }),

@@ -93,8 +93,7 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
     assert!(parse_log_read_args(json!({ "job_id": "a", "log_id": "b" })).is_err());
     assert!(parse_log_read_args(json!({ "job_id": "a", "wait_ms": 10 })).is_err());
     assert!(
-        parse_log_read_args(json!({ "job_id": "a", "options": { "encoding": "latin1" } }))
-            .is_err()
+        parse_log_read_args(json!({ "job_id": "a", "options": { "encoding": "latin1" } })).is_err()
     );
     assert!(
         parse_job_wait_args(json!({ "job_id": "a", "search_resume": { "offset_bytes": 0 } }))

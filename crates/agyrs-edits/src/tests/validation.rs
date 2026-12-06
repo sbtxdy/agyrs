@@ -567,7 +567,11 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
         default_cfg(),
     )
     .await;
-    assert!(!flat_ok.is_error, "flat verify_cwd failed: {}", flat_ok.text);
+    assert!(
+        !flat_ok.is_error,
+        "flat verify_cwd failed: {}",
+        flat_ok.text
+    );
     assert!(
         flat_ok.text.contains("Verify [PASS in "),
         "{}",

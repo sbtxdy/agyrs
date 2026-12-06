@@ -15,7 +15,7 @@ Use when **`agyrs` MCP tools are unavailable** (standalone CLI agents, subagents
 | Map symbols / dirs / APIs | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; dirs auto-use compact `--view names` (<=200 files); `-k/--kinds`, `--signatures`, `-f`, exact `-s/--symbol Parent::member` |
 | Read slices / symbols + `rev` | `agyrs read <LOCATORS...>` | Ranges (`file:10-40`), hit windows (`file:42` / `file:42~8`), or symbol bodies (`file::Sym`, `file::Sym~5`, `file::::TopSym`, `-C N`) with `rev` hashes |
 | Search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 queries via `--json-stdin` |
-| Atomic edits (1–100 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | CAS + rollback, flat single-hunk shorthand or `hunks[]`, whole-line `endTarget`/`insert`, `--syntax-check strict\|warn`, `--rollback-on-verify-fail`, `[api-impact]` |
+| Atomic edits (1–100 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | CAS + rollback, flat single-hunk shorthand or `hunks[]`, whole-line `end_target`/`insert`, `--syntax-check strict\|warn`, `--strict-rev`, `--verify-timeout-ms`, `--rollback-on-verify-fail`, `[api-impact]` |
 | Session checkpoint / undo | `agyrs checkpoint <mark\|list\|diff\|rollback>` | Resident IPC session edits (`rollback last`, `diff TARGET [--path FILE]...`, selective `rollback TARGET --path FILE --dry-run`) |
 | AST diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | `+`/`-`/`[SIG CHANGED]` + cross-file callers (`--base ref\|a..b\|a...b\|main...WORKTREE`, `--with-tests`) |
 | Suggest affected tests | `agyrs affected-tests [FLAGS] [PATHS...]` | Narrow Cargo/JS/Py/Go test commands for diff or paths (`--base`, `--cwd`, `--max-bytes`, `--timeout`) |
@@ -40,8 +40,8 @@ agyrs search -t glob -i --file-type ts "**/*,!tests/"
 agyrs search -t git -- log --oneline -n 10
 agyrs search --json-stdin <<'EOF'
 [
-  { "type": "glob", "pattern": "**/*.rs", "withStats": true },
-  { "type": "text", "pattern": "run_apply_edits", "wordBoundary": true, "enclosing": true }
+  { "type": "glob", "pattern": "**/*.rs", "with_stats": true },
+  { "type": "text", "pattern": "run_apply_edits", "word_boundary": true, "enclosing": true }
 ]
 EOF
 
@@ -65,7 +65,7 @@ agyrs schema batch_search --pretty
 ## Exit Code & Effect Contract
 
 - **`0` (stdout)**: Succeeded. With `apply --verify`, committed edits exit `0` even if `verify` prints `[FAIL]` unless `--rollback-on-verify-fail` is set (rolls back and exits `1`).
-- **`1` (stderr)**: Tool/business failure (unreadable file, CAS conflict, `apply` abort/`bestEffort` partial failure, `verify` fail/timeout).
+- **`1` (stderr)**: Tool/business failure (unreadable file, CAS conflict, `apply` abort/`best_effort` partial failure, `verify` fail/timeout).
 - **`2` (stderr)**: CLI usage error, invalid flag, missing `--json-file`, or malformed JSON.
 - **`apply` headers**: `[effects: none]` (safe to fix & retry); `[effects: applied — edits committed; do NOT re-apply, fix forward]` (exit `0`, fix forward); `[effects: unknown — inspect disk state before retrying]` (check disk & `git status`).
 

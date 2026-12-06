@@ -88,7 +88,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
       cwd: repoA,
       paths: [path.join(repoB, "src/paths.rs")],
       direction: "rdeps",
-      detectCycles: true,
+      detect_cycles: true,
     });
     assert.equal(dg.isError, false, dg.text);
     assert.ok(dg.text.includes("src/caller.rs"), `missing qualified-path rdep:\n${dg.text}`);
@@ -98,7 +98,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
       cwd: repoB,
       paths: ["src/cyc_a.rs"],
       direction: "both",
-      detectCycles: true,
+      detect_cycles: true,
     });
     assert.equal(dgCyc.isError, false, dgCyc.text);
     const focusIdx = dgCyc.text.indexOf("## Focus Nodes");
@@ -134,7 +134,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     const outExp = await client.callTool("quick_outline", {
       cwd: outDir,
       paths: ["ctrl.ts", "cjs.js"],
-      exportedOnly: true,
+      exported_only: true,
     });
     assert.equal(outExp.isError, false, outExp.text);
     assert.ok(outExp.text.includes("a") && outExp.text.includes("App") && !outExp.text.includes("[default] default"), outExp.text);
@@ -150,7 +150,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     const outBody = await client.callTool("read_slices", {
       cwd: outDir,
       slices: [{ path: "pack.rs", symbol: "small_tail" }],
-      maxChars: 1200,
+      max_chars: 1200,
     });
     assert.equal(outBody.isError, false, outBody.text);
     assert.ok(outBody.text.includes("pub fn small_tail() -> i32 { 7 }"), outBody.text);
@@ -165,7 +165,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     const extSearch = await client.callTool("batch_search", {
       cwd: repoA,
       queries: [
-        { type: "text", pattern: "ping", path: extDir, outputMode: "files_with_matches" },
+        { type: "text", pattern: "ping", path: extDir, output_mode: "files_with_matches" },
       ],
     });
     assert.equal(extSearch.isError, false, extSearch.text);
@@ -230,7 +230,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     }
     const distRes = await client.callTool("batch_search", {
       cwd: distDir,
-      queries: [{ type: "text", pattern: "TOKEN", maxResults: 2 }],
+      queries: [{ type: "text", pattern: "TOKEN", max_results: 2 }],
     });
     assert.equal(distRes.isError, false, distRes.text);
     assert.ok(distRes.text.includes("files total") && distRes.text.includes("omitted dirs"), distRes.text);
@@ -240,11 +240,11 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     writeFile(edDir, "a.txt", "a = 1\nb = 2");
     const unk = await client.callTool("apply_edits", {
       cwd: edDir,
-      dry_run: true,
+      dryRun: true,
       edits: [{ path: "a.txt", hunks: [{ target: "a = 1", replacement: "a = 9" }] }],
     });
     assert.equal(unk.isError, true, unk.text);
-    assert.ok(unk.text.includes("dryRun") && unk.text.includes("[effects: none]"), unk.text);
+    assert.ok(unk.text.includes("dry_run") && unk.text.includes("[effects: none]"), unk.text);
     assert.equal(fs.readFileSync(path.join(edDir, "a.txt"), "utf8"), "a = 1\nb = 2");
 
     const eofDiag = await client.callTool("apply_edits", {
@@ -261,7 +261,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
         {
           path: "dup.js",
           hunks: [
-            { target: "  x = 1;", replacement: "  x = 2;", startLine: 2 },
+            { target: "  x = 1;", replacement: "  x = 2;", start_line: 2 },
             { target: "const (b) = (2);", replacement: "let \\1 = \\2 * 2;", regex: true },
           ],
         },
@@ -303,7 +303,7 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     for (const badPath of ["/src/index.ts", "D:foo.txt"]) {
       const drvRes = await client.callTool("apply_edits", {
         cwd: edDir,
-        dryRun: true,
+        dry_run: true,
         edits: [{ path: badPath, create: "x\n" }],
       });
       assert.equal(drvRes.isError, true, `expected drive-relative rejection for ${badPath}: ${drvRes.text}`);
@@ -354,9 +354,9 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
           hunks: [
             {
               target: "x = 1",
-              endTarget: "y = 2",
+              end_target: "y = 2",
               replacement: "x = 10\ny = 20",
-              ignoreIndentation: true,
+              ignore_indentation: true,
             },
           ],
         },

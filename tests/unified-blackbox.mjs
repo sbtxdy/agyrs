@@ -115,7 +115,7 @@ test('a checkpoint restores selected bytes and refuses a later manual edit', opt
   const rev = snippet.match(/rev:([0-9a-f]{12})/)?.[1]
   assert.equal(rev, createHash('sha256').update(original).digest('hex').slice(0,12))
   const result = await checked('apply_edits', { edits: [
-    { path: 'subject.txt', expectedRev: rev, patch: '@@ -1 +1 @@\n-original\n+edited\n' },
+    { path: 'subject.txt', expected_rev: rev, patch: '@@ -1 +1 @@\n-original\n+edited\n' },
     { path: 'other.txt', create: 'keep\n' }
   ] })
   assert.match(result.split('\n')[0], /\[tx: t\d+\]/)
@@ -126,7 +126,7 @@ test('a checkpoint restores selected bytes and refuses a later manual edit', opt
   assert.equal(cli.status, 0, cli.stderr)
   assert.match(cli.stdout, /before/)
   const rollback = { action: 'rollback', target: 'before', paths:['subject.txt'] }
-  await checked('checkpoint', { ...rollback, dryRun:true })
+  await checked('checkpoint', { ...rollback, dry_run:true })
   assert.equal(readFileSync(file,'utf8'), edited)
   writeFileSync(file, 'manual\r\n')
   const conflict = await call(client, 'checkpoint', { cwd:dir,...rollback })
@@ -144,7 +144,7 @@ test('inline rollback guards manual edits when apply runs outside the journal', 
   writeFileSync(join(dir, 'subject.txt'), original)
   writeFileSync(join(dir, 'manual.cjs'), "require('node:fs').writeFileSync('subject.txt','manual\\n'); process.exitCode=1;\n")
   const result = spawnSync(executable, ['apply','--no-ipc','--json-stdin'], {
-    cwd:dir, input:JSON.stringify(editRequest(dir,{verify:'node manual.cjs',rollbackOnVerifyFail:true})),encoding:'utf8',timeout:8000
+    cwd:dir, input:JSON.stringify(editRequest(dir,{verify:'node manual.cjs',rollback_on_verify_fail:true})),encoding:'utf8',timeout:8000
   })
   assert.equal(result.status,1,result.stdout)
   assert.match(result.stderr,/modified after commit/)
@@ -219,7 +219,7 @@ test('a failed edit verification exposes all original bytes, one launch and the 
   await until(() => readPids(dir), 8000, 'background job did not start')
 
   const changed = await call(client, 'apply_edits', editRequest(dir, {
-    verify: 'node produce.cjs', rollbackOnVerifyFail: false, maxVerifyChars: 300,
+    verify: 'node produce.cjs', rollback_on_verify_fail: false, max_verify_chars: 300,
   }))
   assert.equal(Boolean(changed.isError), false, text(changed))
   assert.match(text(changed), /\[effects: applied — edits committed; do NOT re-apply, fix forward\]/)
@@ -269,7 +269,7 @@ for (const reason of ['timeout', 'cancel']) {
       const started = performance.now()
       const timeoutSec = reason === 'timeout' ? 3 : 30
       const request = call(client, 'apply_edits', editRequest(dir, {
-        verify: 'node tree.cjs', verifyTimeoutSec: timeoutSec, rollbackOnVerifyFail: rollback,
+        verify: 'node tree.cjs', verify_timeout_ms: timeoutSec * 1000, rollback_on_verify_fail: rollback,
       }))
       const pids = await until(() => readPids(dir), 8000, 'verification process tree did not launch')
       assert.equal(pids.length, 2)
@@ -376,14 +376,21 @@ test('CLI exec --verify-compact compacts noisy build logs with the injected comp
 test('mcp --profile code scopes prompts, resources, and resource templates away from agyrs-shell', options, async t => {
   const { client } = await connect(t, ['--profile', 'code'])
   const prompts = await client.listPrompts()
-  assert.deepEqual(prompts.prompts, [])
+  assert.deepEqual(
+    prompts.prompts.map(p => p.name),
+    ['agyrs-recon-guide', 'agyrs-atomic-refactor-guide', 'agyrs-cli-guide'],
+  )
   await assert.rejects(
     () => client.getPrompt({ name: 'agyrs-shell-guide' }),
     err => err.code === -32602,
   )
   const resList = await client.request('resources/list', {})
   const uris = resList.resources.map(r => r.uri)
-  assert.deepEqual(uris, [])
+  assert.deepEqual(uris, [
+    'skill://agyrs-recon/SKILL.md',
+    'skill://agyrs-atomic-refactor/SKILL.md',
+    'skill://agyrs-cli/SKILL.md',
+  ])
   const templates = await client.request('resources/templates/list', {})
   assert.deepEqual(templates.resourceTemplates, [])
   await assert.rejects(

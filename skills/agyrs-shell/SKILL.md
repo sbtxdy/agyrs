@@ -19,14 +19,14 @@ Native Windows shell server for Git, builds, tests, scripts and native programs 
 **Path & env rules**:
 - Every call starts a fresh process; set `cwd` and use relative paths.
 - Native switches like `/probe` pass literally (`MSYS_NO_PATHCONV=1` default); convert paths with `cygpath -m` / `cygpath -w`.
-- Plugin installs enable `AGYRS_SHELL_SCRUB_ENV=1` by default (scrubs credential-shaped host vars); allowlist exceptions via `AGYRS_SHELL_PRESERVE_ENV` (`sync-plugin.ps1 -PreserveEnv "GH_TOKEN,..."`) or opt out with `-ScrubEnv:$false`.
+- Plugin installs enable `AGYRS_SHELL_SCRUB_ENV=1` by default (scrubs credential-shaped host vars); allowlist exceptions via `AGYRS_SHELL_PRESERVE_ENV` (`sync-plugin.ps1 -PreserveEnv "GH_TOKEN,..."`) or opt out with `-ScrubEnv:$false`. Boolean env flags (`AGYRS_SHELL_SCRUB_ENV`, `AGYRS_SHELL_REQUIRE_CWD`, `AGYRS_HOT_RELOAD`, etc.) fail closed on startup if set to an invalid value.
 - Route commands needing `ANTIGRAVITY_*` host tokens or remote/irreversible ops (`git push`, history rewrites, bulk deletes, global config edits) to built-in `run_command`.
 
 ## Output & Filtering
 
 - Inspect `exit_code`, `error_code`, `hint`, `read_hint`, and on truncated failures `stderr_tail` / `stdout_tail`.
 - Compact text-only screen fitting activates with `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216` (plugin default; valid range `1024..=9800`; set `AGYRS_SHELL_COMPACT_DEFAULT=0` for full fields).
-- Pass decoding/filtering flags under `options`: `output_encoding` (`auto`/`utf-16le`/`gb18030`), `merge_stderr`, `strip_ansi`, `max_output_bytes`, `tail_bytes`, `tail_lines`, `filter_regex`, `context_lines`, `case_insensitive`, and `verify_compact` (top-level `verify_compact: true` on `job_wait`).
+- Pass decoding/filtering flags under `options`: `encoding` (`auto`/`utf-16le`/`gb18030`), `merge_stderr`, `strip_ansi`, `max_output_bytes`, `tail_bytes`, `tail_lines`, `filter_regex`, `context_lines`, `case_sensitive` (default `true`; pass `false` for case-insensitive), and `verify_compact` (top-level `verify_compact: true` on `job_wait`). Tool-level errors (`JOB_NOT_FOUND`, `LOG_NOT_FOUND`, `CWD_REQUIRED`) set `isError: true`, while child command non-zero `exit_code` returns `isError: false`.
 
 | Goal | Exact `options` shape | Notes |
 | :--- | :--- | :--- |
@@ -54,7 +54,7 @@ agyrs port-listeners <PORT> --check-excluded --json # Windows TCP listeners + ex
 agyrs file-locks "<ABS_PATH>" --json                # up to 16 processes holding file handles
 ```
 
-- **MCP subsetting & log paging**: Start with `--tools`, `--eager-tools`, `--read-only`, or `--workspace <DIR>`. Compact screen previews cap to `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` (`9216 B` in the plugin, `16 KiB` standalone); use `log_read` (supporting `options.output_encoding` `auto|utf-16le|gb18030` on retained bytes) and `job_wait` (`offset_bytes` / `stderr_offset_bytes`, with auto diagnostic tail on `ready` timeouts) for paging.
+- **MCP subsetting & log paging**: Start with `--tools`, `--eager-tools`, `--read-only`, or `--workspace <DIR>`. Compact screen previews cap to `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` (`9216 B` in the plugin, `16 KiB` standalone); use `log_read` (supporting `options.encoding` `auto|utf-16le|gb18030` on retained bytes) and `job_wait` (`offset_bytes` / `stderr_offset_bytes`, with auto diagnostic tail on `ready` timeouts) for paging.
 - **Direct CLI**: `agyrs schema [TOOL] [--pretty]`, `agyrs audit [clean]`, or `agyrs exec` (mutually exclusive: named flags, single JSON arg, or `--stdin-json` / `-`; optional `--pretty`, `--log-dir DIR`).
 
 ## Anti-Patterns

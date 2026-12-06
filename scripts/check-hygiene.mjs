@@ -1913,7 +1913,7 @@ function checkDocDriftAndOrphans(ssot) {
     requireSkillFeature(codeTools, '"read_slices"', "skills/agyrs-cli/SKILL.md", "agyrs read");
     requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-cli/SKILL.md", "agyrs checkpoint");
     requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-atomic-refactor/SKILL.md", "checkpoint");
-    requireSkillFeature(codeTools, '"withTests"', "skills/agyrs-cli/SKILL.md", "agyrs affected-tests");
+    requireSkillFeature(codeTools, '"with_tests"', "skills/agyrs-cli/SKILL.md", "agyrs affected-tests");
   }
   if (fs.existsSync(sigImpactPath)) {
     const sigImpact = readUtf8(sigImpactPath);

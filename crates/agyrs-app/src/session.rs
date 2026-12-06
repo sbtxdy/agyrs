@@ -474,8 +474,7 @@ mod tests {
         worker_mode: bool,
     ) -> (UnifiedSession, RequestContext) {
         let (peer, _driver) = create_peer();
-        let registry =
-            Registry::select(profile, None, None, read_only).expect("valid profile");
+        let registry = Registry::select(profile, None, None, read_only).expect("valid profile");
         let session = UnifiedSession::new(
             peer.clone(),
             registry,
@@ -576,7 +575,11 @@ mod tests {
                 .read_resource_async(uri, all_ctx.clone())
                 .await
                 .unwrap_or_else(|e| panic!("failed to read {uri}: {e:?}"));
-            assert!(read["contents"][0]["text"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(
+                read["contents"][0]["text"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
         }
         let unknown_err = all
             .read_resource_async("skill://unknown/SKILL.md", all_ctx)
@@ -633,7 +636,10 @@ mod tests {
 
         // 3. Profile::Shell exposes only agyrs-shell-guide + skill://agyrs-shell/SKILL.md.
         let (shell, shell_ctx) = test_session(Profile::Shell);
-        assert_eq!(prompt_names(&shell.list_prompts()), vec!["agyrs-shell-guide"]);
+        assert_eq!(
+            prompt_names(&shell.list_prompts()),
+            vec!["agyrs-shell-guide"]
+        );
         assert!(shell.get_prompt("agyrs-shell-guide").is_ok());
         assert!(shell.get_prompt("agyrs-recon-guide").is_err());
         let shell_res = shell.list_resources();
@@ -672,7 +678,10 @@ mod tests {
         assert!(all_ro.get_prompt("agyrs-atomic-refactor-guide").is_err());
         assert!(all_ro.get_prompt("agyrs-cli-guide").is_err());
         let ro_instr = all_ro.instructions().expect("all ro instructions");
-        assert!(!ro_instr.to_ascii_lowercase().contains("edit"), "{ro_instr}");
+        assert!(
+            !ro_instr.to_ascii_lowercase().contains("edit"),
+            "{ro_instr}"
+        );
         assert!(!ro_instr.contains("bash, pwsh"), "{ro_instr}");
         let ro_shell_guide = all_ro
             .get_prompt("agyrs-shell-guide")
@@ -693,9 +702,15 @@ mod tests {
 
         // 5. Profile::Code --read-only keeps recon guide only and omits edit prose.
         let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
-        assert_eq!(prompt_names(&code_ro.list_prompts()), vec!["agyrs-recon-guide"]);
+        assert_eq!(
+            prompt_names(&code_ro.list_prompts()),
+            vec!["agyrs-recon-guide"]
+        );
         let code_ro_instr = code_ro.instructions().expect("code ro instructions");
-        assert!(!code_ro_instr.to_ascii_lowercase().contains("edit"), "{code_ro_instr}");
+        assert!(
+            !code_ro_instr.to_ascii_lowercase().contains("edit"),
+            "{code_ro_instr}"
+        );
         code_ro.shell.close().await;
     }
 

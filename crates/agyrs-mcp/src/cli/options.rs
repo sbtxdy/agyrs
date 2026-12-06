@@ -336,15 +336,11 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--includeIgnored" | "--include_ignored" if subcmd == "search" => {
             Some("Hint: use '--include-ignored'.")
         }
-        "--withStats" | "--with_stats" if subcmd == "search" => {
-            Some("Hint: use '--with-stats'.")
-        }
+        "--withStats" | "--with_stats" if subcmd == "search" => Some("Hint: use '--with-stats'."),
         "--wordBoundary" | "--word_boundary" if subcmd == "search" => {
             Some("Hint: use '-w' / '--word'.")
         }
-        "--enclosingRole" | "--enclosing_role" if subcmd == "search" => {
-            Some("Hint: use '--role'.")
-        }
+        "--enclosingRole" | "--enclosing_role" if subcmd == "search" => Some("Hint: use '--role'."),
         "--excludeComments" | "--exclude_comments" if subcmd == "search" => {
             Some("Hint: use '--no-comments' (or '--code-only').")
         }
@@ -360,9 +356,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--read-only" if subcmd == "apply" => Some(
             "Hint: use '--dry-run' to preview edits without modifying disk, or '--read-only-dir <DIR>' to guard a directory.",
         ),
-        "--bestEffort" | "--best_effort" if subcmd == "apply" => {
-            Some("Hint: use '--best-effort'.")
-        }
+        "--bestEffort" | "--best_effort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
         "--showDiff" | "--show_diff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
         "--syntaxCheck" | "--syntax_check" if subcmd == "apply" => {
             Some("Hint: use '--syntax-check <off|warn|strict>'.")

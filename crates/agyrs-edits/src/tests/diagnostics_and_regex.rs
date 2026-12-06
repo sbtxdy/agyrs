@@ -256,7 +256,11 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
         default_cfg(),
     )
     .await;
-    assert!(!exact_line.is_error, "start_line=2 err: {}", exact_line.text);
+    assert!(
+        !exact_line.is_error,
+        "start_line=2 err: {}",
+        exact_line.text
+    );
     assert_eq!(
         fs::read_to_string(&file).expect("read after exact"),
         "def f():\n    x = 20\n    y = 2\ndef g():\n    x = 1\n    return x\n"

@@ -2700,7 +2700,12 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
         "\n",
     );
     let out = run_bin(
-        &["mcp", "--read-only", "--workspace", &ws.path().to_string_lossy()],
+        &[
+            "mcp",
+            "--read-only",
+            "--workspace",
+            &ws.path().to_string_lossy(),
+        ],
         Some(ws.path()),
         Some(wire.as_bytes()),
     );

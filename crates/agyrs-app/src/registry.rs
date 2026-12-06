@@ -306,11 +306,8 @@ impl Registry {
         let inline_max_bytes = resolve_inline_max_bytes(None);
         let can_execute = self.can_execute();
         let build = |e: &Entry| {
-            let mut value = e.definition(
-                self.eager.contains(e.name),
-                inline_max_bytes,
-                can_execute,
-            );
+            let mut value =
+                e.definition(self.eager.contains(e.name), inline_max_bytes, can_execute);
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
             }
@@ -380,9 +377,8 @@ mod tests {
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
             let original = match entry.engine {
-                Engine::Code(spec) => {
-                    spec.build_definition_for(resolve_inline_max_bytes(None), defaults.can_execute())
-                }
+                Engine::Code(spec) => spec
+                    .build_definition_for(resolve_inline_max_bytes(None), defaults.can_execute()),
                 Engine::Shell => tool_definition_by_name(entry.name).expect("shell schema"),
             };
             for field in ["inputSchema", "description", "annotations"] {
@@ -567,9 +563,8 @@ mod tests {
             find_apply(&edits_only.definitions())["annotations"]["openWorldHint"],
             json!(false)
         );
-        let edits_with_exec =
-            Registry::select(Profile::All, Some("apply_edits,exec"), None, false)
-                .expect("edits_with_exec");
+        let edits_with_exec = Registry::select(Profile::All, Some("apply_edits,exec"), None, false)
+            .expect("edits_with_exec");
         assert_eq!(
             find_apply(&edits_with_exec.definitions())["annotations"]["openWorldHint"],
             json!(true)
@@ -582,7 +577,10 @@ mod tests {
             match node {
                 Value::Object(map) => {
                     for forbidden in ["oneOf", "anyOf", "$ref"] {
-                        assert!(!map.contains_key(forbidden), "{tool}.{path} uses {forbidden}");
+                        assert!(
+                            !map.contains_key(forbidden),
+                            "{tool}.{path} uses {forbidden}"
+                        );
                     }
                     if map.get("type").and_then(Value::as_str) == Some("object") {
                         assert_eq!(

@@ -34,7 +34,12 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
   const cwd = makeTmpDir("tool-permission");
   const ipcDir = path.join(cwd, "ipc");
   fs.mkdirSync(ipcDir);
-  const env = { AGYRS_IPC_DIR: ipcDir };
+  const env = {
+    AGYRS_IPC_DIR: ipcDir,
+    AGYRS_READ_ONLY_DIRS: "",
+    AGYRS_WRITABLE_DIRS: "",
+    AGYRS_NO_IPC: "",
+  };
   const client = new McpClient(binary, ["mcp", "--workspace", cwd, "--ipc", "--tools", "apply_edits,log_read"], env);
   const base = { cwd, edits: [{ path: "proof.txt", create: "verified" }] };
   const proof = path.join(cwd, "proof.txt");
@@ -43,7 +48,7 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     const names = (await client.request("tools/list")).result.tools.map((tool) => tool.name);
     assert.deepEqual(names, ["apply_edits", "log_read"]);
     for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
-      for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verifyCwd: "." }]) {
+      for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verify_cwd: "." }]) {
         const out = await client.callTool(toolName, { ...base, ...options });
         assert.equal(out.isError, true);
         assert.match(out.text, /\[effects: none\]/);
@@ -51,13 +56,13 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
       }
     }
     for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
-      const dry = await client.callTool(toolName, { ...base, dryRun: true, verify: "echo checked" });
+      const dry = await client.callTool(toolName, { ...base, dry_run: true, verify: "echo checked" });
       assert.equal(dry.isError, false, dry.text);
       assert.equal(fs.existsSync(proof), false);
     }
     for (const shellTool of ["log_read", "agyrs_agyrs_log_read"]) {
       const logRead = await client.callTool(shellTool, { log_id: "log-missing" });
-      assert.equal(logRead.isError, false, logRead.text);
+      assert.equal(logRead.isError, true, logRead.text);
       const payload = JSON.parse(logRead.text);
       assert.equal(payload.error_code, "LOG_NOT_FOUND");
       assert.equal(payload.log_id, "log-missing");

@@ -661,17 +661,16 @@ async fn run_checkpoint_inner(
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
             obj.remove(*key);
         }
-        const CHECKPOINT_KEYS: &[&str] =
-            &["action", "cwd", "label", "target", "paths", "dry_run", "force"];
-        let unknown = agyrs_core::args::collect_unknown_key_errors(
-            obj,
-            CHECKPOINT_KEYS,
-            &[],
-            &[],
-            "",
-        );
+        const CHECKPOINT_KEYS: &[&str] = &[
+            "action", "cwd", "label", "target", "paths", "dry_run", "force",
+        ];
+        let unknown =
+            agyrs_core::args::collect_unknown_key_errors(obj, CHECKPOINT_KEYS, &[], &[], "");
         if !unknown.is_empty() {
-            return ToolOutput::err(format!("Invalid checkpoint request: {}", unknown.join("; ")));
+            return ToolOutput::err(format!(
+                "Invalid checkpoint request: {}",
+                unknown.join("; ")
+            ));
         }
     }
     let req = match serde_json::from_value::<Request>(args) {

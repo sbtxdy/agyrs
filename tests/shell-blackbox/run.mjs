@@ -124,7 +124,7 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       ['job_start', { command: 'true', options: { stderr_encoding: 'gb18030' } }],
       ['exec_batch', { commands: [{ command: 'true', options: { tail_lines: 1 } }] }],
       ['job_wait', { job_id: 'unused', legacy_cursor: 0 }],
-      ['log_read', { log_id: 'unused', options: { output_encoding: 'latin1' } }],
+      ['log_read', { log_id: 'unused', options: { encoding: 'latin1' } }],
       ['job_list', { page_size: 1 }],
     ]) {
       const denied = await session.call(name, args)
@@ -133,7 +133,7 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
     }
 
     const validWaitCursor = await session.call('job_wait', { job_id: 'unused', offset_bytes: 0 })
-    assert.notEqual(validWaitCursor.raw.isError, true)
+    assert.equal(validWaitCursor.raw.isError, true)
     assert.doesNotMatch(validWaitCursor.text, /-32602/)
     assert.equal(JSON.parse(validWaitCursor.text).error_code, 'JOB_NOT_FOUND')
 
@@ -143,13 +143,18 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       assert.match(result.stderr, /--which/)
     }
 
+    const retiredHints = {
+      doctor: /agyrs doctor --json/,
+      wsl_doctor: /agyrs wsl-doctor --json/,
+      port_listeners: /agyrs port-listeners/,
+      file_locks: /agyrs file-locks/,
+    }
     for (const retiredTool of ['job_output', 'request_status', 'doctor', 'wsl_doctor', 'port_listeners', 'file_locks']) {
-      if (unified) {
-        await assert.rejects(() => session.call(retiredTool, {}), { code: -32602 })
-      } else {
-        const retired = await session.call(retiredTool, {})
-        assert.equal(retired.raw.isError, true)
-        assert.match(retired.text, /-32602/)
+      const retired = await session.call(retiredTool, {})
+      assert.equal(retired.raw.isError, true)
+      assert.match(retired.text, /-32602/)
+      if (unified && retiredHints[retiredTool]) {
+        assert.match(retired.text, retiredHints[retiredTool])
       }
     }
   } finally {

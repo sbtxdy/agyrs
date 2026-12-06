@@ -774,8 +774,9 @@ async fn git_and_glob_reject_inapplicable_content_search_parameters() {
         out.text
     );
     assert!(
-        out.text
-            .contains("Parameter(s) not supported for type: \"git\" queries: sort_by, context_lines"),
+        out.text.contains(
+            "Parameter(s) not supported for type: \"git\" queries: sort_by, context_lines"
+        ),
         "{}",
         out.text
     );

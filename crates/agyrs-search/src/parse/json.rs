@@ -142,7 +142,7 @@ fn parse_opt_enum<T: FromStr>(
     }
 }
 
-    pub const QUERY_KEYS: &[&str] = &[
+pub const QUERY_KEYS: &[&str] = &[
     "type",
     "pattern",
     "path",

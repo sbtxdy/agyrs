@@ -270,27 +270,27 @@ async function s2BatchSearchAndAstNoise(client) {
     );
 
     const queries = [
-      { type: "glob", pattern: "**/*.ts", withStats: true },
+      { type: "glob", pattern: "**/*.ts", with_stats: true },
       {
         type: "text",
         pattern: "targetToken",
-        wordBoundary: true,
-        excludeComments: true,
-        excludeStrings: true,
-        enclosingRole: "def",
+        word_boundary: true,
+        exclude_comments: true,
+        exclude_strings: true,
+        enclosing_role: "def",
       },
       {
         type: "text",
         pattern: "targetToken",
-        wordBoundary: true,
-        excludeComments: true,
-        excludeStrings: true,
-        enclosingRole: "ref",
+        word_boundary: true,
+        exclude_comments: true,
+        exclude_strings: true,
+        enclosing_role: "ref",
       },
       ...Array.from({ length: 17 }, (_, i) => ({
         type: "text",
         pattern: `worker_${i * 5}`,
-        outputMode: "files_with_matches",
+        output_mode: "files_with_matches",
       })),
     ];
 
@@ -359,7 +359,7 @@ async function s3QuickOutlineMultiLangAndHugeFile(client) {
     const sigs = await client.callTool("quick_outline", {
       cwd: dir,
       paths: ["a.ts"],
-      exportedOnly: true,
+      exported_only: true,
       signatures: true,
     });
     assert.equal(sigs.isError, false, sigs.text);
@@ -416,7 +416,7 @@ async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
     writeFile(dir, "checked.ts", "export function ok(x: number): number {\n  return x + 1;\n}\n");
     const strictFail = await client.callTool("apply_edits", {
       cwd: dir,
-      syntaxCheck: "strict",
+      syntax_check: "strict",
       edits: [{ path: "checked.ts", hunks: [{ target: "return x + 1;", replacement: "return x + ;" }] }],
     });
     assert.equal(strictFail.isError, true, strictFail.text);
@@ -438,7 +438,7 @@ async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
       cwd: dir,
       edits: [{ path: "checked.ts", hunks: [{ target: "return x + 2;", replacement: "return x + 999;" }] }],
       verify: "echo verify-fail-revert >&2 && exit 1",
-      rollbackOnVerifyFail: true,
+      rollback_on_verify_fail: true,
     });
     assert.equal(withRollback.isError, true, withRollback.text);
     assert.ok(withRollback.text.includes("rolled back"), withRollback.text);
@@ -479,7 +479,7 @@ async function s5DiffImpactAstAndCallers(client) {
     );
 
     const t0 = performance.now();
-    const res = await client.callTool("diff_impact", { cwd: dir, withCallers: true });
+    const res = await client.callTool("diff_impact", { cwd: dir, with_callers: true });
     const diffImpactMs = +(performance.now() - t0).toFixed(1);
     assert.equal(res.isError, false, res.text);
     assert.ok(res.text.includes("[SIG CHANGED]"), res.text);
@@ -507,7 +507,7 @@ async function s6DepGraphCyclesAndNonCodeExclusion(client) {
       cwd: dir,
       paths: ["."],
       direction: "both",
-      detectCycles: true,
+      detect_cycles: true,
     });
     const depGraphMs = +(performance.now() - t0).toFixed(1);
     assert.equal(res.isError, false, res.text);
@@ -610,7 +610,7 @@ async function s9RegressionsAndNewFeatures(client) {
           hunks: [
             {
               target: "export function UserCard({ user }: Props) {",
-              endTarget: "}",
+              end_target: "}",
               replacement: "export function UserCard({ user }: Props) {\n  return user.id;\n}",
             },
           ],
@@ -631,7 +631,7 @@ async function s9RegressionsAndNewFeatures(client) {
             {
               target: "const label = a;",
               replacement: "const msg = `hi`;\nconst label = a;",
-              ignoreIndentation: true,
+              ignore_indentation: true,
             },
             {
               target: "return (label);",
@@ -640,7 +640,7 @@ async function s9RegressionsAndNewFeatures(client) {
             },
           ],
         },
-        { path: "created.ts", create: "export const ok = 1;\n", hunks: null, renameTo: null },
+        { path: "created.ts", create: "export const ok = 1;\n", hunks: null, rename_to: null },
       ],
     });
     assert.equal(b2b3.isError, false, b2b3.text);
@@ -657,10 +657,10 @@ async function s9RegressionsAndNewFeatures(client) {
     const searchRes = await client.callTool("batch_search", {
       cwd: dir,
       queries: [
-        { type: "text", pattern: "needle_fn", enclosingRole: "def", maxResults: 5 },
-        { type: "glob", pattern: "**", kind: "directory", glob: "!tests/", maxDepth: 1 },
-        { type: "glob", pattern: "*readme*", caseSensitive: false },
-        { type: "glob", pattern: "**", fileType: "rs", path: "zz" },
+        { type: "text", pattern: "needle_fn", enclosing_role: "def", max_results: 5 },
+        { type: "glob", pattern: "**", kind: "directory", glob: "!tests/", max_depth: 1 },
+        { type: "glob", pattern: "*readme*", case_sensitive: false },
+        { type: "glob", pattern: "**", file_type: "rs", path: "zz" },
       ],
     });
     assert.equal(searchRes.isError, false, searchRes.text);
@@ -681,7 +681,7 @@ async function s9RegressionsAndNewFeatures(client) {
     const outRes = await client.callTool("quick_outline", {
       cwd: dir,
       paths: ["api.ts", "trait.rs"],
-      exportedOnly: true,
+      exported_only: true,
       signatures: true,
     });
     assert.equal(outRes.isError, false, outRes.text);
@@ -794,11 +794,19 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(schemaUnknown.status, 2);
     assert.ok(schemaUnknown.stderr.includes("batch_search"));
 
-    // Only the Windows shell contributes MCP resources (skill://agyrs-shell/SKILL.md); log templates are retired.
+    // All 4 embedded skill guides are exposed under default `all`; log templates are retired.
     const resList = await client.request("resources/list", {});
     const resources = resList.result?.resources || [];
-    assert.equal(resources.length, 1, JSON.stringify(resources));
-    assert.equal(resources[0].uri, "skill://agyrs-shell/SKILL.md");
+    assert.deepEqual(
+      resources.map((r) => r.uri),
+      [
+        "skill://agyrs-recon/SKILL.md",
+        "skill://agyrs-atomic-refactor/SKILL.md",
+        "skill://agyrs-cli/SKILL.md",
+        "skill://agyrs-shell/SKILL.md",
+      ],
+      JSON.stringify(resources),
+    );
     const resTpls = await client.request("resources/templates/list", {});
     const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
     assert.deepEqual(templates, []);
@@ -806,8 +814,8 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     const retiredLog = await client.request("resources/read", { uri: "agyrs-shell://logs/log-1" });
     assert.equal(retiredLog.error?.code, -32002);
 
-    const retired = await client.request("resources/read", { uri: "skill://agyrs-cli/SKILL.md" });
-    assert.equal(retired.error?.code, -32002);
+    const unknownSkill = await client.request("resources/read", { uri: "skill://agyrs-unknown/SKILL.md" });
+    assert.equal(unknownSkill.error?.code, -32002);
 
     const badUri = await client.request("resources/read", { uri: "file:///etc/passwd" });
     assert.equal(badUri.error?.code, -32002);

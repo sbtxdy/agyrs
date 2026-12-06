@@ -106,7 +106,8 @@ pub(crate) fn read_and_plan_text_hunks(
         (actual != expected).then_some((expected, actual))
     });
     if strict_rev && let Some((expected, actual)) = stale {
-        let snippet = crate::plan::closest_region::revision_context(&normalized_original, "", Some(1));
+        let snippet =
+            crate::plan::closest_region::revision_context(&normalized_original, "", Some(1));
         return Err(vec![format!(
             "{}: 'expected_rev' mismatch under strict_rev: true; expected {expected} [rev:{actual}]\n{snippet}",
             item.rel_path

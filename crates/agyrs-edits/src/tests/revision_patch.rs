@@ -518,7 +518,10 @@ async fn strict_rev_rejects_stale_unique_edit_while_default_rebases() {
         "expected strict_rev mismatch: {}",
         strict_err.text
     );
-    assert_eq!(fs::read_to_string(&path).expect("unchanged"), "header\nold\n");
+    assert_eq!(
+        fs::read_to_string(&path).expect("unchanged"),
+        "header\nold\n"
+    );
 
     // Default (strict_rev omitted / false) rebases unique anchor onto current content.
     let rebased = run_apply_edits(
@@ -556,6 +559,10 @@ async fn strict_rev_rejects_stale_unique_edit_while_default_rebases() {
         default_cfg(),
     )
     .await;
-    assert!(!fresh_ok.is_error, "fresh strict_rev should pass: {}", fresh_ok.text);
+    assert!(
+        !fresh_ok.is_error,
+        "fresh strict_rev should pass: {}",
+        fresh_ok.text
+    );
     assert_eq!(fs::read_to_string(&path).expect("final"), "header\nfinal\n");
 }
