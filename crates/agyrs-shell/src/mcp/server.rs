@@ -22,7 +22,9 @@ use crate::shared::limits::{
     ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
 };
 use crate::shared::settings::use_compact;
-use crate::shared::tools::{ReachableExits, ToolFilter, instructions_for, shell_guide_body};
+use crate::shared::tools::{
+    READ_ONLY_SHELL_GUIDE, ReachableExits, ToolFilter, instructions_for, shell_guide_body,
+};
 use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext, RpcError};
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -37,6 +39,8 @@ use tokio::sync::OnceCell;
 const PROMPT_NAME: &str = "agyrs-shell-guide";
 const PROMPT_TITLE: &str = "How to drive the Windows shell through agyrs-shell";
 const PROMPT_DESCRIPTION: &str = "Call this prompt once to load the exact calling rules for exec, batches, background jobs, and paging.";
+const READ_ONLY_PROMPT_DESCRIPTION: &str =
+    "Read-only rules for log_read, job_wait, job_list, and CLI diagnostics.";
 enum ExecCall {
     Single(ExecuteRequest),
     Batch(BatchRequest),
@@ -144,6 +148,12 @@ impl McpSession {
 
     pub fn execution(&self) -> &Arc<ExecutionService> {
         &self.execution
+    }
+
+    fn can_execute(&self) -> bool {
+        self.tool_filter.is_enabled("exec")
+            || self.tool_filter.is_enabled("exec_batch")
+            || self.tool_filter.is_enabled("job_start")
     }
 
     /// Idempotently close the session: abort workspace lookups, stop diagnostics and all active
@@ -308,11 +318,16 @@ impl McpHandler for McpSession {
     }
 
     fn list_prompts(&self) -> Value {
+        let description = if self.can_execute() {
+            PROMPT_DESCRIPTION
+        } else {
+            READ_ONLY_PROMPT_DESCRIPTION
+        };
         json!({
             "prompts": [{
                 "name": PROMPT_NAME,
                 "title": PROMPT_TITLE,
-                "description": PROMPT_DESCRIPTION,
+                "description": description,
             }],
         })
     }
@@ -321,13 +336,18 @@ impl McpHandler for McpSession {
         if name != PROMPT_NAME {
             return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
         }
-        let raw_body = shell_guide_body();
-        let body = match raw_body.find("\n## References") {
-            Some(pos) => raw_body[..pos].trim(),
-            None => raw_body,
+        let (description, body) = if self.can_execute() {
+            let raw_body = shell_guide_body();
+            let body = match raw_body.find("\n## References") {
+                Some(pos) => raw_body[..pos].trim(),
+                None => raw_body,
+            };
+            (PROMPT_DESCRIPTION, body)
+        } else {
+            (READ_ONLY_PROMPT_DESCRIPTION, READ_ONLY_SHELL_GUIDE)
         };
         Ok(json!({
-            "description": PROMPT_DESCRIPTION,
+            "description": description,
             "messages": [{
                 "role": "user",
                 "content": {

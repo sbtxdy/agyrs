@@ -198,6 +198,10 @@ impl Registry {
             .any(|name| self.find(name).is_some())
     }
 
+    pub fn can_edit(&self) -> bool {
+        self.find("apply_edits").is_some() || self.find("checkpoint").is_some()
+    }
+
     pub fn code_names(&self) -> HashSet<String> {
         self.enabled
             .iter()
@@ -217,7 +221,6 @@ impl Registry {
         catalog().map(|entry| entry.name).collect()
     }
 
-    #[cfg(test)]
     pub fn tool_names(&self) -> Vec<&'static str> {
         self.enabled.iter().map(|entry| entry.name).collect()
     }

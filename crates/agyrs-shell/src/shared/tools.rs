@@ -21,10 +21,28 @@ pub const INSTRUCTIONS: &str = concat!(
     "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.\n",
     "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.\n",
     "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
-    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics."
+    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
 );
 
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-shell/SKILL.md");
+
+pub const READ_ONLY_SHELL_GUIDE: &str = "\
+# agyrs-shell (read-only mode)
+
+Read-only inspection for active background jobs, retained logs, and Windows diagnostics.
+
+## Tools
+- `log_read`: Page retained output (`{\"log_id\":\"...\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}`). Supports `options.encoding` (`auto`, `utf-8`, `utf-16le`, `utf-16be`, `gb18030`, `gbk`), `options.filter_regex`, `options.case_sensitive` (default `true`), `options.tail_lines`, `options.max_matches`, and `options.verify_compact`. Follow `read_hint` (`offset_bytes` / `stderr_offset_bytes`).
+- `job_wait`: Await output or readiness on an active job (`job_id`, `wait_ms`, `wait_for_output`, `verify_compact`).
+- `job_list`: List active background jobs (`active_total`).
+
+## CLI Diagnostics
+```bash
+agyrs doctor --json
+agyrs wsl-doctor --json
+agyrs port-listeners <PORT> --check-excluded --json
+agyrs file-locks \"<ABS_PATH>\" --json
+```";
 
 /// Which MCP tools are reachable by the current caller so failure hints never point at hidden tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +101,9 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     if filter.enabled_tools() == TOOL_NAMES {
         return Cow::Borrowed(INSTRUCTIONS);
     }
+    let can_exec = filter.is_enabled("exec")
+        || filter.is_enabled("exec_batch")
+        || filter.is_enabled("job_start");
     let mut workflow_clauses: Vec<String> = Vec::new();
     if filter.is_enabled("exec") {
         workflow_clauses.push("Chain dependent commands in exec".to_string());
@@ -107,10 +128,14 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
         "Follow hint;"
     };
 
-    let mut lines = vec![
-        "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
-        "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.".to_string(),
-    ];
+    let mut lines = if can_exec {
+        vec![
+            "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
+            "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.".to_string(),
+        ]
+    } else {
+        vec!["Windows native shell (read-only inspection mode).".to_string()]
+    };
     if !workflow_clauses.is_empty() {
         let line = if filter.is_enabled("exec") {
             if workflow_clauses.len() == 1 {
@@ -127,9 +152,15 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
         };
         lines.push(line);
     }
-    lines.push(format!(
-        "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics."
-    ));
+    if can_exec {
+        lines.push(format!(
+            "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
+        ));
+    } else {
+        lines.push(format!(
+            "{follow_clause} run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` for rules."
+        ));
+    }
     Cow::Owned(lines.join("\n"))
 }
 
@@ -333,7 +364,7 @@ pub const MUTATING_OPEN_WORLD_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
 };
 
 /// Strip leading YAML frontmatter (`---` ... `---`), supporting both LF and CRLF line endings.
-fn strip_frontmatter(raw: &str) -> &str {
+pub fn strip_frontmatter(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     let Some(after_open) = trimmed
         .strip_prefix("---\r\n")
@@ -468,5 +499,10 @@ mod tests {
         assert!(!ro_text.contains("exec_batch"));
         assert!(!ro_text.contains("job_start"));
         assert!(!ro_text.contains("job_kill"));
+        assert!(!ro_text.contains("bash, pwsh"));
+        assert!(ro_text.contains("read-only inspection mode"));
+        assert!(!READ_ONLY_SHELL_GUIDE.contains("exec"));
+        assert!(!READ_ONLY_SHELL_GUIDE.contains("job_start"));
+        assert!(!READ_ONLY_SHELL_GUIDE.contains("job_kill"));
     }
 }

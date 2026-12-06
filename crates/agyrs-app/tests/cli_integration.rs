@@ -1390,6 +1390,8 @@ fn mcp_resources_protocol_end_to_end() {
         "\n",
         r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}}"#,
         "\n",
+        r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"skill://agyrs-shell/SKILL.md"}}"#,
+        "\n",
     );
 
     let out = run_bin(
@@ -1402,7 +1404,7 @@ fn mcp_resources_protocol_end_to_end() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid json line"))
         .collect();
-    assert_eq!(replies.len(), 7, "replies: {replies:?}");
+    assert_eq!(replies.len(), 8, "replies: {replies:?}");
 
     let by_id = |id: i64| -> &Value {
         replies
@@ -1411,17 +1413,38 @@ fn mcp_resources_protocol_end_to_end() {
             .unwrap_or_else(|| panic!("missing reply id {id}"))
     };
 
-    assert!(
-        by_id(1)["result"]["capabilities"]
-            .get("resources")
-            .is_none()
+    assert_eq!(
+        by_id(1)["result"]["capabilities"]["resources"],
+        json!({"subscribe": false, "listChanged": false})
     );
-    assert_eq!(by_id(2)["result"]["resources"], json!([]));
+    assert_eq!(
+        by_id(1)["result"]["capabilities"]["prompts"],
+        json!({"listChanged": false})
+    );
+    let listed_uris: Vec<&str> = by_id(2)["result"]["resources"]
+        .as_array()
+        .expect("resources array")
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert_eq!(
+        listed_uris,
+        vec![
+            "skill://agyrs-recon/SKILL.md",
+            "skill://agyrs-atomic-refactor/SKILL.md",
+            "skill://agyrs-cli/SKILL.md",
+        ]
+    );
     assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
-    assert_eq!(by_id(4)["error"]["code"], -32002);
+    assert!(
+        by_id(4)["result"]["contents"][0]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("Codebase Recon"))
+    );
     assert_eq!(by_id(5)["error"]["code"], -32002);
     assert_eq!(by_id(6)["error"]["code"], -32002);
     assert_eq!(by_id(7)["error"]["code"], -32602);
+    assert_eq!(by_id(8)["error"]["code"], -32002);
 }
 
 #[test]

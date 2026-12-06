@@ -10,14 +10,16 @@ use std::sync::LazyLock;
 
 pub(crate) const SKILL_RESOURCE_URI: &str = "skill://agyrs-shell/SKILL.md";
 
-static SKILL_SHA256: LazyLock<String> = LazyLock::new(|| {
-    let digest = Sha256::digest(EMBEDDED_SKILL_MD.as_bytes());
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
     for byte in digest {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
-});
+}
+
+static SKILL_SHA256: LazyLock<String> = LazyLock::new(|| sha256_hex(EMBEDDED_SKILL_MD.as_bytes()));
 
 /// Build the MCP `resources/list` payload: static embedded `SKILL.md` only.
 pub(crate) fn list_resources() -> Value {

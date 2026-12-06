@@ -175,27 +175,60 @@ impl McpHandler for UnifiedSession {
         if !self.has_code() {
             return self.shell.instructions();
         }
+        let prompt_hint = {
+            let names = crate::guides::enabled_prompt_names(&self.registry);
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(" Guides (MCP prompts): {}.", names.join(", "))
+            }
+        };
+        let code_tools: Vec<&str> = self
+            .registry
+            .tool_names()
+            .into_iter()
+            .filter(|name| !Registry::is_shell_name(name))
+            .collect();
+        let code_prefix = if self.registry.can_edit() {
+            format!(
+                "Inspect and edit workspace source (tools: {}).",
+                code_tools.join(", ")
+            )
+        } else {
+            format!(
+                "Inspect workspace source (read-only; tools: {}).",
+                code_tools.join(", ")
+            )
+        };
         if !self.has_shell() {
-            return Some(Cow::Borrowed(
-                "Inspect and edit source in the current workspace. Use the listed tools.",
-            ));
+            return Some(Cow::Owned(format!("{code_prefix}{prompt_hint}")));
         }
         let shell_hint = self.shell.instructions().unwrap_or_default();
         Some(Cow::Owned(format!(
-            "Inspect and edit workspace source. {shell_hint}"
+            "{code_prefix} {shell_hint}{prompt_hint}"
         )))
     }
 
     fn initialize_capabilities(&self) -> Value {
-        let mut caps = if self.has_shell() {
-            self.shell.initialize_capabilities()
+        let has_guides = !crate::guides::enabled_prompt_names(&self.registry).is_empty();
+        let mut caps = if has_guides {
+            json!({
+                "tools": { "listChanged": self.worker_mode },
+                "prompts": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
+            })
         } else {
-            json!({"tools": {"listChanged": false}})
+            json!({ "tools": { "listChanged": self.worker_mode } })
         };
-        if self.worker_mode
+        if self.has_shell()
             && let Some(obj) = caps.as_object_mut()
+            && let Some(shell_caps) = self.shell.initialize_capabilities().as_object()
         {
-            obj.insert("tools".to_string(), json!({"listChanged": true}));
+            for (k, v) in shell_caps {
+                if k != "tools" {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
         }
         caps
     }
@@ -223,41 +256,20 @@ impl McpHandler for UnifiedSession {
     }
 
     fn list_prompts(&self) -> Value {
-        if self.has_shell() {
-            self.shell.list_prompts()
-        } else {
-            json!({ "prompts": [] })
-        }
+        crate::guides::list_prompts(&self.registry)
     }
     fn get_prompt(&self, name: &str) -> Result<Value, RpcError> {
-        if !self.has_shell() {
-            return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
-        }
-        self.shell.get_prompt(name)
+        crate::guides::get_prompt(&self.registry, name)
     }
 
     fn list_resources(&self) -> Value {
-        if self.has_shell() {
-            self.shell.list_resources()
-        } else {
-            json!({"resources": []})
-        }
+        crate::guides::list_resources(&self.registry)
     }
     fn list_resource_templates(&self) -> Value {
-        if self.has_shell() {
-            self.shell.list_resource_templates()
-        } else {
-            json!({ "resourceTemplates": [] })
-        }
+        json!({ "resourceTemplates": [] })
     }
     fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
-        if self.has_shell() {
-            self.shell.read_resource(uri)
-        } else {
-            Err(RpcError::resource_not_found(format!(
-                "Resource not found: {uri}"
-            )))
-        }
+        crate::guides::read_resource(&self.registry, uri)
     }
 
     fn prepare_arguments(&self, name: &str, args: Value) -> Result<Value, RpcError> {
@@ -456,12 +468,14 @@ mod tests {
     use agyrs_shell::mcp::JSONRPC_RESOURCE_NOT_FOUND;
     use std::time::Instant;
 
-    fn test_session_with_worker(
+    fn test_session_with_options(
         profile: Profile,
+        read_only: bool,
         worker_mode: bool,
     ) -> (UnifiedSession, RequestContext) {
         let (peer, _driver) = create_peer();
-        let registry = Registry::select(profile, None, None, false).expect("valid profile");
+        let registry =
+            Registry::select(profile, None, None, read_only).expect("valid profile");
         let session = UnifiedSession::new(
             peer.clone(),
             registry,
@@ -478,8 +492,15 @@ mod tests {
         (session, ctx)
     }
 
+    fn test_session_with_worker(
+        profile: Profile,
+        worker_mode: bool,
+    ) -> (UnifiedSession, RequestContext) {
+        test_session_with_options(profile, false, worker_mode)
+    }
+
     fn test_session(profile: Profile) -> (UnifiedSession, RequestContext) {
-        test_session_with_worker(profile, false)
+        test_session_with_options(profile, false, false)
     }
 
     fn resource_uris(val: &Value) -> Vec<&str> {
@@ -511,39 +532,87 @@ mod tests {
 
     #[tokio::test]
     async fn unified_session_scopes_prompts_and_resources_by_profile() {
+        // 1. Profile::All exposes all 4 skill guides, resources, and capabilities.
         let (all, all_ctx) = test_session(Profile::All);
-        assert!(prompt_names(&all.list_prompts()).contains(&"agyrs-shell-guide"));
-        assert!(all.get_prompt("agyrs-shell-guide").is_ok());
+        assert_eq!(
+            prompt_names(&all.list_prompts()),
+            vec![
+                "agyrs-recon-guide",
+                "agyrs-atomic-refactor-guide",
+                "agyrs-cli-guide",
+                "agyrs-shell-guide",
+            ]
+        );
+        for pname in [
+            "agyrs-recon-guide",
+            "agyrs-atomic-refactor-guide",
+            "agyrs-cli-guide",
+            "agyrs-shell-guide",
+        ] {
+            assert!(all.get_prompt(pname).is_ok(), "missing prompt {pname}");
+        }
+        let all_caps = all.initialize_capabilities();
+        assert!(all_caps.get("prompts").is_some());
+        assert!(all_caps.get("resources").is_some());
         let all_res = all.list_resources();
         let all_uris = resource_uris(&all_res);
-        assert!(all_uris.contains(&"skill://agyrs-shell/SKILL.md"));
+        assert_eq!(
+            all_uris,
+            vec![
+                "skill://agyrs-recon/SKILL.md",
+                "skill://agyrs-atomic-refactor/SKILL.md",
+                "skill://agyrs-cli/SKILL.md",
+                "skill://agyrs-shell/SKILL.md",
+            ]
+        );
         assert!(template_uris(&all.list_resource_templates()).is_empty());
         let all_log_err = all
             .read_resource_async("agyrs-shell://logs/log-1", all_ctx.clone())
             .await
             .expect_err("removed agyrs-shell://logs resource must return not found");
         assert_eq!(all_log_err.code, JSONRPC_RESOURCE_NOT_FOUND);
-        assert!(
-            all.read_resource_async("skill://agyrs-shell/SKILL.md", all_ctx.clone())
+        for uri in &all_uris {
+            let read = all
+                .read_resource_async(uri, all_ctx.clone())
                 .await
-                .is_ok()
-        );
-        assert!(
-            all.read_resource_async("skill://agyrs-recon/SKILL.md", all_ctx)
-                .await
-                .is_err()
-        );
+                .unwrap_or_else(|e| panic!("failed to read {uri}: {e:?}"));
+            assert!(read["contents"][0]["text"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+        let unknown_err = all
+            .read_resource_async("skill://unknown/SKILL.md", all_ctx)
+            .await
+            .expect_err("unknown skill URI must fail");
+        assert_eq!(unknown_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         all.shell.close().await;
 
+        // 2. Profile::Code exposes 3 code/CLI guides + capabilities, rejects shell guide.
         let (code, code_ctx) = test_session(Profile::Code);
-        assert!(prompt_names(&code.list_prompts()).is_empty());
+        assert_eq!(
+            prompt_names(&code.list_prompts()),
+            vec![
+                "agyrs-recon-guide",
+                "agyrs-atomic-refactor-guide",
+                "agyrs-cli-guide",
+            ]
+        );
+        let code_caps = code.initialize_capabilities();
+        assert!(code_caps.get("prompts").is_some());
+        assert!(code_caps.get("resources").is_some());
+        assert!(code.get_prompt("agyrs-recon-guide").is_ok());
         let prompt_err = code
             .get_prompt("agyrs-shell-guide")
             .expect_err("Profile::Code must reject shell prompt");
         assert_eq!(prompt_err.code, -32602);
         let code_res = code.list_resources();
         let code_uris = resource_uris(&code_res);
-        assert!(code_uris.is_empty());
+        assert_eq!(
+            code_uris,
+            vec![
+                "skill://agyrs-recon/SKILL.md",
+                "skill://agyrs-atomic-refactor/SKILL.md",
+                "skill://agyrs-cli/SKILL.md",
+            ]
+        );
         assert!(template_uris(&code.list_resource_templates()).is_empty());
         let shell_skill_err = code
             .read_resource_async("skill://agyrs-shell/SKILL.md", code_ctx.clone())
@@ -558,20 +627,18 @@ mod tests {
         assert!(
             code.read_resource_async("skill://agyrs-recon/SKILL.md", code_ctx)
                 .await
-                .is_err()
+                .is_ok()
         );
         code.shell.close().await;
 
+        // 3. Profile::Shell exposes only agyrs-shell-guide + skill://agyrs-shell/SKILL.md.
         let (shell, shell_ctx) = test_session(Profile::Shell);
-        assert!(prompt_names(&shell.list_prompts()).contains(&"agyrs-shell-guide"));
+        assert_eq!(prompt_names(&shell.list_prompts()), vec!["agyrs-shell-guide"]);
         assert!(shell.get_prompt("agyrs-shell-guide").is_ok());
+        assert!(shell.get_prompt("agyrs-recon-guide").is_err());
         let shell_res = shell.list_resources();
         let shell_uris = resource_uris(&shell_res);
-        assert!(shell_uris.contains(&"skill://agyrs-shell/SKILL.md"));
-        assert!(!shell_uris.contains(&"agyrs://snapshot"));
-        assert!(!shell_uris.contains(&"skill://agyrs-recon/SKILL.md"));
-        assert!(!shell_uris.contains(&"skill://agyrs-atomic-refactor/SKILL.md"));
-        assert!(!shell_uris.contains(&"skill://agyrs-cli/SKILL.md"));
+        assert_eq!(shell_uris, vec!["skill://agyrs-shell/SKILL.md"]);
         assert!(template_uris(&shell.list_resource_templates()).is_empty());
         let shell_log_err = shell
             .read_resource_async("agyrs-shell://logs/log-1", shell_ctx.clone())
@@ -595,6 +662,41 @@ mod tests {
                 .is_ok()
         );
         shell.shell.close().await;
+
+        // 4. Profile::All --read-only keeps recon + read-only shell guide only; omits edit/bash prose.
+        let (all_ro, all_ro_ctx) = test_session_with_options(Profile::All, true, false);
+        assert_eq!(
+            prompt_names(&all_ro.list_prompts()),
+            vec!["agyrs-recon-guide", "agyrs-shell-guide"]
+        );
+        assert!(all_ro.get_prompt("agyrs-atomic-refactor-guide").is_err());
+        assert!(all_ro.get_prompt("agyrs-cli-guide").is_err());
+        let ro_instr = all_ro.instructions().expect("all ro instructions");
+        assert!(!ro_instr.to_ascii_lowercase().contains("edit"), "{ro_instr}");
+        assert!(!ro_instr.contains("bash, pwsh"), "{ro_instr}");
+        let ro_shell_guide = all_ro
+            .get_prompt("agyrs-shell-guide")
+            .expect("read-only shell guide");
+        let ro_shell_body = ro_shell_guide["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("guide body");
+        assert!(!ro_shell_body.contains("exec_batch"), "{ro_shell_body}");
+        assert!(!ro_shell_body.contains("job_start"), "{ro_shell_body}");
+        assert!(ro_shell_body.contains("log_read"), "{ro_shell_body}");
+        assert!(
+            all_ro
+                .read_resource_async("skill://agyrs-atomic-refactor/SKILL.md", all_ro_ctx)
+                .await
+                .is_err()
+        );
+        all_ro.shell.close().await;
+
+        // 5. Profile::Code --read-only keeps recon guide only and omits edit prose.
+        let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
+        assert_eq!(prompt_names(&code_ro.list_prompts()), vec!["agyrs-recon-guide"]);
+        let code_ro_instr = code_ro.instructions().expect("code ro instructions");
+        assert!(!code_ro_instr.to_ascii_lowercase().contains("edit"), "{code_ro_instr}");
+        code_ro.shell.close().await;
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 compile_error!("agyrs only supports Windows.");
 
 mod edit_backend;
+mod guides;
 mod options;
 mod registry;
 mod session;

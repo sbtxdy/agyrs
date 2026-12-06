@@ -17,6 +17,7 @@ pub use agyrs_core::mcp_proto::{
     RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
 };
 pub use progress::McpHeartbeat;
+pub use resources::sha256_hex;
 pub use responses::{compact_text_budget, tool_error_json, tool_invalid_params, tool_ok_json};
 pub use schemas::{tool_definition_by_name, tool_definitions, tool_definitions_for};
 pub use server::{McpSession, McpSessionConfig};
