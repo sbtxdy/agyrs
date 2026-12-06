@@ -106,11 +106,11 @@ fn ambiguous_symbol(name: &str, flat: &[FlatSymbol], byte_cap: usize) -> String 
     let top_hint = name.strip_prefix("::").unwrap_or(name);
     let mut message = if disambiguate_top_level {
         format!(
-            "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name, or ::{top_hint} for top-level) or choose startLine/endLine:"
+            "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name, or ::{top_hint} for top-level) or choose start_line/end_line:"
         )
     } else {
         format!(
-            "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name) or choose startLine/endLine:"
+            "ambiguous symbol '{name}' ({count} matches); narrow with a qualified name (e.g. Parent::name) or choose start_line/end_line:"
         )
     };
     for s in matches {

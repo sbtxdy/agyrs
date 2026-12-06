@@ -212,7 +212,7 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
-        json!({ "withCallers": true }),
+        json!({ "with_callers": true }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -249,7 +249,7 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
     // Stage only src/math.rs and verify `staged: true` scopes exclusively to staged changes.
     run_git_sync(dir.path(), &["add", "src/math.rs"]);
     let staged_out = run_diff_impact(
-        json!({ "staged": true, "withCallers": false }),
+        json!({ "staged": true, "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -326,7 +326,7 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
-        json!({ "withCallers": true }),
+        json!({ "with_callers": true }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -343,7 +343,7 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
 
     // Explicit lockfile path still hits the post-parse fallback and reports `skipped: lockfile`.
     let explicit_lock = run_diff_impact(
-        json!({ "paths": ["Cargo.lock"], "withCallers": false }),
+        json!({ "paths": ["Cargo.lock"], "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer,
@@ -460,7 +460,7 @@ async fn diff_impact_allows_dash_prefixed_paths() {
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
-        json!({ "paths": ["-feature/mod.rs"], "withCallers": false }),
+        json!({ "paths": ["-feature/mod.rs"], "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -472,7 +472,7 @@ async fn diff_impact_allows_dash_prefixed_paths() {
 
     // Unmatched flag-like pathspec passes safely after `--` without flag injection or error.
     let unmatched = run_diff_impact(
-        json!({ "paths": ["--ext-diff"], "withCallers": false }),
+        json!({ "paths": ["--ext-diff"], "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer,
@@ -660,7 +660,7 @@ async fn diff_impact_extracts_common_base_dir_for_deep_multi_file_diff() {
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
-        json!({ "withCallers": false }),
+        json!({ "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -696,7 +696,7 @@ async fn diff_impact_extracts_common_base_dir_for_deep_multi_file_diff() {
     );
 
     let single = run_diff_impact(
-        json!({ "paths": ["packages/core/src/math.rs"], "withCallers": false }),
+        json!({ "paths": ["packages/core/src/math.rs"], "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer,
@@ -750,7 +750,7 @@ async fn diff_impact_preserves_breaking_changes_and_callers_under_tight_budget()
 
     let cap = 1_500usize;
     let out = run_diff_impact(
-        json!({ "withCallers": true, "maxChars": cap }),
+        json!({ "with_callers": true, "max_chars": cap }),
         dir.path(),
         AnalyzeRuntimeConfig {
             inline_max_bytes: cap,

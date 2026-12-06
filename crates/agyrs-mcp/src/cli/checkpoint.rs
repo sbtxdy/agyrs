@@ -68,7 +68,7 @@ pub(super) async fn run_checkpoint_cli(
         (payload, None)
     };
     if dry {
-        payload.insert("dryRun".into(), json!(true));
+        payload.insert("dry_run".into(), json!(true));
     }
     if force {
         payload.insert("force".into(), json!(true));

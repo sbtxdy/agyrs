@@ -182,7 +182,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
         match req.options.filter_regex.as_ref() {
             Some(pat) => Some(compile_log_pattern(
                 pat,
-                req.options.case_insensitive.unwrap_or(false),
+                !req.options.case_sensitive.unwrap_or(true),
             )?),
             None => None,
         }
@@ -528,7 +528,7 @@ async fn read_target_body(
         include_command: req.include_command.unwrap_or(!readiness && !omit_command),
         summary: !include_output,
         strip_ansi,
-        output_encoding: req.options.output_encoding,
+        encoding: req.options.encoding,
         skip_spill_stat: false,
         skip_silence_probe: false,
     };
@@ -599,7 +599,7 @@ async fn read_target_body(
                 target,
                 &active_streams,
                 budget,
-                req.options.output_encoding,
+                req.options.encoding,
             );
             render_opts.tail_bytes = Some(page_bytes);
             page_tail_bytes = Some(page_bytes);

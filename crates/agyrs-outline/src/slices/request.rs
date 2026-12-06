@@ -57,12 +57,12 @@ fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
         obj,
         &[
             "path",
-            "startLine",
-            "endLine",
+            "start_line",
+            "end_line",
             "line",
             "radius",
             "symbol",
-            "contextLines",
+            "context_lines",
         ],
         &[],
         &[],
@@ -77,11 +77,11 @@ fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .ok_or("path must be a non-empty string")?;
-    let start = number(obj, "startLine")?;
-    let end = number(obj, "endLine")?;
+    let start = number(obj, "start_line")?;
+    let end = number(obj, "end_line")?;
     let line = number(obj, "line")?;
     let radius = number(obj, "radius")?;
-    let context = number(obj, "contextLines")?;
+    let context = number(obj, "context_lines")?;
     let symbol = obj.get("symbol").filter(|v| !v.is_null());
     let selector = match (start, end, line, radius, symbol, context) {
         (start, None, None, None, None, None) if start != Some(0) => {
@@ -108,7 +108,7 @@ fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
         }
         _ => {
             return Err(format!(
-                "use path alone, startLine >= 1 with optional endLine >= startLine, line >= 1 with radius <= {MAX_SLICE_RADIUS}, or symbol with contextLines <= {MAX_SLICE_CONTEXT_LINES}"
+                "use path alone, start_line >= 1 with optional end_line >= start_line, line >= 1 with radius <= {MAX_SLICE_RADIUS}, or symbol with context_lines <= {MAX_SLICE_CONTEXT_LINES}"
             ));
         }
     };
@@ -124,7 +124,7 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
         .ok_or_else(|| ToolOutput::err("Error: expected an object"))?;
     let unknown = collect_unknown_key_errors(
         obj,
-        &["cwd", "slices", "encoding", "maxChars"],
+        &["cwd", "slices", "encoding", "max_chars"],
         HOST_TOP_LEVEL_EXTRA_KEYS,
         &[],
         "",
@@ -197,9 +197,9 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
             .and_then(normalize_requested_encoding)
             .ok_or_else(|| ToolOutput::err("Error: unsupported encoding"))?,
     };
-    let max_chars = number(obj, "maxChars").map_err(ToolOutput::err)?;
+    let max_chars = number(obj, "max_chars").map_err(ToolOutput::err)?;
     if max_chars == Some(0) {
-        return Err(ToolOutput::err("Error: maxChars must be positive"));
+        return Err(ToolOutput::err("Error: max_chars must be positive"));
     }
     Ok(ReadSlicesRequest {
         slices,

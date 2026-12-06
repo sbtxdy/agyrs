@@ -136,7 +136,7 @@ async fn diff_impact_single_base_includes_untracked_code_files() {
     );
 
     let out = run_diff_impact(
-        json!({ "base": "HEAD", "withCallers": false }),
+        json!({ "base": "HEAD", "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -338,7 +338,7 @@ class BaseStore:
     );
 
     let out = run_diff_impact(
-        json!({ "withCallers": true }),
+        json!({ "with_callers": true }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -479,7 +479,7 @@ export class Holder {
     );
 
     let out = run_diff_impact(
-        json!({ "withCallers": false }),
+        json!({ "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -526,7 +526,7 @@ async fn diff_impact_reports_accurate_hint_for_non_ast_untracked_files_only() {
     dir.write("notes.txt", "release checklist\n");
 
     let out = run_diff_impact(
-        json!({ "withCallers": false }),
+        json!({ "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -566,7 +566,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     if cfg!(windows) {
         for bad in ["C:foo", r"\foo", "/foo/bar"] {
             let bad_path = run_diff_impact(
-                json!({ "paths": [bad], "withCallers": false }),
+                json!({ "paths": [bad], "with_callers": false }),
                 dir.path(),
                 AnalyzeRuntimeConfig::default(),
                 analyzer.clone(),
@@ -579,7 +579,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
             );
 
             let bad_cwd = run_diff_impact(
-                json!({ "withCallers": false }),
+                json!({ "with_callers": false }),
                 Path::new(bad),
                 AnalyzeRuntimeConfig::default(),
                 analyzer.clone(),
@@ -594,7 +594,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     }
 
     let ctrl_path = run_diff_impact(
-        json!({ "paths": ["src/a\0b.rs"], "withCallers": false }),
+        json!({ "paths": ["src/a\0b.rs"], "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -607,7 +607,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     );
 
     let ctrl_cwd = run_diff_impact(
-        json!({ "withCallers": false }),
+        json!({ "with_callers": false }),
         Path::new("bad\ncwd"),
         AnalyzeRuntimeConfig::default(),
         analyzer,
@@ -817,7 +817,7 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let body_out = run_diff_impact(
-        json!({ "paths": ["src/arrow.ts"], "withCallers": true }),
+        json!({ "paths": ["src/arrow.ts"], "with_callers": true }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -837,7 +837,7 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
         "type A = { kind: 'a' };\ntype B = { kind: 'b' };\nexport const makeItem = (x: number, flag: boolean): (A | B) => {\n  return flag && x >= 10 ? { kind: 'a' } : { kind: 'b' };\n};\n",
     );
     let sig_out = run_diff_impact(
-        json!({ "paths": ["src/arrow.ts"], "withCallers": true }),
+        json!({ "paths": ["src/arrow.ts"], "with_callers": true }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer,
@@ -937,7 +937,7 @@ export class Vault {
     );
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let body_out = run_diff_impact(
-        json!({ "paths": ["src/vault.ts"], "withCallers": false }),
+        json!({ "paths": ["src/vault.ts"], "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -966,7 +966,7 @@ export class Vault {
 ",
     );
     let sig_out = run_diff_impact(
-        json!({ "paths": ["src/vault.ts"], "withCallers": false }),
+        json!({ "paths": ["src/vault.ts"], "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer,

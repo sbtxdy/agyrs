@@ -262,9 +262,9 @@ fn view_auto_names_and_standard_modes_with_zero_export_fallback() {
         dir_auto.text
     );
 
-    // 4. Directory with exportedOnly=false shows private symbols too.
+    // 4. Directory with exported_only=false shows private symbols too.
     let dir_all = block_on(run_quick_outline(
-        json!({ "paths": ["mixed"], "exportedOnly": false }),
+        json!({ "paths": ["mixed"], "exported_only": false }),
         &ws.dir,
         cfg,
     ));
@@ -272,7 +272,7 @@ fn view_auto_names_and_standard_modes_with_zero_export_fallback() {
     assert!(dir_all.text.contains("InternalState"), "{}", dir_all.text);
     assert!(dir_all.text.contains("helper"), "{}", dir_all.text);
 
-    // 5. Internal-only directory with omitted exportedOnly auto-falls back to all symbols.
+    // 5. Internal-only directory with omitted exported_only auto-falls back to all symbols.
     let dir_fallback = block_on(run_quick_outline(
         json!({ "paths": ["internal_only"] }),
         &ws.dir,
@@ -297,9 +297,9 @@ fn view_auto_names_and_standard_modes_with_zero_export_fallback() {
         dir_fallback.text
     );
 
-    // 6. Explicit exportedOnly=true on internal-only directory does NOT fall back.
+    // 6. Explicit exported_only=true on internal-only directory does NOT fall back.
     let dir_strict_exp = block_on(run_quick_outline(
-        json!({ "paths": ["internal_only"], "exportedOnly": true }),
+        json!({ "paths": ["internal_only"], "exported_only": true }),
         &ws.dir,
         cfg,
     ));
@@ -367,7 +367,7 @@ fn names_view_respects_tight_char_and_byte_budget() {
         ..OutlineRuntimeConfig::default()
     };
     let out = block_on(run_quick_outline(
-        json!({ "paths": ["."], "view": "names", "maxChars": 1_100 }),
+        json!({ "paths": ["."], "view": "names", "max_chars": 1_100 }),
         &ws.dir,
         cfg,
     ));
@@ -452,7 +452,7 @@ fn kinds_filter_normalizes_aliases_and_composes_with_filter_and_modes() {
 
     // 4. Nested member kind in view=names renders Parent.member cleanly.
     let methods_names = block_on(run_quick_outline(
-        json!({ "paths": ["."], "kinds": "method", "exportedOnly": false }),
+        json!({ "paths": ["."], "kinds": "method", "exported_only": false }),
         &ws.dir,
         cfg,
     ));
@@ -595,7 +595,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
     }
     ws.write("wide.rs", &wide_src);
     let tight_single = block_on(run_quick_outline(
-        json!({ "paths": ["wide.rs"], "view": "names", "maxChars": 120 }),
+        json!({ "paths": ["wide.rs"], "view": "names", "max_chars": 120 }),
         &ws.dir,
         OutlineRuntimeConfig {
             inline_max_bytes: 160,
@@ -882,8 +882,8 @@ fn kinds_filter_keeps_method_independent_and_lists_available_kinds_on_zero_match
         );
     }
 
-    // Internal-only directory with default exportedOnly auto-fallback still surfaces `method`,
-    // while explicit `exportedOnly: true` does not falsely advertise unexported kinds.
+    // Internal-only directory with default exported_only auto-fallback still surfaces `method`,
+    // while explicit `exported_only: true` does not falsely advertise unexported kinds.
     let internal_dir_zero = block_on(run_quick_outline(
         json!({ "paths": ["internal_go"], "kinds": "fn" }),
         &ws.dir,
@@ -899,14 +899,14 @@ fn kinds_filter_keeps_method_independent_and_lists_available_kinds_on_zero_match
     );
 
     let strict_exp_zero = block_on(run_quick_outline(
-        json!({ "paths": ["internal_go/svc.go"], "kinds": "fn", "exportedOnly": true }),
+        json!({ "paths": ["internal_go/svc.go"], "kinds": "fn", "exported_only": true }),
         &ws.dir,
         cfg,
     ));
     assert!(!strict_exp_zero.is_error, "{}", strict_exp_zero.text);
     assert!(
         !strict_exp_zero.text.contains("available kinds:"),
-        "explicit exportedOnly=true with 0 exported symbols must not list unexported kinds:\n{}",
+        "explicit exported_only=true with 0 exported symbols must not list unexported kinds:\n{}",
         strict_exp_zero.text
     );
 
@@ -941,28 +941,28 @@ fn directory_implicit_exported_only_always_emits_footer_hint_when_private_omitte
     let cfg = OutlineRuntimeConfig::default();
 
     // Even when every file in the directory has exported symbols (0 whole files omitted),
-    // omitted private symbols must still emit a clear footer hint about `exportedOnly: false`.
+    // omitted private symbols must still emit a clear footer hint about `exported_only: false`.
     let out = block_on(run_quick_outline(json!({ "paths": ["src"] }), &ws.dir, cfg));
     assert!(!out.is_error, "{}", out.text);
     assert!(out.text.contains("public_a") && out.text.contains("PublicB"));
     assert!(!out.text.contains("secret_a"), "{}", out.text);
     assert!(
-        out.text.contains("exportedOnly: false") && out.text.contains("private"),
-        "expected footer hint about exportedOnly: false and private symbols:\n{}",
+        out.text.contains("exported_only: false") && out.text.contains("private"),
+        "expected footer hint about exported_only: false and private symbols:\n{}",
         out.text
     );
 
-    // Passing exportedOnly: false shows private symbols and removes the omission hint.
+    // Passing exported_only: false shows private symbols and removes the omission hint.
     let all_out = block_on(run_quick_outline(
-        json!({ "paths": ["src"], "exportedOnly": false }),
+        json!({ "paths": ["src"], "exported_only": false }),
         &ws.dir,
         cfg,
     ));
     assert!(!all_out.is_error, "{}", all_out.text);
     assert!(all_out.text.contains("secret_a"), "{}", all_out.text);
     assert!(
-        !all_out.text.contains("exportedOnly: false"),
-        "unexpected omission hint when exportedOnly: false:\n{}",
+        !all_out.text.contains("exported_only: false"),
+        "unexpected omission hint when exported_only: false:\n{}",
         all_out.text
     );
 
@@ -978,8 +978,8 @@ fn directory_implicit_exported_only_always_emits_footer_hint_when_private_omitte
     assert!(filt_out.text.contains("run_task"), "{}", filt_out.text);
     assert!(!filt_out.text.contains("run_internal"), "{}", filt_out.text);
     assert!(
-        filt_out.text.contains("exportedOnly: false") && filt_out.text.contains("private"),
-        "expected footer hint on filtered implicit exportedOnly omission:\n{}",
+        filt_out.text.contains("exported_only: false") && filt_out.text.contains("private"),
+        "expected footer hint on filtered implicit exported_only omission:\n{}",
         filt_out.text
     );
 }
@@ -1044,7 +1044,7 @@ fn names_view_passes_through_scope_containers_and_excludes_impl_from_private_cou
     );
     assert!(
         !poly.text.contains("internal_step"),
-        "private fn inside pub mod stays hidden under default exportedOnly:\n{}",
+        "private fn inside pub mod stays hidden under default exported_only:\n{}",
         poly.text
     );
     assert!(
@@ -1053,21 +1053,21 @@ fn names_view_passes_through_scope_containers_and_excludes_impl_from_private_cou
         poly.text
     );
 
-    // 2. Rust exportedOnly: false still surfaces impl methods (Svc.serve & Svc.secret),
+    // 2. Rust exported_only: false still surfaces impl methods (Svc.serve & Svc.secret),
     // and a public-only inherent impl does not emit a spurious omitted-private footer.
     ws.write(
         "rust_impl/service.rs",
         "pub struct Svc;\nimpl Svc {\n    pub fn serve() {}\n    fn secret() {}\n}\n",
     );
     let impl_all = block_on(run_quick_outline(
-        json!({ "paths": ["rust_impl"], "exportedOnly": false }),
+        json!({ "paths": ["rust_impl"], "exported_only": false }),
         &ws.dir,
         cfg,
     ));
     assert!(!impl_all.is_error, "{}", impl_all.text);
     assert!(
         impl_all.text.contains("Svc.serve") && impl_all.text.contains("Svc.secret"),
-        "Rust impl methods must remain visible when exportedOnly: false:\n{}",
+        "Rust impl methods must remain visible when exported_only: false:\n{}",
         impl_all.text
     );
 
@@ -1281,7 +1281,7 @@ function helper() {}
     let cfg = OutlineRuntimeConfig::default();
 
     // 1. Directory whose only private symbols are inner methods folded by `view: "names"`
-    // must NOT emit a misleading `exportedOnly: false` footer hint.
+    // must NOT emit a misleading `exported_only: false` footer hint.
     let folded_default = block_on(run_quick_outline(
         json!({ "paths": ["folded_only"] }),
         &ws.dir,
@@ -1296,14 +1296,14 @@ function helper() {}
         folded_default.text
     );
     assert!(
-        !folded_default.text.contains("exportedOnly: false")
+        !folded_default.text.contains("exported_only: false")
             && !folded_default.text.contains("private"),
-        "folded private class methods must not trigger exportedOnly hint in names view:\n{}",
+        "folded private class methods must not trigger exported_only hint in names view:\n{}",
         folded_default.text
     );
 
     let folded_all = block_on(run_quick_outline(
-        json!({ "paths": ["folded_only"], "exportedOnly": false }),
+        json!({ "paths": ["folded_only"], "exported_only": false }),
         &ws.dir,
         cfg,
     ));
@@ -1328,19 +1328,19 @@ function helper() {}
     );
     assert!(
         top_priv.text.contains("1 private symbol omitted")
-            && top_priv.text.contains("exportedOnly: false"),
-        "expected accurate top-level private count and exportedOnly hint:\n{}",
+            && top_priv.text.contains("exported_only: false"),
+        "expected accurate top-level private count and exported_only hint:\n{}",
         top_priv.text
     );
 
     let top_priv_all = block_on(run_quick_outline(
-        json!({ "paths": ["top_level_priv"], "exportedOnly": false }),
+        json!({ "paths": ["top_level_priv"], "exported_only": false }),
         &ws.dir,
         cfg,
     ));
     assert!(!top_priv_all.is_error, "{}", top_priv_all.text);
     assert!(
-        top_priv_all.text.contains("helper") && !top_priv_all.text.contains("exportedOnly: false"),
+        top_priv_all.text.contains("helper") && !top_priv_all.text.contains("exported_only: false"),
         "{}",
         top_priv_all.text
     );

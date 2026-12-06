@@ -81,7 +81,7 @@ pub(crate) fn format_match_line_range(
 }
 
 /// Formats compact single-line previews for ambiguous multi-match errors so callers can
-/// disambiguate with `startLine`/`endLine` or extra context without an extra file read.
+/// disambiguate with `start_line`/`end_line` or extra context without an extra file read.
 pub(crate) fn format_ambiguous_match_snippets(
     normalized_content: &str,
     line_starts: &[usize],
@@ -155,12 +155,12 @@ pub(crate) fn get_line_window_offsets(
     if let Some(s) = start_line
         && s < 1
     {
-        return Err(format!("Invalid startLine: {s} (must be integer >= 1)"));
+        return Err(format!("Invalid start_line: {s} (must be integer >= 1)"));
     }
     if let Some(e) = end_line
         && e < 1
     {
-        return Err(format!("Invalid endLine: {e} (must be integer >= 1)"));
+        return Err(format!("Invalid end_line: {e} (must be integer >= 1)"));
     }
 
     let total_lines = line_starts.len();
@@ -169,7 +169,7 @@ pub(crate) fn get_line_window_offsets(
         && s_line > raw_end
     {
         return Err(format!(
-            "Invalid line range: startLine ({s_line}) > endLine ({raw_end})"
+            "Invalid line range: start_line ({s_line}) > end_line ({raw_end})"
         ));
     }
 
@@ -473,7 +473,7 @@ pub(crate) fn detect_whitespace_mismatch(
     let advice = if only_trailing {
         "Match trailing whitespace or inspect nearby lines."
     } else {
-        "Match file indentation (→ = tab) or retry with ignoreIndentation: true."
+        "Match file indentation (→ = tab) or retry with ignore_indentation: true."
     };
     Some(WhitespaceMismatchHint {
         message: format!(
@@ -506,7 +506,7 @@ pub(crate) fn detect_eof_trailing_newline_mismatch_hint(
         }
         if normalized_content.ends_with(stripped) {
             return Some(
-                "target has a trailing newline ('\\n') and the file ends without a trailing newline at EOF; omit the trailing '\\n' in target (and check startLine/endLine)."
+                "target has a trailing newline ('\\n') and the file ends without a trailing newline at EOF; omit the trailing '\\n' in target (and check start_line/end_line)."
                     .to_string(),
             );
         }

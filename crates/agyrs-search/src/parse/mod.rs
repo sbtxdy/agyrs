@@ -39,49 +39,49 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
                 bad.push("glob");
             }
             if query.file_type.is_some() {
-                bad.push("fileType");
+                bad.push("file_type");
             }
             if query.output_mode != OutputMode::Content {
-                bad.push("outputMode");
+                bad.push("output_mode");
             }
             if query.sort_by != SortBy::Path {
-                bad.push("sortBy");
+                bad.push("sort_by");
             }
             if !query.case_sensitive {
-                bad.push("caseSensitive");
+                bad.push("case_sensitive");
             }
             if query.context_lines > 0 {
-                bad.push("contextLines");
+                bad.push("context_lines");
             }
             if query.multiline {
                 bad.push("multiline");
             }
             if query.word_boundary {
-                bad.push("wordBoundary");
+                bad.push("word_boundary");
             }
             if query.enclosing {
                 bad.push("enclosing");
             }
             if query.enclosing_role != EnclosingRole::All {
-                bad.push("enclosingRole");
+                bad.push("enclosing_role");
             }
             if query.exclude_comments {
-                bad.push("excludeComments");
+                bad.push("exclude_comments");
             }
             if query.exclude_strings {
-                bad.push("excludeStrings");
+                bad.push("exclude_strings");
             }
             if query.include_ignored {
-                bad.push("includeIgnored");
+                bad.push("include_ignored");
             }
             if query.with_stats {
-                bad.push("withStats");
+                bad.push("with_stats");
             }
             if query.encoding != RequestedEncoding::Auto {
                 bad.push("encoding");
             }
             if query.max_line_chars != DEFAULT_MAX_LINE_CHARS {
-                bad.push("maxLineChars");
+                bad.push("max_line_chars");
             }
         }
         SearchQueryType::Glob => {
@@ -89,28 +89,28 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
                 bad.push("enclosing");
             }
             if query.enclosing_role != EnclosingRole::All {
-                bad.push("enclosingRole");
+                bad.push("enclosing_role");
             }
             if query.exclude_comments {
-                bad.push("excludeComments");
+                bad.push("exclude_comments");
             }
             if query.exclude_strings {
-                bad.push("excludeStrings");
+                bad.push("exclude_strings");
             }
             if query.context_lines > 0 {
-                bad.push("contextLines");
+                bad.push("context_lines");
             }
             if query.multiline {
                 bad.push("multiline");
             }
             if query.word_boundary {
-                bad.push("wordBoundary");
+                bad.push("word_boundary");
             }
             if query.encoding != RequestedEncoding::Auto {
                 bad.push("encoding");
             }
             if query.max_line_chars != DEFAULT_MAX_LINE_CHARS {
-                bad.push("maxLineChars");
+                bad.push("max_line_chars");
             }
         }
         SearchQueryType::Text | SearchQueryType::Regex => {}
@@ -145,15 +145,15 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
         && query.kind == GlobKind::Directory
         && query.file_type.is_some()
     {
-        return Err("fileType is not supported with kind: \"directory\"".to_string());
+        return Err("file_type is not supported with kind: \"directory\"".to_string());
     }
     if let Some(depth) = query.max_depth {
         if query.query_type == SearchQueryType::Git {
-            return Err("maxDepth is not supported for type: \"git\" queries".to_string());
+            return Err("max_depth is not supported for type: \"git\" queries".to_string());
         }
         if !(MIN_MAX_DEPTH..=MAX_MAX_DEPTH).contains(&depth) {
             return Err(format!(
-                "maxDepth must be between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH} (got {depth})"
+                "max_depth must be between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH} (got {depth})"
             ));
         }
     }
@@ -163,7 +163,7 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
         let type_name = query.query_type.as_str();
         let hint = match query.query_type {
             SearchQueryType::Git => {
-                "type: \"git\" only uses 'pattern', optional 'path', and 'maxResults' — put git flags/paths inside 'pattern'"
+                "type: \"git\" only uses 'pattern', optional 'path', and 'max_results' — put git flags/paths inside 'pattern'"
             }
             SearchQueryType::Glob => {
                 "these are content-search parameters for type: \"text\" / \"regex\""

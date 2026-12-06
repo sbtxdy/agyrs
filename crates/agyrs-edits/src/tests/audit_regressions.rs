@@ -1,6 +1,6 @@
 //! Class-level regression tests for drive-relative paths, sibling external display paths,
 //! LIFO directory rollback, regex path/UNC preservation, anchored/space-step/EOF-after edits,
-//! strict validation, exported schema key constants, and real Tree-sitter `syntaxCheck`.
+//! strict validation, exported schema key constants, and real Tree-sitter `syntax_check`.
 
 use super::{TestDir, default_cfg};
 use crate::commit::cas::verify_plans_unchanged_on_disk;
@@ -46,11 +46,11 @@ async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
         );
     }
 
-    // 2. Drive-relative `renameTo` variants rejected without moving source.
+    // 2. Drive-relative `rename_to` variants rejected without moving source.
     for bad_ren in ["/dst/index.ts", r"\dst\index.ts", "D:renamed.txt"] {
         let out = run_apply_edits(
             json!({
-                "edits": [{ "path": "ok.txt", "renameTo": bad_ren }]
+                "edits": [{ "path": "ok.txt", "rename_to": bad_ren }]
             }),
             dir.path(),
             default_cfg(),
@@ -58,7 +58,7 @@ async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
         .await;
         assert!(
             out.is_error && out.text.contains("Windows drive-relative path"),
-            "expected drive-relative error for renameTo {bad_ren:?}, got: {}",
+            "expected drive-relative error for rename_to {bad_ren:?}, got: {}",
             out.text
         );
         assert!(
@@ -141,7 +141,7 @@ async fn external_unc_paths_rejected_lexically_without_smb_stat() {
 
     let rename_out = run_apply_edits_with_outside_cwd(
         json!({
-            "edits": [{ "path": "ok.txt", "renameTo": blackhole_file }]
+            "edits": [{ "path": "ok.txt", "rename_to": blackhole_file }]
         }),
         dir.path(),
         default_cfg(),
@@ -150,7 +150,7 @@ async fn external_unc_paths_rejected_lexically_without_smb_stat() {
     .await;
     assert!(
         rename_out.is_error && rename_out.text.contains("outside workspace cwd"),
-        "expected lexical UNC rejection for renameTo, got: {}",
+        "expected lexical UNC rejection for rename_to, got: {}",
         rename_out.text
     );
 
@@ -249,10 +249,10 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
         "secret = 1\n"
     );
 
-    // 3. `renameTo` escaping cwd rejected.
+    // 3. `rename_to` escaping cwd rejected.
     let rename_escape = run_apply_edits_with_outside_cwd(
         json!({
-            "edits": [{ "path": "ok.txt", "renameTo": "../outside/moved.txt" }]
+            "edits": [{ "path": "ok.txt", "rename_to": "../outside/moved.txt" }]
         }),
         &workspace,
         default_cfg(),
@@ -261,7 +261,7 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
     .await;
     assert!(
         rename_escape.is_error && rename_escape.text.contains("outside workspace cwd"),
-        "expected renameTo outside-cwd rejection, got: {}",
+        "expected rename_to outside-cwd rejection, got: {}",
         rename_escape.text
     );
     assert!(in_file.exists());
@@ -450,7 +450,7 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     // 1. Editing sibling external files + in-workspace file preserves distinct display & diff headers (when opted out).
     let out = run_apply_edits_with_outside_cwd(
         json!({
-            "showDiff": true,
+            "show_diff": true,
             "edits": [
                 { "path": "src/index.ts", "hunks": [{ "target": "w = 1", "replacement": "w = 2" }] },
                 { "path": "../pkg-a/index.ts", "hunks": [{ "target": "a = 1", "replacement": "a = 2" }] },
@@ -489,10 +489,10 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
         out.text
     );
 
-    // 2. bestEffort distinguishes failed external sibling from applied external sibling.
+    // 2. best_effort distinguishes failed external sibling from applied external sibling.
     let partial = run_apply_edits_with_outside_cwd(
         json!({
-            "bestEffort": true,
+            "best_effort": true,
             "edits": [
                 { "path": "../pkg-a/index.ts", "hunks": [{ "target": "a = 2", "replacement": "a = 3" }] },
                 { "path": "../pkg-b/index.ts", "hunks": [{ "target": "missing_target", "replacement": "x" }] }
@@ -524,7 +524,7 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     });
     let batch = prepare_batch_entries_with_outside_cwd(&args, &workspace, default_cfg(), true)
         .expect("prepare");
-    let (plans, errs) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errs) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errs.is_empty(), "plan errs: {errs:?}");
     fs::write(&file_a, "export const a = 99;\n").expect("mutate a");
     fs::write(&file_b, "export const b = 99;\n").expect("mutate b");
@@ -558,7 +558,7 @@ async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_fi
         ]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errs) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errs) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errs.is_empty(), "plan errors: {errs:?}");
 
     let err = commit_planned_writes_with_hook(&plans, |target| {
@@ -589,7 +589,7 @@ async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_fi
         "orig-fail\n"
     );
 
-    // 2. End-to-end `rollbackOnVerifyFail: true` also removes `config/` dir before restoring `config` file.
+    // 2. End-to-end `rollback_on_verify_fail: true` also removes `config/` dir before restoring `config` file.
     let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
         "echo verify-boom 1>&2 & exit /b 1"
     } else {
@@ -602,7 +602,7 @@ async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_fi
                 { "path": "config/default.toml", "create": "mode = 'strict'\n" }
             ],
             "verify": fail_cmd,
-            "rollbackOnVerifyFail": true
+            "rollback_on_verify_fail": true
         }),
         dir.path(),
         default_cfg(),
@@ -690,7 +690,7 @@ async fn regex_replacement_preserves_windows_paths_and_unc_ips() {
 async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_blank_line() {
     let dir = TestDir::new("anchored-reindent-eof");
 
-    // 1. `endTarget` + `ignoreIndentation: true` reindents indented Python block (search & locked modes).
+    // 1. `end_target` + `ignore_indentation: true` reindents indented Python block (search & locked modes).
     let py = dir.path().join("worker.py");
     fs::write(
         &py,
@@ -704,8 +704,8 @@ async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_b
                 "path": "worker.py",
                 "hunks": [{
                     "target": "if flag:",
-                    "endTarget": "old_b()",
-                    "ignoreIndentation": true,
+                    "end_target": "old_b()",
+                    "ignore_indentation": true,
                     "replacement": "if flag:\n  new_a()\n  if nested:\n    new_b()"
                 }]
             }]
@@ -714,7 +714,7 @@ async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_b
         default_cfg(),
     )
     .await;
-    assert!(!py_out.is_error, "endTarget reindent err: {}", py_out.text);
+    assert!(!py_out.is_error, "end_target reindent err: {}", py_out.text);
     assert!(
         py_out.text.contains("indent-adjusted"),
         "missing note: {}",
@@ -725,7 +725,7 @@ async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_b
         "class Worker:\n    def run(self, flag):\n        if flag:\n            new_a()\n            if nested:\n                new_b()\n        return True\n"
     );
 
-    // 2. Space-step scaling for single-target `ignoreIndentation: true` (4->2 spaces and JSDoc safety).
+    // 2. Space-step scaling for single-target `ignore_indentation: true` (4->2 spaces and JSDoc safety).
     let ts = dir.path().join("two_space.ts");
     fs::write(
         &ts,
@@ -740,7 +740,7 @@ async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_b
                 "hunks": [{
                     "target": "if (ok) {\n    runOld();\n}",
                     "replacement": "if (ok) {\n    runNew();\n    if (deep) {\n        runDeep();\n    }\n}",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -798,7 +798,7 @@ async fn windows_case_only_rename_without_hunks_rejects_readonly_file() {
 
     let out = run_apply_edits(
         json!({
-            "edits": [{ "path": "ReadOnly.txt", "renameTo": "readonly.txt" }]
+            "edits": [{ "path": "ReadOnly.txt", "rename_to": "readonly.txt" }]
         }),
         dir.path(),
         default_cfg(),
@@ -830,11 +830,19 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
     let file = dir.path().join("app.txt");
     fs::write(&file, "hello = 1\n").expect("seed app.txt");
 
-    // 1. Invalid verifyTimeoutSec and verify.timeoutSec rejected without modifying disk.
-    for bad_timeout in [json!(0), json!(-5), json!(1.5), json!("30"), json!(true)] {
+    // 1. Invalid verify_timeout_ms and verify.timeout_ms rejected without modifying disk.
+    for bad_timeout in [
+        json!(0),
+        json!(999),
+        json!(150_001),
+        json!(-5),
+        json!(1.5),
+        json!("30000"),
+        json!(true),
+    ] {
         let top = run_apply_edits(
             json!({
-                "verifyTimeoutSec": bad_timeout,
+                "verify_timeout_ms": bad_timeout,
                 "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
             }),
             dir.path(),
@@ -843,15 +851,15 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         .await;
         assert!(
             top.is_error
-                && top.text.contains("verifyTimeoutSec")
+                && top.text.contains("verify_timeout_ms")
                 && top.text.contains("[effects: none]"),
-            "expected invalid verifyTimeoutSec for {bad_timeout}: {}",
+            "expected invalid verify_timeout_ms for {bad_timeout}: {}",
             top.text
         );
 
         let nested = run_apply_edits(
             json!({
-                "verify": { "command": "echo ok", "timeoutSec": bad_timeout },
+                "verify": { "command": "echo ok", "timeout_ms": bad_timeout },
                 "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
             }),
             dir.path(),
@@ -860,14 +868,14 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         .await;
         assert!(
             nested.is_error
-                && nested.text.contains("verify.timeoutSec")
+                && nested.text.contains("verify.timeout_ms")
                 && nested.text.contains("[effects: none]"),
-            "expected invalid verify.timeoutSec for {bad_timeout}: {}",
+            "expected invalid verify.timeout_ms for {bad_timeout}: {}",
             nested.text
         );
     }
 
-    // 2. Typed request also rejects verify_timeout_sec = Some(0).
+    // 2. Typed request also rejects verify_timeout_ms = Some(0).
     let typed_zero = run_apply_edits_request(
         ApplyEditsRequest {
             edits: vec![FileEditInput {
@@ -879,7 +887,7 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
                 }],
                 ..Default::default()
             }],
-            verify_timeout_sec: Some(0),
+            verify_timeout_ms: Some(0),
             ..Default::default()
         },
         dir.path(),
@@ -887,14 +895,14 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         None,
     )
     .await;
-    assert!(typed_zero.is_error && typed_zero.text.contains("verifyTimeoutSec"));
+    assert!(typed_zero.is_error && typed_zero.text.contains("verify_timeout_ms"));
 
-    // 3. `regexFlags` without `regex: true` rejected in both JSON and typed paths.
+    // 3. `regex_flags` without `regex: true` rejected in both JSON and typed paths.
     let bad_flags_json = run_apply_edits(
         json!({
             "edits": [{
                 "path": "app.txt",
-                "hunks": [{ "target": "hello = 1", "replacement": "hello = 2", "regexFlags": "i" }]
+                "hunks": [{ "target": "hello = 1", "replacement": "hello = 2", "regex_flags": "i" }]
             }]
         }),
         dir.path(),
@@ -905,8 +913,8 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         bad_flags_json.is_error
             && bad_flags_json
                 .text
-                .contains("'regexFlags' requires 'regex: true'"),
-        "unexpected regexFlags error: {}",
+                .contains("'regex_flags' requires 'regex: true'"),
+        "unexpected regex_flags error: {}",
         bad_flags_json.text
     );
 
@@ -934,8 +942,8 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
         bad_flags_typed.is_error
             && bad_flags_typed
                 .text
-                .contains("'regexFlags' requires 'regex: true'"),
-        "unexpected typed regexFlags error: {}",
+                .contains("'regex_flags' requires 'regex: true'"),
+        "unexpected typed regex_flags error: {}",
         bad_flags_typed.text
     );
 
@@ -965,7 +973,7 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
             "verify": null,
             "edits": [{
                 "path": "app.txt",
-                "hunks": [{ "target": "hello = 1", "replacement": "hello = 2", "regexFlags": null }]
+                "hunks": [{ "target": "hello = 1", "replacement": "hello = 2", "regex_flags": null }]
             }]
         }),
         dir.path(),
@@ -974,7 +982,7 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
     .await;
     assert!(
         !null_verify.is_error,
-        "null verify/regexFlags must succeed: {}",
+        "null verify/regex_flags must succeed: {}",
         null_verify.text
     );
     assert_eq!(fs::read_to_string(&file).expect("updated"), "hello = 2\n");
@@ -982,10 +990,11 @@ async fn strict_validation_rejects_invalid_timeout_regex_flags_and_whitespace_ve
 
 #[tokio::test]
 async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
-    assert!(TOP_LEVEL_KEYS.contains(&"verifyTimeoutSec"));
-    assert!(EDIT_ENTRY_KEYS.contains(&"renameTo"));
-    assert!(HUNK_KEYS.contains(&"endTarget"));
-    assert!(VERIFY_SPEC_KEYS.contains(&"timeoutSec"));
+    assert!(TOP_LEVEL_KEYS.contains(&"verify_timeout_ms"));
+    assert!(TOP_LEVEL_KEYS.contains(&"strict_rev"));
+    assert!(EDIT_ENTRY_KEYS.contains(&"rename_to"));
+    assert!(HUNK_KEYS.contains(&"end_target"));
+    assert!(VERIFY_SPEC_KEYS.contains(&"timeout_ms"));
 
     let dir = TestDir::new("real-ts-syntax");
     let rs_file = dir.path().join("lib.rs");
@@ -1000,7 +1009,7 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
     // 1. Valid edit passes real Tree-sitter strict check cleanly.
     let ok = run_apply_edits_with_provider(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "lib.rs",
                 "hunks": [{ "target": "a + b", "replacement": "a.saturating_add(b)" }]
@@ -1021,7 +1030,7 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
     // 2. Broken TypeScript edit is blocked under `strict` without touching disk.
     let strict_err = run_apply_edits_with_provider(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "mod.ts",
                 "hunks": [{ "target": "  return name;\n}", "replacement": "  return name + ;" }]
@@ -1046,7 +1055,7 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
     // 3. Broken Rust edit under `warn` writes to disk and emits real Tree-sitter warnings.
     let warn_out = run_apply_edits_with_provider(
         json!({
-            "syntaxCheck": "warn",
+            "syntax_check": "warn",
             "edits": [{
                 "path": "lib.rs",
                 "hunks": [{ "target": "    a.saturating_add(b)\n}", "replacement": "    let x = ;\n}" }]
@@ -1077,7 +1086,7 @@ async fn real_tree_sitter_syntax_check_and_exported_schema_key_constants() {
     .expect("seed legacy.rs");
     let delta_ok = run_apply_edits_with_provider(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "legacy.rs",
                 "hunks": [{ "target": "pub fn ok() -> i32 { 1 }", "replacement": "pub fn ok() -> i32 { 2 }" }]
@@ -1102,7 +1111,7 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
     let orig = "hello = 1\n";
     fs::write(&file, orig).expect("seed app.txt");
 
-    // 1. `regex: true` + `ignoreIndentation: true` rejected in JSON path with zero side effects.
+    // 1. `regex: true` + `ignore_indentation: true` rejected in JSON path with zero side effects.
     let mutex_json = run_apply_edits(
         json!({
             "edits": [{
@@ -1111,7 +1120,7 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
                     "target": "hello = (\\d+)",
                     "replacement": "hello = 2",
                     "regex": true,
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -1123,8 +1132,8 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
         mutex_json.is_error
             && mutex_json.text.contains("[effects: none]")
             && mutex_json.text.contains("regex: true")
-            && mutex_json.text.contains("ignoreIndentation: true"),
-        "expected regex+ignoreIndentation rejection, got: {}",
+            && mutex_json.text.contains("ignore_indentation: true"),
+        "expected regex+ignore_indentation rejection, got: {}",
         mutex_json.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
@@ -1154,18 +1163,18 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
         mutex_typed.is_error
             && mutex_typed.text.contains("[effects: none]")
             && mutex_typed.text.contains("regex: true")
-            && mutex_typed.text.contains("ignoreIndentation: true"),
-        "expected typed regex+ignoreIndentation rejection, got: {}",
+            && mutex_typed.text.contains("ignore_indentation: true"),
+        "expected typed regex+ignore_indentation rejection, got: {}",
         mutex_typed.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
 
-    // 3. Whitespace-only `verify.cwd` rejected in JSON (both live and dryRun) and typed paths.
+    // 3. Whitespace-only `verify.cwd` rejected in JSON (both live and dry_run) and typed paths.
     for blank_cwd in ["", "   \t "] {
         for dry_run in [false, true] {
             let blank_json = run_apply_edits(
                 json!({
-                    "dryRun": dry_run,
+                    "dry_run": dry_run,
                     "verify": { "command": "echo hi", "cwd": blank_cwd },
                     "edits": [{
                         "path": "app.txt",
@@ -1192,7 +1201,7 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
             verify: Some(VerifySpec {
                 command: "echo hi".to_string(),
                 cwd: Some("  \n ".to_string()),
-                timeout_sec: None,
+                timeout_ms: None,
             }),
             edits: vec![FileEditInput {
                 path: "app.txt".to_string(),
@@ -1222,7 +1231,7 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
     // 4. `verify.cwd: null` remains accepted as omitted.
     let null_cwd = run_apply_edits(
         json!({
-            "dryRun": true,
+            "dry_run": true,
             "verify": { "command": "echo hi", "cwd": null },
             "edits": [{
                 "path": "app.txt",
@@ -1265,8 +1274,8 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
         json!({ "edits": [{ "path": "locked/policy.toml", "hunks": [{ "target": "version = 1", "replacement": "version = 2" }] }] }),
         json!({ "edits": [{ "path": "locked/policy.toml", "delete": true }] }),
         json!({ "edits": [{ "path": "locked/new.toml", "create": "x = 1\n" }] }),
-        json!({ "edits": [{ "path": "locked/policy.toml", "renameTo": "writable/moved.toml" }] }),
-        json!({ "edits": [{ "path": "writable/app.rs", "renameTo": "locked/stolen.rs" }] }),
+        json!({ "edits": [{ "path": "locked/policy.toml", "rename_to": "writable/moved.toml" }] }),
+        json!({ "edits": [{ "path": "writable/app.rs", "rename_to": "locked/stolen.rs" }] }),
     ];
     for payload in blocked_cases {
         let req = parse_apply_edits_from_json(&payload, default_cfg().inline_max_bytes)
@@ -1321,7 +1330,7 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
         }]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errs) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errs) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errs.is_empty(), "plan errs: {errs:?}");
 
     let (norm_ws, canon_ws) = anchor_workspace_boundary(dir.path());
@@ -1402,7 +1411,7 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
             );
             let dry = run_apply_edits_with_outside_cwd(
                 json!({
-                    "dryRun": true,
+                    "dry_run": true,
                     "edits": [{
                         "path": "replace_link.txt",
                         "create": "replaced = true\n",
@@ -1416,7 +1425,7 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
             .await;
             assert!(
                 !dry.is_error,
-                "dryRun create+overwrite over symlink must succeed: {}",
+                "dry_run create+overwrite over symlink must succeed: {}",
                 dry.text
             );
 
@@ -1435,7 +1444,7 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
             .await;
             assert!(
                 !real.is_error,
-                "real commit create+overwrite over symlink must match dryRun: {}",
+                "real commit create+overwrite over symlink must match dry_run: {}",
                 real.text
             );
             let meta = fs::symlink_metadata(&replace_link).expect("meta after replace");
@@ -1467,7 +1476,7 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
         Ok(()) => {
             let dry_edit = run_apply_edits_with_outside_cwd(
                 json!({
-                    "dryRun": true,
+                    "dry_run": true,
                     "edits": [{
                         "path": "edit_link.txt",
                         "hunks": [{ "target": "secret = 1", "replacement": "pwn = 1" }]

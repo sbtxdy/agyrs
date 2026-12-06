@@ -60,7 +60,7 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
     assert!(err.starts_with("commands[1]:"), "unexpected err: {err}");
 
     let shared = ExecOptions {
-        output_encoding: Some(StreamEncoding::Utf16Le),
+        encoding: Some(StreamEncoding::Utf16Le),
         ..ExecOptions::default()
     };
     let request = BatchRequest {

@@ -673,9 +673,9 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         "paths",
         "direction",
         "depth",
-        "detectCycles",
-        "includeExternal",
-        "maxChars",
+        "detect_cycles",
+        "include_external",
+        "max_chars",
     ];
     reject_unknown_keys(obj, TOP_LEVEL_KEYS, "dep_graph")?;
 
@@ -727,15 +727,15 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
     let depth = parse_strict_optional_usize(obj.get("depth"), "depth")
         .map_err(ToolOutput::err)?
         .unwrap_or(DEFAULT_DEP_GRAPH_DEPTH);
-    let detect_cycles = parse_strict_optional_bool(obj.get("detectCycles"), "detectCycles")
+    let detect_cycles = parse_strict_optional_bool(obj.get("detect_cycles"), "detect_cycles")
         .map_err(ToolOutput::err)?
         .unwrap_or(true);
     let include_external =
-        parse_strict_optional_bool(obj.get("includeExternal"), "includeExternal")
+        parse_strict_optional_bool(obj.get("include_external"), "include_external")
             .map_err(ToolOutput::err)?
             .unwrap_or(false);
     let max_chars =
-        parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
+        parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
 
     Ok(DepGraphRequest {
         paths,
@@ -834,11 +834,11 @@ mod strict_arg_tests {
 
         let typo = parse_dep_graph_from_json(&json!({
             "paths": ["src/lib.rs"],
-            "detect_cycles": false
+            "detectCycles": false
         }))
         .unwrap_err();
         assert!(
-            typo.text.contains("did you mean 'detectCycles'"),
+            typo.text.contains("did you mean 'detect_cycles'"),
             "{}",
             typo.text
         );

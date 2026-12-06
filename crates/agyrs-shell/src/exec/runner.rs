@@ -114,7 +114,7 @@ pub(crate) async fn launch_with_interpreter(
         hint: Some(msg),
     };
     validate_command_and_stdin(&req.command, req.stdin.as_deref()).map_err(spawn_invalid)?;
-    let encoding = req.options.output_encoding.unwrap_or_default();
+    let encoding = req.options.encoding.unwrap_or_default();
     let merge_stderr = req.options.effective_merge_stderr();
     let strip_ansi = req.options.effective_strip_ansi();
 

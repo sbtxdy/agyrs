@@ -36,11 +36,11 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
         json!({
             "queries": [
                 { "type": "text", "pattern": "ext_needle", "path": ext_src_str },
-                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "outputMode": "count" },
-                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "outputMode": "summary" },
+                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "output_mode": "count" },
+                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "output_mode": "summary" },
                 { "type": "glob", "pattern": "**/*.rs", "path": ext_src_str },
-                { "type": "text", "pattern": "DEEP_EXT", "path": ext_root_str, "outputMode": "files_with_matches" }
+                { "type": "text", "pattern": "DEEP_EXT", "path": ext_root_str, "output_mode": "files_with_matches" }
             ]
         }),
         &ws_cwd.root,
@@ -110,7 +110,7 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
     let packed = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "maxResults": 80 }
+                { "type": "text", "pattern": "ext_needle", "path": ext_src_str, "max_results": 80 }
             ]
         }),
         &ws_cwd.root,
@@ -139,8 +139,8 @@ async fn external_path_single_file_displays_full_posix_path() {
         json!({
             "queries": [
                 { "type": "text", "pattern": "solo_hit", "path": ext_file_str },
-                { "type": "text", "pattern": "solo_hit", "path": ext_file_str, "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "solo_hit", "path": ext_file_str, "outputMode": "summary" },
+                { "type": "text", "pattern": "solo_hit", "path": ext_file_str, "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "solo_hit", "path": ext_file_str, "output_mode": "summary" },
                 { "type": "glob", "pattern": "*.rs", "path": ext_file_str }
             ]
         }),
@@ -198,16 +198,16 @@ async fn path_and_glob_match_both_cwd_and_search_root_bases_with_dir_pruning() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "greet", "path": "src", "glob": "src/**/*.ts", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "greet", "path": "src", "glob": "**/*.ts", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "greet", "path": "src", "glob": "!src/ignored/", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "greet", "path": "src", "glob": "!ignored/", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "greet", "path": "src", "glob": "src/**/*.ts,!ignored/", "outputMode": "files_with_matches" },
+                { "type": "text", "pattern": "greet", "path": "src", "glob": "src/**/*.ts", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "greet", "path": "src", "glob": "**/*.ts", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "greet", "path": "src", "glob": "!src/ignored/", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "greet", "path": "src", "glob": "!ignored/", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "greet", "path": "src", "glob": "src/**/*.ts,!ignored/", "output_mode": "files_with_matches" },
                 { "type": "glob", "pattern": "src/**/*.ts", "path": "src", "glob": "!src/ignored/" },
                 { "type": "glob", "pattern": "**/*", "kind": "directory", "path": "src", "glob": "!src/ignored/" },
-                { "type": "text", "pattern": "greet", "path": "src/keep/app.ts", "glob": "src/**/*.ts", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "greet", "path": "src/keep/app.ts", "glob": "!src/keep/", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "greet", "path": "src", "glob": "tests/**/*.ts", "outputMode": "files_with_matches" }
+                { "type": "text", "pattern": "greet", "path": "src/keep/app.ts", "glob": "src/**/*.ts", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "greet", "path": "src/keep/app.ts", "glob": "!src/keep/", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "greet", "path": "src", "glob": "tests/**/*.ts", "output_mode": "files_with_matches" }
             ]
         }),
         &ws.root,
@@ -322,9 +322,9 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "中文搜索", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "login", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "中文搜索", "encoding": "gb18030", "outputMode": "files_with_matches" },
+                { "type": "text", "pattern": "中文搜索", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "login", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "中文搜索", "encoding": "gb18030", "output_mode": "files_with_matches" },
                 { "type": "text", "pattern": "UTF16LE_MARK", "path": "src/utf16le.txt", "encoding": "gb18030" },
                 { "type": "text", "pattern": "BOMLESS_U16_HIT", "path": "src/bomless_u16le.txt", "encoding": "utf-16le" },
                 { "type": "text", "pattern": "UTF8_MARK", "encoding": "utf-8" }
@@ -456,7 +456,7 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     let out_escape = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "OM_HIT", "outputMode": "files_with_matches", "maxResults": 3 }
+                { "type": "text", "pattern": "OM_HIT", "output_mode": "files_with_matches", "max_results": 3 }
             ]
         }),
         &ws_escape.root,
@@ -510,7 +510,7 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     let out_under = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "OM_HIT", "outputMode": "files_with_matches", "maxResults": 3 }
+                { "type": "text", "pattern": "OM_HIT", "output_mode": "files_with_matches", "max_results": 3 }
             ]
         }),
         &ws_under.root,
@@ -561,8 +561,8 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     let out_drill = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "DRILL_HIT", "outputMode": "files_with_matches", "maxResults": 1 },
-                { "type": "glob", "pattern": "**/*.rs", "maxResults": 1 }
+                { "type": "text", "pattern": "DRILL_HIT", "output_mode": "files_with_matches", "max_results": 1 },
+                { "type": "glob", "pattern": "**/*.rs", "max_results": 1 }
             ]
         }),
         &ws_drill.root,
@@ -594,7 +594,7 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
     let out_leaf = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "LEAF_HIT", "outputMode": "files_with_matches", "maxResults": 1 }
+                { "type": "text", "pattern": "LEAF_HIT", "output_mode": "files_with_matches", "max_results": 1 }
             ]
         }),
         &ws_leaf.root,
@@ -644,7 +644,7 @@ async fn content_mode_truncation_reports_total_files_and_omitted_dirs_for_max_re
     let out_max = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "NF2_TOKEN", "maxResults": 10 }
+                { "type": "text", "pattern": "NF2_TOKEN", "max_results": 10 }
             ]
         }),
         &ws.root,
@@ -668,7 +668,7 @@ async fn content_mode_truncation_reports_total_files_and_omitted_dirs_for_max_re
     );
     assert!(
         !out_max.text.contains("[incomplete scan:"),
-        "maxResults probe must not trigger incomplete scan banner:\n{}",
+        "max_results probe must not trigger incomplete scan banner:\n{}",
         out_max.text
     );
 
@@ -681,7 +681,7 @@ async fn content_mode_truncation_reports_total_files_and_omitted_dirs_for_max_re
     let out_budget = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "NF2_TOKEN", "maxResults": 40 }
+                { "type": "text", "pattern": "NF2_TOKEN", "max_results": 40 }
             ]
         }),
         &ws.root,

@@ -1,4 +1,4 @@
-//! Anchored range replacement (`endTarget`) and line insertion (`insert: before | after`).
+//! Anchored range replacement (`end_target`) and line insertion (`insert: before | after`).
 
 use crate::plan::closest_region::{
     MAX_NEARBY_LINES, find_closest_region_inline_diff, find_closest_region_snippet,
@@ -346,17 +346,17 @@ pub(crate) fn match_anchored_range_hunk(
     let label = format!("{} hunk #{}", ctx.display_path, ctx.idx + 1);
     if raw_end_target.is_empty() {
         return SingleHunkOutcome::Error(format!(
-            "{label}: 'endTarget' must be a non-empty string"
+            "{label}: 'end_target' must be a non-empty string"
         ));
     }
     for (bad, flag) in [
         (ctx.hunk.insert.is_some(), "'insert'"),
         (ctx.hunk.regex, "'regex: true'"),
-        (ctx.hunk.replace_all, "'replaceAll: true'"),
+        (ctx.hunk.replace_all, "'replace_all: true'"),
     ] {
         if bad {
             return SingleHunkOutcome::Error(format!(
-                "{label}: 'endTarget' cannot be combined with {flag}"
+                "{label}: 'end_target' cannot be combined with {flag}"
             ));
         }
     }
@@ -371,7 +371,7 @@ pub(crate) fn match_anchored_range_hunk(
     if ctx.hunk.start_line.is_some() && win_start > doc.line_count {
         let line_word = if doc.line_count == 1 { "line" } else { "lines" };
         return SingleHunkOutcome::Error(format!(
-            "{label}: startLine ({win_start}) out of bounds (file has {} {line_word}).",
+            "{label}: start_line ({win_start}) out of bounds (file has {} {line_word}).",
             doc.line_count
         ));
     }
@@ -381,7 +381,7 @@ pub(crate) fn match_anchored_range_hunk(
     let end_anchor_lines = split_anchor_lines(&norm_end_target);
     let (s_len, e_len) = (start_anchor_lines.len(), end_anchor_lines.len());
 
-    // Locked mode when both startLine & endLine match both anchors directly without overlap.
+    // Locked mode when both start_line & end_line match both anchors directly without overlap.
     if let (Some(req_start), Some(req_end)) = (ctx.hunk.start_line, ctx.hunk.end_line)
         && req_end <= doc.line_count
         && req_end.saturating_add(1) >= req_start.saturating_add(s_len).saturating_add(e_len)
@@ -409,7 +409,7 @@ pub(crate) fn match_anchored_range_hunk(
         };
         let hint = if !global_hits.is_empty() {
             format!(
-                " startTarget found at {} — adjust startLine/endLine or omit them.",
+                " start target found at {} — adjust start_line/end_line or omit them.",
                 format_anchor_hit_lines(&global_hits, s_len, "L", 5)
             )
         } else {
@@ -444,7 +444,7 @@ pub(crate) fn match_anchored_range_hunk(
             let snippets =
                 format_ambiguous_match_snippets(doc.content, doc.line_starts, &start_matches);
             return SingleHunkOutcome::Error(format!(
-                "{label}: start target matched {} times (lines: {lines}). Provide startLine/endLine or a more specific target.{snippets}",
+                "{label}: start target matched {} times (lines: {lines}). Provide start_line/end_line or a more specific target.{snippets}",
                 start_matches.len()
             ));
         }
@@ -463,14 +463,14 @@ pub(crate) fn match_anchored_range_hunk(
         };
         let hint = if !forward_hits.is_empty() {
             format!(
-                " endTarget found at {} — adjust startLine/endLine or omit them.",
+                " end_target found at {} — adjust start_line/end_line or omit them.",
                 format_anchor_hit_lines(&forward_hits, e_len, "L", 5)
             )
         } else {
             build_anchored_miss_hint(&doc, &norm_end_target, min_end_block_start, win_end)
         };
         return SingleHunkOutcome::Error(format!(
-            "{label}: endTarget not found after line {start_end_line}{}.{hint}",
+            "{label}: end_target not found after line {start_end_line}{}.{hint}",
             ctx.range_note
         ));
     }
@@ -479,7 +479,7 @@ pub(crate) fn match_anchored_range_hunk(
         let lines = format_anchor_hit_lines(&end_matches, e_len, "", 10);
         let snippets = format_ambiguous_match_snippets(doc.content, doc.line_starts, &end_matches);
         return SingleHunkOutcome::Error(format!(
-            "{label}: endTarget matched {} times after line {start_end_line} (lines: {lines}). Provide endLine or a more specific endTarget to disambiguate.{snippets}",
+            "{label}: end_target matched {} times after line {start_end_line} (lines: {lines}). Provide end_line or a more specific end_target to disambiguate.{snippets}",
             end_matches.len()
         ));
     }

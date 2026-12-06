@@ -13,7 +13,7 @@ pub use crate::shared::limits::{MAX_CONTEXT_LINES, MAX_TAIL_LINES};
 #[serde(deny_unknown_fields)]
 pub struct ExecOptions {
     #[serde(default)]
-    pub output_encoding: Option<StreamEncoding>,
+    pub encoding: Option<StreamEncoding>,
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
     #[serde(default)]
@@ -25,7 +25,7 @@ pub struct ExecOptions {
     #[serde(default)]
     pub context_lines: Option<usize>,
     #[serde(default)]
-    pub case_insensitive: Option<bool>,
+    pub case_sensitive: Option<bool>,
     #[serde(default)]
     pub strip_ansi: Option<bool>,
     #[serde(default)]
@@ -129,12 +129,12 @@ pub fn validate_command_and_stdin(command: &str, stdin: Option<&str>) -> Result<
     Ok(())
 }
 
-/// Compile `options.filter_regex` (checking `MAX_PATTERN_LENGTH` and honoring `case_insensitive`).
+/// Compile `options.filter_regex` (checking `MAX_PATTERN_LENGTH` and honoring `case_sensitive`).
 pub fn compile_exec_filter(opts: &ExecOptions) -> Result<Option<Regex>, String> {
     let Some(ref pattern) = opts.filter_regex else {
         return Ok(None);
     };
-    compile_log_pattern(pattern, opts.case_insensitive.unwrap_or(false)).map(Some)
+    compile_log_pattern(pattern, !opts.case_sensitive.unwrap_or(true)).map(Some)
 }
 
 #[cfg(test)]
@@ -171,7 +171,7 @@ mod tests {
 
         let ci = ExecOptions {
             filter_regex: Some("error".to_string()),
-            case_insensitive: Some(true),
+            case_sensitive: Some(false),
             ..ExecOptions::default()
         };
         let re = compile_exec_filter(&ci).unwrap().unwrap();
@@ -179,12 +179,19 @@ mod tests {
 
         let cs = ExecOptions {
             filter_regex: Some("error".to_string()),
-            case_insensitive: Some(false),
+            case_sensitive: Some(true),
             ..ExecOptions::default()
         };
         let re_cs = compile_exec_filter(&cs).unwrap().unwrap();
         assert!(!re_cs.is_match("ERROR happened"));
         assert!(re_cs.is_match("error happened"));
+
+        let cs_default = ExecOptions {
+            filter_regex: Some("error".to_string()),
+            ..ExecOptions::default()
+        };
+        let re_default = compile_exec_filter(&cs_default).unwrap().unwrap();
+        assert!(!re_default.is_match("ERROR happened"));
 
         let empty = ExecOptions {
             filter_regex: Some(String::new()),

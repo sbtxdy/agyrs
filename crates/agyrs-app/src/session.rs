@@ -808,7 +808,7 @@ mod tests {
             }]),
         );
         args.insert("verify".to_string(), json!(verify_cmd));
-        args.insert("rollbackOnVerifyFail".to_string(), json!(true));
+        args.insert("rollback_on_verify_fail".to_string(), json!(true));
 
         let ws_for_ipc = ws.clone();
         let ipc_dir_for_ipc = ipc_dir.clone();

@@ -23,10 +23,10 @@ async fn text_regex_modes_context_and_file_type() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "Target", "fileType": "ts", "contextLines": 1 },
-                { "type": "text", "pattern": "Target", "caseSensitive": false, "outputMode": "count", "fileType": "ts" },
-                { "type": "regex", "pattern": "const\\s+[Tt]arget", "outputMode": "files_with_matches" },
-                { "type": "regex", "pattern": "[Tt]arget", "outputMode": "summary" }
+                { "type": "text", "pattern": "Target", "file_type": "ts", "context_lines": 1 },
+                { "type": "text", "pattern": "Target", "case_sensitive": false, "output_mode": "count", "file_type": "ts" },
+                { "type": "regex", "pattern": "const\\s+[Tt]arget", "output_mode": "files_with_matches" },
+                { "type": "regex", "pattern": "[Tt]arget", "output_mode": "summary" }
             ]
         }),
         &ws.root,
@@ -60,9 +60,9 @@ async fn multiline_and_word_boundary_semantics() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "foo", "wordBoundary": true },
-                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "wordBoundary": true },
-                { "type": "regex", "pattern": "fo|foo|^bar$", "wordBoundary": true }
+                { "type": "text", "pattern": "foo", "word_boundary": true },
+                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "word_boundary": true },
+                { "type": "regex", "pattern": "fo|foo|^bar$", "word_boundary": true }
             ]
         }),
         &ws.root,
@@ -120,9 +120,9 @@ async fn regex_words_keep_inner_spans_for_counts_and_ast_filters() {
         "/* foobar */ $foo;\n/* foobar */ foobar();\nfn foobar() {}\n",
     );
     let out = run_batch_search(json!({ "queries": [
-        { "type": "regex", "pattern": "(?x) foo | foobar # choices", "wordBoundary": true, "excludeComments": true, "outputMode":"summary" },
-        { "type": "regex", "pattern": "foo|foobar", "wordBoundary": true, "enclosingRole":"def" },
-        { "type": "regex", "pattern": "foo|foobar", "wordBoundary": true, "outputMode":"count", "multiline":true }
+        { "type": "regex", "pattern": "(?x) foo | foobar # choices", "word_boundary": true, "exclude_comments": true, "output_mode":"summary" },
+        { "type": "regex", "pattern": "foo|foobar", "word_boundary": true, "enclosing_role":"def" },
+        { "type": "regex", "pattern": "foo|foobar", "word_boundary": true, "output_mode":"count", "multiline":true }
     ]}), &ws.root, SearchRuntimeConfig::default(), Arc::new(MockAstAnalyzer::new())).await;
     assert!(
         !out.is_error && !out.text.contains("[partial"),
@@ -162,7 +162,7 @@ async fn encoding_utf16_bom_and_gb18030() {
                 { "type": "text", "pattern": "中文关键字" },
                 { "type": "text", "pattern": "中文关键字", "encoding": "gb18030" },
                 { "type": "text", "pattern": "UTF16LE", "encoding": "utf-8" },
-                { "type": "glob", "pattern": "docs/utf16.txt", "withStats": true }
+                { "type": "glob", "pattern": "docs/utf16.txt", "with_stats": true }
             ]
         }),
         &ws.root,
@@ -224,7 +224,7 @@ async fn orphan_context_prevented_and_utf16be_supported() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "hit_", "path": "src/ctx.txt", "contextLines": 1, "maxResults": 1 },
+                { "type": "text", "pattern": "hit_", "path": "src/ctx.txt", "context_lines": 1, "max_results": 1 },
                 { "type": "text", "pattern": "UTF16BE_TOKEN" }
             ]
         }),

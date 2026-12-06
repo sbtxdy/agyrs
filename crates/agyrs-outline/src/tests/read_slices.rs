@@ -20,7 +20,7 @@ fn mixed_ranges_merge_gap_lines_and_keep_original_priority() {
         &ws,
         json!({"slices":[
         {"path":"a","line":9,"radius":0},{"path":"b","line":2,"radius":0},
-        {"path":"./a","startLine":1,"endLine":1},{"path":"a","line":4,"radius":0}]}),
+        {"path":"./a","start_line":1,"end_line":1},{"path":"a","line":4,"radius":0}]}),
     );
     assert!(!out.is_error, "{}", out.text);
     let expected_rev = content_rev("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten");
@@ -86,9 +86,9 @@ fn path_only_read_and_start_line_resume_preserve_every_numbered_line() {
     loop {
         let mut slice = json!({"path":"source.txt"});
         if start != 1 {
-            slice["startLine"] = json!(start);
+            slice["start_line"] = json!(start);
         }
-        let out = read(&ws, json!({"slices":[slice], "maxChars":230}));
+        let out = read(&ws, json!({"slices":[slice], "max_chars":230}));
         assert!(
             !out.is_error && out.text.chars().count() <= 230,
             "{}",
@@ -100,14 +100,14 @@ fn path_only_read_and_start_line_resume_preserve_every_numbered_line() {
         let mut next = start;
         for row in lines {
             if row.starts_with('[') {
-                assert!(row.ends_with(&format!("startLine={next}]")), "{row}");
+                assert!(row.ends_with(&format!("start_line={next}]")), "{row}");
                 break;
             }
             assert_eq!(row, format!("{next}:{}", rows[next - 1]));
             next += 1;
         }
         assert!(next > start, "{}", out.text);
-        if !out.text.contains("startLine=") {
+        if !out.text.contains("start_line=") {
             // A final newline terminates the preceding line, without creating another.
             assert_eq!(next - 1, rows.len() - 1);
             break;
@@ -135,7 +135,7 @@ fn rust_candidates_include_attached_conditions_and_selectable_ranges() {
     );
     let selected = read(
         &ws,
-        json!({"slices":[{"path":"x.rs","startLine":8,"endLine":9}]}),
+        json!({"slices":[{"path":"x.rs","start_line":8,"end_line":9}]}),
     );
     assert!(
         selected
@@ -177,7 +177,7 @@ fn qualified_symbol_selects_body_and_context() {
     for symbol in ["B::foo", "B.foo"] {
         let out = read(
             &ws,
-            json!({"slices":[{"path":"x.ts","symbol":symbol,"contextLines":1}]}),
+            json!({"slices":[{"path":"x.ts","symbol":symbol,"context_lines":1}]}),
         );
         assert!(
             !out.is_error
@@ -218,7 +218,7 @@ fn cold_stream_validates_entire_file_and_hashes_across_chunk_boundaries() {
     ws.write("large.txt", &format!("{raw}\0"));
     let bad = read(
         &ws,
-        json!({"slices":[{"path":"large.txt","startLine":1,"endLine":1}]}),
+        json!({"slices":[{"path":"large.txt","start_line":1,"end_line":1}]}),
     );
     assert!(bad.is_error && bad.text.contains("NUL"));
 }
@@ -232,7 +232,7 @@ fn truncation_is_line_aligned_and_matches_resume_position() {
     ws.write("long", &source);
     let out = read(
         &ws,
-        json!({"slices":[{"path":"long","startLine":1,"endLine":99}],"maxChars":300}),
+        json!({"slices":[{"path":"long","start_line":1,"end_line":99}],"max_chars":300}),
     );
     assert!(
         !out.is_error && out.text.chars().count() <= 300,
@@ -241,7 +241,7 @@ fn truncation_is_line_aligned_and_matches_resume_position() {
     );
     let next = out
         .text
-        .rsplit_once("startLine=")
+        .rsplit_once("start_line=")
         .expect("continuation")
         .1
         .trim_end_matches(']')
@@ -259,7 +259,7 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
     ws.write("min.js", &source);
     for (bytes, chars) in [(400, 1_000), (4_000, 180)] {
         let out = block_on(run_read_slices(
-            json!({"slices":[{"path":"min.js","startLine":1,"endLine":2}],"maxChars":chars}),
+            json!({"slices":[{"path":"min.js","start_line":1,"end_line":2}],"max_chars":chars}),
             &ws.dir,
             ToolRuntimeConfig::with_inline_max_bytes(bytes),
         ));
@@ -270,7 +270,7 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
             out.text
         );
         assert!(
-            out.text.contains("budget") && out.text.contains("startLine=2"),
+            out.text.contains("budget") && out.text.contains("start_line=2"),
             "{}",
             out.text
         );
@@ -282,13 +282,13 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
     assert!(
         last.text.contains(">1 | 字")
             && last.text.contains("budget")
-            && !last.text.contains("startLine="),
+            && !last.text.contains("start_line="),
         "{}",
         last.text
     );
     let next = read(
         &ws,
-        json!({"slices":[{"path":"min.js","startLine":2,"endLine":2}]}),
+        json!({"slices":[{"path":"min.js","start_line":2,"end_line":2}]}),
     );
     assert!(next.text.contains("2:end"), "{}", next.text);
 }
@@ -299,16 +299,16 @@ fn clipped_last_line_names_the_next_slice_and_tiny_budget_avoids_a_retry_loop() 
     ws.write("first", &"x".repeat(32_000));
     ws.write("second", "small");
     let slices = json!([{"path":"first","line":1},{"path":"second","line":1}]);
-    let out = read(&ws, json!({"slices":slices,"maxChars":200}));
+    let out = read(&ws, json!({"slices":slices,"max_chars":200}));
     assert!(
-        out.text.contains("1 | x") && out.text.contains("continue slices[1] from startLine=1"),
+        out.text.contains("1 | x") && out.text.contains("continue slices[1] from start_line=1"),
         "{}",
         out.text
     );
-    let tiny = read(&ws, json!({"slices":slices,"maxChars":20}));
+    let tiny = read(&ws, json!({"slices":slices,"max_chars":20}));
     assert!(
         tiny.text.contains("budget")
-            && !tiny.text.contains("startLine=")
+            && !tiny.text.contains("start_line=")
             && tiny.text.chars().count() <= 20,
         "{}",
         tiny.text
@@ -345,7 +345,7 @@ fn cached_lossy_text_cannot_supply_an_edit_revision() {
 fn invalid_selector_combinations_and_bounds_fail_clearly() {
     assert!(
         parse_read_slices_from_json(
-            &json!({"slices":[{"path":"a","symbol":"f","contextLines":200}]})
+            &json!({"slices":[{"path":"a","symbol":"f","context_lines":200}]})
         )
         .is_ok()
     );
@@ -356,14 +356,14 @@ fn invalid_selector_combinations_and_bounds_fail_clearly() {
     for item in [
         json!({"line":1,"symbol":"f"}),
         json!({"line":1,"radius":201}),
-        json!({"startLine":0}),
-        json!({"endLine":2}),
+        json!({"start_line":0}),
+        json!({"end_line":2}),
         json!({"radius":1}),
-        json!({"startLine":2,"symbol":"f"}),
+        json!({"start_line":2,"symbol":"f"}),
         json!({"line":0}),
-        json!({"line":2,"contextLines":3}),
-        json!({"symbol":"f","contextLines":201}),
-        json!({"startLine":2,"endLine":1}),
+        json!({"line":2,"context_lines":3}),
+        json!({"symbol":"f","context_lines":201}),
+        json!({"start_line":2,"end_line":1}),
     ] {
         let mut item = item;
         item["path"] = json!("a");
@@ -383,15 +383,15 @@ fn null_optional_fields_are_treated_as_omitted() {
         json!({
             "slices": [{
                 "path": "a.rs",
-                "startLine": 4,
-                "endLine": null,
+                "start_line": 4,
+                "end_line": null,
                 "line": null,
                 "radius": null,
                 "symbol": null,
-                "contextLines": null
+                "context_lines": null
             }],
             "encoding": null,
-            "maxChars": null
+            "max_chars": null
         }),
     );
     assert!(
@@ -409,14 +409,14 @@ fn null_optional_fields_are_treated_as_omitted() {
             "slices": [{
                 "path": "a.rs",
                 "symbol": "alpha",
-                "startLine": null,
-                "endLine": null,
+                "start_line": null,
+                "end_line": null,
                 "line": null,
                 "radius": null,
-                "contextLines": null
+                "context_lines": null
             }],
             "encoding": null,
-            "maxChars": null
+            "max_chars": null
         }),
     );
     assert!(
@@ -434,10 +434,10 @@ fn null_optional_fields_are_treated_as_omitted() {
                 "path": "a.rs",
                 "line": 2,
                 "radius": null,
-                "startLine": null,
-                "endLine": null,
+                "start_line": null,
+                "end_line": null,
                 "symbol": null,
-                "contextLines": null
+                "context_lines": null
             }]
         }),
     );
@@ -452,12 +452,12 @@ fn null_optional_fields_are_treated_as_omitted() {
         json!({
             "slices": [{
                 "path": "a.rs",
-                "startLine": null,
-                "endLine": null,
+                "start_line": null,
+                "end_line": null,
                 "line": null,
                 "radius": null,
                 "symbol": null,
-                "contextLines": null
+                "context_lines": null
             }]
         }),
     );
@@ -470,7 +470,7 @@ fn null_optional_fields_are_treated_as_omitted() {
     );
 
     for invalid in [
-        json!({"slices":[{"path":"a.rs"}],"maxChars":"10"}),
+        json!({"slices":[{"path":"a.rs"}],"max_chars":"10"}),
         json!({"slices":[{"path":"a.rs"}],"encoding":123}),
         json!({"slices":[{"path":"a.rs","symbol":123}]}),
     ] {
@@ -486,10 +486,10 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
     ws.write("b.rs", &b_body);
 
     let slices_l1 = json!([
-        {"path": "a.rs", "startLine": 1, "endLine": 3},
-        {"path": "b.rs", "startLine": 1, "endLine": 5}
+        {"path": "a.rs", "start_line": 1, "end_line": 3},
+        {"path": "b.rs", "start_line": 1, "end_line": 5}
     ]);
-    let out_l1 = read(&ws, json!({"slices": slices_l1, "maxChars": 132}));
+    let out_l1 = read(&ws, json!({"slices": slices_l1, "max_chars": 132}));
     assert!(
         !out_l1.is_error && out_l1.text.chars().count() <= 132,
         "{}",
@@ -499,7 +499,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
         out_l1.text.contains("3:a3")
             && out_l1
                 .text
-                .contains("[b.rs omitted for budget; continue from startLine=1]")
+                .contains("[b.rs omitted for budget; continue from start_line=1]")
             && !out_l1.text.contains("== b.rs")
             && !out_l1.text.contains("--- L1-L5")
             && !out_l1.text.contains("truncated at L0"),
@@ -508,10 +508,10 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
     );
 
     let slices_l50 = json!([
-        {"path": "a.rs", "startLine": 1, "endLine": 3},
-        {"path": "b.rs", "startLine": 50, "endLine": 55}
+        {"path": "a.rs", "start_line": 1, "end_line": 3},
+        {"path": "b.rs", "start_line": 50, "end_line": 55}
     ]);
-    let out_l50 = read(&ws, json!({"slices": slices_l50, "maxChars": 136}));
+    let out_l50 = read(&ws, json!({"slices": slices_l50, "max_chars": 136}));
     assert!(
         !out_l50.is_error && out_l50.text.chars().count() <= 136,
         "{}",
@@ -521,7 +521,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
         out_l50.text.contains("3:a3")
             && out_l50
                 .text
-                .contains("[b.rs omitted for budget; continue from startLine=50]")
+                .contains("[b.rs omitted for budget; continue from start_line=50]")
             && !out_l50.text.contains("== b.rs")
             && !out_l50.text.contains("--- L50-L55")
             && !out_l50.text.contains("truncated at L49"),
@@ -530,7 +530,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
     );
 
     for cap in (80..=210).step_by(5) {
-        let res_l1 = read(&ws, json!({"slices": slices_l1, "maxChars": cap}));
+        let res_l1 = read(&ws, json!({"slices": slices_l1, "max_chars": cap}));
         assert!(
             !res_l1.is_error && res_l1.text.chars().count() <= cap,
             "cap={cap}:\n{}",
@@ -549,7 +549,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
             );
         }
 
-        let res_l50 = read(&ws, json!({"slices": slices_l50, "maxChars": cap}));
+        let res_l50 = read(&ws, json!({"slices": slices_l50, "max_chars": cap}));
         assert!(
             !res_l50.is_error && res_l50.text.chars().count() <= cap,
             "cap={cap}:\n{}",
@@ -581,11 +581,11 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
     ws.write("c.rs", "gamma-1\ngamma-2\n");
 
     let slices = json!([
-        {"path": "a.rs", "startLine": 1, "endLine": 30},
-        {"path": "b.rs", "startLine": 1, "endLine": 2},
-        {"path": "c.rs", "startLine": 1, "endLine": 2}
+        {"path": "a.rs", "start_line": 1, "end_line": 30},
+        {"path": "b.rs", "start_line": 1, "end_line": 2},
+        {"path": "c.rs", "start_line": 1, "end_line": 2}
     ]);
-    let mid = read(&ws, json!({"slices": slices, "maxChars": 270}));
+    let mid = read(&ws, json!({"slices": slices, "max_chars": 270}));
     assert!(
         !mid.is_error && mid.text.chars().count() <= 270,
         "{}",
@@ -593,13 +593,13 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
     );
     assert!(
         mid.text.contains(
-            "[a.rs truncated at L3/30; continue from startLine=4; 2 more slices omitted]"
+            "[a.rs truncated at L3/30; continue from start_line=4; 2 more slices omitted]"
         ),
         "{}",
         mid.text
     );
 
-    let tight = read(&ws, json!({"slices": slices, "maxChars": 245}));
+    let tight = read(&ws, json!({"slices": slices, "max_chars": 245}));
     assert!(
         !tight.is_error && tight.text.chars().count() <= 245,
         "{}",
@@ -608,7 +608,7 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
     assert!(
         tight
             .text
-            .contains("[slices[0]: continue from startLine=4; +2 more]"),
+            .contains("[slices[0]: continue from start_line=4; +2 more]"),
         "{}",
         tight.text
     );
@@ -620,11 +620,11 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
         &ws,
         json!({
             "slices": [
-                {"path": "a.rs", "startLine": 1, "endLine": 2},
-                {"path": "b.rs", "startLine": 1, "endLine": 1},
-                {"path": "c.rs", "startLine": 1, "endLine": 1}
+                {"path": "a.rs", "start_line": 1, "end_line": 2},
+                {"path": "b.rs", "start_line": 1, "end_line": 1},
+                {"path": "c.rs", "start_line": 1, "end_line": 1}
             ],
-            "maxChars": 155
+            "max_chars": 155
         }),
     );
     assert!(
@@ -636,7 +636,7 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
         omit_mid.text.contains("2:a2")
             && !omit_mid.text.contains("== b.rs")
             && omit_mid.text.contains(
-                "[b.rs omitted for budget; continue from startLine=1; 1 more slice omitted]"
+                "[b.rs omitted for budget; continue from start_line=1; 1 more slice omitted]"
             ),
         "{}",
         omit_mid.text
@@ -654,10 +654,10 @@ fn multi_slice_isolates_per_slice_errors_while_preserving_valid_slices() {
         &ws,
         json!({
             "slices": [
-                {"path": "ok1.rs", "startLine": 1, "endLine": 2},
-                {"path": "missing.rs", "startLine": 1},
-                {"path": "bin.dat", "startLine": 1},
-                {"path": "ok2.rs", "startLine": 1, "endLine": 1}
+                {"path": "ok1.rs", "start_line": 1, "end_line": 2},
+                {"path": "missing.rs", "start_line": 1},
+                {"path": "bin.dat", "start_line": 1},
+                {"path": "ok2.rs", "start_line": 1, "end_line": 1}
             ]
         }),
     );
@@ -688,7 +688,7 @@ fn multi_slice_isolates_per_slice_errors_while_preserving_valid_slices() {
         json!({
             "slices": [
                 {"path": "app.rs", "symbol": "gone"},
-                {"path": "app.rs", "startLine": 1},
+                {"path": "app.rs", "start_line": 1},
                 {"path": "app.rs", "line": 99, "radius": 0}
             ]
         }),
@@ -714,8 +714,8 @@ fn multi_slice_isolates_per_slice_errors_while_preserving_valid_slices() {
         &ws,
         json!({
             "slices": [
-                {"path": "missing1.rs", "startLine": 1},
-                {"path": "missing2.rs", "startLine": 1}
+                {"path": "missing1.rs", "start_line": 1},
+                {"path": "missing2.rs", "start_line": 1}
             ]
         }),
     );
@@ -733,10 +733,10 @@ fn multi_slice_isolates_per_slice_errors_while_preserving_valid_slices() {
         &ws,
         json!({
             "slices": [
-                {"path": "missing.rs", "startLine": 1},
-                {"path": "ok2.rs", "startLine": 1, "endLine": 1}
+                {"path": "missing.rs", "start_line": 1},
+                {"path": "ok2.rs", "start_line": 1, "end_line": 1}
             ],
-            "maxChars": 25
+            "max_chars": 25
         }),
     );
     assert!(
@@ -799,7 +799,7 @@ fn out_of_range_around_never_starves_or_bridges_valid_slices_in_same_file() {
         &ws,
         json!({
             "slices": [
-                {"path": "f.txt", "startLine": 10, "endLine": 10},
+                {"path": "f.txt", "start_line": 10, "end_line": 10},
                 {"path": "f.txt", "line": 12, "radius": 5}
             ]
         }),
@@ -826,9 +826,9 @@ fn out_of_range_around_never_starves_or_bridges_valid_slices_in_same_file() {
         &ws,
         json!({
             "slices": [
-                {"path": "gap.txt", "startLine": 1, "endLine": 3},
+                {"path": "gap.txt", "start_line": 1, "end_line": 3},
                 {"path": "gap.txt", "line": 12, "radius": 5},
-                {"path": "gap.txt", "startLine": 10, "endLine": 10}
+                {"path": "gap.txt", "start_line": 10, "end_line": 10}
             ]
         }),
     );
@@ -854,7 +854,7 @@ fn stringified_slices_parse_and_corrupted_payloads_advise_read_file_fallback() {
 
     let stringified = read(
         &ws,
-        json!({ "slices": r#"[{"path":"demo.rs","startLine":1,"endLine":1}]"# }),
+        json!({ "slices": r#"[{"path":"demo.rs","start_line":1,"end_line":1}]"# }),
     );
     assert!(
         !stringified.is_error && stringified.text.contains("1:fn first() {}"),
@@ -896,7 +896,7 @@ fn ambiguous_symbol_hint_mentions_qualified_name_and_truncation_includes_total_l
     assert!(
         ambig.is_error
             && ambig.text.contains("Parent::name")
-            && ambig.text.contains("startLine/endLine")
+            && ambig.text.contains("start_line/end_line")
             && ambig.text.contains("Alpha::run")
             && ambig.text.contains("Beta::run"),
         "{}",
@@ -910,25 +910,25 @@ fn ambiguous_symbol_hint_mentions_qualified_name_and_truncation_includes_total_l
     ws.write("many.txt", &body);
     let page = read(
         &ws,
-        json!({"slices":[{"path":"many.txt","startLine":1}],"maxChars":320}),
+        json!({"slices":[{"path":"many.txt","start_line":1}],"max_chars":325}),
     );
     assert!(
-        !page.is_error && page.text.chars().count() <= 320,
+        !page.is_error && page.text.chars().count() <= 325,
         "{}",
         page.text
     );
     let next = page
         .text
-        .rsplit_once("startLine=")
+        .rsplit_once("start_line=")
         .expect("continuation")
         .1
         .trim_end_matches(']')
         .parse::<usize>()
-        .expect("next startLine");
+        .expect("next start_line");
     let last = next - 1;
     assert!(
         page.text.contains(&format!(
-            "[many.txt truncated at L{last}/{total_lines}; continue from startLine={next}]"
+            "[many.txt truncated at L{last}/{total_lines}; continue from start_line={next}]"
         )),
         "expected total line count in truncation notice:\n{}",
         page.text
@@ -947,7 +947,7 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
 
     let clipped = read(
         &ws,
-        json!({"slices": [{"path": "bundle.min.js", "startLine": 1, "endLine": 2}], "maxChars": 220}),
+        json!({"slices": [{"path": "bundle.min.js", "start_line": 1, "end_line": 2}], "max_chars": 220}),
     );
     assert!(
         !clipped.is_error && clipped.text.chars().count() <= 220,
@@ -959,7 +959,7 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
             && clipped.text.contains(&format!(
                 " of {total_line1_chars}; clipped to output budget"
             ))
-            && clipped.text.contains("continue from startLine=2"),
+            && clipped.text.contains("continue from start_line=2"),
         "expected L1 char-range annotation:\n{}",
         clipped.text
     );
@@ -981,11 +981,11 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
         &ws,
         json!({
             "slices": [
-                {"path": "first.rs", "startLine": 1, "endLine": 20},
-                {"path": "second.rs", "startLine": 10, "endLine": 15},
-                {"path": "third.rs", "startLine": 20, "endLine": 25}
+                {"path": "first.rs", "start_line": 1, "end_line": 20},
+                {"path": "second.rs", "start_line": 10, "end_line": 15},
+                {"path": "third.rs", "start_line": 20, "end_line": 25}
             ],
-            "maxChars": 440
+            "max_chars": 440
         }),
     );
     assert!(
@@ -994,7 +994,7 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
         multi.text
     );
     assert!(
-        multi.text.contains("continue from startLine=")
+        multi.text.contains("continue from start_line=")
             && multi.text.contains("[next: second.rs:L10, third.rs:L20]"),
         "expected compact next-slices continuation hint:\n{}",
         multi.text
@@ -1116,7 +1116,7 @@ fn parallel_multi_file_reads_preserve_exact_input_order() {
     let mut slices = Vec::new();
     for &idx in &order {
         if idx == 4 {
-            slices.push(json!({"path": "missing_mid.rs", "startLine": 1}));
+            slices.push(json!({"path": "missing_mid.rs", "start_line": 1}));
         }
         slices.push(json!({"path": format!("f{idx}.rs"), "symbol": format!("marker_{idx}")}));
     }

@@ -42,9 +42,9 @@ async fn ast_filters_recount_in_count_files_with_matches_and_summary_modes() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "target", "outputMode": "count", "excludeComments": true, "excludeStrings": true },
-                { "type": "text", "pattern": "target", "outputMode": "files_with_matches", "excludeComments": true, "excludeStrings": true, "enclosingRole": "def" },
-                { "type": "text", "pattern": "target", "outputMode": "summary", "excludeComments": true, "excludeStrings": true }
+                { "type": "text", "pattern": "target", "output_mode": "count", "exclude_comments": true, "exclude_strings": true },
+                { "type": "text", "pattern": "target", "output_mode": "files_with_matches", "exclude_comments": true, "exclude_strings": true, "enclosing_role": "def" },
+                { "type": "text", "pattern": "target", "output_mode": "summary", "exclude_comments": true, "exclude_strings": true }
             ]
         }),
         &ws.root,
@@ -103,7 +103,7 @@ async fn ast_filter_candidate_pool_expansion_prevents_premature_truncation() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "target_tok", "maxResults": 2, "excludeComments": true }
+                { "type": "text", "pattern": "target_tok", "max_results": 2, "exclude_comments": true }
             ]
         }),
         &ws.root,
@@ -122,7 +122,7 @@ async fn ast_filter_candidate_pool_expansion_prevents_premature_truncation() {
 #[tokio::test]
 async fn ast_filter_in_loop_reaches_code_past_many_comments_and_rejects_bad_bools() {
     let ws = TempWorkspace::new("ast-cap-and-strict-bool");
-    // 6 leading comment matches exceed the old 4x candidate cap when maxResults=1;
+    // 6 leading comment matches exceed the old 4x candidate cap when max_results=1;
     // in-loop AST filtering must keep scanning and find the real code match.
     ws.write_file(
         "src/capped.rs",
@@ -141,8 +141,8 @@ async fn ast_filter_in_loop_reaches_code_past_many_comments_and_rejects_bad_bool
     let found = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "needle", "maxResults": 1, "excludeComments": true },
-                { "type": "text", "pattern": "needle", "maxResults": 1, "outputMode": "summary", "excludeComments": true }
+                { "type": "text", "pattern": "needle", "max_results": 1, "exclude_comments": true },
+                { "type": "text", "pattern": "needle", "max_results": 1, "output_mode": "summary", "exclude_comments": true }
             ]
         }),
         &ws.root,
@@ -183,8 +183,8 @@ async fn ast_filter_in_loop_reaches_code_past_many_comments_and_rejects_bad_bool
     let bad_bool = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "needle", "excludeComments": 123 },
-                { "type": "text", "pattern": "needle", "excludeStrings": "yes" }
+                { "type": "text", "pattern": "needle", "exclude_comments": 123 },
+                { "type": "text", "pattern": "needle", "exclude_strings": "yes" }
             ]
         }),
         &ws.root,
@@ -198,12 +198,12 @@ async fn ast_filter_in_loop_reaches_code_past_many_comments_and_rejects_bad_bool
         bad_bool.text
     );
     assert!(
-        bad_bool.text.contains("excludeComments"),
+        bad_bool.text.contains("exclude_comments"),
         "{}",
         bad_bool.text
     );
     assert!(
-        bad_bool.text.contains("excludeStrings"),
+        bad_bool.text.contains("exclude_strings"),
         "{}",
         bad_bool.text
     );
@@ -232,10 +232,10 @@ async fn ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches(
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "target_symbol", "enclosingRole": "def", "maxResults": 2 },
-                { "type": "text", "pattern": "target_symbol", "outputMode": "files_with_matches", "enclosingRole": "def", "excludeComments": true, "maxResults": 2 },
-                { "type": "text", "pattern": "target_symbol", "outputMode": "count", "enclosingRole": "def", "excludeComments": true, "maxResults": 2 },
-                { "type": "text", "pattern": "target_symbol", "outputMode": "summary", "enclosingRole": "def", "excludeComments": true }
+                { "type": "text", "pattern": "target_symbol", "enclosing_role": "def", "max_results": 2 },
+                { "type": "text", "pattern": "target_symbol", "output_mode": "files_with_matches", "enclosing_role": "def", "exclude_comments": true, "max_results": 2 },
+                { "type": "text", "pattern": "target_symbol", "output_mode": "count", "enclosing_role": "def", "exclude_comments": true, "max_results": 2 },
+                { "type": "text", "pattern": "target_symbol", "output_mode": "summary", "enclosing_role": "def", "exclude_comments": true }
             ]
         }),
         &ws.root,
@@ -309,7 +309,7 @@ async fn ast_filter_in_loop_respects_mtime_order_and_truncates_on_surviving_matc
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "probe_fn", "enclosingRole": "def", "sortBy": "mtime", "maxResults": 1 }
+                { "type": "text", "pattern": "probe_fn", "enclosing_role": "def", "sort_by": "mtime", "max_results": 1 }
             ]
         }),
         &ws.root,
@@ -326,7 +326,7 @@ async fn ast_filter_in_loop_respects_mtime_order_and_truncates_on_surviving_matc
     );
     assert!(
         !out.text.contains("src/a_old_def.rs"),
-        "older def should be truncated at maxResults=1:\n{}",
+        "older def should be truncated at max_results=1:\n{}",
         out.text
     );
     assert!(
@@ -371,10 +371,10 @@ async fn count_mode_with_enclosing_renders_per_symbol_breakdown() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "needle", "outputMode": "count", "enclosing": true },
-                { "type": "text", "pattern": "needle", "outputMode": "count", "enclosing": true, "excludeComments": true },
-                { "type": "text", "pattern": "needle", "outputMode": "count", "enclosing": true, "maxResults": 1 },
-                { "type": "text", "pattern": "needle", "outputMode": "count" }
+                { "type": "text", "pattern": "needle", "output_mode": "count", "enclosing": true },
+                { "type": "text", "pattern": "needle", "output_mode": "count", "enclosing": true, "exclude_comments": true },
+                { "type": "text", "pattern": "needle", "output_mode": "count", "enclosing": true, "max_results": 1 },
+                { "type": "text", "pattern": "needle", "output_mode": "count" }
             ]
         }),
         &ws.root,
@@ -460,13 +460,13 @@ async fn multiline_ast_enclosing_and_role_count_summary_preserve_true_match_coun
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count" },
-                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count", "enclosing": true },
-                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count", "enclosingRole": "ref" },
-                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "summary", "enclosingRole": "ref" },
-                { "type": "text", "pattern": "target", "multiline": true, "outputMode": "count", "excludeStrings": true },
-                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "outputMode": "count", "enclosing": true },
-                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "outputMode": "summary", "enclosingRole": "ref" }
+                { "type": "text", "pattern": "target", "multiline": true, "output_mode": "count" },
+                { "type": "text", "pattern": "target", "multiline": true, "output_mode": "count", "enclosing": true },
+                { "type": "text", "pattern": "target", "multiline": true, "output_mode": "count", "enclosing_role": "ref" },
+                { "type": "text", "pattern": "target", "multiline": true, "output_mode": "summary", "enclosing_role": "ref" },
+                { "type": "text", "pattern": "target", "multiline": true, "output_mode": "count", "exclude_strings": true },
+                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "output_mode": "count", "enclosing": true },
+                { "type": "regex", "pattern": "fn_start\\(\\s*arg_val", "multiline": true, "output_mode": "summary", "enclosing_role": "ref" }
             ]
         }),
         &ws.root,
@@ -557,10 +557,10 @@ async fn summary_mode_with_enclosing_reports_def_and_ref_counts() {
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
     let payload = json!({
         "queries": [
-            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true },
-            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true, "excludeComments": true },
-            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true, "multiline": true },
-            { "type": "text", "pattern": "target_sym", "outputMode": "summary", "enclosing": true, "excludeComments": true, "multiline": true }
+            { "type": "text", "pattern": "target_sym", "output_mode": "summary", "enclosing": true },
+            { "type": "text", "pattern": "target_sym", "output_mode": "summary", "enclosing": true, "exclude_comments": true },
+            { "type": "text", "pattern": "target_sym", "output_mode": "summary", "enclosing": true, "multiline": true },
+            { "type": "text", "pattern": "target_sym", "output_mode": "summary", "enclosing": true, "exclude_comments": true, "multiline": true }
         ]
     });
 

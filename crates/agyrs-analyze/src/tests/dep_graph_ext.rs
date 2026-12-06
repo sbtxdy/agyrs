@@ -27,8 +27,8 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
             "paths": ["src/hub.ts"],
             "direction": "both",
             "depth": 1,
-            "detectCycles": false,
-            "maxChars": cap
+            "detect_cycles": false,
+            "max_chars": cap
         }),
         dir.path(),
         AnalyzeRuntimeConfig {
@@ -73,8 +73,8 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
             "paths": ["src/consumers"],
             "direction": "both",
             "depth": 1,
-            "detectCycles": false,
-            "maxChars": 900
+            "detect_cycles": false,
+            "max_chars": 900
         }),
         dir.path(),
         AnalyzeRuntimeConfig {
@@ -125,7 +125,7 @@ async fn dep_graph_probes_upward_to_git_or_workspace_root_when_cwd_is_leaf_dir()
             "paths": [abs_util],
             "direction": "rdeps",
             "depth": 1,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         &leaf_cwd,
         AnalyzeRuntimeConfig::default(),
@@ -167,7 +167,7 @@ async fn dep_graph_probes_upward_to_git_or_workspace_root_when_cwd_is_leaf_dir()
             "paths": [ws_abs_util],
             "direction": "rdeps",
             "depth": 1,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         &ws_leaf_cwd,
         AnalyzeRuntimeConfig::default(),
@@ -212,13 +212,13 @@ async fn dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycl
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
 
-    // 1. `direction: "deps"` with `detectCycles: true` must only parse the 2 reachable files!
+    // 1. `direction: "deps"` with `detect_cycles: true` must only parse the 2 reachable files!
     let deps_out = run_dep_graph(
         json!({
             "paths": ["packages/clean/src/entry.ts"],
             "direction": "deps",
             "depth": 2,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -243,7 +243,7 @@ async fn dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycl
             "paths": ["packages/clean/src/entry.ts"],
             "direction": "both",
             "depth": 1,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -337,7 +337,7 @@ pub struct RootCfg;
             "paths": ["src/lib.rs", "src/foo.rs", "src/sub/mod.rs"],
             "direction": "both",
             "depth": 2,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -414,7 +414,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
             "paths": ["src/paths.ts"],
             "direction": "rdeps",
             "depth": 1,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -441,7 +441,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
             "paths": ["src/entry.ts"],
             "direction": "deps",
             "depth": 1,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -461,7 +461,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
             "paths": ["src/a.ts"],
             "direction": "both",
             "depth": 1,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -526,7 +526,7 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
             "paths": [&abs_b],
             "direction": "deps",
             "depth": 1,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         repo_a.path(),
         AnalyzeRuntimeConfig::default(),
@@ -546,7 +546,7 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
             "paths": [&abs_a, &abs_b],
             "direction": "deps",
             "depth": 1,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         repo_a.path(),
         AnalyzeRuntimeConfig::default(),

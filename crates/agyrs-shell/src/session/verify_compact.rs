@@ -40,7 +40,7 @@ pub(crate) fn apply_verify_compact(
             cwd: &ctx.admitted.cwd,
             compactor,
             screen_budget: ctx.compact_screen_budget(),
-            output_encoding: None,
+            encoding: None,
         },
         |cand| {
             let mut probe = outcome.clone();

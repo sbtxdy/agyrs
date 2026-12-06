@@ -334,8 +334,8 @@ fn search_single_flags_and_bom_json_stdin_batch() {
     let batch_json = format!(
         "\u{feff}{}",
         json!([
-            { "type": "glob", "pattern": "**/*.rs", "withStats": true },
-            { "type": "text", "pattern": "compute_total", "outputMode": "count" }
+            { "type": "glob", "pattern": "**/*.rs", "with_stats": true },
+            { "type": "text", "pattern": "compute_total", "output_mode": "count" }
         ])
     );
     let batch = run_bin(
@@ -1037,7 +1037,7 @@ fn cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries() {
         ("../lib/private/file.txt", "read-only directory"),
         ("../ui/.git/config", "Git internal"),
     ] {
-        let blocked = apply(json!({"edits":[{"path":"../lib/a.txt","renameTo":path}]}));
+        let blocked = apply(json!({"edits":[{"path":"../lib/a.txt","rename_to":path}]}));
         assert!(
             stderr_str(&blocked).contains(message),
             "{}",
@@ -1089,10 +1089,16 @@ fn cli_mcp_flag_misuse_emits_actionable_hints() {
     let ws = TempDirGuard::new("cli-mcp-hints");
     let cases: &[(&[&str], &str)] = &[
         (&["search", "--outputMode", "summary", "foo"], "'--mode'"),
+        (&["search", "--output_mode", "summary", "foo"], "'--mode'"),
         (&["search", "--maxResults", "10", "foo"], "'--max-results'"),
         (&["outline", "--exportedOnly", "a.rs"], "'--exported'"),
         (&["apply", "--dryRun"], "'--dry-run'"),
         (&["apply", "--verifyCwd", "sub"], "'--verify-cwd <DIR>'"),
+        (
+            &["apply", "--verify_timeout_ms", "5000"],
+            "'--verify-timeout-ms <MS>'",
+        ),
+        (&["apply", "--strict_rev"], "'--strict-rev'"),
         (&["apply", "--maxChars", "1000"], "'--max-verify-chars <N>'"),
         (&["snapshot", "--maxChars", "1000"], "'--max-bytes <N>'"),
         (&["diff-impact", "--withCallers"], "'--with-callers'"),
@@ -1735,9 +1741,9 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
                     "type": "text",
                     "pattern": "generated_budget_symbol_",
                     "path": "src/big_symbols.rs",
-                    "maxResults": 200
+                    "max_results": 200
                 }],
-                "maxChars": 20000
+                "max_chars": 20000
             })
             .to_string(),
         ),
@@ -1745,7 +1751,7 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
             "outline",
             json!({
                 "paths": ["src/big_symbols.rs"],
-                "maxChars": 20000
+                "max_chars": 20000
             })
             .to_string(),
         ),
@@ -1754,8 +1760,8 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
             json!({
                 "base": "HEAD",
                 "paths": ["src/impact.rs"],
-                "withCallers": false,
-                "maxChars": 20000
+                "with_callers": false,
+                "max_chars": 20000
             })
             .to_string(),
         ),
@@ -1764,8 +1770,8 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
             json!({
                 "paths": ["src/entry.ts"],
                 "direction": "deps",
-                "detectCycles": false,
-                "maxChars": 20000
+                "detect_cycles": false,
+                "max_chars": 20000
             })
             .to_string(),
         ),
@@ -1912,11 +1918,11 @@ fn local_apply_with_dir_policy_notifies_resident_ipc_cache() {
     );
     assert_eq!(fail_out.status.code(), Some(1));
 
-    // 2. Local apply bypassing IPC via `--read-only-dir` invalidates both `path` and `renameTo`.
+    // 2. Local apply bypassing IPC via `--read-only-dir` invalidates both `path` and `rename_to`.
     let ro_payload = json!({
         "edits": [
             {"path": "src/lib.rs", "hunks": [{"target": "policy_old_alpha", "replacement": "policy_new_beta"}]},
-            {"path": "src/rename_me.rs", "renameTo": "src/renamed_ok.rs"}
+            {"path": "src/rename_me.rs", "rename_to": "src/renamed_ok.rs"}
         ]
     })
     .to_string();

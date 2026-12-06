@@ -38,7 +38,7 @@ async fn gb18030_hunk_edit_preserves_encoding_and_crlf_and_rejects_unmappable_at
     // 1. Valid hunk edit preserves GB18030 encoding and CRLF line endings.
     let ok = run_apply_edits(
         json!({
-            "showDiff": true,
+            "show_diff": true,
             "edits": [{
                 "path": "legacy.txt",
                 "hunks": [{ "target": "旧版本", "replacement": "新版本" }]
@@ -210,7 +210,7 @@ async fn gb18030_delete_and_strict_syntax_check_work_end_to_end() {
     // Strict syntax check catches net-new error inside a GB18030 Rust file.
     let broken = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "mod_gb.rs",
                 "hunks": [{ "target": "    42", "replacement": "    SYNTAX_ERR" }]
@@ -222,15 +222,15 @@ async fn gb18030_delete_and_strict_syntax_check_work_end_to_end() {
     .await;
     assert!(
         broken.is_error,
-        "strict syntaxCheck must block GB18030 syntax error: {}",
+        "strict syntax_check must block GB18030 syntax error: {}",
         broken.text
     );
     assert_eq!(fs::read(&rs_file).expect("unchanged"), gb_rs);
 
-    // Valid edit passes strict syntaxCheck and stays GB18030.
+    // Valid edit passes strict syntax_check and stays GB18030.
     let valid = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "mod_gb.rs",
                 "hunks": [{ "target": "    42", "replacement": "    99" }]
@@ -242,7 +242,7 @@ async fn gb18030_delete_and_strict_syntax_check_work_end_to_end() {
     .await;
     assert!(
         !valid.is_error,
-        "valid GB18030 edit should pass strict syntaxCheck: {}",
+        "valid GB18030 edit should pass strict syntax_check: {}",
         valid.text
     );
     let decoded = decode_text_buffer_with_gb_fallback(
@@ -258,7 +258,7 @@ async fn gb18030_delete_and_strict_syntax_check_work_end_to_end() {
     // Delete on GB18030 file reports readable diff lines and accurate line_delta.
     let deleted = run_apply_edits(
         json!({
-            "showDiff": true,
+            "show_diff": true,
             "edits": [{ "path": "mod_gb.rs", "delete": true }]
         }),
         dir.path(),
@@ -429,7 +429,7 @@ async fn orphan_backup_hint_surfaces_on_missing_target_and_ambiguous_errors_show
     .await;
     assert!(!indent_err.is_error, "unique line should succeed");
 
-    // Re-seed identical lines for ignoreIndentation, regex, and anchored multi-match checks.
+    // Re-seed identical lines for ignore_indentation, regex, and anchored multi-match checks.
     fs::write(
         &multi,
         "section_a:\n  item = 1\nend_mark\nsection_b:\n    item = 1\nend_mark\n",
@@ -443,7 +443,7 @@ async fn orphan_backup_hint_surfaces_on_missing_target_and_ambiguous_errors_show
                 "hunks": [{
                     "target": "item = 1",
                     "replacement": "item = 2",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -484,7 +484,7 @@ async fn orphan_backup_hint_surfaces_on_missing_target_and_ambiguous_errors_show
                 "path": "multi.rs",
                 "hunks": [{
                     "target": "section_a:",
-                    "endTarget": "end_mark",
+                    "end_target": "end_mark",
                     "replacement": "replaced"
                 }]
             }]

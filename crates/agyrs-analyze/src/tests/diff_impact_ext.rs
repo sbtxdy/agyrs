@@ -171,7 +171,7 @@ def handle_order(order_id: int, dry_run: bool = False) -> str:
     );
 
     let out = run_diff_impact(
-        json!({ "withCallers": false }),
+        json!({ "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -295,7 +295,7 @@ async fn diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_24_symbols_
     dir.write("Cargo.lock", &big_lock);
 
     let out = run_diff_impact(
-        json!({ "withCallers": true }),
+        json!({ "with_callers": true }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -376,7 +376,7 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
-        json!({ "base": "main...WORKTREE", "withCallers": false }),
+        json!({ "base": "main...WORKTREE", "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -466,7 +466,7 @@ async fn diff_impact_ranks_confirmed_importer_usage_above_unrelated_files_and_pu
     );
 
     let out = run_diff_impact(
-        json!({ "withCallers": true, "maxCallersPerSymbol": 3 }),
+        json!({ "with_callers": true, "max_callers_per_symbol": 3 }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -544,7 +544,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
     let file_out = run_diff_impact(
         json!({
             "paths": ["src/app/[id]/page.tsx"],
-            "withCallers": false
+            "with_callers": false
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -561,7 +561,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
     let dir_out = run_diff_impact(
         json!({
             "paths": ["src/app/[id]"],
-            "withCallers": false
+            "with_callers": false
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -578,7 +578,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
     let untracked_out = run_diff_impact(
         json!({
             "paths": ["src/routes/[...slug]/page.ts"],
-            "withCallers": false
+            "with_callers": false
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -776,7 +776,7 @@ async fn diff_impact_caller_scan_discovers_monorepo_subpackage_manifests() {
         ),
     ] {
         let out = run_diff_impact(
-            json!({ "withCallers": true, "maxCallersPerSymbol": 1 }),
+            json!({ "with_callers": true, "max_callers_per_symbol": 1 }),
             dir.path(),
             cfg,
             analyzer.clone(),

@@ -1,5 +1,5 @@
-//! Regression tests for glob `!dir/` exclusion, `caseSensitive: false`, `fileType`,
-//! `omitted dirs` path-base alignment, and `maxDepth` traversal limits.
+//! Regression tests for glob `!dir/` exclusion, `case_sensitive: false`, `file_type`,
+//! `omitted dirs` path-base alignment, and `max_depth` traversal limits.
 
 use super::TempWorkspace;
 use crate::{
@@ -131,12 +131,12 @@ async fn glob_case_insensitive_and_file_type_support() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "*readme*", "caseSensitive": false },
-                { "type": "glob", "pattern": "*readme*", "caseSensitive": true },
-                { "type": "glob", "pattern": "**/*", "glob": "*readme*", "caseSensitive": false },
-                { "type": "glob", "pattern": "**/*", "fileType": "rs" },
-                { "type": "glob", "pattern": "**/*", "kind": "all", "fileType": "rs" },
-                { "type": "glob", "pattern": "*readme*", "caseSensitive": false, "fileType": "md" }
+                { "type": "glob", "pattern": "*readme*", "case_sensitive": false },
+                { "type": "glob", "pattern": "*readme*", "case_sensitive": true },
+                { "type": "glob", "pattern": "**/*", "glob": "*readme*", "case_sensitive": false },
+                { "type": "glob", "pattern": "**/*", "file_type": "rs" },
+                { "type": "glob", "pattern": "**/*", "kind": "all", "file_type": "rs" },
+                { "type": "glob", "pattern": "*readme*", "case_sensitive": false, "file_type": "md" }
             ]
         }),
         &ws.root,
@@ -199,9 +199,9 @@ async fn glob_case_insensitive_and_file_type_support() {
     let errs = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "**/*", "kind": "directory", "fileType": "rs" },
-                { "type": "glob", "pattern": "**/*", "fileType": 123 },
-                { "type": "glob", "pattern": "**/*", "fileType": "bad/type" }
+                { "type": "glob", "pattern": "**/*", "kind": "directory", "file_type": "rs" },
+                { "type": "glob", "pattern": "**/*", "file_type": 123 },
+                { "type": "glob", "pattern": "**/*", "file_type": "bad/type" }
             ]
         }),
         &ws.root,
@@ -216,16 +216,16 @@ async fn glob_case_insensitive_and_file_type_support() {
     );
     assert!(
         errs.text
-            .contains("fileType is not supported with kind: \"directory\""),
+            .contains("file_type is not supported with kind: \"directory\""),
         "{}",
         errs.text
     );
     assert!(
-        errs.text.contains("fileType must be a string"),
+        errs.text.contains("file_type must be a string"),
         "{}",
         errs.text
     );
-    assert!(errs.text.contains("Unsupported fileType"), "{}", errs.text);
+    assert!(errs.text.contains("Unsupported file_type"), "{}", errs.text);
 
     let mut typed_bad = SearchQuery::new(SearchQueryType::Glob, "**/*");
     typed_bad.kind = GlobKind::Directory;
@@ -244,7 +244,7 @@ async fn glob_case_insensitive_and_file_type_support() {
     assert!(
         typed_out
             .text
-            .contains("fileType is not supported with kind: \"directory\""),
+            .contains("file_type is not supported with kind: \"directory\""),
         "{}",
         typed_out.text
     );
@@ -263,10 +263,10 @@ async fn omitted_dirs_uses_base_cwd_relative_paths_with_path_prefix() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "**/*.rs", "path": "crates", "maxResults": 1 },
-                { "type": "glob", "pattern": "**/*", "kind": "directory", "path": "crates", "maxResults": 1 },
-                { "type": "text", "pattern": "HIT", "path": "crates", "outputMode": "files_with_matches", "maxResults": 1 },
-                { "type": "text", "pattern": "HIT", "path": "crates", "outputMode": "count", "maxResults": 1 }
+                { "type": "glob", "pattern": "**/*.rs", "path": "crates", "max_results": 1 },
+                { "type": "glob", "pattern": "**/*", "kind": "directory", "path": "crates", "max_results": 1 },
+                { "type": "text", "pattern": "HIT", "path": "crates", "output_mode": "files_with_matches", "max_results": 1 },
+                { "type": "text", "pattern": "HIT", "path": "crates", "output_mode": "count", "max_results": 1 }
             ]
         }),
         &ws.root,
@@ -330,11 +330,11 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "**", "kind": "all", "maxDepth": 1 },
-                { "type": "glob", "pattern": "**", "kind": "directory", "maxDepth": 1 },
-                { "type": "glob", "pattern": "**", "kind": "all", "maxDepth": 2 },
-                { "type": "text", "pattern": "DEPTH_TOKEN", "outputMode": "files_with_matches", "maxDepth": 2 },
-                { "type": "glob", "pattern": "**/*.rs", "maxDepth": null }
+                { "type": "glob", "pattern": "**", "kind": "all", "max_depth": 1 },
+                { "type": "glob", "pattern": "**", "kind": "directory", "max_depth": 1 },
+                { "type": "glob", "pattern": "**", "kind": "all", "max_depth": 2 },
+                { "type": "text", "pattern": "DEPTH_TOKEN", "output_mode": "files_with_matches", "max_depth": 2 },
+                { "type": "glob", "pattern": "**/*.rs", "max_depth": null }
             ]
         }),
         &ws.root,
@@ -403,18 +403,18 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
 
     assert!(
         q5.contains("lvl1/lvl2/lvl3/c.rs"),
-        "null maxDepth should behave as unset:\n{q5}"
+        "null max_depth should behave as unset:\n{q5}"
     );
 
     let bad_json = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "**", "maxDepth": 0 },
-                { "type": "glob", "pattern": "**", "maxDepth": 33 },
-                { "type": "glob", "pattern": "**", "maxDepth": -1 },
-                { "type": "glob", "pattern": "**", "maxDepth": 1.5 },
-                { "type": "glob", "pattern": "**", "maxDepth": "2" },
-                { "type": "git", "pattern": "status --short", "maxDepth": 1 }
+                { "type": "glob", "pattern": "**", "max_depth": 0 },
+                { "type": "glob", "pattern": "**", "max_depth": 33 },
+                { "type": "glob", "pattern": "**", "max_depth": -1 },
+                { "type": "glob", "pattern": "**", "max_depth": 1.5 },
+                { "type": "glob", "pattern": "**", "max_depth": "2" },
+                { "type": "git", "pattern": "status --short", "max_depth": 1 }
             ]
         }),
         &ws.root,
@@ -424,27 +424,27 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
     .await;
     assert!(
         bad_json.is_error,
-        "expected all bad maxDepth queries to fail:\n{}",
+        "expected all bad max_depth queries to fail:\n{}",
         bad_json.text
     );
     assert!(
         bad_json
             .text
-            .contains("maxDepth must be between 1 and 32 (got 0)"),
+            .contains("max_depth must be between 1 and 32 (got 0)"),
         "{}",
         bad_json.text
     );
     assert!(
         bad_json
             .text
-            .contains("maxDepth must be between 1 and 32 (got 33)"),
+            .contains("max_depth must be between 1 and 32 (got 33)"),
         "{}",
         bad_json.text
     );
     assert!(
         bad_json
             .text
-            .contains("maxDepth is not supported for type: \"git\" queries"),
+            .contains("max_depth is not supported for type: \"git\" queries"),
         "{}",
         bad_json.text
     );
@@ -467,27 +467,27 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
     .await;
     assert!(
         typed_errs.is_error,
-        "expected typed maxDepth errors:\n{}",
+        "expected typed max_depth errors:\n{}",
         typed_errs.text
     );
     assert!(
         typed_errs
             .text
-            .contains("maxDepth is not supported for type: \"git\" queries"),
+            .contains("max_depth is not supported for type: \"git\" queries"),
         "{}",
         typed_errs.text
     );
     assert!(
         typed_errs
             .text
-            .contains("maxDepth must be between 1 and 32 (got 0)"),
+            .contains("max_depth must be between 1 and 32 (got 0)"),
         "{}",
         typed_errs.text
     );
     assert!(
         typed_errs
             .text
-            .contains("maxDepth must be between 1 and 32 (got 33)"),
+            .contains("max_depth must be between 1 and 32 (got 33)"),
         "{}",
         typed_errs.text
     );
@@ -513,7 +513,7 @@ async fn antigravityignore_filters_search_and_glob_with_include_ignored_override
             "queries": [
                 { "type": "text", "pattern": "AGY_IGNORE_MARKER" },
                 { "type": "glob", "pattern": "**/*" },
-                { "type": "text", "pattern": "AGY_IGNORE_MARKER", "includeIgnored": true }
+                { "type": "text", "pattern": "AGY_IGNORE_MARKER", "include_ignored": true }
             ]
         }),
         &ws.root,
@@ -552,11 +552,11 @@ async fn antigravityignore_filters_search_and_glob_with_include_ignored_override
 
     assert!(
         q3.contains("generated/skip.rs"),
-        "includeIgnored should penetrate:\n{q3}"
+        "include_ignored should penetrate:\n{q3}"
     );
     assert!(
         q3.contains("bundle.min.js"),
-        "includeIgnored should penetrate:\n{q3}"
+        "include_ignored should penetrate:\n{q3}"
     );
 }
 
@@ -646,12 +646,12 @@ async fn glob_supports_count_and_summary_output_modes_with_filters_and_budget() 
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "**/*", "outputMode": "count" },
-                { "type": "glob", "pattern": "**/*", "outputMode": "summary" },
-                { "type": "glob", "pattern": "**/*", "outputMode": "summary", "fileType": "rs", "maxDepth": 2 },
-                { "type": "glob", "pattern": "**/*", "kind": "directory", "outputMode": "count" },
-                { "type": "glob", "pattern": "**/*", "kind": "all", "outputMode": "summary" },
-                { "type": "glob", "pattern": "*.rs", "path": "src/main.rs", "outputMode": "summary" }
+                { "type": "glob", "pattern": "**/*", "output_mode": "count" },
+                { "type": "glob", "pattern": "**/*", "output_mode": "summary" },
+                { "type": "glob", "pattern": "**/*", "output_mode": "summary", "file_type": "rs", "max_depth": 2 },
+                { "type": "glob", "pattern": "**/*", "kind": "directory", "output_mode": "count" },
+                { "type": "glob", "pattern": "**/*", "kind": "all", "output_mode": "summary" },
+                { "type": "glob", "pattern": "*.rs", "path": "src/main.rs", "output_mode": "summary" }
             ]
         }),
         &ws.root,
@@ -718,9 +718,9 @@ async fn glob_supports_count_and_summary_output_modes_with_filters_and_budget() 
     // Budget enforcement on count/summary output.
     let tight = run_batch_search(
         json!({
-            "maxChars": 200,
+            "max_chars": 200,
             "queries": [
-                { "type": "glob", "pattern": "**/*", "outputMode": " Count " }
+                { "type": "glob", "pattern": "**/*", "output_mode": " Count " }
             ]
         }),
         &ws.root,
@@ -743,12 +743,12 @@ async fn git_and_glob_reject_inapplicable_content_search_parameters() {
         json!({
             "queries": [
                 { "type": "git", "pattern": "status", "glob": "*.rs" },
-                { "type": "git", "pattern": "status", "caseSensitive": false },
-                { "type": "git", "pattern": "status", "sortBy": "mtime", "contextLines": 2 },
-                { "type": "git", "pattern": "status", "enclosing": true, "excludeComments": true },
+                { "type": "git", "pattern": "status", "case_sensitive": false },
+                { "type": "git", "pattern": "status", "sort_by": "mtime", "context_lines": 2 },
+                { "type": "git", "pattern": "status", "enclosing": true, "exclude_comments": true },
                 { "type": "glob", "pattern": "**/*.rs", "enclosing": true },
-                { "type": "glob", "pattern": "**/*.rs", "excludeComments": true, "contextLines": 1 },
-                { "type": "glob", "pattern": "**/*.rs", "multiline": true, "wordBoundary": true }
+                { "type": "glob", "pattern": "**/*.rs", "exclude_comments": true, "context_lines": 1 },
+                { "type": "glob", "pattern": "**/*.rs", "multiline": true, "word_boundary": true }
             ]
         }),
         &ws.root,
@@ -769,19 +769,19 @@ async fn git_and_glob_reject_inapplicable_content_search_parameters() {
     );
     assert!(
         out.text
-            .contains("Parameter(s) not supported for type: \"git\" queries: caseSensitive"),
+            .contains("Parameter(s) not supported for type: \"git\" queries: case_sensitive"),
         "{}",
         out.text
     );
     assert!(
         out.text
-            .contains("Parameter(s) not supported for type: \"git\" queries: sortBy, contextLines"),
+            .contains("Parameter(s) not supported for type: \"git\" queries: sort_by, context_lines"),
         "{}",
         out.text
     );
     assert!(
         out.text.contains(
-            "Parameter(s) not supported for type: \"git\" queries: enclosing, excludeComments"
+            "Parameter(s) not supported for type: \"git\" queries: enclosing, exclude_comments"
         ),
         "{}",
         out.text
@@ -794,14 +794,14 @@ async fn git_and_glob_reject_inapplicable_content_search_parameters() {
     );
     assert!(
         out.text.contains(
-            "Parameter(s) not supported for type: \"glob\" queries: excludeComments, contextLines"
+            "Parameter(s) not supported for type: \"glob\" queries: exclude_comments, context_lines"
         ),
         "{}",
         out.text
     );
     assert!(
         out.text.contains(
-            "Parameter(s) not supported for type: \"glob\" queries: multiline, wordBoundary"
+            "Parameter(s) not supported for type: \"glob\" queries: multiline, word_boundary"
         ),
         "{}",
         out.text

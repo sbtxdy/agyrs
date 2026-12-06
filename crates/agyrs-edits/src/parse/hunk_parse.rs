@@ -29,69 +29,31 @@ fn parse_positive_line_number(val: &Value, field: &str) -> Result<usize, String>
         .ok_or_else(|| format!("Invalid {field}: {val} (must be integer >= 1)"))
 }
 
-fn resolve_hunk_field_with_aliases<'a>(
-    raw: &'a Map<String, Value>,
-    canonical_key: &str,
-    alias_keys: &[&str],
-) -> Result<Option<&'a Value>, String> {
-    let present_aliases: Vec<(&str, &Value)> = alias_keys
-        .iter()
-        .filter_map(|&k| raw.get(k).map(|v| (k, v)))
-        .collect();
-
-    if let Some(canon_val) = raw.get(canonical_key) {
-        for (alias_key, alias_val) in present_aliases {
-            if alias_val != canon_val {
-                return Err(format!(
-                    "conflicting '{canonical_key}' and alias '{alias_key}' (values differ; omit the alias or make them identical)"
-                ));
-            }
-        }
-        return Ok(Some(canon_val));
-    }
-
-    let Some(&(first_key, first_val)) = present_aliases.first() else {
-        return Ok(None);
-    };
-    for &(other_key, other_val) in present_aliases.iter().skip(1) {
-        if other_val != first_val {
-            return Err(format!(
-                "conflicting aliases '{first_key}' and '{other_key}' (values differ; use '{canonical_key}')"
-            ));
-        }
-    }
-    Ok(Some(first_val))
-}
-
 pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, Vec<String>> {
     let mut errors = collect_unknown_hunk_key_errors(raw);
 
-    let mut read_aliased_str = |canon: &str, aliases: &[&str], non_empty: bool| -> String {
-        match resolve_hunk_field_with_aliases(raw, canon, aliases) {
-            Ok(Some(Value::String(s))) if !non_empty || !s.is_empty() => s.clone(),
-            Ok(_) => {
+    let mut read_str = |key: &str, non_empty: bool| -> String {
+        match raw.get(key) {
+            Some(Value::String(s)) if !non_empty || !s.is_empty() => s.clone(),
+            _ => {
                 let desc = if non_empty {
                     "a non-empty string"
                 } else {
                     "a string"
                 };
-                errors.push(format!("'{canon}' must be {desc}"));
-                String::new()
-            }
-            Err(e) => {
-                errors.push(e);
+                errors.push(format!("'{key}' must be {desc}"));
                 String::new()
             }
         }
     };
-    let target = read_aliased_str("target", &["oldText", "old_string"], true);
-    let replacement = read_aliased_str("replacement", &["newText", "new_string"], false);
+    let target = read_str("target", true);
+    let replacement = read_str("replacement", false);
 
-    let end_target = match raw.get("endTarget") {
+    let end_target = match raw.get("end_target") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         Some(_) => {
-            errors.push("'endTarget' must be a non-empty string".to_string());
+            errors.push("'end_target' must be a non-empty string".to_string());
             None
         }
     };
@@ -115,18 +77,18 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
             }
         },
     };
-    let start_line = read_opt_line("startLine");
-    let end_line = read_opt_line("endLine");
+    let start_line = read_opt_line("start_line");
+    let end_line = read_opt_line("end_line");
 
-    let replace_all = parse_bool_field(raw, "replaceAll", &mut errors);
-    let ignore_indentation = parse_bool_field(raw, "ignoreIndentation", &mut errors);
+    let replace_all = parse_bool_field(raw, "replace_all", &mut errors);
+    let ignore_indentation = parse_bool_field(raw, "ignore_indentation", &mut errors);
     let regex = parse_bool_field(raw, "regex", &mut errors);
 
-    let regex_flags = match raw.get("regexFlags") {
+    let regex_flags = match raw.get("regex_flags") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => {
-            errors.push("'regexFlags' must be a string".to_string());
+            errors.push("'regex_flags' must be a string".to_string());
             None
         }
     };
@@ -136,10 +98,10 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
             .get("regex")
             .is_none_or(|v| v.is_null() || v.is_boolean())
     {
-        errors.push("'regexFlags' requires 'regex: true'".to_string());
+        errors.push("'regex_flags' requires 'regex: true'".to_string());
     }
     if regex && ignore_indentation {
-        errors.push("'regex: true' cannot be combined with 'ignoreIndentation: true'".to_string());
+        errors.push("'regex: true' cannot be combined with 'ignore_indentation: true'".to_string());
     }
 
     if !errors.is_empty() {
@@ -253,7 +215,7 @@ pub(crate) fn parse_and_normalize_input_edits(
             .filter(|(k, v)| {
                 is_flat_hunk_key(k)
                     && !v.is_null()
-                    && !(matches!(k.as_str(), "replaceAll" | "ignoreIndentation" | "regex")
+                    && !(matches!(k.as_str(), "replace_all" | "ignore_indentation" | "regex")
                         && **v == Value::Bool(false))
             })
             .map(|(k, _)| k.as_str())
@@ -275,11 +237,11 @@ pub(crate) fn parse_and_normalize_input_edits(
         };
         let overwrite = parse_bool_field(entry_obj, "overwrite", &mut entry_errors);
         let delete = parse_bool_field(entry_obj, "delete", &mut entry_errors);
-        let rename_to = match entry_obj.get("renameTo") {
+        let rename_to = match entry_obj.get("rename_to") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => Some(s.clone()),
             Some(_) => {
-                entry_errors.push("'renameTo' must be a non-empty string path".to_string());
+                entry_errors.push("'rename_to' must be a non-empty string path".to_string());
                 None
             }
         };
@@ -292,7 +254,7 @@ pub(crate) fn parse_and_normalize_input_edits(
                 None
             }
         };
-        let expected_rev = optional_string("expectedRev");
+        let expected_rev = optional_string("expected_rev");
         let patch = optional_string("patch");
         let has_other_op =
             patch.is_some() || create.is_some() || delete || rename_to.is_some() || has_flat_hunk;
@@ -313,12 +275,9 @@ pub(crate) fn parse_and_normalize_input_edits(
                 .map(|k| format!("'{k}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let has_flat_text_key = active_flat_keys.iter().any(|k| {
-                matches!(
-                    *k,
-                    "target" | "replacement" | "oldText" | "old_string" | "newText" | "new_string"
-                )
-            });
+            let has_flat_text_key = active_flat_keys
+                .iter()
+                .any(|k| matches!(*k, "target" | "replacement"));
             if has_patch_conflicting_hunks {
                 if has_flat_text_key {
                     entry_errors.push(format!(

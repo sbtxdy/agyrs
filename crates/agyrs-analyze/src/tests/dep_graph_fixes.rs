@@ -34,7 +34,7 @@ async fn dep_graph_honors_subproject_cwd_and_keeps_enclosing_cargo_workspace() {
         json!({
             "paths": ["src/app.ts"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         &mono.path().join("frontend"),
         AnalyzeRuntimeConfig::default(),
@@ -178,7 +178,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
         json!({
             "paths": ["packages/a/src/a.ts"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -196,7 +196,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
         json!({
             "paths": ["packages/b/src/b.ts"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -408,7 +408,7 @@ export const total = libVal + btn;
         json!({
             "paths": ["packages/a/src/index.ts"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -438,7 +438,7 @@ export const total = libVal + btn;
         json!({
             "paths": ["packages/b/src/index.ts"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -467,7 +467,7 @@ export const total = libVal + btn;
         json!({
             "paths": ["apps/web/src/app.js"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -540,7 +540,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
         json!({
             "paths": ["src/index.ts"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         &pnpm_repo.path().join("packages/app"),
         AnalyzeRuntimeConfig::default(),
@@ -585,7 +585,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
         json!({
             "paths": ["src/index.ts"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         &npm_ws.path().join("packages/app"),
         AnalyzeRuntimeConfig::default(),

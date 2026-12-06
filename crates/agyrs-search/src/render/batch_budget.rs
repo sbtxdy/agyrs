@@ -7,8 +7,8 @@ use agyrs_core::budget::{
     truncate_with_byte_notice, truncate_with_char_notice,
 };
 
-const BROAD_SCAN_TIP: &str = "\n... [tip: for broad scans, use outputMode: \"summary\", \"files_with_matches\", or \"count\"]";
-const INLINE_OUTPUT_MODE_HINT: &str = "use outputMode: \"files_with_matches\"]";
+const BROAD_SCAN_TIP: &str = "\n... [tip: for broad scans, use output_mode: \"summary\", \"files_with_matches\", or \"count\"]";
+const INLINE_OUTPUT_MODE_HINT: &str = "use output_mode: \"files_with_matches\"]";
 const MIN_BODY_FOR_TIP: usize = 400;
 
 fn compute_section_floors(

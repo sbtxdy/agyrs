@@ -48,7 +48,7 @@ pub struct ExecArgs {
     pub no_strip_ansi: bool,
     /// Output decoder: auto, utf-16le, or gb18030
     #[arg(long, value_name = "ENC")]
-    pub output_encoding: Option<String>,
+    pub encoding: Option<String>,
     /// Return only the last N bytes per stream (1-65536)
     #[arg(long, value_name = "N")]
     pub tail_bytes: Option<usize>,
@@ -83,7 +83,7 @@ impl ExecArgs {
             || self.stdin.is_some()
             || self.merge_stderr
             || self.no_strip_ansi
-            || self.output_encoding.is_some()
+            || self.encoding.is_some()
             || self.tail_bytes.is_some()
             || self.tail_lines.is_some()
             || self.filter_regex.is_some()
@@ -145,6 +145,7 @@ pub(crate) fn parse_request_bytes(
     if !raw_val.is_object() {
         return Err(origin.expected_object_error().to_string());
     }
+    crate::shared::schemas::reject_v3_legacy_keys(&raw_val)?;
     let parsed: OneShotExecInput = serde_json::from_value(raw_val).map_err(|e| e.to_string())?;
     let req = parsed.into_execute_request();
     let _ = validate_execute_request(&req)?;
@@ -164,10 +165,10 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
             )
         })?,
     };
-    let output_encoding = args
-        .output_encoding
+    let encoding = args
+        .encoding
         .as_deref()
-        .map(|raw| parse_stream_encoding("--output-encoding", raw))
+        .map(|raw| parse_stream_encoding("--encoding", raw))
         .transpose()?;
     if let Some(n) = args.tail_bytes
         && (n == 0 || n > OUTPUT_CAP_BYTES)
@@ -178,13 +179,13 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
     }
 
     let options = ExecOptions {
-        output_encoding,
+        encoding,
         max_output_bytes: args.max_output_bytes,
         tail_bytes: args.tail_bytes,
         tail_lines: args.tail_lines,
         filter_regex: args.filter_regex.clone(),
         context_lines: args.context_lines,
-        case_insensitive: args.case_insensitive.then_some(true),
+        case_sensitive: args.case_insensitive.then_some(false),
         strip_ansi: args.no_strip_ansi.then_some(false),
         merge_stderr: args.merge_stderr.then_some(true),
         verify_compact: args.verify_compact.then_some(true),
@@ -264,7 +265,7 @@ mod tests {
             stdin: Some("payload".to_string()),
             merge_stderr: true,
             no_strip_ansi: true,
-            output_encoding: Some("gb18030".to_string()),
+            encoding: Some("gb18030".to_string()),
             tail_lines: Some(25),
             filter_regex: Some("hi".to_string()),
             context_lines: Some(2),
@@ -286,11 +287,11 @@ mod tests {
             "options": {
                 "merge_stderr": true,
                 "strip_ansi": false,
-                "output_encoding": "gb18030",
+                "encoding": "gb18030",
                 "tail_lines": 25,
                 "filter_regex": "hi",
                 "context_lines": 2,
-                "case_insensitive": true,
+                "case_sensitive": false,
                 "max_output_bytes": 2048
             }
         })
@@ -376,7 +377,7 @@ mod tests {
         .unwrap_err();
         assert!(missing_cmd.contains("--command"));
 
-        // Invalid shell / output-encoding / tail-bytes -> error with accurate flag name.
+        // Invalid shell / encoding / tail-bytes -> error with accurate flag name.
         assert!(
             resolve_exec_input(&ExecArgs {
                 command: Some("echo hi".to_string()),
@@ -387,11 +388,11 @@ mod tests {
         );
         let bad_out_enc = resolve_exec_input(&ExecArgs {
             command: Some("echo hi".to_string()),
-            output_encoding: Some("latin1".to_string()),
+            encoding: Some("latin1".to_string()),
             ..ExecArgs::default()
         })
         .unwrap_err();
-        assert!(bad_out_enc.contains("--output-encoding"), "{bad_out_enc}");
+        assert!(bad_out_enc.contains("--encoding"), "{bad_out_enc}");
 
         let bad_tail = resolve_exec_input(&ExecArgs {
             command: Some("echo hi".to_string()),
@@ -404,21 +405,21 @@ mod tests {
         assert!(
             resolve_exec_input(&ExecArgs {
                 stdin_json: true,
-                output_encoding: Some("utf-16le".to_string()),
+                encoding: Some("utf-16le".to_string()),
                 ..ExecArgs::default()
             })
             .is_err()
         );
         match resolve_exec_input(&ExecArgs {
             command: Some("echo hi".to_string()),
-            output_encoding: Some("utf-16le".to_string()),
+            encoding: Some("utf-16le".to_string()),
             tail_bytes: Some(512),
             ..ExecArgs::default()
         })
         .unwrap()
         {
             ResolvedExecInput::Ready(req) => {
-                assert_eq!(req.options.output_encoding, Some(StreamEncoding::Utf16Le));
+                assert_eq!(req.options.encoding, Some(StreamEncoding::Utf16Le));
                 assert_eq!(req.options.tail_bytes, Some(512));
             }
             ResolvedExecInput::StdinJson => panic!("expected Ready"),

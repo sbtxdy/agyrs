@@ -1,4 +1,4 @@
-//! Targeted regression tests for anchored ranges (B1), ignoreIndentation/reindent (B2),
+//! Targeted regression tests for anchored ranges (B1), ignore_indentation/reindent (B2),
 //! regex replacement expansion (B3), nullable JSON fields (U2), and regex miss hints (U3).
 
 use super::{TestDir, default_cfg};
@@ -24,7 +24,7 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
                 "path": "card.tsx",
                 "hunks": [{
                     "target": "export function UserCard({ user }: Props) {",
-                    "endTarget": "}",
+                    "end_target": "}",
                     "replacement": "export function UserCard({ user }: Props) {\n  return user.name;\n}"
                 }]
             }]
@@ -53,7 +53,7 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
                 "path": "nested.ts",
                 "hunks": [{
                     "target": "    if (cond) {",
-                    "endTarget": "    }",
+                    "end_target": "    }",
                     "replacement": "    if (cond) {\n        runFast();\n    }"
                 }]
             }]
@@ -68,7 +68,7 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
         "function demo(cond: boolean) {\n    if (cond) {\n        runFast();\n    }\n    after();\n}\n"
     );
 
-    // 3. Single-line endTarget must never match the same line as start target (including locked mode).
+    // 3. Single-line end_target must never match the same line as start target (including locked mode).
     let same_line_file = dir.path().join("single.ts");
     let orig_single = "// MARK\n";
     fs::write(&same_line_file, orig_single).expect("write single");
@@ -79,7 +79,7 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
                 "path": "single.ts",
                 "hunks": [{
                     "target": "// MARK",
-                    "endTarget": "// MARK",
+                    "end_target": "// MARK",
                     "replacement": "// REPLACED"
                 }]
             }]
@@ -88,9 +88,9 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
         default_cfg(),
     )
     .await;
-    assert!(same_out.is_error, "same-line endTarget must fail");
+    assert!(same_out.is_error, "same-line end_target must fail");
     assert!(
-        same_out.text.contains("endTarget not found after line 1"),
+        same_out.text.contains("end_target not found after line 1"),
         "unexpected same-line err: {}",
         same_out.text
     );
@@ -101,9 +101,9 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
                 "path": "single.ts",
                 "hunks": [{
                     "target": "// MARK",
-                    "endTarget": "// MARK",
-                    "startLine": 1,
-                    "endLine": 1,
+                    "end_target": "// MARK",
+                    "start_line": 1,
+                    "end_line": 1,
                     "replacement": "// REPLACED"
                 }]
             }]
@@ -112,7 +112,7 @@ async fn end_target_respects_indentation_and_ignores_same_line_or_inline_braces(
         default_cfg(),
     )
     .await;
-    assert!(locked_same.is_error, "locked same-line endTarget must fail");
+    assert!(locked_same.is_error, "locked same-line end_target must fail");
     assert_eq!(
         fs::read_to_string(&same_line_file).expect("read single"),
         orig_single
@@ -126,14 +126,14 @@ async fn end_target_rejects_ambiguous_matches_until_disambiguated_by_end_line() 
     let orig = "function first() {\n  return 1;\n}\nfunction second() {\n  return 2;\n}\n";
     fs::write(&file, orig).expect("write funcs");
 
-    // Without endLine, two top-level `}` lines (3 and 6) must trigger an ambiguity error.
+    // Without end_line, two top-level `}` lines (3 and 6) must trigger an ambiguity error.
     let ambig = run_apply_edits(
         json!({
             "edits": [{
                 "path": "funcs.ts",
                 "hunks": [{
                     "target": "function first() {",
-                    "endTarget": "}",
+                    "end_target": "}",
                     "replacement": "function first() {\n  return 10;\n}"
                 }]
             }]
@@ -142,25 +142,25 @@ async fn end_target_rejects_ambiguous_matches_until_disambiguated_by_end_line() 
         default_cfg(),
     )
     .await;
-    assert!(ambig.is_error, "ambiguous endTarget must error");
+    assert!(ambig.is_error, "ambiguous end_target must error");
     assert!(
-        ambig.text.contains("endTarget matched 2 times")
+        ambig.text.contains("end_target matched 2 times")
             && ambig.text.contains("3, 6")
-            && ambig.text.contains("endLine"),
-        "expected ambiguity diagnostic with candidate lines and endLine hint, got: {}",
+            && ambig.text.contains("end_line"),
+        "expected ambiguity diagnostic with candidate lines and end_line hint, got: {}",
         ambig.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
 
-    // Narrowing with endLine: 3 resolves ambiguity cleanly.
+    // Narrowing with end_line: 3 resolves ambiguity cleanly.
     let disambig = run_apply_edits(
         json!({
             "edits": [{
                 "path": "funcs.ts",
                 "hunks": [{
                     "target": "function first() {",
-                    "endTarget": "}",
-                    "endLine": 3,
+                    "end_target": "}",
+                    "end_line": 3,
                     "replacement": "function first() {\n  return 10;\n}"
                 }]
             }]
@@ -190,19 +190,19 @@ async fn ignore_indentation_single_line_reindents_multiline_expansion_and_insert
                     {
                         "target": "let a = 1;",
                         "replacement": "let a = 10;\nlet a2 = 11;",
-                        "ignoreIndentation": true
+                        "ignore_indentation": true
                     },
                     {
                         "target": "let b = 2;",
                         "replacement": "let pre = 0;",
                         "insert": "before",
-                        "ignoreIndentation": true
+                        "ignore_indentation": true
                     },
                     {
                         "target": "let b = 2;",
                         "replacement": "let post = 3;\nlet post2 = 4;",
                         "insert": "after",
-                        "ignoreIndentation": true
+                        "ignore_indentation": true
                     }
                 ]
             }]
@@ -218,7 +218,7 @@ async fn ignore_indentation_single_line_reindents_multiline_expansion_and_insert
         "fn demo() {\n    let a = 10;\n    let a2 = 11;\n    let pre = 0;\n    let b = 2;\n    let post = 3;\n    let post2 = 4;\n}\n"
     );
 
-    // Inline partial substring still works when whole-line ignoreIndentation does not match.
+    // Inline partial substring still works when whole-line ignore_indentation does not match.
     let inline = run_apply_edits(
         json!({
             "edits": [{
@@ -226,7 +226,7 @@ async fn ignore_indentation_single_line_reindents_multiline_expansion_and_insert
                 "hunks": [{
                     "target": "a = 10",
                     "replacement": "a = 100",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -261,7 +261,7 @@ async fn ignore_indentation_reindents_blocks_spanning_shallower_lines_accurately
                 "hunks": [{
                     "target": "    step_b()\nelse:\n    step_c()",
                     "replacement": "    step_b_new()\n    step_b2()\nelse:\n    step_c_new()",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -290,7 +290,7 @@ async fn ignore_indentation_reindents_blocks_spanning_shallower_lines_accurately
                 "hunks": [{
                     "target": "    let y = 2;\n}",
                     "replacement": "    let y = 20;\n    let z = 30;\n}",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -312,7 +312,7 @@ async fn ignore_indentation_reindents_blocks_spanning_shallower_lines_accurately
                 "hunks": [{
                     "target": "    let x = 1;\n    let y = 20;",
                     "replacement": "    let x = 1;\n} else {\n    let y = 20;",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -378,16 +378,16 @@ async fn null_hunks_with_other_ops_and_null_rename_to_are_treated_as_omitted() {
     fs::write(dir.path().join("old.txt"), "move me\n").expect("write old");
     fs::write(dir.path().join("edit.txt"), "hello world\n").expect("write edit");
 
-    // 1. Valid entries with `hunks: null` alongside create/delete/renameTo and `renameTo: null`.
+    // 1. Valid entries with `hunks: null` alongside create/delete/rename_to and `rename_to: null`.
     let ok = run_apply_edits(
         json!({
             "edits": [
-                { "path": "created.txt", "create": "fresh\n", "hunks": null, "renameTo": null },
-                { "path": "drop.txt", "delete": true, "hunks": null, "renameTo": null },
-                { "path": "old.txt", "renameTo": "moved.txt", "hunks": null },
+                { "path": "created.txt", "create": "fresh\n", "hunks": null, "rename_to": null },
+                { "path": "drop.txt", "delete": true, "hunks": null, "rename_to": null },
+                { "path": "old.txt", "rename_to": "moved.txt", "hunks": null },
                 {
                     "path": "edit.txt",
-                    "renameTo": null,
+                    "rename_to": null,
                     "hunks": [{ "target": "world", "replacement": "rust" }]
                 }
             ]
@@ -462,7 +462,7 @@ async fn regex_not_found_suggests_multiline_flag_and_shows_nearby_lines() {
     // 1. Default multi_line = false still matches `^` at start of file.
     let start_ok = run_apply_edits(
         json!({
-            "dryRun": true,
+            "dry_run": true,
             "edits": [{
                 "path": "module.rs",
                 "hunks": [{
@@ -497,7 +497,7 @@ async fn regex_not_found_suggests_multiline_flag_and_shows_nearby_lines() {
     assert!(caret_miss.is_error);
     assert!(
         caret_miss.text.contains(
-            "Hint: pattern uses ^/$ without multiline mode; add regexFlags: \"m\" (would match near line 3)"
+            "Hint: pattern uses ^/$ without multiline mode; add regex_flags: \"m\" (would match near line 3)"
         ),
         "expected multiline hint, got: {}",
         caret_miss.text
@@ -527,14 +527,14 @@ async fn regex_not_found_suggests_multiline_flag_and_shows_nearby_lines() {
     assert!(dollar_miss.is_error);
     assert!(
         dollar_miss.text.contains(
-            "Hint: pattern uses ^/$ without multiline mode; add regexFlags: \"m\" (would match near line 4)"
+            "Hint: pattern uses ^/$ without multiline mode; add regex_flags: \"m\" (would match near line 4)"
         ),
         "expected $ multiline hint, got: {}",
         dollar_miss.text
     );
     assert!(dollar_miss.text.contains("Nearby lines"));
 
-    // 4. Non-anchor regex miss without startLine/endLine locates closest line by literal token.
+    // 4. Non-anchor regex miss without start_line/end_line locates closest line by literal token.
     let calc_file = dir.path().join("calc.rs");
     fs::write(
         &calc_file,
@@ -566,7 +566,7 @@ async fn regex_not_found_suggests_multiline_flag_and_shows_nearby_lines() {
         tok_miss.text
     );
 
-    // 5. Non-anchor regex miss with startLine/endLine shows Nearby lines for the requested range.
+    // 5. Non-anchor regex miss with start_line/end_line shows Nearby lines for the requested range.
     let range_miss = run_apply_edits(
         json!({
             "edits": [{
@@ -575,8 +575,8 @@ async fn regex_not_found_suggests_multiline_flag_and_shows_nearby_lines() {
                     "target": "never_matches_anything_999",
                     "replacement": "x",
                     "regex": true,
-                    "startLine": 2,
-                    "endLine": 4
+                    "start_line": 2,
+                    "end_line": 4
                 }]
             }]
         }),
@@ -596,7 +596,7 @@ async fn regex_not_found_suggests_multiline_flag_and_shows_nearby_lines() {
 async fn end_target_mismatch_emits_indentation_and_nearby_line_diagnostics() {
     let dir = TestDir::new("end-target-diagnostics");
 
-    // 1. Indentation mismatch on short `endTarget` (e.g. `}` vs `    }`) surfaces whitespace hint + nearby lines.
+    // 1. Indentation mismatch on short `end_target` (e.g. `}` vs `    }`) surfaces whitespace hint + nearby lines.
     let indent_file = dir.path().join("indent.ts");
     fs::write(
         &indent_file,
@@ -610,7 +610,7 @@ async fn end_target_mismatch_emits_indentation_and_nearby_line_diagnostics() {
                 "path": "indent.ts",
                 "hunks": [{
                     "target": "    if (cond) {",
-                    "endTarget": "}",
+                    "end_target": "}",
                     "replacement": "    if (cond) {\n        runB();\n    }"
                 }]
             }]
@@ -623,16 +623,16 @@ async fn end_target_mismatch_emits_indentation_and_nearby_line_diagnostics() {
     assert!(
         indent_miss
             .text
-            .contains("endTarget not found after line 2")
+            .contains("end_target not found after line 2")
             && indent_miss.text.contains("Whitespace mismatch at L4")
-            && indent_miss.text.contains("ignoreIndentation: true")
+            && indent_miss.text.contains("ignore_indentation: true")
             && indent_miss.text.contains("Nearby lines")
             && indent_miss.text.contains("4:     }"),
-        "expected indentation mismatch + nearby lines for endTarget miss, got: {}",
+        "expected indentation mismatch + nearby lines for end_target miss, got: {}",
         indent_miss.text
     );
 
-    // 2. Content mismatch on `endTarget` surfaces nearby lines and inline diff around the block tail.
+    // 2. Content mismatch on `end_target` surfaces nearby lines and inline diff around the block tail.
     let body_file = dir.path().join("body.rs");
     fs::write(
         &body_file,
@@ -646,7 +646,7 @@ async fn end_target_mismatch_emits_indentation_and_nearby_line_diagnostics() {
                 "path": "body.rs",
                 "hunks": [{
                     "target": "fn compute() {",
-                    "endTarget": "    wrong_step();",
+                    "end_target": "    wrong_step();",
                     "replacement": "fn compute() {\n    done();\n}"
                 }]
             }]
@@ -657,10 +657,10 @@ async fn end_target_mismatch_emits_indentation_and_nearby_line_diagnostics() {
     .await;
     assert!(body_miss.is_error);
     assert!(
-        body_miss.text.contains("endTarget not found after line 1")
+        body_miss.text.contains("end_target not found after line 1")
             && body_miss.text.contains("Nearby lines")
             && body_miss.text.contains("4:     finish_step();"),
-        "expected nearby lines for endTarget content miss, got: {}",
+        "expected nearby lines for end_target content miss, got: {}",
         body_miss.text
     );
 }

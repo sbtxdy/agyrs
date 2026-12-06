@@ -1,4 +1,4 @@
-//! Indentation detection and replacement re-indentation for `ignoreIndentation: true`.
+//! Indentation detection and replacement re-indentation for `ignore_indentation: true`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileIndentStyle {

@@ -16,7 +16,7 @@ async fn stale_edits_require_exact_unique_anchors_and_return_latest_context() {
     fs::write(&path, "header\r\nold\r\n").expect("write");
     let out = apply(
         &dir,
-        json!({"path":"a.txt","target":"old","replacement":"new","expectedRev":"000000000000"}),
+        json!({"path":"a.txt","target":"old","replacement":"new","expected_rev":"000000000000"}),
     )
     .await;
     assert!(
@@ -37,7 +37,7 @@ async fn stale_edits_require_exact_unique_anchors_and_return_latest_context() {
         .expect("end");
     let miss = apply(
         &dir,
-        json!({"path":"a.txt","target":"gone","replacement":"else","expectedRev":"111111111111"}),
+        json!({"path":"a.txt","target":"gone","replacement":"else","expected_rev":"111111111111"}),
     )
     .await;
     assert!(
@@ -52,7 +52,7 @@ async fn stale_edits_require_exact_unique_anchors_and_return_latest_context() {
         json!({"target":"^new","regex":true}),
         json!({"target":"new   \n"}),
     ] {
-        let mut entry = json!({"path":"a.txt","expectedRev":"000000000000","replacement":"bad"});
+        let mut entry = json!({"path":"a.txt","expected_rev":"000000000000","replacement":"bad"});
         entry
             .as_object_mut()
             .expect("map")
@@ -66,7 +66,7 @@ async fn stale_line_hints_never_identify_a_repeated_target() {
     let dir = TestDir::new("stale-bounds");
     let path = dir.path().join("a.txt");
     fs::write(&path, "old\nold\n").expect("write");
-    let edit = json!({"path":"a.txt","startLine":1,"endLine":1,"target":"old","replacement":"changed","expectedRev":"000000000000"});
+    let edit = json!({"path":"a.txt","start_line":1,"end_line":1,"target":"old","replacement":"changed","expected_rev":"000000000000"});
     assert!(apply(&dir, edit.clone()).await.is_error);
     assert_eq!(fs::read_to_string(&path).expect("read"), "old\nold\n");
     fs::write(&path, "inserted\nold\n").expect("write");
@@ -154,14 +154,14 @@ async fn stale_whole_file_operations_fail_closed_and_bom_revision_round_trips() 
     let path = dir.path().join("a.txt");
     fs::write(&path, b"\xef\xbb\xbfhi\r\n").expect("write");
     for entry in [
-        json!({"path":"a.txt","renameTo":"b.txt","expectedRev":"000000000000"}),
-        json!({"path":"a.txt","delete":true,"expectedRev":"000000000000"}),
-        json!({"path":"a.txt","create":"oops","overwrite":true,"expectedRev":"000000000000"}),
+        json!({"path":"a.txt","rename_to":"b.txt","expected_rev":"000000000000"}),
+        json!({"path":"a.txt","delete":true,"expected_rev":"000000000000"}),
+        json!({"path":"a.txt","create":"oops","overwrite":true,"expected_rev":"000000000000"}),
     ] {
         assert!(apply(&dir, entry).await.is_error);
         assert_eq!(fs::read(&path).expect("read"), b"\xef\xbb\xbfhi\r\n");
     }
-    let out = apply(&dir,json!({"path":"a.txt","target":"hi","replacement":"hey","expectedRev":agyrs_core::rev::content_rev("hi\n")})).await;
+    let out = apply(&dir,json!({"path":"a.txt","target":"hi","replacement":"hey","expected_rev":agyrs_core::rev::content_rev("hi\n")})).await;
     assert!(
         !out.is_error
             && !out.text.contains("rebased:")
@@ -180,18 +180,18 @@ async fn stale_replace_all_requires_fresh_revision_even_for_one_hit() {
     let path = dir.path().join("a.txt");
     for original in ["old", "old old"] {
         fs::write(&path, original).expect("write");
-        let mut entry = json!({"path":"a.txt","target":"old","replacement":"new","replaceAll":true,"expectedRev":"000000000000"});
+        let mut entry = json!({"path":"a.txt","target":"old","replacement":"new","replace_all":true,"expected_rev":"000000000000"});
         let latest = agyrs_core::rev::content_rev(original);
         let failure = apply(&dir, entry.clone()).await;
         assert!(
             failure.is_error
-                && failure.text.contains("replaceAll")
+                && failure.text.contains("replace_all")
                 && failure.text.contains(&latest),
             "{}",
             failure.text
         );
         assert_eq!(fs::read_to_string(&path).expect("read"), original);
-        entry["expectedRev"] = json!(latest);
+        entry["expected_rev"] = json!(latest);
         assert!(!apply(&dir, entry).await.is_error);
         assert_eq!(
             fs::read_to_string(&path).expect("read"),
@@ -338,7 +338,7 @@ async fn stale_expected_rev_rebase_failure_preserves_whitespace_and_inline_diff_
         &dir,
         json!({
             "path": "app.rs",
-            "expectedRev": old_rev,
+            "expected_rev": old_rev,
             "target": "    let count = 2;",
             "replacement": "    let count = 3;"
         }),
@@ -358,7 +358,7 @@ async fn stale_expected_rev_rebase_failure_preserves_whitespace_and_inline_diff_
         &dir,
         json!({
             "path": "app.rs",
-            "expectedRev": old_rev,
+            "expected_rev": old_rev,
             "target": "\tlet count = 1;",
             "replacement": "\tlet count = 9;"
         }),
@@ -385,19 +385,19 @@ async fn whole_file_expected_rev_mismatch_strips_cr_on_crlf_files() {
         json!({
             "path": "win.txt",
             "delete": true,
-            "expectedRev": "000000000000"
+            "expected_rev": "000000000000"
         }),
     )
     .await;
     assert!(out.is_error);
     assert!(
-        out.text.contains("'expectedRev' mismatch") && out.text.contains("Current lines"),
+        out.text.contains("'expected_rev' mismatch") && out.text.contains("Current lines"),
         "unexpected whole-file rev error: {}",
         out.text
     );
     assert!(
         !out.text.contains('\r'),
-        "whole-file expectedRev mismatch excerpt must not leak bare CR: {:?}",
+        "whole-file expected_rev mismatch excerpt must not leak bare CR: {:?}",
         out.text
     );
 }
@@ -486,4 +486,76 @@ async fn patch_tolerates_blank_lines_outside_hunk_bodies_and_keeps_strict_guards
         fs::read_to_string(&path).expect("a.txt unchanged after failures"),
         "ALPHA\nkeep1\nkeep2\nBETA\n"
     );
+}
+
+#[tokio::test]
+async fn strict_rev_rejects_stale_unique_edit_while_default_rebases() {
+    let dir = TestDir::new("strict-rev");
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "header\nold\n").expect("seed");
+    let stale_rev = "000000000000";
+
+    // strict_rev: true refuses auto-rebase even when the hunk target is unique.
+    let strict_err = run_apply_edits(
+        json!({
+            "strict_rev": true,
+            "edits": [{
+                "path": "a.txt",
+                "expected_rev": stale_rev,
+                "target": "old",
+                "replacement": "new"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        strict_err.is_error
+            && strict_err.text.contains("[effects: none]")
+            && strict_err.text.contains("strict_rev: true")
+            && strict_err.text.contains(&content_rev("header\nold\n")),
+        "expected strict_rev mismatch: {}",
+        strict_err.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), "header\nold\n");
+
+    // Default (strict_rev omitted / false) rebases unique anchor onto current content.
+    let rebased = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "a.txt",
+                "expected_rev": stale_rev,
+                "target": "old",
+                "replacement": "new"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !rebased.is_error && rebased.text.contains("[rebased: 000000000000 -> "),
+        "default should rebase: {}",
+        rebased.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("rebased"), "header\nnew\n");
+
+    // strict_rev: true with the fresh rev succeeds.
+    let fresh_ok = run_apply_edits(
+        json!({
+            "strict_rev": true,
+            "edits": [{
+                "path": "a.txt",
+                "expected_rev": content_rev("header\nnew\n"),
+                "target": "new",
+                "replacement": "final"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!fresh_ok.is_error, "fresh strict_rev should pass: {}", fresh_ok.text);
+    assert_eq!(fs::read_to_string(&path).expect("final"), "header\nfinal\n");
 }

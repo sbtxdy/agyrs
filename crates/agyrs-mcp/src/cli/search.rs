@@ -246,35 +246,35 @@ fn search_query_to_ipc_value(query: &SearchQuery, max_line_chars_explicit: bool)
         ("type".to_string(), json!(query.query_type.as_str())),
         ("pattern".to_string(), json!(query.pattern)),
         ("kind".to_string(), json!(kind_str)),
-        ("outputMode".to_string(), json!(mode_str)),
-        ("sortBy".to_string(), json!(sort_str)),
-        ("contextLines".to_string(), json!(query.context_lines)),
+        ("output_mode".to_string(), json!(mode_str)),
+        ("sort_by".to_string(), json!(sort_str)),
+        ("context_lines".to_string(), json!(query.context_lines)),
     ]);
     let default_case = query.query_type != SearchQueryType::Glob;
     if query.case_sensitive_explicit || query.case_sensitive != default_case {
-        q_obj.insert("caseSensitive".to_string(), json!(query.case_sensitive));
+        q_obj.insert("case_sensitive".to_string(), json!(query.case_sensitive));
     }
     if query.has_explicit_max_results() {
-        q_obj.insert("maxResults".to_string(), json!(query.max_results));
+        q_obj.insert("max_results".to_string(), json!(query.max_results));
     }
     if max_line_chars_explicit {
-        q_obj.insert("maxLineChars".to_string(), json!(query.max_line_chars));
+        q_obj.insert("max_line_chars".to_string(), json!(query.max_line_chars));
     }
     insert_opt(&mut q_obj, "path", query.path.as_deref());
     insert_opt(&mut q_obj, "glob", query.glob.as_deref());
-    insert_opt(&mut q_obj, "maxDepth", query.max_depth);
-    insert_opt(&mut q_obj, "fileType", query.file_type.as_deref());
+    insert_opt(&mut q_obj, "max_depth", query.max_depth);
+    insert_opt(&mut q_obj, "file_type", query.file_type.as_deref());
     insert_opt(&mut q_obj, "encoding", query.encoding_label.as_deref());
     insert_if_true(&mut q_obj, "multiline", query.multiline);
-    insert_if_true(&mut q_obj, "includeIgnored", query.include_ignored);
-    insert_if_true(&mut q_obj, "withStats", query.with_stats);
-    insert_if_true(&mut q_obj, "wordBoundary", query.word_boundary);
+    insert_if_true(&mut q_obj, "include_ignored", query.include_ignored);
+    insert_if_true(&mut q_obj, "with_stats", query.with_stats);
+    insert_if_true(&mut q_obj, "word_boundary", query.word_boundary);
     insert_if_true(&mut q_obj, "enclosing", query.enclosing);
     if query.enclosing || query.enclosing_role != EnclosingRole::All {
-        q_obj.insert("enclosingRole".to_string(), json!(role_str));
+        q_obj.insert("enclosing_role".to_string(), json!(role_str));
     }
-    insert_if_true(&mut q_obj, "excludeComments", query.exclude_comments);
-    insert_if_true(&mut q_obj, "excludeStrings", query.exclude_strings);
+    insert_if_true(&mut q_obj, "exclude_comments", query.exclude_comments);
+    insert_if_true(&mut q_obj, "exclude_strings", query.exclude_strings);
     Value::Object(q_obj)
 }
 
@@ -336,7 +336,7 @@ pub(crate) async fn run_search_cli(
             )
             .await?;
         common.raise_default_max_bytes_for_json_max_chars(&payload);
-        insert_opt(&mut payload, "maxChars", common.max_chars);
+        insert_opt(&mut payload, "max_chars", common.max_chars);
         let config = common.runtime_config();
         let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
         if let Some(out) = try_forward_cli_ipc(
@@ -383,17 +383,17 @@ pub(crate) async fn run_search_cli(
         None => OutputMode::Content,
         Some(raw) => parse_enum_flag(
             raw,
-            "outputMode",
+            "output_mode",
             "content, files_with_matches, count, summary",
         )?,
     };
     let parsed_sort: SortBy = match sort_by.as_deref() {
         None => SortBy::Path,
-        Some(raw) => parse_enum_flag(raw, "sortBy", "path, mtime")?,
+        Some(raw) => parse_enum_flag(raw, "sort_by", "path, mtime")?,
     };
     let parsed_role: EnclosingRole = match enclosing_role.as_deref() {
         None => EnclosingRole::All,
-        Some(raw) => parse_enum_flag(raw, "enclosingRole", "all, def, ref")?,
+        Some(raw) => parse_enum_flag(raw, "enclosing_role", "all, def, ref")?,
     };
     let (parsed_enc, enc_label) = match encoding.as_deref() {
         None => (RequestedEncoding::Auto, None),
@@ -447,7 +447,7 @@ pub(crate) async fn run_search_cli(
                 max_line_chars_explicit,
             )]),
         )]);
-        insert_opt(&mut ipc_args, "maxChars", common.max_chars);
+        insert_opt(&mut ipc_args, "max_chars", common.max_chars);
         if let Some(out) = try_forward_cli_ipc(
             "batch_search",
             &mut ipc_args,

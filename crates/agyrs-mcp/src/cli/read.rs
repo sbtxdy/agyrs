@@ -32,7 +32,7 @@ fn parse_symbol_locator(raw: &str, path: &str, raw_symbol: &str) -> Result<Value
             return Ok(json!({
                 "path": path,
                 "symbol": sym,
-                "contextLines": context_lines,
+                "context_lines": context_lines,
             }));
         }
         if sym == "::" {
@@ -58,10 +58,10 @@ fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
             && let Ok(start) = start.parse::<usize>()
         {
             if end.is_empty() {
-                return Ok(json!({"path":path, "startLine":start}));
+                return Ok(json!({"path":path, "start_line":start}));
             }
             if let Ok(end) = end.parse::<usize>() {
-                return Ok(json!({"path":path, "startLine":start, "endLine":end}));
+                return Ok(json!({"path":path, "start_line":start, "end_line":end}));
             }
         }
         if let Some((line, radius)) = range.split_once('~')
@@ -115,7 +115,7 @@ fn apply_default_symbol_context(
             && obj.contains_key("symbol")
         {
             applied_any = true;
-            obj.entry("contextLines").or_insert_with(|| json!(ctx));
+            obj.entry("context_lines").or_insert_with(|| json!(ctx));
         }
     }
     if !applied_any {
@@ -174,7 +174,7 @@ pub(super) async fn run_read_cli(
         }
         if context_lines.is_some() {
             return Err(CliOutcome::usage_err(
-                "Error: --context (-C) cannot be combined with JSON input; set contextLines on each symbol slice.",
+                "Error: --context (-C) cannot be combined with JSON input; set context_lines on each symbol slice.",
             ));
         }
         common
@@ -196,7 +196,7 @@ pub(super) async fn run_read_cli(
         (Map::from_iter([("slices".into(), json!(slices))]), None)
     };
     common.raise_default_max_bytes_for_json_max_chars(&payload);
-    insert_opt(&mut payload, "maxChars", common.max_chars);
+    insert_opt(&mut payload, "max_chars", common.max_chars);
     insert_opt(&mut payload, "encoding", encoding);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
@@ -218,7 +218,7 @@ mod tests {
     fn locators_preserve_drive_and_qualified_member_names() {
         assert_eq!(
             parse_locator(r"C:\foo.rs:3-5").expect("range"),
-            json!({"path":r"C:\foo.rs","startLine":3,"endLine":5})
+            json!({"path":r"C:\foo.rs","start_line":3,"end_line":5})
         );
         assert_eq!(
             parse_locator("a.rs::Point::new").expect("symbol")["symbol"],
@@ -238,11 +238,11 @@ mod tests {
         }
         assert_eq!(
             parse_locator("a:3-5").expect("one-letter filename"),
-            json!({"path":"a","startLine":3,"endLine":5})
+            json!({"path":"a","start_line":3,"end_line":5})
         );
         assert_eq!(
             parse_locator("a.rs:12-").expect("resume"),
-            json!({"path":"a.rs","startLine":12})
+            json!({"path":"a.rs","start_line":12})
         );
         assert!(parse_locator("a.rs:bad~").is_err());
     }
@@ -306,7 +306,7 @@ mod tests {
     fn locators_parse_symbol_context_top_level_and_destructors() {
         assert_eq!(
             parse_locator("a.rs::foo~5").expect("symbol with context"),
-            json!({"path": "a.rs", "symbol": "foo", "contextLines": 5})
+            json!({"path": "a.rs", "symbol": "foo", "context_lines": 5})
         );
         assert_eq!(
             parse_locator("a.rs::::foo").expect("top-level symbol"),
@@ -314,15 +314,15 @@ mod tests {
         );
         assert_eq!(
             parse_locator("a.rs::::foo~5").expect("top-level symbol with context"),
-            json!({"path": "a.rs", "symbol": "::foo", "contextLines": 5})
+            json!({"path": "a.rs", "symbol": "::foo", "context_lines": 5})
         );
         assert_eq!(
             parse_locator("a.rs::Point::new~0").expect("qualified symbol with zero context"),
-            json!({"path": "a.rs", "symbol": "Point::new", "contextLines": 0})
+            json!({"path": "a.rs", "symbol": "Point::new", "context_lines": 0})
         );
         assert_eq!(
             parse_locator(r"C:\src\a.rs::::foo~3").expect("windows abs top-level with context"),
-            json!({"path": r"C:\src\a.rs", "symbol": "::foo", "contextLines": 3})
+            json!({"path": r"C:\src\a.rs", "symbol": "::foo", "context_lines": 3})
         );
         assert_eq!(
             parse_locator("a.cpp::Foo::~Foo").expect("cpp destructor preserved"),
@@ -330,7 +330,7 @@ mod tests {
         );
         assert_eq!(
             parse_locator("a.cpp::Foo::~Foo~4").expect("cpp destructor with context"),
-            json!({"path": "a.cpp", "symbol": "Foo::~Foo", "contextLines": 4})
+            json!({"path": "a.cpp", "symbol": "Foo::~Foo", "context_lines": 4})
         );
         assert_eq!(
             parse_locator("a.cpp::~Foo").expect("bare destructor preserved"),
@@ -361,19 +361,19 @@ mod tests {
         apply_default_symbol_context(&mut mixed, Some(4)).expect("apply default context");
         assert_eq!(
             mixed[0],
-            json!({"path": "a.rs", "symbol": "foo", "contextLines": 4})
+            json!({"path": "a.rs", "symbol": "foo", "context_lines": 4})
         );
         assert_eq!(
             mixed[1],
-            json!({"path": "a.rs", "symbol": "::top", "contextLines": 4})
+            json!({"path": "a.rs", "symbol": "::top", "context_lines": 4})
         );
         assert_eq!(
             mixed[2],
-            json!({"path": "a.rs", "symbol": "bar", "contextLines": 1})
+            json!({"path": "a.rs", "symbol": "bar", "context_lines": 1})
         );
         assert_eq!(
             mixed[3],
-            json!({"path": "a.rs", "startLine": 10, "endLine": 20})
+            json!({"path": "a.rs", "start_line": 10, "end_line": 20})
         );
 
         let mut non_symbol = vec![parse_locator("a.rs:10-20").expect("range")];

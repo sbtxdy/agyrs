@@ -44,14 +44,14 @@ pub struct ReadHintArgs {
     pub strip_ansi: bool,
     /// Optional `filter_regex` pattern preserved when paging/fitting filtered reads.
     pub filter_regex: Option<String>,
-    /// Optional `case_insensitive` flag preserved alongside `filter_regex`.
-    pub case_insensitive: Option<bool>,
+    /// Optional `case_sensitive` flag preserved alongside `filter_regex`.
+    pub case_sensitive: Option<bool>,
     /// Optional `context_lines` count preserved alongside `filter_regex`.
     pub context_lines: Option<usize>,
     /// Optional `max_matches` cap preserved alongside `filter_regex`.
     pub max_matches: Option<usize>,
-    /// Optional `output_encoding` override preserved when paging re-decoded logs.
-    pub output_encoding: Option<StreamEncoding>,
+    /// Optional `encoding` override preserved when paging re-decoded logs.
+    pub encoding: Option<StreamEncoding>,
 }
 
 impl ReadHintArgs {
@@ -74,16 +74,16 @@ impl ReadHintArgs {
             page_bytes,
             strip_ansi,
             filter_regex: None,
-            case_insensitive: None,
+            case_sensitive: None,
             context_lines: None,
             max_matches: None,
-            output_encoding: None,
+            encoding: None,
         }
     }
 
-    /// Attach an explicit `output_encoding` override so follow-up `log_read` hints preserve it.
-    pub(crate) fn with_output_encoding(mut self, encoding: Option<StreamEncoding>) -> Self {
-        self.output_encoding = encoding;
+    /// Attach an explicit `encoding` override so follow-up `log_read` hints preserve it.
+    pub(crate) fn with_encoding(mut self, encoding: Option<StreamEncoding>) -> Self {
+        self.encoding = encoding;
         self
     }
 
@@ -91,13 +91,13 @@ impl ReadHintArgs {
     pub(crate) fn with_filter(
         mut self,
         filter_regex: Option<&str>,
-        case_insensitive: Option<bool>,
+        case_sensitive: Option<bool>,
         context_lines: Option<usize>,
         max_matches: Option<usize>,
     ) -> Self {
         if let Some(pat) = filter_regex {
             self.filter_regex = Some(pat.to_string());
-            self.case_insensitive = case_insensitive;
+            self.case_sensitive = case_sensitive;
             self.context_lines = context_lines;
             self.max_matches = max_matches;
         }
@@ -258,8 +258,8 @@ pub fn build_read_hint(args: &ReadHintArgs) -> String {
     );
     if let Some(ref pat) = args.filter_regex {
         options.insert("filter_regex".to_string(), json!(pat));
-        if let Some(ci) = args.case_insensitive {
-            options.insert("case_insensitive".to_string(), json!(ci));
+        if let Some(cs) = args.case_sensitive {
+            options.insert("case_sensitive".to_string(), json!(cs));
         }
         if let Some(ctx) = args.context_lines {
             options.insert("context_lines".to_string(), json!(ctx));
@@ -271,8 +271,8 @@ pub fn build_read_hint(args: &ReadHintArgs) -> String {
     if !args.strip_ansi {
         options.insert("strip_ansi".to_string(), json!(false));
     }
-    if let Some(enc) = args.output_encoding {
-        options.insert("output_encoding".to_string(), json!(enc.as_str()));
+    if let Some(enc) = args.encoding {
+        options.insert("encoding".to_string(), json!(enc.as_str()));
     }
     root.insert("options".to_string(), Value::Object(options));
 
@@ -417,10 +417,10 @@ mod tests {
             page_bytes: Some(1536),
             strip_ansi: false,
             filter_regex: None,
-            case_insensitive: None,
+            case_sensitive: None,
             context_lines: None,
             max_matches: None,
-            output_encoding: None,
+            encoding: None,
         });
         assert_eq!(
             hint,
@@ -438,10 +438,10 @@ mod tests {
             page_bytes: None,
             strip_ansi: true,
             filter_regex: None,
-            case_insensitive: None,
+            case_sensitive: None,
             context_lines: None,
             max_matches: None,
-            output_encoding: None,
+            encoding: None,
         });
         assert_eq!(
             both,
@@ -460,10 +460,10 @@ mod tests {
             page_bytes: Some(512),
             strip_ansi: true,
             filter_regex: None,
-            case_insensitive: None,
+            case_sensitive: None,
             context_lines: None,
             max_matches: None,
-            output_encoding: None,
+            encoding: None,
         });
         assert_eq!(
             handoff,
@@ -480,11 +480,11 @@ mod tests {
             Some(1024),
             true,
         )
-        .with_filter(Some("ERROR|FATAL"), Some(true), Some(2), Some(50));
+        .with_filter(Some("ERROR|FATAL"), Some(false), Some(2), Some(50));
         let hint = build_read_hint(&args);
         assert_eq!(
             hint,
-            r#"log_read {"job_id":"job-11","stream":"stdout","offset_bytes":256,"options":{"tail_bytes":1024,"filter_regex":"ERROR|FATAL","case_insensitive":true,"context_lines":2,"max_matches":50}}"#
+            r#"log_read {"job_id":"job-11","stream":"stdout","offset_bytes":256,"options":{"tail_bytes":1024,"filter_regex":"ERROR|FATAL","case_sensitive":false,"context_lines":2,"max_matches":50}}"#
         );
     }
 

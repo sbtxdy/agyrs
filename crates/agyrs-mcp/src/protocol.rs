@@ -162,22 +162,22 @@ pub(crate) fn extract_abs_targets_for_tool(
             for entry in &items {
                 let obj = entry.as_object()?;
                 out.push(normalize_abs_target(obj.get("path"))?);
-                if let Some(ren) = obj.get("renameTo")
+                if let Some(ren) = obj.get("rename_to")
                     && !ren.is_null()
                 {
                     out.push(normalize_abs_target(Some(ren))?);
                 }
             }
-            if args.get("dryRun") != Some(&Value::Bool(true))
+            if args.get("dry_run") != Some(&Value::Bool(true))
                 && let Some(verify) = args.get("verify")
             {
                 let cwd_val = match verify {
-                    Value::String(s) if !s.trim().is_empty() => args.get("verifyCwd"),
+                    Value::String(s) if !s.trim().is_empty() => args.get("verify_cwd"),
                     Value::String(_) | Value::Null => None,
                     Value::Object(obj) => obj
                         .get("cwd")
                         .filter(|v| !v.is_null())
-                        .or_else(|| args.get("verifyCwd")),
+                        .or_else(|| args.get("verify_cwd")),
                     _ => return None,
                 };
                 if let Some(v) = cwd_val.filter(|v| {
@@ -188,11 +188,7 @@ pub(crate) fn extract_abs_targets_for_tool(
             }
             Some(out)
         }
-        "quick_outline" => extract_abs_targets_from_raw(
-            args.get("paths")
-                .or_else(|| args.get("outlines"))
-                .or_else(|| args.get("files")),
-        ),
+        "quick_outline" => extract_abs_targets_from_raw(args.get("paths")),
         "diff_impact" | "dep_graph" | "checkpoint" => {
             extract_abs_targets_from_raw(args.get("paths"))
         }

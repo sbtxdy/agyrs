@@ -56,7 +56,7 @@ async fn indexed_hidden_default_ignored_and_gitignored_subdirs_fallback_cleanly(
     let warmup = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "FALLBACK_NEEDLE", "outputMode": "files_with_matches" }
+                { "type": "text", "pattern": "FALLBACK_NEEDLE", "output_mode": "files_with_matches" }
             ]
         }),
         &ws.root,
@@ -270,13 +270,13 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
         let batch = run_batch_search(
             json!({
                 "queries": [
-                    { "type": "text", "pattern": "LOCK_NEEDLE", "outputMode": "files_with_matches" },
-                    { "type": "regex", "pattern": "LOCK_NEEDLE", "outputMode": "files_with_matches" },
-                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "*.json", "outputMode": "files_with_matches" },
-                    { "type": "text", "pattern": "LOCK_NEEDLE", "includeIgnored": true, "outputMode": "files_with_matches" },
-                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "*.lock", "outputMode": "files_with_matches" },
-                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "Cargo.lock", "outputMode": "files_with_matches" },
-                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "pnpm-lock.yaml", "outputMode": "files_with_matches" },
+                    { "type": "text", "pattern": "LOCK_NEEDLE", "output_mode": "files_with_matches" },
+                    { "type": "regex", "pattern": "LOCK_NEEDLE", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "*.json", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "LOCK_NEEDLE", "include_ignored": true, "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "*.lock", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "Cargo.lock", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "LOCK_NEEDLE", "glob": "pnpm-lock.yaml", "output_mode": "files_with_matches" },
                     { "type": "text", "pattern": "LOCK_NEEDLE", "path": "Cargo.lock" },
                     { "type": "glob", "pattern": "**/*" },
                     { "type": "glob", "pattern": "Cargo.lock" }
@@ -311,7 +311,7 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
             secs[2]
         );
 
-        // `includeIgnored: true` includes all lockfiles.
+        // `include_ignored: true` includes all lockfiles.
         for expected in [
             "src/app.rs",
             "Cargo.lock",
@@ -320,7 +320,7 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
         ] {
             assert!(
                 secs[3].contains(expected),
-                "{mode} includeIgnored missed {expected}:\n{}",
+                "{mode} include_ignored missed {expected}:\n{}",
                 secs[3]
             );
         }
@@ -387,9 +387,9 @@ async fn glob_defaults_to_case_insensitive_and_respects_explicit_case_sensitive_
             json!({
                 "queries": [
                     { "type": "glob", "pattern": "*readme*" },
-                    { "type": "glob", "pattern": "*readme*", "caseSensitive": true },
+                    { "type": "glob", "pattern": "*readme*", "case_sensitive": true },
                     { "type": "glob", "pattern": "**/*.rs" },
-                    { "type": "glob", "pattern": "**/*.rs", "caseSensitive": true },
+                    { "type": "glob", "pattern": "**/*.rs", "case_sensitive": true },
                     { "type": "text", "pattern": "readme_only" },
                     { "type": "text", "pattern": "README_ONLY" }
                 ]
@@ -409,7 +409,7 @@ async fn glob_defaults_to_case_insensitive_and_respects_explicit_case_sensitive_
         );
         assert!(
             secs[1].contains("(no files matched)"),
-            "{mode} explicit caseSensitive:true must stay strict:\n{}",
+            "{mode} explicit case_sensitive:true must stay strict:\n{}",
             secs[1]
         );
         assert!(
@@ -419,7 +419,7 @@ async fn glob_defaults_to_case_insensitive_and_respects_explicit_case_sensitive_
         );
         assert!(
             secs[3].contains("(no files matched)"),
-            "{mode} explicit caseSensitive:true **/*.rs must not match .RS:\n{}",
+            "{mode} explicit case_sensitive:true **/*.rs must not match .RS:\n{}",
             secs[3]
         );
         assert!(
@@ -621,10 +621,10 @@ async fn single_file_exceeding_max_results_hot_and_cold_parity() {
     let payload = json!({
         "queries": [
             { "type": "text", "pattern": "M_NDL" },
-            { "type": "text", "pattern": "M_NDL", "maxResults": 50 },
-            { "type": "text", "pattern": "M_NDL", "maxResults": 120 },
+            { "type": "text", "pattern": "M_NDL", "max_results": 50 },
+            { "type": "text", "pattern": "M_NDL", "max_results": 120 },
             { "type": "text", "pattern": "M_NDL", "multiline": true },
-            { "type": "text", "pattern": "M_NDL", "excludeComments": true }
+            { "type": "text", "pattern": "M_NDL", "exclude_comments": true }
         ]
     });
 
@@ -645,28 +645,28 @@ async fn single_file_exceeding_max_results_hot_and_cold_parity() {
     assert!(
         cold_secs[0].contains("truncated at 40 matches; 2 files total (1 omitted)")
             && !cold_secs[0].contains("per-file cap"),
-        "q1 (maxResults=40):\n{}",
+        "q1 (max_results=40):\n{}",
         cold_secs[0]
     );
     assert!(
         cold_secs[1].contains("truncated at 50 matches; 2 files total (1 omitted)")
             && !cold_secs[1].contains("per-file cap"),
-        "q2 (maxResults=50):\n{}",
+        "q2 (max_results=50):\n{}",
         cold_secs[1]
     );
     assert!(
         cold_secs[2].contains("truncated at 101 matches")
             && cold_secs[2].contains("per-file cap (100) reached in: f_0000.rs"),
-        "q3 (maxResults=120):\n{}",
+        "q3 (max_results=120):\n{}",
         cold_secs[2]
     );
     assert!(
         cold_secs[4].contains("1+ files total"),
-        "q5 (excludeComments AST early truncation):\n{}",
+        "q5 (exclude_comments AST early truncation):\n{}",
         cold_secs[4]
     );
 
-    // >2,000 non-matching files after a single >maxResults file: cold shifts into bounded probe
+    // >2,000 non-matching files after a single >max_results file: cold shifts into bounded probe
     // mode just like hot (`1+ files total`).
     let probe_ws = TempWorkspace::new("single-file-probe-cap");
     let mut heavy_xy = String::new();
@@ -679,7 +679,7 @@ async fn single_file_exceeding_max_results_hot_and_cold_parity() {
     }
     let probe_payload = json!({
         "queries": [
-            { "type": "text", "pattern": "xy", "maxResults": 40 }
+            { "type": "text", "pattern": "xy", "max_results": 40 }
         ]
     });
     let probe_cold = run_batch_search(
@@ -725,7 +725,7 @@ async fn indexed_ast_filter_with_selective_glob_and_brace_lockfile_parity() {
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
     let payload = json!({
         "queries": [
-            { "type": "text", "pattern": "SEL_NEEDLE", "glob": "*.rs", "enclosingRole": "ref", "outputMode": "count" },
+            { "type": "text", "pattern": "SEL_NEEDLE", "glob": "*.rs", "enclosing_role": "ref", "output_mode": "count" },
             { "type": "text", "pattern": "BRACE_LOCK_NEEDLE", "glob": "*.{toml,lock}" },
             { "type": "text", "pattern": "BRACE_LOCK_NEEDLE", "glob": "{Cargo.lock,package-lock.json}" },
             { "type": "text", "pattern": "BRACE_LOCK_NEEDLE", "glob": "*.{toml,yaml}" }
@@ -787,8 +787,8 @@ async fn multiline_directory_search_enforces_per_file_cap_hot_and_cold_parity() 
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
     let dir_payload = json!({
         "queries": [
-            { "type": "text", "pattern": "M_CAP", "multiline": true, "maxResults": 120 },
-            { "type": "text", "pattern": "M_CAP", "multiline": true, "maxResults": 120, "excludeComments": true }
+            { "type": "text", "pattern": "M_CAP", "multiline": true, "max_results": 120 },
+            { "type": "text", "pattern": "M_CAP", "multiline": true, "max_results": 120, "exclude_comments": true }
         ]
     });
 
@@ -826,7 +826,7 @@ async fn multiline_directory_search_enforces_per_file_cap_hot_and_cold_parity() 
     let single = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "M_CAP", "path": "f_0000.rs", "multiline": true, "maxResults": 120 }
+                { "type": "text", "pattern": "M_CAP", "path": "f_0000.rs", "multiline": true, "max_results": 120 }
             ]
         }),
         &ws.root,
@@ -892,8 +892,8 @@ async fn cold_only_batch_skips_workspace_index_construction_and_hot_glob_matches
     // 2. Once a normal query runs, WorkspaceEngine tracks the repo and hot/cold glob count & summary match.
     let summary_args = json!({
         "queries": [
-            { "type": "glob", "pattern": "**/*", "outputMode": "count" },
-            { "type": "glob", "pattern": "**/*", "outputMode": "summary" }
+            { "type": "glob", "pattern": "**/*", "output_mode": "count" },
+            { "type": "glob", "pattern": "**/*", "output_mode": "summary" }
         ]
     });
     let cold_summary = run_batch_search(
@@ -977,8 +977,8 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
             { "type": "text", "pattern": "ABSENT_BLINDSPOT_TOKEN" },
             { "type": "regex", "pattern": "visible_blindspot_\\w+" },
             { "type": "glob", "pattern": "**/*.rs" },
-            { "type": "glob", "pattern": "**/*.rs", "outputMode": "count" },
-            { "type": "glob", "pattern": "**/*.rs", "outputMode": "summary" }
+            { "type": "glob", "pattern": "**/*.rs", "output_mode": "count" },
+            { "type": "glob", "pattern": "**/*.rs", "output_mode": "summary" }
         ]
     });
 
@@ -1098,13 +1098,13 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
     assert!(secs[2].contains("src/visible.rs"), "q3:\n{}", secs[2]);
     assert!(secs[3].contains("src/visible.rs"), "q4:\n{}", secs[3]);
 
-    // Excluding the blocked directory via `!blocked_dir/` or limiting `maxDepth: 1` must fall
+    // Excluding the blocked directory via `!blocked_dir/` or limiting `max_depth: 1` must fall
     // back to cold scan and report zero blind spots (matching cold disk pruning).
     let pruned_payload = json!({
         "queries": [
             { "type": "text", "pattern": "visible_blindspot_marker", "glob": "!blocked_dir/" },
             { "type": "glob", "pattern": "src/**/*.rs,!blocked_dir/" },
-            { "type": "text", "pattern": "visible_blindspot_marker", "maxDepth": 1 }
+            { "type": "text", "pattern": "visible_blindspot_marker", "max_depth": 1 }
         ]
     });
     let pruned_cold = run_batch_search(
@@ -1118,18 +1118,18 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
         run_batch_search(pruned_payload, &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
     assert_eq!(
         pruned_hot.text, pruned_cold.text,
-        "pruned/maxDepth hot search must match cold scan blind-spot disclosure"
+        "pruned/max_depth hot search must match cold scan blind-spot disclosure"
     );
     assert!(
         !pruned_hot.text.contains("[incomplete scan:"),
-        "pruned/maxDepth search must not over-report unreachable dir:\n{}",
+        "pruned/max_depth search must not over-report unreachable dir:\n{}",
         pruned_hot.text
     );
 
     // Content mode with `[incomplete scan: ...]` under a tight multi-query floor budget must
     // still preserve the full incomplete-scan banner without truncation slicing through it.
     let tight_payload = json!({
-        "maxChars": 500,
+        "max_chars": 500,
         "queries": [
             { "type": "text", "pattern": "visible_blindspot_marker" },
             { "type": "glob", "pattern": "**/*" },
@@ -1195,8 +1195,8 @@ async fn indexed_utf8_search_skips_bomless_utf16_like_cold_scan() {
 
     let payload = json!({
         "queries": [
-            { "type": "text", "pattern": "UTF16_BOMLESS_PARITY_TOKEN", "encoding": "utf-8", "outputMode": "files_with_matches" },
-            { "type": "text", "pattern": "UTF16_BOMLESS_PARITY_TOKEN", "encoding": "auto", "outputMode": "files_with_matches" }
+            { "type": "text", "pattern": "UTF16_BOMLESS_PARITY_TOKEN", "encoding": "utf-8", "output_mode": "files_with_matches" },
+            { "type": "text", "pattern": "UTF16_BOMLESS_PARITY_TOKEN", "encoding": "auto", "output_mode": "files_with_matches" }
         ]
     });
 
@@ -1295,7 +1295,7 @@ async fn warm_glob_sort_by_mtime_scans_past_2000_entries_for_newest_file() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "**/*.txt", "sortBy": "mtime", "maxResults": 5 }
+                { "type": "glob", "pattern": "**/*.txt", "sort_by": "mtime", "max_results": 5 }
             ]
         }),
         &ws.root,

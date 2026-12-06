@@ -231,10 +231,10 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Applies 1..=100 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
-             Each entry accepts expectedRev from read/apply. A single-file unified diff in patch replaces hunks[].\n\
+             Each entry accepts expected_rev from read/apply. A single-file unified diff in patch replaces hunks[].\n\
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
-             Hunk modes: endTarget replaces a whole-line range; insert=before|after inserts whole lines.\n\
+             Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\
              Writes and verify.cwd default to the workspace and configured writable directories.\n\
              \n\
              Options:\n\
@@ -247,9 +247,10 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --syntax-check <MODE>    Pre-commit AST syntax check: warn (default) | strict | off\n\
                --no-syntax-check        Shorthand for --syntax-check off\n\
                --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\
+               --strict-rev             Fail on stale expected_rev instead of auto-rebasing unique hunks\n\
                --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
                --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd / writable dirs)\n\
-               --verify-timeout <SEC>   Inline verify timeout in seconds (1..=150)\n\
+               --verify-timeout-ms <MS> Inline verify timeout in ms (1000..=150000, default: 60000)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --read-only-dir <DIR>    Forbid edits under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
                --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)\n\

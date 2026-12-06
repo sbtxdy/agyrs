@@ -25,12 +25,12 @@ async fn glob_negation_with_stats_fallback_and_ignored_penetration() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "*.ts,!*.test.ts", "withStats": true },
-                { "type": "glob", "pattern": "assets/*", "withStats": true },
+                { "type": "glob", "pattern": "*.ts,!*.test.ts", "with_stats": true },
+                { "type": "glob", "pattern": "assets/*", "with_stats": true },
                 { "type": "glob", "pattern": "proxy" },
                 { "type": "glob", "pattern": "alpha|bundle" },
                 { "type": "text", "pattern": "dist-hit", "path": "dist" },
-                { "type": "text", "pattern": "hidden", "includeIgnored": true }
+                { "type": "text", "pattern": "hidden", "include_ignored": true }
             ]
         }),
         &ws.root,
@@ -74,7 +74,7 @@ async fn glob_sort_by_mtime_orders_newest_first() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "glob", "pattern": "*.txt", "sortBy": "mtime" }
+                { "type": "glob", "pattern": "*.txt", "sort_by": "mtime" }
             ]
         }),
         &ws.root,
@@ -200,8 +200,8 @@ async fn enforces_hard_byte_ceiling_and_broad_scan_tip() {
     let out_9800 = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "needle_token", "maxResults": 100 },
-                { "type": "text", "pattern": "中文测试", "maxResults": 100 }
+                { "type": "text", "pattern": "needle_token", "max_results": 100 },
+                { "type": "text", "pattern": "中文测试", "max_results": 100 }
             ]
         }),
         &ws.root,
@@ -226,7 +226,7 @@ async fn enforces_hard_byte_ceiling_and_broad_scan_tip() {
     let out_tight = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "needle_token", "maxResults": 80 }
+                { "type": "text", "pattern": "needle_token", "max_results": 80 }
             ]
         }),
         &ws.root,
@@ -243,8 +243,8 @@ async fn enforces_hard_byte_ceiling_and_broad_scan_tip() {
         tight_cfg.inline_max_bytes
     );
     assert!(
-        out_tight.text.contains("outputMode:"),
-        "expected broad-scan or inline outputMode hint: {}",
+        out_tight.text.contains("output_mode:"),
+        "expected broad-scan or inline output_mode hint: {}",
         out_tight.text
     );
 }
@@ -364,11 +364,11 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "git", "pattern": "ls-files", "maxResults": 2 },
+                { "type": "git", "pattern": "ls-files", "max_results": 2 },
                 { "type": "git", "pattern": "ls-files" },
-                { "type": "git", "pattern": "log --oneline", "maxResults": 2 },
-                { "type": "git", "pattern": "diff HEAD~1 HEAD", "maxResults": 2 },
-                { "type": "git", "pattern": "diff --name-only HEAD~1 HEAD", "maxResults": 1 }
+                { "type": "git", "pattern": "log --oneline", "max_results": 2 },
+                { "type": "git", "pattern": "diff HEAD~1 HEAD", "max_results": 2 },
+                { "type": "git", "pattern": "diff --name-only HEAD~1 HEAD", "max_results": 1 }
             ]
         }),
         &ws.root,
@@ -396,12 +396,12 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             && q1.contains("f2.txt")
             && !q1.contains("f3.txt")
             && q1.contains("... [truncated: showed 2 of 5 lines (3 omitted)]"),
-        "q1 (explicit maxResults on ls-files):\n{q1}"
+        "q1 (explicit max_results on ls-files):\n{q1}"
     );
     let q2 = sec(1);
     assert!(
         q2.contains("f1.txt") && q2.contains("f5.txt") && !q2.contains("[truncated:"),
-        "q2 (omitted maxResults must stay untruncated):\n{q2}"
+        "q2 (omitted max_results must stay untruncated):\n{q2}"
     );
     let q3 = sec(2);
     assert!(
@@ -409,7 +409,7 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             && q3.contains("commit 3")
             && !q3.contains("commit 1")
             && q3.contains("... [truncated: showed 2 of 4 lines (2 omitted)]"),
-        "q3 (explicit maxResults on log --oneline):\n{q3}"
+        "q3 (explicit max_results on log --oneline):\n{q3}"
     );
     let q4 = sec(3);
     assert!(
@@ -424,14 +424,14 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
         q5.contains("f4.txt")
             && !q5.contains("f5.txt")
             && q5.contains("... [truncated: showed 1 of 2 lines (1 omitted)]"),
-        "q5 (diff --name-only with explicit maxResults):\n{q5}"
+        "q5 (diff --name-only with explicit max_results):\n{q5}"
     );
 
     let invalid = run_batch_search(
         json!({
             "queries": [
-                { "type": "git", "pattern": "status --short", "maxLineChars": 120 },
-                { "type": "glob", "pattern": "*.txt", "maxLineChars": 120 }
+                { "type": "git", "pattern": "status --short", "max_line_chars": 120 },
+                { "type": "glob", "pattern": "*.txt", "max_line_chars": 120 }
             ]
         }),
         &ws.root,
@@ -441,28 +441,28 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
     .await;
     assert!(
         invalid.is_error,
-        "expected maxLineChars rejection:\n{}",
+        "expected max_line_chars rejection:\n{}",
         invalid.text
     );
     assert!(
         invalid
             .text
-            .contains("Parameter(s) not supported for type: \"git\" queries: maxLineChars"),
-        "missing git maxLineChars error:\n{}",
+            .contains("Parameter(s) not supported for type: \"git\" queries: max_line_chars"),
+        "missing git max_line_chars error:\n{}",
         invalid.text
     );
     assert!(
         invalid
             .text
-            .contains("Parameter(s) not supported for type: \"glob\" queries: maxLineChars"),
-        "missing glob maxLineChars error:\n{}",
+            .contains("Parameter(s) not supported for type: \"glob\" queries: max_line_chars"),
+        "missing glob max_line_chars error:\n{}",
         invalid.text
     );
 
     let default_ok = run_batch_search(
         json!({
             "queries": [
-                { "type": "git", "pattern": "ls-files", "maxLineChars": 240 }
+                { "type": "git", "pattern": "ls-files", "max_line_chars": 240 }
             ]
         }),
         &ws.root,
@@ -472,15 +472,15 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
     .await;
     assert!(
         !default_ok.is_error && default_ok.text.contains("f5.txt"),
-        "default maxLineChars (240) must remain allowed for CLI IPC:\n{}",
+        "default max_line_chars (240) must remain allowed for CLI IPC:\n{}",
         default_ok.text
     );
 
     let patch_queries = run_batch_search(
         json!({
             "queries": [
-                { "type": "git", "pattern": "log -p", "maxResults": 2 },
-                { "type": "git", "pattern": "diff-tree -p --stat HEAD", "maxResults": 2 }
+                { "type": "git", "pattern": "log -p", "max_results": 2 },
+                { "type": "git", "pattern": "diff-tree -p --stat HEAD", "max_results": 2 }
             ]
         }),
         &ws.root,
@@ -504,7 +504,7 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             && log_p_sec.contains("+b5")
             && log_p_sec.contains("alpha 1")
             && !log_p_sec.contains("[truncated: showed 2"),
-        "log -p must not be line-chopped when maxResults is provided:\n{log_p_sec}"
+        "log -p must not be line-chopped when max_results is provided:\n{log_p_sec}"
     );
     assert!(
         diff_tree_sec.contains("f4.txt")
@@ -512,6 +512,6 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             && diff_tree_sec.contains("+line5")
             && diff_tree_sec.contains("+b5")
             && !diff_tree_sec.contains("[truncated: showed 2"),
-        "diff-tree -p --stat must not be line-chopped when maxResults is provided:\n{diff_tree_sec}"
+        "diff-tree -p --stat must not be line-chopped when max_results is provided:\n{diff_tree_sec}"
     );
 }

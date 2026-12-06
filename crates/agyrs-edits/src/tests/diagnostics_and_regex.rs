@@ -1,5 +1,5 @@
 //! Regression tests for regex `\1`..`\9` backreferences (Bug #7) and edit failure
-//! diagnostics/disambiguation: EOF trailing newline (12a), startLine-only disambiguation (12b),
+//! diagnostics/disambiguation: EOF trailing newline (12a), start_line-only disambiguation (12b),
 //! and original-content multi-hunk notes (12c).
 
 use super::{TestDir, default_cfg};
@@ -28,15 +28,15 @@ async fn regex_backslash_backreferences_expand_safely_and_preserve_paths() {
                         "target": r"var (\w+) = (\d+);",
                         "replacement": r"let \1 = \2 * 2;",
                         "regex": true,
-                        "startLine": 1,
-                        "endLine": 1
+                        "start_line": 1,
+                        "end_line": 1
                     },
                     {
                         "target": r"var (\w+) = (\d+);",
                         "replacement": r"let \\1 = \1 + \2 + \\3;",
                         "regex": true,
-                        "startLine": 2,
-                        "endLine": 2
+                        "start_line": 2,
+                        "end_line": 2
                     },
                     {
                         "target": r"dir=(\w+)",
@@ -136,8 +136,8 @@ async fn eof_missing_trailing_newline_reports_clear_diff_and_hint() {
                 "hunks": [{
                     "target": "b = 2\n",
                     "replacement": "b = 3\n",
-                    "startLine": 1,
-                    "endLine": 2
+                    "start_line": 1,
+                    "end_line": 2
                 }]
             }]
         }),
@@ -205,7 +205,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
     let orig = "def f():\n    x = 1\n    y = 2\ndef g():\n    x = 1\n    return x\n";
     fs::write(&file, orig).expect("seed dup.py");
 
-    // 1. Without startLine, multiple matches still fail.
+    // 1. Without start_line, multiple matches still fail.
     let no_line = run_apply_edits(
         json!({
             "edits": [{
@@ -220,7 +220,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
     assert!(no_line.is_error);
     assert!(no_line.text.contains("matched 2 times (lines: 2, 5)"));
 
-    // 2. Bounded startLine + endLine covering both matches STILL fails.
+    // 2. Bounded start_line + end_line covering both matches STILL fails.
     let bounded = run_apply_edits(
         json!({
             "edits": [{
@@ -228,8 +228,8 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
                 "hunks": [{
                     "target": "    x = 1",
                     "replacement": "    x = 9",
-                    "startLine": 1,
-                    "endLine": 6
+                    "start_line": 1,
+                    "end_line": 6
                 }]
             }]
         }),
@@ -240,7 +240,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
     assert!(bounded.is_error);
     assert!(bounded.text.contains("matched 2 times (lines: 2, 5)"));
 
-    // 3. startLine-only exactly on line 2 disambiguates and edits only line 2.
+    // 3. start_line-only exactly on line 2 disambiguates and edits only line 2.
     let exact_line = run_apply_edits(
         json!({
             "edits": [{
@@ -248,7 +248,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
                 "hunks": [{
                     "target": "    x = 1",
                     "replacement": "    x = 20",
-                    "startLine": 2
+                    "start_line": 2
                 }]
             }]
         }),
@@ -256,13 +256,13 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
         default_cfg(),
     )
     .await;
-    assert!(!exact_line.is_error, "startLine=2 err: {}", exact_line.text);
+    assert!(!exact_line.is_error, "start_line=2 err: {}", exact_line.text);
     assert_eq!(
         fs::read_to_string(&file).expect("read after exact"),
         "def f():\n    x = 20\n    y = 2\ndef g():\n    x = 1\n    return x\n"
     );
 
-    // 4. startLine-only before first match picks the first match >= startLine (line 2).
+    // 4. start_line-only before first match picks the first match >= start_line (line 2).
     fs::write(&file, orig).expect("reset dup.py");
     let first_after = run_apply_edits(
         json!({
@@ -271,7 +271,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
                 "hunks": [{
                     "target": "    x = 1",
                     "replacement": "    x = 30",
-                    "startLine": 1
+                    "start_line": 1
                 }]
             }]
         }),
@@ -281,7 +281,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
     .await;
     assert!(
         !first_after.is_error,
-        "startLine=1 err: {}",
+        "start_line=1 err: {}",
         first_after.text
     );
     assert!(
@@ -294,7 +294,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
         "def f():\n    x = 30\n    y = 2\ndef g():\n    x = 1\n    return x\n"
     );
 
-    // 5. Intra-line ambiguity on the chosen startLine still fails cleanly.
+    // 5. Intra-line ambiguity on the chosen start_line still fails cleanly.
     let intra_file = dir.path().join("intra.txt");
     fs::write(&intra_file, "header\nx = 1; x = 1;\nx = 1;\n").expect("seed intra");
     let intra_err = run_apply_edits(
@@ -304,7 +304,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
                 "hunks": [{
                     "target": "x = 1",
                     "replacement": "x = 2",
-                    "startLine": 2
+                    "start_line": 2
                 }]
             }]
         }),
@@ -314,11 +314,11 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
     .await;
     assert!(
         intra_err.is_error,
-        "two matches on the same startLine must remain ambiguous: {}",
+        "two matches on the same start_line must remain ambiguous: {}",
         intra_err.text
     );
 
-    // 6. regex and ignoreIndentation also disambiguate multiple matches with startLine-only.
+    // 6. regex and ignore_indentation also disambiguate multiple matches with start_line-only.
     fs::write(&file, orig).expect("reset dup.py for regex");
     let re_disambig = run_apply_edits(
         json!({
@@ -328,7 +328,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
                     "target": r"x = (\d+)",
                     "replacement": r"x = ${1}0",
                     "regex": true,
-                    "startLine": 2
+                    "start_line": 2
                 }]
             }]
         }),
@@ -338,7 +338,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
     .await;
     assert!(
         !re_disambig.is_error,
-        "regex startLine err: {}",
+        "regex start_line err: {}",
         re_disambig.text
     );
     assert_eq!(
@@ -346,7 +346,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
         "def f():\n    x = 10\n    y = 2\ndef g():\n    x = 1\n    return x\n"
     );
 
-    fs::write(&file, orig).expect("reset dup.py for ignoreIndentation");
+    fs::write(&file, orig).expect("reset dup.py for ignore_indentation");
     let indent_disambig = run_apply_edits(
         json!({
             "edits": [{
@@ -354,8 +354,8 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
                 "hunks": [{
                     "target": "x = 1",
                     "replacement": "x = 55",
-                    "ignoreIndentation": true,
-                    "startLine": 2
+                    "ignore_indentation": true,
+                    "start_line": 2
                 }]
             }]
         }),
@@ -365,7 +365,7 @@ async fn start_line_only_disambiguates_multiple_matches_without_weakening_bounde
     .await;
     assert!(
         !indent_disambig.is_error,
-        "ignoreIndentation startLine err: {}",
+        "ignore_indentation start_line err: {}",
         indent_disambig.text
     );
     assert_eq!(
@@ -463,7 +463,7 @@ async fn multi_hunk_diagnostics_explain_original_content_matching_and_merge_advi
                 "hunks": [
                     { "target": "let a = 1;", "replacement": "let a = 10;" },
                     { "target": "does_not_exist_anywhere", "replacement": "x" },
-                    { "target": "let outside = 99;", "replacement": "let outside = 100;", "startLine": 1, "endLine": 3 }
+                    { "target": "let outside = 99;", "replacement": "let outside = 100;", "start_line": 1, "end_line": 3 }
                 ]
             }]
         }),
@@ -535,7 +535,7 @@ async fn tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic() {
         space_vs_tab
             .text
             .contains("Whitespace mismatch at L2-L4: target uses spaces while file uses tabs.")
-            && space_vs_tab.text.contains("ignoreIndentation: true"),
+            && space_vs_tab.text.contains("ignore_indentation: true"),
         "expected tab-vs-space diagnostic, got: {}",
         space_vs_tab.text
     );
@@ -566,7 +566,7 @@ async fn tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic() {
         tab_vs_space
             .text
             .contains("Whitespace mismatch at L2-L4: target uses tabs while file uses spaces.")
-            && tab_vs_space.text.contains("ignoreIndentation: true"),
+            && tab_vs_space.text.contains("ignore_indentation: true"),
         "expected tabs-vs-spaces diagnostic, got: {}",
         tab_vs_space.text
     );
@@ -594,7 +594,7 @@ async fn tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic() {
             && width_mismatch
                 .text
                 .contains("indentation differs (target: 2 spaces, file: 4 spaces)")
-            && width_mismatch.text.contains("ignoreIndentation: true"),
+            && width_mismatch.text.contains("ignore_indentation: true"),
         "expected indentation-width diagnostic, got: {}",
         width_mismatch.text
     );
@@ -604,14 +604,14 @@ async fn tab_vs_space_and_indentation_mismatch_emits_actionable_diagnostic() {
 async fn self_overlapping_targets_rejected_consistently_with_start_line_and_trailing_ws() {
     let dir = TestDir::new("self-overlap-consistency");
 
-    // 1. Primary path: multiple lines with "aaa", `startLine: 1` (no `endLine`) must still reject "aa" on L1 as ambiguous.
+    // 1. Primary path: multiple lines with "aaa", `start_line: 1` (no `end_line`) must still reject "aa" on L1 as ambiguous.
     let primary = dir.path().join("primary.txt");
     fs::write(&primary, "aaa\naaa\n").expect("seed primary.txt");
     let primary_out = run_apply_edits(
         json!({
             "edits": [{
                 "path": "primary.txt",
-                "hunks": [{ "target": "aa", "replacement": "XX", "startLine": 1 }]
+                "hunks": [{ "target": "aa", "replacement": "XX", "start_line": 1 }]
             }]
         }),
         dir.path(),
@@ -620,7 +620,7 @@ async fn self_overlapping_targets_rejected_consistently_with_start_line_and_trai
     .await;
     assert!(
         primary_out.is_error && primary_out.text.contains("matched"),
-        "self-overlapping target on startLine must be rejected: {}",
+        "self-overlapping target on start_line must be rejected: {}",
         primary_out.text
     );
     assert_eq!(
@@ -628,14 +628,14 @@ async fn self_overlapping_targets_rejected_consistently_with_start_line_and_trai
         "aaa\naaa\n"
     );
 
-    // 2. Trailing-whitespace fallback path: `startLine: 1` (no `endLine`) must reject self-overlapping target on L1.
+    // 2. Trailing-whitespace fallback path: `start_line: 1` (no `end_line`) must reject self-overlapping target on L1.
     let tw = dir.path().join("trailing.txt");
     fs::write(&tw, "aaa\naaa\n").expect("seed trailing.txt");
     let tw_out = run_apply_edits(
         json!({
             "edits": [{
                 "path": "trailing.txt",
-                "hunks": [{ "target": "aa ", "replacement": "XX", "startLine": 1 }]
+                "hunks": [{ "target": "aa ", "replacement": "XX", "start_line": 1 }]
             }]
         }),
         dir.path(),
@@ -644,7 +644,7 @@ async fn self_overlapping_targets_rejected_consistently_with_start_line_and_trai
     .await;
     assert!(
         tw_out.is_error,
-        "trailing-ws fallback must reject self-overlapping target on startLine: {}",
+        "trailing-ws fallback must reject self-overlapping target on start_line: {}",
         tw_out.text
     );
     assert_eq!(fs::read_to_string(&tw).expect("unchanged tw"), "aaa\naaa\n");
@@ -695,8 +695,8 @@ async fn out_of_range_whitespace_mismatch_shows_nearby_lines_around_actual_hit()
                 "hunks": [{
                     "target": "    perform_action();",
                     "replacement": "    finish_action();",
-                    "startLine": 1,
-                    "endLine": 5
+                    "start_line": 1,
+                    "end_line": 5
                 }]
             }]
         }),

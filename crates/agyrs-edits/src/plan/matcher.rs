@@ -1,4 +1,4 @@
-//! Single-hunk matching primitives: `startLine` disambiguation, trailing-ws tolerance, and `ignoreIndentation`.
+//! Single-hunk matching primitives: `start_line` disambiguation, trailing-ws tolerance, and `ignore_indentation`.
 
 use crate::plan::diagnostics::{format_ambiguous_match_snippets, offset_to_line};
 use crate::plan::reindent::{
@@ -6,9 +6,9 @@ use crate::plan::reindent::{
 };
 use crate::types::{EditHunk, MatchSpan};
 
-/// When `startLine` is provided without `endLine` (and `replaceAll` is false),
-/// disambiguate multiple matches by choosing the unique match starting at `startLine`,
-/// or if none starts at `startLine`, the unique match on the first matched line >= `startLine`.
+/// When `start_line` is provided without `end_line` (and `replace_all` is false),
+/// disambiguate multiple matches by choosing the unique match starting at `start_line`,
+/// or if none starts at `start_line`, the unique match on the first matched line >= `start_line`.
 pub(crate) fn disambiguate_by_start_line_only(
     hunk: &EditHunk,
     match_start_lines: &[usize],
@@ -438,7 +438,7 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
         let snippets =
             format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
         return IgnoreIndentOutcome::Error(format!(
-            "{} hunk #{}: ignoreIndentation matched {} locations (lines: {lines}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.{snippets}",
+            "{} hunk #{}: ignore_indentation matched {} locations (lines: {lines}). Provide start_line/end_line, more surrounding context, or set replace_all: true.{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             matches.len()

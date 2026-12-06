@@ -26,7 +26,7 @@ fn cas_conflict_detection_blocks_stale_disk_writes() {
         }]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errors.is_empty());
     assert_eq!(plans.len(), 1);
 
@@ -63,7 +63,7 @@ fn real_disk_rollback_restores_modified_created_deleted_and_renamed_files() {
     let args = json!({
         "edits": [
             { "path": "del.txt", "delete": true },
-            { "path": "ren_src.txt", "renameTo": "ren_dst.txt", "hunks": [{ "target": "orig-ren", "replacement": "moved-ren" }] },
+            { "path": "ren_src.txt", "rename_to": "ren_dst.txt", "hunks": [{ "target": "orig-ren", "replacement": "moved-ren" }] },
             { "path": "mod.txt", "hunks": [{ "target": "orig-mod", "replacement": "edited-mod" }] },
             { "path": "nested/new.txt", "create": "brand-new\n" },
             { "path": "zzz_fail.txt", "hunks": [{ "target": "orig-fail", "replacement": "edited-fail" }] }
@@ -71,7 +71,7 @@ fn real_disk_rollback_restores_modified_created_deleted_and_renamed_files() {
     });
 
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errors.is_empty(), "plan errors: {errors:?}");
     assert_eq!(plans.len(), 5);
 
@@ -129,7 +129,7 @@ fn failed_rollback_preserves_agy_bak_backup_on_disk_and_reports_incomplete_rollb
         ]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errors.is_empty(), "plan errors: {errors:?}");
     assert_eq!(plans.len(), 2);
 
@@ -198,7 +198,7 @@ async fn best_effort_commits_valid_files_and_reports_failed_ones() {
 
     let out = run_apply_edits(
         json!({
-            "bestEffort": true,
+            "best_effort": true,
             "edits": [
                 { "path": "ok.txt", "hunks": [{ "target": "alpha = 1", "replacement": "alpha = 42" }] },
                 { "path": "bad.txt", "hunks": [{ "target": "nonexistent", "replacement": "x" }] }
@@ -249,7 +249,7 @@ async fn delete_and_rename_respect_readonly_files_without_leaking_backups() {
     .await;
     let ren_res = run_apply_edits(
         json!({
-            "edits": [{ "path": "ro_ren.txt", "renameTo": "moved.txt" }]
+            "edits": [{ "path": "ro_ren.txt", "rename_to": "moved.txt" }]
         }),
         dir.path(),
         default_cfg(),
@@ -300,10 +300,10 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
     fs::write(&ov_src, "orig-ov-src\n").expect("write ov_src");
     fs::write(&ov_dst, "orig-ov-dst\n").expect("write ov_dst");
 
-    // 1. Invalid rollbackOnVerifyFail value rejected in Phase 0
+    // 1. Invalid rollback_on_verify_fail value rejected in Phase 0
     let invalid_flag = run_apply_edits(
         json!({
-            "rollbackOnVerifyFail": "not-a-bool",
+            "rollback_on_verify_fail": "not-a-bool",
             "edits": [{ "path": "mod.txt", "hunks": [{ "target": "orig-mod", "replacement": "x" }] }]
         }),
         dir.path(),
@@ -314,7 +314,7 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
     assert!(
         invalid_flag
             .text
-            .contains("'rollbackOnVerifyFail' must be a boolean"),
+            .contains("'rollback_on_verify_fail' must be a boolean"),
         "unexpected error: {}",
         invalid_flag.text
     );
@@ -325,8 +325,8 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
             { "path": "utf16.txt", "hunks": [{ "target": "orig-utf16", "replacement": "new-utf16" }] },
             { "path": "deep/sub/new.txt", "create": "brand-new\n" },
             { "path": "del.txt", "delete": true },
-            { "path": "ren_src.txt", "renameTo": "ren_dst.txt", "hunks": [{ "target": "orig-ren", "replacement": "moved-ren" }] },
-            { "path": "ov_src.txt", "renameTo": "ov_dst.txt", "overwrite": true }
+            { "path": "ren_src.txt", "rename_to": "ren_dst.txt", "hunks": [{ "target": "orig-ren", "replacement": "moved-ren" }] },
+            { "path": "ov_src.txt", "rename_to": "ov_dst.txt", "overwrite": true }
         ])
     };
 
@@ -336,12 +336,12 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
         "echo verify-check-failed >&2; exit 1"
     };
 
-    // 2. Verify failure with rollbackOnVerifyFail: true atomically rolls back every operation
+    // 2. Verify failure with rollback_on_verify_fail: true atomically rolls back every operation
     let failed = run_apply_edits(
         json!({
             "edits": make_edits(),
             "verify": fail_cmd,
-            "rollbackOnVerifyFail": true
+            "rollback_on_verify_fail": true
         }),
         dir.path(),
         default_cfg(),
@@ -394,12 +394,12 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
         );
     }
 
-    // 3. Verify pass with rollbackOnVerifyFail: true keeps all edits on disk
+    // 3. Verify pass with rollback_on_verify_fail: true keeps all edits on disk
     let passed = run_apply_edits(
         json!({
             "edits": make_edits(),
             "verify": "echo verify-passed",
-            "rollbackOnVerifyFail": true
+            "rollback_on_verify_fail": true
         }),
         dir.path(),
         default_cfg(),
@@ -454,7 +454,7 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
         }]
     });
     let batch = prepare_batch_entries(&args_aged, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errors.is_empty());
     assert_eq!(plans.len(), 1);
 
@@ -498,7 +498,7 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
         }]
     });
     let batch = prepare_batch_entries(&args_fresh, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errors.is_empty());
     assert_eq!(plans.len(), 1);
 
@@ -530,7 +530,7 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
         }]
     });
     let batch = prepare_batch_entries(&args_future, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, &Default::default());
+    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
     assert!(errors.is_empty());
 
     fs::write(&future, "gamma\n").expect("tamper future");
@@ -644,9 +644,9 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
     let passed = run_apply_edits_with_services(
         json!({
             "edits": edits,
-            "showDiff": true,
+            "show_diff": true,
             "verify": "echo verify-ok",
-            "rollbackOnVerifyFail": true
+            "rollback_on_verify_fail": true
         }),
         dir.path(),
         cfg,
@@ -693,7 +693,7 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
     let warm_bytes_with_five = engine.ast_cache().approx_bytes();
     assert!(warm_bytes_with_five > 0);
 
-    // Now verify FAILS with rollbackOnVerifyFail: true -> must roll back AND invalidate cache!
+    // Now verify FAILS with rollback_on_verify_fail: true -> must roll back AND invalidate cache!
     let fail_cmd = "echo verify-fail 1>&2 & exit /b 1";
 
     let failed = run_apply_edits_with_services(
@@ -704,7 +704,7 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
                 "replacement": "a: u128"
             }],
             "verify": fail_cmd,
-            "rollbackOnVerifyFail": true
+            "rollback_on_verify_fail": true
         }),
         dir.path(),
         cfg,

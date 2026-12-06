@@ -289,14 +289,14 @@ fn validate_single_entry(
         let trimmed_ren = raw_ren.trim();
         if trimmed_ren.is_empty() || raw_ren.contains('\0') {
             return Err(format!(
-                "{rel_path}: 'renameTo' must be a non-empty string path"
+                "{rel_path}: 'rename_to' must be a non-empty string path"
             ));
         }
         let p = resolve_checked_path(raw_ren, effective_base).map_err(|err| {
             let detail =
                 err.strip_prefix("Error: ")
                     .unwrap_or(&err)
-                    .replacen("path ", "'renameTo' ", 1);
+                    .replacen("path ", "'rename_to' ", 1);
             format!("{rel_path}: {detail}")
         })?;
         Some(p)
@@ -308,7 +308,7 @@ fn validate_single_entry(
         Some(rev) if rev.len() == 12 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => {
             Some(rev.to_ascii_lowercase())
         }
-        Some(_) => return Err(format!("{rel_path}: 'expectedRev' must be 12 hex digits")),
+        Some(_) => return Err(format!("{rel_path}: 'expected_rev' must be 12 hex digits")),
         None => None,
     };
     let has_create = entry.create.is_some();
@@ -329,17 +329,17 @@ fn validate_single_entry(
 
     if !has_create && !has_hunks && !has_delete && !has_rename {
         return Err(format!(
-            "{rel_path}: must specify 'hunks', 'create', 'delete: true', or 'renameTo'"
+            "{rel_path}: must specify 'hunks', 'create', 'delete: true', or 'rename_to'"
         ));
     }
     if has_delete && (has_create || has_hunks || has_rename) {
         return Err(format!(
-            "{rel_path}: 'delete: true' cannot be combined with 'create', 'hunks', or 'renameTo'"
+            "{rel_path}: 'delete: true' cannot be combined with 'create', 'hunks', or 'rename_to'"
         ));
     }
     if has_create && (has_hunks || has_rename) {
         return Err(format!(
-            "{rel_path}: cannot specify 'create' together with 'hunks' or 'renameTo'"
+            "{rel_path}: cannot specify 'create' together with 'hunks' or 'rename_to'"
         ));
     }
 
@@ -484,7 +484,7 @@ pub(crate) fn merge_and_validate_entries(
                     .is_some_and(|old| old != &rev)
                 {
                     errors.push(format!(
-                        "{}: conflicting 'expectedRev' across duplicate entries",
+                        "{}: conflicting 'expected_rev' across duplicate entries",
                         entry.rel_path
                     ));
                     continue;
@@ -505,7 +505,7 @@ pub(crate) fn merge_and_validate_entries(
                     })
                 {
                     errors.push(format!(
-                        "{}: conflicting 'renameTo' destinations across duplicate entries",
+                        "{}: conflicting 'rename_to' destinations across duplicate entries",
                         entry.rel_path
                     ));
                     continue;

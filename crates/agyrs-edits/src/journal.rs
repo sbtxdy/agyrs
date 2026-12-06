@@ -484,7 +484,7 @@ pub(crate) fn verify_inline_rollback(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 struct Request {
     action: Action,
     #[serde(rename = "cwd")]
@@ -518,7 +518,7 @@ impl Request {
     ) -> Result<String, String> {
         let canon_root = scope.canon_root;
         if self.action != Action::Rollback && (self.force || self.dry_run) {
-            return Err("dryRun and force apply only to rollback".into());
+            return Err("dry_run and force apply only to rollback".into());
         }
         if !matches!(self.action, Action::Rollback | Action::Diff) && self.paths.is_some() {
             return Err("paths applies only to diff or rollback".into());
@@ -660,6 +660,18 @@ async fn run_checkpoint_inner(
     if let Some(obj) = args.as_object_mut() {
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
             obj.remove(*key);
+        }
+        const CHECKPOINT_KEYS: &[&str] =
+            &["action", "cwd", "label", "target", "paths", "dry_run", "force"];
+        let unknown = agyrs_core::args::collect_unknown_key_errors(
+            obj,
+            CHECKPOINT_KEYS,
+            &[],
+            &[],
+            "",
+        );
+        if !unknown.is_empty() {
+            return ToolOutput::err(format!("Invalid checkpoint request: {}", unknown.join("; ")));
         }
     }
     let req = match serde_json::from_value::<Request>(args) {

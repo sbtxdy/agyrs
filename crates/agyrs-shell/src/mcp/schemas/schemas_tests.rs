@@ -93,7 +93,7 @@ fn parsers_reject_cross_operation_and_invalid_fields() {
     assert!(parse_log_read_args(json!({ "job_id": "a", "log_id": "b" })).is_err());
     assert!(parse_log_read_args(json!({ "job_id": "a", "wait_ms": 10 })).is_err());
     assert!(
-        parse_log_read_args(json!({ "job_id": "a", "options": { "output_encoding": "latin1" } }))
+        parse_log_read_args(json!({ "job_id": "a", "options": { "encoding": "latin1" } }))
             .is_err()
     );
     assert!(
@@ -417,11 +417,11 @@ fn job_wait_accepts_verify_compact_and_forwards_to_read_options() {
 }
 
 #[test]
-fn log_read_schema_and_parser_accept_output_encoding_override() {
+fn log_read_schema_and_parser_accept_encoding_override() {
     use crate::output::StreamEncoding;
 
     let def = tool_definition_by_name("log_read").expect("log_read schema");
-    let enc_schema = &def["inputSchema"]["properties"]["options"]["properties"]["output_encoding"];
+    let enc_schema = &def["inputSchema"]["properties"]["options"]["properties"]["encoding"];
     assert_eq!(enc_schema["enum"], json!(["auto", "utf-16le", "gb18030"]));
 
     for (raw, expected) in [
@@ -431,26 +431,77 @@ fn log_read_schema_and_parser_accept_output_encoding_override() {
     ] {
         let parsed = parse_log_read_args(json!({
             "log_id": "log-enc",
-            "options": { "output_encoding": raw },
+            "options": { "encoding": raw },
         }))
-        .expect("valid output_encoding must parse");
-        assert_eq!(parsed.options.output_encoding, Some(expected));
+        .expect("valid encoding must parse");
+        assert_eq!(parsed.options.encoding, Some(expected));
     }
 
     let null_enc = parse_log_read_args(json!({
         "log_id": "log-enc",
-        "options": { "output_encoding": null },
+        "options": { "encoding": null },
     }))
-    .expect("null output_encoding must parse as None");
-    assert_eq!(null_enc.options.output_encoding, None);
+    .expect("null encoding must parse as None");
+    assert_eq!(null_enc.options.encoding, None);
 
     assert!(
         parse_log_read_args(json!({
             "log_id": "log-enc",
-            "options": { "output_encoding": "utf-8", "unknown_field": true },
+            "options": { "encoding": "utf-8", "unknown_field": true },
         }))
         .is_err()
     );
+}
+
+#[test]
+fn v4_rejects_v3_legacy_keys_loudly_and_defaults_case_sensitive_to_true() {
+    let err_enc = parse_exec_args(json!({
+        "command": "echo hi",
+        "options": { "output_encoding": "auto" }
+    }))
+    .unwrap_err();
+    assert!(err_enc.contains("did you mean 'encoding'?"), "{err_enc}");
+
+    let err_ci_opt = parse_log_read_args(json!({
+        "log_id": "log-1",
+        "options": { "case_insensitive": true }
+    }))
+    .unwrap_err();
+    assert!(
+        err_ci_opt.contains("did you mean 'case_sensitive'?"),
+        "{err_ci_opt}"
+    );
+
+    let err_ci_ready = parse_job_wait_args(json!({
+        "job_id": "job-1",
+        "ready": { "text": "Ready", "case_insensitive": false }
+    }))
+    .unwrap_err();
+    assert!(
+        err_ci_ready.contains("did you mean 'case_sensitive'?"),
+        "{err_ci_ready}"
+    );
+
+    let started = parse_job_start_args(json!({
+        "command": "echo hi",
+        "ready": { "text": "Ready" }
+    }))
+    .expect("job_start ready default");
+    assert!(started.ready.unwrap().spec.case_sensitive);
+
+    let started_null = parse_job_start_args(json!({
+        "command": "echo hi",
+        "ready": { "text": "Ready", "case_sensitive": null }
+    }))
+    .expect("job_start ready null case_sensitive");
+    assert!(started_null.ready.unwrap().spec.case_sensitive);
+
+    let waited_false = parse_job_wait_args(json!({
+        "job_id": "job-1",
+        "ready": { "text": "Ready", "case_sensitive": false }
+    }))
+    .expect("job_wait ready case_sensitive=false");
+    assert!(!waited_false.ready.unwrap().case_sensitive);
 }
 
 #[test]

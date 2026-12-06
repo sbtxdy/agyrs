@@ -347,38 +347,38 @@ fn build_actionable_empty_hint(query: &SearchQuery) -> Option<String> {
 
     // Tier 1: filters explicitly narrowed by the caller.
     if query.word_boundary {
-        push_tip(&mut tips, "disable wordBoundary");
+        push_tip(&mut tips, "disable word_boundary");
     }
     match (query.exclude_comments, query.exclude_strings) {
-        (true, true) => push_tip(&mut tips, "disable excludeComments/excludeStrings"),
-        (true, false) => push_tip(&mut tips, "disable excludeComments"),
-        (false, true) => push_tip(&mut tips, "disable excludeStrings"),
+        (true, true) => push_tip(&mut tips, "disable exclude_comments/exclude_strings"),
+        (true, false) => push_tip(&mut tips, "disable exclude_comments"),
+        (false, true) => push_tip(&mut tips, "disable exclude_strings"),
         (false, false) => {}
     }
     if query.enclosing_role != EnclosingRole::All {
-        push_tip(&mut tips, "set enclosingRole: \"all\"");
+        push_tip(&mut tips, "set enclosing_role: \"all\"");
     }
     if query.glob.is_some() || query.file_type.is_some() {
-        push_tip(&mut tips, "widen 'glob'/'fileType'");
+        push_tip(&mut tips, "widen 'glob'/'file_type'");
     }
     if query.path.is_some() {
         push_tip(&mut tips, "broaden 'path'");
     }
     if query.max_depth.is_some() {
-        push_tip(&mut tips, "increase or remove 'maxDepth'");
+        push_tip(&mut tips, "increase or remove 'max_depth'");
     }
     if query.case_sensitive && query.case_sensitive_explicit && has_ascii_alpha {
-        push_tip(&mut tips, "try caseSensitive: false");
+        push_tip(&mut tips, "try case_sensitive: false");
     }
 
     // Tier 2: default-value tips only fill remaining slots.
     if query.case_sensitive && !query.case_sensitive_explicit && has_ascii_alpha {
-        push_tip(&mut tips, "try caseSensitive: false");
+        push_tip(&mut tips, "try case_sensitive: false");
     }
     if !query.include_ignored {
         push_tip(
             &mut tips,
-            "set includeIgnored: true to search gitignored/build dirs",
+            "set include_ignored: true to search gitignored/build dirs",
         );
     }
 
@@ -396,7 +396,7 @@ pub(crate) fn format_empty_body(query: &SearchQuery, res: &TextSearchResult) -> 
     let base = if res.budget_exceeded {
         "(no matches before scan budget reached — narrow 'path' or 'glob')"
     } else if res.truncated {
-        "(no matches among scanned candidates before scan cap reached — narrow 'path'/'glob' or increase 'maxResults')"
+        "(no matches among scanned candidates before scan cap reached — narrow 'path'/'glob' or increase 'max_results')"
     } else {
         "(no matches)"
     };

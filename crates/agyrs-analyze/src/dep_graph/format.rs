@@ -18,9 +18,9 @@ fn omitted_focus_hint(opts: &DepGraphOpts) -> &'static str {
     if opts.depth > 1 {
         "narrow 'paths' or set depth=1"
     } else if opts.direction == DepDirection::Both {
-        "narrow 'paths', set direction='deps', or increase 'maxChars'"
+        "narrow 'paths', set direction='deps', or increase 'max_chars'"
     } else {
-        "narrow 'paths' or increase 'maxChars'"
+        "narrow 'paths' or increase 'max_chars'"
     }
 }
 

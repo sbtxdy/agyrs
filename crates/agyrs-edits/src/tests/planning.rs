@@ -95,13 +95,13 @@ async fn create_overwrite_delete_and_rename_to_lifecycle() {
     assert!(res_no_ov.is_error);
     assert!(res_no_ov.text.contains("already exists"));
 
-    // 3. Overwrite + delete + renameTo with hunks in one atomic batch
+    // 3. Overwrite + delete + rename_to with hunks in one atomic batch
     let res2 = run_apply_edits(
         json!({
-            "showDiff": true,
+            "show_diff": true,
             "edits": [
                 { "path": "drop.txt", "delete": true },
-                { "path": "sub/hello.txt", "renameTo": "sub/greet.txt", "hunks": [{ "target": "world", "replacement": "rust" }] },
+                { "path": "sub/hello.txt", "rename_to": "sub/greet.txt", "hunks": [{ "target": "world", "replacement": "rust" }] },
                 { "path": "fresh.txt", "create": "v1\n" }
             ]
         }),
@@ -133,14 +133,14 @@ async fn create_overwrite_delete_and_rename_to_lifecycle() {
         "v2\n"
     );
 
-    // 5. Cyclic swap renameTo (a -> b, b -> a)
+    // 5. Cyclic swap rename_to (a -> b, b -> a)
     fs::write(dir.path().join("swap_a.txt"), "AAA\n").expect("write a");
     fs::write(dir.path().join("swap_b.txt"), "BBB\n").expect("write b");
     let res_swap = run_apply_edits(
         json!({
             "edits": [
-                { "path": "swap_a.txt", "renameTo": "swap_b.txt" },
-                { "path": "swap_b.txt", "renameTo": "swap_a.txt" }
+                { "path": "swap_a.txt", "rename_to": "swap_b.txt" },
+                { "path": "swap_b.txt", "rename_to": "swap_a.txt" }
             ]
         }),
         dir.path(),
@@ -210,7 +210,7 @@ async fn ignore_indentation_realigns_replacement_and_trailing_ws_tolerates_uniqu
                     {
                         "target": "if true {\n    let x = 1;\n    let y = 2;\n}",
                         "replacement": "if ready {\n    let x = 10;\n    let y = 20;\n}",
-                        "ignoreIndentation": true
+                        "ignore_indentation": true
                     },
                     {
                         "target": "    let trail = 3;\n",
@@ -255,8 +255,8 @@ async fn end_target_and_insert_before_after_and_regex_work_accurately() {
                     },
                     {
                         "target": "// BEGIN",
-                        "endTarget": "// END",
-                        "endLine": 5,
+                        "end_target": "// END",
+                        "end_line": 5,
                         "replacement": "// BEGIN\nconst fresh = 42;\n// END"
                     },
                     {
@@ -287,7 +287,7 @@ async fn end_target_and_insert_before_after_and_regex_work_accurately() {
                     "target": "const (FRESH) = (\\d+);",
                     "replacement": "const $1_V2 = $2;",
                     "regex": true,
-                    "regexFlags": "i"
+                    "regex_flags": "i"
                 }]
             }]
         }),
@@ -321,7 +321,7 @@ async fn ignore_indentation_keeps_four_space_step_despite_two_space_continuation
                 "hunks": [{
                     "target": "if flag:\n    old_a()\n    if nested:\n        old_b()",
                     "replacement": "if flag:\n    new_a()\n    if nested:\n        new_b()",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),
@@ -343,7 +343,7 @@ async fn ignore_indentation_keeps_four_space_step_despite_two_space_continuation
                 "hunks": [{
                     "target": "if flag:\n  new_a()\n  if nested:\n    new_b()",
                     "replacement": "if flag:\n  final_a()\n  if nested:\n    final_b()",
-                    "ignoreIndentation": true
+                    "ignore_indentation": true
                 }]
             }]
         }),

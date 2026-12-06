@@ -142,33 +142,35 @@ fn parse_opt_enum<T: FromStr>(
     }
 }
 
-pub const QUERY_KEYS: &[&str] = &[
+    pub const QUERY_KEYS: &[&str] = &[
     "type",
     "pattern",
     "path",
     "glob",
     "kind",
-    "maxDepth",
+    "max_depth",
     "multiline",
-    "outputMode",
-    "fileType",
-    "sortBy",
-    "caseSensitive",
-    "contextLines",
-    "maxResults",
-    "maxLineChars",
-    "includeIgnored",
-    "withStats",
+    "output_mode",
+    "file_type",
+    "sort_by",
+    "case_sensitive",
+    "context_lines",
+    "max_results",
+    "max_line_chars",
+    "include_ignored",
+    "with_stats",
     "encoding",
-    "wordBoundary",
+    "word_boundary",
     "enclosing",
-    "enclosingRole",
-    "excludeComments",
-    "excludeStrings",
+    "enclosing_role",
+    "exclude_comments",
+    "exclude_strings",
 ];
 
+const QUERY_FOLDED_HINTS: &[(&str, &str)] = &[("caseinsensitive", "case_sensitive")];
+
 pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, String> {
-    let unknown = collect_unknown_key_errors(raw, QUERY_KEYS, &[], &[], "");
+    let unknown = collect_unknown_key_errors(raw, QUERY_KEYS, &[], QUERY_FOLDED_HINTS, "");
     if !unknown.is_empty() {
         return Err(example_err(&unknown.join("; ")));
     }
@@ -188,18 +190,18 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
 
     let output_mode: OutputMode = parse_opt_enum(
         raw,
-        "outputMode",
+        "output_mode",
         OutputMode::Content,
         "content, files_with_matches, count, summary",
     )?;
-    let sort_by: SortBy = parse_opt_enum(raw, "sortBy", SortBy::Path, "path, mtime")?;
+    let sort_by: SortBy = parse_opt_enum(raw, "sort_by", SortBy::Path, "path, mtime")?;
     let kind: GlobKind = parse_opt_enum(raw, "kind", GlobKind::File, "file, directory, all")?;
     let enclosing_role: EnclosingRole =
-        parse_opt_enum(raw, "enclosingRole", EnclosingRole::All, "all, def, ref")?;
+        parse_opt_enum(raw, "enclosing_role", EnclosingRole::All, "all, def, ref")?;
 
     let path = parse_opt_string(raw, "path", "Query 'path' must be a string")?;
     let glob = parse_opt_string(raw, "glob", "Query 'glob' must be a string")?;
-    let file_type = parse_opt_string(raw, "fileType", "fileType must be a string")?;
+    let file_type = parse_opt_string(raw, "file_type", "file_type must be a string")?;
 
     let (encoding, encoding_label) = match parse_opt_string(
         raw,
@@ -217,7 +219,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         }
     };
 
-    let max_depth = match raw.get("maxDepth") {
+    let max_depth = match raw.get("max_depth") {
         None | Some(Value::Null) => None,
         Some(other) => Some(
             other
@@ -225,21 +227,21 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
                 .and_then(|u| usize::try_from(u).ok())
                 .ok_or_else(|| {
                     example_err(&format!(
-                        "maxDepth must be an integer between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH}"
+                        "max_depth must be an integer between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH}"
                     ))
                 })?,
         ),
     };
 
     let default_case_sensitive = query_type != SearchQueryType::Glob;
-    let case_sensitive_explicit = matches!(raw.get("caseSensitive"), Some(Value::Bool(_)));
+    let case_sensitive_explicit = matches!(raw.get("case_sensitive"), Some(Value::Bool(_)));
 
     let context_lines =
-        parse_strict_optional_usize(raw.get("contextLines"), "contextLines")?.unwrap_or(0);
-    let raw_max_results = parse_strict_optional_usize(raw.get("maxResults"), "maxResults")?;
+        parse_strict_optional_usize(raw.get("context_lines"), "context_lines")?.unwrap_or(0);
+    let raw_max_results = parse_strict_optional_usize(raw.get("max_results"), "max_results")?;
     let max_results_explicit = raw_max_results.is_some();
     let max_results = raw_max_results.unwrap_or(DEFAULT_MAX_RESULTS);
-    let max_line_chars = parse_strict_optional_usize(raw.get("maxLineChars"), "maxLineChars")?
+    let max_line_chars = parse_strict_optional_usize(raw.get("max_line_chars"), "max_line_chars")?
         .unwrap_or(DEFAULT_MAX_LINE_CHARS);
 
     validate_and_normalize_query(SearchQuery {
@@ -251,21 +253,21 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         multiline: parse_opt_bool(raw, "multiline", false)?,
         output_mode,
         sort_by,
-        case_sensitive: parse_opt_bool(raw, "caseSensitive", default_case_sensitive)?,
+        case_sensitive: parse_opt_bool(raw, "case_sensitive", default_case_sensitive)?,
         case_sensitive_explicit,
         context_lines,
         max_results,
         max_results_explicit,
         max_line_chars,
-        include_ignored: parse_opt_bool(raw, "includeIgnored", false)?,
-        with_stats: parse_opt_bool(raw, "withStats", false)?,
+        include_ignored: parse_opt_bool(raw, "include_ignored", false)?,
+        with_stats: parse_opt_bool(raw, "with_stats", false)?,
         encoding,
         encoding_label,
-        word_boundary: parse_opt_bool(raw, "wordBoundary", false)?,
+        word_boundary: parse_opt_bool(raw, "word_boundary", false)?,
         enclosing: parse_opt_bool(raw, "enclosing", false)?,
         enclosing_role,
-        exclude_comments: parse_opt_bool(raw, "excludeComments", false)?,
-        exclude_strings: parse_opt_bool(raw, "excludeStrings", false)?,
+        exclude_comments: parse_opt_bool(raw, "exclude_comments", false)?,
+        exclude_strings: parse_opt_bool(raw, "exclude_strings", false)?,
         kind,
         max_depth,
     })
@@ -280,34 +282,39 @@ mod strict_arg_tests {
     fn batch_search_query_rejects_unknown_keys_with_suggestion_and_invalid_numeric_types() {
         let typo = json!({ "type": "text", "pattern": "foo", "caseSensetive": true });
         let err = parse_single_query(typo.as_object().expect("obj")).unwrap_err();
-        assert!(err.contains("did you mean 'caseSensitive'"), "{err}");
+        assert!(err.contains("did you mean 'case_sensitive'"), "{err}");
 
-        let bad_num = json!({ "type": "text", "pattern": "foo", "maxResults": "many" });
+        let legacy_shell_style =
+            json!({ "type": "text", "pattern": "foo", "case_insensitive": true });
+        let err_ci = parse_single_query(legacy_shell_style.as_object().expect("obj")).unwrap_err();
+        assert!(err_ci.contains("did you mean 'case_sensitive'"), "{err_ci}");
+
+        let bad_num = json!({ "type": "text", "pattern": "foo", "max_results": "many" });
         let err_num = parse_single_query(bad_num.as_object().expect("obj")).unwrap_err();
-        assert!(err_num.contains("'maxResults'"), "{err_num}");
+        assert!(err_num.contains("'max_results'"), "{err_num}");
     }
 
     #[test]
     fn batch_search_query_enum_errors_list_supported_values() {
         for bad in [
-            json!({ "type": "text", "pattern": "foo", "outputMode": "bad" }),
-            json!({ "type": "text", "pattern": "foo", "outputMode": 123 }),
+            json!({ "type": "text", "pattern": "foo", "output_mode": "bad" }),
+            json!({ "type": "text", "pattern": "foo", "output_mode": 123 }),
         ] {
             let err = parse_single_query(bad.as_object().expect("obj")).unwrap_err();
             assert!(
-                err.contains("Invalid outputMode")
+                err.contains("Invalid output_mode")
                     && err.contains("(supported: content, files_with_matches, count, summary)"),
                 "{err}"
             );
         }
 
         for bad in [
-            json!({ "type": "text", "pattern": "foo", "sortBy": "size" }),
-            json!({ "type": "text", "pattern": "foo", "sortBy": true }),
+            json!({ "type": "text", "pattern": "foo", "sort_by": "size" }),
+            json!({ "type": "text", "pattern": "foo", "sort_by": true }),
         ] {
             let err = parse_single_query(bad.as_object().expect("obj")).unwrap_err();
             assert!(
-                err.contains("Invalid sortBy") && err.contains("(supported: path, mtime)"),
+                err.contains("Invalid sort_by") && err.contains("(supported: path, mtime)"),
                 "{err}"
             );
         }

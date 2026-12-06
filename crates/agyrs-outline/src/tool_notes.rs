@@ -25,7 +25,7 @@ pub(crate) fn format_empty_match_note(ctx: &EmptyMatchNoteCtx<'_>) -> String {
         && (ctx.raw_filter.is_some() || ctx.raw_kinds.is_some() || ctx.exported_only)
     {
         let exp_part = if ctx.exported_only {
-            " exportedOnly"
+            " exported_only"
         } else {
             ""
         };
@@ -83,7 +83,7 @@ pub(crate) fn format_dir_omitted_note(ctx: &DirOmittedNote<'_>) -> Option<String
         if ctx.implicit_dir_exported_only && ctx.omitted_private_symbols > 0 {
             let n = ctx.omitted_private_symbols;
             return Some(format!(
-                "({n} private {} omitted under default exportedOnly: true; pass exportedOnly: false to include private symbols)",
+                "({n} private {} omitted under default exported_only: true; pass exported_only: false to include private symbols)",
                 sym_word(n),
             ));
         }
@@ -92,19 +92,19 @@ pub(crate) fn format_dir_omitted_note(ctx: &DirOmittedNote<'_>) -> Option<String
     if ctx.effective_exported_only && !ctx.has_query_filters {
         return Some(if ctx.sections_empty {
             format!(
-                "(0 exported symbols across {} files in directory; pass exportedOnly: false to include private symbols)",
+                "(0 exported symbols across {} files in directory; pass exported_only: false to include private symbols)",
                 ctx.omitted_dir_files
             )
         } else if ctx.implicit_dir_exported_only && ctx.omitted_private_in_shown > 0 {
             let shown_priv = ctx.omitted_private_in_shown;
             format!(
-                "({} files with no exported symbols omitted, plus {shown_priv} private {} in shown files; pass exportedOnly: false to include private symbols)",
+                "({} files with no exported symbols omitted, plus {shown_priv} private {} in shown files; pass exported_only: false to include private symbols)",
                 ctx.omitted_dir_files,
                 sym_word(shown_priv),
             )
         } else {
             format!(
-                "({} files with no exported symbols omitted; pass exportedOnly: false to include private symbols)",
+                "({} files with no exported symbols omitted; pass exported_only: false to include private symbols)",
                 ctx.omitted_dir_files
             )
         });
@@ -119,7 +119,7 @@ pub(crate) fn format_dir_omitted_note(ctx: &DirOmittedNote<'_>) -> Option<String
     let priv_hint = if ctx.implicit_dir_exported_only && ctx.omitted_private_symbols > 0 {
         let n = ctx.omitted_private_symbols;
         format!(
-            "; {n} private {} omitted under default exportedOnly: true — pass exportedOnly: false to include private symbols",
+            "; {n} private {} omitted under default exported_only: true — pass exported_only: false to include private symbols",
             sym_word(n)
         )
     } else {

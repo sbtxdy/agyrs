@@ -81,8 +81,8 @@ async fn summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists() {
     let gap_out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "SUMMARY_NEEDLE", "outputMode": "summary" },
-                { "type": "text", "pattern": "ABSENT_TOKEN_XYZ", "outputMode": "summary" }
+                { "type": "text", "pattern": "SUMMARY_NEEDLE", "output_mode": "summary" },
+                { "type": "text", "pattern": "ABSENT_TOKEN_XYZ", "output_mode": "summary" }
             ]
         }),
         &ws_gap.root,
@@ -114,7 +114,7 @@ async fn summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists() {
     let clean_out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "SUMMARY_NEEDLE", "outputMode": "summary" }
+                { "type": "text", "pattern": "SUMMARY_NEEDLE", "output_mode": "summary" }
             ]
         }),
         &ws_clean.root,
@@ -155,10 +155,10 @@ async fn max_results_truncation_does_not_report_incomplete_scan() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "CAP_TOKEN", "maxResults": 2 },
-                { "type": "text", "pattern": "CAP_TOKEN", "outputMode": "files_with_matches", "maxResults": 2 },
-                { "type": "text", "pattern": "CAP_TOKEN", "outputMode": "count", "maxResults": 2 },
-                { "type": "text", "pattern": "CAP_TOKEN", "outputMode": "summary", "maxResults": 2 }
+                { "type": "text", "pattern": "CAP_TOKEN", "max_results": 2 },
+                { "type": "text", "pattern": "CAP_TOKEN", "output_mode": "files_with_matches", "max_results": 2 },
+                { "type": "text", "pattern": "CAP_TOKEN", "output_mode": "count", "max_results": 2 },
+                { "type": "text", "pattern": "CAP_TOKEN", "output_mode": "summary", "max_results": 2 }
             ]
         }),
         &ws.root,
@@ -182,12 +182,12 @@ async fn max_results_truncation_does_not_report_incomplete_scan() {
     );
     assert!(
         !out.text.contains("[incomplete scan:"),
-        "maxResults truncation must not emit incomplete scan banner:\n{}",
+        "max_results truncation must not emit incomplete scan banner:\n{}",
         out.text
     );
     assert!(
         !out.text.contains("(incomplete scan; lower bound)"),
-        "maxResults truncation must not mark summary as incomplete:\n{}",
+        "max_results truncation must not mark summary as incomplete:\n{}",
         out.text
     );
 }
@@ -209,8 +209,8 @@ async fn glob_kind_directory_all_and_validation() {
         json!({
             "queries": [
                 { "type": "glob", "pattern": "**/*", "kind": "directory" },
-                { "type": "glob", "pattern": "packages/*/", "kind": "directory", "withStats": true },
-                { "type": "glob", "pattern": "**/*", "kind": "all", "withStats": true },
+                { "type": "glob", "pattern": "packages/*/", "kind": "directory", "with_stats": true },
+                { "type": "glob", "pattern": "**/*", "kind": "all", "with_stats": true },
                 { "type": "glob", "pattern": "*", "path": "packages/alpha/index.ts", "kind": "directory" },
                 { "type": "text", "pattern": "export", "kind": "directory" },
                 { "type": "glob", "pattern": "*", "kind": "bogus" }
@@ -309,8 +309,8 @@ async fn walk_always_ignores_agyrs_edits_transient_files_even_with_include_ignor
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "TRANSIENT_PROBE", "includeIgnored": true },
-                { "type": "glob", "pattern": "**/*", "includeIgnored": true }
+                { "type": "text", "pattern": "TRANSIENT_PROBE", "include_ignored": true },
+                { "type": "glob", "pattern": "**/*", "include_ignored": true }
             ]
         }),
         &ws.root,
@@ -372,9 +372,9 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "BASE_TOKEN", "outputMode": "files_with_matches" },
-                { "type": "text", "pattern": "BASE_TOKEN", "outputMode": "count" },
-                { "type": "text", "pattern": "BASE_TOKEN", "outputMode": "content" },
+                { "type": "text", "pattern": "BASE_TOKEN", "output_mode": "files_with_matches" },
+                { "type": "text", "pattern": "BASE_TOKEN", "output_mode": "count" },
+                { "type": "text", "pattern": "BASE_TOKEN", "output_mode": "content" },
                 { "type": "glob", "pattern": "**/*.rs" }
             ]
         }),
@@ -444,7 +444,7 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
     let budget_out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "PACK_TOKEN", "maxResults": 100 }
+                { "type": "text", "pattern": "PACK_TOKEN", "max_results": 100 }
             ]
         }),
         &ws_budget.root,
@@ -500,8 +500,8 @@ async fn empty_search_results_emit_actionable_hints() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "alphafeature", "caseSensitive": true },
-                { "type": "text", "pattern": "missing_token", "caseSensitive": false, "path": "src", "fileType": "rs" },
+                { "type": "text", "pattern": "alphafeature", "case_sensitive": true },
+                { "type": "text", "pattern": "missing_token", "case_sensitive": false, "path": "src", "file_type": "rs" },
                 { "type": "glob", "pattern": "**/dist/*.js" }
             ]
         }),
@@ -522,20 +522,20 @@ async fn empty_search_results_emit_actionable_hints() {
     assert!(
         q1.contains("(no matches)")
             && q1.contains("Hint:")
-            && q1.contains("try caseSensitive: false")
-            && q1.contains("includeIgnored: true"),
+            && q1.contains("try case_sensitive: false")
+            && q1.contains("include_ignored: true"),
         "q1 missing actionable hint:\n{q1}"
     );
     assert!(
         q2.contains("(no matches)")
             && q2.contains("Hint:")
-            && q2.contains("widen 'glob'/'fileType'")
+            && q2.contains("widen 'glob'/'file_type'")
             && q2.contains("broaden 'path'"),
         "q2 missing actionable hint:\n{q2}"
     );
     assert!(
-        q3.contains("Hint: set includeIgnored: true to include gitignored/build paths."),
-        "q3 missing glob includeIgnored hint:\n{q3}"
+        q3.contains("Hint: set include_ignored: true to include gitignored/build paths."),
+        "q3 missing glob include_ignored hint:\n{q3}"
     );
 }
 
@@ -827,15 +827,15 @@ async fn empty_search_prioritizes_explicit_filters_and_bare_directory_glob_hint(
             {
                 "type": "text",
                 "pattern": "missing",
-                "wordBoundary": true,
-                "excludeComments": true,
-                "enclosingRole": "def"
+                "word_boundary": true,
+                "exclude_comments": true,
+                "enclosing_role": "def"
             },
             {
                 "type": "text",
                 "pattern": "missing",
                 "path": "src",
-                "maxDepth": 1
+                "max_depth": 1
             },
             { "type": "text", "pattern": "Alpha", "glob": "src" },
             { "type": "text", "pattern": "beta", "glob": "crates/foo" },
@@ -875,24 +875,24 @@ async fn empty_search_prioritizes_explicit_filters_and_bare_directory_glob_hint(
     let q1 = sec(0);
     assert!(
         q1.contains(
-            "Hint: disable wordBoundary; disable excludeComments; set enclosingRole: \"all\"."
+            "Hint: disable word_boundary; disable exclude_comments; set enclosing_role: \"all\"."
         ),
         "q1 explicit filter priority failed:\n{q1}"
     );
     assert!(
-        !q1.contains("caseSensitive: false") && !q1.contains("includeIgnored: true"),
+        !q1.contains("case_sensitive: false") && !q1.contains("include_ignored: true"),
         "q1 default tips crowded out explicit filters:\n{q1}"
     );
 
-    // 2) Two explicit filters appear BEFORE default `caseSensitive: false`.
+    // 2) Two explicit filters appear BEFORE default `case_sensitive: false`.
     let q2 = sec(1);
     let pos_path = q2.find("broaden 'path'").expect("broaden path tip");
     let pos_depth = q2
-        .find("increase or remove 'maxDepth'")
-        .expect("maxDepth tip");
+        .find("increase or remove 'max_depth'")
+        .expect("max_depth tip");
     let pos_case = q2
-        .find("try caseSensitive: false")
-        .expect("default caseSensitive tip");
+        .find("try case_sensitive: false")
+        .expect("default case_sensitive tip");
     assert!(
         pos_path < pos_depth && pos_depth < pos_case,
         "q2 explicit filters must precede default tips:\n{q2}"

@@ -102,7 +102,7 @@ impl<'a> BudgetPack<'a> {
         );
         let min_omitted = if total_files > 1 {
             measure_cost(&format!(
-                "\n... [+{total_files} more files; use outputMode: \"files_with_matches\"]"
+                "\n... [+{total_files} more files; use output_mode: \"files_with_matches\"]"
             ))
         } else {
             TextCost::default()

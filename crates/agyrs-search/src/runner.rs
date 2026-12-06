@@ -809,7 +809,7 @@ pub async fn run_batch_search_with_cancel(
             EXAMPLE_BATCH_SEARCH,
         ));
     };
-    const TOP_LEVEL_KEYS: &[&str] = &["cwd", "queries", "maxChars"];
+    const TOP_LEVEL_KEYS: &[&str] = &["cwd", "queries", "max_chars"];
     let unknown = collect_unknown_key_errors(
         &args_obj,
         TOP_LEVEL_KEYS,
@@ -820,7 +820,7 @@ pub async fn run_batch_search_with_cancel(
     if !unknown.is_empty() {
         return ToolOutput::err(format_unknown_keys_error("batch_search", &unknown));
     }
-    if let Err(msg) = parse_strict_optional_usize(args_obj.get("maxChars"), "maxChars") {
+    if let Err(msg) = parse_strict_optional_usize(args_obj.get("max_chars"), "max_chars") {
         return ToolOutput::err(msg);
     }
     let raw_queries = match parse_batch_queries(args_obj.get("queries")) {
@@ -828,7 +828,7 @@ pub async fn run_batch_search_with_cancel(
         Err(msg) => return ToolOutput::err(msg),
     };
     let max_chars =
-        resolve_search_max_chars(config.inline_max_bytes, None, args_obj.get("maxChars"));
+        resolve_search_max_chars(config.inline_max_bytes, None, args_obj.get("max_chars"));
     let prepared: Vec<PreparedQuery> = raw_queries
         .into_iter()
         .enumerate()

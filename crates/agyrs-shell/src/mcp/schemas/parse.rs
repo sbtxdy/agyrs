@@ -24,6 +24,7 @@ fn parse_strict<T: for<'de> Deserialize<'de>>(mut args: Value) -> Result<T, Stri
             obj.remove(*key);
         }
     }
+    crate::shared::schemas::reject_v3_legacy_keys(&args)?;
     serde_json::from_value::<T>(args).map_err(|err| err.to_string())
 }
 
@@ -54,7 +55,7 @@ struct ExecArgs {
 struct JobStartOptionsInput {
     merge_stderr: Option<bool>,
     strip_ansi: Option<bool>,
-    output_encoding: Option<StreamEncoding>,
+    encoding: Option<StreamEncoding>,
 }
 
 // Flat explicit fields instead of #[serde(flatten)] because Serde forbids combining flatten with deny_unknown_fields.
@@ -70,8 +71,11 @@ struct JobStartReadyInput {
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     regex: bool,
     stream: Option<StreamSelection>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    case_insensitive: bool,
+    #[serde(
+        default = "crate::shared::default_true",
+        deserialize_with = "crate::shared::deserialize_null_default_true"
+    )]
+    case_sensitive: bool,
     wait_ms: Option<u64>,
 }
 
@@ -169,7 +173,7 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
         Some(o) => ExecOptions {
             merge_stderr: o.merge_stderr,
             strip_ansi: o.strip_ansi,
-            output_encoding: o.output_encoding,
+            encoding: o.encoding,
             ..ExecOptions::default()
         },
         None => ExecOptions::default(),
@@ -178,7 +182,7 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
         spec: ReadySpec {
             text: r.text,
             regex: r.regex,
-            case_insensitive: r.case_insensitive,
+            case_sensitive: r.case_sensitive,
             line_end: r.line_end,
             port: r.port,
             stream: r.stream,

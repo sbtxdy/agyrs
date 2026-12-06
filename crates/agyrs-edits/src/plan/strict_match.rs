@@ -8,7 +8,7 @@ pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
     let prefix = format!("{} hunk #{}", ctx.display_path, ctx.idx + 1);
     if ctx.hunk.replace_all {
         return SingleHunkOutcome::Error(format!(
-            "{prefix}: replaceAll cannot automatically rebase a stale expectedRev; read the current file before retrying"
+            "{prefix}: replace_all cannot automatically rebase a stale expected_rev; read the current file before retrying"
         ));
     }
     if ctx.hunk.regex || ctx.hunk.end_target.is_some() {

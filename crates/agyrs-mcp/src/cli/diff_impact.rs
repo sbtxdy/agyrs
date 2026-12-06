@@ -120,19 +120,19 @@ pub(crate) async fn run_diff_impact_cli(
     let runtime_cfg = common.runtime_config();
     if !common.no_ipc {
         let mut ipc_args = Map::from_iter([
-            ("withCallers".to_string(), json!(request.with_callers)),
+            ("with_callers".to_string(), json!(request.with_callers)),
             (
-                "maxCallersPerSymbol".to_string(),
+                "max_callers_per_symbol".to_string(),
                 json!(request.max_callers_per_symbol),
             ),
         ]);
-        insert_if_true(&mut ipc_args, "withTests", request.with_tests);
+        insert_if_true(&mut ipc_args, "with_tests", request.with_tests);
         insert_opt(&mut ipc_args, "base", request.base.as_deref());
         insert_if_true(&mut ipc_args, "staged", request.staged);
         if !request.paths.is_empty() {
             ipc_args.insert("paths".to_string(), json!(request.paths));
         }
-        insert_opt(&mut ipc_args, "maxChars", request.max_chars);
+        insert_opt(&mut ipc_args, "max_chars", request.max_chars);
         if let Some(out) = try_forward_cli_ipc(
             "diff_impact",
             &mut ipc_args,

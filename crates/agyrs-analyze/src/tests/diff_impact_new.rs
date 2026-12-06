@@ -122,7 +122,7 @@ export function render(x: string, raw: boolean): string {
     );
 
     let out = run_diff_impact(
-        json!({ "withCallers": true }),
+        json!({ "with_callers": true }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
@@ -199,7 +199,7 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
 
     // 1. base_cwd is repo_a, target is absolute path in repo_b.
     let from_repo_a = run_diff_impact(
-        json!({ "paths": [&abs_b], "withCallers": false }),
+        json!({ "paths": [&abs_b], "with_callers": false }),
         repo_a.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -219,7 +219,7 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
 
     // 2. base_cwd is not even a git repository, target is absolute path in repo_b.
     let from_non_git = run_diff_impact(
-        json!({ "paths": [&abs_b], "withCallers": false }),
+        json!({ "paths": [&abs_b], "with_callers": false }),
         non_git.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -238,7 +238,7 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
 
     // 3. Cross-repository paths must fail with an actionable cwd hint.
     let cross = run_diff_impact(
-        json!({ "paths": [&abs_a, &abs_b], "withCallers": false }),
+        json!({ "paths": [&abs_a, &abs_b], "with_callers": false }),
         repo_a.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer,
@@ -285,7 +285,7 @@ pub fn build_widget(id: u32) -> Widget {
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
     let only_untracked = run_diff_impact(
-        json!({ "withCallers": false }),
+        json!({ "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer.clone(),
@@ -329,7 +329,7 @@ pub fn build_widget(id: u32) -> Widget {
         "pub fn existing(delta: i32) -> i32 { 1 + delta }\n",
     );
     let combined = run_diff_impact(
-        json!({ "withCallers": false }),
+        json!({ "with_callers": false }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
         analyzer,

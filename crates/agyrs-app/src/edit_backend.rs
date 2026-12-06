@@ -432,10 +432,10 @@ mod tests {
             ow_err.text
         );
 
-        // 3. renameTo on hardlinked source is rejected.
+        // 3. rename_to on hardlinked source is rejected.
         let ren_err = agyrs_edits::run_apply_edits(
             serde_json::json!({
-                "edits": [{ "path": "a.txt", "renameTo": "c.txt" }]
+                "edits": [{ "path": "a.txt", "rename_to": "c.txt" }]
             }),
             &dir,
             cfg,

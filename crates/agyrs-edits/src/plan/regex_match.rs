@@ -234,7 +234,7 @@ fn build_regex_not_found_error(
         let hit_line = offset_to_line(ctx.line_starts, ctx.window_start + m.start());
         multiline_hit_line = Some(hit_line);
         hint_section.push_str(&format!(
-            "\n  Hint: pattern uses ^/$ without multiline mode; add regexFlags: \"m\" (would match near line {hit_line})"
+            "\n  Hint: pattern uses ^/$ without multiline mode; add regex_flags: \"m\" (would match near line {hit_line})"
         ));
     }
 
@@ -246,7 +246,7 @@ fn build_regex_not_found_error(
     {
         let hit_label = format_match_line_range(ctx.line_starts, m.start(), m.len(), "L");
         hint_section.push_str(&format!(
-            "\n  Hint: regex matched outside range at {hit_label} — adjust startLine/endLine or omit them."
+            "\n  Hint: regex matched outside range at {hit_label} — adjust start_line/end_line or omit them."
         ));
     }
 
@@ -394,7 +394,7 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
         let snippets =
             format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: regex matched {} times (lines: {lines}). Provide startLine/endLine, narrow the pattern, or set replaceAll: true.{snippets}",
+            "{} hunk #{}: regex matched {} times (lines: {lines}). Provide start_line/end_line, narrow the pattern, or set replace_all: true.{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             spans.len()

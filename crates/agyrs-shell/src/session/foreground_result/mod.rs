@@ -605,10 +605,10 @@ pub(crate) fn assemble_handoff_result(
                 page_bytes,
                 strip_ansi: strip_ansi_out,
                 filter_regex: None,
-                case_insensitive: None,
+                case_sensitive: None,
                 context_lines: None,
                 max_matches: None,
-                output_encoding: None,
+                encoding: None,
             }));
         }
     }

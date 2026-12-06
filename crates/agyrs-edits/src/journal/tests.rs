@@ -55,7 +55,7 @@ async fn checkpoint_rollback_guards_entire_batch_and_preserves_bytes() {
     assert_eq!(fs::read(root.join("b")).expect("intact"), b"child");
     checkpoint(
         root,
-        json!({"action":"rollback","target":"start","paths":["b"],"dryRun":true}),
+        json!({"action":"rollback","target":"start","paths":["b"],"dry_run":true}),
     )
     .await;
     assert!(root.join("b").exists());
@@ -83,7 +83,7 @@ async fn renames_restore_overwritten_destinations_and_checkpoint_history() {
     fs::write(root.join("a"), "left").expect("seed a");
     fs::write(root.join("b"), "right").expect("seed b");
     checkpoint(root, json!({"action":"mark","label":"start"})).await;
-    let tx = apply(root, json!([{"path":"a","renameTo":"b","overwrite":true}])).await;
+    let tx = apply(root, json!([{"path":"a","rename_to":"b","overwrite":true}])).await;
     let id = tx
         .split("[tx: ")
         .nth(1)
@@ -93,7 +93,7 @@ async fn renames_restore_overwritten_destinations_and_checkpoint_history() {
         .expect("id");
     apply(
         root,
-        json!([{"path":"b","renameTo":"c","target":"left","replacement":"final"}]),
+        json!([{"path":"b","rename_to":"c","target":"left","replacement":"final"}]),
     )
     .await;
     checkpoint(root, json!({"action":"rollback","target":id})).await;
@@ -222,7 +222,7 @@ async fn directory_only_rollback_lists_and_counts_removed_and_recreated_director
     for (target, should_exist) in [("before", false), ("empty-dir", true)] {
         let dry = checkpoint(
             root,
-            json!({"action":"rollback","target":target,"dryRun":true}),
+            json!({"action":"rollback","target":target,"dry_run":true}),
         )
         .await;
         assert!(
@@ -239,7 +239,7 @@ async fn directory_only_rollback_lists_and_counts_removed_and_recreated_director
     }
     let noop_dry = checkpoint(
         root,
-        json!({"action":"rollback","target":"empty-dir","dryRun":true}),
+        json!({"action":"rollback","target":"empty-dir","dry_run":true}),
     )
     .await;
     assert_eq!(noop_dry, "No changes to restore.");
@@ -324,7 +324,7 @@ async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readon
 
     // 1. With allow_outside_cwd = false, rollback touching outside-cwd paths must fail closed.
     let dry_denied = run_checkpoint_with_outside_cwd(
-        json!({"action": "rollback", "target": "start", "dryRun": true, "paths": ["../outside/ext.txt"]}),
+        json!({"action": "rollback", "target": "start", "dry_run": true, "paths": ["../outside/ext.txt"]}),
         &ws,
         cfg(),
         false,
@@ -398,9 +398,9 @@ async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readon
             ro_path_blocked.text
         );
 
-        // 3. Opt-in allow_outside_cwd = true allows dryRun & selective rollback on non-read-only external files.
+        // 3. Opt-in allow_outside_cwd = true allows dry_run & selective rollback on non-read-only external files.
         let dry_ok = run_checkpoint_with_outside_cwd(
-            json!({"action": "rollback", "target": "start", "dryRun": true, "paths": ["../outside/ext.txt"]}),
+            json!({"action": "rollback", "target": "start", "dry_run": true, "paths": ["../outside/ext.txt"]}),
             &ws,
             cfg(),
             true,
@@ -572,7 +572,7 @@ async fn aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_pat
     );
 
     let escape_ckpt = run_checkpoint_with_outside_cwd(
-        json!({"action": "rollback", "target": "base", "dryRun": true, "paths": ["escape_dir/secret.txt"]}),
+        json!({"action": "rollback", "target": "base", "dry_run": true, "paths": ["escape_dir/secret.txt"]}),
         &alias_ws,
         cfg(),
         false,
@@ -596,7 +596,7 @@ async fn aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_pat
     }
 
     let dry_canon = run_checkpoint_with_outside_cwd(
-        json!({"action": "rollback", "target": "base", "dryRun": true, "paths": [file_a.to_string_lossy()]}),
+        json!({"action": "rollback", "target": "base", "dry_run": true, "paths": [file_a.to_string_lossy()]}),
         &alias_ws,
         cfg(),
         false,
@@ -772,12 +772,12 @@ async fn checkpoint_diff_filters_by_paths_and_rejects_invalid_action_flags() {
     );
 
     for bad_diff in [
-        json!({"action": "diff", "target": "start", "dryRun": true}),
+        json!({"action": "diff", "target": "start", "dry_run": true}),
         json!({"action": "diff", "target": "start", "force": true}),
     ] {
         let out = run_checkpoint(bad_diff, root, cfg()).await;
         assert!(
-            out.is_error && out.text.contains("dryRun and force apply only to rollback"),
+            out.is_error && out.text.contains("dry_run and force apply only to rollback"),
             "{}",
             out.text
         );
@@ -885,7 +885,7 @@ async fn exclusive_latest_target_returns_actionable_baseline_hint() {
     );
     let rb1 = checkpoint(
         root,
-        json!({"action": "rollback", "target": tx1, "dryRun": true}),
+        json!({"action": "rollback", "target": tx1, "dry_run": true}),
     )
     .await;
     assert!(
@@ -1369,12 +1369,12 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
     fs::write(e2e.join("a.txt"), "chain-start\n").expect("seed a");
     fs::write(e2e.join("CaseName.txt"), "case-start\n").expect("seed CaseName");
     checkpoint(&e2e, json!({"action": "mark", "label": "base"})).await;
-    apply(&e2e, json!([{"path": "a.txt", "renameTo": "b.txt"}])).await;
+    apply(&e2e, json!([{"path": "a.txt", "rename_to": "b.txt"}])).await;
     apply(
         &e2e,
         json!([
-            {"path": "b.txt", "renameTo": "c.txt"},
-            {"path": "CaseName.txt", "renameTo": "casename.txt"}
+            {"path": "b.txt", "rename_to": "c.txt"},
+            {"path": "CaseName.txt", "rename_to": "casename.txt"}
         ]),
     )
     .await;
@@ -1463,7 +1463,7 @@ async fn checkpoint_target_last_and_rollback_range_summary() {
 
     let dry_last = checkpoint(
         root,
-        json!({"action": "rollback", "target": "last", "dryRun": true}),
+        json!({"action": "rollback", "target": "last", "dry_run": true}),
     )
     .await;
     assert!(
@@ -1818,5 +1818,29 @@ async fn checkpoint_mark_rejects_reserved_initial_and_rollback_initial_hits_t000
             .resolve(&canon_ws, "initial")
             .expect("resolve initial"),
         0
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_rejects_legacy_dry_run_key_loudly() {
+    let dir = TestDir::new("checkpoint-legacy-key");
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "v0\n").expect("seed a.txt");
+    apply(
+        root,
+        json!([{"path": "a.txt", "target": "v0", "replacement": "v1"}]),
+    )
+    .await;
+
+    let out = run_checkpoint(
+        json!({"action": "rollback", "target": "last", "dryRun": true}),
+        root,
+        cfg(),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("Unknown parameter 'dryRun' (did you mean 'dry_run'?)"),
+        "expected loud dryRun hint: {}",
+        out.text
     );
 }

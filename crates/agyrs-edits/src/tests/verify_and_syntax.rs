@@ -66,7 +66,7 @@ async fn two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code() 
                 "hunks": [{ "target": "41", "replacement": "42" }]
             }],
             "verify": verify_cmd,
-            "maxVerifyChars": 700
+            "max_verify_chars": 700
         }),
         dir.path(),
         cfg,
@@ -100,10 +100,10 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     fs::write(&good_path, orig_good).expect("write good");
     fs::write(&bad_path, orig_bad).expect("write bad");
 
-    // 1. Invalid syntaxCheck argument rejected in Phase 0
+    // 1. Invalid syntax_check argument rejected in Phase 0
     let invalid = run_with_syntax(
         json!({
-            "syntaxCheck": "bogus",
+            "syntax_check": "bogus",
             "edits": [{ "path": "good.rs", "hunks": [{ "target": "a = 1", "replacement": "a = 2" }] }]
         }),
         &dir,
@@ -112,18 +112,18 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     .await;
     assert!(invalid.is_error);
     assert!(
-        invalid.text.contains("Invalid 'syntaxCheck' value")
+        invalid.text.contains("Invalid 'syntax_check' value")
             && invalid
                 .text
                 .contains(r#"expected "off", "warn", or "strict""#),
-        "unexpected invalid syntaxCheck error: {}",
+        "unexpected invalid syntax_check error: {}",
         invalid.text
     );
 
-    // 2. strict + bestEffort=false aborts entire batch with 0 files modified
+    // 2. strict + best_effort=false aborts entire batch with 0 files modified
     let strict_fail = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [
                 { "path": "good.rs", "hunks": [{ "target": "let a = 1;", "replacement": "let a = 10;" }] },
                 { "path": "bad.rs", "hunks": [{ "target": "    let b = 2;\n}", "replacement": "    let b = 20;" }] }
@@ -149,11 +149,11 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     assert_eq!(fs::read_to_string(&good_path).expect("good"), orig_good);
     assert_eq!(fs::read_to_string(&bad_path).expect("bad"), orig_bad);
 
-    // 3. strict also catches syntax errors during dryRun
+    // 3. strict also catches syntax errors during dry_run
     let dry_fail = run_with_syntax(
         json!({
-            "dryRun": true,
-            "syntaxCheck": "strict",
+            "dry_run": true,
+            "syntax_check": "strict",
             "edits": [{ "path": "bad.rs", "hunks": [{ "target": "let b = 2;", "replacement": "let b = SYNTAX_ERR;" }] }]
         }),
         &dir,
@@ -167,11 +167,11 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
             .contains("Syntax check failed (strict) [effects: none]:")
     );
 
-    // 4. strict + bestEffort=true commits good.rs and skips bad.rs
+    // 4. strict + best_effort=true commits good.rs and skips bad.rs
     let partial = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
-            "bestEffort": true,
+            "syntax_check": "strict",
+            "best_effort": true,
             "edits": [
                 { "path": "good.rs", "hunks": [{ "target": "let a = 1;", "replacement": "let a = 10;" }] },
                 { "path": "bad.rs", "hunks": [{ "target": "    let b = 2;\n}", "replacement": "    let b = 20;" }] }
@@ -197,7 +197,7 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
         orig_bad
     );
 
-    // 5. UTF-16LE BOM file is properly decoded for syntaxCheck
+    // 5. UTF-16LE BOM file is properly decoded for syntax_check
     let utf16_path = dir.path().join("win_code.rs");
     let orig_utf16 = encode_text_buffer(
         "fn win() {\r\n    let ok = 1;\r\n}\r\n",
@@ -207,7 +207,7 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     fs::write(&utf16_path, &orig_utf16).expect("write utf16");
     let utf16_fail = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{ "path": "win_code.rs", "hunks": [{ "target": "let ok = 1;", "replacement": "let bad = SYNTAX_ERR;" }] }]
         }),
         &dir,
@@ -227,8 +227,8 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     .expect("write draft");
     let ren_fail = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
-            "edits": [{ "path": "draft.txt", "renameTo": "promoted.rs" }]
+            "syntax_check": "strict",
+            "edits": [{ "path": "draft.txt", "rename_to": "promoted.rs" }]
         }),
         &dir,
         default_cfg(),
@@ -276,7 +276,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
             .contains("SYNTAX_ERR")
     );
 
-    // 2. Warn with showDiff + tight byte budget preserves first line and Syntax warnings
+    // 2. Warn with show_diff + tight byte budget preserves first line and Syntax warnings
     fs::write(&file, clean).expect("reset clean");
     let tight_cfg = EditsRuntimeConfig {
         inline_max_bytes: 500,
@@ -284,7 +284,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
         workspace_engine: None,
     };
     let warn_diff = run_with_syntax(
-        json!({ "syntaxCheck": true, "showDiff": true, "edits": warn_edits }),
+        json!({ "syntax_check": true, "show_diff": true, "edits": warn_edits }),
         &dir,
         tight_cfg,
     )
@@ -306,7 +306,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
         workspace_engine: None,
     };
     let warn_verify = run_with_syntax(
-        json!({ "syntaxCheck": "warn", "verify": "echo warn-verify-ok", "edits": warn_edits }),
+        json!({ "syntax_check": "warn", "verify": "echo warn-verify-ok", "edits": warn_edits }),
         &dir,
         verify_cfg,
     )
@@ -325,10 +325,10 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
         warn_verify.text
     );
 
-    // 4. Warn with dryRun surfaces warnings without touching disk or breaking Dry run header
+    // 4. Warn with dry_run surfaces warnings without touching disk or breaking Dry run header
     fs::write(&file, clean).expect("reset clean");
     let warn_dry = run_with_syntax(
-        json!({ "dryRun": true, "syntaxCheck": "warn", "edits": warn_edits }),
+        json!({ "dry_run": true, "syntax_check": "warn", "edits": warn_edits }),
         &dir,
         default_cfg(),
     )
@@ -340,7 +340,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
 
     // 5. Off mode ("off" and false) emits no syntax warnings
     let off_str = run_with_syntax(
-        json!({ "syntaxCheck": "off", "edits": warn_edits }),
+        json!({ "syntax_check": "off", "edits": warn_edits }),
         &dir,
         default_cfg(),
     )
@@ -350,7 +350,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
 
     fs::write(&file, clean).expect("reset clean");
     let off_bool = run_with_syntax(
-        json!({ "syntaxCheck": false, "edits": warn_edits }),
+        json!({ "syntax_check": false, "edits": warn_edits }),
         &dir,
         default_cfg(),
     )
@@ -369,7 +369,7 @@ async fn syntax_check_delta_avoids_false_positives_on_preexisting_errors() {
     // 1. Clean edit shifting pre-existing syntax error to another line must NOT trigger strict failure
     let clean_edit = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "legacy.rs",
                 "hunks": [{ "target": "fn a() {}", "replacement": "fn a() {\n    let added = 0;\n}" }]
@@ -389,7 +389,7 @@ async fn syntax_check_delta_avoids_false_positives_on_preexisting_errors() {
     // 2. Adding a duplicate error increases multiset count (1 -> 2) and reports only the 1 net-new issue
     let dup_err = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "legacy.rs",
                 "hunks": [{ "target": "let ok = 1;", "replacement": "let ok = 1;\nlet broken = SYNTAX_ERR_OLD;" }]
@@ -415,7 +415,7 @@ async fn syntax_check_delta_avoids_false_positives_on_preexisting_errors() {
     // 3. Adding a distinct new error in warn mode warns ONLY about the new error
     let new_err = run_with_syntax(
         json!({
-            "syntaxCheck": "warn",
+            "syntax_check": "warn",
             "edits": [{
                 "path": "legacy.rs",
                 "hunks": [{ "target": "let ok = 1;", "replacement": "let ok = SYNTAX_ERR_NEW;" }]
@@ -455,7 +455,7 @@ async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexistin
 
     let fix_first = run_apply_edits_with_provider(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "many_errors.rs",
                 "target": "fn f_000() { let v_000 = ; }",
@@ -476,7 +476,7 @@ async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexistin
     // Introducing an unclosed brace while fixing error #2 must still be blocked by strict check.
     let break_brace = run_apply_edits_with_provider(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "many_errors.rs",
                 "target": "fn f_001() { let v_001 = ; }",
@@ -504,7 +504,7 @@ async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexistin
     fs::write(&mock_path, &mock_src).expect("seed mock_many.rs");
     let fix_mock = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "mock_many.rs",
                 "target": "let e_00 = SYNTAX_ERR_00;",
@@ -527,7 +527,7 @@ async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexistin
     }
     let burst_err = run_with_syntax(
         json!({
-            "syntaxCheck": "strict",
+            "syntax_check": "strict",
             "edits": [{
                 "path": "burst.rs",
                 "create": twenty_five_new

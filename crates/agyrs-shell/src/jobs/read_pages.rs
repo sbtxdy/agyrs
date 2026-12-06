@@ -94,7 +94,7 @@ pub(crate) fn select_pages_with_snapshot(
             max_matches: req.options.max_matches.unwrap_or(DEFAULT_MAX_MATCHES),
             offset,
             strip_ansi,
-            encoding: req.options.output_encoding,
+            encoding: req.options.encoding,
         };
         let (res, tail_snap) = if capture_snapshot {
             select_log_lines_with_snapshot(ch, &params)
@@ -265,11 +265,11 @@ pub(super) fn attach_job_read_hint(
             )
             .with_filter(
                 req.options.filter_regex.as_deref(),
-                req.options.case_insensitive,
+                req.options.case_sensitive,
                 req.options.context_lines,
                 req.options.max_matches,
             )
-            .with_output_encoding(req.options.output_encoding),
+            .with_encoding(req.options.encoding),
         );
         if let Some(obj) = result.as_object_mut() {
             obj.insert("read_hint".to_string(), json!(hint));
@@ -290,7 +290,7 @@ pub(super) fn attach_job_read_hint(
                 target,
                 &clipped_streams,
                 screen_budget,
-                req.options.output_encoding,
+                req.options.encoding,
             );
             cached_page_bytes = Some((clipped_streams.clone(), suggested));
             suggested
@@ -319,7 +319,7 @@ pub(super) fn attach_job_read_hint(
                             target,
                             &trunc.streams,
                             screen_budget,
-                            req.options.output_encoding,
+                            req.options.encoding,
                         );
                         cached_page_bytes = Some((trunc.streams.clone(), s));
                         s
@@ -397,7 +397,7 @@ pub(super) fn attach_job_read_hint(
             target,
             &streams,
             screen_budget,
-            req.options.output_encoding,
+            req.options.encoding,
         ),
     };
     let scalable_page = req.ready.is_none()
@@ -551,11 +551,11 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
             )
             .with_filter(
                 ctx.req.options.filter_regex.as_deref(),
-                ctx.req.options.case_insensitive,
+                ctx.req.options.case_sensitive,
                 ctx.req.options.context_lines,
                 ctx.req.options.max_matches,
             )
-            .with_output_encoding(ctx.req.options.output_encoding),
+            .with_encoding(ctx.req.options.encoding),
         );
         map.insert("read_hint".to_string(), json!(hint));
     }

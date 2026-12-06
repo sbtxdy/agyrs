@@ -46,7 +46,7 @@ macro_rules! local_mac {
     let cfg = OutlineRuntimeConfig::default();
 
     let out = block_on(run_quick_outline(
-        json!({ "paths": ["lib.rs"], "exportedOnly": true }),
+        json!({ "paths": ["lib.rs"], "exported_only": true }),
         &ws.dir,
         cfg,
     ));
@@ -691,7 +691,7 @@ export function runPipeline(
     // Mid budget: smaller than full (with F4 fields) but large enough for docs + fn signature without F4 fields
     let mid_cap = full.text.len().saturating_sub(80);
     let mid = block_on(run_quick_outline(
-        json!({ "paths": ["ladder.ts"], "signatures": true, "maxChars": mid_cap }),
+        json!({ "paths": ["ladder.ts"], "signatures": true, "max_chars": mid_cap }),
         &ws.dir,
         OutlineRuntimeConfig::with_inline_max_bytes(mid_cap),
     ));
@@ -717,7 +717,7 @@ export function runPipeline(
     // Very tight budget: drops all the way to bare outline and MUST emit explicit notice
     let bare_cap = 220usize;
     let bare = block_on(run_quick_outline(
-        json!({ "paths": ["ladder.ts"], "signatures": true, "maxChars": bare_cap }),
+        json!({ "paths": ["ladder.ts"], "signatures": true, "max_chars": bare_cap }),
         &ws.dir,
         OutlineRuntimeConfig::with_inline_max_bytes(bare_cap),
     ));

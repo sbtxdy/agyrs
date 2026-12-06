@@ -70,7 +70,7 @@ async fn injected_runner_obeys_rollback_and_exposes_only_reachable_clipped_logs(
         let limit = cfg.inline_max_bytes;
         let out = run_apply_edits_with_services(
             json!({"edits":[{"path":"edited.txt","hunks":[{"target":"before","replacement":"after"}]}],
-                "verify":"dummy", "maxVerifyChars":300, "rollbackOnVerifyFail":rollback}),
+                "verify":"dummy", "max_verify_chars":300, "rollback_on_verify_fail":rollback}),
             dir.path(), cfg, None,
             EditServices { verify_runner:Some(&runner), log_read_enabled:enabled, ..Default::default() },
         ).await;
@@ -103,7 +103,7 @@ async fn expired_request_skips_local_spawn_and_rolls_back() {
     std::fs::write(&path, "before").expect("seed");
     let output = run_apply_edits_with_services(
         json!({"edits":[{"path":"edited.txt","hunks":[{"target":"before","replacement":"after"}]}],
-            "verify":"echo ran > marker.txt", "verifyTimeoutSec":1, "rollbackOnVerifyFail":true}),
+            "verify":"echo ran > marker.txt", "verify_timeout_ms":1000, "rollback_on_verify_fail":true}),
         dir.path(),
         default_cfg(),
         None,
@@ -127,7 +127,7 @@ async fn disabled_execution_rejects_string_object_and_cwd_before_writing() {
     for (key, value) in [
         ("verify", json!("exit 0")),
         ("verify", json!({"command":"exit 0"})),
-        ("verifyCwd", json!(".")),
+        ("verify_cwd", json!(".")),
     ] {
         let mut args = json!({"edits":[{"path":"sample.txt","hunks":[{"target":"before","replacement":"after"}]}]});
         args[key] = value;
@@ -144,7 +144,7 @@ async fn disabled_execution_rejects_string_object_and_cwd_before_writing() {
                 && denied.text.contains("Command execution is disabled")
         );
         if key == "verify" {
-            args["dryRun"] = json!(true);
+            args["dry_run"] = json!(true);
             let dry =
                 run_apply_edits_with_services(args, dir.path(), default_cfg(), None, services)
                     .await;
@@ -287,7 +287,7 @@ async fn pending_log_is_retained_only_when_exposed_to_caller() {
         };
         let out = run_apply_edits_with_services(
             json!({"edits":[{"path":"ok.txt","hunks":[{"target":"a","replacement":"b"}]}],
-                "verify":"dummy", "maxVerifyChars":200}),
+                "verify":"dummy", "max_verify_chars":200}),
             dir.path(),
             default_cfg(),
             None,
@@ -348,7 +348,7 @@ async fn call_timeout_secs_bounds_inline_verify_deadline() {
     cfg.call_timeout_secs = 8;
     let out = run_apply_edits_with_services(
         json!({"edits":[{"path":"x.txt","hunks":[{"target":"before","replacement":"after"}]}],
-            "verify":"dummy", "verifyTimeoutSec":60}),
+            "verify":"dummy", "verify_timeout_ms":60000}),
         dir.path(),
         cfg,
         None,
@@ -448,7 +448,7 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
     drop(_l1);
     drop(_l2);
 
-    // 2. Verify fails with rollbackOnVerifyFail: true while the edited file becomes locked before rollback.
+    // 2. Verify fails with rollback_on_verify_fail: true while the edited file becomes locked before rollback.
     struct LockDuringVerify {
         target: std::path::PathBuf,
         guard: Mutex<Option<std::fs::File>>,
@@ -496,7 +496,7 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
     };
     let rb_out = run_apply_edits_with_services(
         json!({"edits":[{"path":"rb.txt","hunks":[{"target":"before","replacement":"after"}]}],
-            "verify":"fail", "maxVerifyChars":150, "rollbackOnVerifyFail":true}),
+            "verify":"fail", "max_verify_chars":150, "rollback_on_verify_fail":true}),
         dir.path(),
         default_cfg(),
         None,

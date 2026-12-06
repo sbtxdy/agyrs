@@ -76,7 +76,7 @@ pub fn validate_readiness(ready: &ReadySpec, merged: bool) -> Result<Option<Rege
     if ready.regex
         && let Some(ref text) = ready.text
     {
-        let compiled = compile_log_pattern(text, ready.case_insensitive)
+        let compiled = compile_log_pattern(text, !ready.case_sensitive)
             .map_err(|e| e.replacen("log regex", "ready.text", 1))?;
         return Ok(Some(compiled));
     }
@@ -94,7 +94,7 @@ pub(crate) async fn observe_readiness(
         let spec = ReadyTextSpec {
             pattern: text.clone(),
             is_regex: ready.regex,
-            case_insensitive: ready.case_insensitive,
+            case_insensitive: !ready.case_sensitive,
             line_end: ready.line_end,
             stream: ready.stream.unwrap_or(StreamSelection::Both),
             abort_on_text: ready.abort_on_text.clone().unwrap_or_default(),
@@ -110,7 +110,7 @@ pub(crate) async fn observe_readiness(
             abort_on_text: ready.abort_on_text.clone().unwrap_or_default(),
             abort_on_error: ready.abort_on_error,
             abort_stream: ready.stream.unwrap_or(StreamSelection::Both),
-            case_insensitive: ready.case_insensitive,
+            case_insensitive: !ready.case_sensitive,
         };
         let out = wait_for_port(job, &spec, opts, cancel).await;
         return to_json_map(&out);
@@ -122,7 +122,7 @@ pub(crate) async fn observe_readiness(
             ready.abort_on_text.as_deref().unwrap_or(&[]),
             ready.abort_on_error,
             ready.stream.unwrap_or(StreamSelection::Both),
-            ready.case_insensitive,
+            !ready.case_sensitive,
             opts,
             cancel,
         )

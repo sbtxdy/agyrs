@@ -145,13 +145,13 @@ pub(crate) async fn run_dep_graph_cli(
             ("paths".to_string(), json!(request.paths)),
             ("direction".to_string(), json!(dir_str)),
             ("depth".to_string(), json!(request.depth)),
-            ("detectCycles".to_string(), json!(request.detect_cycles)),
+            ("detect_cycles".to_string(), json!(request.detect_cycles)),
             (
-                "includeExternal".to_string(),
+                "include_external".to_string(),
                 json!(request.include_external),
             ),
         ]);
-        insert_opt(&mut ipc_args, "maxChars", request.max_chars);
+        insert_opt(&mut ipc_args, "max_chars", request.max_chars);
         if let Some(out) = try_forward_cli_ipc(
             "dep_graph",
             &mut ipc_args,

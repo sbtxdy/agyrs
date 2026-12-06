@@ -172,7 +172,7 @@ fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
         known_python_dir: None,
     };
     let out_hint = diagnose_failure_hint(&ctx_out).expect("stdout encoding hint expected");
-    assert!(out_hint.contains("options.output_encoding"));
+    assert!(out_hint.contains("options.encoding"));
 
     // If stderr has bytes (even plain ASCII), must NOT hint stdout_encoding
     let stderr_nonempty = OutputChannel::new(StreamEncoding::Auto, true);
@@ -206,7 +206,7 @@ fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
     assert!(
         diagnose_failure_hint(&ctx_err_bad)
             .unwrap()
-            .contains("options.output_encoding")
+            .contains("options.encoding")
     );
 }
 

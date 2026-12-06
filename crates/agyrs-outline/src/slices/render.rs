@@ -76,30 +76,30 @@ fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
             if rem == 0 {
                 vec![
                     format!(
-                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from startLine={line}]",
+                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from start_line={line}]",
                         loc.path
                     ),
                     format!(
-                        "{prefix}[slices[{}]: continue from startLine={line}]",
+                        "{prefix}[slices[{}]: continue from start_line={line}]",
                         loc.order
                     ),
                 ]
             } else {
                 vec![
                     format!(
-                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from startLine={line}; {rem} more slice{plural} omitted]",
+                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from start_line={line}; {rem} more slice{plural} omitted]",
                         loc.path
                     ),
                     format!(
-                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from startLine={line}; +{rem} more]",
+                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from start_line={line}; +{rem} more]",
                         loc.path
                     ),
                     format!(
-                        "{prefix}[slices[{}]: continue from startLine={line}; +{rem} more]",
+                        "{prefix}[slices[{}]: continue from start_line={line}; +{rem} more]",
                         loc.order
                     ),
                     format!(
-                        "{prefix}[slices[{}]: continue from startLine={line}]",
+                        "{prefix}[slices[{}]: continue from start_line={line}]",
                         loc.order
                     ),
                 ]
@@ -109,30 +109,30 @@ fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
             if rem == 0 {
                 vec![
                     format!(
-                        "{prefix}[{} omitted for budget; continue from startLine={line}]",
+                        "{prefix}[{} omitted for budget; continue from start_line={line}]",
                         loc.path
                     ),
                     format!(
-                        "{prefix}[slices[{}]: continue from startLine={line}]",
+                        "{prefix}[slices[{}]: continue from start_line={line}]",
                         loc.order
                     ),
                 ]
             } else {
                 vec![
                     format!(
-                        "{prefix}[{} omitted for budget; continue from startLine={line}; {rem} more slice{plural} omitted]",
+                        "{prefix}[{} omitted for budget; continue from start_line={line}; {rem} more slice{plural} omitted]",
                         loc.path
                     ),
                     format!(
-                        "{prefix}[{} omitted for budget; continue from startLine={line}; +{rem} more]",
+                        "{prefix}[{} omitted for budget; continue from start_line={line}; +{rem} more]",
                         loc.path
                     ),
                     format!(
-                        "{prefix}[slices[{}]: continue from startLine={line}; +{rem} more]",
+                        "{prefix}[slices[{}]: continue from start_line={line}; +{rem} more]",
                         loc.order
                     ),
                     format!(
-                        "{prefix}[slices[{}]: continue from startLine={line}]",
+                        "{prefix}[slices[{}]: continue from start_line={line}]",
                         loc.order
                     ),
                 ]
@@ -374,21 +374,21 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Str
             let mut suffixes = Vec::new();
             if line < window.end {
                 if let Some(more) = &more_suffix {
-                    suffixes.push(format!("; continue from startLine={}{more}]", line + 1));
+                    suffixes.push(format!("; continue from start_line={}{more}]", line + 1));
                 }
-                suffixes.push(format!("; continue from startLine={}]", line + 1));
+                suffixes.push(format!("; continue from start_line={}]", line + 1));
             } else if let Some(next) = entries.get(1) {
                 match next {
                     Entry::Slice(_, next_win) => {
                         let extra = entries.len().saturating_sub(2);
                         if extra > 0 {
                             suffixes.push(format!(
-                                "; continue slices[{}] from startLine={} (+{extra} more)]",
+                                "; continue slices[{}] from start_line={} (+{extra} more)]",
                                 next_win.order, next_win.start
                             ));
                         }
                         suffixes.push(format!(
-                            "; continue slices[{}] from startLine={}]",
+                            "; continue slices[{}] from start_line={}]",
                             next_win.order, next_win.start
                         ));
                     }
@@ -411,12 +411,12 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Str
                 let extra = entries.len().saturating_sub(2);
                 if extra > 0 {
                     suffixes.push(format!(
-                        "; continue slices[{}] from startLine={} (+{extra} more)]",
+                        "; continue slices[{}] from start_line={} (+{extra} more)]",
                         next_win.order, next_win.start
                     ));
                 }
                 suffixes.push(format!(
-                    "; continue slices[{}] from startLine={}]",
+                    "; continue slices[{}] from start_line={}]",
                     next_win.order, next_win.start
                 ));
             } else if let Some(more) = &more_suffix {
@@ -467,7 +467,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Str
         }
     }
     let hint = format!(
-        "Output budget too small ({bytes} bytes, {chars} chars); increase maxChars or the inline byte limit."
+        "Output budget too small ({bytes} bytes, {chars} chars); increase max_chars or the inline byte limit."
     );
     slice_safe_chars(slice_utf8_bytes(&hint, bytes), chars).to_owned()
 }

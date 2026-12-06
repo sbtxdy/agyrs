@@ -348,7 +348,7 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                 ),
                 (
                     "log_read",
-                    json!({ "job_id": "j1", "options": { "output_encoding": "latin1" } }),
+                    json!({ "job_id": "j1", "options": { "encoding": "latin1" } }),
                     "latin1",
                 ),
                 (
@@ -360,6 +360,16 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                     "job_wait",
                     json!({ "job_id": "j1", "search_resume": { "offset_bytes": 0 } }),
                     "search_resume",
+                ),
+                (
+                    "exec",
+                    json!({ "command": "true", "options": { "output_encoding": "auto" } }),
+                    "did you mean 'encoding'?",
+                ),
+                (
+                    "job_start",
+                    json!({ "command": "true", "ready": { "text": "ok", "case_insensitive": true } }),
+                    "did you mean 'case_sensitive'?",
                 ),
                 ("doctor", json!({}), "not found"),
                 ("wsl_doctor", json!({}), "not found"),
@@ -408,7 +418,7 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
             let ok_encoding = client
                 .call_tool_json(
                     "log_read",
-                    json!({ "job_id": job_id, "options": { "output_encoding": "auto" } }),
+                    json!({ "job_id": job_id, "options": { "encoding": "auto" } }),
                 )
                 .await;
             assert_eq!(ok_encoding["job_id"], json!(job_id));

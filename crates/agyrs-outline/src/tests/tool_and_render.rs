@@ -24,11 +24,11 @@ fn quick_outline_tool_handles_filter_exported_only_utf16_and_validation() {
 
     let cfg = OutlineRuntimeConfig::default();
 
-    // exportedOnly + filter
+    // exported_only + filter
     let res = block_on(run_quick_outline(
         json!({
             "paths": ["mod.ts"],
-            "exportedOnly": true,
+            "exported_only": true,
             "filter": "/alpha|fetch/i"
         }),
         &ws.dir,
@@ -42,7 +42,7 @@ fn quick_outline_tool_handles_filter_exported_only_utf16_and_validation() {
 
     // UTF-16LE BOM auto-detection + unsupported file type
     let res2 = block_on(run_quick_outline(
-        json!({ "files": ["utf16.ts", "unknown.xyz"] }),
+        json!({ "paths": ["utf16.ts", "unknown.xyz"] }),
         &ws.dir,
         cfg,
     ));
@@ -110,7 +110,7 @@ fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
     );
     let tight_cap = 1_200usize;
     let tight = block_on(run_quick_outline(
-        json!({ "paths": ["emoji_测试🚀.md"], "maxChars": tight_cap }),
+        json!({ "paths": ["emoji_测试🚀.md"], "max_chars": tight_cap }),
         &ws.dir,
         OutlineRuntimeConfig::with_inline_max_bytes(tight_cap),
     ));
@@ -277,14 +277,14 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
 }
 
 #[test]
-fn parse_quick_outline_from_json_validates_aliases_priority_and_unsafe_paths() {
+fn parse_quick_outline_from_json_validates_priority_and_unsafe_paths() {
     let parsed = parse_quick_outline_from_json(&json!({
-        "outlines": [" src/a.rs "],
+        "paths": [" src/a.rs "],
         "signatures": true,
         "view": "names",
-        "exportedOnly": "true",
+        "exported_only": "true",
         "filter": "  foo  ",
-        "maxChars": 2048
+        "max_chars": 2048
     }))
     .expect("valid request");
     assert_eq!(parsed.paths, vec!["src/a.rs"]);
@@ -485,7 +485,7 @@ fn quick_outline_extracts_common_base_dir_for_deep_multi_file_paths() {
                 "packages/workspace-core/src/handlers/beta.rs",
                 "packages/workspace-core/src/services/gamma.rs"
             ],
-            "maxChars": tight_cap
+            "max_chars": tight_cap
         }),
         &ws.dir,
         OutlineRuntimeConfig::with_inline_max_bytes(tight_cap),
@@ -585,7 +585,7 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
         json!({
             "paths": ["api.rs", "peer.rs"],
             "signatures": true,
-            "maxChars": mod_cap
+            "max_chars": mod_cap
         }),
         &ws.dir,
         OutlineRuntimeConfig::with_inline_max_bytes(mod_cap),
@@ -618,7 +618,7 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
         json!({
             "paths": ["api.rs"],
             "signatures": true,
-            "maxChars": tiny_cap
+            "max_chars": tiny_cap
         }),
         &ws.dir,
         OutlineRuntimeConfig::with_inline_max_bytes(tiny_cap),

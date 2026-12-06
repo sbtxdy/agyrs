@@ -105,7 +105,7 @@ pub struct CompactChannelsArgs<'a> {
     pub cwd: &'a Path,
     pub compactor: &'a dyn BuildOutputCompactor,
     pub screen_budget: Option<usize>,
-    pub output_encoding: Option<StreamEncoding>,
+    pub encoding: Option<StreamEncoding>,
 }
 
 /// Capture bounded head+tail UTF-8 output from an [`OutputChannel`] for [`BuildOutputCompactor`].
@@ -149,14 +149,14 @@ pub fn compact_channels_to_budget(
     mut measure_wire_len: impl FnMut(&str) -> usize,
 ) -> Option<String> {
     let stdout_raw = if args.include_stdout {
-        capture_channel_for_compact_with_encoding(args.stdout, args.output_encoding)
+        capture_channel_for_compact_with_encoding(args.stdout, args.encoding)
     } else {
         String::new()
     };
     let stderr_raw = if args.merge_stderr || !args.include_stderr {
         String::new()
     } else {
-        capture_channel_for_compact_with_encoding(args.stderr, args.output_encoding)
+        capture_channel_for_compact_with_encoding(args.stderr, args.encoding)
     };
     let initial_cap = match args.screen_budget {
         Some(budget) => {

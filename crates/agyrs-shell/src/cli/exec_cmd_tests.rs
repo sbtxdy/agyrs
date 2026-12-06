@@ -407,8 +407,8 @@ async fn real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir() {
 }
 
 #[tokio::test]
-async fn real_git_bash_named_flags_tail_bytes_and_output_encoding() {
-    if !require_git_bash("real_git_bash_named_flags_tail_bytes_and_output_encoding").await {
+async fn real_git_bash_named_flags_tail_bytes_and_encoding() {
+    if !require_git_bash("real_git_bash_named_flags_tail_bytes_and_encoding").await {
         return;
     }
     let work = std::env::temp_dir().join(format!("agyrs-cli-exec-n2-{}", Uuid::new_v4()));
@@ -439,7 +439,7 @@ async fn real_git_bash_named_flags_tail_bytes_and_output_encoding() {
             command: Some(
                 r#"printf '\x2d\x4e\x87\x65'; printf '\x19\x95\xef\x8b' >&2"#.to_string(),
             ),
-            output_encoding: Some("utf-16le".to_string()),
+            encoding: Some("utf-16le".to_string()),
             ..ExecArgs::default()
         },
         None,
@@ -466,10 +466,10 @@ async fn named_flag_validation_rejects_invalid_values_without_git_bash() {
         (
             ExecArgs {
                 command: Some("echo hi".to_string()),
-                output_encoding: Some("bogus".to_string()),
+                encoding: Some("bogus".to_string()),
                 ..ExecArgs::default()
             },
-            "--output-encoding",
+            "--encoding",
         ),
         (
             ExecArgs {

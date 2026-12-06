@@ -312,7 +312,7 @@ fn is_non_idempotent_write(tool_name: &str, args: &Map<String, Value>) -> bool {
     (tool_name == "apply_edits"
         || tool_name == "checkpoint"
             && args.get("action").and_then(Value::as_str) == Some("rollback"))
-        && args.get("dryRun") != Some(&Value::Bool(true))
+        && args.get("dry_run") != Some(&Value::Bool(true))
         || tool_name == "checkpoint" && args.get("action").and_then(Value::as_str) == Some("mark")
 }
 
@@ -389,8 +389,8 @@ where
                 .get("can_verify")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            req.args.get("dryRun").and_then(Value::as_bool) == Some(true),
-            ["verify", "verifyCwd"]
+            req.args.get("dry_run").and_then(Value::as_bool) == Some(true),
+            ["verify", "verify_cwd"]
                 .iter()
                 .any(|key| req.args.get(*key).is_some_and(|v| !v.is_null())),
         )

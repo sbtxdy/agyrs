@@ -95,10 +95,10 @@ pub async fn run_apply_edits_with_services(
         .entered_at
         .get_or_insert_with(std::time::Instant::now);
     let verify_present = args.get("verify").is_some_and(|value| !value.is_null())
-        || args.get("verifyCwd").is_some_and(|value| !value.is_null());
+        || args.get("verify_cwd").is_some_and(|value| !value.is_null());
     if let Some(out) = check_verify_permission(
         services.command_execution_allowed,
-        args.get("dryRun").and_then(Value::as_bool) == Some(true),
+        args.get("dry_run").and_then(Value::as_bool) == Some(true),
         verify_present,
     ) {
         return clamp_output_to_bytes(out, config.inline_max_bytes);
@@ -266,7 +266,7 @@ async fn run_transaction(
     };
 
     // Phase 1: plan every file in memory and capture CAS snapshots.
-    let (plans, mut errors) = plan_batch_entries(&batch.all_entries, conflicts);
+    let (plans, mut errors) = plan_batch_entries(&batch.all_entries, batch.strict_rev, conflicts);
     if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
         return format_abort_result(&errors, batch.best_effort, max_bytes);
     }
@@ -516,13 +516,14 @@ async fn run_transaction(
         } else {
             agyrs_core::limits::MCP_CALL_BUDGET_SEC
         };
-        let safe_budget_cap = if effective_call_budget > INLINE_VERIFY_CLEANUP_HEADROOM_SECS {
+        let safe_budget_cap_ms = if effective_call_budget > INLINE_VERIFY_CLEANUP_HEADROOM_SECS {
             effective_call_budget - INLINE_VERIFY_CLEANUP_HEADROOM_SECS
         } else {
             effective_call_budget.saturating_sub(1).max(1)
-        };
+        }
+        .saturating_mul(1_000);
         let deadline = call_started
-            + std::time::Duration::from_secs(batch.verify_timeout_sec.min(safe_budget_cap));
+            + std::time::Duration::from_millis(batch.verify_timeout_ms.min(safe_budget_cap_ms));
         let verify_outcome = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             norm_base: &batch.norm_base,

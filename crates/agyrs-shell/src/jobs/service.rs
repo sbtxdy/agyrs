@@ -57,15 +57,18 @@ impl StreamSelection {
 }
 
 /// Readiness specification supplied to `job_wait` or `job_start`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadySpec {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub regex: bool,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    pub case_insensitive: bool,
+    #[serde(
+        default = "crate::shared::default_true",
+        deserialize_with = "crate::shared::deserialize_null_default_true"
+    )]
+    pub case_sensitive: bool,
     #[serde(default)]
     pub line_end: Option<bool>,
     #[serde(default)]
@@ -76,6 +79,21 @@ pub struct ReadySpec {
     pub abort_on_text: Option<Vec<String>>,
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub abort_on_error: bool,
+}
+
+impl Default for ReadySpec {
+    fn default() -> Self {
+        Self {
+            text: None,
+            regex: false,
+            case_sensitive: true,
+            line_end: None,
+            port: None,
+            stream: None,
+            abort_on_text: None,
+            abort_on_error: false,
+        }
+    }
 }
 
 /// Output paging, line selection, and ANSI options for `log_read` / `job_wait`.
@@ -93,11 +111,11 @@ pub struct ReadOptions {
     #[serde(default)]
     pub max_matches: Option<usize>,
     #[serde(default)]
-    pub case_insensitive: Option<bool>,
+    pub case_sensitive: Option<bool>,
     #[serde(default)]
     pub strip_ansi: Option<bool>,
     #[serde(default)]
-    pub output_encoding: Option<StreamEncoding>,
+    pub encoding: Option<StreamEncoding>,
     #[serde(default)]
     pub verify_compact: Option<bool>,
 }
@@ -144,7 +162,7 @@ pub struct PayloadRenderOptions {
     pub include_command: bool,
     pub summary: bool,
     pub strip_ansi: bool,
-    pub output_encoding: Option<StreamEncoding>,
+    pub encoding: Option<StreamEncoding>,
     pub skip_spill_stat: bool,
     pub skip_silence_probe: bool,
 }
@@ -159,7 +177,7 @@ impl Default for PayloadRenderOptions {
             include_command: true,
             summary: false,
             strip_ansi: true,
-            output_encoding: None,
+            encoding: None,
             skip_spill_stat: false,
             skip_silence_probe: false,
         }
@@ -326,7 +344,7 @@ fn channel_payload_inner(
                         tail_budget,
                         req_offset.is_none(),
                         opts.strip_ansi,
-                        opts.output_encoding,
+                        opts.encoding,
                     );
                     (
                         Cow::Owned(win.text),
@@ -357,7 +375,7 @@ fn channel_payload_inner(
                     channel,
                     limit,
                     opts.strip_ansi,
-                    opts.output_encoding,
+                    opts.encoding,
                 ) {
                     result.insert(format!("{stream_name}_tail"), json!(tail));
                 }
@@ -496,12 +514,12 @@ pub fn suggested_log_page_bytes(
     suggested_log_page_bytes_with_encoding(target, streams, screen_budget, None)
 }
 
-/// Same as [`suggested_log_page_bytes`], honoring an explicit `output_encoding` override.
+/// Same as [`suggested_log_page_bytes`], honoring an explicit `encoding` override.
 pub fn suggested_log_page_bytes_with_encoding(
     target: &ReadTarget,
     streams: &[&str],
     screen_budget: usize,
-    output_encoding: Option<StreamEncoding>,
+    encoding: Option<StreamEncoding>,
 ) -> usize {
     let opts = PayloadRenderOptions {
         include_command: false,
@@ -543,7 +561,7 @@ pub fn suggested_log_page_bytes_with_encoding(
         settled,
         metadata_bytes,
         screen_budget,
-        output_encoding,
+        encoding,
     )
 }
 
@@ -633,22 +651,22 @@ mod tests {
     #[test]
     fn ready_spec_accepts_null_for_optional_bools_and_rejects_unknown_fields() {
         let spec: ReadySpec = serde_json::from_str(
-            r#"{"text":"ready","regex":null,"case_insensitive":null,"line_end":null,"port":null,"stream":null,"abort_on_text":null}"#,
+            r#"{"text":"ready","regex":null,"case_sensitive":null,"line_end":null,"port":null,"stream":null,"abort_on_text":null}"#,
         )
         .expect("null optional fields must deserialize to defaults");
         assert_eq!(spec.text.as_deref(), Some("ready"));
         assert!(!spec.regex);
-        assert!(!spec.case_insensitive);
+        assert!(spec.case_sensitive);
         assert_eq!(spec.line_end, None);
         assert_eq!(spec.port, None);
         assert_eq!(spec.stream, None);
         assert_eq!(spec.abort_on_text, None);
 
         let explicit: ReadySpec =
-            serde_json::from_str(r#"{"text":"ok","regex":true,"case_insensitive":true}"#)
+            serde_json::from_str(r#"{"text":"ok","regex":true,"case_sensitive":false}"#)
                 .expect("explicit booleans must deserialize");
         assert!(explicit.regex);
-        assert!(explicit.case_insensitive);
+        assert!(!explicit.case_sensitive);
 
         assert!(
             serde_json::from_str::<ReadySpec>(r#"{"text":"ready","regex":"true"}"#).is_err(),

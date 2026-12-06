@@ -133,7 +133,7 @@ pub(crate) fn validate_execute_request_with_cache(
 
     let filter = match req.options.filter_regex.as_ref() {
         Some(pat) => {
-            let ci = req.options.case_insensitive.unwrap_or(false);
+            let ci = !req.options.case_sensitive.unwrap_or(true);
             let key = (pat.clone(), ci);
             if let Some(re) = filter_cache.get(&key) {
                 Some(re.clone())

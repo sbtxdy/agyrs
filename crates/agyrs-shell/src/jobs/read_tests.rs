@@ -1472,7 +1472,7 @@ async fn filter_regex_max_matches_under_screen_budget_emits_next_offset_read_hin
             compact: Some(true),
             options: ReadOptions {
                 filter_regex: Some("match_".to_string()),
-                case_insensitive: Some(true),
+                case_sensitive: Some(false),
                 context_lines: Some(0),
                 max_matches: Some(2),
                 ..ReadOptions::default()
@@ -1499,7 +1499,7 @@ async fn filter_regex_max_matches_under_screen_budget_emits_next_offset_read_hin
     );
     assert_eq!(hint1["offset_bytes"].as_u64(), Some(next1));
     assert_eq!(hint1["options"]["filter_regex"].as_str(), Some("match_"));
-    assert_eq!(hint1["options"]["case_insensitive"].as_bool(), Some(true));
+    assert_eq!(hint1["options"]["case_sensitive"].as_bool(), Some(false));
     assert_eq!(hint1["options"]["context_lines"].as_u64(), Some(0));
     assert_eq!(hint1["options"]["max_matches"].as_u64(), Some(2));
 
@@ -1511,7 +1511,7 @@ async fn filter_regex_max_matches_under_screen_budget_emits_next_offset_read_hin
             compact: Some(true),
             options: ReadOptions {
                 filter_regex: Some("match_".to_string()),
-                case_insensitive: Some(true),
+                case_sensitive: Some(false),
                 context_lines: Some(0),
                 max_matches: Some(2),
                 ..ReadOptions::default()
@@ -1540,7 +1540,7 @@ async fn filter_regex_max_matches_under_screen_budget_emits_next_offset_read_hin
             compact: Some(true),
             options: ReadOptions {
                 filter_regex: Some("match_".to_string()),
-                case_insensitive: Some(true),
+                case_sensitive: Some(false),
                 context_lines: Some(0),
                 max_matches: Some(2),
                 ..ReadOptions::default()
@@ -2178,7 +2178,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
         "expected binary omission under auto encoding: {auto_read}"
     );
 
-    // Byte-offset paging with `output_encoding: "utf-16le"` decodes cleanly across pages.
+    // Byte-offset paging with `encoding: "utf-16le"` decodes cleanly across pages.
     let mut assembled = String::new();
     let mut cursor = 0u64;
     loop {
@@ -2189,7 +2189,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
                 offset_bytes: Some(cursor),
                 options: ReadOptions {
                     tail_bytes: Some(24),
-                    output_encoding: Some(StreamEncoding::Utf16Le),
+                    encoding: Some(StreamEncoding::Utf16Le),
                     ..ReadOptions::default()
                 },
                 ..ReadJobRequest::default()
@@ -2217,7 +2217,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
                 tail_bytes: Some(36),
-                output_encoding: Some(StreamEncoding::Utf16Le),
+                encoding: Some(StreamEncoding::Utf16Le),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -2243,7 +2243,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
                 tail_lines: Some(1),
-                output_encoding: Some(StreamEncoding::Utf16Le),
+                encoding: Some(StreamEncoding::Utf16Le),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -2266,7 +2266,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
                 filter_regex: Some("boom_utf16".to_string()),
-                output_encoding: Some(StreamEncoding::Utf16Le),
+                encoding: Some(StreamEncoding::Utf16Le),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -2288,7 +2288,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
                 verify_compact: Some(true),
-                output_encoding: Some(StreamEncoding::Utf16Le),
+                encoding: Some(StreamEncoding::Utf16Le),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -2312,8 +2312,8 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
         u16_vc["read_hint"]
             .as_str()
             .unwrap_or("")
-            .contains(r#""output_encoding":"utf-16le""#),
-        "read_hint should preserve output_encoding: {u16_vc}"
+            .contains(r#""encoding":"utf-16le""#),
+        "read_hint should preserve encoding: {u16_vc}"
     );
 
     // 2. GB18030 raw bytes captured under `StreamEncoding::Auto`.
@@ -2341,7 +2341,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             stream: Some(StreamSelection::Stdout),
             offset_bytes: Some(0),
             options: ReadOptions {
-                output_encoding: Some(StreamEncoding::Gb18030),
+                encoding: Some(StreamEncoding::Gb18030),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -2361,7 +2361,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
                 filter_regex: Some("构建失败".to_string()),
-                output_encoding: Some(StreamEncoding::Gb18030),
+                encoding: Some(StreamEncoding::Gb18030),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -2382,7 +2382,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
                 verify_compact: Some(true),
-                output_encoding: Some(StreamEncoding::Gb18030),
+                encoding: Some(StreamEncoding::Gb18030),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()

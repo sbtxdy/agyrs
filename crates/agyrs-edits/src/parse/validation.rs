@@ -8,7 +8,8 @@ use crate::commit::fs_ops::{
 };
 use crate::parse::batch_merge::merge_and_validate_entries;
 use crate::parse::diagnostics::{
-    TOP_LEVEL_EXTRA_ALLOWED, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS, collect_unknown_key_errors,
+    TOP_LEVEL_EXTRA_ALLOWED, TOP_LEVEL_FOLDED_HINTS, TOP_LEVEL_KEYS, VERIFY_SPEC_FOLDED_HINTS,
+    VERIFY_SPEC_KEYS, collect_unknown_key_errors,
 };
 use crate::parse::hunk_parse::parse_and_normalize_input_edits;
 use crate::render::format::format_error_bullets_within_bytes;
@@ -19,8 +20,8 @@ use crate::types::{
 use agyrs_core::args::{parse_optional_bool, with_validation_example};
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::limits::{
-    DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
-    compute_max_verify_chars_upper,
+    DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
+    MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_max_verify_chars_upper,
 };
 use agyrs_core::paths::validate_existing_dir;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
@@ -94,13 +95,24 @@ pub(crate) fn parse_positive_u64(val: &Value, field: &str) -> Result<u64, String
     ))
 }
 
+fn parse_verify_timeout_ms_val(val: &Value, field: &str) -> Result<u64, String> {
+    let ms = parse_positive_u64(val, field)?;
+    if !(MIN_VERIFY_TIMEOUT_MS..=MAX_VERIFY_TIMEOUT_MS).contains(&ms) {
+        return Err(format!(
+            "Invalid '{field}': {val} (must be an integer between {MIN_VERIFY_TIMEOUT_MS} and {MAX_VERIFY_TIMEOUT_MS} ms)"
+        ));
+    }
+    Ok(ms)
+}
+
 struct TopLevelOptions {
     dry_run: bool,
     best_effort: bool,
     show_diff: bool,
     rollback_on_verify_fail: bool,
+    strict_rev: bool,
     syntax_check: SyntaxCheckMode,
-    verify_timeout_sec: Option<u64>,
+    verify_timeout_ms: Option<u64>,
     max_verify_chars: Option<usize>,
 }
 
@@ -109,40 +121,41 @@ fn validate_top_level_options(
     max_bytes: usize,
 ) -> Result<TopLevelOptions, ToolOutput> {
     let mut errors = Vec::new();
-    let dry_run = parse_bool_field(obj, "dryRun", &mut errors);
-    let best_effort = parse_bool_field(obj, "bestEffort", &mut errors);
-    let show_diff = parse_bool_field(obj, "showDiff", &mut errors);
-    let rollback_on_verify_fail = match obj.get("rollbackOnVerifyFail") {
+    let dry_run = parse_bool_field(obj, "dry_run", &mut errors);
+    let best_effort = parse_bool_field(obj, "best_effort", &mut errors);
+    let show_diff = parse_bool_field(obj, "show_diff", &mut errors);
+    let rollback_on_verify_fail = match obj.get("rollback_on_verify_fail") {
         None | Some(Value::Null) => false,
         Some(v) => match parse_optional_bool(Some(v)) {
             Some(b) => b,
             None => {
-                errors.push("'rollbackOnVerifyFail' must be a boolean".to_string());
+                errors.push("'rollback_on_verify_fail' must be a boolean".to_string());
                 false
             }
         },
     };
-    let syntax_check = match obj.get("syntaxCheck") {
+    let strict_rev = parse_bool_field(obj, "strict_rev", &mut errors);
+    let syntax_check = match obj.get("syntax_check") {
         None | Some(Value::Null) => SyntaxCheckMode::Warn,
         Some(Value::Bool(true)) => SyntaxCheckMode::Warn,
         Some(Value::Bool(false)) => SyntaxCheckMode::Off,
         Some(Value::String(s)) => s.parse::<SyntaxCheckMode>().unwrap_or_else(|()| {
             errors.push(format!(
-                "Invalid 'syntaxCheck' value \"{s}\": expected \"off\", \"warn\", or \"strict\""
+                "Invalid 'syntax_check' value \"{s}\": expected \"off\", \"warn\", or \"strict\""
             ));
             SyntaxCheckMode::Warn
         }),
         Some(other) => {
             errors.push(format!(
-                "Invalid 'syntaxCheck' value {other}: expected \"off\", \"warn\", or \"strict\""
+                "Invalid 'syntax_check' value {other}: expected \"off\", \"warn\", or \"strict\""
             ));
             SyntaxCheckMode::Warn
         }
     };
-    let verify_timeout_sec = match obj.get("verifyTimeoutSec") {
+    let verify_timeout_ms = match obj.get("verify_timeout_ms") {
         None | Some(Value::Null) => None,
-        Some(v) => match parse_positive_u64(v, "verifyTimeoutSec") {
-            Ok(secs) => Some(secs),
+        Some(v) => match parse_verify_timeout_ms_val(v, "verify_timeout_ms") {
+            Ok(ms) => Some(ms),
             Err(err) => {
                 errors.push(err);
                 None
@@ -151,9 +164,9 @@ fn validate_top_level_options(
     };
     let verify_chars_upper = compute_max_verify_chars_upper(max_bytes);
     let verify_chars_min = MIN_VERIFY_MAX_CHARS.min(verify_chars_upper);
-    let max_verify_chars = match obj.get("maxVerifyChars") {
+    let max_verify_chars = match obj.get("max_verify_chars") {
         None | Some(Value::Null) => None,
-        Some(v) => match parse_positive_u64(v, "maxVerifyChars") {
+        Some(v) => match parse_positive_u64(v, "max_verify_chars") {
             Ok(raw) => Some(
                 usize::try_from(raw)
                     .unwrap_or(usize::MAX)
@@ -173,8 +186,9 @@ fn validate_top_level_options(
         best_effort,
         show_diff,
         rollback_on_verify_fail,
+        strict_rev,
         syntax_check,
-        verify_timeout_sec,
+        verify_timeout_ms,
         max_verify_chars,
     })
 }
@@ -205,7 +219,7 @@ fn parse_verify_spec_json(
     obj: &Map<String, Value>,
     max_bytes: usize,
 ) -> Result<Option<VerifySpec>, ToolOutput> {
-    let top_verify_cwd = parse_opt_non_empty_cwd(obj, "verifyCwd", "verifyCwd", max_bytes)?;
+    let top_verify_cwd = parse_opt_non_empty_cwd(obj, "verify_cwd", "verify_cwd", max_bytes)?;
     let parsed = match obj.get("verify") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.trim().is_empty() => {
@@ -217,10 +231,16 @@ fn parse_verify_spec_json(
         Some(Value::String(s)) => Some(VerifySpec {
             command: s.clone(),
             cwd: None,
-            timeout_sec: None,
+            timeout_ms: None,
         }),
         Some(Value::Object(map)) => {
-            let unknown = collect_unknown_key_errors(map, VERIFY_SPEC_KEYS, &[], &[], "verify.");
+            let unknown = collect_unknown_key_errors(
+                map,
+                VERIFY_SPEC_KEYS,
+                &[],
+                VERIFY_SPEC_FOLDED_HINTS,
+                "verify.",
+            );
             if !unknown.is_empty() {
                 return Err(format_validation_errors_with_example(&unknown, max_bytes));
             }
@@ -234,22 +254,22 @@ fn parse_verify_spec_json(
                 }
             };
             let cwd = parse_opt_non_empty_cwd(map, "cwd", "verify.cwd", max_bytes)?;
-            let timeout_sec = match map.get("timeoutSec") {
+            let timeout_ms = match map.get("timeout_ms") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(
-                    parse_positive_u64(v, "verify.timeoutSec")
+                    parse_verify_timeout_ms_val(v, "verify.timeout_ms")
                         .map_err(|err| validation_example_err(&err, max_bytes))?,
                 ),
             };
             Some(VerifySpec {
                 command: cmd,
                 cwd,
-                timeout_sec,
+                timeout_ms,
             })
         }
         Some(_) => {
             return Err(validation_example_err(
-                "'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
+                "'verify' must be a command string or { command, cwd?, timeout_ms? } object.",
                 max_bytes,
             ));
         }
@@ -257,14 +277,14 @@ fn parse_verify_spec_json(
 
     match (parsed, top_verify_cwd) {
         (None, Some(_)) => Err(validation_example_err(
-            "'verifyCwd' requires 'verify'.",
+            "'verify_cwd' requires 'verify'.",
             max_bytes,
         )),
         (Some(mut spec), Some(top_cwd)) => {
             if let Some(ref nested_cwd) = spec.cwd {
                 if nested_cwd != &top_cwd {
                     return Err(validation_example_err(
-                        "Conflicting 'verifyCwd' and 'verify.cwd' values (omit legacy 'verify.cwd' or pass matching paths).",
+                        "Conflicting 'verify_cwd' and 'verify.cwd' values (omit legacy 'verify.cwd' or pass matching paths).",
                         max_bytes,
                     ));
                 }
@@ -286,7 +306,7 @@ fn validate_verify_timeout_conflict(
         && top != nested
     {
         return Err(validation_example_err(
-            "Conflicting 'verifyTimeoutSec' and 'verify.timeoutSec' values (omit legacy 'verify.timeoutSec' or pass matching seconds).",
+            "Conflicting 'verify_timeout_ms' and 'verify.timeout_ms' values (omit legacy 'verify.timeout_ms' or pass matching ms).",
             max_bytes,
         ));
     }
@@ -306,8 +326,13 @@ pub fn parse_apply_edits_from_json(
         ));
     };
 
-    let unknown_top =
-        collect_unknown_key_errors(obj, TOP_LEVEL_KEYS, TOP_LEVEL_EXTRA_ALLOWED, &[], "");
+    let unknown_top = collect_unknown_key_errors(
+        obj,
+        TOP_LEVEL_KEYS,
+        TOP_LEVEL_EXTRA_ALLOWED,
+        TOP_LEVEL_FOLDED_HINTS,
+        "",
+    );
     if !unknown_top.is_empty() {
         return Err(format_validation_errors_with_example(
             &unknown_top,
@@ -319,8 +344,8 @@ pub fn parse_apply_edits_from_json(
     let opts = validate_top_level_options(obj, max_bytes)?;
     let verify = parse_verify_spec_json(obj, max_bytes)?;
     validate_verify_timeout_conflict(
-        opts.verify_timeout_sec,
-        verify.as_ref().and_then(|v| v.timeout_sec),
+        opts.verify_timeout_ms,
+        verify.as_ref().and_then(|v| v.timeout_ms),
         max_bytes,
     )?;
 
@@ -369,8 +394,9 @@ pub fn parse_apply_edits_from_json(
         show_diff: opts.show_diff,
         syntax_check: opts.syntax_check,
         rollback_on_verify_fail: opts.rollback_on_verify_fail,
+        strict_rev: opts.strict_rev,
         verify,
-        verify_timeout_sec: opts.verify_timeout_sec,
+        verify_timeout_ms: opts.verify_timeout_ms,
         max_verify_chars: opts.max_verify_chars,
     })
 }
@@ -438,35 +464,47 @@ pub(crate) fn prepare_request_batch(
         }
     }
 
-    for (zero_hit, field) in [
-        (request.verify_timeout_sec == Some(0), "verifyTimeoutSec"),
+    for (bad_val, field) in [
+        (request.verify_timeout_ms, "verify_timeout_ms"),
         (
-            request.verify.as_ref().and_then(|v| v.timeout_sec) == Some(0),
-            "verify.timeoutSec",
+            request.verify.as_ref().and_then(|v| v.timeout_ms),
+            "verify.timeout_ms",
         ),
-        (request.max_verify_chars == Some(0), "maxVerifyChars"),
     ] {
-        if zero_hit {
+        if let Some(ms) = bad_val
+            && !(MIN_VERIFY_TIMEOUT_MS..=MAX_VERIFY_TIMEOUT_MS).contains(&ms)
+        {
             return Err(validation_example_err(
-                &format!("Invalid '{field}': 0 (must be an integer >= 1)"),
+                &format!(
+                    "Invalid '{field}': {ms} (must be an integer between {MIN_VERIFY_TIMEOUT_MS} and {MAX_VERIFY_TIMEOUT_MS} ms)"
+                ),
                 max_bytes,
             ));
         }
     }
+    if request.max_verify_chars == Some(0) {
+        return Err(validation_example_err(
+            "Invalid 'max_verify_chars': 0 (must be an integer >= 1)",
+            max_bytes,
+        ));
+    }
 
     validate_verify_timeout_conflict(
-        request.verify_timeout_sec,
-        request.verify.as_ref().and_then(|v| v.timeout_sec),
+        request.verify_timeout_ms,
+        request.verify.as_ref().and_then(|v| v.timeout_ms),
         max_bytes,
     )?;
-    let call_budget = config.call_timeout_secs.max(1);
-    let verify_timeout_sec = request
+    let call_budget_ms = config.call_timeout_secs.max(1).saturating_mul(1_000);
+    let verify_timeout_ms = request
         .verify
         .as_ref()
-        .and_then(|v| v.timeout_sec)
-        .or(request.verify_timeout_sec)
-        .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SEC)
-        .clamp(1, call_budget);
+        .and_then(|v| v.timeout_ms)
+        .or(request.verify_timeout_ms)
+        .unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS)
+        .clamp(
+            MIN_VERIFY_TIMEOUT_MS,
+            call_budget_ms.max(MIN_VERIFY_TIMEOUT_MS),
+        );
     let verify_chars_upper = compute_max_verify_chars_upper(max_bytes);
     let max_verify_chars = request
         .max_verify_chars
@@ -492,8 +530,9 @@ pub(crate) fn prepare_request_batch(
         show_diff: request.show_diff,
         syntax_check: request.syntax_check,
         rollback_on_verify_fail: request.rollback_on_verify_fail,
+        strict_rev: request.strict_rev,
         verify: request.verify,
-        verify_timeout_sec,
+        verify_timeout_ms,
         max_verify_chars,
         writable_roots,
         norm_base,

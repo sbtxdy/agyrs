@@ -32,7 +32,7 @@ pub fn format_file_locator(file: &str, match_lines: &[usize], max_lines: usize) 
 fn more_files_footer(leftover: usize, with_hint: bool) -> String {
     let noun = if leftover == 1 { "file" } else { "files" };
     let hint = if with_hint {
-        "; use outputMode: \"files_with_matches\""
+        "; use output_mode: \"files_with_matches\""
     } else {
         ""
     };

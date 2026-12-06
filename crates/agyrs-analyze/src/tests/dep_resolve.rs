@@ -161,7 +161,7 @@ pub fn run() -> i32 {
             "paths": ["crates/app-bin/src/main.rs"],
             "direction": "deps",
             "depth": 2,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -188,7 +188,7 @@ pub fn run() -> i32 {
             "paths": ["crates/core-lib/src/util.rs"],
             "direction": "rdeps",
             "depth": 1,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -512,7 +512,7 @@ export const out = fmt(add(1, 2)) + VERSION;
             "paths": ["apps/web/src/main.ts"],
             "direction": "deps",
             "depth": 1,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         npm_dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -563,8 +563,8 @@ packages:
             "paths": ["apps/site/src/app.ts"],
             "direction": "deps",
             "depth": 1,
-            "detectCycles": false,
-            "includeExternal": true
+            "detect_cycles": false,
+            "include_external": true
         }),
         pnpm_dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -605,7 +605,7 @@ packages:
             "paths": ["packages/core/src/index.ts"],
             "direction": "rdeps",
             "depth": 1,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         arr_dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -738,7 +738,7 @@ func main() {
         json!({
             "paths": ["backend/cmd/server/main.go"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         poly.path(),
         AnalyzeRuntimeConfig::default(),
@@ -804,7 +804,7 @@ func main() {
         json!({
             "paths": ["services/billing/cmd/main.go"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         multi.path(),
         AnalyzeRuntimeConfig::default(),
@@ -974,7 +974,7 @@ async fn dep_graph_discovers_python_monorepo_subpackages_end_to_end() {
             json!({
                 "paths": ["backend/app/main.py", "services/api/src/api/main.py"],
                 "direction": "both",
-                "includeExternal": true
+                "include_external": true
             }),
             dir.path(),
             cfg,
@@ -1032,7 +1032,7 @@ mod plat;
         json!({
             "paths": ["src/lib.rs"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -1058,7 +1058,7 @@ mod plat;
         json!({
             "paths": ["src/foo.rs"],
             "direction": "deps",
-            "includeExternal": true
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),

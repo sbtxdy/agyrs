@@ -382,7 +382,7 @@ mod tests {
             "in",
             "--merge-stderr",
             "--no-strip-ansi",
-            "--output-encoding",
+            "--encoding",
             "gb18030",
             "--tail-bytes",
             "2048",
@@ -410,7 +410,7 @@ mod tests {
                 assert_eq!(a.stdin.as_deref(), Some("in"));
                 assert!(a.merge_stderr);
                 assert!(a.no_strip_ansi);
-                assert_eq!(a.output_encoding.as_deref(), Some("gb18030"));
+                assert_eq!(a.encoding.as_deref(), Some("gb18030"));
                 assert_eq!(a.tail_bytes, Some(2048));
                 assert_eq!(a.tail_lines, Some(10));
                 assert_eq!(a.filter_regex.as_deref(), Some("hi"));

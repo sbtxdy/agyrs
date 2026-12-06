@@ -53,7 +53,7 @@ pub struct EditHunk {
 pub struct VerifySpec {
     pub command: String,
     pub cwd: Option<String>,
-    pub timeout_sec: Option<u64>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -96,8 +96,9 @@ pub struct ApplyEditsRequest {
     pub show_diff: bool,
     pub syntax_check: SyntaxCheckMode,
     pub rollback_on_verify_fail: bool,
+    pub strict_rev: bool,
     pub verify: Option<VerifySpec>,
-    pub verify_timeout_sec: Option<u64>,
+    pub verify_timeout_ms: Option<u64>,
     pub max_verify_chars: Option<usize>,
 }
 
@@ -108,8 +109,9 @@ pub(crate) struct PreparedBatch {
     pub(crate) show_diff: bool,
     pub(crate) syntax_check: SyntaxCheckMode,
     pub(crate) rollback_on_verify_fail: bool,
+    pub(crate) strict_rev: bool,
     pub(crate) verify: Option<VerifySpec>,
-    pub(crate) verify_timeout_sec: u64,
+    pub(crate) verify_timeout_ms: u64,
     pub(crate) max_verify_chars: usize,
     pub(crate) writable_roots: Vec<(PathBuf, PathBuf)>,
     pub(crate) norm_base: PathBuf,

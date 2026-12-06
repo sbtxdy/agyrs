@@ -146,7 +146,7 @@ pub(crate) async fn run_outline_cli(
         ipc_payload.insert("kinds".to_string(), json!(kinds.join(",")));
     }
     if let Some(exp) = exported_only {
-        ipc_payload.insert("exportedOnly".to_string(), json!(exp));
+        ipc_payload.insert("exported_only".to_string(), json!(exp));
     }
     if signatures {
         ipc_payload.insert("signatures".to_string(), json!(true));
@@ -158,7 +158,7 @@ pub(crate) async fn run_outline_cli(
         ipc_payload.insert("encoding".to_string(), json!(enc));
     }
     if let Some(mc) = common.max_chars {
-        ipc_payload.insert("maxChars".to_string(), json!(mc));
+        ipc_payload.insert("max_chars".to_string(), json!(mc));
     }
 
     let request = match parse_quick_outline_from_json(&Value::Object(ipc_payload.clone())) {

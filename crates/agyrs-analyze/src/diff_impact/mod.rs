@@ -40,7 +40,7 @@ use std::time::Instant;
 use symbols::{FileImpactSummary, FileVersionPair, analyze_file_symbols};
 
 pub const EXAMPLE_DIFF_IMPACT: &str =
-    r#"{"cwd":"C:\\path\\to\\repo","base":"HEAD~1","withCallers":true}"#;
+    r#"{"cwd":"C:\\path\\to\\repo","base":"HEAD~1","with_callers":true}"#;
 pub const MAX_DIFF_IMPACT_PATHS: usize = 40;
 pub const MIN_CALLERS_PER_SYMBOL: usize = 1;
 pub const MAX_CALLERS_PER_SYMBOL: usize = 30;
@@ -194,28 +194,30 @@ pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, To
         "base",
         "staged",
         "paths",
-        "withCallers",
-        "withTests",
-        "maxCallersPerSymbol",
-        "maxChars",
+        "with_callers",
+        "with_tests",
+        "max_callers_per_symbol",
+        "max_chars",
     ];
     reject_unknown_keys(obj, TOP_LEVEL_KEYS, "diff_impact")?;
 
     let staged = parse_strict_optional_bool(obj.get("staged"), "staged")
         .map_err(ToolOutput::err)?
         .unwrap_or(false);
-    let with_callers = parse_strict_optional_bool(obj.get("withCallers"), "withCallers")
+    let with_callers = parse_strict_optional_bool(obj.get("with_callers"), "with_callers")
         .map_err(ToolOutput::err)?
         .unwrap_or(true);
-    let with_tests = parse_strict_optional_bool(obj.get("withTests"), "withTests")
+    let with_tests = parse_strict_optional_bool(obj.get("with_tests"), "with_tests")
         .map_err(ToolOutput::err)?
         .unwrap_or(false);
-    let max_callers_per_symbol =
-        parse_strict_optional_usize(obj.get("maxCallersPerSymbol"), "maxCallersPerSymbol")
-            .map_err(ToolOutput::err)?
-            .unwrap_or(DEFAULT_CALLERS_PER_SYMBOL);
+    let max_callers_per_symbol = parse_strict_optional_usize(
+        obj.get("max_callers_per_symbol"),
+        "max_callers_per_symbol",
+    )
+    .map_err(ToolOutput::err)?
+    .unwrap_or(DEFAULT_CALLERS_PER_SYMBOL);
     let max_chars =
-        parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
+        parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
 
     let base = match obj.get("base") {
         None | Some(Value::Null) => None,
@@ -866,11 +868,18 @@ mod strict_arg_tests {
             parse_diff_impact_from_json(&json!({ "toolSummary": "Check diff", "staged": true }));
         assert!(ok.is_ok());
 
-        let typo = parse_diff_impact_from_json(&json!({ "withCaller": false })).unwrap_err();
+        let typo = parse_diff_impact_from_json(&json!({ "with_caller": false })).unwrap_err();
         assert!(
-            typo.text.contains("did you mean 'withCallers'"),
+            typo.text.contains("did you mean 'with_callers'"),
             "{}",
             typo.text
+        );
+
+        let legacy = parse_diff_impact_from_json(&json!({ "withCallers": false })).unwrap_err();
+        assert!(
+            legacy.text.contains("did you mean 'with_callers'"),
+            "{}",
+            legacy.text
         );
 
         let bad_bool = parse_diff_impact_from_json(&json!({ "staged": "yes" })).unwrap_err();

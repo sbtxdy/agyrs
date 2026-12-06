@@ -574,6 +574,55 @@ mod tests {
     }
 
     #[test]
+    fn all_14_mcp_tools_share_strict_snake_case_title_and_closed_objects() {
+        fn check_node(tool: &str, path: &str, node: &Value) {
+            match node {
+                Value::Object(map) => {
+                    for forbidden in ["oneOf", "anyOf", "$ref"] {
+                        assert!(!map.contains_key(forbidden), "{tool}.{path} uses {forbidden}");
+                    }
+                    if map.get("type").and_then(Value::as_str) == Some("object") {
+                        assert_eq!(
+                            map.get("additionalProperties"),
+                            Some(&Value::Bool(false)),
+                            "{tool}.{path} missing additionalProperties: false"
+                        );
+                    }
+                    if let Some(props) = map.get("properties").and_then(Value::as_object) {
+                        for key in props.keys() {
+                            assert!(
+                                !key.bytes().any(|b| b.is_ascii_uppercase()),
+                                "{tool}.{path}.{key} must be snake_case"
+                            );
+                        }
+                    }
+                    for (k, v) in map {
+                        check_node(tool, &format!("{path}.{k}"), v);
+                    }
+                }
+                Value::Array(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        check_node(tool, &format!("{path}[{idx}]"), item);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let all = Registry::select(Profile::All, None, None, false).expect("all profile");
+        let defs = all.definitions();
+        assert_eq!(defs.len(), 14);
+        for def in &defs {
+            let name = def["name"].as_str().expect("tool name");
+            assert!(
+                def["title"].as_str().is_some_and(|t| !t.trim().is_empty()),
+                "{name} missing title"
+            );
+            check_node(name, "inputSchema", &def["inputSchema"]);
+        }
+    }
+
+    #[test]
     fn schema_cli_stays_aligned_with_catalog_aliases_and_pretty_flags() {
         let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");

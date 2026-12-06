@@ -107,7 +107,7 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         return format!(
-            " Exact match found outside range at {hit_lines} — adjust startLine/endLine or omit them."
+            " Exact match found outside range at {hit_lines} — adjust start_line/end_line or omit them."
         );
     }
 
@@ -314,7 +314,7 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
         let snippets =
             format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: target matched {} times (lines: {lines}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.{snippets}",
+            "{} hunk #{}: target matched {} times (lines: {lines}). Provide start_line/end_line, more surrounding context, or set replace_all: true.{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             found_offsets.len()
@@ -438,7 +438,7 @@ fn hunk_error_is_not_found(err: &str) -> bool {
     err.contains("target text not found")
         || err.contains("regex pattern not found")
         || err.contains("start target not found")
-        || err.contains("endTarget not found")
+        || err.contains("end_target not found")
 }
 
 fn hunk_matches_prior_replacement(
@@ -471,7 +471,7 @@ fn hunk_matches_prior_replacement(
             .any(|sp| re.find(&sp.replacement).is_some_and(|m| !m.is_empty()));
     }
     if let Some(raw_end) = hunk.end_target.as_deref()
-        && err.contains("endTarget not found")
+        && err.contains("end_target not found")
     {
         let norm_end = raw_end.replace("\r\n", "\n");
         let needle = norm_end.strip_suffix('\n').unwrap_or(&norm_end);
@@ -515,14 +515,14 @@ pub(crate) fn plan_hunks_for_content(
         }
         if !hunk.regex && hunk.regex_flags.is_some() {
             errors.push(format!(
-                "{display_path} hunk #{}: 'regexFlags' requires 'regex: true'",
+                "{display_path} hunk #{}: 'regex_flags' requires 'regex: true'",
                 idx + 1
             ));
             continue;
         }
         if hunk.regex && hunk.ignore_indentation {
             errors.push(format!(
-                "{display_path} hunk #{}: 'regex: true' cannot be combined with 'ignoreIndentation: true'",
+                "{display_path} hunk #{}: 'regex: true' cannot be combined with 'ignore_indentation: true'",
                 idx + 1
             ));
             continue;

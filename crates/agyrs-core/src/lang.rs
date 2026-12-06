@@ -1,5 +1,5 @@
 //! Zero-Tree-sitter single source of truth for file language classification,
-//! lockfile detection, dependency-resolution families, and `fileType` shorthand globs.
+//! lockfile detection, dependency-resolution families, and `file_type` shorthand globs.
 
 use std::path::Path;
 
@@ -211,7 +211,7 @@ pub fn is_code_file_for_callers(path: &Path) -> bool {
     !is_lockfile_path(path) && detect_file_lang(path).is_some_and(FileLang::is_executable_code)
 }
 
-/// Expands a `fileType` shorthand (e.g. `"ts"`, `"rs"`, `"py"`) into filename glob patterns.
+/// Expands a `file_type` shorthand (e.g. `"ts"`, `"rs"`, `"py"`) into filename glob patterns.
 pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<String>>, String> {
     let Some(raw) = file_type else {
         return Ok(None);
@@ -259,7 +259,7 @@ pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<Str
     if key.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Ok(Some(vec![format!("*.{key}")]));
     }
-    Err(format!("Unsupported fileType '{raw}'"))
+    Err(format!("Unsupported file_type '{raw}'"))
 }
 
 #[cfg(test)]

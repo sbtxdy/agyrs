@@ -54,6 +54,7 @@ pub(crate) fn read_and_plan_text_hunks(
     src_path: &Path,
     item: &MergedEditEntry,
     is_rename: bool,
+    strict_rev: bool,
     conflicts: &LockConflicts,
 ) -> Result<PlannedTextHunks, Vec<String>> {
     let (raw_bytes, meta) =
@@ -104,6 +105,13 @@ pub(crate) fn read_and_plan_text_hunks(
         let actual = agyrs_core::rev::content_rev(&normalized_original);
         (actual != expected).then_some((expected, actual))
     });
+    if strict_rev && let Some((expected, actual)) = stale {
+        let snippet = crate::plan::closest_region::revision_context(&normalized_original, "", Some(1));
+        return Err(vec![format!(
+            "{}: 'expected_rev' mismatch under strict_rev: true; expected {expected} [rev:{actual}]\n{snippet}",
+            item.rel_path
+        )]);
+    }
     let mut planned = plan_hunks_for_content(
         &normalized_original,
         &item.hunks,
@@ -193,7 +201,7 @@ pub(crate) fn check_whole_file_rev(
     };
     let source = text.ok_or_else(|| {
         format!(
-            "{}: 'expectedRev' requires an existing regular text file",
+            "{}: 'expected_rev' requires an existing regular text file",
             item.rel_path
         )
     })?;
@@ -202,7 +210,7 @@ pub(crate) fn check_whole_file_rev(
     if &actual != expected {
         let snippet = crate::plan::closest_region::revision_context(&normalized, "", Some(1));
         return Err(format!(
-            "{}: 'expectedRev' mismatch; expected {expected} [rev:{actual}]\n{snippet}",
+            "{}: 'expected_rev' mismatch; expected {expected} [rev:{actual}]\n{snippet}",
             item.rel_path
         ));
     }
@@ -490,6 +498,7 @@ pub(crate) fn plan_create_entry(
 
 pub(crate) fn plan_batch_entries(
     all_entries: &[MergedEditEntry],
+    strict_rev: bool,
     conflicts: &LockConflicts,
 ) -> (Vec<PlannedWrite>, Vec<String>) {
     let mut plans = Vec::new();
@@ -527,18 +536,21 @@ pub(crate) fn plan_batch_entries(
             &mut plans,
             &mut confirmed_vacated_keys,
             &mut errors,
+            strict_rev,
             conflicts,
             &dir_cache,
         );
     }
     let plan_hunk = |item: &&MergedEditEntry| {
-        read_and_plan_text_hunks(&item.write_target_path, item, false, conflicts).map(|planned| {
-            build_write_plan_from_hunks(
-                item.write_target_path.clone(),
-                item.rel_path.clone(),
-                planned,
-            )
-        })
+        read_and_plan_text_hunks(&item.write_target_path, item, false, strict_rev, conflicts).map(
+            |planned| {
+                build_write_plan_from_hunks(
+                    item.write_target_path.clone(),
+                    item.rel_path.clone(),
+                    planned,
+                )
+            },
+        )
     };
     let planned_hunks: Vec<Result<PlannedWrite, Vec<String>>> = if hunks.len() >= 2 {
         hunks.par_iter().map(plan_hunk).collect()

@@ -69,8 +69,8 @@ export const bVal = aVal + helper();
             "paths": ["src/a.ts"],
             "direction": "both",
             "depth": 1,
-            "detectCycles": true,
-            "includeExternal": true
+            "detect_cycles": true,
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -107,7 +107,7 @@ export const bVal = aVal + helper();
             "paths": ["src/entry.ts"],
             "direction": "deps",
             "depth": 3,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -139,7 +139,7 @@ export const bVal = aVal + helper();
             "paths": ["src/utils/helper.ts"],
             "direction": "rdeps",
             "depth": 3,
-            "detectCycles": false
+            "detect_cycles": false
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -163,7 +163,7 @@ export const bVal = aVal + helper();
             "paths": ["src"],
             "direction": "both",
             "depth": 2,
-            "maxChars": 1_000
+            "max_chars": 1_000
         }),
         dir.path(),
         tight,
@@ -258,8 +258,8 @@ mod tests {
             "paths": ["src/lib.rs", "src/leaf.rs"],
             "direction": "both",
             "depth": 1,
-            "detectCycles": true,
-            "includeExternal": true
+            "detect_cycles": true,
+            "include_external": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -392,7 +392,7 @@ async fn dep_graph_skips_non_code_and_lockfiles_in_scan_and_dir_focus() {
             "paths": ["."],
             "direction": "both",
             "depth": 1,
-            "detectCycles": true
+            "detect_cycles": true
         }),
         dir.path(),
         AnalyzeRuntimeConfig::default(),
@@ -456,8 +456,8 @@ async fn dep_graph_preserves_cycles_and_compacts_deep_hops_under_tight_budget() 
             "paths": ["packages/mod/src"],
             "direction": "both",
             "depth": 2,
-            "detectCycles": true,
-            "maxChars": cap
+            "detect_cycles": true,
+            "max_chars": cap
         }),
         dir.path(),
         AnalyzeRuntimeConfig {

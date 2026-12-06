@@ -361,7 +361,7 @@ pub(super) fn match_encoding_hint(ctx: &FailureHintContext<'_>, detail: &str) ->
             return None;
         }
     }
-    Some("Check the program’s output encoding. For known GBK or GB18030 diagnostics, set options.output_encoding to \"gb18030\".".to_string())
+    Some("Check the program’s output encoding. For known GBK or GB18030 diagnostics, set options.encoding to \"gb18030\".".to_string())
 }
 
 /// Returns `true` only for a standalone `sleep >= 20s` or `Start-Sleep >= 20s` command.

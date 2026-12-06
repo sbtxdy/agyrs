@@ -176,7 +176,7 @@ pub(super) fn maybe_apply_verify_compact(
                 target,
                 &raw_streams,
                 budget,
-                req.options.output_encoding,
+                req.options.encoding,
             )
         });
         build_read_hint(
@@ -191,7 +191,7 @@ pub(super) fn maybe_apply_verify_compact(
                 page_bytes,
                 req.options.effective_strip_ansi(),
             )
-            .with_output_encoding(req.options.output_encoding),
+            .with_encoding(req.options.encoding),
         )
     });
 
@@ -207,7 +207,7 @@ pub(super) fn maybe_apply_verify_compact(
             cwd: Path::new(cwd),
             compactor,
             screen_budget: compact_screen_budget,
-            output_encoding: req.options.output_encoding,
+            encoding: req.options.encoding,
         },
         |cand| {
             let probed = build_verify_payload(&body.payload, raw_hint.as_deref(), Some(cand));

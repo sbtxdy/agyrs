@@ -232,10 +232,10 @@ async fn file_lock_contention_timeout_recovery_and_dry_run_bypass() {
         "unexpected lock timeout error: {err}"
     );
 
-    // dryRun: true must never acquire write locks or modify disk.
+    // dry_run: true must never acquire write locks or modify disk.
     let dry = run_apply_edits(
         json!({
-            "dryRun": true,
+            "dry_run": true,
             "edits": [{
                 "path": "alpha.txt",
                 "hunks": [{ "target": "alpha = 1", "replacement": "alpha = 2" }]
@@ -247,7 +247,7 @@ async fn file_lock_contention_timeout_recovery_and_dry_run_bypass() {
     .await;
     assert!(
         !dry.is_error,
-        "dryRun must not block on write lock: {}",
+        "dry_run must not block on write lock: {}",
         dry.text
     );
     assert!(dry.text.contains("Dry run validated 1 file(s)"));
@@ -291,7 +291,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
     let file = dir.path().join("app.txt");
     fs::write(&file, "alpha = 1\n").expect("write app.txt");
 
-    // 1. Atomic abort (bestEffort = false)
+    // 1. Atomic abort (best_effort = false)
     let atomic_abort = run_apply_edits(
         json!({
             "edits": [{
@@ -316,7 +316,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
     // 2. Best-effort abort when all files fail
     let best_effort_abort = run_apply_edits(
         json!({
-            "bestEffort": true,
+            "best_effort": true,
             "edits": [{
                 "path": "app.txt",
                 "hunks": [{ "target": "missing", "replacement": "x" }]
@@ -342,7 +342,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
         "echo check-failed >&2; exit 1"
     };
 
-    // 3. Inline verify failure with rollbackOnVerifyFail = true
+    // 3. Inline verify failure with rollback_on_verify_fail = true
     let rolled_back = run_apply_edits(
         json!({
             "edits": [{
@@ -350,7 +350,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
                 "hunks": [{ "target": "alpha = 1", "replacement": "alpha = 2" }]
             }],
             "verify": fail_cmd,
-            "rollbackOnVerifyFail": true
+            "rollback_on_verify_fail": true
         }),
         dir.path(),
         default_cfg(),
@@ -367,7 +367,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
     assert!(!rolled_back.text.contains("[effects: applied"));
     assert_eq!(fs::read_to_string(&file).expect("read"), "alpha = 1\n");
 
-    // 4. Inline verify failure with rollbackOnVerifyFail = false keeps is_error == false
+    // 4. Inline verify failure with rollback_on_verify_fail = false keeps is_error == false
     let fix_forward = run_apply_edits(
         json!({
             "edits": [{
@@ -678,7 +678,7 @@ async fn cas_reread_attributes_locks_acquired_after_planning_on_rename_source_or
             holder: OnceLock::new(),
         });
         let out = run_apply_edits_with_services(
-            json!({"edits":[{"path":"before.rs","renameTo":"after.rs","overwrite":true}]}),
+            json!({"edits":[{"path":"before.rs","rename_to":"after.rs","overwrite":true}]}),
             dir.path(),
             default_cfg(),
             Some(lock.clone()),
@@ -749,7 +749,7 @@ async fn windows_readonly_delete_and_rename_do_not_emit_process_lock_hint() {
     )
     .await;
     let ren_out = run_apply_edits(
-        json!({ "edits": [{ "path": "readonly_del.txt", "renameTo": "moved.txt" }] }),
+        json!({ "edits": [{ "path": "readonly_del.txt", "rename_to": "moved.txt" }] }),
         dir.path(),
         default_cfg(),
     )
@@ -819,7 +819,7 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
         None
     );
     let tilde_ren = run_apply_edits(
-        json!({ "edits": [{ "path": "Backup~1.txt", "renameTo": "backup~1.txt" }] }),
+        json!({ "edits": [{ "path": "Backup~1.txt", "rename_to": "backup~1.txt" }] }),
         dir.path(),
         default_cfg(),
     )

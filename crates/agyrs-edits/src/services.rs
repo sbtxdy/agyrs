@@ -88,7 +88,7 @@ pub fn check_verify_permission(
     verify_or_cwd_present: bool,
 ) -> Option<agyrs_core::ToolOutput> {
     (!command_execution_allowed && !dry_run && verify_or_cwd_present).then(|| {
-        agyrs_core::ToolOutput::err("[effects: none] Command execution is disabled for this tool selection. Remove verify and verifyCwd or enable exec, exec_batch, or job_start.")
+        agyrs_core::ToolOutput::err("[effects: none] Command execution is disabled for this tool selection. Remove verify and verify_cwd or enable exec, exec_batch, or job_start.")
     })
 }
 

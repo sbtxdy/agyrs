@@ -22,7 +22,7 @@ const DESC_OUTPUT_ENC: &str = "Decoder for both streams.";
 const DESC_TAIL_LINES: &str = "Last N lines.";
 const DESC_FILTER_REGEX: &str = "RE2 filter.";
 const DESC_CONTEXT_LINES: &str = "Context lines.";
-const DESC_CASE_INSENSITIVE: &str = "Ignore case.";
+const DESC_CASE_SENSITIVE: &str = "Case-sensitive (default true).";
 const DESC_INCLUDE_CMD: &str = "Include command.";
 const DESC_STDIN_FULL: &str = "UTF-8 stdin (<=1 MiB, closed after write).";
 const DESC_SHELL_FULL: &str = "bash (default)|pwsh|python (Windows) or wsl.";
@@ -188,7 +188,7 @@ fn exec_options_schema() -> Value {
             MAX_CONTEXT_LINES as u64,
             DESC_CONTEXT_LINES,
         )
-        .bool("case_insensitive", DESC_CASE_INSENSITIVE)
+        .bool("case_sensitive", DESC_CASE_SENSITIVE)
         .bool("strip_ansi", DESC_STRIP_ANSI)
         .int(
             "max_output_bytes",
@@ -201,7 +201,7 @@ fn exec_options_schema() -> Value {
             "verify_compact",
             "Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).",
         )
-        .enm("output_encoding", &["auto", "utf-16le", "gb18030"], DESC_OUTPUT_ENC)
+        .enm("encoding", &["auto", "utf-16le", "gb18030"], DESC_OUTPUT_ENC)
         .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
 }
 
@@ -210,7 +210,7 @@ fn job_start_options_schema() -> Value {
         .bool("merge_stderr", DESC_MERGE_STDERR)
         .bool("strip_ansi", DESC_STRIP_ANSI)
         .enm(
-            "output_encoding",
+            "encoding",
             &["auto", "utf-16le", "gb18030"],
             DESC_OUTPUT_ENC,
         )
@@ -233,10 +233,10 @@ fn log_options_schema() -> Value {
             MAX_CONTEXT_LINES as u64,
             DESC_CONTEXT_LINES,
         )
-        .bool("case_insensitive", DESC_CASE_INSENSITIVE)
+        .bool("case_sensitive", DESC_CASE_SENSITIVE)
         .bool("strip_ansi", DESC_STRIP_ANSI)
         .enm(
-            "output_encoding",
+            "encoding",
             &["auto", "utf-16le", "gb18030"],
             DESC_OUTPUT_ENC,
         )
@@ -274,7 +274,7 @@ fn readiness_schema(include_wait_ms: bool, compact: bool, desc: &str) -> Value {
         .bool("line_end", pick("Match full line."))
         .bool("regex", pick("RE2 mode."))
         .enm("stream", &["stdout", "stderr", "both"], pick("Stream."))
-        .bool("case_insensitive", pick(DESC_CASE_INSENSITIVE));
+        .bool("case_sensitive", pick(DESC_CASE_SENSITIVE));
     if include_wait_ms {
         obj = obj.int(
             "wait_ms",
@@ -510,6 +510,33 @@ pub fn tool_definition_by_name(name: &str) -> Option<Value> {
         .iter()
         .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
         .cloned()
+}
+/// Reject v3 shell parameter names with actionable v4.0.0 migration hints before strict Serde parsing.
+pub(crate) fn reject_v3_legacy_keys(val: &Value) -> Result<(), String> {
+    let check_obj = |obj: &Map<String, Value>| -> Result<(), String> {
+        if obj.contains_key("output_encoding") {
+            return Err(
+                "unknown field 'output_encoding' (removed in v4.0.0; did you mean 'encoding'?)"
+                    .to_string(),
+            );
+        }
+        if obj.contains_key("case_insensitive") {
+            return Err(
+                "unknown field 'case_insensitive' (removed in v4.0.0; did you mean 'case_sensitive'?)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    };
+    if let Some(root) = val.as_object() {
+        check_obj(root)?;
+        for nested in ["options", "ready"] {
+            if let Some(obj) = root.get(nested).and_then(Value::as_object) {
+                check_obj(obj)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

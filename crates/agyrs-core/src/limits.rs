@@ -15,12 +15,15 @@ pub const DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS: u64 = 1_500;
 /// Total MCP tool call execution budget in seconds (host aborts at 180 s).
 pub const MCP_CALL_BUDGET_SEC: u64 = 150;
 
-/// Default timeout (s) and compacted character budget for `verify` commands.
+/// Default and minimum timeout (ms) and compacted character budget for `verify` commands.
+pub const MIN_VERIFY_TIMEOUT_MS: u64 = 1_000;
+pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_VERIFY_TIMEOUT_MS: u64 = MCP_CALL_BUDGET_SEC * 1_000;
 pub const DEFAULT_VERIFY_TIMEOUT_SEC: u64 = 60;
 pub const MIN_VERIFY_MAX_CHARS: usize = 300;
 pub const DEFAULT_VERIFY_MAX_CHARS: usize = 6_000;
 
-/// Minimum `maxChars` floors for `batch_search`, `quick_outline`, and `agyrs-analyze` tools.
+/// Minimum `max_chars` floors for `batch_search`, `quick_outline`, and `agyrs-analyze` tools.
 pub const DEFAULT_SEARCH_MIN_MAX_CHARS: usize = 500;
 pub const DEFAULT_OUTLINE_MIN_MAX_CHARS: usize = 1_000;
 pub const DEFAULT_ANALYZE_MIN_MAX_CHARS: usize = 1_000;

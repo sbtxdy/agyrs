@@ -429,13 +429,13 @@ module.exports.LIMIT = 10;
             .any(|s| s.kind == "const" && s.name == "LIMIT" && s.exported)
     );
 
-    // E2E: exportedOnly via run_quick_outline
+    // E2E: exported_only via run_quick_outline
     let ws = TempWorkspace::new("b8_exported_only");
     ws.write("barrel.ts", clause_src);
     ws.write("App.tsx", def_src);
     ws.write("cjs.js", cjs_obj_src);
     let out = block_on(run_quick_outline(
-        json!({ "paths": ["barrel.ts", "App.tsx", "cjs.js"], "exportedOnly": true }),
+        json!({ "paths": ["barrel.ts", "App.tsx", "cjs.js"], "exported_only": true }),
         &ws.dir,
         OutlineRuntimeConfig::default(),
     ));
@@ -650,12 +650,12 @@ pub use crate::opt::Opt;
         "private use leaked into outline: {rs:?}"
     );
 
-    // E2E: exportedOnly preserves both TS barrel and Rust pub use reexports
+    // E2E: exported_only preserves both TS barrel and Rust pub use reexports
     let ws = TempWorkspace::new("reexports_e2e");
     ws.write("index.ts", ts_src);
     ws.write("lib.rs", rs_src);
     let out = block_on(run_quick_outline(
-        json!({ "paths": ["index.ts", "lib.rs"], "exportedOnly": true }),
+        json!({ "paths": ["index.ts", "lib.rs"], "exported_only": true }),
         &ws.dir,
         OutlineRuntimeConfig::default(),
     ));

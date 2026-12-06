@@ -136,6 +136,7 @@ fn inspect_rename_source(
     item: &MergedEditEntry,
     effective_src_path: PathBuf,
     is_pure_case_only: bool,
+    strict_rev: bool,
     conflicts: &LockConflicts,
 ) -> Result<MoveSourceState, Vec<String>> {
     let src_lst = match fs::symlink_metadata(&effective_src_path) {
@@ -216,11 +217,11 @@ fn inspect_rename_source(
 
     if is_symlink {
         return Err(vec![format!(
-            "{}: cannot combine 'renameTo' with 'hunks' on a symlink (rename the symlink alone, or edit the target file separately)",
+            "{}: cannot combine 'rename_to' with 'hunks' on a symlink (rename the symlink alone, or edit the target file separately)",
             item.rel_path
         )]);
     }
-    let planned = read_and_plan_text_hunks(&effective_src_path, item, true, conflicts)?;
+    let planned = read_and_plan_text_hunks(&effective_src_path, item, true, strict_rev, conflicts)?;
     Ok(MoveSourceState {
         effective_src_path,
         original_bytes: Some(planned.raw_bytes),
@@ -272,6 +273,7 @@ fn plan_same_key_rename(
     item: &MergedEditEntry,
     plans: &mut Vec<PlannedWrite>,
     errors: &mut Vec<String>,
+    strict_rev: bool,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
 ) {
@@ -291,7 +293,7 @@ fn plan_same_key_rename(
         };
         let ren_rel = item.rename_rel_path.as_deref().unwrap_or(&item.rel_path);
         errors.push(format!(
-            "{}: {kind_label} ('{}' -> '{ren_rel}') is not supported; renameTo only renames files, not parent directories",
+            "{}: {kind_label} ('{}' -> '{ren_rel}') is not supported; rename_to only renames files, not parent directories",
             item.rel_path, item.rel_path
         ));
         return;
@@ -314,7 +316,7 @@ fn plan_same_key_rename(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(&dst_base);
-        match inspect_rename_source(item, src_path, item.hunks.is_empty(), conflicts) {
+        match inspect_rename_source(item, src_path, item.hunks.is_empty(), strict_rev, conflicts) {
             Ok(source) => plans.push(build_rename_plan(
                 item,
                 source,
@@ -329,7 +331,7 @@ fn plan_same_key_rename(
 
     if item.hunks.is_empty() {
         if item.expected_rev.is_some() {
-            match inspect_rename_source(item, src_path.clone(), true, conflicts) {
+            match inspect_rename_source(item, src_path.clone(), true, strict_rev, conflicts) {
                 Ok(source) => {
                     let mut plan =
                         build_rename_plan(item, source, src_path, false, RenameDestInfo::default());
@@ -378,7 +380,7 @@ fn plan_same_key_rename(
     }
 
     let real_path = canonicalize_target_path(&src_path);
-    match read_and_plan_text_hunks(&real_path, item, true, conflicts) {
+    match read_and_plan_text_hunks(&real_path, item, true, strict_rev, conflicts) {
         Ok(planned) => plans.push(build_write_plan_from_hunks(
             real_path,
             item.rel_path.clone(),
@@ -430,6 +432,7 @@ pub(crate) fn plan_rename_batch(
     plans: &mut Vec<PlannedWrite>,
     confirmed_vacated_keys: &mut HashSet<String>,
     errors: &mut Vec<String>,
+    strict_rev: bool,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
 ) {
@@ -449,7 +452,7 @@ pub(crate) fn plan_rename_batch(
         let src_key = normalize_path_key(&actual_src_path);
         let dst_key = normalize_path_key(&effective_dest_path);
         if src_key == dst_key {
-            plan_same_key_rename(item, plans, errors, conflicts, dir_cache);
+            plan_same_key_rename(item, plans, errors, strict_rev, conflicts, dir_cache);
             continue;
         }
         idx_by_src_key.insert(src_key.clone(), move_states.len());
@@ -468,7 +471,7 @@ pub(crate) fn plan_rename_batch(
 
     for state in &mut move_states {
         let actual_src = std::mem::take(&mut state.actual_src_path);
-        match inspect_rename_source(state.item, actual_src, false, conflicts) {
+        match inspect_rename_source(state.item, actual_src, false, strict_rev, conflicts) {
             Ok(source) => state.source = Some(source),
             Err(errs) => {
                 state.status = MoveStatus::Failed;

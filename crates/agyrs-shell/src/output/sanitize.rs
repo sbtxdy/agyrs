@@ -259,7 +259,7 @@ pub fn detect_binary_decoded_text(text: &str) -> Option<BinaryStreamReport> {
 pub fn format_binary_placeholder(total_bytes: u64, report: BinaryStreamReport) -> String {
     if report.utf16_bom_hint {
         return format!(
-            "[binary output omitted: {total_bytes} bytes, detected UTF-16LE BOM under auto encoding ({} NUL byte(s)); raw stream retained — pass output_encoding: \"utf-16le\", inspect with strip_ansi: false, or redirect to a file]",
+            "[binary output omitted: {total_bytes} bytes, detected UTF-16LE BOM under auto encoding ({} NUL byte(s)); raw stream retained — pass encoding: \"utf-16le\", inspect with strip_ansi: false, or redirect to a file]",
             report.nul_count
         );
     }
@@ -321,7 +321,7 @@ mod tests {
         let rep_u16 = detect_binary_stream(&utf16_nul, StreamEncoding::Utf16Le).expect("utf16 nul");
         assert_eq!(rep_u16.nul_count, 1);
 
-        // UTF-16LE BOM under `Auto` MUST be caught and hint `output_encoding: "utf-16le"`
+        // UTF-16LE BOM under `Auto` MUST be caught and hint `encoding: "utf-16le"`
         // because `Auto` does not decode UTF-16LE and would leak literal NUL bytes.
         let rep_auto_u16 =
             detect_binary_stream(&utf16_ok, StreamEncoding::Auto).expect("auto utf16 bom");

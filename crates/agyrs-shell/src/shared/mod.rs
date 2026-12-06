@@ -46,6 +46,18 @@ where
 {
     Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
+/// Default `true` helper for Serde `#[serde(default = "...")]` fields.
+pub(crate) const fn default_true() -> bool {
+    true
+}
+
+/// Deserialize `null` or missing JSON fields as `true` while keeping strict boolean checking.
+pub(crate) fn deserialize_null_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<bool> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or(true))
+}
 
 #[cfg(test)]
 fn env_truthy(name: &str) -> bool {

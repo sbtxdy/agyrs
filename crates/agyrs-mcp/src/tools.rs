@@ -8,9 +8,9 @@ use agyrs_analyze::{
 };
 use agyrs_core::limits::{
     DEFAULT_ANALYZE_MIN_MAX_CHARS, DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS,
-    DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MCP_CALL_BUDGET_SEC,
-    MIN_VERIFY_MAX_CHARS, compute_default_max_chars, compute_max_verify_chars_upper,
-    resolve_inline_max_bytes,
+    DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
+    MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_default_max_chars,
+    compute_max_verify_chars_upper, resolve_inline_max_bytes,
 };
 use agyrs_core::paths::resolve_tool_cwd;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -192,15 +192,16 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
 fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name":"checkpoint",
+        "title":"Edit checkpoint",
         "description":format!("Mark, inspect or undo this resident session's edits since a checkpoint. {inline_max_bytes}B max."),
         "annotations":tool_annotations(false),
-        "inputSchema":{"type":"object","required":["action"],"properties":{
+        "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{
             "cwd":s_str("Workspace used for the edits."),
             "action":s_enum(&["mark","list","diff","rollback"],"Checkpoint operation."),
             "label":s_str("Name for mark."),
             "target":s_str("Transaction ID, label, or 'last' (undo latest) for diff/rollback."),
             "paths":s_str_array(Some(1),500,"Optional path selection for diff or rollback."),
-            "dryRun":s_bool("Preview rollback; default false."),
+            "dry_run":s_bool("Preview rollback; default false."),
             "force":s_bool("Overwrite manual changes on rollback; default false.")
         }}
     })
@@ -209,27 +210,28 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "read_slices",
+        "title": "Read file slices",
         "description": format!("Read files, ranges, hits or exact symbols with edit revs. {inline_max_bytes}B max."),
         "annotations": tool_annotations(true),
         "inputSchema": {
-            "type": "object", "required": ["slices"],
+            "type": "object", "required": ["slices"], "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Workspace root; optional for absolute paths."),
+                "cwd": s_str("Workspace root (optional for abs paths)."),
                 "encoding": s_str("Decoder (default auto)."),
-                "maxChars": s_int(1, Some(inline_max_bytes), "Output budget."),
+                "max_chars": s_int(1, Some(inline_max_bytes), "Output budget."),
                 "slices": {
                     "type":"array", "minItems":1, "maxItems":30,
                     "items": {
-                        "type":"object", "required":["path"],
-                        "description":"Path alone reads from line 1. Resume with startLine. Optional endLine, or use line/radius or symbol/contextLines.",
+                        "type":"object", "required":["path"], "additionalProperties": false,
+                        "description":"Path alone reads from line 1. Resume with start_line. Optional end_line, or use line/radius or symbol/context_lines.",
                         "properties": {
                             "path":{"type":"string"},
-                            "startLine":{"type":"integer","minimum":1},
-                            "endLine":{"type":"integer","minimum":1},
+                            "start_line":{"type":"integer","minimum":1},
+                            "end_line":{"type":"integer","minimum":1},
                             "line":{"type":"integer","minimum":1},
                             "radius":{"type":"integer","minimum":0,"maximum":MAX_SLICE_RADIUS,"default":8},
                             "symbol":s_str("Exact name, Parent::member or Parent.member."),
-                            "contextLines":{"type":"integer","minimum":0,"maximum":MAX_SLICE_CONTEXT_LINES}
+                            "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SLICE_CONTEXT_LINES}
                         }
                     }
                 }
@@ -243,14 +245,16 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     json!({
         "name": "batch_search",
+        "title": "Batch search",
         "description": format!(
-            "Parallel text/regex/glob/git search; summary/kind/maxDepth/wordBoundary/enclosing/enclosingRole/excludeComments/excludeStrings/encoding/withStats. Default: content, maxResults={DEFAULT_MAX_RESULTS}, maxChars={default_search_max_chars}/{inline_max_bytes}B; abs cwd."
+            "Parallel text/regex/glob/git search; summary/kind/max_depth/word_boundary/enclosing/enclosing_role/exclude_comments/exclude_strings/encoding/with_stats. Default: content, max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Absolute workspace root (optional if all query paths are absolute)."),
+                "cwd": s_str("Workspace root (optional if all query paths are abs)."),
                 "queries": {
                     "type": "array",
                     "minItems": 1,
@@ -258,34 +262,35 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
                     "description": "1-20 parallel queries.",
                     "items": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "type": s_enum(&["text", "regex", "glob", "git"], "Literal text, regex, filename glob, or read-only git."),
                             "pattern": s_str("Text/regex, glob pattern, or read-only git args (e.g. 'log -n 5')."),
-                            "path": s_str("Subdir or file scope (relative to cwd or absolute)."),
+                            "path": s_str("Subdir or file scope (relative or abs)."),
                             "glob": s_str("File filter glob (supports '!dir/' exclusions)."),
                             "kind": s_enum(&["file", "directory", "all"], "Entry kind for glob queries (default file)."),
-                            "maxDepth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Max directory depth (1-32)."),
+                            "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Max dir depth (1-32)."),
                             "multiline": s_bool("Allow regex matches across newlines."),
-                            "outputMode": s_enum(&["content", "files_with_matches", "count", "summary"], "Output shape (default content); use summary/count for wide scans."),
-                            "fileType": s_str("Language/extension filter (e.g. rs, ts, py)."),
-                            "sortBy": s_enum(&["path", "mtime"], "Ordering (default path; mtime sorts newest first)."),
-                            "caseSensitive": s_bool("Case sensitivity (text/regex default true; glob default false)."),
-                            "contextLines": s_int(0, Some(MAX_CONTEXT_LINES), "Surrounding context lines (0-10, default 0)."),
-                            "maxResults": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (1-200, default 40)."),
-                            "maxLineChars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per matched line (80-2000, default 240)."),
-                            "includeIgnored": s_bool("Include gitignored and hidden files."),
-                            "withStats": s_bool("Include file/match summary stats."),
+                            "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Output shape (default content); summary/count for wide scans."),
+                            "file_type": s_str("Language/extension filter (e.g. rs, ts, py)."),
+                            "sort_by": s_enum(&["path", "mtime"], "Ordering (default path; mtime newest first)."),
+                            "case_sensitive": s_bool("Case sensitivity (text/regex default true; glob default false)."),
+                            "context_lines": s_int(0, Some(MAX_CONTEXT_LINES), "Context lines (0-10, default 0)."),
+                            "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (1-200, default 40)."),
+                            "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per line (80-2000, default 240)."),
+                            "include_ignored": s_bool("Include gitignored and hidden files."),
+                            "with_stats": s_bool("Include file/match summary stats."),
                             "encoding": s_str("Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."),
-                            "wordBoundary": s_bool("Match whole ASCII identifier words only."),
+                            "word_boundary": s_bool("Match whole ASCII identifier words only."),
                             "enclosing": s_bool("Annotate matches with enclosing AST symbol."),
-                            "enclosingRole": s_enum(&["all", "def", "ref"], "Filter AST matches to all, def, or ref."),
-                            "excludeComments": s_bool("Skip matches inside comments."),
-                            "excludeStrings": s_bool("Skip matches inside string literals.")
+                            "enclosing_role": s_enum(&["all", "def", "ref"], "Filter AST matches to all, def, or ref."),
+                            "exclude_comments": s_bool("Skip matches inside comments."),
+                            "exclude_strings": s_bool("Skip matches inside string literals.")
                         },
                         "required": ["type", "pattern"]
                     }
                 },
-                "maxChars": s_int(min_max_chars, Some(inline_max_bytes), format!("Total output char budget (default {default_search_max_chars})."))
+                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_search_max_chars})."))
             },
             "required": ["queries"]
         }
@@ -298,15 +303,15 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     let default_verify_chars = DEFAULT_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let hunk_with_desc = json!({
         "target": s_str("Exact text or regex to match in original file."),
-        "endTarget": s_str("Whole-line inclusive end anchor (target..endTarget)."),
+        "end_target": s_str("Whole-line inclusive end anchor (target..end_target)."),
         "replacement": s_str("Replacement or inserted text (literal unless regex: true)."),
         "insert": s_enum(&["before", "after"], "Insert whole line(s) before/after target without replacing it."),
-        "startLine": s_int(1, None, "1-based start line filter/disambiguator."),
-        "endLine": s_int(1, None, "1-based inclusive end line filter."),
-        "replaceAll": s_bool("Replace all matches in range (default false, requires unique)."),
-        "ignoreIndentation": s_bool("Ignore leading whitespace and re-indent replacement."),
-        "regex": s_bool("Regex target ($1/\\1 refs; incompatible with ignoreIndentation)."),
-        "regexFlags": s_str("Regex flags (e.g. i, m, s).")
+        "start_line": s_int(1, None, "1-based start line filter/disambiguator."),
+        "end_line": s_int(1, None, "1-based inclusive end line filter."),
+        "replace_all": s_bool("Replace all matches in range (default false, requires unique)."),
+        "ignore_indentation": s_bool("Ignore leading whitespace and re-indent replacement."),
+        "regex": s_bool("Regex target ($1/\\1 refs; incompatible with ignore_indentation)."),
+        "regex_flags": s_str("Regex flags (e.g. i, m, s).")
     });
     let mut edit_item_props = hunk_with_desc
         .as_object()
@@ -329,6 +334,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
             "description": "Hunks against original content.",
             "items": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": Value::Object(compact_hunk_props),
                 "required": ["target", "replacement"]
             }
@@ -343,45 +349,49 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         s_bool("Allow create to overwrite an existing file."),
     );
     edit_item_props.insert(
-        "expectedRev".into(),
-        s_str("12-hex text rev from read or apply."),
+        "expected_rev".into(),
+        s_str("12-hex rev; stale unique hunks auto-rebase unless strict_rev: true."),
     );
     edit_item_props.insert("patch".into(), s_str("Exact single-file unified diff."));
     edit_item_props.insert("delete".to_string(), s_bool("Delete the file at path."));
     edit_item_props.insert(
-        "renameTo".to_string(),
+        "rename_to".to_string(),
         s_str("Destination path to rename/move file (combinable with edits)."),
     );
     json!({
         "name": "apply_edits",
+        "title": "Apply atomic edits",
         "description": format!(
-            "Atomic CAS edits. Use flat target+replacement, hunks[] or patch. endTarget=whole-line range; insert=before|after (whole-line). verify ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
+            "Atomic CAS edits. Use flat target+replacement, hunks[] or patch. end_target=whole-line range; insert=before|after (whole-line). verify ({DEFAULT_VERIFY_TIMEOUT_MS}ms/{default_verify_chars}c); {inline_max_bytes}B max."
         ),
         "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Absolute workspace root; writes outside cwd are rejected by default."),
+                "cwd": s_str("Workspace root; writes outside cwd rejected by default."),
                 "edits": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_EDITS_PER_CALL,
-                    "description": format!("1-{MAX_EDITS_PER_CALL} file ops; flat target+replacement and hunks[] are mutually exclusive."),
+                    "description": format!("1-{MAX_EDITS_PER_CALL} file ops; flat target+replacement and hunks[] mutually exclusive."),
                     "items": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": Value::Object(edit_item_props),
                         "required": ["path"]
                     }
                 },
-                "dryRun": s_bool("Validate and preview without modifying disk (skips verify)."),
-                "bestEffort": s_bool("Commit valid files even if others fail (default false, atomic)."),
-                "showDiff": s_bool("Include unified diff in response."),
-                "syntaxCheck": s_enum(&["off", "warn", "strict"], "Net-new Tree-sitter syntax gate (default warn)."),
-                "rollbackOnVerifyFail": s_bool("Roll back committed edits if verify fails (default false)."),
-                "verify": s_str("Single post-commit check command (compact output; returns log_id if clipped)."),
-                "verifyCwd": s_str("Working directory for verify command (defaults to cwd)."),
-                "verifyTimeoutSec": s_int(1, Some(MCP_CALL_BUDGET_SEC as usize), format!("Verify timeout seconds (default {DEFAULT_VERIFY_TIMEOUT_SEC}, max {MCP_CALL_BUDGET_SEC}).")),
-                "maxVerifyChars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Max verify output chars (default {default_verify_chars})."))
+                "dry_run": s_bool("Validate and preview without modifying disk (skips verify)."),
+                "best_effort": s_bool("Commit valid files even if others fail (default false, atomic)."),
+                "show_diff": s_bool("Include unified diff in response."),
+                "syntax_check": s_enum(&["off", "warn", "strict"], "Net-new Tree-sitter syntax gate (default warn)."),
+                "rollback_on_verify_fail": s_bool("Roll back committed edits if verify fails (default false)."),
+                "strict_rev": s_bool("Fail on stale expected_rev instead of rebasing unique hunks (default false)."),
+                "verify": s_str("Post-commit check command (compact output; log_id if clipped)."),
+                "verify_cwd": s_str("Working directory for verify (defaults to cwd)."),
+                "verify_timeout_ms": s_int(MIN_VERIFY_TIMEOUT_MS as usize, Some(MAX_VERIFY_TIMEOUT_MS as usize), format!("Verify timeout ms (default {DEFAULT_VERIFY_TIMEOUT_MS}, max {MAX_VERIFY_TIMEOUT_MS}).")),
+                "max_verify_chars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Max verify output chars (default {default_verify_chars})."))
             },
             "required": ["edits"]
         }
@@ -393,23 +403,25 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
         compute_default_max_chars(inline_max_bytes, DEFAULT_OUTLINE_MIN_MAX_CHARS);
     json!({
         "name": "quick_outline",
+        "title": "Quick AST outline",
         "description": format!(
-            "AST outlines for files (>800L; 32 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter or symbols[] (exact Parent.member/Parent::member), exportedOnly, signatures (compact type fields), encoding. maxChars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
+            "AST outlines for files (>800L; 32 langs; max {MAX_OUTLINES}) & dirs (names, max {MAX_DIR_OUTLINE_FILES}). view (auto|names|standard), kinds (fn,method,...), filter or symbols[] (Parent.member/Parent::member), exported_only, signatures (compact type fields), encoding. max_chars={default_outline_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Absolute workspace root (optional if all paths are absolute)."),
-                "paths": s_str_array(Some(1), MAX_OUTLINES, format!("1-{MAX_OUTLINES} file or directory paths (dirs expand up to {MAX_DIR_OUTLINE_FILES} files).")),
+                "cwd": s_str("Workspace root (optional if all paths are abs)."),
+                "paths": s_str_array(Some(1), MAX_OUTLINES, format!("1-{MAX_OUTLINES} file or dir paths (dirs expand up to {MAX_DIR_OUTLINE_FILES} files).")),
                 "view": s_enum(&["auto", "names", "standard"], "Layout: auto (files=standard, dirs=names), names, or standard (line spans)."),
                 "kinds": s_str("Comma-separated kinds (e.g. struct,enum,fn,method; method is separate from fn)."),
                 "filter": s_str("Substring, /regex/, a|b, or Parent::member filter (exclusive with symbols)."),
                 "symbols": s_str_array(Some(1), MAX_SYMBOLS_FILTER, format!("Up to {MAX_SYMBOLS_FILTER} exact names or Parent::member paths (exclusive with filter).")),
-                "exportedOnly": s_bool("Include only exported/public symbols."),
+                "exported_only": s_bool("Include only exported/public symbols."),
                 "signatures": s_bool("Include doc summaries, signatures, and compact type fields."),
                 "encoding": s_str("Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."),
-                "maxChars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_outline_max_chars})."))
+                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_outline_max_chars})."))
             },
             "required": ["paths"]
         }
@@ -421,21 +433,23 @@ pub fn build_diff_impact_definition(inline_max_bytes: usize) -> Value {
         compute_default_max_chars(inline_max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
     json!({
         "name": "diff_impact",
+        "title": "Git diff impact",
         "description": format!(
-            "AST-level git diff summary (added/removed/modified symbols, [SIG CHANGED]) and cross-file caller blast radius. base: ref, a..b, a...b, or main...WORKTREE. Default: HEAD..WORKTREE, withCallers=true, maxChars={default_max_chars}/{inline_max_bytes}B; abs cwd."
+            "AST git diff summary (added/removed/modified symbols, [SIG CHANGED]) and cross-file caller blast radius. base: ref, a..b, a...b, or main...WORKTREE. Default: HEAD..WORKTREE, with_callers=true, max_chars={default_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Absolute git repo root (optional if all paths are absolute)."),
+                "cwd": s_str("Git repo root (optional if all paths are abs)."),
                 "base": s_str("Diff range: ref, a..b, a...b, or main...WORKTREE (default HEAD..WORKTREE)."),
                 "staged": s_bool("Analyze staged index diff only (incompatible with base range)."),
                 "paths": s_str_array(None, MAX_DIFF_IMPACT_PATHS, format!("Up to {MAX_DIFF_IMPACT_PATHS} path filters to scope analysis.")),
-                "withTests": s_bool("Append suggested test commands (default false)."),
-                "withCallers": s_bool("Scan cross-file callers for breaking changes (default true)."),
-                "maxCallersPerSymbol": s_int(MIN_CALLERS_PER_SYMBOL, Some(MAX_CALLERS_PER_SYMBOL), "Max caller sites per symbol (1-30, default 8)."),
-                "maxChars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_max_chars})."))
+                "with_tests": s_bool("Append suggested test commands (default false)."),
+                "with_callers": s_bool("Scan cross-file callers for breaking changes (default true)."),
+                "max_callers_per_symbol": s_int(MIN_CALLERS_PER_SYMBOL, Some(MAX_CALLERS_PER_SYMBOL), "Max caller sites per symbol (1-30, default 8)."),
+                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_max_chars})."))
             }
         }
     })
@@ -446,20 +460,22 @@ pub fn build_dep_graph_definition(inline_max_bytes: usize) -> Value {
         compute_default_max_chars(inline_max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
     json!({
         "name": "dep_graph",
+        "title": "Module dependency graph",
         "description": format!(
-            "Zero-LSP static module dependency & reverse-dependency graph with cycle detection (TS/JS/Rust/Python/Go/C/C++/Vue/Svelte). Default: direction=both, depth=1, detectCycles=true, maxChars={default_max_chars}/{inline_max_bytes}B; abs cwd."
+            "Zero-LSP static module dep & rdep graph with cycle detection (TS/JS/Rust/Python/Go/C/C++/Vue/Svelte). Default: direction=both, depth=1, detect_cycles=true, max_chars={default_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Absolute workspace root (optional if all paths are absolute)."),
+                "cwd": s_str("Workspace root (optional if all paths are abs)."),
                 "paths": s_str_array(Some(1), MAX_DEP_GRAPH_PATHS, format!("1-{MAX_DEP_GRAPH_PATHS} focus file or dir paths.")),
                 "direction": s_enum(&["both", "deps", "rdeps"], "Graph direction: both (default), deps (outgoing), or rdeps (incoming)."),
                 "depth": s_int(MIN_DEP_GRAPH_DEPTH, Some(MAX_DEP_GRAPH_DEPTH), "Traversal hop depth (1-5, default 1)."),
-                "detectCycles": s_bool("Run focus-scoped Tarjan cycle detection (default true)."),
-                "includeExternal": s_bool("Include external package dependencies."),
-                "maxChars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_max_chars})."))
+                "detect_cycles": s_bool("Run focus-scoped Tarjan cycle detection (default true)."),
+                "include_external": s_bool("Include external package dependencies."),
+                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_max_chars})."))
             },
             "required": ["paths"]
         }
@@ -670,7 +686,7 @@ mod tests {
         std::fs::write(&file_a, "fn a() {}\n").expect("write a.rs");
 
         let extract_apply = |a: &Map<String, Value>| extract_abs_targets_for_tool("apply_edits", a);
-        // 1. String `verify` without `verifyCwd` returns edit paths and infers workspace cwd.
+        // 1. String `verify` without `verify_cwd` returns edit paths and infers workspace cwd.
         let omitted = json!({
             "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
             "verify": "cargo test"
@@ -684,14 +700,14 @@ mod tests {
             Some(&plugin_dir),
             extract_apply,
         )
-        .expect("omitted verifyCwd must infer cwd from edits");
+        .expect("omitted verify_cwd must infer cwd from edits");
         assert_eq!(inferred, pkg_a);
 
-        // 2. String `verify` with explicit `verifyCwd: null` also returns edit paths.
+        // 2. String `verify` with explicit `verify_cwd: null` also returns edit paths.
         let null_cwd = json!({
             "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
             "verify": "cargo test",
-            "verifyCwd": null
+            "verify_cwd": null
         });
         assert_eq!(
             extract_apply(null_cwd.as_object().expect("obj")),
@@ -710,18 +726,18 @@ mod tests {
         let obj_null = json!({
             "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
             "verify": { "command": "cargo test", "cwd": null },
-            "verifyCwd": null
+            "verify_cwd": null
         });
         assert_eq!(
             extract_apply(obj_null.as_object().expect("obj")),
             Some(vec![file_a.clone()])
         );
 
-        // 4. Relative `verifyCwd` (string or object `verify.cwd`) still returns `None`.
+        // 4. Relative `verify_cwd` (string or object `verify.cwd`) still returns `None`.
         let rel_top = json!({
             "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
             "verify": "cargo test",
-            "verifyCwd": "sub"
+            "verify_cwd": "sub"
         });
         assert_eq!(extract_apply(rel_top.as_object().expect("obj")), None);
         let rel_obj = json!({
@@ -730,11 +746,11 @@ mod tests {
         });
         assert_eq!(extract_apply(rel_obj.as_object().expect("obj")), None);
 
-        // 5. Explicit absolute `verifyCwd` (and object `verify.cwd`) is included in targets.
+        // 5. Explicit absolute `verify_cwd` (and object `verify.cwd`) is included in targets.
         let abs_top = json!({
             "edits": [{ "path": file_a, "target": "a", "replacement": "b" }],
             "verify": "cargo test",
-            "verifyCwd": pkg_b
+            "verify_cwd": pkg_b
         });
         let abs_top_map = abs_top.as_object().expect("obj");
         assert_eq!(
@@ -748,7 +764,7 @@ mod tests {
             Some(&plugin_dir),
             extract_apply,
         )
-        .expect("absolute verifyCwd should infer common ancestor");
+        .expect("absolute verify_cwd should infer common ancestor");
         assert_eq!(inferred_both, base);
 
         let abs_obj = json!({

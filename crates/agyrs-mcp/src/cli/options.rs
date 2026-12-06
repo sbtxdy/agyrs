@@ -99,7 +99,7 @@ impl CommonCliFlags {
         payload: &Map<String, Value>,
     ) {
         if self.max_chars.is_none()
-            && let Some(mc) = extract_json_positive_usize(payload.get("maxChars"))
+            && let Some(mc) = extract_json_positive_usize(payload.get("max_chars"))
             && mc <= CLI_MAX_BYTES_CEILING
         {
             self.raise_default_max_bytes(mc);
@@ -214,8 +214,8 @@ impl CommonCliFlags {
                     if let Some(cwd_val) = map.remove("cwd") {
                         wrapped.insert("cwd".to_string(), cwd_val);
                     }
-                    if let Some(mc_val) = map.remove("maxChars") {
-                        wrapped.insert("maxChars".to_string(), mc_val);
+                    if let Some(mc_val) = map.remove("max_chars") {
+                        wrapped.insert("max_chars".to_string(), mc_val);
                     }
                     wrapped.insert(wrap_key.to_string(), Value::Array(vec![Value::Object(map)]));
                     wrapped
@@ -273,26 +273,30 @@ pub(crate) fn unknown_option_error(subcmd: &str, flag: &str) -> CliOutcome {
 
 pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static str> {
     match flag {
-        "--maxChars"
+        "--maxChars" | "--max_chars"
             if matches!(
                 subcmd,
                 "search" | "outline" | "read" | "verify" | "diff-impact" | "dep-graph"
             ) =>
         {
-            Some("Hint: MCP field 'maxChars' maps to CLI flag '--max-chars'.")
+            Some("Hint: MCP field 'max_chars' maps to CLI flag '--max-chars'.")
         }
-        "--maxChars" if subcmd == "apply" => {
+        "--maxChars" | "--max_chars" if subcmd == "apply" => {
             Some("Hint: `apply` uses '--max-verify-chars <N>' or '--max-bytes <N>'.")
         }
-        "--maxChars" if subcmd == "snapshot" => Some("Hint: `snapshot` uses '--max-bytes <N>'."),
-        "--maxChars" if subcmd == "checkpoint" => {
+        "--maxChars" | "--max_chars" if subcmd == "snapshot" => {
+            Some("Hint: `snapshot` uses '--max-bytes <N>'.")
+        }
+        "--maxChars" | "--max_chars" if subcmd == "checkpoint" => {
             Some("Hint: `checkpoint` uses '--max-bytes <N>'.")
         }
-        "--maxChars" if subcmd == "affected-tests" => {
+        "--maxChars" | "--max_chars" if subcmd == "affected-tests" => {
             Some("Hint: `affected-tests` uses '--max-bytes <N>'.")
         }
-        "--maxBytes" => Some("Hint: use '--max-bytes'."),
-        "--toolSummary" => Some("Hint: 'toolSummary' is MCP-only metadata; omit it in CLI."),
+        "--maxBytes" | "--max_bytes" => Some("Hint: use '--max-bytes'."),
+        "--toolSummary" | "--tool_summary" => {
+            Some("Hint: 'toolSummary' is MCP-only metadata; omit it in CLI.")
+        }
         "--queries" if subcmd == "search" => {
             Some("Hint: pass batch queries JSON via --json-stdin or --json-file <FILE>.")
         }
@@ -311,55 +315,92 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--paths" if subcmd == "affected-tests" => {
             Some("Hint: pass paths as positional arguments.")
         }
-        "--outputMode" if subcmd == "search" => Some("Hint: use '-m' / '--mode'."),
-        "--fileType" if subcmd == "search" => Some("Hint: use '--file-type'."),
-        "--sortBy" if subcmd == "search" => Some("Hint: use '--sort'."),
-        "--caseSensitive" if subcmd == "search" => {
+        "--outputMode" | "--output_mode" if subcmd == "search" => {
+            Some("Hint: use '-m' / '--mode'.")
+        }
+        "--fileType" | "--file_type" if subcmd == "search" => Some("Hint: use '--file-type'."),
+        "--sortBy" | "--sort_by" if subcmd == "search" => Some("Hint: use '--sort'."),
+        "--caseSensitive" | "--case_sensitive" if subcmd == "search" => {
             Some("Hint: use '--case-sensitive' (-s) or '--ignore-case' (-i).")
         }
-        "--contextLines" if matches!(subcmd, "search" | "read") => {
+        "--contextLines" | "--context_lines" if matches!(subcmd, "search" | "read") => {
             Some("Hint: use '-C' / '--context'.")
         }
-        "--maxResults" if subcmd == "search" => Some("Hint: use '--max-results'."),
-        "--maxLineChars" if subcmd == "search" => Some("Hint: use '--max-line-chars'."),
-        "--maxDepth" if subcmd == "search" => Some("Hint: use '--max-depth'."),
-        "--includeIgnored" if subcmd == "search" => Some("Hint: use '--include-ignored'."),
-        "--withStats" if subcmd == "search" => Some("Hint: use '--with-stats'."),
-        "--wordBoundary" if subcmd == "search" => Some("Hint: use '-w' / '--word'."),
-        "--enclosingRole" if subcmd == "search" => Some("Hint: use '--role'."),
-        "--excludeComments" if subcmd == "search" => {
+        "--maxResults" | "--max_results" if subcmd == "search" => {
+            Some("Hint: use '--max-results'.")
+        }
+        "--maxLineChars" | "--max_line_chars" if subcmd == "search" => {
+            Some("Hint: use '--max-line-chars'.")
+        }
+        "--maxDepth" | "--max_depth" if subcmd == "search" => Some("Hint: use '--max-depth'."),
+        "--includeIgnored" | "--include_ignored" if subcmd == "search" => {
+            Some("Hint: use '--include-ignored'.")
+        }
+        "--withStats" | "--with_stats" if subcmd == "search" => {
+            Some("Hint: use '--with-stats'.")
+        }
+        "--wordBoundary" | "--word_boundary" if subcmd == "search" => {
+            Some("Hint: use '-w' / '--word'.")
+        }
+        "--enclosingRole" | "--enclosing_role" if subcmd == "search" => {
+            Some("Hint: use '--role'.")
+        }
+        "--excludeComments" | "--exclude_comments" if subcmd == "search" => {
             Some("Hint: use '--no-comments' (or '--code-only').")
         }
-        "--excludeStrings" if subcmd == "search" => {
+        "--excludeStrings" | "--exclude_strings" if subcmd == "search" => {
             Some("Hint: use '--no-strings' (or '--code-only').")
         }
-        "--exportedOnly" if subcmd == "outline" => Some("Hint: use '-e' / '--exported'."),
-        "--dryRun" if matches!(subcmd, "apply" | "checkpoint") => Some("Hint: use '--dry-run'."),
+        "--exportedOnly" | "--exported_only" if subcmd == "outline" => {
+            Some("Hint: use '-e' / '--exported'.")
+        }
+        "--dryRun" | "--dry_run" if matches!(subcmd, "apply" | "checkpoint") => {
+            Some("Hint: use '--dry-run'.")
+        }
         "--read-only" if subcmd == "apply" => Some(
             "Hint: use '--dry-run' to preview edits without modifying disk, or '--read-only-dir <DIR>' to guard a directory.",
         ),
-        "--bestEffort" if subcmd == "apply" => Some("Hint: use '--best-effort'."),
-        "--showDiff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
-        "--syntaxCheck" if subcmd == "apply" => {
+        "--bestEffort" | "--best_effort" if subcmd == "apply" => {
+            Some("Hint: use '--best-effort'.")
+        }
+        "--showDiff" | "--show_diff" if subcmd == "apply" => Some("Hint: use '--show-diff'."),
+        "--syntaxCheck" | "--syntax_check" if subcmd == "apply" => {
             Some("Hint: use '--syntax-check <off|warn|strict>'.")
         }
-        "--rollbackOnVerifyFail" if subcmd == "apply" => {
+        "--rollbackOnVerifyFail" | "--rollback_on_verify_fail" if subcmd == "apply" => {
             Some("Hint: use '--rollback-on-verify-fail'.")
         }
-        "--verifyCwd" if subcmd == "apply" => Some("Hint: use '--verify-cwd <DIR>'."),
-        "--verifyTimeoutSec" if subcmd == "apply" => Some("Hint: use '--verify-timeout <SEC>'."),
-        "--maxVerifyChars" if subcmd == "apply" => Some("Hint: use '--max-verify-chars <N>'."),
-        "--withTests" if subcmd == "diff-impact" => Some("Hint: use '--with-tests'."),
-        "--withCallers" if subcmd == "diff-impact" => {
+        "--strict_rev" if subcmd == "apply" => Some("Hint: use '--strict-rev'."),
+        "--verifyCwd" | "--verify_cwd" if subcmd == "apply" => {
+            Some("Hint: use '--verify-cwd <DIR>'.")
+        }
+        "--verify-timeout" | "--verifyTimeoutSec" | "--verify_timeout_ms" if subcmd == "apply" => {
+            Some("Hint: use '--verify-timeout-ms <MS>'.")
+        }
+        "--maxVerifyChars" | "--max_verify_chars" if subcmd == "apply" => {
+            Some("Hint: use '--max-verify-chars <N>'.")
+        }
+        "--withTests" | "--with_tests" if subcmd == "diff-impact" => {
+            Some("Hint: use '--with-tests'.")
+        }
+        "--withCallers" | "--with_callers" if subcmd == "diff-impact" => {
             Some("Hint: use '--with-callers' or '--no-callers'.")
         }
-        "--maxCallersPerSymbol" if subcmd == "diff-impact" => {
+        "--maxCallersPerSymbol" | "--max_callers_per_symbol" if subcmd == "diff-impact" => {
             Some("Hint: use '--max-callers <N>'.")
         }
-        "--detectCycles" if subcmd == "dep-graph" => Some("Hint: use '--cycles' or '--no-cycles'."),
-        "--includeExternal" if subcmd == "dep-graph" => Some("Hint: use '--external'."),
-        "--gitTimeoutMs" if subcmd == "snapshot" => Some("Hint: use '--git-timeout-ms <MS>'."),
-        "--stablePrefix" if subcmd == "snapshot" => Some("Hint: use '--stable-prefix'."),
+        "--detectCycles" | "--detect_cycles" if subcmd == "dep-graph" => {
+            Some("Hint: use '--cycles' or '--no-cycles'.")
+        }
+        "--includeExternal" | "--include_external" if subcmd == "dep-graph" => {
+            Some("Hint: use '--external'.")
+        }
+        "--gitTimeoutMs" | "--git_timeout_ms" if subcmd == "snapshot" => {
+            Some("Hint: use '--git-timeout-ms <MS>'.")
+        }
+        "--stablePrefix" | "--stable_prefix" if subcmd == "snapshot" => {
+            Some("Hint: use '--stable-prefix'.")
+        }
         _ => None,
     }
 }
@@ -739,7 +780,7 @@ mod tests {
         let common = super::CommonCliFlags::new();
         let (map, json_cwd) = common
             .load_json_object(
-                Some(r#"{"type":"text","pattern":"foo","cwd":"D:/demo","maxChars":4000}"#),
+                Some(r#"{"type":"text","pattern":"foo","cwd":"D:/demo","max_chars":4000}"#),
                 "search",
                 Some("queries"),
                 Some(("queries", "pattern")),
@@ -749,12 +790,12 @@ mod tests {
             .expect("load_json_object");
         assert_eq!(json_cwd.as_deref(), Some("D:/demo"));
         assert_eq!(map.get("cwd").and_then(|v| v.as_str()), Some("D:/demo"));
-        assert_eq!(map.get("maxChars").and_then(|v| v.as_u64()), Some(4000));
+        assert_eq!(map.get("max_chars").and_then(|v| v.as_u64()), Some(4000));
         let q0 = map["queries"].as_array().expect("queries")[0]
             .as_object()
             .expect("query obj");
         assert!(!q0.contains_key("cwd"));
-        assert!(!q0.contains_key("maxChars"));
+        assert!(!q0.contains_key("max_chars"));
     }
 
     #[test]
@@ -788,7 +829,7 @@ mod tests {
         use serde_json::{Map, json};
 
         let mut payload = Map::new();
-        payload.insert("maxChars".to_string(), json!(20_000));
+        payload.insert("max_chars".to_string(), json!(20_000));
 
         let mut implicit = super::CommonCliFlags::new();
         implicit.raise_default_max_bytes_for_json_max_chars(&payload);
@@ -829,7 +870,7 @@ mod tests {
             let mut flags = super::CommonCliFlags::new();
             let baseline = flags.runtime_config().inline_max_bytes;
             let mut bad_payload = Map::new();
-            bad_payload.insert("maxChars".to_string(), bad);
+            bad_payload.insert("max_chars".to_string(), bad);
             flags.raise_default_max_bytes_for_json_max_chars(&bad_payload);
             assert_eq!(flags.runtime_config().inline_max_bytes, baseline);
         }
@@ -838,15 +879,15 @@ mod tests {
     #[test]
     fn camel_case_flag_hints_cover_read_verify_and_diff_impact() {
         for (subcmd, flag, expected) in [
-            ("read", "--maxChars", "'--max-chars'"),
+            ("read", "--max_chars", "'--max-chars'"),
             ("read", "--slices", "positional arguments"),
-            ("verify", "--maxChars", "'--max-chars'"),
+            ("verify", "--max_chars", "'--max-chars'"),
             ("diff-impact", "--withTests", "'--with-tests'"),
             ("checkpoint", "--dryRun", "'--dry-run'"),
             ("checkpoint", "--paths", "'--path <FILE>'"),
-            ("checkpoint", "--maxChars", "'--max-bytes <N>'"),
+            ("checkpoint", "--max_chars", "'--max-bytes <N>'"),
             ("affected-tests", "--paths", "positional arguments"),
-            ("affected-tests", "--maxChars", "'--max-bytes <N>'"),
+            ("affected-tests", "--max_chars", "'--max-bytes <N>'"),
             ("snapshot", "--stablePrefix", "'--stable-prefix'"),
         ] {
             let outcome = unknown_option_error(subcmd, flag);

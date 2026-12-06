@@ -8,7 +8,7 @@ use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
     MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH,
 };
-use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC};
+use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_TIMEOUT_MS};
 use agyrs_edits::MAX_EDITS_PER_CALL;
 use agyrs_outline::MAX_OUTLINES;
 use agyrs_search::{
@@ -44,6 +44,21 @@ fn assert_schema_forbids_composite_keywords(tool_name: &str, path: &str, value: 
                     !map.contains_key(forbidden),
                     "MCP tool '{tool_name}' schema at '{path}' must not use forbidden keyword '{forbidden}'"
                 );
+            }
+            if map.get("type").and_then(Value::as_str) == Some("object") {
+                assert_eq!(
+                    map.get("additionalProperties"),
+                    Some(&Value::Bool(false)),
+                    "MCP tool '{tool_name}' object schema at '{path}' must set additionalProperties: false"
+                );
+            }
+            if let Some(props) = map.get("properties").and_then(Value::as_object) {
+                for key in props.keys() {
+                    assert!(
+                        !key.bytes().any(|b| b.is_ascii_uppercase()),
+                        "MCP tool '{tool_name}' schema property '{path}.{key}' must be snake_case"
+                    );
+                }
             }
             for (k, v) in map {
                 let next_path = format!("{path}.{k}");
@@ -126,21 +141,26 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
         MAX_QUERIES_PER_CALL
     );
     let q_props = &search["properties"]["queries"]["items"]["properties"];
-    assert_eq!(q_props["contextLines"]["maximum"], MAX_CONTEXT_LINES);
-    assert_eq!(q_props["maxResults"]["minimum"], MIN_MAX_RESULTS);
-    assert_eq!(q_props["maxResults"]["maximum"], MAX_MAX_RESULTS);
-    assert_eq!(q_props["maxLineChars"]["minimum"], MIN_MAX_LINE_CHARS);
-    assert_eq!(q_props["maxLineChars"]["maximum"], MAX_MAX_LINE_CHARS);
-    assert_eq!(q_props["maxDepth"]["minimum"], MIN_MAX_DEPTH);
-    assert_eq!(q_props["maxDepth"]["maximum"], MAX_MAX_DEPTH);
+    assert_eq!(q_props["context_lines"]["maximum"], MAX_CONTEXT_LINES);
+    assert_eq!(q_props["max_results"]["minimum"], MIN_MAX_RESULTS);
+    assert_eq!(q_props["max_results"]["maximum"], MAX_MAX_RESULTS);
+    assert_eq!(q_props["max_line_chars"]["minimum"], MIN_MAX_LINE_CHARS);
+    assert_eq!(q_props["max_line_chars"]["maximum"], MAX_MAX_LINE_CHARS);
+    assert_eq!(q_props["max_depth"]["minimum"], MIN_MAX_DEPTH);
+    assert_eq!(q_props["max_depth"]["maximum"], MAX_MAX_DEPTH);
 
     let edits = registered_schema_by_name("apply_edits");
     assert_eq!(edits["properties"]["edits"]["maxItems"], MAX_EDITS_PER_CALL);
     assert_eq!(edits["properties"]["verify"]["type"], "string");
-    assert_eq!(edits["properties"]["verifyCwd"]["type"], "string");
+    assert_eq!(edits["properties"]["verify_cwd"]["type"], "string");
+    assert_eq!(edits["properties"]["strict_rev"]["type"], "boolean");
     assert_eq!(
-        edits["properties"]["verifyTimeoutSec"]["maximum"],
-        MCP_CALL_BUDGET_SEC
+        edits["properties"]["verify_timeout_ms"]["minimum"],
+        MIN_VERIFY_TIMEOUT_MS
+    );
+    assert_eq!(
+        edits["properties"]["verify_timeout_ms"]["maximum"],
+        MAX_VERIFY_TIMEOUT_MS
     );
 
     let outline = registered_schema_by_name("quick_outline");
@@ -156,11 +176,11 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
         MAX_DIFF_IMPACT_PATHS
     );
     assert_eq!(
-        diff_impact["properties"]["maxCallersPerSymbol"]["minimum"],
+        diff_impact["properties"]["max_callers_per_symbol"]["minimum"],
         MIN_CALLERS_PER_SYMBOL
     );
     assert_eq!(
-        diff_impact["properties"]["maxCallersPerSymbol"]["maximum"],
+        diff_impact["properties"]["max_callers_per_symbol"]["maximum"],
         MAX_CALLERS_PER_SYMBOL
     );
 
@@ -228,7 +248,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("cwd", "--cwd"),
             ("target", "TARGET"),
             ("paths", "--path"),
-            ("dryRun", "--dry-run"),
+            ("dry_run", "--dry-run"),
             ("force", "--force"),
             ("label", "LABEL"),
         ],
@@ -242,7 +262,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("cwd", "--cwd"),
             ("slices", "--json-stdin"),
             ("encoding", "--encoding"),
-            ("maxChars", "--max-chars"),
+            ("max_chars", "--max-chars"),
         ],
     );
 
@@ -254,7 +274,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("cwd", "--cwd"),
             ("queries", "--json-stdin"),
-            ("maxChars", "--max-chars"),
+            ("max_chars", "--max-chars"),
         ],
     );
     assert_schema_props_documented_in_help(
@@ -267,23 +287,23 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("path", "--path"),
             ("glob", "--glob"),
             ("kind", "--kind"),
-            ("maxDepth", "--max-depth"),
+            ("max_depth", "--max-depth"),
             ("multiline", "--multiline"),
-            ("outputMode", "--mode"),
-            ("fileType", "--file-type"),
-            ("sortBy", "--sort"),
-            ("caseSensitive", "--case-sensitive"),
-            ("contextLines", "--context"),
-            ("maxResults", "--max-results"),
-            ("maxLineChars", "--max-line-chars"),
-            ("includeIgnored", "--include-ignored"),
-            ("withStats", "--with-stats"),
+            ("output_mode", "--mode"),
+            ("file_type", "--file-type"),
+            ("sort_by", "--sort"),
+            ("case_sensitive", "--case-sensitive"),
+            ("context_lines", "--context"),
+            ("max_results", "--max-results"),
+            ("max_line_chars", "--max-line-chars"),
+            ("include_ignored", "--include-ignored"),
+            ("with_stats", "--with-stats"),
             ("encoding", "--encoding"),
-            ("wordBoundary", "--word"),
+            ("word_boundary", "--word"),
             ("enclosing", "--enclosing"),
-            ("enclosingRole", "--role"),
-            ("excludeComments", "--no-comments"),
-            ("excludeStrings", "--no-strings"),
+            ("enclosing_role", "--role"),
+            ("exclude_comments", "--no-comments"),
+            ("exclude_strings", "--no-strings"),
         ],
     );
 
@@ -295,15 +315,16 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("cwd", "--cwd"),
             ("edits", "--json-stdin"),
-            ("dryRun", "--dry-run"),
-            ("bestEffort", "--best-effort"),
-            ("showDiff", "--show-diff"),
-            ("syntaxCheck", "--syntax-check"),
-            ("rollbackOnVerifyFail", "--rollback-on-verify-fail"),
+            ("dry_run", "--dry-run"),
+            ("best_effort", "--best-effort"),
+            ("show_diff", "--show-diff"),
+            ("syntax_check", "--syntax-check"),
+            ("rollback_on_verify_fail", "--rollback-on-verify-fail"),
+            ("strict_rev", "--strict-rev"),
             ("verify", "--verify"),
-            ("verifyCwd", "--verify-cwd"),
-            ("verifyTimeoutSec", "--verify-timeout"),
-            ("maxVerifyChars", "--max-verify-chars"),
+            ("verify_cwd", "--verify-cwd"),
+            ("verify_timeout_ms", "--verify-timeout-ms"),
+            ("max_verify_chars", "--max-verify-chars"),
         ],
     );
 
@@ -319,10 +340,10 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("kinds", "--kinds"),
             ("filter", "--filter"),
             ("symbols", "--symbol"),
-            ("exportedOnly", "--exported"),
+            ("exported_only", "--exported"),
             ("signatures", "--signatures"),
             ("encoding", "--encoding"),
-            ("maxChars", "--max-chars"),
+            ("max_chars", "--max-chars"),
         ],
     );
 
@@ -336,10 +357,10 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("base", "--base"),
             ("staged", "--staged"),
             ("paths", "[PATHS...]"),
-            ("withTests", "--with-tests"),
-            ("withCallers", "--with-callers"),
-            ("maxCallersPerSymbol", "--max-callers"),
-            ("maxChars", "--max-chars"),
+            ("with_tests", "--with-tests"),
+            ("with_callers", "--with-callers"),
+            ("max_callers_per_symbol", "--max-callers"),
+            ("max_chars", "--max-chars"),
         ],
     );
 
@@ -353,9 +374,9 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("paths", "<PATHS...>"),
             ("direction", "--direction"),
             ("depth", "--depth"),
-            ("detectCycles", "--no-cycles"),
-            ("includeExternal", "--external"),
-            ("maxChars", "--max-chars"),
+            ("detect_cycles", "--no-cycles"),
+            ("include_external", "--external"),
+            ("max_chars", "--max-chars"),
         ],
     );
 }
@@ -601,8 +622,8 @@ fn apply_edits_cwd_inference_ignores_null_rename_to() {
 
     let null_rename_payload = json!({
         "edits": [
-            { "path": file_a, "hunks": [], "renameTo": null },
-            { "path": file_b, "hunks": [], "renameTo": null }
+            { "path": file_a, "hunks": [], "rename_to": null },
+            { "path": file_b, "hunks": [], "rename_to": null }
         ]
     });
     let inferred = resolve_tool_cwd(
@@ -612,12 +633,12 @@ fn apply_edits_cwd_inference_ignores_null_rename_to() {
         Some(&plugin_dir),
         apply_spec.extract_absolute_targets,
     )
-    .expect("renameTo: null must not break absolute cwd inference");
+    .expect("rename_to: null must not break absolute cwd inference");
     assert_eq!(inferred, temp_root);
 
     let abs_rename_payload = json!({
         "edits": [
-            { "path": file_a, "renameTo": sub_b.join("moved.rs") }
+            { "path": file_a, "rename_to": sub_b.join("moved.rs") }
         ]
     });
     let inferred_abs = resolve_tool_cwd(
@@ -627,12 +648,12 @@ fn apply_edits_cwd_inference_ignores_null_rename_to() {
         Some(&plugin_dir),
         apply_spec.extract_absolute_targets,
     )
-    .expect("absolute renameTo should infer common ancestor cwd");
+    .expect("absolute rename_to should infer common ancestor cwd");
     assert_eq!(inferred_abs, temp_root);
 
     let rel_rename_payload = json!({
         "edits": [
-            { "path": file_a, "renameTo": "pkg-b/moved.rs" }
+            { "path": file_a, "rename_to": "pkg-b/moved.rs" }
         ]
     });
     let err = resolve_tool_cwd(
@@ -642,7 +663,7 @@ fn apply_edits_cwd_inference_ignores_null_rename_to() {
         Some(&plugin_dir),
         apply_spec.extract_absolute_targets,
     )
-    .expect_err("relative renameTo must still require explicit cwd");
+    .expect_err("relative rename_to must still require explicit cwd");
     assert!(err.contains("'cwd' is required"));
 
     let _ = std::fs::remove_dir_all(&temp_root);
@@ -662,10 +683,10 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
             .to_string()
     };
 
-    assert!(desc_of("batch_search").contains("maxDepth"));
+    assert!(desc_of("batch_search").contains("max_depth"));
 
     let apply_desc = desc_of("apply_edits");
-    assert!(apply_desc.contains("endTarget=whole-line range"));
+    assert!(apply_desc.contains("end_target=whole-line range"));
     assert!(apply_desc.contains("insert=before|after (whole-line)"));
     let apply_help = subcommand_help_text("apply").expect("apply help");
     assert!(apply_help.contains("whole-line"));
@@ -799,6 +820,13 @@ fn mcp_tool_schemas_forbid_one_of_any_of_and_ref() {
     let tools = register_default_tools(None, None);
     assert_eq!(tools.len(), TOOL_SPECS.len());
     for tool in &tools {
+        assert!(
+            tool.definition["title"]
+                .as_str()
+                .is_some_and(|t| !t.trim().is_empty()),
+            "MCP tool '{}' must expose a non-empty title",
+            tool.name
+        );
         assert_schema_forbids_composite_keywords(
             &tool.name,
             "inputSchema",

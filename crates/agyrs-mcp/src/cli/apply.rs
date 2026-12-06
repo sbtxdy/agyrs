@@ -8,7 +8,7 @@ use super::options::{
 };
 use crate::edit_services::EditServices;
 use agyrs_core::ToolRuntimeConfig;
-use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS};
+use agyrs_core::limits::{MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS};
 use agyrs_edits::{ApplyEditsRequest, SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -53,9 +53,10 @@ async fn prepare_apply_cli(
     let mut show_diff: Option<bool> = None;
     let mut syntax_check: Option<SyntaxCheckMode> = None;
     let mut rollback_on_verify_fail: Option<bool> = None;
+    let mut strict_rev: Option<bool> = None;
     let mut verify_cmd: Option<String> = None;
     let mut verify_cwd: Option<String> = None;
-    let mut verify_timeout: Option<u64> = None;
+    let mut verify_timeout_ms: Option<u64> = None;
     let mut max_verify_chars: Option<usize> = None;
     let mut read_only_dirs = Vec::new();
     let mut writable_dirs = Vec::new();
@@ -100,6 +101,9 @@ async fn prepare_apply_cli(
                     inline_val,
                 )?);
             }
+            "--strict-rev" => {
+                strict_rev = Some(parse_inline_bool_flag("--strict-rev", inline_val)?);
+            }
             "--verify" => verify_cmd = Some(take_value(args, &mut i, inline_val, "--verify")?),
             "--verify-cwd" => {
                 let raw = take_value(args, &mut i, inline_val, "--verify-cwd")?;
@@ -110,14 +114,14 @@ async fn prepare_apply_cli(
                 }
                 verify_cwd = Some(raw);
             }
-            "--verify-timeout" => {
-                verify_timeout = Some(take_int_flag(
+            "--verify-timeout-ms" => {
+                verify_timeout_ms = Some(take_int_flag(
                     args,
                     &mut i,
                     inline_val,
-                    "--verify-timeout",
-                    1,
-                    MCP_CALL_BUDGET_SEC,
+                    "--verify-timeout-ms",
+                    MIN_VERIFY_TIMEOUT_MS,
+                    MAX_VERIFY_TIMEOUT_MS,
                 )?);
             }
             "--max-verify-chars" => {
@@ -168,12 +172,12 @@ async fn prepare_apply_cli(
         .await?;
     let verify_present = verify_cmd.is_some()
         || verify_cwd.is_some()
-        || ["verify", "verifyCwd"]
+        || ["verify", "verify_cwd"]
             .iter()
             .any(|key| ipc_payload.get(*key).is_some_and(|v| !v.is_null()));
     if let Some(out) = agyrs_edits::check_verify_permission(
         command_execution_allowed,
-        dry_run.unwrap_or_else(|| ipc_payload.get("dryRun").and_then(Value::as_bool) == Some(true)),
+        dry_run.unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true)),
         verify_present,
     ) {
         return Ok(PrepareApplyOutcome::Immediate(
@@ -183,13 +187,13 @@ async fn prepare_apply_cli(
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
 
     if max_verify_chars.is_none()
-        && let Some(mvc) = extract_json_positive_usize(ipc_payload.get("maxVerifyChars"))
+        && let Some(mvc) = extract_json_positive_usize(ipc_payload.get("max_verify_chars"))
         && mvc <= CLI_MAX_BYTES_CEILING
     {
         common.raise_default_max_bytes(mvc.saturating_add(1_300));
     }
 
-    // Parse per-file expectedRev and patch here as well as on the resident MCP route.
+    // Parse per-file expected_rev and patch here as well as on the resident MCP route.
     let mut request =
         match parse_apply_edits_from_json(&Value::Object(ipc_payload.clone()), common.max_bytes) {
             Ok(req) => req,
@@ -202,15 +206,15 @@ async fn prepare_apply_cli(
 
     if let Some(val) = dry_run {
         request.dry_run = val;
-        ipc_payload.insert("dryRun".to_string(), json!(val));
+        ipc_payload.insert("dry_run".to_string(), json!(val));
     }
     if let Some(val) = best_effort {
         request.best_effort = val;
-        ipc_payload.insert("bestEffort".to_string(), json!(val));
+        ipc_payload.insert("best_effort".to_string(), json!(val));
     }
     if let Some(val) = show_diff {
         request.show_diff = val;
-        ipc_payload.insert("showDiff".to_string(), json!(val));
+        ipc_payload.insert("show_diff".to_string(), json!(val));
     }
     if let Some(mode) = syntax_check {
         request.syntax_check = mode;
@@ -219,31 +223,35 @@ async fn prepare_apply_cli(
             SyntaxCheckMode::Warn => "warn",
             SyntaxCheckMode::Strict => "strict",
         };
-        ipc_payload.insert("syntaxCheck".to_string(), json!(mode_str));
+        ipc_payload.insert("syntax_check".to_string(), json!(mode_str));
     }
     if let Some(val) = rollback_on_verify_fail {
         request.rollback_on_verify_fail = val;
-        ipc_payload.insert("rollbackOnVerifyFail".to_string(), json!(val));
+        ipc_payload.insert("rollback_on_verify_fail".to_string(), json!(val));
+    }
+    if let Some(val) = strict_rev {
+        request.strict_rev = val;
+        ipc_payload.insert("strict_rev".to_string(), json!(val));
     }
     if let Some(cmd) = verify_cmd {
         let effective_cwd = verify_cwd
             .clone()
             .or_else(|| request.verify.as_ref().and_then(|v| v.cwd.clone()));
         let effective_timeout =
-            verify_timeout.or_else(|| request.verify.as_ref().and_then(|v| v.timeout_sec));
+            verify_timeout_ms.or_else(|| request.verify.as_ref().and_then(|v| v.timeout_ms));
         ipc_payload.insert("verify".to_string(), json!(cmd));
         if let Some(ref vc) = effective_cwd {
-            ipc_payload.insert("verifyCwd".to_string(), json!(vc));
+            ipc_payload.insert("verify_cwd".to_string(), json!(vc));
         } else {
-            ipc_payload.remove("verifyCwd");
+            ipc_payload.remove("verify_cwd");
         }
         if let Some(t) = effective_timeout {
-            ipc_payload.insert("verifyTimeoutSec".to_string(), json!(t));
+            ipc_payload.insert("verify_timeout_ms".to_string(), json!(t));
         }
         request.verify = Some(VerifySpec {
             command: cmd,
             cwd: effective_cwd,
-            timeout_sec: effective_timeout,
+            timeout_ms: effective_timeout,
         });
     } else if let Some(vc) = verify_cwd {
         let Some(ref mut v) = request.verify else {
@@ -255,21 +263,21 @@ async fn prepare_apply_cli(
         if let Some(Value::Object(v_map)) = ipc_payload.get_mut("verify") {
             v_map.remove("cwd");
         }
-        ipc_payload.insert("verifyCwd".to_string(), json!(vc));
+        ipc_payload.insert("verify_cwd".to_string(), json!(vc));
     }
-    if let Some(t) = verify_timeout {
-        request.verify_timeout_sec = Some(t);
-        ipc_payload.insert("verifyTimeoutSec".to_string(), json!(t));
+    if let Some(t) = verify_timeout_ms {
+        request.verify_timeout_ms = Some(t);
+        ipc_payload.insert("verify_timeout_ms".to_string(), json!(t));
         if let Some(ref mut v) = request.verify {
-            v.timeout_sec = Some(t);
+            v.timeout_ms = Some(t);
         }
         if let Some(Value::Object(v_map)) = ipc_payload.get_mut("verify") {
-            v_map.insert("timeoutSec".to_string(), json!(t));
+            v_map.insert("timeout_ms".to_string(), json!(t));
         }
     }
     if let Some(mvc) = max_verify_chars {
         request.max_verify_chars = Some(mvc);
-        ipc_payload.insert("maxVerifyChars".to_string(), json!(mvc));
+        ipc_payload.insert("max_verify_chars".to_string(), json!(mvc));
         common.raise_default_max_bytes(mvc.saturating_add(1_300));
     }
 
@@ -470,8 +478,9 @@ mod tests {
             "cargo test",
             "--verify-cwd",
             "sub",
-            "--verify-timeout",
-            "30",
+            "--verify-timeout-ms",
+            "30000",
+            "--strict-rev",
         ]);
         let flat_stdin = r#"{"edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Ready(flat) =
@@ -482,8 +491,13 @@ mod tests {
             panic!("expected Ready");
         };
         assert_eq!(flat.ipc_payload.get("verify"), Some(&json!("cargo test")));
-        assert_eq!(flat.ipc_payload.get("verifyCwd"), Some(&json!("sub")));
-        assert_eq!(flat.ipc_payload.get("verifyTimeoutSec"), Some(&json!(30)));
+        assert_eq!(flat.ipc_payload.get("verify_cwd"), Some(&json!("sub")));
+        assert_eq!(
+            flat.ipc_payload.get("verify_timeout_ms"),
+            Some(&json!(30_000))
+        );
+        assert_eq!(flat.ipc_payload.get("strict_rev"), Some(&json!(true)));
+        assert!(flat.request.strict_rev);
         assert_eq!(
             flat.request.verify.as_ref().map(|v| v.command.as_str()),
             Some("cargo test")
@@ -512,7 +526,7 @@ mod tests {
             Some("sub")
         );
         assert_eq!(
-            from_json_verify.ipc_payload.get("verifyCwd"),
+            from_json_verify.ipc_payload.get("verify_cwd"),
             Some(&json!("sub"))
         );
 
@@ -533,7 +547,7 @@ mod tests {
             Some("sub")
         );
         assert_eq!(
-            from_legacy.ipc_payload.get("verifyCwd"),
+            from_legacy.ipc_payload.get("verify_cwd"),
             Some(&json!("sub"))
         );
         assert!(
@@ -543,8 +557,8 @@ mod tests {
             "legacy verify.cwd must be cleared on IPC payload when CLI overrides --verify-cwd"
         );
 
-        // 2b. CLI --verify overriding legacy verify object preserves legacy timeoutSec in ipc_payload.
-        let legacy_timeout_stdin = r#"{"edits":[{"path":"a.txt","create":"hi"}],"verify":{"command":"old","timeoutSec":15}}"#;
+        // 2b. CLI --verify overriding legacy verify object preserves timeout_ms in ipc_payload.
+        let legacy_timeout_stdin = r#"{"edits":[{"path":"a.txt","create":"hi"}],"verify":{"command":"old","timeout_ms":15000}}"#;
         let PrepareApplyOutcome::Ready(override_legacy) = prepare_apply_cli(
             &vec_s(&["--cwd", &cwd_str, "--verify", "cargo test"]),
             Some(legacy_timeout_stdin),
@@ -559,16 +573,16 @@ mod tests {
             Some(&json!("cargo test"))
         );
         assert_eq!(
-            override_legacy.ipc_payload.get("verifyTimeoutSec"),
-            Some(&json!(15))
+            override_legacy.ipc_payload.get("verify_timeout_ms"),
+            Some(&json!(15_000))
         );
         assert_eq!(
             override_legacy
                 .request
                 .verify
                 .as_ref()
-                .and_then(|v| v.timeout_sec),
-            Some(15)
+                .and_then(|v| v.timeout_ms),
+            Some(15_000)
         );
 
         // 3. CLI --verify-cwd with no verify anywhere still exits 2 with usage error.
@@ -582,19 +596,19 @@ mod tests {
                 && no_verify_err.stderr.contains("--verify")
         );
 
-        // 4. F3: JSON maxVerifyChars raises default max_bytes unless --max-bytes is explicit.
-        let big_mvc_stdin = r#"{"maxVerifyChars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#;
+        // 4. F3: JSON max_verify_chars raises default max_bytes unless --max-bytes is explicit.
+        let big_mvc_stdin = r#"{"max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Ready(raised) =
             prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(big_mvc_stdin), true)
                 .await
-                .expect("json maxVerifyChars prepare ok")
+                .expect("json max_verify_chars prepare ok")
         else {
             panic!("expected Ready");
         };
         assert_eq!(raised.runtime_cfg.inline_max_bytes, 21_300);
         assert_eq!(raised.request.max_verify_chars, Some(20_000));
 
-        // Explicit --max-bytes caps JSON maxVerifyChars without raising.
+        // Explicit --max-bytes caps JSON max_verify_chars without raising.
         let PrepareApplyOutcome::Ready(capped) = prepare_apply_cli(
             &vec_s(&["--cwd", &cwd_str, "--max-bytes", "9800"]),
             Some(big_mvc_stdin),
@@ -702,7 +716,7 @@ mod tests {
         assert_eq!(fail_res.exit_code, 1);
         assert!(ast_cache.get_outline_canonical(&canon_ro, fp_ro).is_some());
 
-        // 3. Successful apply bypassing IPC via --read-only-dir + --writable-dir notifies both path and renameTo.
+        // 3. Successful apply bypassing IPC via --read-only-dir + --writable-dir notifies both path and rename_to.
         fs::write(&file_c, "pre_c\n").expect("seed c for fp");
         let fp_c = FileFingerprint::from_path(&canon_c).expect("stat c");
         ast_cache.put_outline_canonical(&canon_c, fp_c, Arc::from("cached c"), Arc::new(vec![]));
@@ -720,7 +734,7 @@ mod tests {
             Some(
                 r#"{"edits":[
                     {"path":"a.txt","hunks":[{"target":"alpha","replacement":"alpha_v2"}]},
-                    {"path":"b.txt","renameTo":"c.txt"},
+                    {"path":"b.txt","rename_to":"c.txt"},
                     {"path":"../extra/ext.txt","hunks":[{"target":"ext_v1","replacement":"ext_v2"}]}
                 ]}"#,
             ),
@@ -739,7 +753,7 @@ mod tests {
                 .is_none()
         );
 
-        // 4. bestEffort partial apply (a.txt succeeds, c.txt fails Phase 1) still notifies cache.
+        // 4. best_effort partial apply (a.txt succeeds, c.txt fails Phase 1) still notifies cache.
         let fp_a_v2 = FileFingerprint::from_path(&canon_a).expect("stat a v2");
         ast_cache.put_outline_canonical(
             &canon_a,
@@ -750,7 +764,7 @@ mod tests {
         let partial_res = run_apply_cli_with_services_and_ipc_dir(
             &vec_s(&["--cwd", &cwd_str, "--read-only-dir", &ro_str]),
             Some(
-                r#"{"bestEffort":true,"edits":[
+                r#"{"best_effort":true,"edits":[
                     {"path":"a.txt","hunks":[{"target":"alpha_v2","replacement":"alpha_v3"}]},
                     {"path":"c.txt","hunks":[{"target":"MISSING_TARGET","replacement":"nope"}]}
                 ]}"#,
@@ -769,7 +783,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&file_a).unwrap(), "alpha_v3\n");
         assert!(
             ast_cache.get_outline_canonical(&canon_a, fp_a_v2).is_none(),
-            "partial bestEffort apply must still invalidate modified file cache"
+            "partial best_effort apply must still invalidate modified file cache"
         );
 
         handle.shutdown().await;
@@ -783,7 +797,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).expect("mkdir base");
         let cwd_str = base.to_string_lossy().into_owned();
-        let stdin_all_true = r#"{"dryRun":true,"bestEffort":true,"showDiff":true,"rollbackOnVerifyFail":true,"edits":[{"path":"a.txt","create":"hi"}]}"#;
+        let stdin_all_true = r#"{"dry_run":true,"best_effort":true,"show_diff":true,"rollback_on_verify_fail":true,"strict_rev":true,"edits":[{"path":"a.txt","create":"hi"}]}"#;
         let stdin_plain = r#"{"edits":[{"path":"a.txt","create":"hi"}]}"#;
 
         // 1. Bare switches and `=true`/`=1` enable flags cleanly.
@@ -795,6 +809,7 @@ mod tests {
                 "--best-effort=1",
                 "--show-diff",
                 "--rollback-on-verify-fail=TRUE",
+                "--strict-rev=1",
                 "--no-syntax-check",
             ]),
             Some(stdin_plain),
@@ -808,14 +823,16 @@ mod tests {
         assert!(enabled.request.best_effort);
         assert!(enabled.request.show_diff);
         assert!(enabled.request.rollback_on_verify_fail);
+        assert!(enabled.request.strict_rev);
         assert_eq!(enabled.request.syntax_check, SyntaxCheckMode::Off);
-        assert_eq!(enabled.ipc_payload.get("dryRun"), Some(&json!(true)));
-        assert_eq!(enabled.ipc_payload.get("bestEffort"), Some(&json!(true)));
-        assert_eq!(enabled.ipc_payload.get("showDiff"), Some(&json!(true)));
+        assert_eq!(enabled.ipc_payload.get("dry_run"), Some(&json!(true)));
+        assert_eq!(enabled.ipc_payload.get("best_effort"), Some(&json!(true)));
+        assert_eq!(enabled.ipc_payload.get("show_diff"), Some(&json!(true)));
         assert_eq!(
-            enabled.ipc_payload.get("rollbackOnVerifyFail"),
+            enabled.ipc_payload.get("rollback_on_verify_fail"),
             Some(&json!(true))
         );
+        assert_eq!(enabled.ipc_payload.get("strict_rev"), Some(&json!(true)));
 
         // 2. `=false`/`=0` explicitly disable flags and override JSON true values.
         let PrepareApplyOutcome::Ready(disabled) = prepare_apply_cli(
@@ -826,6 +843,7 @@ mod tests {
                 "--best-effort=0",
                 "--show-diff=False",
                 "--rollback-on-verify-fail=0",
+                "--strict-rev=false",
             ]),
             Some(stdin_all_true),
             true,
@@ -838,17 +856,19 @@ mod tests {
         assert!(!disabled.request.best_effort);
         assert!(!disabled.request.show_diff);
         assert!(!disabled.request.rollback_on_verify_fail);
-        assert_eq!(disabled.ipc_payload.get("dryRun"), Some(&json!(false)));
-        assert_eq!(disabled.ipc_payload.get("bestEffort"), Some(&json!(false)));
-        assert_eq!(disabled.ipc_payload.get("showDiff"), Some(&json!(false)));
+        assert!(!disabled.request.strict_rev);
+        assert_eq!(disabled.ipc_payload.get("dry_run"), Some(&json!(false)));
+        assert_eq!(disabled.ipc_payload.get("best_effort"), Some(&json!(false)));
+        assert_eq!(disabled.ipc_payload.get("show_diff"), Some(&json!(false)));
         assert_eq!(
-            disabled.ipc_payload.get("rollbackOnVerifyFail"),
+            disabled.ipc_payload.get("rollback_on_verify_fail"),
             Some(&json!(false))
         );
+        assert_eq!(disabled.ipc_payload.get("strict_rev"), Some(&json!(false)));
 
-        // 3. `--dry-run=false` overrides JSON dryRun=true during verify permission check.
+        // 3. `--dry-run=false` overrides JSON dry_run=true during verify permission check.
         let verify_stdin =
-            r#"{"dryRun":true,"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#;
+            r#"{"dry_run":true,"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Immediate(blocked) = prepare_apply_cli(
             &vec_s(&["--cwd", &cwd_str, "--dry-run=false"]),
             Some(verify_stdin),

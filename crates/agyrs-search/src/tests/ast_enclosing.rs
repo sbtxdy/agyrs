@@ -1,4 +1,4 @@
-//! AST `enclosing`, `enclosingRole`, and comment/string noise-filtering tests.
+//! AST `enclosing`, `enclosing_role`, and comment/string noise-filtering tests.
 
 use super::{MockAstAnalyzer, TempWorkspace};
 use crate::{SearchRuntimeConfig, run_batch_search};
@@ -66,8 +66,8 @@ async fn enclosing_role_def_and_ref_filter_with_orphan_context_cleanup() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "helper", "enclosingRole": "def", "contextLines": 1 },
-                { "type": "text", "pattern": "helper", "enclosingRole": "REF", "contextLines": 1 }
+                { "type": "text", "pattern": "helper", "enclosing_role": "def", "context_lines": 1 },
+                { "type": "text", "pattern": "helper", "enclosing_role": "REF", "context_lines": 1 }
             ]
         }),
         &ws.root,
@@ -140,10 +140,10 @@ async fn exclude_comments_and_strings_independent_and_mixed_lines() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "foo", "path": "src/noise.rs", "excludeComments": true },
-                { "type": "text", "pattern": "foo", "path": "src/noise.rs", "excludeStrings": true },
-                { "type": "text", "pattern": "foo", "path": "src/noise.rs", "excludeComments": true, "excludeStrings": true },
-                { "type": "regex", "pattern": "foo_\\w+", "path": "src/mixed_def.rs", "excludeComments": true, "enclosingRole": "def" }
+                { "type": "text", "pattern": "foo", "path": "src/noise.rs", "exclude_comments": true },
+                { "type": "text", "pattern": "foo", "path": "src/noise.rs", "exclude_strings": true },
+                { "type": "text", "pattern": "foo", "path": "src/noise.rs", "exclude_comments": true, "exclude_strings": true },
+                { "type": "regex", "pattern": "foo_\\w+", "path": "src/mixed_def.rs", "exclude_comments": true, "enclosing_role": "def" }
             ]
         }),
         &ws.root,
@@ -203,8 +203,8 @@ async fn invalid_enclosing_role_returns_clear_error() {
     let out = run_batch_search(
         json!({
             "queries": [
-                { "type": "text", "pattern": "foo", "enclosingRole": "invalid" },
-                { "type": "text", "pattern": "foo", "enclosingRole": 123 }
+                { "type": "text", "pattern": "foo", "enclosing_role": "invalid" },
+                { "type": "text", "pattern": "foo", "enclosing_role": 123 }
             ]
         }),
         &ws.root,
@@ -215,13 +215,13 @@ async fn invalid_enclosing_role_returns_clear_error() {
 
     assert!(out.is_error, "expected all queries to fail:\n{}", out.text);
     assert!(
-        out.text.contains("Invalid enclosingRole 'invalid'"),
+        out.text.contains("Invalid enclosing_role 'invalid'"),
         "{}",
         out.text
     );
     assert!(
         out.text
-            .contains("Invalid enclosingRole (supported: all, def, ref)"),
+            .contains("Invalid enclosing_role (supported: all, def, ref)"),
         "{}",
         out.text
     );
@@ -247,7 +247,7 @@ async fn regex_enclosing_role_def_handles_multiple_matches_on_decl_line() {
                     "type": "regex",
                     "pattern": "foo_\\w+",
                     "path": "src/multi.rs",
-                    "enclosingRole": "def"
+                    "enclosing_role": "def"
                 }
             ]
         }),

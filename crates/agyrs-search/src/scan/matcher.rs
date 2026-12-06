@@ -81,7 +81,7 @@ impl FileTypeMatcher {
                 .backslash_escape(false)
                 .case_insensitive(true)
                 .build()
-                .map_err(|e| format!("Invalid fileType glob '{pat}': {e}"))?
+                .map_err(|e| format!("Invalid file_type glob '{pat}': {e}"))?
                 .compile_matcher();
             matchers.push(matcher);
         }

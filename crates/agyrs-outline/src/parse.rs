@@ -157,13 +157,13 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         "filter",
         "symbols",
         "kinds",
-        "exportedOnly",
+        "exported_only",
         "view",
         "signatures",
         "encoding",
-        "maxChars",
+        "max_chars",
     ];
-    const EXTRA_ALLOWED: &[&str] = &["toolSummary", "outlines", "files"];
+    const EXTRA_ALLOWED: &[&str] = agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS;
     const ALIAS_HINTS: &[(&str, &str)] = &[
         ("outlines", "paths"),
         ("files", "paths"),
@@ -180,11 +180,7 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
         )));
     }
 
-    let raw_paths = obj
-        .get("paths")
-        .or_else(|| obj.get("outlines"))
-        .or_else(|| obj.get("files"));
-    let Some(raw_paths) = raw_paths else {
+    let Some(raw_paths) = obj.get("paths") else {
         return Err(missing_paths_error());
     };
 
@@ -206,8 +202,8 @@ pub fn parse_quick_outline_from_json(args: &Value) -> Result<QuickOutlineRequest
     };
 
     let max_chars =
-        parse_strict_optional_usize(obj.get("maxChars"), "maxChars").map_err(ToolOutput::err)?;
-    let exported_only = parse_strict_optional_bool(obj.get("exportedOnly"), "exportedOnly")
+        parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
+    let exported_only = parse_strict_optional_bool(obj.get("exported_only"), "exported_only")
         .map_err(ToolOutput::err)?;
     let signatures = parse_strict_optional_bool(obj.get("signatures"), "signatures")
         .map_err(ToolOutput::err)?
@@ -260,38 +256,58 @@ mod strict_arg_tests {
     use serde_json::json;
 
     #[test]
-    fn quick_outline_rejects_unknown_keys_and_bad_types_but_allows_aliases_and_tool_summary() {
+    fn quick_outline_rejects_unknown_keys_and_bad_types_but_allows_tool_summary() {
         let ok = parse_quick_outline_from_json(&json!({
-            "files": ["a.rs"],
+            "paths": ["a.rs"],
             "toolSummary": "Outline a.rs",
             "signatures": true
         }));
-        assert!(ok.is_ok(), "legacy alias + toolSummary should pass");
+        assert!(ok.is_ok(), "paths + toolSummary should pass");
 
-        let typo = parse_quick_outline_from_json(&json!({
-            "paths": ["a.rs"],
-            "exported_only": true
+        let legacy_files = parse_quick_outline_from_json(&json!({
+            "files": ["a.rs"],
         }))
         .unwrap_err();
         assert!(
-            typo.text.contains("did you mean 'exportedOnly'"),
+            legacy_files.text.contains("did you mean 'paths'"),
+            "{}",
+            legacy_files.text
+        );
+
+        let legacy_outlines = parse_quick_outline_from_json(&json!({
+            "outlines": ["a.rs"],
+        }))
+        .unwrap_err();
+        assert!(
+            legacy_outlines.text.contains("did you mean 'paths'"),
+            "{}",
+            legacy_outlines.text
+        );
+
+        let typo = parse_quick_outline_from_json(&json!({
+            "paths": ["a.rs"],
+            "exportedOnly": true
+        }))
+        .unwrap_err();
+        assert!(
+            typo.text.contains("did you mean 'exported_only'"),
             "{}",
             typo.text
         );
 
         let bad_type = parse_quick_outline_from_json(&json!({
             "paths": ["a.rs"],
-            "maxChars": "not-a-number"
+            "max_chars": "not-a-number"
         }))
         .unwrap_err();
-        assert!(bad_type.text.contains("'maxChars'"), "{}", bad_type.text);
+        assert!(bad_type.text.contains("'max_chars'"), "{}", bad_type.text);
     }
 
     #[test]
     fn source_selection_belongs_to_read_slices() {
         for (key, value) in [
-            ("startLine", json!(1)),
-            ("endLine", json!(2)),
+            ("start_line", json!(1)),
+            ("end_line", json!(2)),
             ("includeBody", json!(true)),
         ] {
             let err =
@@ -323,7 +339,7 @@ mod strict_arg_tests {
             "paths": ["src"],
             "view": "STANDARD",
             "kinds": ["interface", "function"],
-            "exportedOnly": false
+            "exported_only": false
         }))
         .expect("array kinds + standard view");
         assert_eq!(arr.mode, Some(OutlineRenderMode::Standard));

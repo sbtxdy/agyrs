@@ -89,8 +89,8 @@ async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
     // 3. Stringified JSON array works
     let dry = run_apply_edits(
         json!({
-            "dryRun": true,
-            "showDiff": true,
+            "dry_run": true,
+            "show_diff": true,
             "edits": "[{\"path\":\"sample.ts\",\"hunks\":[{\"target\":\"const beta = 2;\",\"replacement\":\"const beta = 20;\"}]}]"
         }),
         dir.path(),
@@ -138,14 +138,14 @@ async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
     assert!(miss.text.contains("Closest match near line 2"));
     assert!(miss.text.contains("Diff L2:"));
 
-    // 6. Conflicting renameTo destinations within batch
+    // 6. Conflicting rename_to destinations within batch
     fs::write(dir.path().join("r1.txt"), "1\n").expect("r1");
     fs::write(dir.path().join("r2.txt"), "2\n").expect("r2");
     let conflict = run_apply_edits(
         json!({
             "edits": [
-                { "path": "r1.txt", "renameTo": "same.txt" },
-                { "path": "r2.txt", "renameTo": "same.txt" }
+                { "path": "r1.txt", "rename_to": "same.txt" },
+                { "path": "r2.txt", "rename_to": "same.txt" }
             ]
         }),
         dir.path(),
@@ -169,7 +169,7 @@ async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
         assert!(dev.text.contains("Windows reserved device name"));
     }
 
-    // 8. Conflicting replacement alias must not suppress missing target error
+    // 8. Legacy alias `newText` is loudly rejected while missing `target` is still reported.
     let both_bad = run_apply_edits(
         json!({
             "edits": [{
@@ -185,7 +185,7 @@ async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
     assert!(
         both_bad
             .text
-            .contains("conflicting 'replacement' and alias 'newText'")
+            .contains("Unknown parameter 'newText' (did you mean 'replacement'?)")
     );
     assert!(
         both_bad
@@ -222,7 +222,7 @@ async fn run_apply_edits_request_typed_entry_applies_edits_and_runs_verify() {
         verify: Some(VerifySpec {
             command: "echo typed-ok".to_string(),
             cwd: None,
-            timeout_sec: Some(15),
+            timeout_ms: Some(15_000),
         }),
         ..Default::default()
     };
@@ -244,7 +244,7 @@ async fn run_apply_edits_request_typed_entry_applies_edits_and_runs_verify() {
     // JSON parser round-trip into typed request works with NoopAstAnalyzer.
     let parsed = parse_apply_edits_from_json(
         &json!({
-            "dryRun": true,
+            "dry_run": true,
             "edits": [{ "path": "notes.txt", "hunks": [{ "target": "typed", "replacement": "json" }] }]
         }),
         default_cfg().inline_max_bytes,
@@ -325,7 +325,7 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
             verify: Some(VerifySpec {
                 command: "echo ok".to_string(),
                 cwd: Some("nonexistent-sub".to_string()),
-                timeout_sec: None,
+                timeout_ms: None,
             }),
             ..Default::default()
         },
@@ -345,10 +345,10 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
     let orig = "export function demo() {\n  const x = 1;\n  return x;\n}\n";
     fs::write(&file, orig).expect("seed app.ts");
 
-    // 1. Top-level snake_case `dry_run` must be rejected without writing to disk.
-    let top_snake = run_apply_edits(
+    // 1. Legacy camelCase `dryRun` must be rejected with v4 suggestion without writing to disk.
+    let top_legacy = run_apply_edits(
         json!({
-            "dry_run": true,
+            "dryRun": true,
             "edits": [{
                 "path": "app.ts",
                 "hunks": [{ "target": "const x = 1;", "replacement": "const x = 2;" }]
@@ -358,25 +358,25 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
         default_cfg(),
     )
     .await;
-    assert!(top_snake.is_error, "dry_run must fail: {}", top_snake.text);
+    assert!(top_legacy.is_error, "dryRun must fail: {}", top_legacy.text);
     assert!(
-        top_snake.text.contains("[effects: none]")
-            && top_snake
+        top_legacy.text.contains("[effects: none]")
+            && top_legacy
                 .text
-                .contains("Unknown parameter 'dry_run' (did you mean 'dryRun'?)"),
+                .contains("Unknown parameter 'dryRun' (did you mean 'dry_run'?)"),
         "unexpected top-level error: {}",
-        top_snake.text
+        top_legacy.text
     );
     assert_eq!(
         fs::read_to_string(&file).expect("read unchanged"),
         orig,
-        "dry_run typo must never mutate disk"
+        "dryRun typo must never mutate disk"
     );
 
     // 2. Top-level typo suggests closest key; unrelated unknown key omits guess.
     let top_typo = run_apply_edits(
         json!({
-            "showDif": true,
+            "show_dif": true,
             "totallyBogus": 123,
             "edits": [{
                 "path": "app.ts",
@@ -391,7 +391,7 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
     assert!(
         top_typo
             .text
-            .contains("Unknown parameter 'showDif' (did you mean 'showDiff'?)"),
+            .contains("Unknown parameter 'show_dif' (did you mean 'show_diff'?)"),
         "expected typo suggestion: {}",
         top_typo.text
     );
@@ -404,10 +404,10 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
         top_typo.text
     );
 
-    // 3. `verify` object unknown key rejected with suggestion.
+    // 3. `verify` object unknown key `timeoutSec` rejected with v4 suggestion.
     let bad_verify = run_apply_edits(
         json!({
-            "verify": { "command": "echo hi", "timeout_sec": 10 },
+            "verify": { "command": "echo hi", "timeoutSec": 10 },
             "edits": [{
                 "path": "app.ts",
                 "hunks": [{ "target": "const x = 1;", "replacement": "const x = 2;" }]
@@ -422,17 +422,17 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
         bad_verify.text.contains("[effects: none]")
             && bad_verify
                 .text
-                .contains("Unknown parameter 'verify.timeout_sec' (did you mean 'timeoutSec'?)"),
+                .contains("Unknown parameter 'verify.timeoutSec' (did you mean 'timeout_ms'?)"),
         "unexpected verify unknown key error: {}",
         bad_verify.text
     );
 
-    // 4. `edits[i]` unknown key `rename_to` rejected without touching disk.
+    // 4. `edits[i]` unknown legacy key `renameTo` rejected without touching disk.
     let bad_entry = run_apply_edits(
         json!({
             "edits": [{
                 "path": "app.ts",
-                "rename_to": "renamed.ts"
+                "renameTo": "renamed.ts"
             }]
         }),
         dir.path(),
@@ -444,25 +444,25 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
         bad_entry.text.contains("[effects: none]")
             && bad_entry
                 .text
-                .contains("Unknown parameter 'rename_to' (did you mean 'renameTo'?)"),
+                .contains("Unknown parameter 'renameTo' (did you mean 'rename_to'?)"),
         "unexpected entry unknown key error: {}",
         bad_entry.text
     );
     assert!(file.exists() && !dir.path().join("renamed.ts").exists());
 
-    // 5. Hunk `end_target` and other snake_case fields rejected instead of silently degrading.
+    // 5. Hunk legacy camelCase fields rejected with snake_case suggestions.
     let bad_hunk = run_apply_edits(
         json!({
             "edits": [{
                 "path": "app.ts",
                 "hunks": [{
                     "target": "export function demo() {",
-                    "end_target": "}",
-                    "start_line": 1,
-                    "end_line": 4,
-                    "replace_all": false,
-                    "ignore_indentation": false,
-                    "regex_flags": "i",
+                    "endTarget": "}",
+                    "startLine": 1,
+                    "endLine": 4,
+                    "replaceAll": false,
+                    "ignoreIndentation": false,
+                    "regexFlags": "i",
                     "replacement": "export function demo() {\n  return 0;\n}"
                 }]
             }]
@@ -474,12 +474,12 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
     assert!(bad_hunk.is_error);
     assert!(bad_hunk.text.contains("[effects: none]"));
     for expected in [
-        "Unknown parameter 'end_target' (did you mean 'endTarget'?)",
-        "Unknown parameter 'start_line' (did you mean 'startLine'?)",
-        "Unknown parameter 'end_line' (did you mean 'endLine'?)",
-        "Unknown parameter 'replace_all' (did you mean 'replaceAll'?)",
-        "Unknown parameter 'ignore_indentation' (did you mean 'ignoreIndentation'?)",
-        "Unknown parameter 'regex_flags' (did you mean 'regexFlags'?)",
+        "Unknown parameter 'endTarget' (did you mean 'end_target'?)",
+        "Unknown parameter 'startLine' (did you mean 'start_line'?)",
+        "Unknown parameter 'endLine' (did you mean 'end_line'?)",
+        "Unknown parameter 'replaceAll' (did you mean 'replace_all'?)",
+        "Unknown parameter 'ignoreIndentation' (did you mean 'ignore_indentation'?)",
+        "Unknown parameter 'regexFlags' (did you mean 'regex_flags'?)",
     ] {
         assert!(
             bad_hunk.text.contains(expected),
@@ -492,10 +492,9 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
         orig
     );
 
-    // 6. Host-injected `toolSummary` and legacy hunk aliases (`oldText`/`newText`, `old_string`/`new_string`) remain accepted.
-    let host_and_aliases = run_apply_edits(
+    // 6. Legacy hunk aliases (`oldText`/`newText`, `old_string`/`new_string`) are loudly rejected in v4; `toolSummary` remains accepted.
+    let rejected_aliases = run_apply_edits(
         json!({
-            "toolSummary": "Update demo constant",
             "edits": [{
                 "path": "app.ts",
                 "hunks": [
@@ -508,10 +507,39 @@ async fn unknown_parameters_are_rejected_with_suggestions_and_zero_side_effects(
         default_cfg(),
     )
     .await;
+    assert!(rejected_aliases.is_error);
+    for expected in [
+        "Unknown parameter 'oldText' (did you mean 'target'?)",
+        "Unknown parameter 'newText' (did you mean 'replacement'?)",
+        "Unknown parameter 'old_string' (did you mean 'target'?)",
+        "Unknown parameter 'new_string' (did you mean 'replacement'?)",
+    ] {
+        assert!(
+            rejected_aliases.text.contains(expected),
+            "missing '{expected}' in: {}",
+            rejected_aliases.text
+        );
+    }
+
+    let host_summary_ok = run_apply_edits(
+        json!({
+            "toolSummary": "Update demo constant",
+            "edits": [{
+                "path": "app.ts",
+                "hunks": [
+                    { "target": "const x = 1;", "replacement": "const x = 10;" },
+                    { "target": "return x;", "replacement": "return x + 1;" }
+                ]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
     assert!(
-        !host_and_aliases.is_error,
-        "toolSummary and legacy aliases must succeed: {}",
-        host_and_aliases.text
+        !host_summary_ok.is_error,
+        "toolSummary must succeed: {}",
+        host_summary_ok.text
     );
     assert_eq!(
         fs::read_to_string(&file).expect("read updated"),
@@ -528,18 +556,18 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
     let file = dir.path().join("app.txt");
     fs::write(&file, "v = 1\n").expect("seed app.txt");
 
-    // 1. Flat `verify` string + top-level `verifyCwd` runs verify inside `sub`.
+    // 1. Flat `verify` string + top-level `verify_cwd` runs verify inside `sub`.
     let flat_ok = run_apply_edits(
         json!({
             "verify": "test -f marker.txt",
-            "verifyCwd": "sub",
+            "verify_cwd": "sub",
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }]
         }),
         dir.path(),
         default_cfg(),
     )
     .await;
-    assert!(!flat_ok.is_error, "flat verifyCwd failed: {}", flat_ok.text);
+    assert!(!flat_ok.is_error, "flat verify_cwd failed: {}", flat_ok.text);
     assert!(
         flat_ok.text.contains("Verify [PASS in "),
         "{}",
@@ -547,15 +575,15 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
     );
     assert_eq!(fs::read_to_string(&file).expect("read"), "v = 2\n");
 
-    // 2. `verifyCwd` without `verify` (or with `verify: null`) is rejected with zero side effects.
+    // 2. `verify_cwd` without `verify` (or with `verify: null`) is rejected with zero side effects.
     for payload in [
         json!({
-            "verifyCwd": "sub",
+            "verify_cwd": "sub",
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
         }),
         json!({
             "verify": null,
-            "verifyCwd": "sub",
+            "verify_cwd": "sub",
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
         }),
     ] {
@@ -563,18 +591,18 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
         assert!(
             missing.is_error
                 && missing.text.contains("[effects: none]")
-                && missing.text.contains("'verifyCwd' requires 'verify'"),
-            "expected verifyCwd requires verify error: {}",
+                && missing.text.contains("'verify_cwd' requires 'verify'"),
+            "expected verify_cwd requires verify error: {}",
             missing.text
         );
     }
 
-    // 3. Blank or non-string `verifyCwd` rejected with zero side effects.
+    // 3. Blank or non-string `verify_cwd` rejected with zero side effects.
     for bad_cwd in [json!(""), json!("   "), json!(123), json!(true)] {
         let bad = run_apply_edits(
             json!({
                 "verify": "echo ok",
-                "verifyCwd": bad_cwd,
+                "verify_cwd": bad_cwd,
                 "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
             }),
             dir.path(),
@@ -582,17 +610,17 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
         )
         .await;
         assert!(
-            bad.is_error && bad.text.contains("[effects: none]") && bad.text.contains("verifyCwd"),
-            "expected bad verifyCwd error for {bad_cwd}: {}",
+            bad.is_error && bad.text.contains("[effects: none]") && bad.text.contains("verify_cwd"),
+            "expected bad verify_cwd error for {bad_cwd}: {}",
             bad.text
         );
     }
 
-    // 4. Conflicting top-level `verifyCwd` and legacy `verify.cwd` rejected; matching values tolerated.
+    // 4. Conflicting top-level `verify_cwd` and legacy `verify.cwd` rejected; matching values tolerated.
     let conflict = run_apply_edits(
         json!({
             "verify": { "command": "echo ok", "cwd": "." },
-            "verifyCwd": "sub",
+            "verify_cwd": "sub",
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 9" }] }]
         }),
         dir.path(),
@@ -604,16 +632,16 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
             && conflict.text.contains("[effects: none]")
             && conflict
                 .text
-                .contains("Conflicting 'verifyCwd' and 'verify.cwd'"),
-        "expected conflicting verifyCwd error: {}",
+                .contains("Conflicting 'verify_cwd' and 'verify.cwd'"),
+        "expected conflicting verify_cwd error: {}",
         conflict.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 2\n");
 
     let matching = run_apply_edits(
         json!({
-            "verify": { "command": "test -f marker.txt", "cwd": "sub", "timeoutSec": 15 },
-            "verifyCwd": "sub",
+            "verify": { "command": "test -f marker.txt", "cwd": "sub", "timeout_ms": 15_000 },
+            "verify_cwd": "sub",
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 2", "replacement": "v = 3" }] }]
         }),
         dir.path(),
@@ -622,7 +650,7 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
     .await;
     assert!(
         !matching.is_error,
-        "matching verifyCwd and verify.cwd should be tolerated: {}",
+        "matching verify_cwd and verify.cwd should be tolerated: {}",
         matching.text
     );
     assert!(
@@ -632,16 +660,16 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
     );
     assert_eq!(fs::read_to_string(&file).expect("read"), "v = 3\n");
 
-    // 5. Legacy verify object without `cwd` inherits top-level `verifyCwd`; `verifyCwd: null` is omitted.
+    // 5. Legacy verify object without `cwd` inherits top-level `verify_cwd`; `verify_cwd: null` is omitted.
     let inherited = parse_apply_edits_from_json(
         &json!({
             "verify": { "command": "echo ok" },
-            "verifyCwd": "sub",
+            "verify_cwd": "sub",
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 3", "replacement": "v = 4" }] }]
         }),
         default_cfg().inline_max_bytes,
     )
-    .expect("inherit verifyCwd into legacy verify object");
+    .expect("inherit verify_cwd into legacy verify object");
     assert_eq!(
         inherited.verify.as_ref().and_then(|v| v.cwd.as_deref()),
         Some("sub")
@@ -649,12 +677,12 @@ async fn top_level_verify_cwd_validation_and_legacy_object_compatibility() {
 
     let null_cwd = parse_apply_edits_from_json(
         &json!({
-            "verifyCwd": null,
+            "verify_cwd": null,
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 3", "replacement": "v = 4" }] }]
         }),
         default_cfg().inline_max_bytes,
     )
-    .expect("null verifyCwd without verify is treated as omitted");
+    .expect("null verify_cwd without verify is treated as omitted");
     assert!(null_cwd.verify.is_none());
 }
 
@@ -675,7 +703,7 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
     ] {
         let out = run_apply_edits(
             json!({
-                "maxVerifyChars": bad_val,
+                "max_verify_chars": bad_val,
                 "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
             }),
             dir.path(),
@@ -684,9 +712,9 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
         .await;
         assert!(
             out.is_error
-                && out.text.contains("maxVerifyChars")
+                && out.text.contains("max_verify_chars")
                 && out.text.contains("[effects: none]"),
-            "expected invalid maxVerifyChars error for {bad_val}: {}",
+            "expected invalid max_verify_chars error for {bad_val}: {}",
             out.text
         );
     }
@@ -712,14 +740,14 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
         None,
     )
     .await;
-    assert!(typed_zero.is_error && typed_zero.text.contains("maxVerifyChars"));
+    assert!(typed_zero.is_error && typed_zero.text.contains("max_verify_chars"));
 
     // Valid positive integers are accepted and clamped to [MIN_VERIFY_MAX_CHARS, upper].
     let max_bytes = default_cfg().inline_max_bytes;
     let upper = agyrs_core::limits::compute_max_verify_chars_upper(max_bytes);
     let low = parse_apply_edits_from_json(
         &json!({
-            "maxVerifyChars": 50,
+            "max_verify_chars": 50,
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
         }),
         max_bytes,
@@ -732,7 +760,7 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
 
     let high = parse_apply_edits_from_json(
         &json!({
-            "maxVerifyChars": 999_999,
+            "max_verify_chars": 999_999,
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
         }),
         max_bytes,
@@ -742,12 +770,12 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
 
     let null_val = parse_apply_edits_from_json(
         &json!({
-            "maxVerifyChars": null,
+            "max_verify_chars": null,
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
         }),
         max_bytes,
     )
-    .expect("null maxVerifyChars treated as omitted");
+    .expect("null max_verify_chars treated as omitted");
     assert_eq!(null_val.max_verify_chars, None);
 }
 
@@ -758,14 +786,14 @@ async fn flat_single_hunk_shorthand_and_conflict_guards() {
     let orig = "fn a() -> i32 {\n    let x = 1;\n    let y = 1;\n    x + y\n}\n";
     fs::write(&file, orig).expect("seed demo.rs");
 
-    // 1. Flat single-hunk shorthand with startLine disambiguation & null hunks omitted.
+    // 1. Flat single-hunk shorthand with start_line disambiguation & null hunks omitted.
     let ok = run_apply_edits(
         json!({
             "edits": [{
                 "path": "demo.rs",
                 "target": "let y = 1;",
                 "replacement": "let y = 42;",
-                "startLine": 3,
+                "start_line": 3,
                 "hunks": null
             }]
         }),
@@ -780,11 +808,11 @@ async fn flat_single_hunk_shorthand_and_conflict_guards() {
             .contains("let y = 42;")
     );
 
-    // 2. Duplicate flat entries on same file merge cleanly, and legacy aliases work.
+    // 2. Duplicate flat entries on same file merge cleanly.
     let merged = run_apply_edits(
         json!({
             "edits": [
-                { "path": "demo.rs", "old_string": "let x = 1;", "new_string": "let x = 10;" },
+                { "path": "demo.rs", "target": "let x = 1;", "replacement": "let x = 10;" },
                 { "path": "demo.rs", "target": "x + y", "replacement": "x * y" }
             ]
         }),
@@ -800,14 +828,14 @@ async fn flat_single_hunk_shorthand_and_conflict_guards() {
     let content = fs::read_to_string(&file).expect("read merged");
     assert!(content.contains("let x = 10;") && content.contains("x * y"));
 
-    // 3. Flat shorthand composes with renameTo.
+    // 3. Flat shorthand composes with rename_to.
     let renamed = run_apply_edits(
         json!({
             "edits": [{
                 "path": "demo.rs",
                 "target": "fn a()",
                 "replacement": "fn b()",
-                "renameTo": "demo_b.rs"
+                "rename_to": "demo_b.rs"
             }]
         }),
         dir.path(),
@@ -816,7 +844,7 @@ async fn flat_single_hunk_shorthand_and_conflict_guards() {
     .await;
     assert!(
         !renamed.is_error,
-        "flat shorthand + renameTo should succeed: {}",
+        "flat shorthand + rename_to should succeed: {}",
         renamed.text
     );
     assert!(!file.exists());
@@ -911,16 +939,16 @@ async fn flat_single_hunk_shorthand_and_conflict_guards() {
 }
 
 #[tokio::test]
-async fn verify_timeout_sec_conflicts_with_mismatched_legacy_verify_timeout_sec() {
+async fn verify_timeout_ms_conflicts_with_mismatched_legacy_verify_timeout_ms() {
     let dir = TestDir::new("verify-timeout-conflict");
     let file = dir.path().join("app.txt");
     fs::write(&file, "v = 1\n").expect("seed app.txt");
 
-    // 1. Mismatched top-level `verifyTimeoutSec` and legacy `verify.timeoutSec` rejected with no writes.
+    // 1. Mismatched top-level `verify_timeout_ms` and legacy `verify.timeout_ms` rejected with no writes.
     let mismatch = run_apply_edits(
         json!({
-            "verify": { "command": "echo ok", "timeoutSec": 20 },
-            "verifyTimeoutSec": 10,
+            "verify": { "command": "echo ok", "timeout_ms": 20_000 },
+            "verify_timeout_ms": 10_000,
             "edits": [{ "path": "app.txt", "target": "v = 1", "replacement": "v = 2" }]
         }),
         dir.path(),
@@ -932,8 +960,8 @@ async fn verify_timeout_sec_conflicts_with_mismatched_legacy_verify_timeout_sec(
             && mismatch.text.contains("[effects: none]")
             && mismatch
                 .text
-                .contains("Conflicting 'verifyTimeoutSec' and 'verify.timeoutSec'"),
-        "expected verifyTimeoutSec conflict error: {}",
+                .contains("Conflicting 'verify_timeout_ms' and 'verify.timeout_ms'"),
+        "expected verify_timeout_ms conflict error: {}",
         mismatch.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 1\n");
@@ -953,9 +981,9 @@ async fn verify_timeout_sec_conflicts_with_mismatched_legacy_verify_timeout_sec(
             verify: Some(VerifySpec {
                 command: "echo ok".to_string(),
                 cwd: None,
-                timeout_sec: Some(20),
+                timeout_ms: Some(20_000),
             }),
-            verify_timeout_sec: Some(10),
+            verify_timeout_ms: Some(10_000),
             ..Default::default()
         },
         dir.path(),
@@ -967,8 +995,8 @@ async fn verify_timeout_sec_conflicts_with_mismatched_legacy_verify_timeout_sec(
         typed_mismatch.is_error
             && typed_mismatch
                 .text
-                .contains("Conflicting 'verifyTimeoutSec' and 'verify.timeoutSec'"),
-        "expected typed verifyTimeoutSec conflict error: {}",
+                .contains("Conflicting 'verify_timeout_ms' and 'verify.timeout_ms'"),
+        "expected typed verify_timeout_ms conflict error: {}",
         typed_mismatch.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 1\n");
@@ -976,8 +1004,8 @@ async fn verify_timeout_sec_conflicts_with_mismatched_legacy_verify_timeout_sec(
     // 3. Matching values are tolerated.
     let matching = run_apply_edits(
         json!({
-            "verify": { "command": "echo ok", "timeoutSec": 15 },
-            "verifyTimeoutSec": 15,
+            "verify": { "command": "echo ok", "timeout_ms": 15_000 },
+            "verify_timeout_ms": 15_000,
             "edits": [{ "path": "app.txt", "target": "v = 1", "replacement": "v = 2" }]
         }),
         dir.path(),
@@ -1008,13 +1036,13 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
     let file = primary.join("app.txt");
     fs::write(&file, "v = 1\n").expect("seed app.txt");
 
-    // 1. Authorized sibling root in extra_writable_dirs allows verifyCwd.
+    // 1. Authorized sibling root in extra_writable_dirs allows verify_cwd.
     let extra = [sibling.clone()];
     let ro = [sibling_locked.clone()];
     let allowed = run_apply_edits_with_services(
         json!({
             "verify": "echo sibling-ok",
-            "verifyCwd": sibling,
+            "verify_cwd": sibling,
             "edits": [{ "path": "app.txt", "target": "v = 1", "replacement": "v = 2" }]
         }),
         &primary,
@@ -1029,16 +1057,16 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
     .await;
     assert!(
         !allowed.is_error && allowed.text.contains("Verify [PASS in "),
-        "expected verifyCwd inside extra_writable_dirs to pass: {}",
+        "expected verify_cwd inside extra_writable_dirs to pass: {}",
         allowed.text
     );
     assert_eq!(fs::read_to_string(&file).expect("updated"), "v = 2\n");
 
-    // 2. Read-only directory takes precedence over writable roots for explicit verifyCwd.
+    // 2. Read-only directory takes precedence over writable roots for explicit verify_cwd.
     let ro_blocked = run_apply_edits_with_services(
         json!({
             "verify": "echo locked",
-            "verifyCwd": sibling_locked,
+            "verify_cwd": sibling_locked,
             "edits": [{ "path": "app.txt", "target": "v = 2", "replacement": "v = 3" }]
         }),
         &primary,
@@ -1055,7 +1083,7 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
         ro_blocked.is_error
             && ro_blocked.text.contains("[effects: none]")
             && ro_blocked.text.contains("read-only directory"),
-        "expected verifyCwd inside read-only directory to be rejected: {}",
+        "expected verify_cwd inside read-only directory to be rejected: {}",
         ro_blocked.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 2\n");
@@ -1064,7 +1092,7 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
     let blocked = run_apply_edits_with_services(
         json!({
             "verify": "echo outsider",
-            "verifyCwd": outsider,
+            "verify_cwd": outsider,
             "edits": [{ "path": "app.txt", "target": "v = 2", "replacement": "v = 3" }]
         }),
         &primary,
@@ -1083,7 +1111,7 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
                 .text
                 .contains("'verify.cwd' cannot escape workspace cwd")
             && blocked.text.contains("AGYRS_WRITABLE_DIRS"),
-        "expected unlisted verifyCwd escape rejection: {}",
+        "expected unlisted verify_cwd escape rejection: {}",
         blocked.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 2\n");
@@ -1169,8 +1197,8 @@ async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks
             "edits": [{
                 "path": "demo.rs",
                 "hunks": [{"target": "alpha", "replacement": "beta"}],
-                "replaceAll": false,
-                "ignoreIndentation": false,
+                "replace_all": false,
+                "ignore_indentation": false,
                 "regex": false
             }]
         }),
@@ -1190,8 +1218,8 @@ async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks
             "edits": [{
                 "path": "demo.rs",
                 "patch": "@@ -1 +1 @@\n-fn beta() {}\n+fn gamma() {}\n",
-                "replaceAll": false,
-                "ignoreIndentation": false,
+                "replace_all": false,
+                "ignore_indentation": false,
                 "regex": false
             }]
         }),
@@ -1210,7 +1238,7 @@ async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks
             "edits": [{
                 "path": "fresh.txt",
                 "create": "hello\n",
-                "replaceAll": false,
+                "replace_all": false,
                 "regex": false
             }]
         }),
@@ -1228,7 +1256,7 @@ async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks
             "edits": [{
                 "path": "fresh.txt",
                 "delete": true,
-                "ignoreIndentation": false
+                "ignore_indentation": false
             }]
         }),
         dir.path(),
@@ -1247,8 +1275,8 @@ async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks
             "edits": [{
                 "path": "demo.rs",
                 "hunks": [{"target": "gamma", "replacement": "delta"}],
-                "ignoreIndentation": true,
-                "startLine": 1
+                "ignore_indentation": true,
+                "start_line": 1
             }]
         }),
         dir.path(),
@@ -1257,8 +1285,8 @@ async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks
     .await;
     assert!(misplaced.is_error);
     assert!(
-        misplaced.text.contains("'ignoreIndentation'")
-            && misplaced.text.contains("'startLine'")
+        misplaced.text.contains("'ignore_indentation'")
+            && misplaced.text.contains("'start_line'")
             && misplaced.text.contains("inside each item of 'hunks[]'")
             && !misplaced.text.contains("'target'/'replacement'"),
         "unexpected misplaced hunk options error: {}",
