@@ -247,19 +247,32 @@ pub(super) async fn detect_native_with_snapshot(
     cancel: CancellationToken,
     use_global_cache: bool,
 ) -> Result<PathBuf, DetectError> {
-    if cancel.is_cancelled() {
-        return Err(DetectError::Cancelled);
-    }
-    let cache = match kind {
+    let cache = use_global_cache.then_some(match kind {
         RuntimeKind::Pwsh => &PWSH_CACHE,
         RuntimeKind::Python => &PYTHON_CACHE,
         RuntimeKind::Bash => unreachable!("detect_native_with_snapshot is only for pwsh/python"),
-    };
+    });
+    detect_native_with_cache(kind, snapshot, force_refresh, timeout, cancel, cache).await
+}
+
+async fn detect_native_with_cache(
+    kind: RuntimeKind,
+    snapshot: &EnvSnapshot,
+    force_refresh: bool,
+    timeout: Duration,
+    cancel: CancellationToken,
+    cache: Option<&RuntimeCache<Option<PathBuf>>>,
+) -> Result<PathBuf, DetectError> {
+    if cancel.is_cancelled() {
+        return Err(DetectError::Cancelled);
+    }
     let settings_key = snapshot.native_cache_key();
-    if use_global_cache && force_refresh {
-        cache.clear();
-    } else if use_global_cache && let Some((cached, true)) = cache.get(&settings_key) {
-        return cached.ok_or_else(|| DetectError::not_found(kind));
+    if let Some(cache) = cache {
+        if force_refresh {
+            cache.clear();
+        } else if let Some((cached, true)) = cache.get(&settings_key) {
+            return cached.ok_or_else(|| DetectError::not_found(kind));
+        }
     }
 
     let deadline = Instant::now() + timeout;
@@ -339,13 +352,16 @@ pub(super) async fn detect_native_with_snapshot(
         if timed_out {
             return Err(DetectError::timeout(kind));
         }
-        if use_global_cache {
+        if let Some(cache) = cache {
             cache.set(settings_key, None);
         }
         return Err(DetectError::not_found(kind));
     };
 
-    if use_global_cache && !incomplete && !is_network_path(&resolved.to_string_lossy()) {
+    if let Some(cache) = cache
+        && !incomplete
+        && !is_network_path(&resolved.to_string_lossy())
+    {
         cache.set(settings_key, Some(resolved.clone()));
     }
 
@@ -365,15 +381,15 @@ mod tests {
             [("PATH".to_string(), dir.to_string_lossy().into_owned())],
         );
         let key = snapshot.native_cache_key();
-        invalidate_python_cache();
+        let local_cache: RuntimeCache<Option<PathBuf>> = RuntimeCache::new();
 
-        let err = detect_native_with_snapshot(
+        let err = detect_native_with_cache(
             RuntimeKind::Python,
             &snapshot,
             false,
             Duration::from_secs(2),
             CancellationToken::new(),
-            true,
+            Some(&local_cache),
         )
         .await
         .expect_err("empty dir must report NotFound");
@@ -384,36 +400,35 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(PYTHON_CACHE.get(&key), Some((None, true)));
+        assert_eq!(local_cache.get(&key), Some((None, true)));
 
         // Creating python.exe on disk still hits the 30s negative cache until force_refresh.
         let fake_py = dir.join("python.exe");
         std::fs::write(&fake_py, b"MZ-test").expect("write fake python.exe");
-        let cached_err = detect_native_with_snapshot(
+        let cached_err = detect_native_with_cache(
             RuntimeKind::Python,
             &snapshot,
             false,
             Duration::from_secs(2),
             CancellationToken::new(),
-            true,
+            Some(&local_cache),
         )
         .await
         .expect_err("cached NotFound must bypass rescan");
         assert!(matches!(cached_err, DetectError::NotFound { .. }));
 
         // force_refresh clears the negative cache and discovers the new binary.
-        let found = detect_native_with_snapshot(
+        let found = detect_native_with_cache(
             RuntimeKind::Python,
             &snapshot,
             true,
             Duration::from_secs(2),
             CancellationToken::new(),
-            true,
+            Some(&local_cache),
         )
         .await
         .expect("force_refresh must clear cached NotFound");
         assert_eq!(found, fake_py);
-        invalidate_python_cache();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
