@@ -692,6 +692,28 @@ mod tests {
         assert!(!ro_shell_body.contains("exec_batch"), "{ro_shell_body}");
         assert!(!ro_shell_body.contains("job_start"), "{ro_shell_body}");
         assert!(ro_shell_body.contains("log_read"), "{ro_shell_body}");
+        assert!(ro_shell_body.contains("utf-16le"), "{ro_shell_body}");
+        assert!(!ro_shell_body.contains("utf-16be"), "{ro_shell_body}");
+        assert!(!ro_shell_body.contains("gbk"), "{ro_shell_body}");
+        let ro_resources = all_ro.list_resources();
+        let ro_shell_meta = ro_resources["resources"]
+            .as_array()
+            .expect("ro resources array")
+            .iter()
+            .find(|r| r["uri"] == "skill://agyrs-shell/SKILL.md")
+            .expect("shell resource in all --read-only");
+        assert_eq!(
+            ro_shell_meta["size"],
+            json!(agyrs_shell::shared::tools::READ_ONLY_SHELL_GUIDE.len())
+        );
+        let ro_shell_res = all_ro
+            .read_resource_async("skill://agyrs-shell/SKILL.md", all_ro_ctx.clone())
+            .await
+            .expect("read-only shell resource");
+        assert_eq!(
+            ro_shell_res["contents"][0]["text"],
+            json!(agyrs_shell::shared::tools::READ_ONLY_SHELL_GUIDE)
+        );
         assert!(
             all_ro
                 .read_resource_async("skill://agyrs-atomic-refactor/SKILL.md", all_ro_ctx)

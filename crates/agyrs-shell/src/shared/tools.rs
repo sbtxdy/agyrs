@@ -26,13 +26,16 @@ pub const INSTRUCTIONS: &str = concat!(
 
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-shell/SKILL.md");
 
+pub const SHELL_READ_ONLY_GUIDE_DESCRIPTION: &str =
+    "Read-only rules for log_read, job_wait, job_list, and CLI diagnostics.";
+
 pub const READ_ONLY_SHELL_GUIDE: &str = "\
 # agyrs-shell (read-only mode)
 
 Read-only inspection for active background jobs, retained logs, and Windows diagnostics.
 
 ## Tools
-- `log_read`: Page retained output (`{\"log_id\":\"...\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}`). Supports `options.encoding` (`auto`, `utf-8`, `utf-16le`, `utf-16be`, `gb18030`, `gbk`), `options.filter_regex`, `options.case_sensitive` (default `true`), `options.tail_lines`, `options.max_matches`, and `options.verify_compact`. Follow `read_hint` (`offset_bytes` / `stderr_offset_bytes`).
+- `log_read`: Page retained output (`{\"log_id\":\"...\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}`). Supports `options.encoding` (`auto`, `utf-16le`, `gb18030`), `options.filter_regex`, `options.case_sensitive` (default `true`), `options.tail_lines`, `options.max_matches`, and `options.verify_compact`. Follow `read_hint` (`offset_bytes` / `stderr_offset_bytes`).
 - `job_wait`: Await output or readiness on an active job (`job_id`, `wait_ms`, `wait_for_output`, `verify_compact`).
 - `job_list`: List active background jobs (`active_total`).
 

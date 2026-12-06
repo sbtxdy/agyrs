@@ -23,7 +23,8 @@ use crate::shared::limits::{
 };
 use crate::shared::settings::use_compact;
 use crate::shared::tools::{
-    READ_ONLY_SHELL_GUIDE, ReachableExits, ToolFilter, instructions_for, shell_guide_body,
+    READ_ONLY_SHELL_GUIDE, ReachableExits, SHELL_READ_ONLY_GUIDE_DESCRIPTION, ToolFilter,
+    instructions_for, shell_guide_body,
 };
 use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext, RpcError};
 use serde_json::{Value, json};
@@ -39,8 +40,6 @@ use tokio::sync::OnceCell;
 const PROMPT_NAME: &str = "agyrs-shell-guide";
 const PROMPT_TITLE: &str = "How to drive the Windows shell through agyrs-shell";
 const PROMPT_DESCRIPTION: &str = "Call this prompt once to load the exact calling rules for exec, batches, background jobs, and paging.";
-const READ_ONLY_PROMPT_DESCRIPTION: &str =
-    "Read-only rules for log_read, job_wait, job_list, and CLI diagnostics.";
 enum ExecCall {
     Single(ExecuteRequest),
     Batch(BatchRequest),
@@ -321,7 +320,7 @@ impl McpHandler for McpSession {
         let description = if self.can_execute() {
             PROMPT_DESCRIPTION
         } else {
-            READ_ONLY_PROMPT_DESCRIPTION
+            SHELL_READ_ONLY_GUIDE_DESCRIPTION
         };
         json!({
             "prompts": [{
@@ -344,7 +343,7 @@ impl McpHandler for McpSession {
             };
             (PROMPT_DESCRIPTION, body)
         } else {
-            (READ_ONLY_PROMPT_DESCRIPTION, READ_ONLY_SHELL_GUIDE)
+            (SHELL_READ_ONLY_GUIDE_DESCRIPTION, READ_ONLY_SHELL_GUIDE)
         };
         Ok(json!({
             "description": description,
@@ -368,7 +367,7 @@ impl McpHandler for McpSession {
     }
 
     fn list_resources(&self) -> Value {
-        list_resources()
+        list_resources(self.can_execute())
     }
 
     fn list_resource_templates(&self) -> Value {
@@ -376,7 +375,7 @@ impl McpHandler for McpSession {
     }
 
     fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
-        read_resource(uri)
+        read_resource(uri, self.can_execute())
     }
 }
 

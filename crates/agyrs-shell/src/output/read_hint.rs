@@ -181,8 +181,8 @@ pub fn screen_page_bytes_for_budget(
     )
 }
 
-/// Same as [`screen_page_bytes_for_budget`], honoring an explicit `output_encoding` override
-/// when estimating JSON escape expansion (e.g. BOM-less UTF-16LE read via `output_encoding: "utf-16le"`).
+/// Same as [`screen_page_bytes_for_budget`], honoring an explicit `encoding` override
+/// when estimating JSON escape expansion (e.g. BOM-less UTF-16LE read via `encoding: "utf-16le"`).
 pub fn screen_page_bytes_for_budget_with_encoding(
     channels: &[&OutputChannel],
     settled: bool,

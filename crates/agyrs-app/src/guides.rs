@@ -5,7 +5,8 @@ use crate::registry::Registry;
 use agyrs_core::mcp_proto::RpcError;
 use agyrs_shell::mcp::sha256_hex;
 use agyrs_shell::shared::tools::{
-    EMBEDDED_SKILL_MD as SHELL_SKILL_MD, READ_ONLY_SHELL_GUIDE, strip_frontmatter,
+    EMBEDDED_SKILL_MD as SHELL_SKILL_MD, READ_ONLY_SHELL_GUIDE, SHELL_READ_ONLY_GUIDE_DESCRIPTION,
+    strip_frontmatter,
 };
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -78,9 +79,6 @@ const GUIDES: [GuideSpec; 4] = [
     },
 ];
 
-const SHELL_READ_ONLY_PROMPT_DESC: &str =
-    "Read-only rules for log_read, job_wait, job_list, and CLI diagnostics.";
-
 static GUIDE_SHA256: LazyLock<[String; 4]> = LazyLock::new(|| {
     [
         sha256_hex(RECON_SKILL_MD.as_bytes()),
@@ -89,6 +87,8 @@ static GUIDE_SHA256: LazyLock<[String; 4]> = LazyLock::new(|| {
         sha256_hex(SHELL_SKILL_MD.as_bytes()),
     ]
 });
+static READ_ONLY_SHELL_SHA256: LazyLock<String> =
+    LazyLock::new(|| sha256_hex(READ_ONLY_SHELL_GUIDE.as_bytes()));
 
 fn is_enabled(spec: GuideSpec, registry: &Registry) -> bool {
     let has_code = !registry.code_names().is_empty();
@@ -104,9 +104,29 @@ fn is_enabled(spec: GuideSpec, registry: &Registry) -> bool {
 
 fn prompt_description_for(spec: GuideSpec, registry: &Registry) -> &'static str {
     if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
-        SHELL_READ_ONLY_PROMPT_DESC
+        SHELL_READ_ONLY_GUIDE_DESCRIPTION
     } else {
         spec.prompt_description
+    }
+}
+
+fn resource_payload_for(
+    idx: usize,
+    spec: GuideSpec,
+    registry: &Registry,
+) -> (&'static str, &'static str, &'static str) {
+    if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
+        (
+            SHELL_READ_ONLY_GUIDE_DESCRIPTION,
+            READ_ONLY_SHELL_GUIDE,
+            READ_ONLY_SHELL_SHA256.as_str(),
+        )
+    } else {
+        (
+            spec.resource_description,
+            spec.raw_markdown,
+            GUIDE_SHA256[idx].as_str(),
+        )
     }
 }
 
@@ -175,14 +195,15 @@ pub fn list_resources(registry: &Registry) -> Value {
         .enumerate()
         .filter(|(_, spec)| is_enabled(**spec, registry))
         .map(|(idx, spec)| {
+            let (description, text, sha256) = resource_payload_for(idx, *spec, registry);
             json!({
                 "uri": spec.uri,
                 "name": spec.resource_name,
-                "description": spec.resource_description,
+                "description": description,
                 "mimeType": "text/markdown",
-                "size": spec.raw_markdown.len(),
+                "size": text.len(),
                 "_meta": {
-                    "sha256": GUIDE_SHA256[idx].as_str(),
+                    "sha256": sha256,
                 },
             })
         })
@@ -191,20 +212,21 @@ pub fn list_resources(registry: &Registry) -> Value {
 }
 
 pub fn read_resource(registry: &Registry, uri: &str) -> Result<Value, RpcError> {
-    let Some(spec) = GUIDES
+    let Some((idx, spec)) = GUIDES
         .iter()
-        .copied()
-        .find(|spec| spec.uri == uri && is_enabled(*spec, registry))
+        .enumerate()
+        .find(|(_, spec)| spec.uri == uri && is_enabled(**spec, registry))
     else {
         return Err(RpcError::resource_not_found(format!(
             "Resource not found: {uri}"
         )));
     };
+    let (_, text, _) = resource_payload_for(idx, *spec, registry);
     Ok(json!({
         "contents": [{
             "uri": spec.uri,
             "mimeType": "text/markdown",
-            "text": spec.raw_markdown,
+            "text": text,
         }]
     }))
 }
