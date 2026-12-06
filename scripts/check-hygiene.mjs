@@ -1855,8 +1855,8 @@ function checkDocDriftAndOrphans(ssot) {
       fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
     },
     {
-      re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec)\b|\bverify\.cwd\b/,
-      fix: "Use v4 parameter names (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`) instead of retired v3 names.",
+      re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec|maxChars|wordBoundary|outputMode|caseSensitive|dryRun|bestEffort|showDiff|rollbackOnVerifyFail|verifyTimeoutMs|maxVerifyChars|renameTo|endTarget|exportedOnly|withTests|withCallers|detectCycles|verifyCompact|tailLines|filterRegex)\b|\bverify\.cwd\b/,
+      fix: "Use v4 snake_case parameter names (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`, etc.) instead of retired v3 names.",
     },
   ];
 

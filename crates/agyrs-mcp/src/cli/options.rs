@@ -167,15 +167,12 @@ impl CommonCliFlags {
                 Ok(true)
             }
             "--json-stdin" => {
+                reject_inline_flag_value("--json-stdin", inline_val)?;
                 self.json_stdin = true;
                 Ok(true)
             }
             "--no-ipc" => {
-                if inline_val.is_some() {
-                    return Err(CliOutcome::usage_err(
-                        "Error: option '--no-ipc' does not take a value.",
-                    ));
-                }
+                reject_inline_flag_value("--no-ipc", inline_val)?;
                 self.no_ipc = true;
                 Ok(true)
             }
@@ -364,11 +361,13 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--rollbackOnVerifyFail" | "--rollback_on_verify_fail" if subcmd == "apply" => {
             Some("Hint: use '--rollback-on-verify-fail'.")
         }
-        "--strict_rev" if subcmd == "apply" => Some("Hint: use '--strict-rev'."),
+        "--strictRev" | "--strict_rev" if subcmd == "apply" => Some("Hint: use '--strict-rev'."),
         "--verifyCwd" | "--verify_cwd" if subcmd == "apply" => {
             Some("Hint: use '--verify-cwd <DIR>'.")
         }
-        "--verify-timeout" | "--verifyTimeoutSec" | "--verify_timeout_ms" if subcmd == "apply" => {
+        "--verify-timeout" | "--verifyTimeoutSec" | "--verifyTimeoutMs" | "--verify_timeout_ms"
+            if subcmd == "apply" =>
+        {
             Some("Hint: use '--verify-timeout-ms <MS>'.")
         }
         "--maxVerifyChars" | "--max_verify_chars" if subcmd == "apply" => {
@@ -406,6 +405,36 @@ pub fn split_flag(arg: &str) -> (&str, Option<&str>) {
         return (k, Some(v));
     }
     (arg, None)
+}
+
+/// Parses a switch flag that optionally accepts `=true`/`=1` or `=false`/`=0`.
+pub(crate) fn parse_inline_bool_flag(
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<bool, CliOutcome> {
+    let Some(raw) = inline_val else {
+        return Ok(true);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(CliOutcome::usage_err(format!(
+            "Error: option '{flag}' expects a boolean value (true/false/1/0, got {raw:?})."
+        ))),
+    }
+}
+
+/// Rejects an inline `=VALUE` suffix on pure switch/negation flags.
+pub(crate) fn reject_inline_flag_value(
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<(), CliOutcome> {
+    if inline_val.is_some() {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: option '{flag}' does not take a value."
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn take_value(
@@ -883,6 +912,8 @@ mod tests {
             ("affected-tests", "--paths", "positional arguments"),
             ("affected-tests", "--max_chars", "'--max-bytes <N>'"),
             ("snapshot", "--stablePrefix", "'--stable-prefix'"),
+            ("apply", "--strictRev", "'--strict-rev'"),
+            ("apply", "--verifyTimeoutMs", "'--verify-timeout-ms <MS>'"),
         ] {
             let outcome = unknown_option_error(subcmd, flag);
             assert_eq!(outcome.exit_code, 2, "subcmd={subcmd}, flag={flag}");
@@ -891,6 +922,43 @@ mod tests {
                 "subcmd={subcmd}, flag={flag}, stderr={}",
                 outcome.stderr
             );
+        }
+    }
+
+    #[test]
+    fn inline_bool_and_pure_switch_helpers_validate_inline_values() {
+        assert_eq!(super::parse_inline_bool_flag("--flag", None), Ok(true));
+        assert_eq!(
+            super::parse_inline_bool_flag("--flag", Some("true")),
+            Ok(true)
+        );
+        assert_eq!(super::parse_inline_bool_flag("--flag", Some("1")), Ok(true));
+        assert_eq!(
+            super::parse_inline_bool_flag("--flag", Some(" FALSE ")),
+            Ok(false)
+        );
+        assert_eq!(
+            super::parse_inline_bool_flag("--flag", Some("0")),
+            Ok(false)
+        );
+        let bad_bool = super::parse_inline_bool_flag("--flag", Some("maybe"))
+            .expect_err("invalid inline bool must fail");
+        assert_eq!(bad_bool.exit_code, 2);
+
+        assert!(super::reject_inline_flag_value("--no-ipc", None).is_ok());
+        let bad_inline = super::reject_inline_flag_value("--no-ipc", Some("false"))
+            .expect_err("pure switch with inline value must fail");
+        assert_eq!(bad_inline.exit_code, 2);
+
+        for flag_arg in ["--json-stdin=false", "--json-stdin=true"] {
+            let mut common = super::CommonCliFlags::new();
+            let args = vec_s(&[flag_arg]);
+            let mut idx = 0;
+            let (flag, inline_val) = super::split_flag(&args[0]);
+            let err = common
+                .try_parse_flag(flag, inline_val, &args, &mut idx, true, false)
+                .expect_err("--json-stdin with inline value must fail");
+            assert_eq!(err.exit_code, 2, "flag_arg={flag_arg}");
         }
     }
 

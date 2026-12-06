@@ -3,8 +3,8 @@
 use super::help::subcommand_help_text;
 use super::options::{
     CliOutcome, CommonCliFlags, insert_if_true, insert_opt, join_git_tokens, parse_encoding_flag,
-    parse_enum_flag, resolve_cli_cwd, split_flag, take_int_flag, take_value, try_forward_cli_ipc,
-    unknown_option_error,
+    parse_enum_flag, parse_inline_bool_flag, reject_inline_flag_value, resolve_cli_cwd, split_flag,
+    take_int_flag, take_value, try_forward_cli_ipc, unknown_option_error,
 };
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_outline::TreeSitterAstAnalyzer;
@@ -26,19 +26,19 @@ struct ParsedSearchCli {
     output_mode: Option<String>,
     sort_by: Option<String>,
     case_sensitive: Option<bool>,
-    multiline: bool,
+    multiline: Option<bool>,
     context_lines: Option<usize>,
     max_results: Option<usize>,
     max_line_chars: Option<usize>,
     max_depth: Option<usize>,
-    include_ignored: bool,
-    with_stats: bool,
+    include_ignored: Option<bool>,
+    with_stats: Option<bool>,
     encoding: Option<String>,
-    word_boundary: bool,
-    enclosing: bool,
+    word_boundary: Option<bool>,
+    enclosing: Option<bool>,
     enclosing_role: Option<String>,
-    exclude_comments: bool,
-    exclude_strings: bool,
+    exclude_comments: Option<bool>,
+    exclude_strings: Option<bool>,
     common: CommonCliFlags,
     positionals: Vec<String>,
 }
@@ -53,19 +53,19 @@ impl ParsedSearchCli {
             || self.output_mode.is_some()
             || self.sort_by.is_some()
             || self.case_sensitive.is_some()
-            || self.multiline
+            || self.multiline.is_some()
             || self.context_lines.is_some()
             || self.max_results.is_some()
             || self.max_line_chars.is_some()
             || self.max_depth.is_some()
-            || self.include_ignored
-            || self.with_stats
+            || self.include_ignored.is_some()
+            || self.with_stats.is_some()
             || self.encoding.is_some()
-            || self.word_boundary
-            || self.enclosing
+            || self.word_boundary.is_some()
+            || self.enclosing.is_some()
             || self.enclosing_role.is_some()
-            || self.exclude_comments
-            || self.exclude_strings
+            || self.exclude_comments.is_some()
+            || self.exclude_strings.is_some()
     }
 }
 
@@ -148,9 +148,16 @@ fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOu
             "--sort" | "--sort-by" => {
                 parsed.sort_by = Some(take_value(args, &mut i, inline_val, flag)?);
             }
-            "-i" | "--ignore-case" => parsed.case_sensitive = Some(false),
-            "-s" | "--case-sensitive" => parsed.case_sensitive = Some(true),
-            "-U" | "--multiline" => parsed.multiline = true,
+            "-i" | "--ignore-case" => {
+                reject_inline_flag_value(flag, inline_val)?;
+                parsed.case_sensitive = Some(false);
+            }
+            "-s" | "--case-sensitive" => {
+                parsed.case_sensitive = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
+            "-U" | "--multiline" => {
+                parsed.multiline = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
             "-C" | "--context" | "--context-lines" => {
                 parsed.context_lines = Some(take_int_flag(
                     args,
@@ -191,21 +198,42 @@ fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOu
                     MAX_MAX_DEPTH,
                 )?);
             }
-            "--include-ignored" => parsed.include_ignored = true,
-            "--with-stats" => parsed.with_stats = true,
+            "--include-ignored" => {
+                parsed.include_ignored = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
+            "--with-stats" => {
+                parsed.with_stats = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
             "--encoding" => {
                 parsed.encoding = Some(take_value(args, &mut i, inline_val, "--encoding")?);
             }
-            "-w" | "--word" | "--word-boundary" => parsed.word_boundary = true,
-            "--enclosing" => parsed.enclosing = true,
+            "-w" | "--word" | "--word-boundary" => {
+                parsed.word_boundary = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
+            "--enclosing" => {
+                parsed.enclosing = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
             "--role" | "--enclosing-role" => {
                 parsed.enclosing_role = Some(take_value(args, &mut i, inline_val, flag)?);
             }
-            "--no-comments" | "--exclude-comments" => parsed.exclude_comments = true,
-            "--no-strings" | "--exclude-strings" => parsed.exclude_strings = true,
+            "--no-comments" => {
+                reject_inline_flag_value(flag, inline_val)?;
+                parsed.exclude_comments = Some(true);
+            }
+            "--exclude-comments" => {
+                parsed.exclude_comments = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
+            "--no-strings" => {
+                reject_inline_flag_value(flag, inline_val)?;
+                parsed.exclude_strings = Some(true);
+            }
+            "--exclude-strings" => {
+                parsed.exclude_strings = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
             "--code-only" => {
-                parsed.exclude_comments = true;
-                parsed.exclude_strings = true;
+                reject_inline_flag_value(flag, inline_val)?;
+                parsed.exclude_comments = Some(true);
+                parsed.exclude_strings = Some(true);
             }
             _ if parsed
                 .common
@@ -410,7 +438,7 @@ pub(crate) async fn run_search_cli(
     }
     query.kind = parsed_kind;
     query.file_type = file_type;
-    query.multiline = multiline;
+    query.multiline = multiline.unwrap_or(false);
     query.output_mode = parsed_mode;
     query.sort_by = parsed_sort;
     query.case_sensitive = case_sensitive.unwrap_or(parsed_type != SearchQueryType::Glob);
@@ -427,15 +455,15 @@ pub(crate) async fn run_search_cli(
         query.max_line_chars = mlc;
     }
     query.max_depth = max_depth;
-    query.include_ignored = include_ignored;
-    query.with_stats = with_stats;
+    query.include_ignored = include_ignored.unwrap_or(false);
+    query.with_stats = with_stats.unwrap_or(false);
     query.encoding = parsed_enc;
     query.encoding_label = enc_label;
-    query.word_boundary = word_boundary;
-    query.enclosing = enclosing || parsed_role != EnclosingRole::All;
+    query.word_boundary = word_boundary.unwrap_or(false);
+    query.enclosing = enclosing.unwrap_or(false) || parsed_role != EnclosingRole::All;
     query.enclosing_role = parsed_role;
-    query.exclude_comments = exclude_comments;
-    query.exclude_strings = exclude_strings;
+    query.exclude_comments = exclude_comments.unwrap_or(false);
+    query.exclude_strings = exclude_strings.unwrap_or(false);
 
     let config = common.runtime_config();
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), None)?;
@@ -551,5 +579,77 @@ mod tests {
             .expect("missing --cwd value must fail");
         assert_eq!(missing_val.exit_code, 2);
         assert!(missing_val.stderr.contains("--cwd"));
+    }
+
+    #[test]
+    fn search_cli_validates_inline_bool_flags_and_rejects_values_on_pure_switches() {
+        let p_false = expect_ready(&[
+            "--case-sensitive=false",
+            "--multiline=0",
+            "--include-ignored=false",
+            "--with-stats=0",
+            "--word=false",
+            "--enclosing=false",
+            "--exclude-comments=false",
+            "--exclude-strings=0",
+            "foo",
+        ]);
+        assert_eq!(p_false.case_sensitive, Some(false));
+        assert_eq!(p_false.multiline, Some(false));
+        assert_eq!(p_false.include_ignored, Some(false));
+        assert_eq!(p_false.with_stats, Some(false));
+        assert_eq!(p_false.word_boundary, Some(false));
+        assert_eq!(p_false.enclosing, Some(false));
+        assert_eq!(p_false.exclude_comments, Some(false));
+        assert_eq!(p_false.exclude_strings, Some(false));
+        assert!(p_false.has_query_flags());
+
+        let p_true = expect_ready(&[
+            "-s=true",
+            "-U=1",
+            "--include-ignored=1",
+            "--with-stats=TRUE",
+            "-w=1",
+            "--enclosing=true",
+            "--exclude-comments=1",
+            "--exclude-strings=true",
+            "foo",
+        ]);
+        assert_eq!(p_true.case_sensitive, Some(true));
+        assert_eq!(p_true.multiline, Some(true));
+        assert_eq!(p_true.include_ignored, Some(true));
+        assert_eq!(p_true.with_stats, Some(true));
+        assert_eq!(p_true.word_boundary, Some(true));
+        assert_eq!(p_true.enclosing, Some(true));
+        assert_eq!(p_true.exclude_comments, Some(true));
+        assert_eq!(p_true.exclude_strings, Some(true));
+
+        let p_just_multiline_false = expect_ready(&["--multiline=false", "foo"]);
+        assert!(
+            p_just_multiline_false.has_query_flags(),
+            "explicit --multiline=false must still be rejected if mixed with JSON input"
+        );
+
+        for bad in [
+            "--case-sensitive=maybe",
+            "-s=",
+            "-U=2",
+            "--include-ignored=yes",
+            "--with-stats=nope",
+            "--word=on",
+            "--enclosing=off",
+            "--exclude-comments=bad",
+            "--exclude-strings=bad",
+            "-i=false",
+            "--ignore-case=true",
+            "--no-comments=false",
+            "--no-strings=false",
+            "--code-only=false",
+        ] {
+            let err = parse_search_cli_args(&vec_s(&[bad, "foo"]))
+                .err()
+                .unwrap_or_else(|| panic!("expected usage error for {bad}"));
+            assert_eq!(err.exit_code, 2, "flag={bad}, stderr={}", err.stderr);
+        }
     }
 }

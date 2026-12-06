@@ -2,8 +2,9 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_if_true, insert_opt, resolve_cli_cwd, split_flag,
-    take_int_flag, take_value, try_forward_cli_ipc, unknown_option_error,
+    CliOutcome, CommonCliFlags, insert_if_true, insert_opt, parse_inline_bool_flag,
+    reject_inline_flag_value, resolve_cli_cwd, split_flag, take_int_flag, take_value,
+    try_forward_cli_ipc, unknown_option_error,
 };
 use agyrs_analyze::{
     DiffImpactRequest, MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json,
@@ -11,15 +12,28 @@ use agyrs_analyze::{
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::{Map, Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-pub(crate) async fn run_diff_impact_cli(
+struct PreparedDiffImpactCli {
+    request: DiffImpactRequest,
+    base_cwd: PathBuf,
+    runtime_cfg: agyrs_core::ToolRuntimeConfig,
+    no_ipc: bool,
+}
+
+enum PrepareDiffImpactOutcome {
+    Ready(Box<PreparedDiffImpactCli>),
+    Immediate(CliOutcome),
+}
+
+async fn prepare_diff_impact_cli(
     args: &[String],
     stdin_override: Option<&str>,
-) -> Result<CliOutcome, CliOutcome> {
+) -> Result<PrepareDiffImpactOutcome, CliOutcome> {
     let mut base: Option<String> = None;
-    let mut staged = false;
-    let mut with_tests = false;
+    let mut staged: Option<bool> = None;
+    let mut with_tests: Option<bool> = None;
     let mut with_callers: Option<bool> = None;
     let mut max_callers: Option<usize> = None;
     let mut paths: Vec<String> = Vec::new();
@@ -42,15 +56,18 @@ pub(crate) async fn run_diff_impact_cli(
         let (flag, inline_val) = split_flag(&args[i]);
         match flag {
             "-h" | "--help" => {
-                return Ok(CliOutcome::ok(
+                return Ok(PrepareDiffImpactOutcome::Immediate(CliOutcome::ok(
                     subcommand_help_text("diff-impact").unwrap_or(""),
-                ));
+                )));
             }
             "--base" => base = Some(take_value(args, &mut i, inline_val, "--base")?),
-            "--staged" | "--cached" => staged = true,
-            "--with-tests" if inline_val.is_none() => with_tests = true,
-            "--with-callers" => with_callers = Some(true),
-            "--no-callers" => with_callers = Some(false),
+            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
+            "--with-tests" => with_tests = Some(parse_inline_bool_flag(flag, inline_val)?),
+            "--with-callers" => with_callers = Some(parse_inline_bool_flag(flag, inline_val)?),
+            "--no-callers" => {
+                reject_inline_flag_value(flag, inline_val)?;
+                with_callers = Some(false);
+            }
             "--max-callers" => {
                 max_callers = Some(take_int_flag(
                     args,
@@ -89,7 +106,11 @@ pub(crate) async fn run_diff_impact_cli(
         common.raise_default_max_bytes_for_json_max_chars(&map);
         let req = match parse_diff_impact_from_json(&Value::Object(map)) {
             Ok(req) => req,
-            Err(err_out) => return Ok(CliOutcome::from_tool_output(err_out)),
+            Err(err_out) => {
+                return Ok(PrepareDiffImpactOutcome::Immediate(
+                    CliOutcome::from_tool_output(err_out),
+                ));
+            }
         };
         (req, json_cwd)
     } else {
@@ -99,10 +120,12 @@ pub(crate) async fn run_diff_impact_cli(
     if let Some(b) = base {
         request.base = Some(b);
     }
-    if staged {
-        request.staged = true;
+    if let Some(s) = staged {
+        request.staged = s;
     }
-    request.with_tests |= with_tests;
+    if let Some(wt) = with_tests {
+        request.with_tests = wt;
+    }
     if let Some(wc) = with_callers {
         request.with_callers = wc;
     }
@@ -118,27 +141,48 @@ pub(crate) async fn run_diff_impact_cli(
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let runtime_cfg = common.runtime_config();
-    if !common.no_ipc {
+    Ok(PrepareDiffImpactOutcome::Ready(Box::new(
+        PreparedDiffImpactCli {
+            request,
+            base_cwd,
+            runtime_cfg,
+            no_ipc: common.no_ipc,
+        },
+    )))
+}
+
+pub(crate) async fn run_diff_impact_cli(
+    args: &[String],
+    stdin_override: Option<&str>,
+) -> Result<CliOutcome, CliOutcome> {
+    let prepared = match prepare_diff_impact_cli(args, stdin_override).await? {
+        PrepareDiffImpactOutcome::Immediate(out) => return Ok(out),
+        PrepareDiffImpactOutcome::Ready(p) => *p,
+    };
+    if !prepared.no_ipc {
         let mut ipc_args = Map::from_iter([
-            ("with_callers".to_string(), json!(request.with_callers)),
+            (
+                "with_callers".to_string(),
+                json!(prepared.request.with_callers),
+            ),
             (
                 "max_callers_per_symbol".to_string(),
-                json!(request.max_callers_per_symbol),
+                json!(prepared.request.max_callers_per_symbol),
             ),
         ]);
-        insert_if_true(&mut ipc_args, "with_tests", request.with_tests);
-        insert_opt(&mut ipc_args, "base", request.base.as_deref());
-        insert_if_true(&mut ipc_args, "staged", request.staged);
-        if !request.paths.is_empty() {
-            ipc_args.insert("paths".to_string(), json!(request.paths));
+        insert_if_true(&mut ipc_args, "with_tests", prepared.request.with_tests);
+        insert_opt(&mut ipc_args, "base", prepared.request.base.as_deref());
+        insert_if_true(&mut ipc_args, "staged", prepared.request.staged);
+        if !prepared.request.paths.is_empty() {
+            ipc_args.insert("paths".to_string(), json!(prepared.request.paths));
         }
-        insert_opt(&mut ipc_args, "max_chars", request.max_chars);
+        insert_opt(&mut ipc_args, "max_chars", prepared.request.max_chars);
         if let Some(out) = try_forward_cli_ipc(
             "diff_impact",
             &mut ipc_args,
-            &base_cwd,
-            &runtime_cfg,
-            common.no_ipc,
+            &prepared.base_cwd,
+            &prepared.runtime_cfg,
+            prepared.no_ipc,
         )
         .await
         {
@@ -146,11 +190,73 @@ pub(crate) async fn run_diff_impact_cli(
         }
     }
     let out = run_diff_impact_request(
-        request,
-        &base_cwd,
-        runtime_cfg,
+        prepared.request,
+        &prepared.base_cwd,
+        prepared.runtime_cfg,
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
     Ok(CliOutcome::from_tool_output(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn diff_impact_cli_supports_bool_false_overrides_and_rejects_invalid_values() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-diff-impact-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let PrepareDiffImpactOutcome::Ready(disabled) = prepare_diff_impact_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd,
+                "--staged=false",
+                "--with-tests=0",
+                "--with-callers=false",
+                "--json-stdin",
+            ]),
+            Some(r#"{"staged":true,"with_tests":true,"with_callers":true}"#),
+        )
+        .await
+        .expect("diff-impact bool=false must override JSON") else {
+            panic!("expected Ready");
+        };
+        assert!(!disabled.request.staged);
+        assert!(!disabled.request.with_tests);
+        assert!(!disabled.request.with_callers);
+
+        let PrepareDiffImpactOutcome::Ready(cached_false) = prepare_diff_impact_cli(
+            &vec_s(&["--cwd", &cwd, "--cached=false", "--json-stdin"]),
+            Some(r#"{"staged":true}"#),
+        )
+        .await
+        .expect("--cached=false must override JSON") else {
+            panic!("expected Ready");
+        };
+        assert!(!cached_false.request.staged);
+
+        for bad in [
+            "--no-callers=false",
+            "--with-callers=maybe",
+            "--staged=2",
+            "--with-tests=yes",
+        ] {
+            let err = prepare_diff_impact_cli(&vec_s(&["--cwd", &cwd, bad]), None)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected usage error for {bad}"));
+            assert_eq!(err.exit_code, 2, "flag={bad}, stderr={}", err.stderr);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

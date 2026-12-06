@@ -84,7 +84,7 @@ Full templates (including `"--hot-reload"` and default budget env vars) live in 
 
 - Optional `SessionStart` hook template: [`plugin/hooks.template.json`](plugin/hooks.template.json)
 - All installer flags (`-SkipShell`, `-SkipChecks`, `-ShellBashPath`, `-Verify`): [`plugin/README.md`](plugin/README.md)
-- Standalone installed-bundle & source-drift verification:
+- Standalone installed-bundle & source-drift verification (source repo checkouts; for prebuilt Release ZIPs without `Cargo.toml`, omit `--check-source` or run `pwsh -File scripts/sync-plugin.ps1 -Verify`):
 
 ```bash
 node scripts/verify-install.mjs --check-source

@@ -1,6 +1,6 @@
 use super::options::{
-    CliOutcome, CommonCliFlags, resolve_cli_cwd, split_flag, take_value, try_forward_cli_ipc,
-    unknown_option_error,
+    CliOutcome, CommonCliFlags, parse_inline_bool_flag, resolve_cli_cwd, split_flag, take_value,
+    try_forward_cli_ipc, unknown_option_error,
 };
 use serde_json::{Map, json};
 
@@ -11,15 +11,15 @@ pub(super) async fn run_checkpoint_cli(
     let mut common = CommonCliFlags::new();
     let mut words = Vec::new();
     let mut paths = Vec::new();
-    let mut dry = false;
-    let mut force = false;
+    let mut dry: Option<bool> = None;
+    let mut force: Option<bool> = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
         match flag {
             "--path" => paths.push(take_value(args, &mut i, inline, flag)?),
-            "--dry-run" if inline.is_none() => dry = true,
-            "--force" if inline.is_none() => force = true,
+            "--dry-run" => dry = Some(parse_inline_bool_flag("--dry-run", inline)?),
+            "--force" => force = Some(parse_inline_bool_flag("--force", inline)?),
             "-h" | "--help" => {
                 return Ok(CliOutcome::ok(
                     super::subcommand_help_text("checkpoint").unwrap_or_default(),
@@ -67,17 +67,84 @@ pub(super) async fn run_checkpoint_cli(
         payload.insert("action".into(), json!(words[0]));
         (payload, None)
     };
-    if dry {
-        payload.insert("dry_run".into(), json!(true));
+    if let Some(val) = dry {
+        payload.insert("dry_run".into(), json!(val));
     }
-    if force {
-        payload.insert("force".into(), json!(true));
+    if let Some(val) = force {
+        payload.insert("force".into(), json!(val));
     }
     if !paths.is_empty() {
         payload.insert("paths".into(), json!(paths));
     }
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
-    Ok(try_forward_cli_ipc("checkpoint",&mut payload,&cwd,&cfg,common.no_ipc).await
-        .unwrap_or_else(|| CliOutcome::tool_err("No resident checkpoint session for this workspace. Use agyrs mcp --ipc with the workspace root.")))
+    if common.no_ipc || crate::ipc::ipc_disabled_by_env() {
+        let reason = if common.no_ipc {
+            "--no-ipc"
+        } else {
+            crate::ipc::ENV_NO_IPC
+        };
+        return Ok(CliOutcome::tool_err(format!(
+            "Checkpoint requires resident MCP session IPC, but IPC is disabled by {reason}. Omit --no-ipc (and unset AGYRS_NO_IPC) and run agyrs mcp --ipc with the workspace root."
+        )));
+    }
+    Ok(
+        try_forward_cli_ipc("checkpoint", &mut payload, &cwd, &cfg, false)
+            .await
+            .unwrap_or_else(|| {
+                CliOutcome::tool_err(
+                    "No resident checkpoint session for this workspace. Use agyrs mcp --ipc with the workspace root.",
+                )
+            }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn checkpoint_cli_reports_disabled_ipc_and_validates_bool_flags() {
+        let dir = std::env::temp_dir().join(format!("agyrs-checkpoint-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let no_ipc_out = run_checkpoint_cli(&vec_s(&["--cwd", &cwd, "--no-ipc", "list"]), None)
+            .await
+            .expect("no-ipc returns tool_err outcome");
+        assert_eq!(no_ipc_out.exit_code, 1);
+        assert!(
+            no_ipc_out.stderr.contains("disabled by --no-ipc"),
+            "stderr: {}",
+            no_ipc_out.stderr
+        );
+
+        let override_out = run_checkpoint_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd,
+                "--no-ipc",
+                "--dry-run=false",
+                "--force=false",
+                "--json-stdin",
+            ]),
+            Some(r#"{"action":"rollback","target":"last","dry_run":true,"force":true}"#),
+        )
+        .await
+        .expect("bool=false parses cleanly");
+        assert_eq!(override_out.exit_code, 1);
+        assert!(override_out.stderr.contains("disabled by --no-ipc"));
+
+        let bad_bool = run_checkpoint_cli(&vec_s(&["--dry-run=maybe", "list"]), None)
+            .await
+            .expect_err("invalid --dry-run value must fail");
+        assert_eq!(bad_bool.exit_code, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

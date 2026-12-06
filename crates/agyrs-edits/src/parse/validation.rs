@@ -439,7 +439,7 @@ pub(crate) fn prepare_request_batch(
     if let Some(ref v) = request.verify {
         if v.command.trim().is_empty() {
             return Err(validation_example_err(
-                "'verify.command' must be a non-empty string.",
+                "'verify' must be a non-empty command string (omit or pass null to skip).",
                 max_bytes,
             ));
         }

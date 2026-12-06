@@ -149,7 +149,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --json-file <FILE>       Read checkpoint action JSON object from file\n\
                --json-stdin             Read checkpoint action JSON payload from stdin\n\
-               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               --no-ipc                 Disable resident MCP session IPC (checkpoint has no local fallback; fails immediately)\n\
                -h, --help               Show this help",
         ),
         "affected-tests" => Some(

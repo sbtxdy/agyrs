@@ -3,13 +3,13 @@
 use super::help::subcommand_help_text;
 use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, extract_json_positive_usize,
-    resolve_cli_cwd, split_flag, take_enum_flag, take_int_flag, take_value, try_forward_cli_ipc,
-    unknown_option_error,
+    parse_inline_bool_flag, resolve_cli_cwd, split_flag, take_enum_flag, take_int_flag, take_value,
+    try_forward_cli_ipc, unknown_option_error,
 };
 use crate::edit_services::EditServices;
 use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::limits::{MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS};
-use agyrs_edits::{ApplyEditsRequest, SyntaxCheckMode, VerifySpec, parse_apply_edits_from_json};
+use agyrs_edits::{ApplyEditsRequest, SyntaxCheckMode, parse_apply_edits_from_json};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -27,19 +27,6 @@ struct PreparedApplyCli {
 enum PrepareApplyOutcome {
     Ready(Box<PreparedApplyCli>),
     Immediate(CliOutcome),
-}
-
-fn parse_inline_bool_flag(flag: &str, inline_val: Option<&str>) -> Result<bool, CliOutcome> {
-    let Some(raw) = inline_val else {
-        return Ok(true);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        _ => Err(CliOutcome::usage_err(format!(
-            "Error: option '{flag}' expects a boolean value (true/false/1/0, got {raw:?})."
-        ))),
-    }
 }
 
 async fn prepare_apply_cli(
@@ -187,38 +174,16 @@ async fn prepare_apply_cli(
     }
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
 
-    if max_verify_chars.is_none()
-        && let Some(mvc) = extract_json_positive_usize(ipc_payload.get("max_verify_chars"))
-        && mvc <= CLI_MAX_BYTES_CEILING
-    {
-        common.raise_default_max_bytes(mvc.saturating_add(1_300));
-    }
-
-    // Parse per-file expected_rev and patch here as well as on the resident MCP route.
-    let mut request =
-        match parse_apply_edits_from_json(&Value::Object(ipc_payload.clone()), common.max_bytes) {
-            Ok(req) => req,
-            Err(err_out) => {
-                return Ok(PrepareApplyOutcome::Immediate(
-                    CliOutcome::from_tool_output(err_out),
-                ));
-            }
-        };
-
     if let Some(val) = dry_run {
-        request.dry_run = val;
         ipc_payload.insert("dry_run".to_string(), json!(val));
     }
     if let Some(val) = best_effort {
-        request.best_effort = val;
         ipc_payload.insert("best_effort".to_string(), json!(val));
     }
     if let Some(val) = show_diff {
-        request.show_diff = val;
         ipc_payload.insert("show_diff".to_string(), json!(val));
     }
     if let Some(mode) = syntax_check {
-        request.syntax_check = mode;
         let mode_str = match mode {
             SyntaxCheckMode::Off => "off",
             SyntaxCheckMode::Warn => "warn",
@@ -227,60 +192,76 @@ async fn prepare_apply_cli(
         ipc_payload.insert("syntax_check".to_string(), json!(mode_str));
     }
     if let Some(val) = rollback_on_verify_fail {
-        request.rollback_on_verify_fail = val;
         ipc_payload.insert("rollback_on_verify_fail".to_string(), json!(val));
     }
     if let Some(val) = strict_rev {
-        request.strict_rev = val;
         ipc_payload.insert("strict_rev".to_string(), json!(val));
     }
     if let Some(cmd) = verify_cmd {
-        let effective_cwd = verify_cwd
-            .clone()
-            .or_else(|| request.verify.as_ref().and_then(|v| v.cwd.clone()));
-        let effective_timeout =
-            verify_timeout_ms.or_else(|| request.verify.as_ref().and_then(|v| v.timeout_ms));
-        ipc_payload.insert("verify".to_string(), json!(cmd));
-        if let Some(ref vc) = effective_cwd {
-            ipc_payload.insert("verify_cwd".to_string(), json!(vc));
-        } else {
-            ipc_payload.remove("verify_cwd");
-        }
-        if let Some(t) = effective_timeout {
-            ipc_payload.insert("verify_timeout_ms".to_string(), json!(t));
-        }
-        request.verify = Some(VerifySpec {
-            command: cmd,
-            cwd: effective_cwd,
-            timeout_ms: effective_timeout,
-        });
-    } else if let Some(vc) = verify_cwd {
-        let Some(ref mut v) = request.verify else {
-            return Err(CliOutcome::usage_err(
-                "Error: '--verify-cwd' requires '--verify <CMD>' (or 'verify' in JSON input).",
-            ));
+        let (legacy_cwd, legacy_timeout) = match ipc_payload.get("verify") {
+            Some(Value::Object(v_map)) => (
+                v_map.get("cwd").filter(|v| !v.is_null()).cloned(),
+                v_map.get("timeout_ms").filter(|v| !v.is_null()).cloned(),
+            ),
+            _ => (None, None),
         };
-        v.cwd = Some(vc.clone());
-        if let Some(Value::Object(v_map)) = ipc_payload.get_mut("verify") {
-            v_map.remove("cwd");
+        ipc_payload.insert("verify".to_string(), json!(cmd));
+        if let Some(vc) = verify_cwd {
+            ipc_payload.insert("verify_cwd".to_string(), json!(vc));
+        } else if ipc_payload.get("verify_cwd").is_none_or(Value::is_null)
+            && let Some(lc) = legacy_cwd
+        {
+            ipc_payload.insert("verify_cwd".to_string(), lc);
         }
-        ipc_payload.insert("verify_cwd".to_string(), json!(vc));
-    }
-    if let Some(t) = verify_timeout_ms {
-        request.verify_timeout_ms = Some(t);
-        ipc_payload.insert("verify_timeout_ms".to_string(), json!(t));
-        if let Some(ref mut v) = request.verify {
-            v.timeout_ms = Some(t);
+        if let Some(t) = verify_timeout_ms {
+            ipc_payload.insert("verify_timeout_ms".to_string(), json!(t));
+        } else if ipc_payload
+            .get("verify_timeout_ms")
+            .is_none_or(Value::is_null)
+            && let Some(lt) = legacy_timeout
+        {
+            ipc_payload.insert("verify_timeout_ms".to_string(), lt);
         }
-        if let Some(Value::Object(v_map)) = ipc_payload.get_mut("verify") {
-            v_map.insert("timeout_ms".to_string(), json!(t));
+    } else {
+        if let Some(vc) = verify_cwd {
+            if ipc_payload.get("verify").is_none_or(Value::is_null) {
+                return Err(CliOutcome::usage_err(
+                    "Error: '--verify-cwd' requires '--verify <CMD>' (or 'verify' in JSON input).",
+                ));
+            }
+            if let Some(Value::Object(v_map)) = ipc_payload.get_mut("verify") {
+                v_map.remove("cwd");
+            }
+            ipc_payload.insert("verify_cwd".to_string(), json!(vc));
+        }
+        if let Some(t) = verify_timeout_ms {
+            if let Some(Value::Object(v_map)) = ipc_payload.get_mut("verify") {
+                v_map.remove("timeout_ms");
+            }
+            ipc_payload.insert("verify_timeout_ms".to_string(), json!(t));
         }
     }
     if let Some(mvc) = max_verify_chars {
-        request.max_verify_chars = Some(mvc);
         ipc_payload.insert("max_verify_chars".to_string(), json!(mvc));
+    }
+
+    if let Some(mvc) = extract_json_positive_usize(ipc_payload.get("max_verify_chars"))
+        && mvc <= CLI_MAX_BYTES_CEILING
+    {
         common.raise_default_max_bytes(mvc.saturating_add(1_300));
     }
+
+    // Parse merged payload (with CLI overrides applied) so valid JSON+CLI combinations pass
+    // and common.max_bytes reflects the final effective max_verify_chars.
+    let request =
+        match parse_apply_edits_from_json(&Value::Object(ipc_payload.clone()), common.max_bytes) {
+            Ok(req) => req,
+            Err(err_out) => {
+                return Ok(PrepareApplyOutcome::Immediate(
+                    CliOutcome::from_tool_output(err_out),
+                ));
+            }
+        };
 
     let runtime_cfg = common.runtime_config();
     ipc_payload.insert(
@@ -577,13 +558,14 @@ mod tests {
             override_legacy.ipc_payload.get("verify_timeout_ms"),
             Some(&json!(15_000))
         );
+        assert_eq!(override_legacy.request.verify_timeout_ms, Some(15_000));
         assert_eq!(
             override_legacy
                 .request
                 .verify
                 .as_ref()
-                .and_then(|v| v.timeout_ms),
-            Some(15_000)
+                .map(|v| v.command.as_str()),
+            Some("cargo test")
         );
 
         // 3. CLI --verify-cwd with no verify anywhere still exits 2 with usage error.
@@ -906,6 +888,114 @@ mod tests {
             .unwrap_or_else(|| panic!("expected usage error for {bad_flag}"));
             assert_eq!(err.exit_code, 2, "flag={bad_flag}, stderr={}", err.stderr);
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn apply_cli_merges_overrides_before_json_validation_and_budgeting() {
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-apply-cli-merge-order-{}",
+            std::process::id()
+        ));
+        let sub = base.join("sub");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // 1. JSON provides `verify_cwd`, CLI provides `--verify`.
+        let PrepareApplyOutcome::Ready(merged_verify) = prepare_apply_cli(
+            &vec_s(&["--cwd", &cwd_str, "--verify", "cargo test"]),
+            Some(r#"{"verify_cwd":"sub","edits":[{"path":"a.txt","create":"hi"}]}"#),
+            true,
+        )
+        .await
+        .expect("json verify_cwd + cli --verify must succeed") else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            merged_verify
+                .request
+                .verify
+                .as_ref()
+                .map(|v| (v.command.as_str(), v.cwd.as_deref())),
+            Some(("cargo test", Some("sub")))
+        );
+
+        // 2. CLI `--syntax-check` and `--verify-timeout-ms` override invalid JSON values before parse.
+        let PrepareApplyOutcome::Ready(overridden_invalid) = prepare_apply_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd_str,
+                "--syntax-check",
+                "strict",
+                "--verify-timeout-ms",
+                "30000",
+            ]),
+            Some(
+                r#"{"syntax_check":"bogus","verify_timeout_ms":9999999,"edits":[{"path":"a.txt","create":"hi"}]}"#,
+            ),
+            true,
+        )
+        .await
+        .expect("cli overrides must win over invalid JSON values") else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            overridden_invalid.request.syntax_check,
+            SyntaxCheckMode::Strict
+        );
+        assert_eq!(overridden_invalid.request.verify_timeout_ms, Some(30_000));
+
+        // 3. Smaller CLI `--max-verify-chars` does not let large JSON `max_verify_chars` raise default max_bytes.
+        let baseline_max_bytes = CommonCliFlags::new().runtime_config().inline_max_bytes;
+        let PrepareApplyOutcome::Ready(shrunk_mvc) = prepare_apply_cli(
+            &vec_s(&["--cwd", &cwd_str, "--max-verify-chars", "3000"]),
+            Some(r#"{"max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#),
+            true,
+        )
+        .await
+        .expect("cli max-verify-chars override must succeed") else {
+            panic!("expected Ready");
+        };
+        assert_eq!(shrunk_mvc.runtime_cfg.inline_max_bytes, baseline_max_bytes);
+        assert_eq!(shrunk_mvc.request.max_verify_chars, Some(3_000));
+
+        // 4. Legacy object `verify` + CLI `--verify-timeout-ms` avoids top-level/nested conflict.
+        let PrepareApplyOutcome::Ready(legacy_timeout) = prepare_apply_cli(
+            &vec_s(&["--cwd", &cwd_str, "--verify-timeout-ms", "30000"]),
+            Some(
+                r#"{"edits":[{"path":"a.txt","create":"hi"}],"verify":{"command":"echo ok","timeout_ms":15000}}"#,
+            ),
+            true,
+        )
+        .await
+        .expect("legacy verify + cli --verify-timeout-ms must succeed") else {
+            panic!("expected Ready");
+        };
+        assert_eq!(legacy_timeout.request.verify_timeout_ms, Some(30_000));
+        assert_eq!(
+            legacy_timeout.ipc_payload.get("verify_timeout_ms"),
+            Some(&json!(30_000))
+        );
+
+        // 5. CLI `--verify ""` reports `'verify'` (not `'verify.command'`).
+        let PrepareApplyOutcome::Immediate(empty_verify) = prepare_apply_cli(
+            &vec_s(&["--cwd", &cwd_str, "--verify", ""]),
+            Some(r#"{"edits":[{"path":"a.txt","create":"hi"}]}"#),
+            true,
+        )
+        .await
+        .expect("immediate validation error expected") else {
+            panic!("expected Immediate");
+        };
+        assert_eq!(empty_verify.exit_code, 1);
+        assert!(
+            empty_verify.stderr.contains("'verify'")
+                && !empty_verify.stderr.contains("verify.command"),
+            "stderr: {}",
+            empty_verify.stderr
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

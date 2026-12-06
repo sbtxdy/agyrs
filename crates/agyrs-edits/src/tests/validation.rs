@@ -336,6 +336,30 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
     .await;
     assert!(bad_verify_cwd.is_error);
     assert!(bad_verify_cwd.text.contains("verify_cwd"));
+
+    // Empty verify command rejected with unified 'verify' wording
+    let empty_verify = run_apply_edits_request(
+        ApplyEditsRequest {
+            edits: vec![FileEditInput {
+                path: "a.txt".to_string(),
+                create: Some("hi".to_string()),
+                ..Default::default()
+            }],
+            verify: Some(VerifySpec {
+                command: "   ".to_string(),
+                cwd: None,
+                timeout_ms: None,
+            }),
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(empty_verify.is_error);
+    assert!(empty_verify.text.contains("'verify'"));
+    assert!(!empty_verify.text.contains("verify.command"));
 }
 
 #[tokio::test]

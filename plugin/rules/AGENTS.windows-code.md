@@ -10,7 +10,7 @@ Use the single `agyrs` MCP service (`mcpServers.agyrs`, prefix `agyrs_agyrs`) wi
 | Edit/create 1 file (no rename/CAS/syntax gate) | Built-in `edit_file` / `write_file` | Fast path (supports `Edits[]`) |
 | Edit `>=2` files, rename/delete, or CAS/syntax gate | `apply_edits` | Atomic CAS + rollback (`best_effort: false`); prefer `syntax_check: "strict"`; omit `verify`/`verify_cwd` |
 | Git diff impact or module deps/cycles | Lazy `diff_impact` / `dep_graph` | `dep_graph` before refactors; `diff_impact` before review/handoff |
-| Builds, tests, git writes | Host shell | Shell tools and inline/CLI verify execution are disabled under `-SkipShell` |
+| Builds, tests, git writes | Host shell | `-SkipShell` disables MCP shell tools and inline `apply_edits` `verify`/`verify_cwd`; standalone `agyrs verify` still works in the host shell |
 
 ## Core Guardrails
 

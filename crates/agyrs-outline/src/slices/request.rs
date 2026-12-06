@@ -195,10 +195,16 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
         .collect::<Result<Vec<_>, _>>()?;
     let encoding = match obj.get("encoding") {
         None | Some(Value::Null) => RequestedEncoding::Auto,
-        Some(v) => v
-            .as_str()
-            .and_then(normalize_requested_encoding)
-            .ok_or_else(|| ToolOutput::err("Error: unsupported encoding"))?,
+        Some(Value::String(raw)) => normalize_requested_encoding(raw).ok_or_else(|| {
+            ToolOutput::err(format!(
+                "Error: unsupported encoding '{raw}' (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)."
+            ))
+        })?,
+        Some(other) => {
+            return Err(ToolOutput::err(format!(
+                "Error: unsupported encoding {other} (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)."
+            )));
+        }
     };
     let max_chars = number(obj, "max_chars").map_err(ToolOutput::err)?;
     if max_chars == Some(0) {
@@ -209,4 +215,31 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
         encoding,
         max_chars,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn read_slices_encoding_error_echoes_value_and_lists_supported() {
+        for (input, expected_fragment) in [(json!("latin1"), "'latin1'"), (json!(123), "123")] {
+            let err = parse_read_slices_from_json(&json!({
+                "slices": [{ "path": "a.rs" }],
+                "encoding": input,
+            }))
+            .expect_err("unsupported encoding must fail");
+            assert!(err.is_error);
+            assert!(
+                err.text.contains("unsupported encoding")
+                    && err.text.contains(expected_fragment)
+                    && err
+                        .text
+                        .contains("auto, utf-8, utf-16le, utf-16be, gb18030, gbk"),
+                "unexpected error text: {}",
+                err.text
+            );
+        }
+    }
 }

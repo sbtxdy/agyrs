@@ -1021,7 +1021,6 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         );
     }
     for forbidden in [
-        "agyrs verify",
         "apply_edits(verify)",
         "agyrs_code",
         "agyrs_shell",

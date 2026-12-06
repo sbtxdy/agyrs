@@ -84,7 +84,7 @@ pwsh -File scripts/sync-plugin.ps1
 
 - 可选 `SessionStart` 钩子模板：[`plugin/hooks.template.json`](plugin/hooks.template.json)
 - 同步脚本全部参数（`-SkipShell`、`-SkipChecks`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
-- 本地独立对账已装插件与源码指纹：
+- 本地独立对账已装插件与源码指纹（仅适用于源码仓库；预编译 Release ZIP 不含 `Cargo.toml`，请去掉 `--check-source` 运行 `node scripts/verify-install.mjs` 或 `pwsh -File scripts/sync-plugin.ps1 -Verify`）：
 
 ```bash
 node scripts/verify-install.mjs --check-source

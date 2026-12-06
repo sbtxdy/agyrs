@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug in agyrs / agyrs-shell MCP tools, CLI subcommands, or plugin installer
+description: Report a bug in agyrs MCP tools, CLI subcommands, or plugin installer
 labels: ["bug"]
 body:
   - type: dropdown
@@ -18,7 +18,7 @@ body:
     id: version
     attributes:
       label: agyrs version & OS
-      placeholder: "e.g. agyrs 3.1.1 on Windows 11"
+      placeholder: "e.g. agyrs 4.0.0 on Windows 11"
     validations:
       required: true
 
