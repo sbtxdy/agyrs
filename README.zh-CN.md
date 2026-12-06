@@ -105,7 +105,7 @@ node scripts/verify-install.mjs --check-source
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
 | **36 文件 Commit 影响面**（`4cdd2ce`） | `git diff` `301 ms` / `160 KB` | 无对应工具 | **`115.7 ms` / `~5.4 KB`**（缩小 **30×** + 调用方） |
 | **模块依赖图与环检测**（386 文件） | 无对应工具 | 无对应工具 | 冷 `152.9 ms` / 热 **`2.7 ms`**（检出 12 环） |
-| **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **`syntaxCheck: strict` 落盘前拦截 + 自动回滚** |
+| **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **`syntax_check: strict` 落盘前拦截 + 自动回滚** |
 | **51 个单测输出降噪**（`cargo test`） | 全量 `5.0 KB`（66 行） | `258 B`（误抓末尾 Doc-tests 报 `0 passed`） | **`425 B`**（准确聚合 `51 passed` + `log_read` 反查） |
 | **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **后台作业、四壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py/WSL + `job_*` + 4 项诊断 + 脱敏审计** |

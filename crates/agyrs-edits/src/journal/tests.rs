@@ -565,7 +565,7 @@ async fn aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_pat
     .await;
     assert!(
         escape_verify.is_error
-            && escape_verify.text.contains("verify.cwd")
+            && escape_verify.text.contains("verify_cwd")
             && escape_verify.text.contains("via symlink"),
         "{}",
         escape_verify.text

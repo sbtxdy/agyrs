@@ -11,6 +11,11 @@ pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
             "{prefix}: replace_all cannot automatically rebase a stale expected_rev; read the current file before retrying"
         ));
     }
+    if ctx.hunk.ignore_indentation {
+        return SingleHunkOutcome::Error(format!(
+            "{prefix}: ignore_indentation cannot automatically rebase a stale expected_rev; read the current file before retrying"
+        ));
+    }
     if ctx.hunk.regex || ctx.hunk.end_target.is_some() {
         return SingleHunkOutcome::Error(format!(
             "{prefix}: changed revision requires a unique literal target covering the edited text"

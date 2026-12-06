@@ -570,6 +570,7 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#34", name: "worker_mode_stdin_eof_drains_in_flight_ipc_inline_verify_before_closing_shell" },
   { id: "#35", name: "wsl_short_cwd_budget_with_active_sibling_does_not_evict_shared_guard" },
   { id: "#36", name: "text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abort_wait" },
+  { id: "#37", name: "exec_filter_regex_keeps_earliest_matches_when_exceeding_preview_budget" },
 ];
 
 function checkRequiredRegressionTests() {
@@ -1852,6 +1853,10 @@ function checkDocDriftAndOrphans(ssot) {
       re: /`(?:wsl_doctor|port_listeners|file_locks)`/,
       only: new Set(["README.md", "README.zh-CN.md"]),
       fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
+    },
+    {
+      re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec)\b|\bverify\.cwd\b/,
+      fix: "Use v4 parameter names (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`) instead of retired v3 names.",
     },
   ];
 

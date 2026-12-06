@@ -1,4 +1,4 @@
-//! Omitted-directory summaries, skip-note formatting, and `outputMode: "summary"` rendering.
+//! Omitted-directory summaries, skip-note formatting, and `output_mode: "summary"` rendering.
 
 use super::format::format_empty_body;
 use crate::parse::types::{

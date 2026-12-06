@@ -1,7 +1,7 @@
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{
     ArrayParseError, CorruptedItem, HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors,
-    format_corrupted_array_error, parse_maybe_json_array,
+    format_corrupted_array_error, format_unknown_keys_error, parse_maybe_json_array,
 };
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::{Map, Value};
@@ -130,7 +130,10 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
         "",
     );
     if !unknown.is_empty() {
-        return Err(ToolOutput::err(unknown.join(", ")));
+        return Err(ToolOutput::err(format_unknown_keys_error(
+            "read_slices",
+            &unknown,
+        )));
     }
     let raw_slices = obj.get("slices");
     let items = match parse_maybe_json_array(raw_slices) {

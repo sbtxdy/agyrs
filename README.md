@@ -105,7 +105,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
 | **36-File Commit Impact** (`4cdd2ce`) | `git diff` `301 ms` / `160 KB` | Not available | **`115.7 ms` / `~5.4 KB`** (**30×** smaller + callers) |
 | **Dependency Graph & Cycles** (386 files) | Not available | Not available | Cold `152.9 ms` / Warm **`2.7 ms`** (12 cycles) |
-| **Fault Injection: Syntax & Compile Fail** | No gate / no rollback (dirty disk) | Written to disk / no rollback (`isError: false`) | **`syntaxCheck: strict` pre-commit block + auto rollback** |
+| **Fault Injection: Syntax & Compile Fail** | No gate / no rollback (dirty disk) | Written to disk / no rollback (`isError: false`) | **`syntax_check: strict` pre-commit block + auto rollback** |
 | **51-Test Output Compaction** (`cargo test`) | Raw `5.0 KB` (66 lines) | `258 B` (grabbed doc-tests `0 passed`) | **`425 B`** (accurate `51 passed` + `log_read` paging) |
 | **Short Command & 4-Way Parallel Gate** | `pwsh` `276 ms` / 4× `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **Background Jobs, Multi-Shell & Diagnostics** | `pwsh` only, no lock tool | Short sync `run_checks` only | **Bash/Pwsh/Py/WSL + `job_*` + 4 CLI diags + redaction** |

@@ -252,7 +252,7 @@ async fn run_transaction(
     let max_bytes = config.inline_max_bytes;
     let workspace_engine = config.workspace_engine;
 
-    // Phase 0: validate cwd, verify.cwd, path safety, read-only dirs, and batch collisions.
+    // Phase 0: validate cwd, verify_cwd, path safety, read-only dirs, and batch collisions.
     let batch = match prepare_request_batch(
         request,
         base_cwd,
@@ -271,7 +271,7 @@ async fn run_transaction(
         return format_abort_result(&errors, batch.best_effort, max_bytes);
     }
 
-    // Phase 1.5: optional Tree-sitter delta syntax preflight (runs for both dryRun and live writes).
+    // Phase 1.5: optional Tree-sitter delta syntax preflight (runs for both dry_run and live writes).
     let had_phase1_errors = !errors.is_empty();
     let (mut active_plans, mut syntax_warnings, syntax_errors) = if let Some(analyzer) =
         ast_analyzer.as_ref()
@@ -504,9 +504,9 @@ async fn run_transaction(
         Vec::new()
     };
 
-    // Phase 3: optional inline verify (only when not dryRun and all writes succeeded).
+    // Phase 3: optional inline verify (only when not dry_run and all writes succeeded).
     // Reserve cleanup/rollback headroom inside `MCP_CALL_BUDGET_SEC` so process-tree teardown
-    // and `rollbackOnVerifyFail` always finish before an outer MCP timeout can drop the future.
+    // and `rollback_on_verify_fail` always finish before an outer MCP timeout can drop the future.
     const INLINE_VERIFY_CLEANUP_HEADROOM_SECS: u64 = 5;
     if !batch.dry_run
         && let Some(ref verify_spec) = batch.verify

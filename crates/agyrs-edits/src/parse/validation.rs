@@ -269,7 +269,7 @@ fn parse_verify_spec_json(
         }
         Some(_) => {
             return Err(validation_example_err(
-                "'verify' must be a command string or { command, cwd?, timeout_ms? } object.",
+                "'verify' must be a command string (set 'verify_cwd' / 'verify_timeout_ms' at top level).",
                 max_bytes,
             ));
         }
@@ -447,7 +447,7 @@ pub(crate) fn prepare_request_batch(
             && raw_cwd.trim().is_empty()
         {
             return Err(validation_example_err(
-                "'verify.cwd' must be a non-empty string (omit or pass null to use workspace cwd).",
+                "'verify_cwd' must be a non-empty string (omit or pass null to use workspace cwd).",
                 max_bytes,
             ));
         }

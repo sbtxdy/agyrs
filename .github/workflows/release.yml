@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag label for dry-run packaging (e.g. v3.1.1)"
+        description: "Release tag label for dry-run packaging (e.g. v4.0.0)"
         required: false
-        default: "v3.1.1"
+        default: "v4.0.0"
 
 permissions:
   contents: write

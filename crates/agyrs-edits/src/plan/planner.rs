@@ -106,8 +106,24 @@ pub(crate) fn read_and_plan_text_hunks(
         (actual != expected).then_some((expected, actual))
     });
     if strict_rev && let Some((expected, actual)) = stale {
+        let (target_cow, near) =
+            item.hunks
+                .first()
+                .map_or((std::borrow::Cow::Borrowed(""), Some(1)), |first| {
+                    let near = first
+                        .patch_anchor
+                        .as_ref()
+                        .map(|anchor| anchor.old_start)
+                        .or(first.start_line);
+                    let target = if first.regex {
+                        std::borrow::Cow::Borrowed("")
+                    } else {
+                        agyrs_core::encoding::normalize_crlf_cow(&first.target)
+                    };
+                    (target, near)
+                });
         let snippet =
-            crate::plan::closest_region::revision_context(&normalized_original, "", Some(1));
+            crate::plan::closest_region::revision_context(&normalized_original, &target_cow, near);
         return Err(vec![format!(
             "{}: 'expected_rev' mismatch under strict_rev: true; expected {expected} [rev:{actual}]\n{snippet}",
             item.rel_path

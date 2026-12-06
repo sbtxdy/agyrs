@@ -314,7 +314,7 @@ pub(crate) fn run_fused_text_group(
         .is_none()
         .then(|| abs_posix_display(&group_key.search_root));
 
-    // Filter against every query's glob/fileType BEFORE building TargetFile or statting for Mtime,
+    // Filter against every query's glob/file_type BEFORE building TargetFile or statting for Mtime,
     // avoiding unnecessary allocations and `fs::metadata` syscalls on excluded files.
     let query_count = active_items.len();
     let mut per_query_totals = vec![0usize; query_count];

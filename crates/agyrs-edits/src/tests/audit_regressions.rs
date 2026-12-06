@@ -168,8 +168,8 @@ async fn external_unc_paths_rejected_lexically_without_smb_stat() {
         verify_out.is_error
             && verify_out
                 .text
-                .contains("'verify.cwd' cannot escape workspace cwd"),
-        "expected lexical UNC rejection for verify.cwd, got: {}",
+                .contains("'verify_cwd' cannot escape workspace cwd"),
+        "expected lexical UNC rejection for verify_cwd, got: {}",
         verify_out.text
     );
 
@@ -282,9 +282,9 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
         verify_escape.is_error
             && verify_escape
                 .text
-                .contains("'verify.cwd' cannot escape workspace cwd")
+                .contains("'verify_cwd' cannot escape workspace cwd")
             && verify_escape.text.contains("[effects: none]"),
-        "expected verify.cwd escape rejection, got: {}",
+        "expected verify_cwd escape rejection, got: {}",
         verify_escape.text
     );
     assert_eq!(fs::read_to_string(&in_file).expect("read in"), "in = 1\n");
@@ -1221,9 +1221,9 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
     .await;
     assert!(
         blank_typed.is_error
-            && blank_typed.text.contains("verify.cwd")
+            && blank_typed.text.contains("verify_cwd")
             && blank_typed.text.contains("[effects: none]"),
-        "expected typed blank verify.cwd rejection, got: {}",
+        "expected typed blank verify_cwd rejection, got: {}",
         blank_typed.text
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);

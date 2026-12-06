@@ -397,10 +397,25 @@ pub(crate) fn revision_context(text: &str, target: &str, hint: Option<usize>) ->
     if lines.is_empty() {
         return "(empty file)".into();
     }
-    let center = text
-        .find(target)
-        .map(|offset| text[..offset].bytes().filter(|b| *b == b'\n').count() + 1)
-        .or_else(|| find_closest_region_match(text, target, None, None).map(|m| m.best_start + 1))
+    let exact_line = (!target.is_empty())
+        .then(|| {
+            let mut matches = text
+                .match_indices(target)
+                .map(|(offset, _)| text[..offset].bytes().filter(|b| *b == b'\n').count() + 1);
+            match hint {
+                Some(target_line) => matches.min_by_key(|&ln| ln.abs_diff(target_line)),
+                None => matches.next(),
+            }
+        })
+        .flatten();
+    let center = exact_line
+        .or_else(|| {
+            (!target.is_empty())
+                .then(|| {
+                    find_closest_region_match(text, target, None, None).map(|m| m.best_start + 1)
+                })
+                .flatten()
+        })
         .or(hint)
         .unwrap_or(1)
         .clamp(1, lines.len());

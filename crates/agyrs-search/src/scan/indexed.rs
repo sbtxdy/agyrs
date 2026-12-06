@@ -1,7 +1,7 @@
 //! Trigram-pruned in-memory `text`, `regex`, and `glob` search backed by `WorkspaceEngine`.
 //!
 //! Strictly conservative: any query using options outside the default workspace snapshot
-//! (`includeIgnored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
+//! (`include_ignored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
 //! repos, or repos exceeding the 384 MiB content / 100_000-file engine cap (`catalog_truncated`))
 //! returns `None` and transparently falls back to the parallel disk scanner with zero
 //! behavioral change.
@@ -341,7 +341,7 @@ pub(crate) fn try_run_indexed_glob(
     let rel_prefix = relative_prefix(base_cwd, search_root).filter(|p| !p.is_empty());
     let scan_limit = glob_scan_limit(query);
     let track_mtimes = query.sort_by == SortBy::Mtime;
-    // The warm catalog already holds every file's `mtime_ns` in RAM, so `sortBy: "mtime"`
+    // The warm catalog already holds every file's `mtime_ns` in RAM, so `sort_by: "mtime"`
     // inspects all matching entries rather than pre-truncating at 2,000 in DFS/lexical order.
     let unbounded_mtime_scan = track_mtimes
         && matches!(
@@ -1019,7 +1019,7 @@ mod tests {
         .expect("indexed hit")
         .expect("ok");
         let files: Vec<&str> = res_glob.files.iter().map(|f| f.file.as_str()).collect();
-        // 4) `sortBy: "path"` must put `foo-bar.rs` BEFORE `foo/bar.rs` (`rel.cmp` order).
+        // 4) `sort_by: "path"` must put `foo-bar.rs` BEFORE `foo/bar.rs` (`rel.cmp` order).
         assert_eq!(files, vec!["foo-bar.rs", "foo/bar.rs"]);
 
         // 2) UTF-16 BOM file must still match under `encoding: "utf8"` (matching `decode.rs`).

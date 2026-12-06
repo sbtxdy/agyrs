@@ -407,6 +407,45 @@ pub(crate) fn detect_whitespace_mismatch(
     has_range: bool,
     line_starts: &[usize],
 ) -> Option<WhitespaceMismatchHint> {
+    detect_whitespace_mismatch_inner(
+        normalized_content,
+        norm_target,
+        window_start,
+        window_end,
+        has_range,
+        line_starts,
+        true,
+    )
+}
+
+pub(crate) fn detect_whitespace_mismatch_exact(
+    normalized_content: &str,
+    norm_target: &str,
+    window_start: usize,
+    window_end: usize,
+    has_range: bool,
+    line_starts: &[usize],
+) -> Option<WhitespaceMismatchHint> {
+    detect_whitespace_mismatch_inner(
+        normalized_content,
+        norm_target,
+        window_start,
+        window_end,
+        has_range,
+        line_starts,
+        false,
+    )
+}
+
+fn detect_whitespace_mismatch_inner(
+    normalized_content: &str,
+    norm_target: &str,
+    window_start: usize,
+    window_end: usize,
+    has_range: bool,
+    line_starts: &[usize],
+    suggest_ignore_indent: bool,
+) -> Option<WhitespaceMismatchHint> {
     let body = norm_target.strip_suffix('\n').unwrap_or(norm_target);
     let target_lines: Vec<&str> = body.split('\n').collect();
     let target_trimmed: Vec<&str> = target_lines.iter().map(|l| l.trim()).collect();
@@ -472,8 +511,10 @@ pub(crate) fn detect_whitespace_mismatch(
     let only_trailing = reasons.len() == 1 && reasons[0] == "trailing whitespace differs";
     let advice = if only_trailing {
         "Match trailing whitespace or inspect nearby lines."
-    } else {
+    } else if suggest_ignore_indent {
         "Match file indentation (→ = tab) or retry with ignore_indentation: true."
+    } else {
+        "Match file indentation (→ = tab)."
     };
     Some(WhitespaceMismatchHint {
         message: format!(

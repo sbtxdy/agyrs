@@ -335,7 +335,7 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
     )
     .await;
     assert!(bad_verify_cwd.is_error);
-    assert!(bad_verify_cwd.text.contains("verify.cwd"));
+    assert!(bad_verify_cwd.text.contains("verify_cwd"));
 }
 
 #[tokio::test]
@@ -1113,7 +1113,7 @@ async fn verify_cwd_allows_extra_writable_dirs_and_blocks_unlisted_escapes() {
             && blocked.text.contains("[effects: none]")
             && blocked
                 .text
-                .contains("'verify.cwd' cannot escape workspace cwd")
+                .contains("'verify_cwd' cannot escape workspace cwd")
             && blocked.text.contains("AGYRS_WRITABLE_DIRS"),
         "expected unlisted verify_cwd escape rejection: {}",
         blocked.text

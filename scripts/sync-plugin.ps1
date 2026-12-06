@@ -740,7 +740,7 @@ function Render-McpConfigJson {
             }
         }
         if ($ExplicitPreserveEnv) {
-            $scrubActive = $ScrubEnv -or ($envMap.Contains("AGYRS_SHELL_SCRUB_ENV") -and (([string]$envMap["AGYRS_SHELL_SCRUB_ENV"]).Trim().ToLowerInvariant() -in @("1", "true")))
+            $scrubActive = $ScrubEnv -or ($envMap.Contains("AGYRS_SHELL_SCRUB_ENV") -and (([string]$envMap["AGYRS_SHELL_SCRUB_ENV"]).Trim().ToLowerInvariant() -in @("1", "true", "yes", "on")))
             if ($PreserveEnvList.Count -gt 0 -and -not $scrubActive) {
                 throw "-PreserveEnv requires AGYRS_SHELL_SCRUB_ENV=1 (pass -ScrubEnv to re-enable)."
             }

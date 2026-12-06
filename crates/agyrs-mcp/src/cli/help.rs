@@ -235,7 +235,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\
-             Writes and verify.cwd default to the workspace and configured writable directories.\n\
+             Writes and verify_cwd default to the workspace and configured writable directories.\n\
              \n\
              Options:\n\
                --json-file <FILE>       Read edit payload JSON from file\n\

@@ -566,3 +566,159 @@ async fn strict_rev_rejects_stale_unique_edit_while_default_rebases() {
     );
     assert_eq!(fs::read_to_string(&path).expect("final"), "header\nfinal\n");
 }
+
+#[tokio::test]
+async fn strict_rev_mismatch_centers_snippet_around_target_or_line_hint() {
+    let dir = TestDir::new("strict-rev-center");
+    let path = dir.path().join("big.txt");
+    let content: String = (1..=40).map(|i| format!("line_{i}\n")).collect();
+    fs::write(&path, &content).expect("seed big.txt");
+
+    // 1. Literal target on line 30 centers the snippet around line 30 rather than line 1.
+    let literal_err = run_apply_edits(
+        json!({
+            "strict_rev": true,
+            "edits": [{
+                "path": "big.txt",
+                "expected_rev": "000000000000",
+                "target": "line_30",
+                "replacement": "line_30_updated"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        literal_err.is_error
+            && literal_err.text.contains("strict_rev: true")
+            && literal_err.text.contains("line_30")
+            && !literal_err.text.contains("line_1"),
+        "expected literal strict_rev snippet centered near line 30, got: {}",
+        literal_err.text
+    );
+
+    // 2. Regex target with start_line: 30 still centers the snippet around line 30.
+    let regex_err = run_apply_edits(
+        json!({
+            "strict_rev": true,
+            "edits": [{
+                "path": "big.txt",
+                "expected_rev": "000000000000",
+                "target": "line_3\\d",
+                "replacement": "line_3x",
+                "regex": true,
+                "start_line": 30
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        regex_err.is_error
+            && regex_err.text.contains("strict_rev: true")
+            && regex_err.text.contains("line_30")
+            && !regex_err.text.contains("line_1"),
+        "expected regex strict_rev snippet centered near line 30, got: {}",
+        regex_err.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), content);
+
+    // 3. Repeated target with start_line hint centers near the hinted occurrence rather than the first.
+    let dup_content = format!(
+        "fn first() {{\n    let dup = 1;\n}}\n{}\nfn second() {{\n    let dup = 1;\n}}\n",
+        (1..=30)
+            .map(|i| format!("// pad_{i}\n"))
+            .collect::<String>()
+    );
+    fs::write(&path, &dup_content).expect("seed dup big.txt");
+    let dup_err = run_apply_edits(
+        json!({
+            "strict_rev": true,
+            "edits": [{
+                "path": "big.txt",
+                "expected_rev": "000000000000",
+                "target": "    let dup = 1;",
+                "replacement": "    let dup = 2;",
+                "start_line": 36
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        dup_err.is_error
+            && dup_err.text.contains("fn second()")
+            && !dup_err.text.contains("fn first()"),
+        "expected repeated-target strict_rev snippet centered near start_line 36, got: {}",
+        dup_err.text
+    );
+}
+
+#[tokio::test]
+async fn patch_mismatch_without_expected_rev_emits_exact_diagnostics_and_context() {
+    let dir = TestDir::new("patch-exact-diagnostics");
+    let path = dir.path().join("app.rs");
+    let orig = "fn main() {\n\tlet count = 2;\n}\n";
+    fs::write(&path, orig).expect("seed app.rs");
+
+    // 1. Whitespace mismatch emits `Whitespace mismatch` + `Current lines` without `ignore_indentation: true`.
+    let ws_patch = "@@ -1,3 +1,3 @@\n fn main() {\n-    let count = 2;\n+    let count = 3;\n }\n";
+    let ws_err = apply(&dir, json!({"path": "app.rs", "patch": ws_patch})).await;
+    assert!(
+        ws_err.is_error
+            && ws_err.text.contains("Whitespace mismatch")
+            && ws_err.text.contains("Current lines")
+            && !ws_err.text.contains("ignore_indentation: true"),
+        "expected patch whitespace mismatch diagnostic without ignore_indentation hint, got: {}",
+        ws_err.text
+    );
+
+    // 2. Character-level diff emits `Diff L...` + `Current lines`.
+    let diff_patch = "@@ -1,3 +1,3 @@\n fn main() {\n-\tlet count = 1;\n+\tlet count = 9;\n }\n";
+    let diff_err = apply(&dir, json!({"path": "app.rs", "patch": diff_patch})).await;
+    assert!(
+        diff_err.is_error
+            && diff_err.text.contains("Diff L2:")
+            && diff_err.text.contains("Current lines")
+            && !diff_err.text.contains("ignore_indentation: true"),
+        "expected patch char-level Diff diagnostic, got: {}",
+        diff_err.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), orig);
+}
+
+#[tokio::test]
+async fn stale_expected_rev_rejects_ignore_indentation_without_modifying_disk() {
+    let dir = TestDir::new("stale-ignore-indent");
+    let path = dir.path().join("app.rs");
+    let old_content = "fn main() {\n    let count = 1;\n}\n";
+    let old_rev = content_rev(old_content);
+    let new_content = "fn main() {\n\tlet count = 2;\n}\n";
+    fs::write(&path, new_content).expect("seed updated app.rs");
+    let new_rev = content_rev(new_content);
+
+    let err = apply(
+        &dir,
+        json!({
+            "path": "app.rs",
+            "expected_rev": old_rev,
+            "target": "    let count = 2;",
+            "replacement": "    let count = 3;",
+            "ignore_indentation": true
+        }),
+    )
+    .await;
+    assert!(
+        err.is_error
+            && err.text.contains("ignore_indentation")
+            && err.text.contains(&format!("[rev:{new_rev}]"))
+            && err.text.contains("Current lines")
+            && !err.text.contains("retry with ignore_indentation: true"),
+        "expected stale expected_rev + ignore_indentation rejection, got: {}",
+        err.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), new_content);
+}

@@ -385,7 +385,7 @@ impl CodeTools {
         overrides: ToolCallOverrides,
     ) -> ToolOutput {
         // Give mutating `apply_edits` a small grace window beyond the production call budget so
-        // post-timeout process-tree cleanup and `rollbackOnVerifyFail` cannot be dropped mid-flight.
+        // post-timeout process-tree cleanup and `rollback_on_verify_fail` cannot be dropped mid-flight.
         const MUTATING_ROLLBACK_GRACE: Duration = Duration::from_secs(5);
         let base_budget = overrides
             .call_timeout_secs

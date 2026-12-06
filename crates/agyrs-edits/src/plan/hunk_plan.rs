@@ -7,8 +7,8 @@ use crate::plan::closest_region::{
 };
 use crate::plan::diagnostics::{
     compute_line_starts, detect_eof_trailing_newline_mismatch_hint, detect_whitespace_mismatch,
-    format_ambiguous_match_snippets, format_match_line_range, get_content_line_count,
-    get_line_window_offsets, offset_to_line,
+    detect_whitespace_mismatch_exact, format_ambiguous_match_snippets, format_match_line_range,
+    get_content_line_count, get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, disambiguate_by_start_line_only,
@@ -185,15 +185,19 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
     format!("{ws_hint}{nearby}{eof_nl_hint}")
 }
 
-fn build_stale_not_found_hints(ctx: &HunkMatchContext<'_>) -> String {
-    let ws_hint = detect_whitespace_mismatch(
-        ctx.normalized_content,
-        ctx.norm_target,
-        0,
-        ctx.normalized_content.len(),
-        false,
-        ctx.line_starts,
-    )
+fn build_exact_not_found_hints(ctx: &HunkMatchContext<'_>) -> String {
+    let ws_hint = if !ctx.hunk.ignore_indentation {
+        detect_whitespace_mismatch_exact(
+            ctx.normalized_content,
+            ctx.norm_target,
+            0,
+            ctx.normalized_content.len(),
+            false,
+            ctx.line_starts,
+        )
+    } else {
+        None
+    }
     .map(|h| format!("\n  {}", h.message))
     .unwrap_or_default();
     let inline_diff =
@@ -613,22 +617,34 @@ pub(crate) fn plan_hunks_for_content(
                         near,
                     );
                     let mismatch_hints = if err.contains("exact target text not found") {
-                        build_stale_not_found_hints(&ctx)
+                        build_exact_not_found_hints(&ctx)
                     } else {
                         String::new()
                     };
                     err = format!("{err} [rev:{rev}]{mismatch_hints}\n{snippet}");
-                } else if idx > 0
-                    && hunk_matches_prior_replacement(
-                        normalized_content,
-                        &spans,
-                        hunk,
-                        &norm_target,
-                        &err,
-                    )
-                {
-                    err.push_str("\n  ");
-                    err.push_str(PRIOR_HUNK_MATCH_NOTE);
+                } else {
+                    if hunk.patch_anchor.is_some() && err.contains("exact target text not found") {
+                        let near = hunk.patch_anchor.as_ref().map(|anchor| anchor.old_start);
+                        let mismatch_hints = build_exact_not_found_hints(&ctx);
+                        let snippet = crate::plan::closest_region::revision_context(
+                            normalized_content,
+                            &norm_target,
+                            near,
+                        );
+                        err = format!("{err}{mismatch_hints}\n{snippet}");
+                    }
+                    if idx > 0
+                        && hunk_matches_prior_replacement(
+                            normalized_content,
+                            &spans,
+                            hunk,
+                            &norm_target,
+                            &err,
+                        )
+                    {
+                        err.push_str("\n  ");
+                        err.push_str(PRIOR_HUNK_MATCH_NOTE);
+                    }
                 }
                 errors.push(err);
             }

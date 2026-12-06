@@ -44,15 +44,101 @@ fn parse_hot_reload_env(raw: Option<&str>) -> Result<HotReloadEnv, String> {
     }
 }
 
+enum HostFlagStep {
+    Consumed,
+    DoubleDash,
+    Other,
+}
+
+fn step_host_flag(args: &[String], i: &mut usize) -> HostFlagStep {
+    if args[*i] == "--" {
+        return HostFlagStep::DoubleDash;
+    }
+    let (flag, inline) = split_flag(&args[*i]);
+    if matches!(
+        flag,
+        "--profile"
+            | "--tools"
+            | "--eager-tools"
+            | "--workspace"
+            | "--writable-dir"
+            | "--read-only-dir"
+    ) {
+        if inline.is_some() {
+            *i += 1;
+            return HostFlagStep::Consumed;
+        }
+        if *i + 1 < args.len() {
+            *i += 2;
+            return HostFlagStep::Consumed;
+        }
+        return HostFlagStep::Other;
+    }
+    if inline.is_none()
+        && matches!(
+            flag,
+            "--read-only" | "--ipc" | "--hot-reload" | "--hot-reload-worker"
+        )
+    {
+        *i += 1;
+        return HostFlagStep::Consumed;
+    }
+    HostFlagStep::Other
+}
+
+fn consume_host_flags(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        match step_host_flag(args, &mut i) {
+            HostFlagStep::Consumed => {}
+            HostFlagStep::DoubleDash => return None,
+            HostFlagStep::Other => break,
+        }
+    }
+    Some(i)
+}
+
+fn is_schema_help_tail(tail: &[String]) -> bool {
+    let mut seen_target = false;
+    let mut i = 0;
+    while i < tail.len() {
+        match step_host_flag(tail, &mut i) {
+            HostFlagStep::Consumed => continue,
+            HostFlagStep::DoubleDash => return false,
+            HostFlagStep::Other => {}
+        }
+        let (flag, _) = split_flag(&tail[i]);
+        if flag == "--pretty" {
+            i += 1;
+        } else if matches!(tail[i].as_str(), "-h" | "--help") {
+            return true;
+        } else if !tail[i].starts_with('-') && !seen_target {
+            seen_target = true;
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
 fn is_help_invocation(args: &[String]) -> bool {
-    match args {
+    let Some(i) = consume_host_flags(args) else {
+        return false;
+    };
+    let rest = &args[i..];
+    match rest {
         [first, ..] if matches!(first.as_str(), "-h" | "--help" | "help") => true,
-        [cmd, flag]
-            if matches!(cmd.as_str(), "mcp" | "schema")
-                && matches!(flag.as_str(), "-h" | "--help") =>
+        [cmd, tail @ ..] if cmd == "mcp" => consume_host_flags(tail).is_some_and(|offset| {
+            matches!(tail.get(offset).map(String::as_str), Some("-h" | "--help"))
+        }),
+        [cmd, tail @ ..] if cmd == "schema" => is_schema_help_tail(tail),
+        [cmd, sub, flag]
+            if cmd == "audit" && sub == "clean" && matches!(flag.as_str(), "-h" | "--help") =>
         {
             true
         }
+        [cmd, flag] if !cmd.starts_with('-') && matches!(flag.as_str(), "-h" | "--help") => true,
         _ => false,
     }
 }
@@ -377,5 +463,46 @@ mod tests {
         assert_eq!(leading.profile, Profile::Code);
         assert_eq!(leading.tools.as_deref(), Some("apply_edits"));
         assert_eq!(leading.args, ["--dry-run"]);
+    }
+
+    #[test]
+    fn help_invocation_detects_root_subcommand_and_prefixed_help_without_false_positives() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for yes in [
+            &["--help"][..],
+            &["-h"],
+            &["help"],
+            &["help", "search"],
+            &["mcp", "--help"],
+            &["mcp", "--read-only", "--help"],
+            &["schema", "--help"],
+            &["schema", "--pretty", "--help"],
+            &["schema", "--read-only", "search", "--help"],
+            &["audit", "clean", "--help"],
+            &["search", "--help"],
+            &["apply", "-h"],
+            &["--profile", "code", "search", "--help"],
+            &["--profile=code", "--read-only", "read", "-h"],
+            &["--read-only", "--help"],
+        ] {
+            assert!(
+                is_help_invocation(&to_args(yes)),
+                "expected true for {yes:?}"
+            );
+        }
+        for no in [
+            &["verify", "program", "--help"][..],
+            &["apply", "--json-file", "--help"],
+            &["search", "--", "--help"],
+            &["schema", "--", "--help"],
+            &["--", "--help"],
+            &["mcp", "--ipc"],
+            &["search", "foo"],
+        ] {
+            assert!(
+                !is_help_invocation(&to_args(no)),
+                "expected false for {no:?}"
+            );
+        }
     }
 }

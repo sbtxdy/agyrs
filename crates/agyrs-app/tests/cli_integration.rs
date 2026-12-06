@@ -1063,7 +1063,7 @@ fn cli_writable_dirs_allow_cross_repo_edits_and_keep_other_boundaries() {
     let verify_blocked = apply(json!({"edits":[{"path":"new.txt","create":"new"}],
         "verify":{"command":"echo checked","cwd":"../deny"}}));
     assert!(
-        stderr_str(&verify_blocked).contains("verify.cwd"),
+        stderr_str(&verify_blocked).contains("verify_cwd"),
         "{}",
         stderr_str(&verify_blocked)
     );
@@ -1206,7 +1206,7 @@ fn apply_verify_cwd_flag_and_validation() {
         stderr_str(&escaped)
     );
     assert!(
-        stderr_str(&escaped).contains("verify.cwd")
+        stderr_str(&escaped).contains("verify_cwd")
             && stderr_str(&escaped).contains("escape workspace cwd"),
         "stderr: {}",
         stderr_str(&escaped)

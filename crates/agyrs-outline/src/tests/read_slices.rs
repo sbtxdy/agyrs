@@ -1148,3 +1148,20 @@ fn parallel_multi_file_reads_preserve_exact_input_order() {
         prev_pos = Some(pos);
     }
 }
+
+#[test]
+fn unknown_top_level_key_uses_formatted_diagnostic() {
+    let err = parse_read_slices_from_json(&json!({
+        "slices": [{"path": "a.rs", "start_line": 1}],
+        "maxChars": 1000
+    }))
+    .expect_err("unknown top-level key must fail");
+    assert!(err.is_error);
+    assert!(
+        err.text.contains("Error: invalid read_slices arguments:")
+            && err.text.contains("Unknown parameter 'maxChars'")
+            && err.text.contains("did you mean 'max_chars'?"),
+        "{}",
+        err.text
+    );
+}

@@ -335,7 +335,7 @@ pub(crate) fn run_syntax_preflight(
                 }
             }
 
-            // In bestEffort mode, skip any remaining plan whose destination depended on a dropped rename.
+            // In best_effort mode, skip any remaining plan whose destination depended on a dropped rename.
             if best_effort && !dropped_vacator_keys.is_empty() {
                 loop {
                     let mut changed = false;

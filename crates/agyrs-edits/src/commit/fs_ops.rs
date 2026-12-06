@@ -694,7 +694,7 @@ pub(crate) fn resolve_and_validate_verify_cwd(
     read_only_dirs: &[(PathBuf, PathBuf)],
 ) -> Result<PathBuf, String> {
     let resolved = resolve_checked_path(raw_cwd, norm_base)
-        .map_err(|err| err.replacen("Error: path ", "Error: 'verify.cwd' ", 1))?;
+        .map_err(|err| err.replacen("Error: path ", "Error: 'verify_cwd' ", 1))?;
     if let Some(roots) = writable_roots
         && is_windows_unc_path(&resolved.to_string_lossy())
         && !roots.iter().any(|(norm, canon)| {
@@ -703,7 +703,7 @@ pub(crate) fn resolve_and_validate_verify_cwd(
     {
         let cwd_display = to_posix_path(&norm_base.to_string_lossy());
         return Err(format!(
-            "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+            "Error: 'verify_cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
         ));
     }
     let canon_verify = canonicalize_target_path(&resolved);
@@ -723,7 +723,7 @@ pub(crate) fn resolve_and_validate_verify_cwd(
         if !allowed {
             let cwd_display = to_posix_path(&norm_base.to_string_lossy());
             return Err(format!(
-                "Error: 'verify.cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+                "Error: 'verify_cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
             ));
         }
     }
@@ -732,10 +732,10 @@ pub(crate) fn resolve_and_validate_verify_cwd(
     {
         let ro_display = to_posix_path(&ro_dir.to_string_lossy());
         return Err(format!(
-            "Error: 'verify.cwd' cannot run inside read-only directory ({ro_display})."
+            "Error: 'verify_cwd' cannot run inside read-only directory ({ro_display})."
         ));
     }
-    validate_existing_dir(&canon_verify, "verify.cwd")?;
+    validate_existing_dir(&canon_verify, "verify_cwd")?;
     Ok(canon_verify)
 }
 

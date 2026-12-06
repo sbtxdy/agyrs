@@ -217,7 +217,7 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
             "type": "object", "required": ["slices"], "additionalProperties": false,
             "properties": {
                 "cwd": s_str("Workspace root (optional for abs paths)."),
-                "encoding": s_str("Decoder (default auto)."),
+                "encoding": s_str("Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."),
                 "max_chars": s_int(1, Some(inline_max_bytes), "Output budget."),
                 "slices": {
                     "type":"array", "minItems":1, "maxItems":30,

@@ -1,6 +1,6 @@
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, split_flag, take_int_flag, take_value,
-    try_forward_cli_ipc, unknown_option_error,
+    CliOutcome, CommonCliFlags, insert_opt, parse_encoding_flag, resolve_cli_cwd, split_flag,
+    take_int_flag, take_value, try_forward_cli_ipc, unknown_option_error,
 };
 use agyrs_outline::MAX_SLICE_CONTEXT_LINES;
 use serde_json::{Map, Value, json};
@@ -144,7 +144,10 @@ pub(super) async fn run_read_cli(
         }
         let (flag, inline) = split_flag(&args[i]);
         match flag {
-            "--encoding" => encoding = Some(take_value(args, &mut i, inline, flag)?),
+            "--encoding" => {
+                let raw = take_value(args, &mut i, inline, flag)?;
+                encoding = Some(parse_encoding_flag(&raw)?.1);
+            }
             "-C" | "--context" => {
                 context_lines = Some(take_int_flag(
                     args,
@@ -475,5 +478,21 @@ mod tests {
         assert_eq!(json_mix.exit_code, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_read_cli_rejects_unsupported_encoding_with_usage_exit_code() {
+        let err = run_read_cli(&["--encoding".into(), "latin1".into(), "a.rs".into()], None)
+            .await
+            .expect_err("unsupported encoding must fail with usage error");
+        assert_eq!(err.exit_code, 2);
+        assert!(err.stdout.is_empty());
+        assert!(
+            err.stderr.contains("latin1")
+                && err.stderr.contains("utf-8")
+                && err.stderr.contains("gb18030"),
+            "stderr: {}",
+            err.stderr
+        );
     }
 }

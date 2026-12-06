@@ -1,4 +1,4 @@
-//! `type: "glob"` file and directory (`kind`) discovery execution with syntax hints, sorting, and `withStats`.
+//! `type: "glob"` file and directory (`kind`) discovery execution with syntax hints, sorting, and `with_stats`.
 
 use super::discover::{DIR_DISCOVERY_MAX_FILES, build_walk_options, map_walked_display_path};
 use super::fused::{BatchWalkCache, filter_shared_walk_for_glob, shared_walk_key_for_glob};

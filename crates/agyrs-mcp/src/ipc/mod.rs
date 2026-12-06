@@ -58,11 +58,16 @@ pub fn is_forwardable_tool(name: &str) -> bool {
     IPC_FORWARDABLE_TOOLS.contains(&name)
 }
 
-pub fn env_flag_enabled(var_name: &str) -> bool {
-    agyrs_core::env_flags::read_optional_env_bool(var_name)
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+fn ipc_disabled_from_result(res: Result<Option<bool>, String>) -> bool {
+    match res {
+        Ok(Some(v)) => v,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+pub fn ipc_disabled_by_env() -> bool {
+    ipc_disabled_from_result(agyrs_core::env_flags::read_optional_env_bool(ENV_NO_IPC))
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -1417,5 +1422,13 @@ mod tests {
         handle.shutdown().await;
         let _ = fs::remove_dir(&junc_dir);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ipc_disabled_from_result_fails_closed_on_invalid_env() {
+        assert!(!ipc_disabled_from_result(Ok(None)));
+        assert!(!ipc_disabled_from_result(Ok(Some(false))));
+        assert!(ipc_disabled_from_result(Ok(Some(true))));
+        assert!(ipc_disabled_from_result(Err("bad".into())));
     }
 }

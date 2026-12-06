@@ -466,7 +466,7 @@ async fn run_prepared_queries(
     let mut fused_groups: HashMap<FusedGroupKey, Vec<FusedQueryItem>> = HashMap::new();
     let mut deferred_non_fused: Vec<IndexedCandidate> = Vec::new();
     let mut indexed_candidates: Vec<IndexedCandidate> = Vec::new();
-    let mut meta_cache: HashMap<PathBuf, Result<std::fs::Metadata, std::io::ErrorKind>> =
+    let mut meta_cache: HashMap<PathBuf, Result<std::fs::Metadata, (std::io::ErrorKind, String)>> =
         HashMap::new();
 
     for (idx, item) in prepared.into_iter().enumerate() {
@@ -503,28 +503,28 @@ async fn run_prepared_queries(
 
                 let meta_res = match meta_cache.get(&search_root) {
                     Some(Ok(m)) => Ok(m.clone()),
-                    Some(Err(kind)) => Err(*kind),
+                    Some(Err((kind, detail))) => Err((*kind, detail.clone())),
                     None => match tokio::fs::metadata(&search_root).await {
                         Ok(m) => {
                             meta_cache.insert(search_root.clone(), Ok(m.clone()));
                             Ok(m)
                         }
                         Err(err) => {
-                            let kind = err.kind();
-                            meta_cache.insert(search_root.clone(), Err(kind));
-                            Err(kind)
+                            let err_info = (err.kind(), err.to_string());
+                            meta_cache.insert(search_root.clone(), Err(err_info.clone()));
+                            Err(err_info)
                         }
                     },
                 };
 
                 let target_meta = match meta_res {
                     Ok(meta) => meta,
-                    Err(kind) => {
+                    Err((kind, detail)) => {
                         let message = format_metadata_error(
                             query.path.as_deref(),
                             &validated_cwd,
                             kind,
-                            kind,
+                            &detail,
                         );
                         executed[idx] = Some(ExecutedQuerySection::err(header, &message));
                         continue;

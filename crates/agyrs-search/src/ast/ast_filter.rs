@@ -1,4 +1,4 @@
-//! AST-assisted noise filtering (`excludeComments`, `excludeStrings`) and `enclosingRole` filtering.
+//! AST-assisted noise filtering (`exclude_comments`, `exclude_strings`) and `enclosing_role` filtering.
 
 pub use super::AstCaches;
 use super::enclosing::{annotate_enclosing_matches, build_query_line_regex, classify_matched_line};
@@ -297,7 +297,7 @@ impl<'a> AstBatchFilter<'a> {
     }
 }
 
-/// Annotate enclosing symbols for queries without in-loop AST filters (`exclude*`/`enclosingRole`).
+/// Annotate enclosing symbols for queries without in-loop AST filters (`exclude_*`/`enclosing_role`).
 pub fn annotate_enclosing_postpass(
     query: &SearchQuery,
     res: &mut TextSearchResult,

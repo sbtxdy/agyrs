@@ -1,9 +1,9 @@
 //! Bounded (`<= 50 ms` connect + handshake) CLI IPC client with silent fallback to local execution.
 
 use super::{
-    ENV_IPC_ENDPOINT, ENV_IPC_TOKEN, ENV_NO_IPC, FrameReadError, IPC_CONNECT_HANDSHAKE_TIMEOUT_MS,
+    ENV_IPC_ENDPOINT, ENV_IPC_TOKEN, FrameReadError, IPC_CONNECT_HANDSHAKE_TIMEOUT_MS,
     IPC_PROTOCOL_VERSION, MAX_DISCOVERY_FILE_BYTES, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES,
-    STALE_DISCOVERY_GRACE_MS, SessionDiscoveryRecord, env_flag_enabled, is_forwardable_tool,
+    STALE_DISCOVERY_GRACE_MS, SessionDiscoveryRecord, ipc_disabled_by_env, is_forwardable_tool,
     is_safe_discovery_dir, match_root_specificity_canon, now_unix_ms, read_bounded_ndjson_line_buf,
     resolve_ipc_runtime_dir, write_ndjson_value,
 };
@@ -179,7 +179,7 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
     paths: &[P],
     runtime_dir_override: Option<&Path>,
 ) {
-    if paths.is_empty() || env_flag_enabled(ENV_NO_IPC) {
+    if paths.is_empty() || ipc_disabled_by_env() {
         return;
     }
     let path_strings: Vec<String> = paths
@@ -511,7 +511,7 @@ pub async fn try_forward_tool(
     timeout_secs: u64,
     no_ipc: bool,
 ) -> Option<ToolOutput> {
-    if no_ipc || env_flag_enabled(ENV_NO_IPC) || !is_forwardable_tool(tool_name) {
+    if no_ipc || ipc_disabled_by_env() || !is_forwardable_tool(tool_name) {
         return None;
     }
     try_forward_tool_in_dir(tool_name, args, cwd, max_bytes, timeout_secs, None).await

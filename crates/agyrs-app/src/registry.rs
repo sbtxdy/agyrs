@@ -317,15 +317,28 @@ impl Registry {
             Some(raw) => {
                 let unprefixed = raw.strip_prefix("agyrs_agyrs_").unwrap_or(raw);
                 let normalized = unprefixed.replace('-', "_");
-                let Some(entry) = catalog().find(|e| {
+                let matches_target = |e: &Entry| {
                     e.name == normalized || e.cli == Some(unprefixed) || e.cli == Some(raw)
-                }) else {
-                    return CliOutcome::usage_err(format!(
-                        "Unknown tool or subcommand '{raw}'. Valid tools: {}",
-                        catalog().map(|e| e.name).collect::<Vec<_>>().join(", ")
-                    ));
                 };
-                build(&entry)
+                if let Some(entry) = self.enabled.iter().copied().find(matches_target) {
+                    build(&entry)
+                } else {
+                    let enabled_list = self
+                        .enabled
+                        .iter()
+                        .map(|e| e.name)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if let Some(disabled) = catalog().find(matches_target) {
+                        return CliOutcome::usage_err(format!(
+                            "Tool '{}' is not enabled in the active profile/filter. Enabled tools: {enabled_list}",
+                            disabled.name
+                        ));
+                    }
+                    return CliOutcome::usage_err(format!(
+                        "Unknown tool or subcommand '{raw}'. Enabled tools: {enabled_list}"
+                    ));
+                }
             }
             None => json!({"tools": self.enabled.iter().map(build).collect::<Vec<_>>()}),
         };
@@ -701,5 +714,44 @@ mod tests {
 
         let literal_flag = defaults.schema(&to_args(&["--", "--pretty"]));
         assert_eq!(literal_flag.exit_code, 2);
+    }
+
+    #[test]
+    fn schema_respects_active_profile_and_read_only_filter() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let ro = Registry::select(Profile::All, None, None, true).expect("read-only");
+        for blocked in ["apply_edits", "exec"] {
+            let out = ro.schema(&to_args(&[blocked]));
+            assert_eq!(out.exit_code, 2, "blocked={blocked}");
+            assert!(
+                out.stderr
+                    .contains("is not enabled in the active profile/filter")
+                    && out.stderr.contains("Enabled tools:")
+                    && out.stderr.contains("batch_search")
+                    && out.stderr.contains("log_read"),
+                "blocked={blocked}, stderr={}",
+                out.stderr
+            );
+        }
+        for allowed in ["batch_search", "log_read"] {
+            let out = ro.schema(&to_args(&[allowed]));
+            assert_eq!(out.exit_code, 0, "allowed={allowed}, stderr={}", out.stderr);
+        }
+
+        let code = Registry::select(Profile::Code, None, None, false).expect("code");
+        let exec_err = code.schema(&to_args(&["exec"]));
+        assert_eq!(exec_err.exit_code, 2);
+        assert!(
+            exec_err
+                .stderr
+                .contains("is not enabled in the active profile/filter")
+                && exec_err.stderr.contains("Enabled tools:")
+                && exec_err.stderr.contains("apply_edits"),
+            "stderr={}",
+            exec_err.stderr
+        );
+        let apply_ok = code.schema(&to_args(&["apply_edits"]));
+        assert_eq!(apply_ok.exit_code, 0, "stderr={}", apply_ok.stderr);
     }
 }

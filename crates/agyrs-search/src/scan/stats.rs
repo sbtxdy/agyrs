@@ -1,4 +1,4 @@
-//! Parallel `withStats` file line-count and size annotation for `glob` queries.
+//! Parallel `with_stats` file line-count and size annotation for `glob` queries.
 
 use crate::parse::types::QueryBudget;
 use agyrs_core::encoding::{Utf16BomKind, detect_utf16_bom, is_likely_binary_text_buffer};

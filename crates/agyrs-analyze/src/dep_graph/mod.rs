@@ -434,10 +434,18 @@ pub(super) fn resolve_focus_paths<C>(
             Ok(p) => p,
             Err(err) => return FocusResolveOutcome::Done(ToolOutput::err(err)),
         };
-        let Ok(meta) = std::fs::metadata(&abs) else {
-            return FocusResolveOutcome::Done(ToolOutput::err(format!(
-                "Error: path does not exist: {raw}"
-            )));
+        let meta = match std::fs::metadata(&abs) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return FocusResolveOutcome::Done(ToolOutput::err(format!(
+                    "Error: path does not exist: {raw}"
+                )));
+            }
+            Err(err) => {
+                return FocusResolveOutcome::Done(ToolOutput::err(format!(
+                    "Error: cannot access path '{raw}': {err}"
+                )));
+            }
         };
         let canon = canonicalize_best_effort(&abs);
         if meta.is_file() {
