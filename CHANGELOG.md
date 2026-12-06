@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Moderate MCP Surface Slimming (14 → 12 MCP Tools) & IPC Dispatch Decoupling (`agyrs-mcp`, `agyrs-edits`, `agyrs-app`, `skills/`, `plugin/`, `scripts/`)**: Demoted `diff_impact` and `dep_graph` from MCP `tools/list` to CLI-only (`agyrs diff-impact` / `agyrs dep-graph`, removing 2,586 B of lazy MCP tool schemas while returning explicit CLI migration `isError: true` hints if invoked via MCP `tools/call` or `agyrs schema`); decoupled `CodeTools` local IPC dispatch (`with_ipc_only_tools` / `call_ipc`) from MCP `tools/list` so CLI `diff-impact` and `dep-graph` continue reusing the resident MCP worker's warm `WorkspaceEngine` and analysis caches over `--ipc`; tightened all 4 `skills/*/SKILL.md` frontmatters to reduce Turn-0 static prefix footprint; updated `scripts/sync-plugin.ps1` to strip legacy `diff_impact` / `dep_graph` MCP entries on upgrade; and aligned routing rules, hygiene guards, Turn-0 budgets, and tests.
+
 ## [4.0.0] - 2026-12-06
 
 Major schema unification, fail-closed security hardening, and MCP skill discoverability release.

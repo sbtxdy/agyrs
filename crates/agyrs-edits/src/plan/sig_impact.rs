@@ -2,7 +2,7 @@
 //!
 //! Runs strictly on in-memory before/after text from already-planned writes (zero extra disk I/O
 //! and zero cross-crate dependency on `agyrs-analyze`). Emits a single-line hint only when an
-//! exported symbol's signature changes or disappears, guiding callers to run `diff_impact`.
+//! exported symbol's signature changes or disappears, guiding callers to run `agyrs diff-impact`.
 
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
@@ -211,14 +211,14 @@ pub(crate) fn format_sig_impact_hint(deltas: &[ExportedSigDelta], max_bytes: usi
         String::new()
     };
     let line = format!(
-        "\n[api-impact: {total} exported symbol(s) changed/removed: {}{suffix} — run diff_impact to check callers]",
+        "\n[api-impact: {total} exported symbol(s) changed/removed: {}{suffix} — run agyrs diff-impact to check callers]",
         items.join(", ")
     );
     if line.len() <= max_bytes {
         line
     } else {
         let short = format!(
-            "\n[api-impact: {total} exported symbol(s) changed/removed — run diff_impact to check callers]"
+            "\n[api-impact: {total} exported symbol(s) changed/removed — run agyrs diff-impact to check callers]"
         );
         if short.len() <= max_bytes {
             short

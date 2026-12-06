@@ -3,10 +3,8 @@
 
 use crate::cli::{EXTRA_CLI_SUBCOMMANDS, is_cli_subcommand, root_help_text, subcommand_help_text};
 use crate::parse_tool_filter;
-use crate::tools::{TOOL_SPECS, register_default_tools, register_tools_with_mode};
-use agyrs_analyze::{
-    MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
-    MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH,
+use crate::tools::{
+    IPC_ONLY_CODE_TOOL_SPECS, TOOL_SPECS, register_default_tools, register_tools_with_mode,
 };
 use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_TIMEOUT_MS};
 use agyrs_edits::MAX_EDITS_PER_CALL;
@@ -170,34 +168,6 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
         agyrs_outline::MAX_SYMBOLS_FILTER
     );
 
-    let diff_impact = registered_schema_by_name("diff_impact");
-    assert_eq!(
-        diff_impact["properties"]["paths"]["maxItems"],
-        MAX_DIFF_IMPACT_PATHS
-    );
-    assert_eq!(
-        diff_impact["properties"]["max_callers_per_symbol"]["minimum"],
-        MIN_CALLERS_PER_SYMBOL
-    );
-    assert_eq!(
-        diff_impact["properties"]["max_callers_per_symbol"]["maximum"],
-        MAX_CALLERS_PER_SYMBOL
-    );
-
-    let dep_graph = registered_schema_by_name("dep_graph");
-    assert_eq!(
-        dep_graph["properties"]["paths"]["maxItems"],
-        MAX_DEP_GRAPH_PATHS
-    );
-    assert_eq!(
-        dep_graph["properties"]["depth"]["minimum"],
-        MIN_DEP_GRAPH_DEPTH
-    );
-    assert_eq!(
-        dep_graph["properties"]["depth"]["maximum"],
-        MAX_DEP_GRAPH_DEPTH
-    );
-
     for spec in TOOL_SPECS {
         let def = (spec.build_definition)(DEFAULT_INLINE_MAX_BYTES);
         assert_eq!(def["name"], spec.name);
@@ -346,39 +316,6 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("max_chars", "--max-chars"),
         ],
     );
-
-    let diff_impact = registered_schema_by_name("diff_impact");
-    assert_schema_props_documented_in_help(
-        "diff_impact",
-        "diff-impact",
-        &diff_impact,
-        &[
-            ("cwd", "--cwd"),
-            ("base", "--base"),
-            ("staged", "--staged"),
-            ("paths", "[PATHS...]"),
-            ("with_tests", "--with-tests"),
-            ("with_callers", "--with-callers"),
-            ("max_callers_per_symbol", "--max-callers"),
-            ("max_chars", "--max-chars"),
-        ],
-    );
-
-    let dep_graph = registered_schema_by_name("dep_graph");
-    assert_schema_props_documented_in_help(
-        "dep_graph",
-        "dep-graph",
-        &dep_graph,
-        &[
-            ("cwd", "--cwd"),
-            ("paths", "<PATHS...>"),
-            ("direction", "--direction"),
-            ("depth", "--depth"),
-            ("detect_cycles", "--no-cycles"),
-            ("include_external", "--external"),
-            ("max_chars", "--max-chars"),
-        ],
-    );
 }
 
 #[test]
@@ -398,11 +335,18 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
     std::fs::write(&file_a, "fn a() {}\n").expect("write a.rs");
     std::fs::write(&file_b, "fn b() {}\n").expect("write b.rs");
 
-    let spec_by = |name: &str| {
+    let extractor_by = |name: &str| {
         TOOL_SPECS
             .iter()
             .find(|s| s.name == name)
-            .expect("tool spec")
+            .map(|s| s.extract_absolute_targets)
+            .or_else(|| {
+                IPC_ONLY_CODE_TOOL_SPECS
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.extract_absolute_targets)
+            })
+            .expect("tool or ipc spec")
     };
 
     let cases = [
@@ -430,7 +374,7 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
             None,
             &plugin_dir,
             Some(&plugin_dir),
-            spec_by(name).extract_absolute_targets,
+            extractor_by(name),
         )
         .unwrap_or_else(|e| panic!("expected cwd inference for {name}, got: {e}"));
         assert_eq!(
@@ -446,7 +390,7 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
         None,
         &plugin_dir,
         Some(&plugin_dir),
-        spec_by("dep_graph").extract_absolute_targets,
+        extractor_by("dep_graph"),
     )
     .expect_err("relative dep_graph target must not infer unsafe cwd");
     assert!(err.contains("'cwd' is required"));
@@ -458,7 +402,7 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
         None,
         &plugin_dir,
         Some(&plugin_dir),
-        spec_by("diff_impact").extract_absolute_targets,
+        extractor_by("diff_impact"),
     )
     .expect_err("empty diff_impact args must require cwd");
     assert!(err2.contains("'cwd' is required"));
@@ -475,8 +419,6 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         ("batch_search", 3_600),
         ("apply_edits", 4_400),
         ("quick_outline", 2_400),
-        ("diff_impact", 1_600),
-        ("dep_graph", 1_600),
         ("read_slices", 1_500),
         ("checkpoint", 1_300),
     ];
@@ -507,8 +449,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         "Eager tools total schema bytes bloated to {eager_total}B (ceiling 8000B)"
     );
     assert!(
-        lazy_total <= 8_400,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 8400B)"
+        lazy_total <= 5_200,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 5200B)"
     );
 }
 
@@ -555,13 +497,7 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
     let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         ro_names,
-        vec![
-            "batch_search",
-            "quick_outline",
-            "diff_impact",
-            "dep_graph",
-            "read_slices"
-        ]
+        vec!["batch_search", "quick_outline", "read_slices"]
     );
     assert!(!ro_names.contains(&"apply_edits"));
 
@@ -691,13 +627,6 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
     let apply_help = subcommand_help_text("apply").expect("apply help");
     assert!(apply_help.contains("whole-line"));
 
-    let diff_desc = desc_of("diff_impact");
-    for token in ["a..b", "a...b", "main...WORKTREE"] {
-        assert!(
-            diff_desc.contains(token),
-            "diff_impact description missing '{token}': {diff_desc}"
-        );
-    }
     let diff_help = subcommand_help_text("diff-impact").expect("diff-impact help");
     for token in ["a..b", "a...b", "main...WORKTREE"] {
         assert!(
@@ -1012,8 +941,8 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "`batch_search`",
         "`apply_edits`",
         "`quick_outline`",
-        "`diff_impact`",
-        "`dep_graph`",
+        "agyrs diff-impact",
+        "agyrs dep-graph",
     ] {
         assert!(
             win_code_rule.contains(required),

@@ -51,13 +51,13 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     writeFile(repoA, "svc.ts", "export class Service {\n  constructor(id: string, retries: number) {}\n}\n");
     writeFile(repoA, "src/newmod.rs", "pub fn brand_new_helper(v: i32) -> i32 { v + 1 }\n");
 
-    const di = await client.callTool("diff_impact", { cwd: repoA });
-    assert.equal(di.isError, false, di.text);
-    assert.ok(di.text.includes("src/app.rs"), `missing Rust Config::new caller:\n${di.text}`);
-    assert.ok(di.text.includes("use_store.py"), `missing Python Store.__init__ caller:\n${di.text}`);
-    assert.ok(di.text.includes("use_svc.ts"), `missing TS Service.constructor caller:\n${di.text}`);
-    assert.ok(di.text.includes("[skipped: noise name]"), `missing noise skip marker:\n${di.text}`);
-    assert.ok(di.text.includes("src/newmod.rs") && di.text.includes("brand_new_helper"), `missing untracked symbol:\n${di.text}`);
+    const di = runBin(["diff-impact"], { cwd: repoA });
+    assert.equal(di.status, 0, di.stderr);
+    assert.ok(di.stdout.includes("src/app.rs"), `missing Rust Config::new caller:\n${di.stdout}`);
+    assert.ok(di.stdout.includes("use_store.py"), `missing Python Store.__init__ caller:\n${di.stdout}`);
+    assert.ok(di.stdout.includes("use_svc.ts"), `missing TS Service.constructor caller:\n${di.stdout}`);
+    assert.ok(di.stdout.includes("[skipped: noise name]"), `missing noise skip marker:\n${di.stdout}`);
+    assert.ok(di.stdout.includes("src/newmod.rs") && di.stdout.includes("brand_new_helper"), `missing untracked symbol:\n${di.stdout}`);
 
     // #10: batch_search type="git" diff on dirty repo
     const gitDiff = await client.callTool("batch_search", {
@@ -84,26 +84,22 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
     gitB(["add", "."]);
     gitB(["commit", "-m", "init"]);
 
-    const dg = await client.callTool("dep_graph", {
-      cwd: repoA,
-      paths: [path.join(repoB, "src/paths.rs")],
-      direction: "rdeps",
-      detect_cycles: true,
-    });
-    assert.equal(dg.isError, false, dg.text);
-    assert.ok(dg.text.includes("src/caller.rs"), `missing qualified-path rdep:\n${dg.text}`);
-    assert.ok(!dg.text.includes("cyc_a.rs"), `unrelated cycle leaked into rdeps:\n${dg.text}`);
+    const dg = runBin(
+      ["dep-graph", path.join(repoB, "src/paths.rs"), "--direction", "rdeps", "--cycles"],
+      { cwd: repoA },
+    );
+    assert.equal(dg.status, 0, dg.stderr);
+    assert.ok(dg.stdout.includes("src/caller.rs"), `missing qualified-path rdep:\n${dg.stdout}`);
+    assert.ok(!dg.stdout.includes("cyc_a.rs"), `unrelated cycle leaked into rdeps:\n${dg.stdout}`);
 
-    const dgCyc = await client.callTool("dep_graph", {
-      cwd: repoB,
-      paths: ["src/cyc_a.rs"],
-      direction: "both",
-      detect_cycles: true,
-    });
-    assert.equal(dgCyc.isError, false, dgCyc.text);
-    const focusIdx = dgCyc.text.indexOf("## Focus Nodes");
-    const cyclesIdx = dgCyc.text.indexOf("## Cycles");
-    assert.ok(focusIdx >= 0 && cyclesIdx > focusIdx, `Focus must precede Cycles:\n${dgCyc.text}`);
+    const dgCyc = runBin(
+      ["dep-graph", "src/cyc_a.rs", "--direction", "both", "--cycles"],
+      { cwd: repoB },
+    );
+    assert.equal(dgCyc.status, 0, dgCyc.stderr);
+    const focusIdx = dgCyc.stdout.indexOf("## Focus Nodes");
+    const cyclesIdx = dgCyc.stdout.indexOf("## Cycles");
+    assert.ok(focusIdx >= 0 && cyclesIdx > focusIdx, `Focus must precede Cycles:\n${dgCyc.stdout}`);
 
     // #3 + NF3 + #8 + #9 + #13: quick_outline
     const outDir = path.join(dir, "outline-case");
@@ -396,17 +392,16 @@ export async function s10Audit20261201(client, { makeTmpDir, writeFile, runBin }
       "frontend/src/util.ts",
       "export function load<T extends { id: string }>(item: T, strict: boolean): string { return strict ? item.id : ''; }\n",
     );
-    const diGen = await client.callTool("diff_impact", { cwd: mono });
-    assert.equal(diGen.isError, false, diGen.text);
-    assert.ok(diGen.text.includes("SIG CHANGED") && diGen.text.includes("frontend/src/main.ts"), diGen.text);
+    const diGen = runBin(["diff-impact"], { cwd: mono });
+    assert.equal(diGen.status, 0, diGen.stderr);
+    assert.ok(diGen.stdout.includes("SIG CHANGED") && diGen.stdout.includes("frontend/src/main.ts"), diGen.stdout);
 
-    const dgSub = await client.callTool("dep_graph", {
-      cwd: path.join(mono, "frontend"),
-      paths: ["src/main.ts"],
-      direction: "deps",
-    });
-    assert.equal(dgSub.isError, false, dgSub.text);
-    assert.ok(dgSub.text.includes("src/util.ts") && !dgSub.text.includes("External: @/util"), dgSub.text);
+    const dgSub = runBin(
+      ["dep-graph", "src/main.ts", "--direction", "deps"],
+      { cwd: path.join(mono, "frontend") },
+    );
+    assert.equal(dgSub.status, 0, dgSub.stderr);
+    assert.ok(dgSub.stdout.includes("src/util.ts") && !dgSub.stdout.includes("External: @/util"), dgSub.stdout);
 
     return { ok: true };
   } finally {

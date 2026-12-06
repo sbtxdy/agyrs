@@ -329,6 +329,12 @@ impl Registry {
                         .map(|e| e.name)
                         .collect::<Vec<_>>()
                         .join(", ");
+                    if matches!(normalized.as_str(), "diff_impact" | "dep_graph") {
+                        let cli = normalized.replace('_', "-");
+                        return CliOutcome::usage_err(format!(
+                            "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help'. Enabled tools: {enabled_list}"
+                        ));
+                    }
                     if let Some(disabled) = catalog().find(matches_target) {
                         return CliOutcome::usage_err(format!(
                             "Tool '{}' is not enabled in the active profile/filter. Enabled tools: {enabled_list}",
@@ -385,7 +391,7 @@ mod tests {
     #[test]
     fn unified_catalog_preserves_full_schemas_and_filters_aliases() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        assert_eq!(defaults.enabled.len(), 14);
+        assert_eq!(defaults.enabled.len(), 12);
         assert_eq!(defaults.eager.len(), 3);
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
@@ -404,7 +410,7 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            14
+            12
         );
         let subset = Registry::select(
             Profile::All,
@@ -486,7 +492,7 @@ mod tests {
     #[test]
     fn unified_default_schema_byte_budgets_stay_bounded() {
         const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 11_500;
-        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 28_000;
+        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 25_500;
 
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
         let definitions = defaults.definitions();
@@ -505,7 +511,7 @@ mod tests {
         );
         assert!(
             all_bytes <= MAX_UNIFIED_ALL_SCHEMA_BYTES,
-            "unified default 14-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
+            "unified default 12-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
         );
     }
 
@@ -585,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn all_14_mcp_tools_share_strict_snake_case_title_and_closed_objects() {
+    fn all_12_mcp_tools_share_strict_snake_case_title_and_closed_objects() {
         fn check_node(tool: &str, path: &str, node: &Value) {
             match node {
                 Value::Object(map) => {
@@ -625,7 +631,7 @@ mod tests {
 
         let all = Registry::select(Profile::All, None, None, false).expect("all profile");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 12);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(

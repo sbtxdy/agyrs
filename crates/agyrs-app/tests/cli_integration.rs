@@ -469,9 +469,9 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
         agyrs_mcp::tools::TOOL_SPECS.len() + agyrs_shell::shared::tools::TOOL_NAMES.len()
     );
 
-    // Explicit `mcp --tools quick_outline,diff_impact` registers only those 2 tools.
+    // Explicit `mcp --tools quick_outline,read_slices` registers only those 2 tools.
     let mcp_out = run_bin(
-        &["mcp", "--tools", "quick_outline,diff_impact"],
+        &["mcp", "--tools", "quick_outline,read_slices"],
         None,
         Some(wire.as_bytes()),
     );
@@ -488,7 +488,7 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
     let tools = mcp_lines[1]["result"]["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["name"], "quick_outline");
-    assert_eq!(tools[1]["name"], "diff_impact");
+    assert_eq!(tools[1]["name"], "read_slices");
 }
 
 #[test]
@@ -1300,7 +1300,7 @@ fn schema_subcommand_end_to_end() {
     );
     let parsed_all: Value = serde_json::from_str(trimmed_all).expect("valid schema json");
     let tools = parsed_all["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 12);
     assert_eq!(tools[0]["name"], "batch_search");
     assert_eq!(tools[0]["cli_subcommand"], "search");
 
@@ -1342,8 +1342,6 @@ fn schema_subcommand_end_to_end() {
         "batch_search",
         "apply_edits",
         "quick_outline",
-        "diff_impact",
-        "dep_graph",
         "read_slices",
         "checkpoint",
         "exec",
@@ -1352,6 +1350,19 @@ fn schema_subcommand_end_to_end() {
         assert!(
             unk_err.contains(token),
             "unknown tool error missing valid name '{token}': {unk_err}"
+        );
+    }
+
+    for (demoted, expected_cli) in [
+        ("diff_impact", "agyrs diff-impact --help"),
+        ("dep-graph", "agyrs dep-graph --help"),
+    ] {
+        let moved = run_bin(&["schema", demoted], None, None);
+        assert_eq!(moved.status.code(), Some(2), "{demoted}");
+        let err = stderr_str(&moved);
+        assert!(
+            err.contains("moved to CLI") && err.contains(expected_cli),
+            "{demoted}: {err}"
         );
     }
 
@@ -2698,6 +2709,10 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
         "\n",
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"file_locks","arguments":{}}}"#,
         "\n",
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"diff_impact","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"dep_graph","arguments":{"paths":["."]}}}"#,
+        "\n",
     );
     let out = run_bin(
         &[
@@ -2721,6 +2736,8 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
         (5, "agyrs wsl-doctor --json"),
         (6, "agyrs port-listeners <PORT> --json"),
         (7, "agyrs file-locks <PATH> --json"),
+        (8, "agyrs diff-impact"),
+        (9, "agyrs dep-graph"),
     ] {
         let reply = replies
             .iter()
@@ -2739,4 +2756,23 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
             "id={id} expected {expected_hint:?} in {text:?}"
         );
     }
+
+    std::fs::write(ws.path().join("lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+    for args in [
+        ["diff_impact", "--help"].as_slice(),
+        &["dep_graph", "--help"],
+        &["--read-only", "diff-impact", "--help"],
+        &["--read-only", "dep-graph", "--help"],
+        &["--read-only", "dep-graph", "lib.rs"],
+    ] {
+        let out = run_bin(args, Some(ws.path()), None);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr_str(&out));
+    }
+    let shell_reject = run_bin(
+        &["--profile", "shell", "diff-impact"],
+        Some(ws.path()),
+        None,
+    );
+    assert_eq!(shell_reject.status.code(), Some(2));
+    assert!(stderr_str(&shell_reject).contains("belongs to the code engine"));
 }

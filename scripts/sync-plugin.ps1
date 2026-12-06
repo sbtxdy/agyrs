@@ -29,8 +29,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $DefaultCodeTools = @(
-    "batch_search", "apply_edits", "quick_outline",
-    "diff_impact", "dep_graph", "read_slices", "checkpoint"
+    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint"
 )
 $DefaultCodeEagerTools = @("batch_search", "apply_edits")
 $DefaultShellEagerTools = @("exec")
@@ -481,7 +480,7 @@ function Get-ConfigField {
     }
 }
 
-$CliOnlyDiagnostics = @("doctor", "wsl_doctor", "port_listeners", "file_locks")
+$CliOnlyTools = @("doctor", "wsl_doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph")
 $ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "exec", "exec_batch", "job_start", "job_kill")
 
 function Read-ToolSelection {
@@ -523,8 +522,8 @@ function Read-ToolSelection {
             $remaining += $argv[$i]
         }
     }
-    $enabled = @($enabled | Where-Object { $_ -notin $CliOnlyDiagnostics })
-    $eager = @($eager | Where-Object { $_ -notin $CliOnlyDiagnostics })
+    $enabled = @($enabled | Where-Object { $_ -notin $CliOnlyTools })
+    $eager = @($eager | Where-Object { $_ -notin $CliOnlyTools })
     if ($profile -eq "code") {
         $enabled = @($enabled | Where-Object { $_ -notin $ValidShellTools })
     } elseif ($profile -eq "shell") {
@@ -609,10 +608,10 @@ function Render-McpConfigJson {
                 $csv = $argv[$i]
             }
             $names = [string[]](Split-UniqueCsv $csv)
-            $kept = @($names | Where-Object { $_ -notin $CliOnlyDiagnostics })
+            $kept = @($names | Where-Object { $_ -notin $CliOnlyTools })
             if ($kept.Count -eq $names.Count) { continue }
             if (-not $kept.Count -and $flag -eq "--tools") {
-                throw "The configured MCP tools are now CLI-only diagnostics. Select an MCP tool in mcp_config.json before syncing."
+                throw "The configured MCP tools are now CLI-only. Select an MCP tool in mcp_config.json before syncing."
             }
             $value = if ($kept.Count) { $kept -join "," } else { "none" }
             $argv[$i] = if ($inline) { "$flag=$value" } else { $value }
@@ -636,7 +635,7 @@ function Render-McpConfigJson {
             $updatedSelection = $true
         }
         $settings = Get-ConfigField $unified tools
-        foreach ($name in $CliOnlyDiagnostics) {
+        foreach ($name in $CliOnlyTools) {
             if ($null -ne (Get-ConfigField $settings $name)) {
                 $settings.PSObject.Properties.Remove($name)
                 $updatedSelection = $true

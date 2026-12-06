@@ -1,6 +1,6 @@
 # agyrs Tool Routing Rules (Windows Code-Only Profile)
 
-Use the single `agyrs` MCP service (`mcpServers.agyrs`, prefix `agyrs_agyrs`) with 7 code tools (eager: `batch_search`, `apply_edits`; lazy: `read_slices`, `checkpoint`, `quick_outline`, `diff_impact`, `dep_graph`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and the host shell for builds, tests, and git writes.
+Use the single `agyrs` MCP service (`mcpServers.agyrs`, prefix `agyrs_agyrs`) with 5 code tools (eager: `batch_search`, `apply_edits`; lazy: `read_slices`, `checkpoint`, `quick_outline`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and the host shell for builds, tests, and git writes.
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
@@ -9,7 +9,7 @@ Use the single `agyrs` MCP service (`mcpServers.agyrs`, prefix `agyrs_agyrs`) wi
 | Run `>=2` text/regex/glob/read-only `git` queries | `batch_search` | Pack into 1 call; start wide scans with `summary`/`count` |
 | Edit/create 1 file (no rename/CAS/syntax gate) | Built-in `edit_file` / `write_file` | Fast path (supports `Edits[]`) |
 | Edit `>=2` files, rename/delete, or CAS/syntax gate | `apply_edits` | Atomic CAS + rollback (`best_effort: false`); prefer `syntax_check: "strict"`; omit `verify`/`verify_cwd` |
-| Git diff impact or module deps/cycles | Lazy `diff_impact` / `dep_graph` | `dep_graph` before refactors; `diff_impact` before review/handoff |
+| Git diff impact or module deps/cycles | CLI `agyrs diff-impact` / `agyrs dep-graph` | `dep-graph` before refactors; `diff-impact` before review/handoff (reuses resident `--ipc` caches) |
 | Builds, tests, git writes | Host shell | `-SkipShell` disables MCP shell tools and inline `apply_edits` `verify`/`verify_cwd`; standalone `agyrs verify` still works in the host shell |
 
 ## Core Guardrails

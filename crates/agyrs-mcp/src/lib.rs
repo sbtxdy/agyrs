@@ -553,8 +553,6 @@ mod contract_snapshot_tests {
                 "batch_search",
                 "apply_edits",
                 "quick_outline",
-                "diff_impact",
-                "dep_graph",
                 "read_slices",
                 "checkpoint"
             ]
@@ -563,8 +561,8 @@ mod contract_snapshot_tests {
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["queries"]));
         assert_eq!(tools[1]["inputSchema"]["required"], json!(["edits"]));
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["paths"]));
-        assert!(tools[3]["inputSchema"].get("required").is_none());
-        assert_eq!(tools[4]["inputSchema"]["required"], json!(["paths"]));
+        assert_eq!(tools[3]["inputSchema"]["required"], json!(["slices"]));
+        assert_eq!(tools[4]["inputSchema"]["required"], json!(["action"]));
     }
 
     #[tokio::test]

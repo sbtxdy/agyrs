@@ -23,9 +23,9 @@ const ROOT = path.resolve(__dirname, "..");
 const LIMITS = {
   singleRuleFileBytes: 24_000,
   pluginRuleTemplateBytes: 5_000,
-  skillFrontmattersTotalBytes: 3_500,
+  skillFrontmattersTotalBytes: 1_500,
   eagerToolsSchemaBytes: 11_500,
-  allToolsSchemaBytes: 28_000,
+  allToolsSchemaBytes: 25_500,
   snapshotPayloadBytes: 4_000,
   turn0TotalBytes: 22_000,
 };

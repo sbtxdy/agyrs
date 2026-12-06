@@ -28,8 +28,15 @@ pub use options::{CliOutcome, split_flag};
 
 use crate::tools::TOOL_SPECS;
 
-pub const EXTRA_CLI_SUBCOMMANDS: &[&str] =
-    &["snapshot", "verify", "schema", "help", "affected-tests"];
+pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &[
+    "snapshot",
+    "verify",
+    "schema",
+    "help",
+    "affected-tests",
+    "diff-impact",
+    "dep-graph",
+];
 
 pub fn is_cli_subcommand(arg: &str) -> bool {
     EXTRA_CLI_SUBCOMMANDS.contains(&arg) || TOOL_SPECS.iter().any(|spec| spec.cli_subcommand == arg)

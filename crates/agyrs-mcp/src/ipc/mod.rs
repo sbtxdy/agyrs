@@ -1431,4 +1431,81 @@ mod tests {
         assert!(ipc_disabled_from_result(Ok(Some(true))));
         assert!(ipc_disabled_from_result(Err("bad".into())));
     }
+
+    #[tokio::test]
+    async fn ipc_forwards_demoted_cli_only_code_tools_absent_from_mcp_tools_list() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
+        use crate::protocol::CodeTools;
+        use crate::tools::{register_ipc_only_tools, register_tools_with_mode};
+        use serde_json::{Map, json};
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use tokio::sync::watch;
+
+        let base = short_ipc_test_base("demoted-ipc");
+        let ipc_dir = base.join("rt");
+        let ws = base.join("ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        fs::create_dir_all(ws.join("src")).expect("mkdir ws/src");
+        fs::write(
+            ws.join("src/a.ts"),
+            "import { b } from './b';\nexport const a = b + 1;\n",
+        )
+        .expect("write a.ts");
+        fs::write(ws.join("src/b.ts"), "export const b = 1;\n").expect("write b.ts");
+        let _ = fs::write(ws.join("src/c.ts"), "export const c = 2;\n");
+
+        let only_search = HashSet::from(["batch_search".to_string()]);
+        let tools = Arc::new(
+            CodeTools::new(
+                register_tools_with_mode(Some(&only_search), false, None),
+                true,
+            )
+            .with_ipc_only_tools(register_ipc_only_tools(None)),
+        );
+        assert!(!tools.has_tool("dep_graph"));
+        assert!(!tools.has_tool("diff_impact"));
+        assert!(tools.has_ipc_tool("dep_graph"));
+        assert!(tools.has_ipc_tool("diff_impact"));
+
+        let (_tx, roots_rx) = watch::channel(vec![ws.clone()]);
+        let handle = start_ipc_server_for_tools(
+            Arc::clone(&tools),
+            roots_rx,
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![ws.clone()]),
+                plugin_root: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let dg_args: Map<String, Value> = json!({ "paths": ["src/a.ts"], "direction": "deps" })
+            .as_object()
+            .expect("obj")
+            .clone();
+        let dg_out = try_forward_tool_in_dir("dep_graph", &dg_args, &ws, 9_800, 30, Some(&ipc_dir))
+            .await
+            .expect("dep_graph must hit IPC instead of falling back");
+        assert!(!dg_out.is_error, "{}", dg_out.text);
+        assert!(dg_out.text.contains("src/b.ts"), "{}", dg_out.text);
+
+        let di_args: Map<String, Value> = json!({ "base": "HEAD", "with_callers": false })
+            .as_object()
+            .expect("obj")
+            .clone();
+        let di_out =
+            try_forward_tool_in_dir("diff_impact", &di_args, &ws, 9_800, 30, Some(&ipc_dir))
+                .await
+                .expect("diff_impact must hit IPC instead of falling back");
+        assert!(
+            di_out.is_error || !di_out.text.is_empty(),
+            "IPC executed diff_impact in-process without falling back"
+        );
+
+        handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

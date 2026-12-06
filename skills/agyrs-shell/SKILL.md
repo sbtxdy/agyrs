@@ -1,6 +1,6 @@
 ---
 name: agyrs-shell
-description: Native Rust Windows shell server (Git Bash, PowerShell 7, Python and WSL 2) with foreground handoff, bounded paging, background jobs and native Windows diagnostics.
+description: Windows shell MCP server (bash/pwsh/python/wsl) with foreground handoff, log_read paging, job_* management, and CLI host diagnostics.
 ---
 
 # agyrs-shell

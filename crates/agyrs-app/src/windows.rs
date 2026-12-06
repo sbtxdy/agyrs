@@ -179,6 +179,11 @@ pub fn run(args: Vec<String>) -> ! {
             "Command execution is disabled on this tool surface. [effects: none]",
         ));
     }
+    match sub.as_str() {
+        "diff_impact" => sub = "diff-impact".to_owned(),
+        "dep_graph" => sub = "dep-graph".to_owned(),
+        _ => {}
+    }
     if !is_cli_subcommand(&sub) {
         usage(format!("Unknown subcommand '{sub}'. Run agyrs --help."));
     }

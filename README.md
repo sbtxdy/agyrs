@@ -99,7 +99,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | Benchmark Scenario | Native Tools | `agy-fast v0.3.4` (Node) | `agyrs v2.0.0` (Rust) |
 | :--- | :--- | :--- | :--- |
 | **MCP Cold Start + Handshake** | No daemon (`pwsh` ~276 ms/call) | `42.0 ms` | **`9.7 ms`** (**4.3×** faster) |
-| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current: 3 eager + 11 lazy = 14 tools) |
+| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current: 3 eager + 9 lazy = 12 tools, `diff-impact` & `dep-graph` via CLI + warm IPC) |
 | **Single Text Search** (`crates/`) | `pwsh+rg` `275.8 ms` / `34.5 KB` | Cold `82.9 ms` / Warm `50.5 ms` / `3.2 KB` | Cold `29.1 ms` / Warm **`1.6 ms`** (AST filter **`2.7 ms`**) |
 | **4-Way Batch Search** (text+regex+glob+git) | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB` (no AST) | **`42.8 ms`** / `~4.6–6.6 KB` (with AST filter) |
 | **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
@@ -125,7 +125,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 </p>
 
 - **Persistent RAM Workspace Engine**: OS file watcher (`notify`) + sharded trigram index + LRU content & AST caches with synchronous write-through invalidation on edits and rollbacks.
-- **Zero-LSP Code Intelligence**: Bundled Tree-sitter grammars + lightweight scanners for 32-language symbol outlines, API signature skeletons, comment/string AST filtering, `diff_impact` caller blast radius, and `dep_graph` Tarjan cycle detection.
+- **Zero-LSP Code Intelligence**: Bundled Tree-sitter grammars + lightweight scanners for 32-language symbol outlines, API signature skeletons, comment/string AST filtering, `agyrs diff-impact` caller blast radius, and `agyrs dep-graph` Tarjan cycle detection.
 - **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit net-new Tree-sitter syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write & `verify_cwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root workspace siblings, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), configurable session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`), and inline `verify` with optional rollback.
 - **Native Windows Process & Handle Isolation**: Clean cold-spawn execution across 4 runtimes (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, fail-closed boolean env gates, 4 profile-scoped MCP Skill Prompts & Resources (`skill://agyrs-*/SKILL.md`), and sub-millisecond Win32 port/file-lock diagnostics.
 
@@ -143,8 +143,8 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | `agyrs affected-tests` | Suggest tests for paths or a Git diff | Also available via `diff-impact --with-tests`; names the evidence for each suggestion |
 | `quick_outline` / `agyrs outline` | Symbol outlines and API skeletons | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures` |
 | `apply_edits` / `agyrs apply` | Atomic multi-file edits, renames, creates & deletes | Flat single-hunk shorthand or `hunks[]`, whole-line `end_target` & `insert`, regex `$1`/`\1`, `syntax_check`, `strict_rev`, `verify` (`verify_timeout_ms`) + `rollback_on_verify_fail`, post-edit `[api-impact]` hint |
-| `diff_impact` / `agyrs diff-impact` | AST Git diff summary & caller blast radius | Pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
-| `dep_graph` / `agyrs dep-graph` | Static module dependency graph & cycle detection | Incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
+| `agyrs diff-impact` | AST Git diff summary & caller blast radius | CLI-only (reuses warm `--ipc` caches), pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
+| `agyrs dep-graph` | Static module dependency graph & cycle detection | CLI-only (reuses warm `--ipc` caches), incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
 | `agyrs verify` | Noise-compacted build/test runner | Controlled `CI=1 NO_COLOR=1` capture, verbatim short passes, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts |
 | `session-start` / `agyrs snapshot` | Fast workspace briefing (`SessionStart` hook) | `gix-odb` recent commits + concurrent `git status` (`Modified`/`Untracked`) + manifests & top-level tree + rule-cap warning |
 
@@ -188,9 +188,9 @@ Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhea
 </details>
 
 <details>
-<summary><b>Do 14 MCP tools bloat the model's context window?</b></summary>
+<summary><b>Do 12 MCP tools bloat the model's context window?</b></summary>
 
-The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the other 11 tools on demand. The Turn-0 check caps eager schemas at 11,500 bytes and the initial prefix at 22,000 bytes. Code-tool inline output defaults to 9,800 bytes and shell compact previews default to 9,216 bytes (safely below Antigravity's ~10 KB inline truncation cutoff).
+The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the other 9 tools on demand, while `diff-impact` and `dep-graph` run via CLI with automatic warm `--ipc` cache reuse. The Turn-0 check caps eager schemas at 11,500 bytes and the initial prefix at 22,000 bytes. Code-tool inline output defaults to 9,800 bytes and shell compact previews default to 9,216 bytes (safely below Antigravity's ~10 KB inline truncation cutoff).
 
 </details>
 

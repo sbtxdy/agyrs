@@ -8,8 +8,8 @@
  *   S2: `batch_search` 20-query parallel mix + AST def/ref & comment/string noise filtering
  *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + symbol source reads
  *   S4: `apply_edits` 50-file 250-hunk atomic CAS + UTF-16LE/CRLF + `syntaxCheck: strict` + `verify` + `rollbackOnVerifyFail`
- *   S5: `diff_impact` AST `[SIG CHANGED]` + cross-file caller blast radius (noise-free)
- *   S6: `dep_graph` static deps/rdeps + cycle detection + non-code/lockfile exclusion
+ *   S5: `agyrs diff-impact` AST `[SIG CHANGED]` + cross-file caller blast radius (noise-free)
+ *   S6: `agyrs dep-graph` static deps/rdeps + cycle detection + non-code/lockfile exclusion
  *   S7: `session-start` hook latency, UTF-8 byte ceiling, and fail-open safety
  *   S8: Dual-shell CLI subcommand & exit-code contracts
  *   S9: End-to-end regressions & features (B1-B11, U1-U6, F1-F5)
@@ -22,6 +22,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -197,8 +198,6 @@ async function s1McpFramingAndConcurrency() {
       "batch_search",
       "apply_edits",
       "quick_outline",
-      "diff_impact",
-      "dep_graph",
       "read_slices",
       "checkpoint",
       "exec",
@@ -209,6 +208,18 @@ async function s1McpFramingAndConcurrency() {
       "job_list",
       "job_kill",
     ]);
+
+    for (const [demoted, expectedCli] of [
+      ["diff_impact", "agyrs diff-impact"],
+      ["dep_graph", "agyrs dep-graph"],
+    ]) {
+      const res = await client.callTool(demoted, { cwd: RUST_ROOT });
+      assert.equal(res.isError, true, `${demoted} should return isError=true on MCP`);
+      assert.ok(
+        res.text.includes("moved to CLI") && res.text.includes(expectedCli),
+        `${demoted}: ${res.text}`,
+      );
+    }
 
     const t0 = performance.now();
     const pings = await Promise.all(
@@ -479,13 +490,13 @@ async function s5DiffImpactAstAndCallers(client) {
     );
 
     const t0 = performance.now();
-    const res = await client.callTool("diff_impact", { cwd: dir, with_callers: true });
+    const res = runBin(["diff-impact", "--with-callers"], { cwd: dir });
     const diffImpactMs = +(performance.now() - t0).toFixed(1);
-    assert.equal(res.isError, false, res.text);
-    assert.ok(res.text.includes("[SIG CHANGED]"), res.text);
-    assert.ok(res.text.includes("src/app.ts:4"), res.text);
-    assert.ok(!res.text.includes("src/app.ts:2"), res.text);
-    assert.ok(!res.text.includes("src/app.ts:3"), res.text);
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes("[SIG CHANGED]"), res.stdout);
+    assert.ok(res.stdout.includes("src/app.ts:4"), res.stdout);
+    assert.ok(!res.stdout.includes("src/app.ts:2"), res.stdout);
+    assert.ok(!res.stdout.includes("src/app.ts:3"), res.stdout);
 
     return { ok: true, diffImpactMs };
   } finally {
@@ -503,17 +514,12 @@ async function s6DepGraphCyclesAndNonCodeExclusion(client) {
     writeFile(dir, "config.json", '{"x":1}\n');
 
     const t0 = performance.now();
-    const res = await client.callTool("dep_graph", {
-      cwd: dir,
-      paths: ["."],
-      direction: "both",
-      detect_cycles: true,
-    });
+    const res = runBin(["dep-graph", ".", "--direction", "both", "--cycles"], { cwd: dir });
     const depGraphMs = +(performance.now() - t0).toFixed(1);
-    assert.equal(res.isError, false, res.text);
-    assert.ok(res.text.includes("Scanned: 2 files | Focus: 2 files"), res.text);
-    assert.ok(res.text.includes("src/a.ts -> src/b.ts -> src/a.ts"), res.text);
-    assert.ok(!res.text.includes("Cargo.lock") && !res.text.includes("README.md") && !res.text.includes("config.json"));
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes("Scanned: 2 files | Focus: 2 files"), res.stdout);
+    assert.ok(res.stdout.includes("src/a.ts -> src/b.ts -> src/a.ts"), res.stdout);
+    assert.ok(!res.stdout.includes("Cargo.lock") && !res.stdout.includes("README.md") && !res.stdout.includes("config.json"));
 
     return { ok: true, depGraphMs };
   } finally {
@@ -730,10 +736,10 @@ async function s9RegressionsAndNewFeatures(client) {
     git(["commit", "-m", "upstream"]);
     git(["checkout", "feat"]);
     writeFile(gitDir, "src/lib.rs", "pub fn borrow<'a>(s: &'a str) -> &'a str {\n    let _x = 1;\n    s\n}\n");
-    const diRes = await client.callTool("diff_impact", { cwd: gitDir, base: "main...WORKTREE" });
-    assert.equal(diRes.isError, false, diRes.text);
-    assert.ok(diRes.text.includes("src/lib.rs") && diRes.text.includes("src/branch_only.rs") && !diRes.text.includes("upstream.rs"), diRes.text);
-    assert.ok(!diRes.text.includes("[SIG CHANGED]"), diRes.text);
+    const diRes = runBin(["diff-impact", "--base", "main...WORKTREE"], { cwd: gitDir });
+    assert.equal(diRes.status, 0, diRes.stderr);
+    assert.ok(diRes.stdout.includes("src/lib.rs") && diRes.stdout.includes("src/branch_only.rs") && !diRes.stdout.includes("upstream.rs"), diRes.stdout);
+    assert.ok(!diRes.stdout.includes("[SIG CHANGED]"), diRes.stdout);
 
     // B10 + U1 + F5: dep_graph JS/TS workspace + Rust parent-child cycle filter
     const monoDir = path.join(dir, "mono");
@@ -741,13 +747,9 @@ async function s9RegressionsAndNewFeatures(client) {
     writeFile(monoDir, "packages/shared/package.json", '{"name":"@acme/shared","main":"dist/index.js"}\n');
     writeFile(monoDir, "packages/shared/src/index.ts", "export const v = 1;\n");
     writeFile(monoDir, "packages/app/src/main.ts", "import { v } from '@acme/shared';\nexport const x = v;\n");
-    const dgRes = await client.callTool("dep_graph", {
-      cwd: monoDir,
-      paths: ["packages/app/src/main.ts"],
-      direction: "deps",
-    });
-    assert.equal(dgRes.isError, false, dgRes.text);
-    assert.ok(dgRes.text.includes("packages/shared/src/index.ts"), dgRes.text);
+    const dgRes = runBin(["dep-graph", "packages/app/src/main.ts", "--direction", "deps"], { cwd: monoDir });
+    assert.equal(dgRes.status, 0, dgRes.stderr);
+    assert.ok(dgRes.stdout.includes("packages/shared/src/index.ts"), dgRes.stdout);
 
     // B11: CLI metacharacter quoting + search -t git flag passthrough
     const vMeta = runBin(["verify", "node", "-e", "console.log(1+2)"], { cwd: dir });
@@ -776,7 +778,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     const schemaAll = runBin(["schema"], { cwd: wsDir });
     assert.equal(schemaAll.status, 0, schemaAll.stderr);
     const parsedAll = JSON.parse(schemaAll.stdout);
-    const expectedSubcmds = ["search", "apply", "outline", "diff-impact", "dep-graph", "read", "checkpoint"];
+    const expectedSubcmds = ["search", "apply", "outline", "read", "checkpoint"];
     assert.deepEqual(
       parsedAll.tools.slice(0, expectedSubcmds.length).map((t) => t.cli_subcommand),
       expectedSubcmds,
@@ -894,6 +896,40 @@ async function s12SchemaResourcesAndIpcBridge(client) {
       env: { AGYRS_IPC_DIR: ipcDir },
     });
     assert.equal(noIpcRes.status, 0, noIpcRes.stderr);
+
+    // Verify demoted CLI-only analyze tools still execute in-process via warm IPC (never fallback).
+    const callIpcPipe = (tool, args) => new Promise((resolve, reject) => {
+      const sock = net.connect(discRecord.endpoint, () => {
+        sock.write(JSON.stringify({ v: 1, token: discRecord.token, tool, arguments: args, cwd: wsDir }) + "\n");
+      });
+      let raw = "";
+      sock.setEncoding("utf8");
+      sock.on("data", (chunk) => {
+        raw += chunk;
+        const nl = raw.indexOf("\n");
+        if (nl !== -1) {
+          sock.end();
+          resolve(JSON.parse(raw.slice(0, nl)));
+        }
+      });
+      sock.on("error", reject);
+    });
+    const dgIpc = await callIpcPipe("dep_graph", { paths: ["src/app.rs"], direction: "deps" });
+    assert.equal(dgIpc.ok, true, JSON.stringify(dgIpc));
+    assert.notEqual(dgIpc.fallback, true, JSON.stringify(dgIpc));
+    assert.equal(dgIpc.is_error, false, dgIpc.text);
+    assert.ok(dgIpc.text.includes("src/app.rs"), dgIpc.text);
+
+    const diIpc = await callIpcPipe("diff_impact", { with_callers: false });
+    assert.equal(diIpc.ok, true, JSON.stringify(diIpc));
+    assert.notEqual(diIpc.fallback, true, JSON.stringify(diIpc));
+
+    const dgCliViaIpc = runBin(["dep-graph", "src/app.rs"], {
+      cwd: wsDir,
+      env: { AGYRS_IPC_DIR: ipcDir },
+    });
+    assert.equal(dgCliViaIpc.status, 0, dgCliViaIpc.stderr);
+    assert.ok(dgCliViaIpc.stdout.includes("src/app.rs"), dgCliViaIpc.stdout);
 
     host.stdin.end();
     await new Promise((resolve) => host.once("close", resolve));

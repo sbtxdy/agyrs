@@ -1,6 +1,6 @@
 ---
 name: agyrs-atomic-refactor
-description: Safe multi-file atomic refactoring and noise-compacted TDD verification loop using `agyrs` (MCP or CLI). Use when applying coordinated edits, renames, or deletions across 2–100 files, or running tight red-green refactor cycles with CAS protection and rollback.
+description: Atomic multi-file edits and compact TDD verification via agyrs (apply_edits / agyrs apply + verify). Use for coordinated 2-100 file changes, CAS, or rollback.
 ---
 
 # Atomic Multi-File Refactor & Compact Verify Loop (`agyrs`)
@@ -27,7 +27,7 @@ Workflow for coordinated multi-file changes, symbol refactors, and TDD red-green
 
 ### 4. Compact Red-Green Loop & Caller Self-Check
 - Run the narrowest failing test (`agyrs verify --timeout 120 cargo test -p <crate> <test_name>`), fix exact `file:line`, and repeat until green.
-- Watch for automatic post-edit `[api-impact: ...]` hints on exported signature changes/removals (silent on body-only edits). Before handoff on multi-file refactors, run `diff_impact` (`base: "main...WORKTREE"` on feature branches) to verify zero orphaned callers, then run **one** full regression pass.
+- Watch for automatic post-edit `[api-impact: ...]` hints on exported signature changes/removals (silent on body-only edits). Before handoff on multi-file refactors, run CLI `agyrs diff-impact --base main...WORKTREE` (reuses resident `--ipc` caches) to verify zero orphaned callers, then run **one** full regression pass.
 
 ## Failure Recovery & Red Flags
 

@@ -65,7 +65,7 @@
   <g transform="translate(36, 210)">
     <rect x="0" y="0" width="1048" height="62" rx="14" fill="#111824" stroke="url(#hubGrad)" stroke-width="2"/>
     <text x="24" y="27" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="16.5" font-weight="800" fill="#F8FAFC">agyrs Unified Rust Binary (9.7 ms MCP Cold Start · Dual MCP + CLI)</text>
-    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#FDE047">3 Eager + 11 Lazy · 9.8 KB Default Inline Cap · --hot-reload Supervisor</text>
+    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#FDE047">3 Eager + 9 Lazy · 9.8 KB Default Inline Cap · --hot-reload Supervisor</text>
   </g>
 
   <!-- Dual Connectors Hub -> Code Engine & Shell Engine -->
@@ -106,7 +106,7 @@
     <g transform="translate(22, 234)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(249,115,22,0.18)" stroke="rgba(250,204,21,0.5)" stroke-width="1"/>
-      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#FDE047">diff_impact / dep_graph</text>
+      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#FDE047">diff-impact / dep-graph</text>
       <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#F8FAFC">Caller blast radius · 2.7 ms cycle detection</text>
     </g>
   </g>

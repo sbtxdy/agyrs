@@ -1,11 +1,11 @@
 ---
 name: agyrs-cli
-description: Use the standalone `agyrs` CLI (`snapshot`, `search`, `outline`, `read`, `apply`, `checkpoint`, `verify`, `diff-impact`, `dep-graph`, `affected-tests`) without MCP tools, in subagents, shell sandboxes, or shell pipelines for search, AST outlines/slices, atomic CAS edits with checkpoints, diff impact, dependency graphs, and compact verification.
+description: Standalone agyrs CLI playbook (snapshot, search, outline, read, apply, checkpoint, diff-impact, dep-graph, affected-tests, verify) for subagents and shell/CI fallback.
 ---
 
 # `agyrs` CLI Playbook (No-MCP / Shell Fallback)
 
-Use when **`agyrs` MCP tools are unavailable** (standalone CLI agents, subagents without MCP, sandboxes, CI, shell pipes). When MCP tools are loaded, prefer MCP directly for lower Windows latency and schema checks.
+Use directly for CLI-only analysis/diagnostics (`diff-impact`, `dep-graph`, `affected-tests`, `verify`, `snapshot`, `doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) or when **`agyrs` MCP tools are unavailable** (subagents, sandboxes, CI, shell pipes). When MCP tools are loaded, `diff-impact` and `dep-graph` still reuse the resident `--ipc` workspace caches automatically; prefer MCP directly for the 12 loaded tools for lower Windows latency.
 
 ## Command Selection
 

@@ -261,6 +261,7 @@ fn format_budget_label(d: Duration) -> String {
 /// Code dispatch shared by stdio and authorized IPC clients, independent of transport or roots.
 pub struct CodeTools {
     tools: Vec<RegisteredTool>,
+    ipc_only_tools: Vec<RegisteredTool>,
     call_budget: Duration,
     command_execution_allowed: bool,
     track_workspace_engine: bool,
@@ -276,6 +277,7 @@ impl CodeTools {
         let (active_roots_tx, _active_roots_rx) = watch::channel(Vec::new());
         Self {
             tools,
+            ipc_only_tools: Vec::new(),
             call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
             command_execution_allowed,
             track_workspace_engine: false,
@@ -287,13 +289,29 @@ impl CodeTools {
         }
     }
 
+    pub fn with_ipc_only_tools(mut self, tools: Vec<RegisteredTool>) -> Self {
+        self.ipc_only_tools = tools;
+        self
+    }
+
     pub fn with_workspace_root_sync(mut self, enabled: bool) -> Self {
         self.track_workspace_engine = enabled;
         self
     }
 
+    fn find_ipc_tool(&self, name: &str) -> Option<&RegisteredTool> {
+        self.tools
+            .iter()
+            .chain(self.ipc_only_tools.iter())
+            .find(|tool| tool.name == name)
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.tools.iter().any(|tool| tool.name == name)
+    }
+
+    pub fn has_ipc_tool(&self, name: &str) -> bool {
+        self.find_ipc_tool(name).is_some()
     }
 
     pub fn tool_definition(&self, name: &str) -> Option<&Value> {
@@ -462,6 +480,21 @@ impl CodeTools {
         overrides: ToolCallOverrides,
     ) -> Result<ToolOutput, IpcDispatchRejection> {
         let Some(tool) = self.tools.iter().find(|t| t.name == name) else {
+            return Err(IpcDispatchRejection::ToolNotEnabled);
+        };
+        Ok(self
+            .execute_registered_tool(tool, args, cwd, overrides)
+            .await)
+    }
+
+    pub async fn call_ipc(
+        &self,
+        name: &str,
+        args: Map<String, Value>,
+        cwd: Option<PathBuf>,
+        overrides: ToolCallOverrides,
+    ) -> Result<ToolOutput, IpcDispatchRejection> {
+        let Some(tool) = self.find_ipc_tool(name) else {
             return Err(IpcDispatchRejection::ToolNotEnabled);
         };
         Ok(self

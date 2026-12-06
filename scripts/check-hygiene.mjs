@@ -1467,9 +1467,9 @@ function checkReachableExitsAndProvenance(ssot) {
     );
   }
 
-  // 5b. Code engine production string literals must never point at MCP diagnostic tools hidden by default.
+  // 5b. Code engine production string literals must never point at CLI-only MCP tools hidden by default.
   const hiddenDiagHintRe =
-    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|wsl_doctor)`?\b[^"\n]*"/i;
+    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|wsl_doctor|diff_impact|dep_graph)`?\b[^"\n]*"/i;
   for (const crateName of CODE_ENGINE_CRATES) {
     const srcDir = path.join(ROOT, "crates", crateName, "src");
     for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
@@ -1524,26 +1524,29 @@ function checkReachableExitsAndProvenance(ssot) {
       "Keep the `Lazy tools are ...` list in plugin/rules/AGENTS.windows.md aligned with TOOL_SPECS and TOOL_NAMES."
     );
 
+    const codeToolSet = new Set(ssot.codeTools);
     const shellToolSet = new Set(ssot.shellTools);
-    for (const [diagMcp, diagCli] of [
+    for (const [cliOnlyMcp, cliSubcmd] of [
       ["doctor", "doctor"],
       ["wsl_doctor", "wsl-doctor"],
       ["port_listeners", "port-listeners"],
       ["file_locks", "file-locks"],
+      ["diff_impact", "diff-impact"],
+      ["dep_graph", "dep-graph"],
     ]) {
-      if (!shellToolSet.has(diagMcp)) {
-        if (mcpIntroLine.includes(`\`${diagMcp}\``)) {
+      if (!shellToolSet.has(cliOnlyMcp) && !codeToolSet.has(cliOnlyMcp)) {
+        if (mcpIntroLine.includes(`\`${cliOnlyMcp}\``)) {
           addError(
             "UNREACHABLE_RULE_TOOL",
-            `plugin/rules/AGENTS.windows.md advertises hidden default MCP tool \`${diagMcp}\``,
-            `Route \`${diagMcp}\` to CLI \`agyrs ${diagCli} --json\` unless enabled in default shell tools.`
+            `plugin/rules/AGENTS.windows.md advertises CLI-only MCP tool \`${cliOnlyMcp}\``,
+            `Route \`${cliOnlyMcp}\` to CLI \`agyrs ${cliSubcmd}\` unless enabled in default MCP tools.`
           );
         }
-        if (!ruleRaw.includes(diagCli)) {
+        if (!ruleRaw.includes(cliSubcmd)) {
           addError(
             "MISSING_CLI_DIAG_ROUTE",
-            `plugin/rules/AGENTS.windows.md omits CLI diagnostic subcommand \`${diagCli}\``,
-            `Document CLI \`agyrs ${diagCli} --json\` in plugin/rules/AGENTS.windows.md.`
+            `plugin/rules/AGENTS.windows.md omits CLI subcommand \`${cliSubcmd}\``,
+            `Document CLI \`agyrs ${cliSubcmd}\` in plugin/rules/AGENTS.windows.md.`
           );
         }
       }
@@ -1552,8 +1555,9 @@ function checkReachableExitsAndProvenance(ssot) {
 
   if (fs.existsSync(winCodeRulePath)) {
     const rel = toPosix(winCodeRulePath);
+    const codeRuleRaw = readUtf8(winCodeRulePath);
     const introLine =
-      splitFileLines(readUtf8(winCodeRulePath)).find((l) => l.includes("eager:") && l.includes("lazy:")) ?? "";
+      splitFileLines(codeRuleRaw).find((l) => l.includes("eager:") && l.includes("lazy:")) ?? "";
     const m = introLine.match(/eager:\s*([^;)]+);\s*lazy:\s*([^)]+)/);
     if (!m) {
       addError(
@@ -1578,6 +1582,15 @@ function checkReachableExitsAndProvenance(ssot) {
         expectedCodeLazy,
         `Keep all code tools from crates/agyrs-mcp/src/tools.rs listed across eager/lazy in ${rel}.`
       );
+      for (const cliSubcmd of ["diff-impact", "dep-graph"]) {
+        if (!codeRuleRaw.includes(cliSubcmd)) {
+          addError(
+            "MISSING_CLI_DIAG_ROUTE",
+            `${rel} omits CLI subcommand \`${cliSubcmd}\``,
+            `Document CLI \`agyrs ${cliSubcmd}\` in ${rel}.`
+          );
+        }
+      }
     }
   }
 
@@ -1878,6 +1891,7 @@ function checkDocDriftAndOrphans(ssot) {
   // 6d. Source-driven sync guard for high-value MCP/CLI features in skills/*/SKILL.md.
   const shellSchemasPath = path.join(ROOT, "crates", "agyrs-shell", "src", "shared", "schemas.rs");
   const codeToolsPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs");
+  const diffImpactCliPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "diff_impact.rs");
   const sigImpactPath = path.join(ROOT, "crates", "agyrs-edits", "src", "plan", "sig_impact.rs");
   const skillCache = new Map();
   const readSkill = (rel) => {
@@ -1918,7 +1932,10 @@ function checkDocDriftAndOrphans(ssot) {
     requireSkillFeature(codeTools, '"read_slices"', "skills/agyrs-cli/SKILL.md", "agyrs read");
     requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-cli/SKILL.md", "agyrs checkpoint");
     requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-atomic-refactor/SKILL.md", "checkpoint");
-    requireSkillFeature(codeTools, '"with_tests"', "skills/agyrs-cli/SKILL.md", "agyrs affected-tests");
+  }
+  if (fs.existsSync(diffImpactCliPath)) {
+    const diffImpactCli = readUtf8(diffImpactCliPath);
+    requireSkillFeature(diffImpactCli, '"--with-tests"', "skills/agyrs-cli/SKILL.md", "agyrs affected-tests");
   }
   if (fs.existsSync(sigImpactPath)) {
     const sigImpact = readUtf8(sigImpactPath);

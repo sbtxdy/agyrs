@@ -58,15 +58,17 @@ impl UnifiedSession {
             allow,
             registry.find("log_read").is_some(),
         );
+        let code_names = registry.code_names();
+        let ipc_only_tools = if code_names.is_empty() {
+            Vec::new()
+        } else {
+            agyrs_mcp::tools::register_ipc_only_tools(plugin_root.clone())
+        };
         let code = CodeTools::new(
-            register_tools_with_services(
-                Some(&registry.code_names()),
-                false,
-                plugin_root.clone(),
-                edits,
-            ),
+            register_tools_with_services(Some(&code_names), false, plugin_root.clone(), edits),
             allow,
         )
+        .with_ipc_only_tools(ipc_only_tools)
         .with_workspace_root_sync(true);
         let roots_rx = shell.workspace().subscribe_roots();
         Self {
@@ -310,6 +312,12 @@ impl McpHandler for UnifiedSession {
                     }
                     "file_locks" => {
                         "MCP error -32602: Tool 'file_locks' not found; moved to CLI: run 'agyrs file-locks <PATH> --json'.".to_string()
+                    }
+                    "diff_impact" => {
+                        "MCP error -32602: Tool 'diff_impact' not found; moved to CLI: run 'agyrs diff-impact --base HEAD' (or '--base main...WORKTREE').".to_string()
+                    }
+                    "dep_graph" => {
+                        "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both'.".to_string()
                     }
                     _ => format!("MCP error -32602: Tool {name} not found"),
                 };
@@ -1011,5 +1019,54 @@ mod tests {
             .expect("serve_io must exit cleanly after draining IPC")
             .expect("serve_io task join");
         assert!(serve_res.is_ok(), "serve_io returned error: {serve_res:?}");
+    }
+
+    #[tokio::test]
+    async fn unified_session_demotes_analyze_tools_from_mcp_while_keeping_ipc_only_code_dispatch() {
+        let (all, all_ctx) = test_session(Profile::All);
+        let listed: Vec<String> = all
+            .list_tools()
+            .into_iter()
+            .filter_map(|v| v["name"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(listed.len(), 12);
+        assert!(
+            !listed
+                .iter()
+                .any(|n| n == "diff_impact" || n == "dep_graph")
+        );
+        assert!(all.code.has_ipc_tool("diff_impact"));
+        assert!(all.code.has_ipc_tool("dep_graph"));
+        assert!(!all.code.has_tool("diff_impact"));
+        assert!(!all.code.has_tool("dep_graph"));
+
+        for (call_name, expected) in [
+            ("diff_impact", "agyrs diff-impact"),
+            ("agyrs_agyrs_diff_impact", "agyrs diff-impact"),
+            ("dep_graph", "agyrs dep-graph"),
+            ("agyrs_agyrs_dep_graph", "agyrs dep-graph"),
+        ] {
+            let res = all
+                .call_tool(call_name.to_string(), json!({}), all_ctx.clone())
+                .await;
+            assert_eq!(res["isError"], json!(true), "{call_name}: {res}");
+            let msg = res["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("moved to CLI") && msg.contains(expected),
+                "{call_name}: {msg}"
+            );
+        }
+        all.shell.close().await;
+
+        let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
+        assert_eq!(code_ro.list_tools().len(), 3);
+        assert!(code_ro.code.has_ipc_tool("diff_impact"));
+        assert!(code_ro.code.has_ipc_tool("dep_graph"));
+        code_ro.shell.close().await;
+
+        let (shell, _) = test_session(Profile::Shell);
+        assert!(!shell.code.has_ipc_tool("diff_impact"));
+        assert!(!shell.code.has_ipc_tool("dep_graph"));
+        shell.shell.close().await;
     }
 }

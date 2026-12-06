@@ -99,7 +99,7 @@ node scripts/verify-install.mjs --check-source
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
 | **MCP 冷启 + 握手** | 无常驻（每次 `pwsh` ~276 ms） | `42.0 ms` | **`9.7 ms`**（快 **4.3×**） |
-| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前为 3 eager + 11 lazy = 14 工具） |
+| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前为 3 常驻 + 9 懒加载 = 12 工具，`diff-impact` 与 `dep-graph` 走 CLI + 热 IPC 复用） |
 | **单路全文搜索**（`crates/`） | `pwsh+rg` `275.8 ms` / `34.5 KB` | 冷 `82.9 ms` / 热 `50.5 ms` / `3.2 KB` | 冷 `29.1 ms` / 热 **`1.6 ms`**（AST 去噪 **`2.7 ms`**） |
 | **4 路复合搜索**（文本+正则+glob+git） | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB`（无 AST） | **`42.8 ms`** / `~4.6–6.6 KB`（含 AST 去噪） |
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
@@ -125,7 +125,7 @@ node scripts/verify-install.mjs --check-source
 </p>
 
 - **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
-- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`diff_impact` 调用方影响面与 `dep_graph` Tarjan 环检测。
+- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`agyrs diff-impact` 调用方影响面与 `agyrs dep-graph` Tarjan 环检测。
 - **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 净增语法门禁、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verify_cwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify` 与可选自动回滚。
 - **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、布尔环境变量失败即闭（fail-closed）校验、按 profile 与只读权限作用域裁剪的 4 份 MCP Skill Prompt/Resource（`skill://agyrs-*/SKILL.md`）、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
 
@@ -143,8 +143,8 @@ node scripts/verify-install.mjs --check-source
 | `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | `diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
 | `quick_outline` / `agyrs outline` | 符号大纲与 API 签名骨架 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures` |
 | `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`syntax_check`、`strict_rev`、`verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、改后 `[api-impact]` 轻预警 |
-| `diff_impact` / `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
-| `dep_graph` / `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
+| `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
+| `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
 | `agyrs verify` | 压缩噪声的构建/测试校验器 | 受控 `CI=1 NO_COLOR=1` 捕获、短通过原样保留、Cargo 多目标汇总、按根因折叠重复诊断，附多处源码上下文 |
 | `session-start` / `agyrs snapshot` | 毫秒级工作区速览（`SessionStart` 钩子） | `gix-odb` 最近提交 + 并发 `git status`（拆分 `Modified`/`Untracked`）+ 项目清单与顶层目录树 + 规则超限预警 |
 
@@ -188,9 +188,9 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 </details>
 
 <details>
-<summary><b>14 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
+<summary><b>12 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
-默认常驻 `batch_search`、`apply_edits` 和 `exec`，其余 11 个工具按需加载。Turn-0 门禁要求常驻工具 Schema 合计不超过 11,500 字节，初始前缀不超过 22,000 字节。代码工具内联输出默认 9,800 字节、Shell 紧凑首屏默认 9,216 字节（避免触发反重力 ~10 KB 截断线）。
+默认常驻 `batch_search`、`apply_edits` 和 `exec`，其余 9 个工具按需加载；`diff-impact` 与 `dep-graph` 仅走 CLI 并自动复用常驻 `--ipc` 热缓存。Turn-0 门禁要求常驻工具 Schema 合计不超过 11,500 字节，初始前缀不超过 22,000 字节。代码工具内联输出默认 9,800 字节、Shell 紧凑首屏默认 9,216 字节（避免触发反重力 ~10 KB 截断线）。
 
 </details>
 

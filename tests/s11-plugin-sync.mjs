@@ -659,7 +659,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
         assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
         const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { encoding: "utf8" }));
-        assert.equal(defaultSchema.tools.length, 14);
+        assert.equal(defaultSchema.tools.length, 12);
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
@@ -726,13 +726,13 @@ export async function s11PluginPackagingAndSync({
           `Expected bundle_sha256 mismatch in verify errors: ${JSON.stringify(tamperReport.errors)}`,
         );
 
-        // A unified install strips CLI-only diagnostics in either CSV form while preserving unrelated servers.
+        // A unified install strips CLI-only tools in either CSV form while preserving unrelated servers.
         const customUnified = {
           marker: "preserve",
           mcpServers: {
             agyrs: {
               command: unifiedCodeBin,
-              args: ["--tools=batch_search,apply_edits,log_read,doctor", "--eager-tools", "batch_search,doctor", "--ipc"],
+              args: ["--tools=batch_search,apply_edits,log_read,doctor,diff_impact", "--eager-tools", "batch_search,doctor,dep_graph", "--ipc"],
               env: {
                 AGYRS_MAX_INLINE_BYTES: "9800",
                 AGYRS_SHELL_COMPACT_DEFAULT: "1",
@@ -741,7 +741,7 @@ export async function s11PluginPackagingAndSync({
                 AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "9216",
                 AGYRS_SHELL_SCRUB_ENV: "1",
               },
-              tools: { batch_search: { eager: true }, doctor: { eager: true } },
+              tools: { batch_search: { eager: true }, doctor: { eager: true }, diff_impact: { eager: true } },
             },
             unrelated: { command: process.execPath },
           },
@@ -754,6 +754,7 @@ export async function s11PluginPackagingAndSync({
           "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--hot-reload", "--ipc",
         ]);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
+        assert.equal(updatedUnified.mcpServers.agyrs.tools.diff_impact, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_REQUIRE_CWD, "0");
         assert.equal(updatedUnified.mcpServers.unrelated.command, process.execPath);
         assert.equal(fs.readFileSync(unifiedSkillPath, "utf8"), repoShellSkillRaw);
@@ -820,7 +821,7 @@ export async function s11PluginPackagingAndSync({
                 "--profile",
                 "all",
                 "--tools",
-                "batch_search,apply_edits,quick_outline,diff_impact,dep_graph,read_slices,checkpoint,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+                "batch_search,apply_edits,quick_outline,read_slices,checkpoint,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
                 "--eager-tools",
                 "batch_search,apply_edits,exec",
               ],

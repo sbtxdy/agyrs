@@ -2,15 +2,12 @@
 
 use crate::edit_services::EditServices;
 use crate::protocol::{RegisteredTool, ToolCallOverrides, extract_abs_targets_for_tool};
-use agyrs_analyze::{
-    MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
-    MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, run_dep_graph, run_diff_impact,
-};
+use agyrs_analyze::{run_dep_graph, run_diff_impact};
 use agyrs_core::limits::{
-    DEFAULT_ANALYZE_MIN_MAX_CHARS, DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS,
-    DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
-    MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_default_max_chars,
-    compute_max_verify_chars_upper, resolve_inline_max_bytes,
+    DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS, DEFAULT_VERIFY_MAX_CHARS,
+    DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS, MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS,
+    MIN_VERIFY_TIMEOUT_MS, compute_default_max_chars, compute_max_verify_chars_upper,
+    resolve_inline_max_bytes,
 };
 use agyrs_core::paths::resolve_tool_cwd;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -41,6 +38,12 @@ pub struct ToolSpec {
     pub cli_subcommand: &'static str,
     pub read_only: bool,
     pub build_definition: fn(usize) -> Value,
+    pub extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
+}
+/// Metadata for CLI-only code tools that still reuse a resident MCP session over local IPC.
+pub struct IpcCodeToolSpec {
+    pub name: &'static str,
+    pub cli_subcommand: &'static str,
     pub extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
 }
 
@@ -160,20 +163,6 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         extract_absolute_targets: |a| extract_abs_targets_for_tool("quick_outline", a),
     },
     ToolSpec {
-        name: "diff_impact",
-        cli_subcommand: "diff-impact",
-        read_only: true,
-        build_definition: build_diff_impact_definition,
-        extract_absolute_targets: |a| extract_abs_targets_for_tool("diff_impact", a),
-    },
-    ToolSpec {
-        name: "dep_graph",
-        cli_subcommand: "dep-graph",
-        read_only: true,
-        build_definition: build_dep_graph_definition,
-        extract_absolute_targets: |a| extract_abs_targets_for_tool("dep_graph", a),
-    },
-    ToolSpec {
         name: "read_slices",
         cli_subcommand: "read",
         read_only: true,
@@ -186,6 +175,18 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         read_only: false,
         build_definition: build_checkpoint_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("checkpoint", a),
+    },
+];
+pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
+    IpcCodeToolSpec {
+        name: "diff_impact",
+        cli_subcommand: "diff-impact",
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("diff_impact", a),
+    },
+    IpcCodeToolSpec {
+        name: "dep_graph",
+        cli_subcommand: "dep-graph",
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("dep_graph", a),
     },
 ];
 
@@ -428,76 +429,44 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
     })
 }
 
-pub fn build_diff_impact_definition(inline_max_bytes: usize) -> Value {
-    let (min_max_chars, default_max_chars) =
-        compute_default_max_chars(inline_max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
-    json!({
-        "name": "diff_impact",
-        "title": "Git diff impact",
-        "description": format!(
-            "AST git diff summary (added/removed/modified symbols, [SIG CHANGED]) and cross-file caller blast radius. base: ref, a..b, a...b, or main...WORKTREE. Default: HEAD..WORKTREE, with_callers=true, max_chars={default_max_chars}/{inline_max_bytes}B; abs cwd."
-        ),
-        "annotations": tool_annotations(true),
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "cwd": s_str("Git repo root (optional if all paths are abs)."),
-                "base": s_str("Diff range: ref, a..b, a...b, or main...WORKTREE (default HEAD..WORKTREE)."),
-                "staged": s_bool("Analyze staged index diff only (incompatible with base range)."),
-                "paths": s_str_array(None, MAX_DIFF_IMPACT_PATHS, format!("Up to {MAX_DIFF_IMPACT_PATHS} path filters to scope analysis.")),
-                "with_tests": s_bool("Append suggested test commands (default false)."),
-                "with_callers": s_bool("Scan cross-file callers for breaking changes (default true)."),
-                "max_callers_per_symbol": s_int(MIN_CALLERS_PER_SYMBOL, Some(MAX_CALLERS_PER_SYMBOL), "Max caller sites per symbol (1-30, default 8)."),
-                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_max_chars})."))
-            }
-        }
-    })
-}
-
-pub fn build_dep_graph_definition(inline_max_bytes: usize) -> Value {
-    let (min_max_chars, default_max_chars) =
-        compute_default_max_chars(inline_max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
-    json!({
-        "name": "dep_graph",
-        "title": "Module dependency graph",
-        "description": format!(
-            "Zero-LSP static module dep & rdep graph with cycle detection (TS/JS/Rust/Python/Go/C/C++/Vue/Svelte). Default: direction=both, depth=1, detect_cycles=true, max_chars={default_max_chars}/{inline_max_bytes}B; abs cwd."
-        ),
-        "annotations": tool_annotations(true),
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "cwd": s_str("Workspace root (optional if all paths are abs)."),
-                "paths": s_str_array(Some(1), MAX_DEP_GRAPH_PATHS, format!("1-{MAX_DEP_GRAPH_PATHS} focus file or dir paths.")),
-                "direction": s_enum(&["both", "deps", "rdeps"], "Graph direction: both (default), deps (outgoing), or rdeps (incoming)."),
-                "depth": s_int(MIN_DEP_GRAPH_DEPTH, Some(MAX_DEP_GRAPH_DEPTH), "Traversal hop depth (1-5, default 1)."),
-                "detect_cycles": s_bool("Run focus-scoped Tarjan cycle detection (default true)."),
-                "include_external": s_bool("Include external package dependencies."),
-                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_max_chars})."))
-            },
-            "required": ["paths"]
-        }
-    })
-}
-
-fn register_tool(
-    spec: &'static ToolSpec,
+#[derive(Clone)]
+struct ToolRegisterEnv {
     inline_max_bytes: usize,
     analyzer: Arc<dyn AstAnalyzer>,
     workspace_engine: &'static agyrs_core::workspace::WorkspaceEngine,
     plugin_root: Arc<Option<PathBuf>>,
     edits: EditServices,
+}
+
+impl ToolRegisterEnv {
+    fn new(plugin_root: Option<PathBuf>, edits: EditServices) -> Self {
+        Self {
+            inline_max_bytes: resolve_inline_max_bytes(None),
+            analyzer: Arc::new(TreeSitterAstAnalyzer),
+            workspace_engine: agyrs_core::workspace::WorkspaceEngine::global(),
+            plugin_root: Arc::new(plugin_root),
+            edits,
+        }
+    }
+}
+
+fn build_registered_tool(
+    name: &'static str,
+    definition: Value,
+    extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
+    env: &ToolRegisterEnv,
 ) -> RegisteredTool {
     let config = ToolRuntimeConfig {
-        inline_max_bytes,
+        inline_max_bytes: env.inline_max_bytes,
         call_timeout_secs: MCP_CALL_BUDGET_SEC,
-        workspace_engine: Some(workspace_engine),
+        workspace_engine: Some(env.workspace_engine),
     };
+    let analyzer = Arc::clone(&env.analyzer);
+    let plugin_root = Arc::clone(&env.plugin_root);
+    let edits = env.edits.clone();
     RegisteredTool {
-        name: spec.name.to_string(),
-        definition: spec.build_definition_for(inline_max_bytes, edits.command_execution_allowed()),
+        name: name.to_string(),
+        definition,
         handler: Arc::new(
             move |args: Map<String, Value>, default_root, overrides: ToolCallOverrides| {
                 let analyzer = Arc::clone(&analyzer);
@@ -519,7 +488,7 @@ fn register_tool(
                         default_root.as_deref(),
                         &proc_cwd,
                         pr.as_deref(),
-                        spec.extract_absolute_targets,
+                        extract_absolute_targets,
                     ) {
                         Ok(p) => p,
                         Err(e) => return ToolOutput::err(e),
@@ -530,7 +499,7 @@ fn register_tool(
                         call: overrides,
                     };
                     dispatch_tool(
-                        spec.name,
+                        name,
                         Value::Object(args),
                         resolved,
                         effective_config,
@@ -541,6 +510,17 @@ fn register_tool(
             },
         ),
     }
+}
+
+/// Registers CLI-only read-only code analysis tools for warm IPC dispatch without exposing them in MCP `tools/list`.
+pub fn register_ipc_only_tools(plugin_root: Option<PathBuf>) -> Vec<RegisteredTool> {
+    let env = ToolRegisterEnv::new(plugin_root, EditServices::default());
+    IPC_ONLY_CODE_TOOL_SPECS
+        .iter()
+        .map(|spec| {
+            build_registered_tool(spec.name, Value::Null, spec.extract_absolute_targets, &env)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -565,10 +545,8 @@ pub fn register_tools_with_services(
     plugin_root: Option<PathBuf>,
     edits: EditServices,
 ) -> Vec<RegisteredTool> {
-    let inline_max_bytes = resolve_inline_max_bytes(None);
-    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
-    let workspace_engine = agyrs_core::workspace::WorkspaceEngine::global();
-    let plugin_root = Arc::new(plugin_root);
+    let env = ToolRegisterEnv::new(plugin_root, edits);
+    let command_execution_allowed = env.edits.command_execution_allowed();
 
     TOOL_SPECS
         .iter()
@@ -576,13 +554,11 @@ pub fn register_tools_with_services(
             (!read_only || spec.read_only) && filter.is_none_or(|set| set.contains(spec.name))
         })
         .map(|spec| {
-            register_tool(
-                spec,
-                inline_max_bytes,
-                Arc::clone(&analyzer),
-                workspace_engine,
-                Arc::clone(&plugin_root),
-                edits.clone(),
+            build_registered_tool(
+                spec.name,
+                spec.build_definition_for(env.inline_max_bytes, command_execution_allowed),
+                spec.extract_absolute_targets,
+                &env,
             )
         })
         .collect()
@@ -657,7 +633,7 @@ mod api_impact_tests {
                 .contains("[api-impact: 2 exported symbol(s) changed/removed:")
                 && sig_out.text.contains("lib.rs:calc [sig changed]")
                 && sig_out.text.contains("lib.rs:legacy [removed]")
-                && sig_out.text.contains("diff_impact"),
+                && sig_out.text.contains("agyrs diff-impact"),
             "unexpected api-impact output: {}",
             sig_out.text
         );

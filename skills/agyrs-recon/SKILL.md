@@ -1,6 +1,6 @@
 ---
 name: agyrs-recon
-description: Token-budgeted codebase reconnaissance and blast-radius mapping using `agyrs` (MCP or CLI). Use when onboarding to an unfamiliar repository or module, tracing symbol definitions and references, or scoping affected files before planning a refactor or feature.
+description: Read-only codebase recon via agyrs (snapshot, batch_search, quick_outline, read_slices, CLI diff-impact/dep-graph). Use before unfamiliar edits or refactors.
 ---
 
 # Codebase Recon & Blast-Radius Mapping (`agyrs`)
@@ -22,7 +22,7 @@ Read-only workflow before planning or editing unfamiliar code. Works with **`agy
 - **Files `<=800` lines**: Read in full in parallel via `read_file`.
 - **Unfamiliar dirs & large files (`>800` lines)**: Pass dirs to `quick_outline` / `agyrs outline <dir>` for a compact `names` surface map (up to 200 files; pass `kinds` or `view: "standard"` to narrow). For large files, pass `exported_only` + `signatures`, or narrow via `filter` / exact `symbols[]` (`-s`). Read exact bodies + edit `rev` hashes with `read_slices` / `agyrs read src/lib.rs:20-40 src/api.rs::Client::send`.
 - **Symbol tracing**: Use `batch_search` / `agyrs search -w --enclosing <symbol>` with `enclosing_role: "def"|"ref"` and `exclude_comments`/`exclude_strings` (`--code-only`).
-- **Architecture & active diffs**: Use `dep_graph` (`direction: "deps"` parses only the forward subgraph; detects focus-scoped cycles) and `diff_impact` (`base: "main...WORKTREE"` covers merge-base through worktree with `[SIG CHANGED]` and callers).
+- **Architecture & active diffs**: Run CLI `agyrs dep-graph --direction deps <path>` (parses only the forward subgraph; detects focus-scoped cycles) and `agyrs diff-impact --base main...WORKTREE` (covers merge-base through worktree with `[SIG CHANGED]` and callers); both reuse the resident `--ipc` workspace index automatically.
 
 ### 4. Lock Blast-Radius Map Before Editing
 Summarize before writing code:

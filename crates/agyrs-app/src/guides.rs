@@ -41,7 +41,7 @@ const GUIDES: [GuideSpec; 4] = [
         scope: GuideScope::Recon,
         prompt_name: "agyrs-recon-guide",
         prompt_title: "Codebase Recon & Blast-Radius Mapping (agyrs)",
-        prompt_description: "Read-only 4-step recon workflow for snapshot, batch_search, quick_outline, read_slices, diff_impact, and dep_graph.",
+        prompt_description: "Read-only 4-step recon workflow for snapshot, batch_search, quick_outline, read_slices, and CLI diff-impact/dep-graph.",
         uri: "skill://agyrs-recon/SKILL.md",
         resource_name: "agyrs-recon SKILL.md",
         resource_description: "Token-budgeted codebase recon and blast-radius mapping playbook.",

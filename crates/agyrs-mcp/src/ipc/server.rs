@@ -793,7 +793,7 @@ async fn dispatch_call_frame(
     if !is_forwardable_tool(tool_name) {
         return fallback_error(&format!("Tool '{tool_name}' is not eligible for IPC"));
     }
-    if !server.has_tool(tool_name) {
+    if !server.has_ipc_tool(tool_name) {
         return unavailable_tool(tool_name);
     }
 
@@ -821,7 +821,7 @@ async fn dispatch_call_frame(
     };
 
     match server
-        .call(
+        .call_ipc(
             tool_name,
             args,
             cwd,
@@ -972,7 +972,7 @@ pub(crate) async fn handle_ipc_connection<S>(
         // write must reach the call response, where those clients honor fallback=false.
         if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)
             && tool_name != "apply_edits"
-            && (!is_forwardable_tool(tool_name) || !server.has_tool(tool_name))
+            && (!is_forwardable_tool(tool_name) || !server.has_ipc_tool(tool_name))
         {
             let _ = write_ndjson_value(&mut write_half, &unavailable_tool(tool_name)).await;
             return;
