@@ -628,10 +628,52 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
     assert!(apply_help.contains("whole-line"));
 
     let diff_help = subcommand_help_text("diff-impact").expect("diff-impact help");
-    for token in ["a..b", "a...b", "main...WORKTREE"] {
+    for token in [
+        "a..b",
+        "a...b",
+        "main...WORKTREE",
+        "--base",
+        "--staged",
+        "--cached",
+        "--with-callers",
+        "--with-tests",
+        "--no-callers",
+        "--max-callers",
+        "--cwd",
+        "--max-chars",
+        "--max-bytes",
+        "--timeout",
+        "--json-file",
+        "--json-stdin",
+        "--no-ipc",
+        "1..=30",
+        "1..=600",
+    ] {
         assert!(
             diff_help.contains(token),
             "diff-impact help missing '{token}': {diff_help}"
+        );
+    }
+
+    let dg_help = subcommand_help_text("dep-graph").expect("dep-graph help");
+    for token in [
+        "--direction",
+        "--depth",
+        "--no-cycles",
+        "--external",
+        "--cwd",
+        "--max-chars",
+        "--max-bytes",
+        "--timeout",
+        "--json-file",
+        "--json-stdin",
+        "--no-ipc",
+        "1..=5",
+        "1..=600",
+    ] {
+        assert!(
+            dg_help.contains(token),
+            "dep-graph help missing '{token}': {dg_help}"
         );
     }
 

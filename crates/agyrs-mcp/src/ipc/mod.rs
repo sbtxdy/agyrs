@@ -1455,6 +1455,29 @@ mod tests {
         .expect("write a.ts");
         fs::write(ws.join("src/b.ts"), "export const b = 1;\n").expect("write b.ts");
         let _ = fs::write(ws.join("src/c.ts"), "export const c = 2;\n");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "Tester"]);
+        run_git(&["config", "user.email", "tester@example.com"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        fs::write(
+            ws.join("src/b.ts"),
+            "export const b = 2;\nexport const extra = 3;\n",
+        )
+        .expect("modify b.ts");
 
         let only_search = HashSet::from(["batch_search".to_string()]);
         let tools = Arc::new(
@@ -1500,9 +1523,11 @@ mod tests {
             try_forward_tool_in_dir("diff_impact", &di_args, &ws, 9_800, 30, Some(&ipc_dir))
                 .await
                 .expect("diff_impact must hit IPC instead of falling back");
+        assert!(!di_out.is_error, "{}", di_out.text);
         assert!(
-            di_out.is_error || !di_out.text.is_empty(),
-            "IPC executed diff_impact in-process without falling back"
+            di_out.text.contains("src/b.ts") && di_out.text.contains("extra"),
+            "unexpected IPC diff_impact output: {}",
+            di_out.text
         );
 
         handle.shutdown().await;
