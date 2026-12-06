@@ -9,7 +9,9 @@ param(
 
     [switch]$WithE2e,
 
-    [switch]$SkipWslTests
+    [switch]$SkipWslTests,
+
+    [switch]$StrictTools
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,6 +33,19 @@ function Invoke-Step {
 
 function Has-Command([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+$DegradedSteps = [System.Collections.Generic.List[string]]::new()
+
+function Record-Degraded {
+    param(
+        [string]$Label,
+        [string]$Reason,
+        [string]$InstallHint
+    )
+    Write-Host "==> $Label" -ForegroundColor Yellow
+    Write-Host "    DEGRADED (skipped): $Reason. Install: $InstallHint" -ForegroundColor Yellow
+    $DegradedSteps.Add("$Label ($Reason)")
 }
 
 function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
@@ -89,9 +104,19 @@ try {
             }
             if (Has-Command "cargo-machete") {
                 Invoke-Step "L3 unused dependency check (cargo-machete)" { cargo machete }
+            } else {
+                Record-Degraded `
+                    -Label "L3 unused dependency check (cargo-machete)" `
+                    -Reason "cargo-machete not found in PATH" `
+                    -InstallHint "cargo install cargo-machete --locked"
             }
             if (Has-Command "cargo-deny") {
                 Invoke-Step "L3 dependency policy & advisory check (cargo-deny)" { cargo deny check }
+            } else {
+                Record-Degraded `
+                    -Label "L3 dependency policy & advisory check (cargo-deny)" `
+                    -Reason "cargo-deny not found in PATH" `
+                    -InstallHint "cargo install cargo-deny --locked"
             }
             if ($WithE2e) {
                 Invoke-Step "L3 release build" { cargo build --release }
@@ -111,6 +136,17 @@ try {
                         if ($null -eq $prevShellBin) { Remove-Item Env:AGYRS_SHELL_BIN -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_BIN = $prevShellBin }
                         if ($null -eq $prevSkipWsl) { Remove-Item Env:AGYRS_SHELL_SKIP_WSL_TESTS -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_SKIP_WSL_TESTS = $prevSkipWsl }
                     }
+                }
+            }
+            if ($DegradedSteps.Count -gt 0) {
+                Write-Host ""
+                Write-Host "SUMMARY: L3 completed with DEGRADED gate(s) ($($DegradedSteps.Count) skipped):" -ForegroundColor Yellow
+                foreach ($item in $DegradedSteps) {
+                    Write-Host "  - $item" -ForegroundColor Yellow
+                }
+                if ($StrictTools) {
+                    [Console]::Error.WriteLine("ERROR: -StrictTools set and $($DegradedSteps.Count) L3 gate(s) were degraded.")
+                    exit 2
                 }
             }
         }
