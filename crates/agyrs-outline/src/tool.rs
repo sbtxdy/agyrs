@@ -213,6 +213,15 @@ fn load_file_target(
                     failed: true,
                 };
             }
+            Err(agyrs_core::encoding::TextEncodingError::Io { source, .. }) => {
+                return LoadedTarget::Static {
+                    text: format!(
+                        "## Outline: {rel_display}\nERROR: {}",
+                        crate::format_path_io_error(&source, &rel_display)
+                    ),
+                    failed: true,
+                };
+            }
             Err(e) => {
                 return LoadedTarget::Static {
                     text: format!("## Outline: {rel_display}\nERROR: {e}"),

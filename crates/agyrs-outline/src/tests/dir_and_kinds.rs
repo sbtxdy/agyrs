@@ -715,7 +715,8 @@ fn common_base_dir_survives_mixed_static_targets_in_standard_and_names_views() {
     assert!(
         std_mixed
             .text
-            .contains("## Outline: packages/workspace-core/src/missing.rs\nERROR:")
+            .contains("## Outline: packages/workspace-core/src/missing.rs\nERROR: Path does not exist:")
+            && !std_mixed.text.contains("os error")
             && std_mixed.text.contains("unsupported file type '.xyz'"),
         "static entries must remain intact:\n{}",
         std_mixed.text

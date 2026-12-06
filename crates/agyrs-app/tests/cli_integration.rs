@@ -2573,3 +2573,136 @@ fn schema_supports_prefixed_aliases_and_inline_pretty_flags() {
     let bad_pretty = run_bin(&["schema", "batch_search", "--pretty=maybe"], None, None);
     assert_eq!(bad_pretty.status.code(), Some(2));
 }
+
+#[test]
+fn fail_closed_bool_env_switches_and_yes_scrub_env() {
+    let ws = TempDirGuard::new("bool-env-fail-closed");
+    for (var, val) in [
+        ("AGYRS_SHELL_SCRUB_ENV", "banana"),
+        ("AGYRS_HOT_RELOAD", "banana"),
+        ("AGYRS_SHELL_REQUIRE_CWD", "maybe"),
+        ("AGYRS_ALLOW_OUTSIDE_CWD", "nah"),
+    ] {
+        let out = run_bin_with_env(&["mcp"], Some(ws.path()), Some(b""), &[(var, val)], &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{var}={val} must fail closed with exit 2; stderr={}",
+            stderr_str(&out)
+        );
+        assert!(
+            stderr_str(&out).contains(var),
+            "error must name {var}: {}",
+            stderr_str(&out)
+        );
+    }
+
+    // `--help` remains callable even when unrelated or app env flags are invalid.
+    let help = run_bin_with_env(
+        &["--help"],
+        Some(ws.path()),
+        None,
+        &[
+            ("AGYRS_SHELL_SCRUB_ENV", "banana"),
+            ("AGYRS_HOT_RELOAD", "banana"),
+            ("AGYRS_SESSION_IPC", "banana"),
+        ],
+        &[],
+    );
+    assert_eq!(help.status.code(), Some(0));
+
+    // `AGYRS_SHELL_SCRUB_ENV=yes` actually scrubs credential-shaped env vars.
+    let mut cmd = Command::new(BIN);
+    cmd.args(["mcp", "--workspace", &ws.path().to_string_lossy()])
+        .current_dir(ws.path())
+        .env("AGYRS_SHELL_SCRUB_ENV", "yes")
+        .env("OPENAI_API_KEY", "sk-audit-secret-1234")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn mcp scrub check");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let wire = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"shell":"pwsh","command":"if ($env:OPENAI_API_KEY) { $env:OPENAI_API_KEY } else { 'SCRUBBED' }"}}}"#,
+        "\n"
+    );
+    stdin.write_all(wire.as_bytes()).expect("write wire");
+    stdin.flush().expect("flush wire");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut lines = Vec::new();
+    for _ in 0..2 {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).expect("read mcp line");
+        lines.push(serde_json::from_str::<Value>(&line).expect("valid json"));
+    }
+    drop(stdin);
+    let status = child.wait().expect("wait mcp scrub");
+    assert_eq!(status.code(), Some(0));
+    assert!(lines[1]["result"].get("isError").is_none(), "{}", lines[1]);
+    let exec_text = lines[1]["result"]["content"][0]["text"]
+        .as_str()
+        .expect("exec text");
+    assert!(
+        exec_text.contains("SCRUBBED") && !exec_text.contains("sk-audit-secret-1234"),
+        "AGYRS_SHELL_SCRUB_ENV=yes must scrub secret: {exec_text}"
+    );
+}
+
+#[test]
+fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
+    let ws = TempDirGuard::new("unified-disabled-tools");
+    let wire = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"apply_edits","arguments":{"edits":[]}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exec","arguments":{"command":"echo hi"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"doctor","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wsl_doctor","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"port_listeners","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"file_locks","arguments":{}}}"#,
+        "\n",
+    );
+    let out = run_bin(
+        &["mcp", "--read-only", "--workspace", &ws.path().to_string_lossy()],
+        Some(ws.path()),
+        Some(wire.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_str(&out));
+    let replies: Vec<Value> = stdout_str(&out)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json"))
+        .collect();
+    for (id, expected_hint) in [
+        (2, "apply_edits"),
+        (3, "exec"),
+        (4, "agyrs doctor --json"),
+        (5, "agyrs wsl-doctor --json"),
+        (6, "agyrs port-listeners <PORT> --json"),
+        (7, "agyrs file-locks <PATH> --json"),
+    ] {
+        let reply = replies
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .expect("reply");
+        assert!(
+            reply.get("error").is_none(),
+            "disabled/retired tool id={id} should not emit JSON-RPC error: {reply}"
+        );
+        assert_eq!(reply["result"]["isError"], json!(true), "id={id}: {reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(
+            text.contains(expected_hint),
+            "id={id} expected {expected_hint:?} in {text:?}"
+        );
+    }
+}

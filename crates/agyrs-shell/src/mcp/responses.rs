@@ -120,9 +120,83 @@ pub fn tool_invalid_params(tool_name: &str, message: &str) -> Value {
     ))
 }
 
+pub(crate) fn retired_diagnostic_hint(tool_name: &str) -> Option<&'static str> {
+    let bare = tool_name.strip_prefix("agyrs_agyrs_").unwrap_or(tool_name);
+    match bare {
+        "doctor" => Some(
+            "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.",
+        ),
+        "wsl_doctor" => Some(
+            "MCP error -32602: Tool 'wsl_doctor' not found; moved to CLI: run 'agyrs wsl-doctor --json'.",
+        ),
+        "port_listeners" => Some(
+            "MCP error -32602: Tool 'port_listeners' not found; moved to CLI: run 'agyrs port-listeners <PORT> --json'.",
+        ),
+        "file_locks" => Some(
+            "MCP error -32602: Tool 'file_locks' not found; moved to CLI: run 'agyrs file-locks <PATH> --json'.",
+        ),
+        _ => None,
+    }
+}
+
 /// Format an unknown-tool MCP `-32602` tool error result (without `structuredContent`).
 pub(crate) fn tool_not_found(tool_name: &str) -> Value {
+    if let Some(hint) = retired_diagnostic_hint(tool_name) {
+        return tool_error_text(hint.to_string());
+    }
     tool_error_text(format!("MCP error -32602: Tool {tool_name} not found"))
+}
+
+/// Returns `true` when a shell MCP payload represents a tool-level failure (missing handle,
+/// invalid/missing cwd, runtime unavailable, spawn failure, or job limit) rather than a command
+/// that ran and exited non-zero or a readiness wait timeout.
+pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    if let Some(code) = obj.get("error_code").and_then(Value::as_str) {
+        return matches!(
+            code,
+            "JOB_NOT_FOUND"
+                | "LOG_NOT_FOUND"
+                | "CWD_REQUIRED"
+                | "INVALID_CWD"
+                | "CWD_PROBE_TIMEOUT"
+                | "BASH_NOT_FOUND"
+                | "PWSH_NOT_FOUND"
+                | "PYTHON_NOT_FOUND"
+                | "PWSH_PROBE_FAILED"
+                | "BASH_PROBE_FAILED"
+                | "PROGRAM_NOT_FOUND"
+                | "PWSH_DETECTION_TIMEOUT"
+                | "PYTHON_DETECTION_TIMEOUT"
+                | "BASH_DETECTION_TIMEOUT"
+                | "WSL_NOT_FOUND"
+                | "WSL_DISTRO_NOT_FOUND"
+                | "WSL_VERSION_UNSUPPORTED"
+                | "WSL_BASH_NOT_FOUND"
+                | "WSL_PYTHON_NOT_FOUND"
+                | "WSL_JOB_CONTROL_UNAVAILABLE"
+                | "WSL_MOUNT_UNSUPPORTED"
+                | "WSL_UNAVAILABLE"
+                | "WSL_DETECTION_TIMEOUT"
+                | "SPAWN_FAILED"
+                | "EXEC_FAILED"
+                | "EXEC_QUEUE_TIMEOUT"
+                | "TOO_MANY_JOBS"
+                | "SERVER_CLOSED"
+                | "PATHCONV_PRECHECK_LIMIT"
+        );
+    }
+    if obj.get("ok") == Some(&Value::Bool(false))
+        && let Some(results) = obj.get("results").and_then(Value::as_array)
+        && !results.is_empty()
+    {
+        return results
+            .iter()
+            .all(|item| item.get("error_code").and_then(Value::as_str) == Some("JOB_NOT_FOUND"));
+    }
+    false
 }
 
 /// Format a structured JSON tool error (used for `doctor` and `wsl-doctor` working directory timeouts).

@@ -52,10 +52,10 @@ pub fn query_file_identity(path: &Path, follow_symlinks: bool) -> io::Result<Opt
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
 pub const ENV_WRITABLE_DIRS: &str = "AGYRS_WRITABLE_DIRS";
 pub(crate) fn parse_outside_cwd_env_value(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    if raw.trim().is_empty() {
+        return false;
+    }
+    agyrs_core::env_flags::parse_env_bool("AGYRS_ALLOW_OUTSIDE_CWD", raw).unwrap_or(false)
 }
 
 pub(crate) fn is_outside_cwd_write_allowed() -> bool {

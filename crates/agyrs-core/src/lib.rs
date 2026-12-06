@@ -3,6 +3,7 @@
 pub mod args;
 pub mod budget;
 pub mod encoding;
+pub mod env_flags;
 pub mod git;
 pub mod ignore_rules;
 pub mod lang;

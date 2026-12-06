@@ -44,12 +44,36 @@ pub struct ToolSpec {
     pub extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
 }
 
+impl ToolSpec {
+    /// Builds the tool definition adjusted for whether external command execution (`verify`) is enabled.
+    pub fn build_definition_for(
+        &self,
+        inline_max_bytes: usize,
+        command_execution_allowed: bool,
+    ) -> Value {
+        let mut def = (self.build_definition)(inline_max_bytes);
+        if self.name == "apply_edits"
+            && let Some(ann) = def.get_mut("annotations").and_then(Value::as_object_mut)
+        {
+            ann.insert(
+                "openWorldHint".to_string(),
+                Value::Bool(command_execution_allowed),
+            );
+        }
+        def
+    }
+}
+
 fn tool_annotations(read_only: bool) -> Value {
+    tool_annotations_with_open_world(read_only, false)
+}
+
+fn tool_annotations_with_open_world(read_only: bool, open_world: bool) -> Value {
     json!({
         "readOnlyHint": read_only,
         "destructiveHint": !read_only,
         "idempotentHint": read_only,
-        "openWorldHint": false
+        "openWorldHint": open_world
     })
 }
 
@@ -333,7 +357,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "description": format!(
             "Atomic CAS edits. Use flat target+replacement, hunks[] or patch. endTarget=whole-line range; insert=before|after (whole-line). verify ({DEFAULT_VERIFY_TIMEOUT_SEC}s/{default_verify_chars}c); {inline_max_bytes}B max."
         ),
-        "annotations": tool_annotations(false),
+        "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -457,7 +481,7 @@ fn register_tool(
     };
     RegisteredTool {
         name: spec.name.to_string(),
-        definition: (spec.build_definition)(inline_max_bytes),
+        definition: spec.build_definition_for(inline_max_bytes, edits.command_execution_allowed()),
         handler: Arc::new(
             move |args: Map<String, Value>, default_root, overrides: ToolCallOverrides| {
                 let analyzer = Arc::clone(&analyzer);

@@ -93,7 +93,11 @@ fn read_group(group: &Group, encoding: RequestedEncoding, cfg: ToolRuntimeConfig
         Err(e) => {
             return GroupOutcome {
                 file: None,
-                errors: group_errors(&group.display, &group.items, &e.to_string()),
+                errors: group_errors(
+                    &group.display,
+                    &group.items,
+                    &crate::format_path_io_error(&e, &group.display),
+                ),
             };
         }
     };
@@ -142,7 +146,11 @@ fn read_group(group: &Group, encoding: RequestedEncoding, cfg: ToolRuntimeConfig
                     Err(e) => {
                         return GroupOutcome {
                             file: None,
-                            errors: group_errors(&group.display, &group.items, &e.to_string()),
+                            errors: group_errors(
+                                &group.display,
+                                &group.items,
+                                &crate::format_path_io_error(&e, &group.display),
+                            ),
                         };
                     }
                 };
@@ -240,7 +248,8 @@ fn read_group(group: &Group, encoding: RequestedEncoding, cfg: ToolRuntimeConfig
             scan.push(source);
             Ok(scan)
         } else {
-            let file = File::open(path).map_err(|e| e.to_string())?;
+            let file =
+                File::open(path).map_err(|e| crate::format_path_io_error(&e, &group.display))?;
             decode::read_normalized(
                 file,
                 encoding,

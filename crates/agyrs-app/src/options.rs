@@ -1,8 +1,12 @@
 //! Global host switches shared by serve and schema.
 use crate::registry::Profile;
+use agyrs_core::env_flags::{
+    APP_BOOL_ENV_VARS, SHELL_BOOL_ENV_VARS, parse_env_bool, read_optional_env_bool,
+    validate_bool_env_vars,
+};
 use agyrs_core::paths::{canonicalize_best_effort, resolve_path};
 use agyrs_mcp::cli::split_flag;
-use agyrs_mcp::ipc::{ENV_SESSION_IPC, env_flag_enabled};
+use agyrs_mcp::ipc::ENV_SESSION_IPC;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -29,20 +33,45 @@ enum HotReloadEnv {
     Disabled,
 }
 
-fn parse_hot_reload_env(raw: Option<&str>) -> HotReloadEnv {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "yes" | "on") => HotReloadEnv::Enabled,
-        Some("0" | "false" | "no" | "off") => HotReloadEnv::Disabled,
-        _ => HotReloadEnv::Unset,
+fn parse_hot_reload_env(raw: Option<&str>) -> Result<HotReloadEnv, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(HotReloadEnv::Unset);
+    };
+    if parse_env_bool("AGYRS_HOT_RELOAD", trimmed)? {
+        Ok(HotReloadEnv::Enabled)
+    } else {
+        Ok(HotReloadEnv::Disabled)
+    }
+}
+
+fn is_help_invocation(args: &[String]) -> bool {
+    match args {
+        [first, ..] if matches!(first.as_str(), "-h" | "--help" | "help") => true,
+        [cmd, flag]
+            if matches!(cmd.as_str(), "mcp" | "schema")
+                && matches!(flag.as_str(), "-h" | "--help") =>
+        {
+            true
+        }
+        _ => false,
     }
 }
 
 impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
-        let hot_reload_raw = std::env::var("AGYRS_HOT_RELOAD").ok();
+        let (ipc, hot_reload_raw) = if is_help_invocation(&args) {
+            (false, None)
+        } else {
+            validate_bool_env_vars(APP_BOOL_ENV_VARS)?;
+            validate_bool_env_vars(SHELL_BOOL_ENV_VARS)?;
+            (
+                read_optional_env_bool(ENV_SESSION_IPC)?.unwrap_or(false),
+                std::env::var("AGYRS_HOT_RELOAD").ok(),
+            )
+        };
         Self::parse_with_env(
             args,
-            env_flag_enabled(ENV_SESSION_IPC),
+            ipc,
             hot_reload_raw.as_deref(),
             std::env::var_os("AGYRS_WORKSPACE")
                 .filter(|s| !s.is_empty())
@@ -56,7 +85,7 @@ impl Options {
         hot_reload_raw: Option<&str>,
         workspace: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let hot_reload_env = parse_hot_reload_env(hot_reload_raw);
+        let hot_reload_env = parse_hot_reload_env(hot_reload_raw)?;
         let mut options = Self {
             ipc,
             hot_reload: matches!(hot_reload_env, HotReloadEnv::Enabled),
@@ -246,14 +275,29 @@ mod tests {
             .expect("valid")
         };
 
-        assert_eq!(parse_hot_reload_env(None), HotReloadEnv::Unset);
-        assert_eq!(parse_hot_reload_env(Some("")), HotReloadEnv::Unset);
-        assert_eq!(parse_hot_reload_env(Some("invalid")), HotReloadEnv::Unset);
+        assert_eq!(parse_hot_reload_env(None), Ok(HotReloadEnv::Unset));
+        assert_eq!(parse_hot_reload_env(Some("")), Ok(HotReloadEnv::Unset));
+        assert!(parse_hot_reload_env(Some("invalid")).is_err());
+        assert!(
+            Options::parse_with_env(
+                vec!["mcp".to_string()],
+                false,
+                Some("banana"),
+                None,
+            )
+            .is_err()
+        );
         for enabled in ["1", "true", " TRUE ", "yes", "On"] {
-            assert_eq!(parse_hot_reload_env(Some(enabled)), HotReloadEnv::Enabled);
+            assert_eq!(
+                parse_hot_reload_env(Some(enabled)),
+                Ok(HotReloadEnv::Enabled)
+            );
         }
         for disabled in ["0", "false", " FALSE ", "no", "Off"] {
-            assert_eq!(parse_hot_reload_env(Some(disabled)), HotReloadEnv::Disabled);
+            assert_eq!(
+                parse_hot_reload_env(Some(disabled)),
+                Ok(HotReloadEnv::Disabled)
+            );
         }
 
         let unset_plain = parse_env(&["mcp", "--ipc"], None);

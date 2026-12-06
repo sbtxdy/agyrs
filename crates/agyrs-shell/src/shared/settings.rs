@@ -61,14 +61,10 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     ),
 ];
 
-/// Unified boolean parser for all `AGYRS_SHELL_*` switches: accepts 1/true and 0/false
-/// case-insensitively with surrounding whitespace trimmed.
+/// Unified boolean parser for all `AGYRS_SHELL_*` switches: accepts 1/true/yes/on and
+/// 0/false/no/off case-insensitively with surrounding whitespace trimmed.
 pub fn parse_bool_str(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" => Some(true),
-        "0" | "false" => Some(false),
-        _ => None,
-    }
+    agyrs_core::env_flags::parse_env_bool("AGYRS_SHELL_SETTING", value).ok()
 }
 
 pub fn read_bool_env(name: &str, default: bool) -> bool {
@@ -224,10 +220,14 @@ mod tests {
     fn parses_bools_symmetrically() {
         assert_eq!(parse_bool_str("1"), Some(true));
         assert_eq!(parse_bool_str(" TRUE "), Some(true));
+        assert_eq!(parse_bool_str("yes"), Some(true));
+        assert_eq!(parse_bool_str("On"), Some(true));
         assert_eq!(parse_bool_str("0"), Some(false));
         assert_eq!(parse_bool_str("False"), Some(false));
+        assert_eq!(parse_bool_str("no"), Some(false));
+        assert_eq!(parse_bool_str("Off"), Some(false));
         assert_eq!(parse_bool_str(""), None);
-        assert_eq!(parse_bool_str("yes"), None);
+        assert_eq!(parse_bool_str("banana"), None);
         assert_eq!(SETTING_DESCRIPTIONS.len(), 14);
     }
 

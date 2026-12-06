@@ -85,6 +85,11 @@ impl EditServices {
         }
     }
 
+    pub fn with_command_execution(mut self, allowed: bool) -> Self {
+        self.command_execution_allowed = allowed;
+        self
+    }
+
     pub fn command_execution_allowed(&self) -> bool {
         self.command_execution_allowed
     }

@@ -498,8 +498,8 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
             Ok(m) => m,
             Err(e) => {
                 out.targets.push(OutlineTarget::Invalid {
-                    header_label: display_path,
-                    error: e.to_string(),
+                    header_label: display_path.clone(),
+                    error: crate::format_path_io_error(&e, &display_path),
                 });
                 continue;
             }

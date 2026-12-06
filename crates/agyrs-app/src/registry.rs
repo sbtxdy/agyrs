@@ -68,9 +68,9 @@ impl Entry {
         }
     }
 
-    fn definition(self, eager: bool, inline_max_bytes: usize) -> Value {
+    fn definition(self, eager: bool, inline_max_bytes: usize, can_execute: bool) -> Value {
         let mut value = match self.engine {
-            Engine::Code(spec) => (spec.build_definition)(inline_max_bytes),
+            Engine::Code(spec) => spec.build_definition_for(inline_max_bytes, can_execute),
             Engine::Shell => {
                 tool_definition_by_name(self.name).expect("shell catalog entry has a schema")
             }
@@ -225,14 +225,22 @@ impl Registry {
     #[cfg(test)]
     pub fn definitions(&self) -> Vec<Value> {
         let inline_max_bytes = resolve_inline_max_bytes(None);
+        let can_execute = self.can_execute();
         self.enabled
             .iter()
-            .map(|entry| entry.definition(self.eager.contains(entry.name), inline_max_bytes))
+            .map(|entry| {
+                entry.definition(
+                    self.eager.contains(entry.name),
+                    inline_max_bytes,
+                    can_execute,
+                )
+            })
             .collect()
     }
 
     pub fn definitions_reusing_code(&self, code: &CodeTools) -> Vec<Value> {
         let max_bytes = resolve_inline_max_bytes(None);
+        let can_execute = self.can_execute();
         self.enabled
             .iter()
             .map(|entry| {
@@ -244,7 +252,7 @@ impl Registry {
                     Entry::apply_meta(&mut value, eager, max_bytes);
                     return value;
                 }
-                entry.definition(eager, max_bytes)
+                entry.definition(eager, max_bytes, can_execute)
             })
             .collect()
     }
@@ -293,8 +301,13 @@ impl Registry {
             }
         }
         let inline_max_bytes = resolve_inline_max_bytes(None);
+        let can_execute = self.can_execute();
         let build = |e: &Entry| {
-            let mut value = e.definition(self.eager.contains(e.name), inline_max_bytes);
+            let mut value = e.definition(
+                self.eager.contains(e.name),
+                inline_max_bytes,
+                can_execute,
+            );
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
             }
@@ -364,7 +377,9 @@ mod tests {
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
             let original = match entry.engine {
-                Engine::Code(spec) => (spec.build_definition)(resolve_inline_max_bytes(None)),
+                Engine::Code(spec) => {
+                    spec.build_definition_for(resolve_inline_max_bytes(None), defaults.can_execute())
+                }
                 Engine::Shell => tool_definition_by_name(entry.name).expect("shell schema"),
             };
             for field in ["inputSchema", "description", "annotations"] {
@@ -503,7 +518,8 @@ mod tests {
         let batch_search = defaults.find("batch_search").expect("batch_search");
         let read_slices = defaults.find("read_slices").expect("read_slices");
 
-        let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES);
+        let can_execute = defaults.can_execute();
+        let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES, can_execute);
         assert_eq!(default_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert!(
             default_eager["_meta"]
@@ -511,17 +527,50 @@ mod tests {
                 .is_none(),
             "default inline budget must not inflate Turn-0 schema bytes"
         );
-        let default_lazy = read_slices.definition(false, DEFAULT_INLINE_MAX_BYTES);
+        let default_lazy = read_slices.definition(false, DEFAULT_INLINE_MAX_BYTES, can_execute);
         assert!(default_lazy.get("_meta").is_none());
 
-        let raised_eager = batch_search.definition(true, 65_536);
+        let raised_eager = batch_search.definition(true, 65_536, can_execute);
         assert_eq!(raised_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert_eq!(
             raised_eager["_meta"]["anthropic/maxResultSizeChars"],
             65_536
         );
-        let raised_lazy = read_slices.definition(false, 65_536);
+        let raised_lazy = read_slices.definition(false, 65_536, can_execute);
         assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
+    }
+
+    #[test]
+    fn apply_edits_open_world_hint_tracks_execution_capability() {
+        let find_apply = |defs: &[Value]| {
+            defs.iter()
+                .find(|d| d["name"] == "apply_edits")
+                .expect("apply_edits present")
+                .clone()
+        };
+        let all_reg = Registry::select(Profile::All, None, None, false).expect("all");
+        assert_eq!(
+            find_apply(&all_reg.definitions())["annotations"]["openWorldHint"],
+            json!(true)
+        );
+        let code_reg = Registry::select(Profile::Code, None, None, false).expect("code");
+        assert_eq!(
+            find_apply(&code_reg.definitions())["annotations"]["openWorldHint"],
+            json!(false)
+        );
+        let edits_only =
+            Registry::select(Profile::All, Some("apply_edits"), None, false).expect("edits_only");
+        assert_eq!(
+            find_apply(&edits_only.definitions())["annotations"]["openWorldHint"],
+            json!(false)
+        );
+        let edits_with_exec =
+            Registry::select(Profile::All, Some("apply_edits,exec"), None, false)
+                .expect("edits_with_exec");
+        assert_eq!(
+            find_apply(&edits_with_exec.definitions())["annotations"]["openWorldHint"],
+            json!(true)
+        );
     }
 
     #[test]

@@ -59,12 +59,10 @@ pub fn is_forwardable_tool(name: &str) -> bool {
 }
 
 pub fn env_flag_enabled(var_name: &str) -> bool {
-    std::env::var(var_name).ok().is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    agyrs_core::env_flags::read_optional_env_bool(var_name)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 pub fn now_unix_ms() -> u64 {

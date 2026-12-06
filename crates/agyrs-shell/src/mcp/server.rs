@@ -6,7 +6,8 @@ use crate::jobs::{JobRegistry, ReadJobRequest, RegistryLimits};
 use crate::mcp::progress::McpHeartbeat;
 use crate::mcp::resources::{list_resource_templates, list_resources, read_resource};
 use crate::mcp::responses::{
-    compact_text_budget, tool_invalid_params, tool_not_found, tool_ok_json, tool_read_ok_json,
+    compact_text_budget, is_tool_level_error_payload, tool_error_json, tool_invalid_params,
+    tool_not_found, tool_ok_json, tool_read_ok_json,
 };
 use crate::mcp::schemas::{
     ParsedJobKill, parse_exec_args, parse_exec_batch_args, parse_job_kill_args,
@@ -205,7 +206,11 @@ impl McpSession {
                     ParsedJobKill::Single(req) => self.execution.stop_job(&req).await,
                     ParsedJobKill::Batch(req) => self.execution.stop_jobs(&req).await,
                 };
-                Ok(tool_ok_json(payload, None, false))
+                if is_tool_level_error_payload(&payload) {
+                    Ok(tool_error_json(payload, None))
+                } else {
+                    Ok(tool_ok_json(payload, None, false))
+                }
             }
             other => Ok(tool_not_found(other)),
         }
@@ -234,7 +239,11 @@ impl McpSession {
             }
         };
         drop(hb);
-        Ok(tool_ok_json(payload, None, false))
+        if is_tool_level_error_payload(&payload) {
+            Ok(tool_error_json(payload, None))
+        } else {
+            Ok(tool_ok_json(payload, None, false))
+        }
     }
 
     async fn run_read(
@@ -252,6 +261,9 @@ impl McpSession {
             .read_prepared(&req, prepared, ctx.cancel, hb_ref, screen_budget)
             .await;
         drop(hb);
+        if is_tool_level_error_payload(&result) {
+            return Ok(tool_error_json(result, None));
+        }
         let omit_unselected =
             !req.wait_for_output && req.offset_bytes.is_none() && req.stderr_offset_bytes.is_none();
         Ok(tool_read_ok_json(result, None, omit_unselected, req.stream))

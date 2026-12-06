@@ -722,7 +722,9 @@ fn multi_slice_isolates_per_slice_errors_while_preserving_valid_slices() {
     assert!(
         all_failed.is_error
             && all_failed.text.contains("missing1.rs")
-            && all_failed.text.contains("missing2.rs"),
+            && all_failed.text.contains("missing2.rs")
+            && all_failed.text.contains("Path does not exist:")
+            && !all_failed.text.contains("os error"),
         "{}",
         all_failed.text
     );

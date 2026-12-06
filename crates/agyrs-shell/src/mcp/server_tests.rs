@@ -1618,3 +1618,103 @@ async fn job_wait_verify_compact_compacts_exited_job_and_skips_running_job_via_m
     })
     .await;
 }
+
+#[tokio::test]
+async fn tool_level_errors_return_is_error_true_while_nonzero_exit_stays_false() {
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, _session| async move {
+            let _ = client
+                .request(
+                    "initialize",
+                    json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                )
+                .await;
+
+            // Missing log/job handles -> isError: true without structuredContent.
+            for (tool, args, code) in [
+                ("log_read", json!({ "log_id": "log-missing" }), "LOG_NOT_FOUND"),
+                ("job_wait", json!({ "job_id": "job-missing" }), "JOB_NOT_FOUND"),
+                ("job_kill", json!({ "job_id": "job-missing" }), "JOB_NOT_FOUND"),
+                (
+                    "job_kill",
+                    json!({ "job_ids": ["job-missing-1", "job-missing-2"] }),
+                    "JOB_NOT_FOUND",
+                ),
+                (
+                    "exec",
+                    json!({ "command": "echo hi", "cwd": r"Z:\agyrs-definitely-missing-dir-404" }),
+                    "INVALID_CWD",
+                ),
+            ] {
+                let res = client.call_tool(tool, args).await;
+                assert_eq!(res["isError"], Value::Bool(true), "{tool}: {res}");
+                assert!(res.get("structuredContent").is_none(), "{tool}: {res}");
+                assert!(
+                    res["content"][0]["text"].as_str().unwrap().contains(code),
+                    "{tool}: {res}"
+                );
+            }
+
+            // Normal command non-zero exit stays isError: false/absent.
+            let nz = client
+                .call_tool("exec", json!({ "command": "exit 7" }))
+                .await;
+            assert!(nz.get("isError").is_none(), "non-zero exit: {nz}");
+            let nz_body: Value =
+                serde_json::from_str(nz["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(nz_body["exit_code"], json!(7));
+
+            // Readiness wait timeout keeps isError: false/absent.
+            let started = client
+                .call_tool_json("job_start", json!({ "command": "sleep 5" }))
+                .await;
+            let job_id = started["job_id"].as_str().unwrap().to_string();
+            let timeout_res = client
+                .call_tool(
+                    "job_wait",
+                    json!({
+                        "job_id": job_id,
+                        "wait_ms": 50,
+                        "ready": { "text": "NEVER_APPEARS" }
+                    }),
+                )
+                .await;
+            assert!(
+                timeout_res.get("isError").is_none(),
+                "ProcessReadyTimeout must not set isError: {timeout_res}"
+            );
+            let timeout_body: Value =
+                serde_json::from_str(timeout_res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(timeout_body["wait_reason"], json!("timeout"));
+
+            let _ = client
+                .call_tool_json("job_kill", json!({ "job_id": job_id, "discard": true }))
+                .await;
+
+            // job_start readiness wait timeout keeps isError: false/absent too.
+            let start_timeout = client
+                .call_tool(
+                    "job_start",
+                    json!({
+                        "command": "sleep 5",
+                        "ready": { "text": "NEVER_APPEARS", "wait_ms": 50 }
+                    }),
+                )
+                .await;
+            assert!(
+                start_timeout.get("isError").is_none(),
+                "job_start ready timeout must not set isError: {start_timeout}"
+            );
+            let start_timeout_body: Value =
+                serde_json::from_str(start_timeout["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            let start_id = start_timeout_body["job_id"].as_str().unwrap().to_string();
+            let _ = client
+                .call_tool_json("job_kill", json!({ "job_id": start_id, "discard": true }))
+                .await;
+            drop(client);
+        },
+    )
+    .await;
+}

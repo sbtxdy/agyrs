@@ -15,6 +15,18 @@ fn main() {
         std::process::exit(win32::run_console_break_helper(&args));
     }
 
+    let is_meta_only = matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help" | "-v" | "-V" | "--version" | "--build-info")
+    );
+    if !is_meta_only
+        && let Err(err) =
+            agyrs_core::env_flags::validate_bool_env_vars(agyrs_core::env_flags::SHELL_BOOL_ENV_VARS)
+    {
+        eprintln!("[{PACKAGE_NAME}] {err}");
+        std::process::exit(2);
+    }
+
     win32::suppress_wer_dialogs();
 
     let rt = tokio::runtime::Builder::new_multi_thread()

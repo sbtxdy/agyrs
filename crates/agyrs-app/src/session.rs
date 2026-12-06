@@ -262,10 +262,9 @@ impl McpHandler for UnifiedSession {
 
     fn prepare_arguments(&self, name: &str, args: Value) -> Result<Value, RpcError> {
         let Some(entry) = self.registry.find(name) else {
-            if Registry::is_shell_name(name) {
-                return self.shell.prepare_arguments(name, args);
-            }
-            return Err(RpcError::invalid_params(format!("Unknown tool: {name}")));
+            // Defer disabled/retired/unknown tool errors to `call_tool` so all surfaces return a
+            // consistent MCP `isError: true` payload (after verifying params.arguments shape).
+            return self.shell.prepare_arguments(name, args);
         };
         match entry.engine {
             Engine::Code(_) => parse_tool_arguments_owned(entry.name, args)
@@ -286,7 +285,23 @@ impl McpHandler for UnifiedSession {
                     // The shell session supplies the disabled-tool error for known shell tools.
                     return self.shell.call_tool(name, args, ctx).await;
                 }
-                return json!({"isError": true, "content":[{"type":"text", "text":format!("Unknown tool: {name}")}]});
+                let bare = name.strip_prefix("agyrs_agyrs_").unwrap_or(&name);
+                let msg = match bare {
+                    "doctor" => {
+                        "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.".to_string()
+                    }
+                    "wsl_doctor" => {
+                        "MCP error -32602: Tool 'wsl_doctor' not found; moved to CLI: run 'agyrs wsl-doctor --json'.".to_string()
+                    }
+                    "port_listeners" => {
+                        "MCP error -32602: Tool 'port_listeners' not found; moved to CLI: run 'agyrs port-listeners <PORT> --json'.".to_string()
+                    }
+                    "file_locks" => {
+                        "MCP error -32602: Tool 'file_locks' not found; moved to CLI: run 'agyrs file-locks <PATH> --json'.".to_string()
+                    }
+                    _ => format!("MCP error -32602: Tool {name} not found"),
+                };
+                return json!({"isError": true, "content":[{"type":"text", "text": msg}]});
             };
             match entry.engine {
                 Engine::Shell => self.shell.call_tool(entry.name.to_owned(), args, ctx).await,

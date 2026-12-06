@@ -543,6 +543,37 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
         ]
     );
     assert!(!ro_names.contains(&"apply_edits"));
+
+    let with_exec = crate::tools::register_tools_with_services(
+        None,
+        false,
+        None,
+        crate::edit_services::EditServices::default().with_command_execution(true),
+    );
+    let without_exec = crate::tools::register_tools_with_services(
+        None,
+        false,
+        None,
+        crate::edit_services::EditServices::default().with_command_execution(false),
+    );
+    assert_eq!(
+        with_exec
+            .iter()
+            .find(|t| t.name == "apply_edits")
+            .unwrap()
+            .definition["annotations"]["openWorldHint"]
+            .as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        without_exec
+            .iter()
+            .find(|t| t.name == "apply_edits")
+            .unwrap()
+            .definition["annotations"]["openWorldHint"]
+            .as_bool(),
+        Some(false)
+    );
 }
 
 #[test]

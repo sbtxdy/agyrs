@@ -34,6 +34,14 @@ pub use tool::{
 
 pub type OutlineRuntimeConfig = ToolRuntimeConfig;
 
+pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => format!("Path does not exist: {display}"),
+        std::io::ErrorKind::PermissionDenied => format!("Permission denied: {display}"),
+        _ => err.to_string(),
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TreeSitterAstAnalyzer;
 
