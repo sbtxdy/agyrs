@@ -92,6 +92,8 @@ Full templates (including `"--hot-reload"` and default budget env vars) live in 
 node scripts/verify-install.mjs --check-source
 ```
 
+- To verify real host tool calls, run `node scripts/verify-antigravity.mjs` from an authenticated `agy` installation. It checks a Rust search and two symbols against the local CLI, including returned text and file revisions. Pass an agyrs source checkout as the first argument to replay on fixed data. For a frozen baseline add `--oracle output-oracle.json`.
+
 </details>
 
 ## Benchmarks

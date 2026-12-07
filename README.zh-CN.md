@@ -92,6 +92,8 @@ pwsh -File scripts/sync-plugin.ps1
 node scripts/verify-install.mjs --check-source
 ```
 
+- 在已登录 `agy` 的机器上运行 `node scripts/verify-antigravity.mjs` 可验收真实宿主调用。脚本把 Rust 搜索、两个符号的正文和文件版本号与本地 CLI 逐项比对。第一个参数可指定固定的 agyrs 源码副本，已有冻结基线时加 `--oracle output-oracle.json`。
+
 </details>
 
 ## 实测对比

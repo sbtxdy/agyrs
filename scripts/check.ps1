@@ -122,7 +122,7 @@ try {
                 Invoke-Step "L3 release build" { cargo build --release }
                 Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe" }
                 Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs }
-                Invoke-Step "L3 unified execution, log and rollback E2E" { node --test tests/unified-blackbox.mjs }
+                Invoke-Step "L3 unified E2E and host event validation" { node --test tests/unified-blackbox.mjs tests/antigravity-host.mjs }
                 Invoke-Step "L3 Windows shell engine black-box E2E (17 cases)" {
                     $prevShellBin = $env:AGYRS_SHELL_BIN
                     $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
