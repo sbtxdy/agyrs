@@ -36,6 +36,8 @@ Native Windows shell server for Git, builds, tests, scripts and native programs 
 
 ## Batches & Background Jobs
 
+Each `commands[]` item can override individual `options` fields. Unspecified fields inherit the batch defaults. Use `verify_compact: "on_fail"` for ordinary previews on success and compact diagnostics on failure.
+
 | Need | Tool & key parameters |
 | :--- | :--- |
 | Combine 2–16 independent commands (up to 8 concurrent) or sequential gates | `exec_batch` (1–16 `commands[]`) with `omit_passing_output: true` (keeps `log_id`) and `fail_fast`. Sequential gates: `concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`. Inspect `failure_summary`, `success_log_summary`, `not_started_summary`, `handoff_summary` by 0-based `index`. |

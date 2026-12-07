@@ -93,6 +93,7 @@ node scripts/verify-install.mjs --check-source
 ```
 
 - 在已登录 `agy` 的机器上运行 `node scripts/verify-antigravity.mjs` 可验收真实宿主调用。脚本把 Rust 搜索、两个符号的正文和文件版本号与本地 CLI 逐项比对。第一个参数可指定固定的 agyrs 源码副本，已有冻结基线时加 `--oracle output-oracle.json`。
+- 加 `--workflows` 可验收定义搜索返回正文和版本、多片预算下的符号读取，以及按符号预演编辑。宿主返回的文本逐项与同一构建的 CLI 比对。
 
 </details>
 

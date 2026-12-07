@@ -93,6 +93,7 @@ node scripts/verify-install.mjs --check-source
 ```
 
 - To verify real host tool calls, run `node scripts/verify-antigravity.mjs` from an authenticated `agy` installation. It checks a Rust search and two symbols against the local CLI, including returned text and file revisions. Pass an agyrs source checkout as the first argument to replay on fixed data. For a frozen baseline add `--oracle output-oracle.json`.
+- Use `--workflows` to compare definition bodies and revisions, budgeted symbol reads and symbol-scoped edit previews through the installed `agy` host against the same CLI build.
 
 </details>
 

@@ -14,6 +14,7 @@ Workflow for coordinated multi-file changes, symbol refactors, and TDD red-green
 - Single-file edits without rename/delete, CAS `expected_rev`, strict syntax gate, or inline `verify` stay on built-in `edit_file` (`Edits[]`).
 - Read target regions via `read_slices` / `agyrs read` and copy each file's `rev` into `expected_rev` (re-based automatically on unique hunks unless `strict_rev: true` / `--strict-rev` is set). For single-hunk edits, use flat shorthand `{ path, target, replacement, ... }` (mutually exclusive with `hunks`/`create`/`delete`/`patch`); for unified diffs pass `{ path, expected_rev, patch }`. Prefer `start_line`/`end_line` bounds over `regex`/`replace_all`. Remember `end_target` replaces a **whole-line** range and `insert: "before"|"after"` inserts **whole lines**.
 
+- For a literal edit in a named function, include `symbol` on the hunk. Scope requires a declaration with provable whole boundary lines. If its boundaries overlap other code, use a unique literal anchor. A standard unified diff checks its declared counts. Use an explicit `@@ @@` hunk to omit counts and supply unique source context. A dry run reports the source revision and exported signature changes.
 ### 2. Dry-Run Diff & Syntax Gate (Mandatory for High-Risk Batches)
 - For **`>=3` files**, **renames/deletes**, or **structural refactors**, preview first:
   - **MCP**: `apply_edits({ edits, dry_run: true, show_diff: true, syntax_check: "strict" })`
@@ -24,6 +25,7 @@ Workflow for coordinated multi-file changes, symbol refactors, and TDD red-green
 - Before large multi-step refactors in an MCP/IPC session, optionally call `checkpoint({ action: "mark", label: "before-refactor" })` to inspect (`diff`, optional `paths`) or selectively undo (`rollback`) session edits without touching `git`. Checkpoint journal storage defaults to `128 MiB` (`AGYRS_CHECKPOINT_MAX_BYTES`: `16 MiB`–`1 GiB`).
 - Commit coupled files in **one** transaction (`best_effort: false` default; set `best_effort: true` only for `>=3` independent files).
 - With command execution enabled, attach inline `verify` for one deterministic `<15s` check. Use `verify_cwd` to set its working directory and `verify_timeout_ms` for its timeout (`1000..=150000` ms). Set the output limit with `max_verify_chars`, defaulting to `6000` compacted chars. Add `rollback_on_verify_fail: true` (`--rollback-on-verify-fail`) on speculative edits to auto-restore disk on verify failure. Page clipped verify output via the returned `log_id` with `log_read`; run slower checks via `exec`, `job_start`, or CLI `agyrs verify`.
+- Select `verify_shell` (`bash`, `pwsh`, or `python`) for inline checks. When `job_wait` is available and rollback is disabled, `verify_foreground_wait_ms` can return a `job_id` before the hard `verify_timeout_ms`. Continue that job to obtain its verification result.
 - With `-SkipShell`, `--profile code`, or a tool selection that disables command execution, omit `verify` and `verify_cwd` from `apply_edits`. After the edit commits, run the relevant check in the host shell.
 
 ### 4. Compact Red-Green Loop & Caller Self-Check

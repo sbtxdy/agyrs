@@ -421,6 +421,24 @@ test('a failed edit verification exposes all original bytes, one launch and the 
   assert.ok(records.some(row => row.audit_id === launches[0].audit_id && row.phase === 'finish' && row.exit_code === 23))
 })
 
+test('a clipped multi-file edit receipt preserves the verification job in both MCP outputs', options, async t => {
+  const { client, dir } = await connect(t)
+  const edits = Array.from({ length: 90 }, (_, i) => ({
+    path: i + '-' + 'long-name-'.repeat(12) + '.txt', create: 'ok\n',
+  }))
+  const result = await call(client, 'apply_edits', {
+    cwd: dir, edits, verify_shell: 'bash', verify: 'sleep 0.4 && echo verified',
+    verify_foreground_wait_ms: 5, verify_timeout_ms: 10000,
+  })
+  assert.equal(Boolean(result.isError), false, text(result))
+  const { effects, verify_status, job_id } = result.structuredContent
+  assert.equal(effects, 'applied')
+  assert.equal(verify_status, 'running')
+  assert.match(job_id, /^job-/)
+  assert.ok(text(result).split('\n')[0].includes(job_id), 'text-only host must see the handle on the first line')
+  const settled = await shell(client, 'job_wait', { job_id, wait_ms: 5000, verify_compact: false })
+  assert.equal(settled.exit_code, 0)
+})
 for (const reason of ['timeout', 'cancel']) {
   for (const rollback of [true, false]) {
     test(reason + ' kills the verification subtree and respects rollbackOnVerifyFail=' + rollback, options, async t => {
