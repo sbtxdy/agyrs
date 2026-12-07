@@ -128,6 +128,58 @@ async fn symbol_scope_uses_the_snapshot_and_keeps_stale_rebases_globally_unique(
 }
 
 #[tokio::test]
+async fn rust_symbol_scope_owns_attributes_but_rejects_shared_boundary_lines() {
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::sync::Arc;
+    let dir = TestDir::new("rust-attribute-scope");
+    let path = dir.path().join("lib.rs");
+    for (source, symbol, target, allowed) in [
+        (
+            "#[inline]\n// applies to f\n#[allow(dead_code)]\nfn f() { work(); }\nfn g() { work(); }\n",
+            "f",
+            "work()",
+            true,
+        ),
+        (
+            "#[derive(Debug)]\nstruct S { value: usize }",
+            "S",
+            "Debug",
+            true,
+        ),
+        (
+            "struct S;\nimpl S {\n    #[inline]\n    fn f() { work(); }\n}\n",
+            "S::f",
+            "work()",
+            true,
+        ),
+        (
+            "fn g() {} #[inline]\nfn f() { work(); }\n",
+            "f",
+            "work()",
+            false,
+        ),
+        (
+            "#[inline]\nfn f() { work(); } fn g() {}\n",
+            "f",
+            "work()",
+            false,
+        ),
+    ] {
+        fs::write(&path, source).unwrap();
+        let out = crate::run_apply_edits_with_provider(
+            json!({"edits":[{"path":"lib.rs", "symbol":symbol, "target":target, "replacement":"Changed"}]}),
+            dir.path(), default_cfg(), Some(Arc::new(TreeSitterAstAnalyzer))
+        ).await;
+        assert_eq!(!out.is_error, allowed, "{source}\n{}", out.text);
+        let expected = if allowed {
+            source.replacen(target, "Changed", 1)
+        } else {
+            source.to_owned()
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+}
+#[tokio::test]
 async fn symbol_scope_rejects_rows_shared_with_other_code() {
     use agyrs_outline::TreeSitterAstAnalyzer;
     use std::sync::Arc;

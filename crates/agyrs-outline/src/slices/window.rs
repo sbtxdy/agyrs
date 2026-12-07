@@ -8,6 +8,7 @@ use std::fmt::Write;
 #[derive(Clone)]
 pub(super) struct SliceMember {
     order: usize,
+    is_symbol: bool,
     start: usize,
     end: usize,
     anchor: usize,
@@ -54,6 +55,9 @@ pub(super) struct Window {
 }
 
 impl Window {
+    pub(super) fn has_symbol(&self) -> bool {
+        self.members.iter().any(|m| m.is_symbol)
+    }
     pub(super) fn orders(&self) -> Vec<usize> {
         self.members.iter().map(|m| m.order).collect()
     }
@@ -271,6 +275,7 @@ pub(super) fn merge_selectors(
         };
         members.push(SliceMember {
             order: *index,
+            is_symbol: matches!(selector, Selector::Symbol { .. }),
             start: range.start,
             end: range.end,
             anchor: range.anchor,

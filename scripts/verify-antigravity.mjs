@@ -114,7 +114,7 @@ function verifyWorkflowOutputs(requests) {
   }
   if (!requests.read_slices.output.includes(searchRev) ||
       !requests.read_slices.output.includes('self.content_loaded') ||
-      !requests.read_slices.output.includes('start_line=')) {
+      !requests.read_slices.output.includes('[resume slice: ')) {
     throw new Error('Budgeted multi-symbol read must include the short body and continuation')
   }
   if (!requests.apply_edits.output.includes(searchRev) ||

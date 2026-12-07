@@ -1,5 +1,8 @@
 //! Prove that the whole-line window used by an edit belongs to one declaration.
-use agyrs_core::{OutlineSymbol, lang::detect_file_lang};
+use agyrs_core::{
+    OutlineSymbol,
+    lang::{FileLang, detect_file_lang},
+};
 use std::ops::Range;
 use std::path::Path;
 use tree_sitter::Node;
@@ -60,6 +63,28 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     }
 }
 
+// Rust outer attributes are siblings of their declaration. Check both byte
+// endpoints so code sharing either boundary line cannot enter the edit scope.
+fn rust_attributed_declaration<'tree>(
+    root: Node<'tree>,
+    range: &Range<usize>,
+) -> Option<Node<'tree>> {
+    let mut node = root.named_descendant_for_byte_range(range.start, range.start + 1)?;
+    if node.kind() != "attribute_item" || node.start_byte() != range.start {
+        return None;
+    }
+    while matches!(
+        node.kind(),
+        "attribute_item" | "line_comment" | "block_comment"
+    ) {
+        if node.has_error() || node.end_byte() >= range.end {
+            return None;
+        }
+        node = node.next_sibling()?;
+    }
+    (node.end_byte() == range.end && !node.has_error()).then_some(node)
+}
+
 pub(crate) fn owns_complete_lines(
     path: &Path,
     source: &str,
@@ -75,8 +100,10 @@ pub(crate) fn owns_complete_lines(
     let Some(range) = trimmed_line_range(source, start, end) else {
         return false;
     };
-    let Some(tree) = detect_file_lang(path).and_then(|lang| parse_tree_for_lang(lang, source))
-    else {
+    let Some(lang) = detect_file_lang(path) else {
+        return false;
+    };
+    let Some(tree) = parse_tree_for_lang(lang, source) else {
         return false;
     };
     let Some(node) = tree
@@ -85,10 +112,16 @@ pub(crate) fn owns_complete_lines(
     else {
         return false;
     };
-    if node.byte_range() != range || node.has_error() {
+    let declaration = if lang == FileLang::Rust
+        && let Some(item) = rust_attributed_declaration(tree.root_node(), &range)
+    {
+        item
+    } else if node.byte_range() == range && !node.has_error() {
+        node
+    } else {
         return false;
-    }
-    declaration_name(node)
+    };
+    declaration_name(declaration)
         .and_then(|n| source.get(n.byte_range()))
         .is_some_and(|name| name == symbol.name)
 }

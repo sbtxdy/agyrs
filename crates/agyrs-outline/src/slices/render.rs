@@ -83,6 +83,10 @@ struct Writer<'a> {
     allow_truncation: bool,
 }
 
+fn resume_slice(path: &str, start: usize, end: usize) -> String {
+    let slice = serde_json::json!({ "path": path, "start_line": start, "end_line": end });
+    format!("[resume slice: {slice}]")
+}
 fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
     let rem = loc.remaining_after;
     let plural = if rem == 1 { "" } else { "s" };
@@ -247,7 +251,16 @@ impl<'a> Writer<'a> {
                 return None;
             }
             let prefix = if self.output.is_empty() { "" } else { "\n" };
-            let notes = format_truncation_notes(loc, prefix);
+            let notes = match (entries[loc.entry_idx], loc.kind) {
+                (
+                    Entry::Slice(file, w, _),
+                    LocKind::SliceMid { line, .. } | LocKind::SliceOmitted { line },
+                ) if w.has_symbol() => vec![format!(
+                    "{prefix}{}",
+                    resume_slice(&file.display, line, w.end)
+                )],
+                _ => format_truncation_notes(loc, prefix),
+            };
             let next_hint = format_remaining_slices_hint(entries, loc.entry_idx);
             let next_hint_chars = next_hint.as_deref().map_or(0, |h| h.chars().count());
             // Prefer keeping the compact `[next: ...]` target list on normal budgets without
@@ -382,6 +395,9 @@ fn render_fair(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Option<Stri
         raw_chars.push(complete.as_ref().map_or(chars, |s| s.chars().count()));
         raw_bytes.push(complete.as_deref().map_or(bytes, wire_bytes));
         let hint = match entry {
+            Entry::Slice(file, w, _) if w.has_symbol() => {
+                resume_slice(&file.display, w.start, w.end)
+            }
             Entry::Slice(file, w, _) => format!(
                 "[{}: continue from start_line={}, end_line={}]",
                 file.display, w.start, w.end
@@ -480,6 +496,12 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
                 .max(row.map_or(0, |r| r.chars().count()));
             let mut suffixes = Vec::new();
             if line < window.end {
+                if window.has_symbol() {
+                    suffixes.push(format!(
+                        "]\n{}",
+                        resume_slice(&file.display, line + 1, window.end)
+                    ));
+                }
                 if let Some(more) = &more_suffix {
                     suffixes.push(format!("; continue from start_line={}{more}]", line + 1));
                 }

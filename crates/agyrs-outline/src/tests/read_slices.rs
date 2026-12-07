@@ -571,6 +571,47 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
 }
 
 #[test]
+fn truncated_symbol_returns_a_replayable_slice_for_its_remaining_lines() {
+    let ws = TempWorkspace::new("read-symbol-resume");
+    let body = (1..=30)
+        .map(|n| format!("    work({n});\n"))
+        .collect::<String>();
+    ws.write(
+        "a.rs",
+        &format!("fn example() {{\n{body}}}\nfn unrelated() {{}}\n"),
+    );
+    let first = read(
+        &ws,
+        json!({"slices":[{"path":"a.rs","symbol":"example"}],"max_chars":220}),
+    );
+    let (before, hint) = first
+        .text
+        .split_once("[resume slice: ")
+        .expect("resume hint");
+    let slice: serde_json::Value =
+        serde_json::from_str(hint.trim().strip_suffix(']').unwrap()).unwrap();
+    let last_line: usize = before
+        .trim_end()
+        .lines()
+        .last()
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        slice,
+        json!({"path":"a.rs","start_line":last_line + 1,"end_line":32})
+    );
+    let rest = read(&ws, json!({"slices":[slice]}));
+    assert!(
+        !rest.is_error && rest.text.contains("32:}") && !rest.text.contains("unrelated"),
+        "{}",
+        rest.text
+    );
+}
+#[test]
 fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
     let ws = TempWorkspace::new("read-remaining-slices");
     let a_long: String = (1..=30)
