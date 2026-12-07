@@ -107,9 +107,7 @@ struct NarrowedSpan<'a> {
     replacement: &'a str,
 }
 
-fn narrow_span<'a>(normalized_original: &str, span: &'a MatchSpan) -> Option<NarrowedSpan<'a>> {
-    let old = &normalized_original[span.start..span.end];
-    let new = span.replacement.as_str();
+fn narrow_span<'a>(start: usize, old: &str, new: &'a str) -> Option<NarrowedSpan<'a>> {
     if old == new {
         return None;
     }
@@ -142,8 +140,8 @@ fn narrow_span<'a>(normalized_original: &str, span: &'a MatchSpan) -> Option<Nar
     }
 
     Some(NarrowedSpan {
-        start: span.start + prefix,
-        end: span.end - suffix,
+        start: start + prefix,
+        end: start + old.len() - suffix,
         replacement: &new_rem[..new_rem.len() - suffix],
     })
 }
@@ -170,7 +168,8 @@ fn build_raw_text_spans(
     let mut line_cursor = 0usize;
 
     for span in spans {
-        let Some(narrowed) = narrow_span(normalized_original, span) else {
+        let old = &normalized_original[span.start..span.end];
+        let Some(narrowed) = narrow_span(span.start, old, &span.replacement) else {
             continue;
         };
         line_cursor += count_newlines(&norm_bytes[norm_cursor..narrowed.start]);
@@ -182,6 +181,25 @@ fn build_raw_text_spans(
         let raw_end = narrowed.end + eol.crlf_count_before(end_line);
         norm_cursor = narrowed.end;
 
+        // With the same number of breaks, edit the corresponding line bodies in place.
+        // The splice then copies both the original separators and untouched encoded text.
+        let breaks = end_line - start_line;
+        if breaks > 0 && count_newlines(narrowed.replacement.as_bytes()) == breaks {
+            let old_lines = normalized_original[narrowed.start..narrowed.end].split('\n');
+            let new_lines = narrowed.replacement.split('\n');
+            let mut raw_pos = raw_start;
+            for (index, (old, new)) in old_lines.zip(new_lines).enumerate() {
+                if let Some(change) = narrow_span(raw_pos, old, new) {
+                    result.push(RawTextSpan {
+                        raw_start: change.start,
+                        raw_end: change.end,
+                        rendered_replacement: change.replacement.to_owned(),
+                    });
+                }
+                raw_pos += old.len() + 1 + usize::from(eol.is_crlf(start_line + index));
+            }
+            continue;
+        }
         let local_eol = eol.local_eol_for_lines(start_line, end_line);
         let rendered_replacement = if local_eol == "\r\n" && narrowed.replacement.contains('\n') {
             narrowed.replacement.replace('\n', "\r\n")
@@ -441,6 +459,30 @@ mod tests {
         )
         .expect("lossless gb18030 splice");
         assert_eq!(out, vec![0x80, b'\r', b'\n', 0xCE, 0xC4, b'\n']);
+    }
+
+    #[test]
+    fn multiline_edit_preserves_original_gb18030_bytes_between_changed_lines() {
+        // GB18030 decodes the single byte 0x80 as €, but re-encoding € produces two bytes.
+        let raw = b"old\r\n\x80\nold";
+        let norm = "old\n€\nold";
+        let span = MatchSpan {
+            start: 0,
+            end: norm.len(),
+            replacement: "new\n€\nnew".to_string(),
+            hunk_index: 0,
+        };
+        let edited = apply_spans_lossless_bytes(
+            raw,
+            "old\r\n€\nold",
+            norm,
+            &[span],
+            DetectedEncoding::Gb18030,
+            false,
+            "legacy.txt",
+        )
+        .expect("edit GB18030 context");
+        assert_eq!(edited, b"new\r\n\x80\nnew");
     }
 
     #[test]

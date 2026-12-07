@@ -184,6 +184,87 @@ test('resident search follows file name casing through edits and checkpoint roll
   await compareWithFreshSession(names[0], 'widget-content-0')
 })
 
+test('read then edit preserves mixed line endings and a newer manual edit', options, async t => {
+  const { client, dir, state } = await connect(t)
+  const path = '双语.txt'
+  const file = join(dir, path)
+  const encoded = body => Buffer.from('\uFEFF' + body, 'utf16le')
+  const initial = '备注\r\n名称=旧\r\n保留中文\n值=旧\r\n尾行'
+  writeFileSync(file, encoded(initial))
+
+  const cliRead = spawnSync(executable, ['read', '--no-ipc', path], {
+    cwd: dir, encoding: 'utf8', timeout: 5000, windowsHide: true,
+    env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+  })
+  assert.equal(cliRead.status, 0, cliRead.stderr)
+  const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path }] })
+  assert.equal(Boolean(read.isError), false, text(read))
+  assert.ok(cliRead.stdout.includes('保留中文'), cliRead.stdout)
+  assert.ok(text(read).includes('保留中文'), text(read))
+  const rev = createHash('sha256').update(initial.replaceAll('\r\n', '\n')).digest('hex').slice(0, 12)
+  assert.ok(cliRead.stdout.includes('rev:' + rev), cliRead.stdout)
+  assert.ok(text(read).includes('rev:' + rev), text(read))
+
+  const manual = initial.replace('备注', '手工备注')
+  const target = '名称=旧\n保留中文\n值=旧'
+  const replacement = '名称=新\n保留中文\n值=新'
+  const request = { cwd: dir, edits: [{ path, expected_rev: rev, target, replacement }] }
+  const ambiguous = encoded(manual + '\n' + target)
+  writeFileSync(file, ambiguous)
+  const conflict = await call(client, 'apply_edits', request)
+  assert.equal(conflict.isError, true, text(conflict))
+  assert.match(text(conflict), /ambiguous/)
+  assert.deepEqual(readFileSync(file), ambiguous)
+
+  writeFileSync(file, encoded(manual))
+  const applied = await call(client, 'apply_edits', request)
+  assert.equal(Boolean(applied.isError), false, text(applied))
+  assert.deepEqual(readFileSync(file), encoded('手工备注\r\n名称=新\r\n保留中文\n值=新\r\n尾行'))
+})
+
+test('foreground handoff pages both Chinese output streams through the final error', options, async t => {
+  const { client, dir } = await connect(t)
+  const stdout = '标准输出😀\n'.repeat(19)
+  const stderr = '警告🌱\n'.repeat(11) + '最后一条错误\n'
+  writeFileSync(join(dir, 'produce.mjs'), [
+    "import { appendFileSync, existsSync } from 'node:fs'",
+    "import { setTimeout as delay } from 'node:timers/promises'",
+    "appendFileSync('launches.txt', 'once\\n')",
+    "while (!existsSync('continue')) await delay(10)",
+    'process.stdout.write(' + JSON.stringify(stdout) + ')',
+    'process.stderr.write(' + JSON.stringify(stderr) + ')',
+    'process.exitCode = 23',
+  ].join('\n'))
+
+  const started = await shell(client, 'exec', {
+    cwd: dir, command: 'node produce.mjs', foreground_wait_ms: 50, timeout_ms: 10000,
+  })
+  assert.ok(started.still_running && started.job_id, JSON.stringify(started))
+  writeFileSync(join(dir, 'continue'), '')
+  const finished = await shell(client, 'job_wait', { job_id: started.job_id, wait_ms: 5000 })
+  assert.equal(finished.exit_code, 23)
+  for (const [stream, expected] of [['stdout', stdout], ['stderr', stderr]]) {
+    const cursorKey = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
+    const nextKey = stream === 'stdout' ? 'next_offset' : 'next_stderr_offset'
+    const bytes = Buffer.from(expected)
+    let cursor = 0
+    while (cursor < bytes.length) {
+      const page = await shell(client, 'log_read', {
+        job_id: started.job_id, stream, [cursorKey]: cursor,
+        options: { tail_bytes: 13, strip_ansi: false },
+      })
+      assert.equal(page.exit_code, 23)
+      assert.equal(page[stream + '_bytes'], bytes.length)
+      assert.equal(page[stream + '_offset'], cursor)
+      const next = page[nextKey]
+      assert.ok(next > cursor && next <= bytes.length, JSON.stringify(page))
+      assert.deepEqual(Buffer.from(page[stream]), bytes.subarray(cursor, next))
+      cursor = next
+    }
+  }
+  assert.equal(readFileSync(join(dir, 'launches.txt'), 'utf8'), 'once\n')
+})
+
 test('job_wait returns reusable offsets for every split of a readiness marker', options, async t => {
   const { client, dir } = await connect(t)
   const marker = 'READY'
