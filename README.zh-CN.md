@@ -22,9 +22,11 @@
 
 **`agyrs`** 是一款面向 AI 编程代理（Google Antigravity 及任意标准 [MCP](https://modelcontextprotocol.io/) 客户端）的**原生 Rust 单一二进制双引擎工作台**，零外部 `rg` / LSP / Node.js / 脚本运行时依赖。它在 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）开创的批量加速与上下文预算理念上用 Rust 彻底重构，并融合原生 Windows 终端调度与宿主诊断引擎，以同一套工作区提供 **MCP + CLI 双壳**能力。
 
+**以下数据实测于 agyrs v2.0.0**
+
 | 热态全文搜索（p50） | 36 文件变更影响面瘦身 | 跨文件故障注入容错 | 常驻 MCP 冷启与开销 |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>落盘前 Tree-sitter 严格拦截 + 编译失败自动回滚</sub> | **`9.7 ms`**<br><sub>3 个常驻工具 · 默认内联预算 `9.8 KB`</sub> |
+| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>3 个常驻工具 · 默认内联预算 `9.8 KB`</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-zh.gif" alt="原生工具 vs agy-fast v0.3.4 vs agyrs v2.0.0 实测对比：响应速度、上下文压缩、故障注入容错与双引擎能力" width="100%" />
@@ -105,7 +107,7 @@ node scripts/verify-install.mjs --check-source
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
 | **36 文件 Commit 影响面**（`4cdd2ce`） | `git diff` `301 ms` / `160 KB` | 无对应工具 | **`115.7 ms` / `~5.4 KB`**（缩小 **30×** + 调用方） |
 | **模块依赖图与环检测**（386 文件） | 无对应工具 | 无对应工具 | 冷 `152.9 ms` / 热 **`2.7 ms`**（检出 12 环） |
-| **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **`syntax_check: strict` 落盘前拦截 + 自动回滚** |
+| **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **严格语法检查在落盘前拦截了错误。启用回滚后，编译校验失败会恢复原文件。** |
 | **51 个单测输出降噪**（`cargo test`） | 全量 `5.0 KB`（66 行） | `258 B`（误抓末尾 Doc-tests 报 `0 passed`） | **`425 B`**（准确聚合 `51 passed` + `log_read` 反查） |
 | **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **后台作业、四壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py/WSL + `job_*` + 4 项诊断 + 脱敏审计** |
@@ -126,7 +128,7 @@ node scripts/verify-install.mjs --check-source
 
 - **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
 - **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`agyrs diff-impact` 调用方影响面与 `agyrs dep-graph` Tarjan 环检测。
-- **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 净增语法门禁、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verify_cwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify` 与可选自动回滚。
+- **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 检查（`syntax_check` 默认 `warn`，设为 `strict` 时拦截新增语法错误）、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verify_cwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail` 默认 `false`，设为 `true` 时校验失败会撤回本次编辑）。
 - **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、布尔环境变量失败即闭（fail-closed）校验、按 profile 与只读权限作用域裁剪的 4 份 MCP Skill Prompt/Resource（`skill://agyrs-*/SKILL.md`）、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
 
 ## 工具能力一览
@@ -152,7 +154,7 @@ node scripts/verify-install.mjs --check-source
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、`options.verify_compact` 构建压噪、超时/取消无损转后台 |
+| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、`options.verify_compact` 构建压噪。MCP 前台等待 `foreground_wait_ms` 到期或调用被取消时，可将仍在运行的命令交给后台。命令达到 `timeout_ms` 时会尝试终止进程树。一次性 CLI 等待命令结束，取消时终止进程树 |
 | `exec_batch` | 并行或串行命令门禁 | 并发执行或串行门禁（`concurrency: 1`、`fail_fast`、`omit_passing_output`、`options.verify_compact`） |
 | `log_read` | 日志快照、分页续读与 RE2 正则筛选 | 磁盘转存分页、动态紧凑首屏拟合、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
@@ -204,7 +206,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>正在运行 MCP 服务时如何安全升级 <code>agyrs.exe</code>？</b></summary>
 
-直接再次运行 `pwsh -File scripts/sync-plugin.ps1`（可加 `-Verify` 做双层指纹对账）。脚本不会强杀运行中的宿主进程，而是通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置，并自动通知启用了 `--hot-reload`（Windows 模板默认开启；`-NoReload` 仅跳过本次同步发送 reload 信号，关闭常驻 `--hot-reload` 代理应在 `mcp_config.json` `env` 设置 `AGYRS_HOT_RELOAD=0`，重跑 `sync-plugin.ps1` 也会自动剥离 `args` 中的 `--hot-reload`）的常驻代理在空闲时无损蓝绿切换新进程，无需重启会话（也可通过 `agyrs reload --status` / `agyrs reload` 手动查看或触发）。
+运行 `pwsh -File scripts/sync-plugin.ps1` 完成升级。需要核对安装文件和二进制指纹时，升级后再单独运行 `pwsh -File scripts/sync-plugin.ps1 -Verify`。脚本不会强杀运行中的宿主进程，而是通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置，并自动通知启用了 `--hot-reload`（Windows 模板默认开启；`-NoReload` 仅跳过本次同步发送 reload 信号，关闭常驻 `--hot-reload` 代理应在 `mcp_config.json` `env` 设置 `AGYRS_HOT_RELOAD=0`，重跑 `sync-plugin.ps1` 也会自动剥离 `args` 中的 `--hot-reload`）的常驻代理在空闲时无损蓝绿切换新进程，无需重启会话（也可通过 `agyrs reload --status` / `agyrs reload` 手动查看或触发）。
 
 </details>
 

@@ -23,11 +23,12 @@ Workflow for coordinated multi-file changes, symbol refactors, and TDD red-green
 ### 3. Atomic CAS Commit (+ Fast Verify & Optional Rollback)
 - Before large multi-step refactors in an MCP/IPC session, optionally call `checkpoint({ action: "mark", label: "before-refactor" })` to inspect (`diff`, optional `paths`) or selectively undo (`rollback`) session edits without touching `git`. Checkpoint journal storage defaults to `128 MiB` (`AGYRS_CHECKPOINT_MAX_BYTES`: `16 MiB`–`1 GiB`).
 - Commit coupled files in **one** transaction (`best_effort: false` default; set `best_effort: true` only for `>=3` independent files).
-- Attach inline `verify` (optional `verify_cwd`, `verify_timeout_ms` `1000..=150000` ms, defaulting to `6000` compacted chars) **only** for 1 deterministic `<15s` check. Add `rollback_on_verify_fail: true` (`--rollback-on-verify-fail`) on speculative edits to auto-restore disk on verify failure. Page clipped verify output via the returned `log_id` with `log_read`; run slower checks via `exec`, `job_start`, or CLI `agyrs verify`.
+- With command execution enabled, attach inline `verify` for one deterministic `<15s` check. Use `verify_cwd` to set its working directory and `verify_timeout_ms` for its timeout (`1000..=150000` ms). Set the output limit with `max_verify_chars`, defaulting to `6000` compacted chars. Add `rollback_on_verify_fail: true` (`--rollback-on-verify-fail`) on speculative edits to auto-restore disk on verify failure. Page clipped verify output via the returned `log_id` with `log_read`; run slower checks via `exec`, `job_start`, or CLI `agyrs verify`.
+- With `-SkipShell`, `--profile code`, or a tool selection that disables command execution, omit `verify` and `verify_cwd` from `apply_edits`. After the edit commits, run the relevant check in the host shell.
 
 ### 4. Compact Red-Green Loop & Caller Self-Check
 - Run the narrowest failing test (`agyrs verify --timeout 120 cargo test -p <crate> <test_name>`), fix exact `file:line`, and repeat until green.
-- Watch for automatic post-edit `[api-impact: ...]` hints on exported signature changes/removals (silent on body-only edits). Before handoff on multi-file refactors, run CLI `agyrs diff-impact --base main...WORKTREE` (reuses resident `--ipc` caches) to verify zero orphaned callers, then run **one** full regression pass.
+- Watch for automatic post-edit `[api-impact: ...]` hints on exported signature changes/removals (silent on body-only edits). For signature changes or removals, use `agyrs diff-impact` to locate potential callers and verify affected behavior with the project's relevant tests.
 
 ## Failure Recovery & Red Flags
 

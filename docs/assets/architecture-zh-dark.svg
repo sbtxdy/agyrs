@@ -35,7 +35,7 @@
     <path d="M15.5 32.5H21.5" stroke="#38BDF8" stroke-width="2.8" stroke-linecap="round"/>
     <path d="M30 8.5L21 22.5H26.5L24.5 35.5L33.5 21.5H28L30 8.5Z" fill="#FACC15"/>
     <text x="54" y="21" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="20" font-weight="800" fill="#F8FAFC">agyrs v4.0.0 — 原生 Rust 双引擎混合执行架构</text>
-    <text x="54" y="41" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="13" fill="#94A3B8">零外部 rg / LSP / Node.js 运行时依赖 · 单一二进制融合 MCP 服务与 CLI 双壳</text>
+    <text x="54" y="41" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="13" fill="#94A3B8">零外部 rg / LSP / Node.js 运行时依赖 · 单一二进制提供 MCP 服务与 CLI · 耗时数据实测于 v2.0.0</text>
   </g>
 
   <!-- Top Layer: Host Client + Fast Path -->
@@ -45,7 +45,7 @@
     <text x="22" y="30" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="16" font-weight="800" fill="#F8FAFC">AI 编程代理宿主（Antigravity / 任意 MCP 客户端）</text>
     <text x="22" y="52" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#94A3B8">按操作形态智能分流：轻量单点直走内置工具，复合/高危/终端任务汇聚到本地常驻 Rust 引擎</text>
     <rect x="22" y="60" width="320" height="20" rx="10" fill="rgba(34,197,94,0.14)" stroke="rgba(74,222,128,0.45)" stroke-width="1"/>
-    <text x="182" y="74" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11" font-weight="700" fill="#4ADE80">SessionStart 钩子 · 54.9 ms 注入仓库速览</text>
+    <text x="182" y="74" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11" font-weight="700" fill="#4ADE80">SessionStart 钩子 · 注入仓库速览</text>
 
     <!-- Connector Host -> Fast Path -->
     <line x1="688" y1="43" x2="732" y2="43" stroke="#64748B" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arrMuted)"/>
@@ -101,7 +101,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(249,115,22,0.18)" stroke="rgba(250,204,21,0.5)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#FDE047">apply_edits</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">原子 CAS · 严格语法门禁 · 自动回滚</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">原子 CAS · 严格检查与校验回滚按需启用</text>
     </g>
     <g transform="translate(22, 234)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
@@ -140,7 +140,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(56,189,248,0.15)" stroke="rgba(56,189,248,0.45)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7DD3FC">job_start / wait / kill</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">超时无损转后台 · CTRL_BREAK 清理整树</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">前台等待到期转后台 · CTRL_BREAK 清理整树</text>
     </g>
     <g transform="translate(22, 234)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>

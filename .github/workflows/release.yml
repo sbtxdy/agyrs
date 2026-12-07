@@ -73,15 +73,26 @@ jobs:
 
       - name: Package release archive
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          PKG_DIR="agyrs-${TAG}-windows-x86_64"
-          mkdir -p "dist/${PKG_DIR}"
-          cp "target/${{ env.TARGET }}/release/agyrs.exe" "dist/${PKG_DIR}/agyrs.exe"
-          cp LICENSE README.md README.zh-CN.md CHANGELOG.md SECURITY.md "dist/${PKG_DIR}/"
-          cp -R plugin skills scripts "dist/${PKG_DIR}/"
+          PKG_DIR="dist/agyrs-${RELEASE_TAG}-windows-x86_64"
+          mkdir -p "$PKG_DIR"
+          cp "target/$TARGET/release/agyrs.exe" "$PKG_DIR/agyrs.exe"
+          cp LICENSE AGENTS.md CHANGELOG.md CONTRIBUTING.md SECURITY.md "$PKG_DIR/"
+          cp -R docs plugin skills scripts specs "$PKG_DIR/"
 
-          pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${PKG_DIR}' -DestinationPath 'dist/${PKG_DIR}.zip' -Force"
+          # Cargo.toml at the ZIP root would switch the installer into source-build mode.
+          source_ref="$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then source_ref="$GITHUB_REF_NAME"; fi
+          manifest_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$source_ref/Cargo.toml"
+          for readme in README.md README.zh-CN.md; do
+            sed "s|](Cargo\.toml)|]($manifest_url)|g" "$readme" > "$PKG_DIR/$readme"
+          done
+          python -X utf8 .github/check-release-docs.py "$PKG_DIR"
+
+          export PKG_DIR
+          pwsh -NoProfile -Command 'Compress-Archive -LiteralPath $env:PKG_DIR -DestinationPath "$env:PKG_DIR.zip" -Force'
 
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4

@@ -22,9 +22,11 @@
 
 **`agyrs`** is a single-binary, native Rust **dual-engine (MCP + CLI)** workbench for AI coding agents (Google Antigravity and any standard [MCP](https://modelcontextprotocol.io/) client), with zero external `rg`, LSP, Node.js, or script runtime dependencies. Originating as a ground-up Rust rewrite of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (Node.js, MIT License), it unifies persistent in-memory code intelligence with a native Windows multi-shell & diagnostics engine in one Cargo workspace.
 
+**Benchmarks measured with agyrs v2.0.0**
+
 | Warm Full-Text Search (p50) | 36-File Diff Impact Shrink | Fault-Injection Safety Net | MCP Cold Start & Footprint |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Pre-commit Tree-sitter syntax gate + auto rollback on verify fail</sub> | **`9.7 ms`**<br><sub>3 eager tools · `9.8 KB` default inline budget</sub> |
+| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>3 eager tools · `9.8 KB` default inline budget</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-en.gif" alt="Native Tools vs agy-fast v0.3.4 vs agyrs v2.0.0 Benchmark: Latency, Context Compression, Fault Safety Net & Dual-Engine Extras" width="100%" />
@@ -105,7 +107,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
 | **36-File Commit Impact** (`4cdd2ce`) | `git diff` `301 ms` / `160 KB` | Not available | **`115.7 ms` / `~5.4 KB`** (**30×** smaller + callers) |
 | **Dependency Graph & Cycles** (386 files) | Not available | Not available | Cold `152.9 ms` / Warm **`2.7 ms`** (12 cycles) |
-| **Fault Injection: Syntax & Compile Fail** | No gate / no rollback (dirty disk) | Written to disk / no rollback (`isError: false`) | **`syntax_check: strict` pre-commit block + auto rollback** |
+| **Fault Injection: Syntax & Compile Fail** | No gate / no rollback (dirty disk) | Written to disk / no rollback (`isError: false`) | **Strict syntax checking blocked the edit. With rollback enabled, failed verification restored the original files.** |
 | **51-Test Output Compaction** (`cargo test`) | Raw `5.0 KB` (66 lines) | `258 B` (grabbed doc-tests `0 passed`) | **`425 B`** (accurate `51 passed` + `log_read` paging) |
 | **Short Command & 4-Way Parallel Gate** | `pwsh` `276 ms` / 4× `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **Background Jobs, Multi-Shell & Diagnostics** | `pwsh` only, no lock tool | Short sync `run_checks` only | **Bash/Pwsh/Py/WSL + `job_*` + 4 CLI diags + redaction** |
@@ -126,7 +128,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 
 - **Persistent RAM Workspace Engine**: OS file watcher (`notify`) + sharded trigram index + LRU content & AST caches with synchronous write-through invalidation on edits and rollbacks.
 - **Zero-LSP Code Intelligence**: Bundled Tree-sitter grammars + lightweight scanners for 32-language symbol outlines, API signature skeletons, comment/string AST filtering, `agyrs diff-impact` caller blast radius, and `agyrs dep-graph` Tarjan cycle detection.
-- **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit net-new Tree-sitter syntax gating, reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write & `verify_cwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root workspace siblings, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), configurable session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`), and inline `verify` with optional rollback.
+- **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit Tree-sitter checks (`syntax_check` defaults to `warn`, `strict` blocks new syntax errors), reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write & `verify_cwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root workspace siblings, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), configurable session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`), and inline `verify` (`rollback_on_verify_fail: true` restores committed edits on failure, default `false`).
 - **Native Windows Process & Handle Isolation**: Clean cold-spawn execution across 4 runtimes (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, fail-closed boolean env gates, 4 profile-scoped MCP Skill Prompts & Resources (`skill://agyrs-*/SKILL.md`), and sub-millisecond Win32 port/file-lock diagnostics.
 
 ## Tool Reference
@@ -152,7 +154,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; `options.verify_compact` compaction; lossless foreground-to-background handoff |
+| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; `options.verify_compact` compaction; MCP hands off a running command when `foreground_wait_ms` expires or the call is cancelled. Reaching `timeout_ms` triggers process-tree termination. One-shot CLI waits for completion and stops the tree on cancellation |
 | `exec_batch` | Parallel or sequential command gates | Concurrent runs or sequential gates (`concurrency: 1`, `fail_fast`, `omit_passing_output`, `options.verify_compact`) |
 | `log_read` | Snapshot, byte paging & RE2 regex filtering | Spill-backed logs, dynamic compact screen fit, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
@@ -204,7 +206,7 @@ No. The bundled routing rules keep single-file reads (`≤800` lines), known lin
 <details>
 <summary><b>How do I safely upgrade <code>agyrs.exe</code> while an MCP session is running?</b></summary>
 
-Re-run `pwsh -File scripts/sync-plugin.ps1` (add `-Verify` for full manifest/binary reconciliation). The script performs a lock-safe rename hot-swap without killing live host processes, preserves customized rules and configs, and automatically signals active `--hot-reload` supervisors (enabled by default on Windows; `-NoReload` skips only that sync run's reload signal, while disabling the persistent `--hot-reload` supervisor is done by setting `"AGYRS_HOT_RELOAD": "0"` in `mcp_config.json` `env`—re-running `sync-plugin.ps1` also strips `--hot-reload` from `args`) to perform a graceful blue/green worker reload on idle without restarting the session (`agyrs reload --status` / `agyrs reload` for manual control).
+Run `pwsh -File scripts/sync-plugin.ps1` to upgrade. After it finishes, run `pwsh -File scripts/sync-plugin.ps1 -Verify` to check the installed files and binary. The script performs a lock-safe rename hot-swap without killing live host processes, preserves customized rules and configs, and automatically signals active `--hot-reload` supervisors (enabled by default on Windows; `-NoReload` skips only that sync run's reload signal, while disabling the persistent `--hot-reload` supervisor is done by setting `"AGYRS_HOT_RELOAD": "0"` in `mcp_config.json` `env`—re-running `sync-plugin.ps1` also strips `--hot-reload` from `args`) to perform a graceful blue/green worker reload on idle without restarting the session (`agyrs reload --status` / `agyrs reload` for manual control).
 
 </details>
 

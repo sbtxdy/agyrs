@@ -26,7 +26,7 @@ Read-only workflow before planning or editing unfamiliar code. Works with **`agy
 
 ### 4. Lock Blast-Radius Map Before Editing
 Summarize before writing code:
-- **Entrypoints & definitions** (`file:Lstart-Lend`), **callers/tests**, **locked edit scope**, and **narrowest `<15s` verify + full regression command**.
+- **Entrypoints & definitions** (`file:Lstart-Lend`), **callers/tests**, **locked edit scope**, and **the checks that exercise the affected behavior**.
 
 ## Coverage Honesty & Red Flags
 - Never claim exhaustive coverage when `[incomplete scan: ...; matches are a lower bound]` appears (triggered by `>8 MiB` files, unreadable paths, non-UTF-8, or scan budgets): narrow `path`/`glob`, pass explicit `encoding`, or target an oversized file directly via `path: "<file>"` (`50 MiB` single-file cap).
