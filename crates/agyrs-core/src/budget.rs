@@ -503,7 +503,7 @@ pub fn json_string_encoded_len(text: &str) -> usize {
 
 /// Returns the longest UTF-8 prefix of `text` whose JSON-encoded byte length (including quotes)
 /// is `<= max_json_bytes`.
-fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
+pub fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
     if max_json_bytes <= 2 || text.is_empty() {
         return "";
     }
