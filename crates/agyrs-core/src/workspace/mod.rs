@@ -11,6 +11,7 @@ mod trigram_hash;
 mod watcher_idle;
 
 pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
+pub use catalog::collect_walk_errors;
 pub use repo::{
     IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix,
     is_agy_transient_file,

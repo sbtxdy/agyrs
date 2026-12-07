@@ -1003,7 +1003,7 @@ pub(super) fn is_manifest_rel_path(rel_posix: &str) -> bool {
         && (file_name.starts_with("tsconfig") || file_name.starts_with("jsconfig")))
 }
 
-/// DFS segment-order comparator matching `agyrs-search/src/scan/walk.rs`.
+/// Orders relative paths by depth-first traversal of path segments.
 pub fn cmp_dfs_posix(a: &str, b: &str) -> std::cmp::Ordering {
     let a_trim = a.trim_end_matches('/');
     let b_trim = b.trim_end_matches('/');

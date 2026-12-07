@@ -10,7 +10,7 @@ use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
 };
-use agyrs_core::workspace::is_agy_transient_file;
+use agyrs_core::workspace::{cmp_dfs_posix, collect_walk_errors, is_agy_transient_file};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use parking_lot::Mutex;
@@ -22,15 +22,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const MAX_WALK_DEPTH: usize = MAX_MAX_DEPTH;
-
-fn cmp_dfs_posix(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_trim = a.trim_end_matches('/');
-    let b_trim = b.trim_end_matches('/');
-    a_trim
-        .split('/')
-        .cmp(b_trim.split('/'))
-        .then_with(|| a.cmp(b))
-}
 
 pub struct WalkOptions<'a> {
     pub search_root: &'a Path,
@@ -188,67 +179,6 @@ fn record_walk_error(
             result.skipped_errors += 1;
             if result.skipped_samples.len() < MAX_SKIP_SAMPLES {
                 result.skipped_samples.push(label);
-            }
-        }
-    }
-}
-
-fn unwrap_ignore_error_path(err: &ignore::Error) -> Option<&Path> {
-    match err {
-        ignore::Error::WithPath { path, err } => {
-            unwrap_ignore_error_path(err).or(Some(path.as_path()))
-        }
-        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
-            unwrap_ignore_error_path(err)
-        }
-        _ => None,
-    }
-}
-
-fn unwrap_ignore_io_kind(err: &ignore::Error) -> Option<std::io::ErrorKind> {
-    match err {
-        ignore::Error::Io(io_err) => Some(io_err.kind()),
-        ignore::Error::WithPath { err, .. }
-        | ignore::Error::WithDepth { err, .. }
-        | ignore::Error::WithLineNumber { err, .. } => unwrap_ignore_io_kind(err),
-        _ => None,
-    }
-}
-
-fn classify_single_walk_error(err: &ignore::Error, search_root: &Path) -> Option<(bool, String)> {
-    if matches!(err, ignore::Error::Loop { .. }) {
-        return None;
-    }
-    let err_path = unwrap_ignore_error_path(err);
-    let is_dir = err_path.is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
-    if is_dir && let Some(p) = err_path {
-        let rel = p
-            .strip_prefix(search_root)
-            .ok()
-            .map(|r| to_posix_path(&r.to_string_lossy()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| to_posix_path(&p.to_string_lossy()));
-        let reason = match unwrap_ignore_io_kind(err) {
-            Some(std::io::ErrorKind::PermissionDenied) => "EACCES".to_string(),
-            Some(kind) => kind.to_string(),
-            None => err.to_string(),
-        };
-        return Some((true, format!("{rel}/ ({reason})")));
-    }
-    Some((false, err.to_string()))
-}
-
-fn collect_walk_errors(err: &ignore::Error, search_root: &Path, out: &mut Vec<(bool, String)>) {
-    match err {
-        ignore::Error::Loop { .. } => {}
-        ignore::Error::Partial(errs) => {
-            for sub in errs {
-                collect_walk_errors(sub, search_root, out);
-            }
-        }
-        other => {
-            if let Some(entry) = classify_single_walk_error(other, search_root) {
-                out.push(entry);
             }
         }
     }

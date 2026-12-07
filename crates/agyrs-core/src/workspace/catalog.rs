@@ -146,7 +146,8 @@ fn classify_single_walk_error(err: &ignore::Error, search_root: &Path) -> Option
     Some((false, err.to_string()))
 }
 
-fn collect_walk_errors(err: &ignore::Error, search_root: &Path, out: &mut Vec<(bool, String)>) {
+/// Appends directory blind spots and other traversal errors in walker order.
+pub fn collect_walk_errors(err: &ignore::Error, search_root: &Path, out: &mut Vec<(bool, String)>) {
     match err {
         ignore::Error::Loop { .. } => {}
         ignore::Error::Partial(errs) => {
