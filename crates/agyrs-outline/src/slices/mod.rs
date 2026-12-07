@@ -26,6 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub(crate) use window::resolve_edit_symbol;
 use window::{Scan, Window, merge_members, merge_selectors};
 
 pub use request::{
@@ -311,6 +312,7 @@ fn execute(
     let cwd = canonicalize_best_effort(cwd);
     let mut groups = BTreeMap::new();
     let mut errors = Vec::new();
+    let input_indices: Vec<_> = request.slices.iter().map(|s| s.input_index).collect();
     for (index, slice) in request.slices.into_iter().enumerate() {
         let resolved = match resolve_checked_path(&slice.path, &cwd) {
             Ok(path) => path,
@@ -366,6 +368,7 @@ fn execute(
     Ok(render::render(
         &files,
         &errors,
+        &input_indices,
         max_chars,
         cfg.inline_max_bytes,
     ))

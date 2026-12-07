@@ -67,6 +67,26 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         lang::extract_outline_symbols_with_lines(path, source, lines)
     }
 
+    fn resolve_symbol_range(
+        &self,
+        name: &str,
+        symbols: &[OutlineSymbol],
+        path: &Path,
+        source: &str,
+    ) -> Result<(usize, usize), String> {
+        let rust_source = path
+            .extension()
+            .is_some_and(|ext| ext == "rs")
+            .then_some(source);
+        let (start, end) = slices::resolve_edit_symbol(name, symbols, rust_source, 2048)?;
+        if !ts::edit_scope::owns_complete_lines(path, source, symbols, start, end) {
+            return Err(format!(
+                "symbol '{name}' boundary cannot be isolated on lines {start}-{end}; read those lines and provide a unique text anchor"
+            ));
+        }
+        Ok((start, end))
+    }
+
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
         ts::js::has_test_entrypoint(path, source)
     }

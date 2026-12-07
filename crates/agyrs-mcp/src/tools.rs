@@ -232,6 +232,8 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                             "line":{"type":"integer","minimum":1},
                             "radius":{"type":"integer","minimum":0,"maximum":MAX_SLICE_RADIUS,"default":8},
                             "symbol":s_str("Exact name, Parent::member or Parent.member."),
+                            "symbols":s_str_array(Some(1),30,"Names in one file; 30 expanded slices total."),
+                            "kind":s_str("Restrict symbol selection by kind."),
                             "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SLICE_CONTEXT_LINES}
                         }
                     }
@@ -244,11 +246,37 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
 pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
+    let query_props = json!({
+        "type": s_enum(&["text", "regex", "glob", "git"], "Literal text, regex, filename glob, or read-only git."),
+        "pattern": s_str("Text/regex, glob pattern, or read-only git args (e.g. 'log -n 5')."),
+        "path": s_str("Subdir or file scope (relative or abs)."),
+        "glob": s_str("File filter glob (supports '!dir/' exclusions)."),
+        "kind": s_enum(&["file", "directory", "all"], "Entry kind for glob queries (default file)."),
+        "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Max dir depth (1-32)."),
+        "multiline": s_bool("Allow regex matches across newlines."),
+        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Output shape (default content); summary/count for wide scans."),
+        "file_type": s_str("Language/extension filter (e.g. rs, ts, py)."),
+        "sort_by": s_enum(&["path", "mtime"], "Ordering (default path; mtime newest first)."),
+        "case_sensitive": s_bool("Case sensitivity (text/regex default true; glob default false)."),
+        "context_lines": s_int(0, Some(MAX_CONTEXT_LINES), "Context lines (0-10, default 0)."),
+        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (1-200, default 40)."),
+        "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per line (80-2000, default 240)."),
+        "include_ignored": s_bool("Include gitignored and hidden files."),
+        "with_stats": s_bool("Include file/match summary stats."),
+        "encoding": s_str("Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."),
+        "word_boundary": s_bool("Match whole ASCII identifier words only."),
+        "enclosing": s_bool("Annotate matches with enclosing AST symbol."),
+        "definition_body": s_bool("Include short definitions with edit rev, else a read locator."),
+        "exclude_tests": s_bool("Skip conventional test files; inline tests remain."),
+        "enclosing_role": s_enum(&["all", "def", "ref"], "Filter AST matches to all, def, or ref."),
+        "exclude_comments": s_bool("Skip matches inside comments."),
+        "exclude_strings": s_bool("Skip matches inside string literals.")
+    });
     json!({
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Parallel text/regex/glob/git search; summary/kind/max_depth/word_boundary/enclosing/enclosing_role/exclude_comments/exclude_strings/encoding/with_stats. Default: content, max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B; abs cwd."
+            "Parallel text/regex/glob/git search; max_depth bounds traversal. Default: content, max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -264,30 +292,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
-                        "properties": {
-                            "type": s_enum(&["text", "regex", "glob", "git"], "Literal text, regex, filename glob, or read-only git."),
-                            "pattern": s_str("Text/regex, glob pattern, or read-only git args (e.g. 'log -n 5')."),
-                            "path": s_str("Subdir or file scope (relative or abs)."),
-                            "glob": s_str("File filter glob (supports '!dir/' exclusions)."),
-                            "kind": s_enum(&["file", "directory", "all"], "Entry kind for glob queries (default file)."),
-                            "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Max dir depth (1-32)."),
-                            "multiline": s_bool("Allow regex matches across newlines."),
-                            "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Output shape (default content); summary/count for wide scans."),
-                            "file_type": s_str("Language/extension filter (e.g. rs, ts, py)."),
-                            "sort_by": s_enum(&["path", "mtime"], "Ordering (default path; mtime newest first)."),
-                            "case_sensitive": s_bool("Case sensitivity (text/regex default true; glob default false)."),
-                            "context_lines": s_int(0, Some(MAX_CONTEXT_LINES), "Context lines (0-10, default 0)."),
-                            "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (1-200, default 40)."),
-                            "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per line (80-2000, default 240)."),
-                            "include_ignored": s_bool("Include gitignored and hidden files."),
-                            "with_stats": s_bool("Include file/match summary stats."),
-                            "encoding": s_str("Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."),
-                            "word_boundary": s_bool("Match whole ASCII identifier words only."),
-                            "enclosing": s_bool("Annotate matches with enclosing AST symbol."),
-                            "enclosing_role": s_enum(&["all", "def", "ref"], "Filter AST matches to all, def, or ref."),
-                            "exclude_comments": s_bool("Skip matches inside comments."),
-                            "exclude_strings": s_bool("Skip matches inside string literals.")
-                        },
+                        "properties": query_props,
                         "required": ["type", "pattern"]
                     }
                 },
@@ -303,14 +308,15 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     let min_verify_chars = MIN_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let default_verify_chars = DEFAULT_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let hunk_with_desc = json!({
-        "target": s_str("Exact text or regex to match in original file."),
-        "end_target": s_str("Whole-line inclusive end anchor (target..end_target)."),
-        "replacement": s_str("Replacement or inserted text (literal unless regex: true)."),
-        "insert": s_enum(&["before", "after"], "Insert whole line(s) before/after target without replacing it."),
-        "start_line": s_int(1, None, "1-based start line filter/disambiguator."),
-        "end_line": s_int(1, None, "1-based inclusive end line filter."),
-        "replace_all": s_bool("Replace all matches in range (default false, requires unique)."),
-        "ignore_indentation": s_bool("Ignore leading whitespace and re-indent replacement."),
+        "target": s_str("Literal or regex in original."),
+        "symbol": s_str("Symbol scope, e.g. Type::method. Excludes line filters."),
+        "end_target": s_str("Inclusive whole-line end anchor."),
+        "replacement": s_str("New text (literal unless regex)."),
+        "insert": s_enum(&["before", "after"], "Insert whole lines at target."),
+        "start_line": s_int(1, None, "First line (1-based)."),
+        "end_line": s_int(1, None, "Last line (inclusive)."),
+        "replace_all": s_bool("Replace all in range (default unique)."),
+        "ignore_indentation": s_bool("Ignore indentation and re-indent."),
         "regex": s_bool("Regex target ($1/\\1 refs; incompatible with ignore_indentation)."),
         "regex_flags": s_str("Regex flags (e.g. i, m, s).")
     });
@@ -324,10 +330,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
             obj.remove("description");
         }
     }
-    edit_item_props.insert(
-        "path".to_string(),
-        s_str("File path (relative to cwd or absolute)."),
-    );
+    edit_item_props.insert("path".to_string(), s_str("Relative or absolute file path."));
     edit_item_props.insert(
         "hunks".to_string(),
         json!({
@@ -343,22 +346,22 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     );
     edit_item_props.insert(
         "create".to_string(),
-        s_str("Create file with full text (needs overwrite: true if exists)."),
+        s_str("Create full text; existing requires overwrite."),
     );
     edit_item_props.insert(
         "overwrite".to_string(),
-        s_bool("Allow create to overwrite an existing file."),
+        s_bool("Allow create to overwrite."),
     );
     edit_item_props.insert(
         "expected_rev".into(),
         s_str("12-hex rev; stale unique hunks auto-rebase unless strict_rev: true."),
     );
-    edit_item_props.insert("patch".into(), s_str("Exact single-file unified diff."));
-    edit_item_props.insert("delete".to_string(), s_bool("Delete the file at path."));
     edit_item_props.insert(
-        "rename_to".to_string(),
-        s_str("Destination path to rename/move file (combinable with edits)."),
+        "patch".into(),
+        s_str("Single-file diff. Use @@ @@ for unique context without line counts."),
     );
+    edit_item_props.insert("delete".to_string(), s_bool("Delete the file at path."));
+    edit_item_props.insert("rename_to".to_string(), s_str("Rename/move destination."));
     json!({
         "name": "apply_edits",
         "title": "Apply atomic edits",
@@ -383,14 +386,16 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                         "required": ["path"]
                     }
                 },
-                "dry_run": s_bool("Validate and preview without modifying disk (skips verify)."),
-                "best_effort": s_bool("Commit valid files even if others fail (default false, atomic)."),
+                "dry_run": s_bool("Preview only; skips verify."),
+                "best_effort": s_bool("Commit valid files despite failures."),
                 "show_diff": s_bool("Include unified diff in response."),
                 "syntax_check": s_enum(&["off", "warn", "strict"], "Net-new Tree-sitter syntax gate (default warn)."),
-                "rollback_on_verify_fail": s_bool("Roll back committed edits if verify fails (default false)."),
-                "strict_rev": s_bool("Fail on stale expected_rev instead of rebasing unique hunks (default false)."),
-                "verify": s_str("Post-commit check command (compact output; log_id if clipped)."),
+                "rollback_on_verify_fail": s_bool("Restore edits if verify fails."),
+                "strict_rev": s_bool("Reject stale expected_rev."),
+                "verify": s_str("Post-commit check (log_id if clipped)."),
                 "verify_cwd": s_str("Working directory for verify (defaults to cwd)."),
+                "verify_shell": s_enum(&["bash", "pwsh", "python"], "Verify interpreter (default Bash with cmd fallback)."),
+                "verify_foreground_wait_ms": s_int(1, Some(MAX_VERIFY_TIMEOUT_MS as usize), "Hand off slow verify to job_wait when enabled and rollback is off."),
                 "verify_timeout_ms": s_int(MIN_VERIFY_TIMEOUT_MS as usize, Some(MAX_VERIFY_TIMEOUT_MS as usize), format!("Verify timeout ms (default {DEFAULT_VERIFY_TIMEOUT_MS}, max {MAX_VERIFY_TIMEOUT_MS}).")),
                 "max_verify_chars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Max verify output chars (default {default_verify_chars})."))
             },
@@ -589,7 +594,14 @@ mod api_impact_tests {
         .unwrap();
 
         let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
-        let cfg = ToolRuntimeConfig::default();
+        std::fs::write(dir.join("usage.rs"), "fn usage() { calc(1); }").unwrap();
+        let engine = agyrs_core::workspace::WorkspaceEngine::global();
+        let repo = engine.get_or_create_repo(&dir);
+        repo.sync_if_needed(true);
+        let cfg = ToolRuntimeConfig {
+            workspace_engine: Some(engine),
+            ..Default::default()
+        };
 
         // 1. Body-only edit via flat single-hunk shorthand must NOT emit [api-impact: ...].
         let body_out = run_apply_edits_with_provider(
@@ -632,7 +644,12 @@ mod api_impact_tests {
                 .text
                 .contains("[api-impact: 2 exported symbol(s) changed/removed:")
                 && sig_out.text.contains("lib.rs:calc [sig changed]")
-                && sig_out.text.contains("lib.rs:legacy [removed]")
+                && sig_out
+                    .text
+                    .contains("calc [sig changed] (~1 external candidate files in index)")
+                && sig_out
+                    .text
+                    .contains("legacy [removed] (~0 external candidate files in index)")
                 && sig_out.text.contains("agyrs diff-impact"),
             "unexpected api-impact output: {}",
             sig_out.text

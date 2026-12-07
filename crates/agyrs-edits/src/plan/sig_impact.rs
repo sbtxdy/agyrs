@@ -6,7 +6,7 @@
 
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
 use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
-use agyrs_core::workspace::{FileAstCache, FileFingerprint};
+use agyrs_core::workspace::{FileAstCache, FileFingerprint, TrigramQueryResult, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -22,6 +22,7 @@ pub(crate) struct ExportedSigDelta {
     pub(crate) rel_path: String,
     pub(crate) symbol: String,
     pub(crate) kind_tag: &'static str,
+    external_candidates: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +145,7 @@ fn compute_plan_sig_deltas(
                     rel_path: display_path.to_string(),
                     symbol: key.0.clone(),
                     kind_tag: "removed",
+                    external_candidates: None,
                 });
             }
             Some(new_sigs) if old_sigs != new_sigs => {
@@ -151,6 +153,7 @@ fn compute_plan_sig_deltas(
                     rel_path: display_path.to_string(),
                     symbol: key.0.clone(),
                     kind_tag: "sig changed",
+                    external_candidates: None,
                 });
             }
             Some(_) => {}
@@ -159,11 +162,59 @@ fn compute_plan_sig_deltas(
     deltas
 }
 
+/// Decorate only the displayed deltas, using a complete warm index. Never widen or
+/// build an index for this advisory. Posting lists are candidate files, not callers.
+fn add_external_candidate_counts(
+    engine: &WorkspaceEngine,
+    plan: &PlannedWrite,
+    deltas: &mut [ExportedSigDelta],
+) {
+    let Some(repo) = engine.get_tracked_repo(&plan.write_target_path) else {
+        return;
+    };
+    let state = repo.read_state();
+    if !state.content_loaded
+        || state.catalog_truncated
+        || state.has_symlinks
+        || state.unreachable_dirs != 0
+        || state.skipped_errors != 0
+        || !state.special_skip_indices.is_empty()
+    {
+        return;
+    }
+    let Some(index) = state.trigrams.as_ref() else {
+        return;
+    };
+    let target = plan
+        .rename_target_path
+        .as_deref()
+        .unwrap_or(&plan.write_target_path);
+    let own_id = state
+        .lookup_abs_idx(target)
+        .or_else(|| state.lookup_abs_idx(&plan.write_target_path))
+        .map(|idx| state.files[idx].id);
+    for delta in deltas {
+        let name = delta.symbol.rsplit("::").next().unwrap_or(&delta.symbol);
+        if let TrigramQueryResult::Candidates(ids) = index.query_literal(name, true) {
+            delta.external_candidates = Some(
+                ids.iter()
+                    .filter(|id| {
+                        Some(**id) != own_id
+                            && state.id_to_idx.get(id).is_some_and(|idx| {
+                                is_code_file_for_callers(&state.files[*idx].abs_path)
+                            })
+                    })
+                    .count(),
+            );
+        }
+    }
+}
 /// Detect exported symbol signature changes or removals across modified code files.
 pub(crate) fn collect_exported_sig_deltas(
     plans: &[PlannedWrite],
     analyzer: &dyn AstAnalyzer,
     cached_old_syms: &[Option<Arc<Vec<OutlineSymbol>>>],
+    engine: Option<&WorkspaceEngine>,
 ) -> Vec<ExportedSigDelta> {
     let candidates: Vec<(usize, &PlannedWrite)> = plans
         .iter()
@@ -185,7 +236,19 @@ pub(crate) fn collect_exported_sig_deltas(
     } else {
         candidates.iter().map(inspect_one).collect()
     };
-    per_file.into_iter().flatten().collect()
+    let mut deltas = Vec::new();
+    for ((_, plan), mut file_deltas) in candidates.into_iter().zip(per_file) {
+        let displayed = MAX_DISPLAY_ITEMS
+            .saturating_sub(deltas.len())
+            .min(file_deltas.len());
+        if displayed > 0
+            && let Some(engine) = engine
+        {
+            add_external_candidate_counts(engine, plan, &mut file_deltas[..displayed]);
+        }
+        deltas.extend(file_deltas);
+    }
+    deltas
 }
 
 /// Format a compact single-line API-impact hint if `deltas` is non-empty and fits `max_bytes`.
@@ -196,7 +259,10 @@ pub(crate) fn format_sig_impact_hint(deltas: &[ExportedSigDelta], max_bytes: usi
     let mut items = Vec::with_capacity(MAX_DISPLAY_ITEMS.min(deltas.len()));
     let mut seen = HashSet::new();
     for d in deltas {
-        let label = format!("{}:{} [{}]", d.rel_path, d.symbol, d.kind_tag);
+        let mut label = format!("{}:{} [{}]", d.rel_path, d.symbol, d.kind_tag);
+        if let Some(n) = d.external_candidates {
+            label.push_str(&format!(" (~{n} external candidate files in index)"));
+        }
         if seen.insert(label.clone()) {
             items.push(label);
             if items.len() == MAX_DISPLAY_ITEMS {

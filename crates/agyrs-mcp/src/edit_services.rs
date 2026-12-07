@@ -187,6 +187,8 @@ impl EditServices {
                         .backend
                         .run_verify(
                             agyrs_edits::VerifyRequest {
+                                shell: None,
+                                foreground_wait_ms: None,
                                 command,
                                 cwd,
                                 deadline: Instant::now()

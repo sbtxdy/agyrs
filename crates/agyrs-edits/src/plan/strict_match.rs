@@ -29,7 +29,7 @@ pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>, stale: bool) -> SingleHunk
         .patch_anchor
         .as_ref()
         .filter(|_| !stale)
-        .map(|anchor| anchor.old_start);
+        .and_then(|anchor| anchor.old_start);
     let (mut first, mut hits, mut nearby, mut near_hits) = (0, 0, 0, 0);
     let mut pos = ctx.window_start;
     while let Some(rel) = content[pos..ctx.window_end].find(target) {
@@ -76,6 +76,22 @@ pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>, stale: bool) -> SingleHunk
         }
     };
     let end = start + target.len();
+    if stale && ctx.hunk.symbol.is_some() {
+        let (scope_start, scope_end) = match super::diagnostics::get_line_window_offsets(
+            content,
+            ctx.line_starts,
+            ctx.hunk.start_line,
+            ctx.hunk.end_line,
+        ) {
+            Ok(range) => range,
+            Err(err) => return SingleHunkOutcome::Error(format!("{prefix}: {err}")),
+        };
+        if start < scope_start || end > scope_end {
+            return SingleHunkOutcome::Error(format!(
+                "{prefix}: unique target is outside requested symbol at current revision"
+            ));
+        }
+    }
     if is_patch
         && !ctx.norm_replacement.is_empty()
         && !ctx.norm_replacement.ends_with('\n')

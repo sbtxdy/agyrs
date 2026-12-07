@@ -445,12 +445,13 @@ impl Recorded {
             if pending {
                 s.pending.insert(id);
             }
-            Ok(id)
+            let prev = s.resolve(root, "last")?;
+            Ok((id, prev))
         }) {
-            Ok(id) => Self {
+            Ok((id, prev)) => Self {
                 id: Some(id),
                 pending,
-                suffix: format!(" [tx: t{id:03}]"),
+                suffix: format!(" [tx: t{id:03}] [prev: t{prev:03}]"),
             },
             Err(err) => Self {
                 id: None,

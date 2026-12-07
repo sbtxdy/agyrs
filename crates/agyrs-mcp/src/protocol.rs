@@ -424,11 +424,11 @@ impl CodeTools {
                     cancel.cancel();
                     match timeout(MUTATING_ROLLBACK_GRACE, &mut future).await {
                         Ok(output) => output,
-                        Err(_) => ToolOutput::err(format!(
-                            "Error: tool '{}' timed out after {} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]",
-                            tool.name,
-                            format_budget_label(base_budget),
-                        )),
+                        Err(_) => ToolOutput {
+                            text: format!("Error: tool '{}' timed out after {} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]", tool.name, format_budget_label(base_budget)),
+                            structured_content: Some(json!({"effects":"unknown","verify_status":"unknown"})),
+                            is_error: true,
+                        },
                     }
                 }
             };
@@ -1399,6 +1399,10 @@ mod tests {
             .await
             .expect("apply_edits registered");
         assert!(output.is_error);
+        assert_eq!(
+            output.structured_content,
+            Some(json!({"effects":"unknown","verify_status":"unknown"}))
+        );
         assert!(
             output.text.contains("timed out") && output.text.contains("cleanup grace exceeded"),
             "unexpected timeout output: {}",

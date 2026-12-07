@@ -26,7 +26,8 @@ fn cas_conflict_detection_blocks_stale_disk_writes() {
         }]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
     assert!(errors.is_empty());
     assert_eq!(plans.len(), 1);
 
@@ -71,7 +72,8 @@ fn real_disk_rollback_restores_modified_created_deleted_and_renamed_files() {
     });
 
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
     assert!(errors.is_empty(), "plan errors: {errors:?}");
     assert_eq!(plans.len(), 5);
 
@@ -129,7 +131,8 @@ fn failed_rollback_preserves_agy_bak_backup_on_disk_and_reports_incomplete_rollb
         ]
     });
     let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
     assert!(errors.is_empty(), "plan errors: {errors:?}");
     assert_eq!(plans.len(), 2);
 
@@ -454,7 +457,8 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
         }]
     });
     let batch = prepare_batch_entries(&args_aged, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
     assert!(errors.is_empty());
     assert_eq!(plans.len(), 1);
 
@@ -498,7 +502,8 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
         }]
     });
     let batch = prepare_batch_entries(&args_fresh, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
     assert!(errors.is_empty());
     assert_eq!(plans.len(), 1);
 
@@ -530,7 +535,8 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
         }]
     });
     let batch = prepare_batch_entries(&args_future, dir.path(), default_cfg()).expect("prepare");
-    let (plans, errors) = plan_batch_entries(&batch.all_entries, false, &Default::default());
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
     assert!(errors.is_empty());
 
     fs::write(&future, "gamma\n").expect("tamper future");

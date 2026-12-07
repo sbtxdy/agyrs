@@ -265,6 +265,17 @@ pub trait AstAnalyzer: Send + Sync {
         self.extract_symbols(path, lines)
     }
 
+    /// Resolves an exact symbol selector against a previously extracted file snapshot.
+    fn resolve_symbol_range(
+        &self,
+        _name: &str,
+        _symbols: &[OutlineSymbol],
+        _path: &Path,
+        _source: &str,
+    ) -> Result<(usize, usize), String> {
+        Err("symbol scope is unavailable with this AST provider".into())
+    }
+
     /// Recognizes JS/TS test registration or checks that run at module scope.
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
         self.extract_symbols_from_str(path, source)

@@ -104,10 +104,22 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
         errors.push("'regex: true' cannot be combined with 'ignore_indentation: true'".to_string());
     }
 
+    let symbol = match raw.get("symbol") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.trim().is_empty() => Some(name.trim().to_owned()),
+        Some(_) => {
+            errors.push("'symbol' must be a non-empty name".into());
+            None
+        }
+    };
+    if symbol.is_some() && (start_line.is_some() || end_line.is_some()) {
+        errors.push("'symbol' cannot be combined with start_line or end_line".into());
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
     Ok(EditHunk {
+        symbol,
         patch_anchor: None,
         target,
         replacement,

@@ -220,6 +220,8 @@ async fn run_apply_edits_request_typed_entry_applies_edits_and_runs_verify() {
         show_diff: true,
         syntax_check: SyntaxCheckMode::Strict,
         verify: Some(VerifySpec {
+            shell: None,
+            foreground_wait_ms: None,
             command: "echo typed-ok".to_string(),
             cwd: None,
             timeout_ms: Some(15_000),
@@ -323,6 +325,8 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
                 ..Default::default()
             }],
             verify: Some(VerifySpec {
+                shell: None,
+                foreground_wait_ms: None,
                 command: "echo ok".to_string(),
                 cwd: Some("nonexistent-sub".to_string()),
                 timeout_ms: None,
@@ -346,6 +350,8 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
                 ..Default::default()
             }],
             verify: Some(VerifySpec {
+                shell: None,
+                foreground_wait_ms: None,
                 command: "   ".to_string(),
                 cwd: None,
                 timeout_ms: None,
@@ -1007,6 +1013,8 @@ async fn verify_timeout_ms_conflicts_with_mismatched_legacy_verify_timeout_ms() 
                 ..Default::default()
             }],
             verify: Some(VerifySpec {
+                shell: None,
+                foreground_wait_ms: None,
                 command: "echo ok".to_string(),
                 cwd: None,
                 timeout_ms: Some(20_000),

@@ -294,14 +294,14 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
 }
 
 #[test]
-fn clipped_last_line_names_the_next_slice_and_tiny_budget_avoids_a_retry_loop() {
+fn clipped_first_slice_preserves_later_content_and_tiny_budget_avoids_a_retry_loop() {
     let ws = TempWorkspace::new("read-long-first-file");
     ws.write("first", &"x".repeat(32_000));
     ws.write("second", "small");
     let slices = json!([{"path":"first","line":1},{"path":"second","line":1}]);
     let out = read(&ws, json!({"slices":slices,"max_chars":200}));
     assert!(
-        out.text.contains("1 | x") && out.text.contains("continue slices[1] from start_line=1"),
+        out.text.contains("1 | x") && out.text.contains("1 | small"),
         "{}",
         out.text
     );
@@ -499,7 +499,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
         out_l1.text.contains("3:a3")
             && out_l1
                 .text
-                .contains("[b.rs omitted for budget; continue from start_line=1]")
+                .contains("[b.rs: continue from start_line=1, end_line=5]")
             && !out_l1.text.contains("== b.rs")
             && !out_l1.text.contains("--- L1-L5")
             && !out_l1.text.contains("truncated at L0"),
@@ -521,7 +521,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
         out_l50.text.contains("3:a3")
             && out_l50
                 .text
-                .contains("[b.rs omitted for budget; continue from start_line=50]")
+                .contains("[b.rs: continue from start_line=50, end_line=55]")
             && !out_l50.text.contains("== b.rs")
             && !out_l50.text.contains("--- L50-L55")
             && !out_l50.text.contains("truncated at L49"),
@@ -571,7 +571,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
 }
 
 #[test]
-fn multi_slice_truncation_mentions_remaining_omitted_slices() {
+fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
     let ws = TempWorkspace::new("read-remaining-slices");
     let a_long: String = (1..=30)
         .map(|n| format!("alpha-line-{n:02}-{}\n", "x".repeat(28)))
@@ -592,9 +592,9 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
         mid.text
     );
     assert!(
-        mid.text.contains(
-            "[a.rs truncated at L3/30; continue from start_line=4; 2 more slices omitted]"
-        ),
+        mid.text.contains("continue from start_line=2")
+            && mid.text.contains("2:beta-2")
+            && mid.text.contains("2:gamma-2"),
         "{}",
         mid.text
     );
@@ -606,9 +606,9 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
         tight.text
     );
     assert!(
-        tight
-            .text
-            .contains("[slices[0]: continue from start_line=4; +2 more]"),
+        tight.text.contains("continue from start_line=")
+            && tight.text.contains("2:beta-2")
+            && tight.text.contains("2:gamma-2"),
         "{}",
         tight.text
     );
@@ -634,10 +634,8 @@ fn multi_slice_truncation_mentions_remaining_omitted_slices() {
     );
     assert!(
         omit_mid.text.contains("2:a2")
-            && !omit_mid.text.contains("== b.rs")
-            && omit_mid.text.contains(
-                "[b.rs omitted for budget; continue from start_line=1; 1 more slice omitted]"
-            ),
+            && omit_mid.text.contains("continue from start_line=1")
+            && omit_mid.text.contains("1:c1"),
         "{}",
         omit_mid.text
     );
@@ -964,7 +962,7 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
         clipped.text
     );
 
-    // Multi-slice budget truncation with spare headroom emits `[next: ...]` without dropping lines.
+    // Later short slices receive enough budget to finish.
     ws.write(
         "first.rs",
         &(1..=20)
@@ -995,8 +993,9 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
     );
     assert!(
         multi.text.contains("continue from start_line=")
-            && multi.text.contains("[next: second.rs:L10, third.rs:L20]"),
-        "expected compact next-slices continuation hint:\n{}",
+            && multi.text.contains("15:fn beta()")
+            && multi.text.contains("25:fn gamma()"),
+        "expected complete shorter slices with continuation for the long slice:\n{}",
         multi.text
     );
 }
@@ -1164,4 +1163,55 @@ fn unknown_top_level_key_uses_formatted_diagnostic() {
         "{}",
         err.text
     );
+}
+
+#[test]
+fn escaped_multi_slice_output_survives_mcp_wire_fitting_with_both_pages_intact() {
+    use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
+    let ws = TempWorkspace::new("read-fair-wire");
+    let escaped_line = "\"\\\t".repeat(24);
+    ws.write("large.txt", &format!("{escaped_line}\n").repeat(200));
+    ws.write("short.txt", "short start\nshort middle\nshort end\n");
+    let output = read(
+        &ws,
+        json!({"slices":[{"path":"large.txt"},{"path":"short.txt"}]}),
+    );
+    let before_wire = output.text.clone();
+    let after =
+        clamp_tool_output_to_wire_bytes(output, agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES);
+    assert_eq!(before_wire, after.text);
+    assert!(
+        after.text.contains("continue from start_line="),
+        "{}",
+        after.text
+    );
+    assert!(after.text.ends_with("3:short end"), "{}", after.text);
+}
+
+#[test]
+fn fair_budget_completes_short_later_selection_and_symbols_filter_by_kind() {
+    let ws = TempWorkspace::new("read-fair-symbols");
+    ws.write(
+        "large.rs",
+        &(1..=250)
+            .map(|i| format!("// row {i:03} 中文 中文 中文\n"))
+            .collect::<String>(),
+    );
+    ws.write("defs.ts", "interface Same { x: number }\n\nfunction Same() { return 42 }\n\n\n\n\nfunction Other() { return 64 }\n");
+    let payload = json!({"max_chars":400,"slices":[{"path":"large.rs"},{"path":"defs.ts","kind":"fn","symbols":["Same","Other"]}]});
+    let out = read(&ws, payload);
+    assert!(
+        !out.is_error && out.text.chars().count() <= 400,
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("continue from start_line=")
+            && out.text.contains("return 42")
+            && out.text.contains("return 64"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("interface Same"), "{}", out.text);
+    assert!(out.text.find("large.rs") < out.text.find("return 42"));
 }

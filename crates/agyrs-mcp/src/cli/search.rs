@@ -37,6 +37,8 @@ struct QueryFlags {
     enclosing: Option<bool>,
     enclosing_role: Option<String>,
     exclude_comments: Option<bool>,
+    exclude_tests: Option<bool>,
+    definition_body: Option<bool>,
     exclude_strings: Option<bool>,
 }
 
@@ -196,6 +198,12 @@ fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOu
             "--role" | "--enclosing-role" => {
                 parsed.query.enclosing_role = Some(take_value(args, &mut i, inline_val, flag)?);
             }
+            "--definition-body" => {
+                parsed.query.definition_body = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
+            "--exclude-tests" => {
+                parsed.query.exclude_tests = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
             "--no-comments" => {
                 reject_inline_flag_value(flag, inline_val)?;
                 parsed.query.exclude_comments = Some(true);
@@ -318,6 +326,8 @@ impl QueryFlags {
             ("with_stats", self.with_stats),
             ("word_boundary", self.word_boundary),
             ("exclude_comments", self.exclude_comments),
+            ("definition_body", self.definition_body),
+            ("exclude_tests", self.exclude_tests),
             ("exclude_strings", self.exclude_strings),
         ] {
             insert_if_true(&mut query, name, flag.unwrap_or(false));

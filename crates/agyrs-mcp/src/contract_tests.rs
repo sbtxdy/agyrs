@@ -273,6 +273,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("enclosing", "--enclosing"),
             ("enclosing_role", "--role"),
             ("exclude_comments", "--no-comments"),
+            ("exclude_tests", "--exclude-tests"),
+            ("definition_body", "--definition-body"),
             ("exclude_strings", "--no-strings"),
         ],
     );
@@ -294,6 +296,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("verify", "--verify"),
             ("verify_cwd", "--verify-cwd"),
             ("verify_timeout_ms", "--verify-timeout-ms"),
+            ("verify_shell", "--verify-shell"),
+            ("verify_foreground_wait_ms", "--verify-foreground-wait-ms"),
             ("max_verify_chars", "--max-verify-chars"),
         ],
     );

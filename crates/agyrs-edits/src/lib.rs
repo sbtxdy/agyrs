@@ -36,6 +36,7 @@ use crate::render::{
     SuccessFormatParams, format_success_without_verify, render_cleanup_warnings_budgeted,
     render_syntax_warnings_budgeted,
 };
+use crate::types::with_edit_state;
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::Value;
@@ -54,7 +55,7 @@ pub use crate::services::{
 };
 pub use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,
-    MAX_EDITS_PER_CALL, PatchAnchor, SyntaxCheckMode, VerifySpec,
+    MAX_EDITS_PER_CALL, PatchAnchor, SyntaxCheckMode, VerifyShell, VerifySpec,
 };
 pub use agyrs_verify::{StandaloneVerifyConfig, run_standalone_verify};
 
@@ -105,7 +106,13 @@ pub async fn run_apply_edits_with_services(
     }
     let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
         Ok(req) => req,
-        Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
+        Err(err_output) => {
+            return with_edit_state(
+                clamp_output_to_bytes(err_output, config.inline_max_bytes),
+                "none",
+                "not_run",
+            );
+        }
     };
     run_apply_edits_request_with_services(request, base_cwd, config, ast_analyzer, services).await
 }
@@ -173,7 +180,13 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
 ) -> ToolOutput {
     let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
         Ok(req) => req,
-        Err(err_output) => return clamp_output_to_bytes(err_output, config.inline_max_bytes),
+        Err(err_output) => {
+            return with_edit_state(
+                clamp_output_to_bytes(err_output, config.inline_max_bytes),
+                "none",
+                "not_run",
+            );
+        }
     };
     run_apply_edits_request_inner(
         request,
@@ -201,6 +214,20 @@ async fn run_apply_edits_request_inner(
     ) {
         return clamp_output_to_bytes(out, config.inline_max_bytes);
     }
+    let requested_verify = request.verify.is_some();
+    if !request.dry_run
+        && services.verify_runner.is_none()
+        && request
+            .verify
+            .as_ref()
+            .is_some_and(|spec| spec.shell.is_some())
+    {
+        return with_edit_state(
+            ToolOutput::err("verify_shell requires a host interpreter service [effects: none]"),
+            "none",
+            "skipped",
+        );
+    }
     let conflicts = lock_diagnostics::LockConflicts::default();
     let out = run_transaction(
         request,
@@ -212,6 +239,24 @@ async fn run_apply_edits_request_inner(
         &conflicts,
     )
     .await;
+    let out = if out
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("effects"))
+        .is_none()
+    {
+        with_edit_state(
+            out,
+            "none",
+            if requested_verify {
+                "skipped"
+            } else {
+                "not_run"
+            },
+        )
+    } else {
+        out
+    };
     conflicts
         .annotate(out, services.lock_diagnostics, config.inline_max_bytes)
         .await
@@ -266,7 +311,14 @@ async fn run_transaction(
     };
 
     // Phase 1: plan every file in memory and capture CAS snapshots.
-    let (plans, mut errors) = plan_batch_entries(&batch.all_entries, batch.strict_rev, conflicts);
+    let (plans, mut errors) = plan_batch_entries(
+        &batch.all_entries,
+        plan::planner::HunkOptions {
+            strict_rev: batch.strict_rev,
+            analyzer: ast_analyzer.as_deref(),
+        },
+        conflicts,
+    );
     if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
         return format_abort_result(&errors, batch.best_effort, max_bytes);
     }
@@ -324,6 +376,11 @@ async fn run_transaction(
         let pending_verify =
             batch.verify.is_some() && batch.rollback_on_verify_fail && errors.is_empty();
         let best_effort = batch.best_effort;
+        let verify_status = if batch.verify.is_some() {
+            "skipped"
+        } else {
+            "not_run"
+        };
         let writable_roots = batch.writable_roots.clone();
         let canon_base = batch.canon_base.clone();
         let read_only_dirs = batch.read_only_dirs.clone();
@@ -358,9 +415,18 @@ async fn run_transaction(
                     if let Some(path) = &commit_err.conflicting_path {
                         conflicts_bg.record(path);
                     }
-                    clamp_output_to_bytes(
+                    let output = clamp_output_to_bytes(
                         ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
                         max_bytes,
+                    );
+                    with_edit_state(
+                        output,
+                        if commit_err.rollback_failures.is_empty() {
+                            "none"
+                        } else {
+                            "unknown"
+                        },
+                        verify_status,
                     )
                 })?;
 
@@ -386,13 +452,27 @@ async fn run_transaction(
             Ok(Err(abort_or_err)) => return abort_or_err,
             Err(join_err) => {
                 let msg = format!("Failed to join edit commit task: {join_err}");
-                return format_abort_result(&[msg], batch.best_effort, max_bytes);
+                let out = clamp_output_to_bytes(
+                    ToolOutput::err(format!(
+                        "{msg} [effects: unknown — inspect disk state before retrying]"
+                    )),
+                    max_bytes,
+                );
+                return with_edit_state(
+                    out,
+                    "unknown",
+                    if batch.verify.is_some() {
+                        "skipped"
+                    } else {
+                        "not_run"
+                    },
+                );
             }
         }
     }
 
     let will_compute_sig_deltas =
-        !batch.dry_run && ast_analyzer.is_some() && !(batch.best_effort && !errors.is_empty());
+        ast_analyzer.is_some() && !(batch.best_effort && !errors.is_empty());
     let cached_old_syms = if will_compute_sig_deltas
         && let Some(engine) = workspace_engine
         && let Some(analyzer) = ast_analyzer.as_ref()
@@ -481,7 +561,29 @@ async fn run_transaction(
         if !cleanup_section.is_empty() {
             partial_text.push_str(&cleanup_section);
         }
-        return clamp_output_to_bytes(ToolOutput::err(partial_text), max_bytes);
+        let effects = if batch.dry_run || written_count == 0 {
+            "none"
+        } else {
+            "partial"
+        };
+        let verify_status = if batch.verify.is_some() {
+            "skipped"
+        } else {
+            "not_run"
+        };
+        let mut out = with_edit_state(
+            clamp_output_to_bytes(ToolOutput::err(partial_text), max_bytes),
+            effects,
+            verify_status,
+        );
+        render::format::add_partial_paths(
+            &mut out,
+            &batch.all_entries,
+            &active_plans,
+            batch.dry_run,
+            max_bytes,
+        );
+        return out;
     }
 
     let header = if batch.dry_run {
@@ -496,10 +598,13 @@ async fn run_transaction(
     };
     let header = format!("{header}{}", tx.suffix);
     let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
-    let sig_deltas = if !batch.dry_run
-        && let Some(analyzer) = ast_analyzer.as_ref()
-    {
-        collect_exported_sig_deltas(&active_plans, analyzer.as_ref(), &cached_old_syms)
+    let sig_deltas = if let Some(analyzer) = ast_analyzer.as_ref() {
+        collect_exported_sig_deltas(
+            &active_plans,
+            analyzer.as_ref(),
+            &cached_old_syms,
+            workspace_engine,
+        )
     } else {
         Vec::new()
     };
@@ -563,7 +668,7 @@ async fn run_transaction(
         .as_ref()
         .map(|r| r.cleanup_warnings.as_slice())
         .unwrap_or(&[]);
-    format_success_without_verify(&SuccessFormatParams {
+    let out = format_success_without_verify(&SuccessFormatParams {
         dry_run: batch.dry_run,
         show_diff: batch.show_diff,
         plans: &active_plans,
@@ -575,5 +680,18 @@ async fn run_transaction(
         sig_deltas: &sig_deltas,
         cleanup_warnings,
         max_bytes,
-    })
+    });
+    with_edit_state(
+        out,
+        if batch.dry_run || written_count == 0 {
+            "none"
+        } else {
+            "applied"
+        },
+        if batch.verify.is_some() {
+            "skipped"
+        } else {
+            "not_run"
+        },
+    )
 }

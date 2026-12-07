@@ -140,6 +140,12 @@ async fn run_verify_with_execution(
 ) -> VerifyResult {
     let started = Instant::now();
     let launch = InlineVerifyRequest {
+        runtime: req.shell.map(|shell| match shell {
+            agyrs_edits::VerifyShell::Bash => agyrs_shell::exec::Runtime::Bash,
+            agyrs_edits::VerifyShell::Pwsh => agyrs_shell::exec::Runtime::Pwsh,
+            agyrs_edits::VerifyShell::Python => agyrs_shell::exec::Runtime::Python,
+        }),
+        foreground_wait_ms: req.foreground_wait_ms,
         command: req.command.to_owned(),
         cwd: req.cwd.to_owned(),
         deadline: req.deadline,
@@ -167,6 +173,7 @@ async fn run_verify_with_execution(
         .pending_log
         .map(|pending| Box::new(PendingShellLog(pending)) as Box<dyn VerifyLogHandle>);
     VerifyResult {
+        job_id: capture.job_id,
         executed: agyrs_verify::prepare_executed_verify_in_dir(
             req.command,
             Some(req.cwd),
@@ -274,6 +281,8 @@ mod tests {
             let result = backend
                 .run_verify(
                     VerifyRequest {
+                        shell: None,
+                        foreground_wait_ms: None,
                         command,
                         cwd: &cwd,
                         deadline: Instant::now() + Duration::from_secs(10),

@@ -1,9 +1,25 @@
 //! Core data structures and SSOT constants for `agyrs-edits`.
 
+use agyrs_core::ToolOutput;
 use std::fs::Permissions;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::SystemTime;
+
+/// Add stable machine-readable edit state alongside the human-readable receipt.
+/// Preserve other fields such as a retained verification log or lock-owner details.
+pub(crate) fn with_edit_state(
+    mut output: ToolOutput,
+    effects: &str,
+    verify_status: &str,
+) -> ToolOutput {
+    let data = output
+        .structured_content
+        .get_or_insert_with(|| serde_json::json!({}));
+    data["effects"] = effects.into();
+    data["verify_status"] = verify_status.into();
+    output
+}
 
 pub const MAX_EDITS_PER_CALL: usize = 100;
 pub const EXAMPLE_APPLY_EDITS: &str = r#"{"cwd":"C:\\path\\to\\repo","edits":[{"path":"src/index.ts","hunks":[{"target":"old","replacement":"new"}]}]}"#;
@@ -29,7 +45,7 @@ impl InsertMode {
 /// but are excluded from the byte ranges written to disk.
 #[derive(Debug, Clone)]
 pub struct PatchAnchor {
-    pub(crate) old_start: usize,
+    pub(crate) old_start: Option<usize>,
     pub(crate) changes: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
 }
 
@@ -39,6 +55,7 @@ pub struct EditHunk {
     pub patch_anchor: Option<PatchAnchor>,
     pub target: String,
     pub replacement: String,
+    pub symbol: Option<String>,
     pub end_target: Option<String>,
     pub insert: Option<InsertMode>,
     pub start_line: Option<usize>,
@@ -49,8 +66,17 @@ pub struct EditHunk {
     pub regex_flags: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyShell {
+    Bash,
+    Pwsh,
+    Python,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifySpec {
+    pub shell: Option<VerifyShell>,
+    pub foreground_wait_ms: Option<u64>,
     pub command: String,
     pub cwd: Option<String>,
     pub timeout_ms: Option<u64>,
@@ -122,6 +148,7 @@ pub(crate) struct PreparedBatch {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MergedEditEntry {
+    pub(crate) request_indices: Vec<usize>,
     pub(crate) expected_rev: Option<String>,
     pub(crate) abs_path: PathBuf,
     pub(crate) write_target_path: PathBuf,
@@ -159,6 +186,7 @@ pub(crate) enum PlanKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedWrite {
+    pub(crate) request_indices: Vec<usize>,
     pub(crate) kind: PlanKind,
     pub(crate) write_target_path: PathBuf,
     pub(crate) rel_path: String,
@@ -189,9 +217,18 @@ pub(crate) struct PlannedWrite {
     pub(crate) diff_new_text: Option<String>,
 }
 
+impl MergedEditEntry {
+    pub(crate) fn new_plan(&self, kind: PlanKind, path: PathBuf) -> PlannedWrite {
+        let mut plan = PlannedWrite::new(kind, path, self.rel_path.clone());
+        plan.request_indices.clone_from(&self.request_indices);
+        plan
+    }
+}
+
 impl PlannedWrite {
     pub(crate) fn new(kind: PlanKind, write_target_path: PathBuf, rel_path: String) -> Self {
         Self {
+            request_indices: Vec::new(),
             kind,
             write_target_path,
             rel_path,

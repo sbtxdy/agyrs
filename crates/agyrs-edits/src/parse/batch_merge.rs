@@ -437,7 +437,7 @@ pub(crate) fn merge_and_validate_entries(
     let mut create_order: Vec<PathIdentity> = Vec::new();
     let mut errors = Vec::new();
 
-    for outcome in validated {
+    for (idx, outcome) in validated.into_iter().enumerate() {
         let entry = match outcome {
             Ok(v) => v,
             Err(err) => {
@@ -458,6 +458,7 @@ pub(crate) fn merge_and_validate_entries(
             creates_by_path.insert(
                 entry.path_key,
                 MergedEditEntry {
+                    request_indices: vec![idx],
                     expected_rev: entry.expected_rev,
                     abs_path: entry.abs_path,
                     write_target_path: entry.write_target_path,
@@ -515,6 +516,7 @@ pub(crate) fn merge_and_validate_entries(
                 existing.rename_rel_path = entry.rename_rel_path;
                 existing.overwrite |= entry.overwrite;
             }
+            existing.request_indices.push(idx);
             if !entry.hunks.is_empty() {
                 existing.hunks.extend(entry.hunks);
             }
@@ -523,6 +525,7 @@ pub(crate) fn merge_and_validate_entries(
             merged_by_path.insert(
                 entry.path_key,
                 MergedEditEntry {
+                    request_indices: vec![idx],
                     expected_rev: entry.expected_rev,
                     abs_path: entry.abs_path,
                     write_target_path: entry.write_target_path,

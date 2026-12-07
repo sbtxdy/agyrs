@@ -441,8 +441,12 @@ pub(crate) fn match_anchored_range_hunk(
             start_matches[chosen_idx]
         } else {
             let lines = format_anchor_hit_lines(&start_matches, s_len, "", 10);
-            let snippets =
-                format_ambiguous_match_snippets(doc.content, doc.line_starts, &start_matches);
+            let snippets = format_ambiguous_match_snippets(
+                ctx.display_path,
+                doc.content,
+                doc.line_starts,
+                &start_matches,
+            );
             return SingleHunkOutcome::Error(format!(
                 "{label}: start target matched {} times (lines: {lines}). Provide start_line/end_line or a more specific target.{snippets}",
                 start_matches.len()
@@ -477,7 +481,12 @@ pub(crate) fn match_anchored_range_hunk(
 
     if end_matches.len() > 1 {
         let lines = format_anchor_hit_lines(&end_matches, e_len, "", 10);
-        let snippets = format_ambiguous_match_snippets(doc.content, doc.line_starts, &end_matches);
+        let snippets = format_ambiguous_match_snippets(
+            ctx.display_path,
+            doc.content,
+            doc.line_starts,
+            &end_matches,
+        );
         return SingleHunkOutcome::Error(format!(
             "{label}: end_target matched {} times after line {start_end_line} (lines: {lines}). Provide end_line or a more specific end_target to disambiguate.{snippets}",
             end_matches.len()

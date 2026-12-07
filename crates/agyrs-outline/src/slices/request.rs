@@ -24,13 +24,21 @@ fn corrupted_slices_err(items: &[CorruptedItem]) -> ToolOutput {
 pub(super) enum Selector {
     From(usize),
     Range(usize, usize),
-    Around { line: usize, radius: usize },
-    Symbol { name: String, context: usize },
+    Around {
+        line: usize,
+        radius: usize,
+    },
+    Symbol {
+        name: String,
+        kind: Option<String>,
+        context: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct ReadSlice {
     pub path: String,
+    pub(super) input_index: usize,
     pub(super) selector: Selector,
 }
 
@@ -52,7 +60,7 @@ fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> 
     }
 }
 
-fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
+fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice, String> {
     let unknown = collect_unknown_key_errors(
         obj,
         &[
@@ -62,6 +70,7 @@ fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
             "line",
             "radius",
             "symbol",
+            "kind",
             "context_lines",
         ],
         &[],
@@ -83,6 +92,13 @@ fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
     let radius = number(obj, "radius")?;
     let context = number(obj, "context_lines")?;
     let symbol = obj.get("symbol").filter(|v| !v.is_null());
+    let kind = match obj.get("kind") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(kind)) if symbol.is_some() && !kind.trim().is_empty() => {
+            Some(kind.trim().to_owned())
+        }
+        _ => return Err("kind requires a symbol selector and a non-empty kind name".into()),
+    };
     let selector = match (start, end, line, radius, symbol, context) {
         (start, None, None, None, None, None) if start != Some(0) => {
             Selector::From(start.unwrap_or(1))
@@ -103,6 +119,7 @@ fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
         {
             Selector::Symbol {
                 name: name.trim().to_owned(),
+                kind,
                 context: context.unwrap_or(0),
             }
         }
@@ -114,6 +131,7 @@ fn parse_slice(obj: &Map<String, Value>) -> Result<ReadSlice, String> {
     };
     Ok(ReadSlice {
         path: path.to_owned(),
+        input_index,
         selector,
     })
 }
@@ -187,12 +205,42 @@ pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, To
     if !corrupted.is_empty() {
         return Err(corrupted_slices_err(&corrupted));
     }
-    let slices = slice_objs
-        .into_iter()
-        .map(|(i, map)| {
-            parse_slice(map).map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut slices = Vec::new();
+    for (i, map) in slice_objs {
+        let parse = |obj: &Map<String, Value>| {
+            parse_slice(obj, i).map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
+        };
+        if let Some(names) = map.get("symbols") {
+            let names = names.as_array().filter(|v| !v.is_empty()).ok_or_else(|| {
+                ToolOutput::err(format!(
+                    "Error: slices[{i}].symbols must be a non-empty array of names"
+                ))
+            })?;
+            if map.contains_key("symbol") || names.len() + slices.len() > 30 {
+                return Err(ToolOutput::err(
+                    "Use symbol or symbols, with at most 30 expanded slices",
+                ));
+            }
+            let mut item = map.clone();
+            item.remove("symbols");
+            for name in names {
+                if !name.is_string() {
+                    return Err(ToolOutput::err(format!(
+                        "Error: slices[{i}].symbols requires string names"
+                    )));
+                }
+                item.insert("symbol".into(), name.clone());
+                slices.push(parse(&item)?);
+            }
+        } else {
+            slices.push(parse(map)?);
+        }
+    }
+    if slices.len() > 30 {
+        return Err(ToolOutput::err(
+            "Error: at most 30 expanded slices are supported",
+        ));
+    }
     let encoding = match obj.get("encoding") {
         None | Some(Value::Null) => RequestedEncoding::Auto,
         Some(Value::String(raw)) => normalize_requested_encoding(raw).ok_or_else(|| {

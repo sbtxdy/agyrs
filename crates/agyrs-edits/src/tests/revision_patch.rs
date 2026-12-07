@@ -62,6 +62,202 @@ async fn stale_edits_require_exact_unique_anchors_and_return_latest_context() {
 }
 
 #[tokio::test]
+async fn count_free_patch_requires_unique_whole_line_anchor() {
+    let dir = TestDir::new("count-free-patch");
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "old\nold\nunique\n").unwrap();
+    let ambiguous = apply(
+        &dir,
+        json!({"path":"a.txt","patch":"@@ @@\n-old\n+changed\n"}),
+    )
+    .await;
+    assert!(ambiguous.text.contains("ambiguous"), "{}", ambiguous.text);
+    let out = apply(
+        &dir,
+        json!({"path":"a.txt","patch":"@@ @@\n old\n-unique\n+changed\n"}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old\nold\nchanged\n");
+    let invalid = apply(
+        &dir,
+        json!({"path":"a.txt","patch":"@@ -1,8 +1,8 @@\n-old\n+new\n"}),
+    )
+    .await;
+    assert!(invalid.is_error);
+}
+
+#[tokio::test]
+async fn symbol_scope_uses_the_snapshot_and_keeps_stale_rebases_globally_unique() {
+    use crate::run_apply_edits_with_provider;
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::sync::Arc;
+    let dir = TestDir::new("symbol-hunk");
+    let path = dir.path().join("lib.rs");
+    let source = "struct A; struct B;\nimpl A {\n    fn f() { same(); only_a(); }\n}\nimpl B {\n    fn f() { same(); }\n}\n";
+    fs::write(&path, source).unwrap();
+    let run = |entry: Value| {
+        run_apply_edits_with_provider(
+            json!({"edits": [entry]}),
+            dir.path(),
+            default_cfg(),
+            Some(Arc::new(TreeSitterAstAnalyzer)),
+        )
+    };
+    let make = |symbol: &str, target: &str| json!({"path":"lib.rs", "symbol":symbol, "target":target, "replacement":"done()"});
+    let ambiguous = run(make("f", "same()")).await;
+    assert!(
+        ambiguous.is_error
+            && ambiguous.text.contains("ambiguous symbol")
+            && ambiguous.text.contains("L3")
+            && ambiguous.text.contains("L6"),
+        "{}",
+        ambiguous.text
+    );
+    for target in ["same()", "only_a()"] {
+        let mut entry = make("B::f", target);
+        entry["expected_rev"] = "000000000000".into();
+        let denied = run(entry).await;
+        assert!(denied.is_error, "{}", denied.text);
+    }
+    let out = run(make("B::f", "same()")).await;
+    assert!(!out.is_error, "{}", out.text);
+    let after = fs::read_to_string(path).unwrap();
+    assert!(after.contains("same(); only_a()"));
+    assert!(after.contains("fn f() { done(); }"));
+}
+
+#[tokio::test]
+async fn symbol_scope_rejects_rows_shared_with_other_code() {
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::sync::Arc;
+    let dir = TestDir::new("shared-symbol-lines");
+    let path = dir.path().join("main.js");
+    let mut cases = vec![
+        (
+            "function a(){return 1;} function b(){return 2;}\n",
+            "return 2",
+            json!({}),
+        ),
+        (
+            "function a(){return 1;} other();\n",
+            "other();",
+            json!({"expected_rev":"000000000000"}),
+        ),
+        (
+            "function a(){\n return 1;\n} other();\n",
+            "function a()",
+            json!({"end_target":"}"}),
+        ),
+        (
+            "other(); function a(){\n return 1;\n}\n",
+            "function a()",
+            json!({"insert":"before"}),
+        ),
+    ];
+    for (source, target, extra) in cases.drain(..) {
+        fs::write(&path, source).unwrap();
+        let mut entry =
+            json!({"path":"main.js","symbol":"a","target":target,"replacement":"CHANGED"});
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let result = crate::run_apply_edits_with_provider(
+            json!({"edits":[entry]}),
+            dir.path(),
+            default_cfg(),
+            Some(Arc::new(TreeSitterAstAnalyzer)),
+        )
+        .await;
+        assert!(
+            result.is_error && result.text.contains("boundary"),
+            "{}",
+            result.text
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[tokio::test]
+async fn preview_and_failed_anchor_report_the_guard_for_the_read_snapshot() {
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::sync::Arc;
+    let dir = TestDir::new("preview-retry-rev");
+    let path = dir.path().join("lib.rs");
+    let source = "pub fn original() {}\n";
+    fs::write(&path, source).unwrap();
+    let rev = content_rev(source);
+    let result = crate::run_apply_edits_with_provider(
+        json!({"dry_run":true,"edits":[{"path":"lib.rs","target":"original","replacement":"changed"}]}),
+        dir.path(), default_cfg(), Some(Arc::new(TreeSitterAstAnalyzer)),
+    ).await;
+    assert!(
+        !result.is_error && result.text.contains("[api-impact:") && result.text.contains(&rev),
+        "{}",
+        result.text
+    );
+    assert_eq!(result.structured_content.unwrap()["effects"], "none");
+    let failed = apply(
+        &dir,
+        json!({"path":"lib.rs","target":"origina","replacement":"changed","end_target":"absent"}),
+    )
+    .await;
+    assert!(failed.is_error && failed.text.contains(&rev));
+    let preview_delete = run_apply_edits(
+        json!({"dry_run":true, "edits":[{"path":"lib.rs","delete":true}]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        preview_delete.text.contains(&format!("[rev:{rev}]")),
+        "{}",
+        preview_delete.text
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[tokio::test]
+async fn partial_receipt_identifies_committed_and_failed_requests() {
+    let dir = TestDir::new("partial-receipt");
+    fs::write(dir.path().join("good"), "old").unwrap();
+    fs::write(dir.path().join("bad"), "unchanged").unwrap();
+    let result = run_apply_edits(
+        json!({"best_effort": true, "verify": "echo skipped", "edits":[
+        {"path":"bad","target":"missing","replacement":"nope"},
+        {"path":"good","target":"old","replacement":"new"}]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    let data = result.structured_content.unwrap();
+    assert_eq!(data["effects"], "partial");
+    assert_eq!(data["verify_status"], "skipped");
+    assert_eq!(data["applied_paths"], json!(["good"]));
+    assert_eq!(data["failed_paths"], json!(["bad"]));
+    assert_eq!(data["failed_edit_indices"], json!([0]));
+    assert_eq!(data["applied_edit_indices"], json!([1]));
+
+    let shared = dir.path().join("shared");
+    fs::write(&shared, "original").unwrap();
+    let result = run_apply_edits(
+        json!({"best_effort": true, "edits":[
+        {"path":"shared","delete":true},
+        {"path":"shared","create":"replacement","expected_rev":"111111111111"}]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    let data = result.structured_content.unwrap();
+    assert_eq!(data["effects"], "partial");
+    assert_eq!(data["failed_paths"], json!(["shared"]));
+    assert_eq!(data["failed_edit_indices"], json!([1]));
+    assert_eq!(data["applied_edit_indices"], json!([0]));
+    assert!(!shared.exists());
+}
+
+#[tokio::test]
 async fn stale_line_hints_never_identify_a_repeated_target() {
     let dir = TestDir::new("stale-bounds");
     let path = dir.path().join("a.txt");

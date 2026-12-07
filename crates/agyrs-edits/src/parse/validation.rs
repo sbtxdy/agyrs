@@ -220,7 +220,41 @@ fn parse_verify_spec_json(
     max_bytes: usize,
 ) -> Result<Option<VerifySpec>, ToolOutput> {
     let top_verify_cwd = parse_opt_non_empty_cwd(obj, "verify_cwd", "verify_cwd", max_bytes)?;
+    let shell = match obj.get("verify_shell") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(match v.as_str() {
+            Some("bash") => crate::VerifyShell::Bash,
+            Some("pwsh") => crate::VerifyShell::Pwsh,
+            Some("python") => crate::VerifyShell::Python,
+            _ => {
+                return Err(validation_example_err(
+                    "'verify_shell' must be bash, pwsh, or python.",
+                    max_bytes,
+                ));
+            }
+        }),
+    };
+    let foreground_wait_ms = match obj.get("verify_foreground_wait_ms") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|ms| (1..=MAX_VERIFY_TIMEOUT_MS).contains(ms))
+                .ok_or_else(|| {
+                    validation_example_err(
+                        "'verify_foreground_wait_ms' must be an integer between 1 and 150000 ms.",
+                        max_bytes,
+                    )
+                })?,
+        ),
+    };
     let parsed = match obj.get("verify") {
+        None | Some(Value::Null) if shell.is_some() || foreground_wait_ms.is_some() => {
+            return Err(validation_example_err(
+                "Verification options require a verify command.",
+                max_bytes,
+            ));
+        }
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.trim().is_empty() => {
             return Err(validation_example_err(
@@ -229,6 +263,8 @@ fn parse_verify_spec_json(
             ));
         }
         Some(Value::String(s)) => Some(VerifySpec {
+            shell,
+            foreground_wait_ms,
             command: s.clone(),
             cwd: None,
             timeout_ms: None,
@@ -262,6 +298,8 @@ fn parse_verify_spec_json(
                 ),
             };
             Some(VerifySpec {
+                shell,
+                foreground_wait_ms,
                 command: cmd,
                 cwd,
                 timeout_ms,

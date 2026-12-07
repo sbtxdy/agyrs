@@ -822,6 +822,8 @@ mod tests {
         let verify_task = tokio::spawn(async move {
             exec.execute_inline_verify(
                 InlineVerifyRequest {
+                    runtime: None,
+                    foreground_wait_ms: None,
                     command: "sleep 10".to_string(),
                     cwd: std::env::temp_dir(),
                     deadline: Instant::now() + Duration::from_secs(15),

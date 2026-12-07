@@ -435,8 +435,12 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let snippets =
-            format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
+        let snippets = format_ambiguous_match_snippets(
+            ctx.display_path,
+            ctx.normalized_content,
+            ctx.line_starts,
+            &match_lines,
+        );
         return IgnoreIndentOutcome::Error(format!(
             "{} hunk #{}: ignore_indentation matched {} locations (lines: {lines}). Provide start_line/end_line, more surrounding context, or set replace_all: true.{snippets}",
             ctx.display_path,

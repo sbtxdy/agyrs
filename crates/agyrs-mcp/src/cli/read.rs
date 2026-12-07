@@ -102,25 +102,31 @@ fn parse_locator(raw: &str) -> Result<Value, CliOutcome> {
     )))
 }
 
-fn apply_default_symbol_context(
+fn apply_default_symbol_selection(
     slices: &mut [Value],
     context_lines: Option<usize>,
+    kind: Option<&str>,
 ) -> Result<(), CliOutcome> {
-    let Some(ctx) = context_lines else {
+    if context_lines.is_none() && kind.is_none() {
         return Ok(());
-    };
+    }
     let mut applied_any = false;
     for slice in slices.iter_mut() {
         if let Some(obj) = slice.as_object_mut()
             && obj.contains_key("symbol")
         {
             applied_any = true;
-            obj.entry("context_lines").or_insert_with(|| json!(ctx));
+            if let Some(ctx) = context_lines {
+                obj.entry("context_lines").or_insert_with(|| json!(ctx));
+            }
+            if let Some(kind) = kind {
+                obj.insert("kind".into(), json!(kind));
+            }
         }
     }
     if !applied_any {
         return Err(CliOutcome::usage_err(
-            "Error: --context (-C) only applies to symbol slices (path::Symbol). Use path:LINE~RADIUS for line slices.",
+            "Error: --context (-C) and --kind only apply to symbol slices (path::Symbol). Use path:LINE~RADIUS for line slices.",
         ));
     }
     Ok(())
@@ -134,6 +140,7 @@ pub(super) async fn run_read_cli(
     let mut slices = Vec::new();
     let mut encoding = None;
     let mut context_lines = None;
+    let mut kind = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--" {
@@ -144,6 +151,9 @@ pub(super) async fn run_read_cli(
         }
         let (flag, inline) = split_flag(&args[i]);
         match flag {
+            "--kind" => {
+                kind = Some(take_value(args, &mut i, inline, flag)?);
+            }
             "--encoding" => {
                 let raw = take_value(args, &mut i, inline, flag)?;
                 encoding = Some(parse_encoding_flag(&raw)?.1);
@@ -175,9 +185,9 @@ pub(super) async fn run_read_cli(
                 "Use positional slices or JSON input separately.",
             ));
         }
-        if context_lines.is_some() {
+        if context_lines.is_some() || kind.is_some() {
             return Err(CliOutcome::usage_err(
-                "Error: --context (-C) cannot be combined with JSON input; set context_lines on each symbol slice.",
+                "Error: --context (-C) or --kind cannot be combined with JSON input; set context_lines or kind on each symbol slice.",
             ));
         }
         common
@@ -195,7 +205,7 @@ pub(super) async fn run_read_cli(
                 "Error: read requires at least one slice locator or --json-stdin/--json-file. Run `agyrs read --help`.",
             ));
         }
-        apply_default_symbol_context(&mut slices, context_lines)?;
+        apply_default_symbol_selection(&mut slices, context_lines, kind.as_deref())?;
         (Map::from_iter([("slices".into(), json!(slices))]), None)
     };
     common.raise_default_max_bytes_for_json_max_chars(&payload);
@@ -361,7 +371,7 @@ mod tests {
             parse_locator("a.rs::bar~1").expect("explicit ctx sym"),
             parse_locator("a.rs:10-20").expect("range"),
         ];
-        apply_default_symbol_context(&mut mixed, Some(4)).expect("apply default context");
+        apply_default_symbol_selection(&mut mixed, Some(4), None).expect("apply default context");
         assert_eq!(
             mixed[0],
             json!({"path": "a.rs", "symbol": "foo", "context_lines": 4})
@@ -380,7 +390,7 @@ mod tests {
         );
 
         let mut non_symbol = vec![parse_locator("a.rs:10-20").expect("range")];
-        let err = apply_default_symbol_context(&mut non_symbol, Some(4))
+        let err = apply_default_symbol_selection(&mut non_symbol, Some(4), None)
             .expect_err("--context without symbol slice must fail");
         assert_eq!(err.exit_code, 2);
         assert!(err.stderr.contains("--context"));
