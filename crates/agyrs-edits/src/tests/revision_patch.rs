@@ -78,6 +78,57 @@ async fn stale_line_hints_never_identify_a_repeated_target() {
 }
 
 #[tokio::test]
+async fn stale_patch_requires_unique_context_across_section_moves() {
+    let dir = TestDir::new("stale-patch-sections");
+    let path = dir.path().join("a.ini");
+    let rev = content_rev("[primary]\ntimeout=30\n");
+    for gap in [0, 1, 29, 30, 31, 64] {
+        for primary_first in [false, true] {
+            let sections = if primary_first {
+                ["primary", "secondary"]
+            } else {
+                ["secondary", "primary"]
+            };
+            let before = format!(
+                "[{}]\r\ntimeout=30\r\n{}[{}]\ntimeout=30\n",
+                sections[0],
+                "# inserted\n".repeat(gap),
+                sections[1]
+            );
+            fs::write(&path, before.as_bytes()).unwrap();
+            let edit = json!({
+                "path": "a.ini", "expected_rev": rev,
+                "patch": "@@ -2 +2 @@\n-timeout=30\n+timeout=60\n",
+            });
+            let out = apply(&dir, edit).await;
+            assert!(
+                out.is_error && out.text.contains("ambiguous"),
+                "gap={gap}, {sections:?}: {}",
+                out.text
+            );
+            assert_eq!(fs::read(&path).unwrap(), before.as_bytes());
+
+            let edit = json!({
+                "path": "a.ini", "expected_rev": rev,
+                "patch": "@@ -1,2 +1,2 @@\n [primary]\n-timeout=30\n+timeout=60\n",
+            });
+            let out = apply(&dir, edit).await;
+            assert!(
+                !out.is_error && out.text.contains("rebased"),
+                "{}",
+                out.text
+            );
+            let eol = if primary_first { "\r\n" } else { "\n" };
+            let expected = before.replace(
+                &format!("[primary]{eol}timeout=30"),
+                &format!("[primary]{eol}timeout=60"),
+            );
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+        }
+    }
+}
+
+#[tokio::test]
 async fn unified_patches_are_line_anchored_and_never_fuzzy() {
     let dir = TestDir::new("patch");
     let path = dir.path().join("a.txt");

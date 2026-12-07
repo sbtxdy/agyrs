@@ -494,6 +494,7 @@ pub(crate) fn plan_create_entry(
                 }
             }
         }
+        None if !info.exists => create_text.as_bytes().to_vec(),
         None => encode_text_buffer(create_body, DetectedEncoding::Utf8, false),
     };
 

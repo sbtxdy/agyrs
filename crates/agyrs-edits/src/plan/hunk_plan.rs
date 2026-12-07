@@ -345,7 +345,7 @@ fn resolve_single_hunk(ctx: &HunkMatchContext<'_>, stale: bool) -> SingleHunkOut
         return match_anchored_range_hunk(ctx, raw_end_target);
     }
     let outcome = if stale || ctx.hunk.patch_anchor.is_some() {
-        crate::plan::strict_match::match_exact(ctx)
+        crate::plan::strict_match::match_exact(ctx, stale)
     } else if ctx.hunk.regex {
         match_regex_hunk(ctx)
     } else {

@@ -4,7 +4,7 @@ use crate::plan::diagnostics::offset_to_line;
 use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome};
 use crate::types::MatchSpan;
 
-pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
+pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>, stale: bool) -> SingleHunkOutcome {
     let prefix = format!("{} hunk #{}", ctx.display_path, ctx.idx + 1);
     if ctx.hunk.replace_all {
         return SingleHunkOutcome::Error(format!(
@@ -23,17 +23,19 @@ pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
     }
     let content = ctx.normalized_content;
     let target = ctx.norm_target;
+    let is_patch = ctx.hunk.patch_anchor.is_some();
     let hint = ctx
         .hunk
         .patch_anchor
         .as_ref()
+        .filter(|_| !stale)
         .map(|anchor| anchor.old_start);
     let (mut first, mut hits, mut nearby, mut near_hits) = (0, 0, 0, 0);
     let mut pos = ctx.window_start;
     while let Some(rel) = content[pos..ctx.window_end].find(target) {
         let start = pos + rel;
         let end = start + target.len();
-        if hint.is_none()
+        if !is_patch
             || ((start == 0 || content.as_bytes()[start - 1] == b'\n')
                 && (target.ends_with('\n') || end == content.len()))
         {
@@ -51,7 +53,7 @@ pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
             }
         }
         // Probe overlapping occurrences too. Patch anchors always start on line boundaries.
-        let step = if hint.is_some() {
+        let step = if is_patch {
             content[start..ctx.window_end]
                 .find('\n')
                 .map_or(ctx.window_end - start, |i| i + 1)
@@ -74,7 +76,7 @@ pub(crate) fn match_exact(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
         }
     };
     let end = start + target.len();
-    if hint.is_some()
+    if is_patch
         && !ctx.norm_replacement.is_empty()
         && !ctx.norm_replacement.ends_with('\n')
         && end != content.len()
