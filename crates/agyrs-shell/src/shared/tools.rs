@@ -47,6 +47,36 @@ agyrs port-listeners <PORT> --check-excluded --json
 agyrs file-locks \"<ABS_PATH>\" --json
 ```";
 
+pub fn inspection_guide_description(filter: &ToolFilter) -> Cow<'static, str> {
+    if filter.enabled_tools() == READ_ONLY_TOOLS {
+        return Cow::Borrowed(SHELL_READ_ONLY_GUIDE_DESCRIPTION);
+    }
+    let names = filter.enabled_tools().join(", ");
+    Cow::Owned(format!("Guide for {names} and CLI diagnostics."))
+}
+
+pub fn inspection_guide_body(filter: &ToolFilter) -> Cow<'static, str> {
+    if filter.enabled_tools() == READ_ONLY_TOOLS {
+        return Cow::Borrowed(READ_ONLY_SHELL_GUIDE);
+    }
+    let mut body = String::from("# agyrs-shell\n\n## Tools\n");
+    if filter.is_enabled("job_kill") {
+        body.push_str("- `job_kill`: Stop selected jobs.\n");
+    }
+    for line in READ_ONLY_SHELL_GUIDE
+        .split_inclusive('\n')
+        .skip_while(|line| !line.starts_with("- `"))
+    {
+        let tool = line
+            .strip_prefix("- `")
+            .and_then(|line| line.split_once("`: "));
+        if tool.is_none_or(|(name, _)| filter.is_enabled(name)) {
+            body.push_str(line);
+        }
+    }
+    Cow::Owned(body)
+}
+
 /// Which MCP tools are reachable by the current caller so failure hints never point at hidden tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReachableExits {
@@ -104,9 +134,7 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     if filter.enabled_tools() == TOOL_NAMES {
         return Cow::Borrowed(INSTRUCTIONS);
     }
-    let can_exec = filter.is_enabled("exec")
-        || filter.is_enabled("exec_batch")
-        || filter.is_enabled("job_start");
+    let can_exec = filter.can_execute();
     let mut workflow_clauses: Vec<String> = Vec::new();
     if filter.is_enabled("exec") {
         workflow_clauses.push("Chain dependent commands in exec".to_string());
@@ -136,6 +164,8 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
             "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
             "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.".to_string(),
         ]
+    } else if filter.is_enabled("job_kill") {
+        vec!["Windows native shell (job management mode).".to_string()]
     } else {
         vec!["Windows native shell (read-only inspection mode).".to_string()]
     };
@@ -316,6 +346,10 @@ impl ToolFilter {
 
     pub fn is_enabled(&self, name: &str) -> bool {
         self.enabled.contains(&name)
+    }
+
+    pub fn can_execute(&self) -> bool {
+        self.is_enabled("exec") || self.is_enabled("exec_batch") || self.is_enabled("job_start")
     }
 
     pub fn is_eager(&self, name: &str) -> bool {

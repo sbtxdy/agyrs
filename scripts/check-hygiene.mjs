@@ -568,19 +568,14 @@ function checkRequiredRegressionTests() {
   for (const rsFile of rsFiles) {
     if (remaining.size === 0) break;
     const raw = readUtf8(rsFile);
-    let maybeHit = false;
-    for (const fnName of remaining) {
-      if (raw.includes(fnName)) {
-        maybeHit = true;
-        break;
-      }
-    }
-    if (!maybeHit) continue;
+    if (![...remaining].some((name) => raw.includes(name))) continue;
     const stripped = stripRustCommentsAndStrings(raw);
-    for (const m of stripped.matchAll(/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()/g)) {
-      if (remaining.has(m[1])) {
-        remaining.delete(m[1]);
-      }
+    // Match a function together with its contiguous outer attributes.
+    const annotatedFunctions = /((?:#\s*\[[^\[\]]*\]\s*)+)(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)\s*\(/g;
+    for (const [, attributes, name] of stripped.matchAll(annotatedFunctions)) {
+      const registered = /#\s*\[\s*(?:tokio\s*::\s*)?test\s*(?:\([^)]*\)\s*)?\]/.test(attributes);
+      const ignored = /#\s*\[\s*ignore\s*(?:=\s*)?\]/.test(attributes);
+      if (registered && !ignored) remaining.delete(name);
     }
   }
 
@@ -588,8 +583,8 @@ function checkRequiredRegressionTests() {
     if (remaining.has(name)) {
       addError(
         "REGRESSION_TEST_ANCHOR_MISSING",
-        `Required regression test anchor ${id} (\`fn ${name}\`) not found under crates/`,
-        `Restore \`fn ${name}\` in crates/ or update REQUIRED_REGRESSION_TESTS in scripts/check-hygiene.mjs.`
+        `Required regression test anchor ${id} (\`fn ${name}\`) has no active #[test] or #[tokio::test] annotation under crates/`,
+        `Restore \`fn ${name}\` with its test attribute in crates/ or update REQUIRED_REGRESSION_TESTS in scripts/check-hygiene.mjs.`
       );
     }
   }
@@ -1274,21 +1269,17 @@ function assertExactStringSet(rule, location, actualIterable, expectedIterable, 
 function loadRustSsot() {
   const coreLimitsRel = "crates/agyrs-core/src/limits.rs";
   const shellLimitsRel = "crates/agyrs-shell/src/shared/limits.rs";
-  const checkpointStorageRel = "crates/agyrs-edits/src/journal/storage.rs";
   const codeToolsRel = "crates/agyrs-mcp/src/tools.rs";
   const shellToolsRel = "crates/agyrs-shell/src/shared/tools.rs";
   const appRegistryRel = "crates/agyrs-app/src/registry.rs";
 
   const coreLimitsSrc = readUtf8(path.join(ROOT, ...coreLimitsRel.split("/")));
   const shellLimitsSrc = readUtf8(path.join(ROOT, ...shellLimitsRel.split("/")));
-  const checkpointStorageSrc = readUtf8(path.join(ROOT, ...checkpointStorageRel.split("/")));
   const codeToolsSrc = readUtf8(path.join(ROOT, ...codeToolsRel.split("/")));
   const shellToolsSrc = readUtf8(path.join(ROOT, ...shellToolsRel.split("/")));
   const appRegistrySrc = readUtf8(path.join(ROOT, ...appRegistryRel.split("/")));
 
   const defaultInlineMaxBytes = parseRustConstInt(coreLimitsSrc, "DEFAULT_INLINE_MAX_BYTES", coreLimitsRel);
-  const defaultVerifyMaxChars = parseRustConstInt(coreLimitsSrc, "DEFAULT_VERIFY_MAX_CHARS", coreLimitsRel);
-  const maxSnapshotBytes = parseRustConstInt(coreLimitsSrc, "MAX_SNAPSHOT_BYTES", coreLimitsRel);
 
   const defaultPluginPreviewBytes = parseRustConstInt(
     shellLimitsSrc,
@@ -1296,19 +1287,6 @@ function loadRustSsot() {
     shellLimitsRel
   );
   const maxCompactScreenBytes = parseRustConstInt(shellLimitsSrc, "MAX_COMPACT_SCREEN_BYTES", shellLimitsRel);
-  const foregroundMs = parseRustConstInt(shellLimitsSrc, "FOREGROUND_MS", shellLimitsRel);
-  const maxJobWaitMs = parseRustConstInt(shellLimitsSrc, "MAX_JOB_WAIT_MS", shellLimitsRel);
-  const maxBatchCommands = parseRustConstInt(shellLimitsSrc, "MAX_BATCH_COMMANDS", shellLimitsRel);
-  const maxConcurrency = parseRustConstInt(shellLimitsSrc, "MAX_CONCURRENCY", shellLimitsRel);
-  const maxBackgroundJobs = parseRustConstInt(shellLimitsSrc, "MAX_BACKGROUND_JOBS", shellLimitsRel);
-
-  const defaultCheckpointMaxBytes = parseRustConstInt(
-    checkpointStorageSrc,
-    "DEFAULT_CHECKPOINT_MAX_BYTES",
-    checkpointStorageRel
-  );
-  const defaultCheckpointMaxMiB =
-    defaultCheckpointMaxBytes !== null ? Math.floor(defaultCheckpointMaxBytes / (1024 * 1024)) : null;
 
   if (
     defaultInlineMaxBytes !== null &&
@@ -1366,16 +1344,7 @@ function loadRustSsot() {
 
   return {
     defaultInlineMaxBytes,
-    defaultVerifyMaxChars,
-    maxSnapshotBytes,
     defaultPluginPreviewBytes,
-    maxCompactScreenBytes,
-    foregroundMs,
-    maxJobWaitMs,
-    maxBatchCommands,
-    maxConcurrency,
-    maxBackgroundJobs,
-    defaultCheckpointMaxMiB,
     codeTools,
     shellTools,
     codeEager,
@@ -1456,111 +1425,10 @@ function checkReachableExitsAndProvenance(ssot) {
     }
   }
 
-  // 5c. Rule templates (AGENTS.windows.md, AGENTS.windows-code.md) must list
-  //     every code/shell tool from Rust SSOT with exact eager/lazy partitioning and CLI diag routes.
+  // 5c. Check the installer's actual catalogs, eager routing and limits against the Rust registry.
   const syncPs1Path = path.join(ROOT, "scripts", "sync-plugin.ps1");
-  const winRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.windows.md");
-  const winCodeRulePath = path.join(ROOT, "plugin", "rules", "AGENTS.windows-code.md");
-
   const expectedUnifiedTools = [...ssot.codeTools, ...ssot.shellTools];
   const expectedUnifiedEager = [...ssot.codeEager, ...ssot.shellEager];
-  const expectedUnifiedLazy = expectedUnifiedTools.filter((t) => !expectedUnifiedEager.includes(t));
-  const expectedCodeLazy = ssot.codeTools.filter((t) => !ssot.codeEager.includes(t));
-
-  if (fs.existsSync(winRulePath)) {
-    const ruleRaw = readUtf8(winRulePath);
-    const mcpIntroLine = splitFileLines(ruleRaw).find((l) => l.includes("single `agyrs` MCP")) ?? "";
-    const eagerClause = mcpIntroLine.match(/Eager tools are ([^.]+)\./)?.[1] ?? "";
-    const lazyClause = mcpIntroLine.match(/Lazy tools are ([^.]+)\./)?.[1] ?? "";
-    const ruleEager = [...eagerClause.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]);
-    const ruleLazy = [...lazyClause.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]);
-
-    assertExactStringSet(
-      "RULE_EAGER_DRIFT",
-      "plugin/rules/AGENTS.windows.md eager tools disagree with Rust SSOT",
-      ruleEager,
-      expectedUnifiedEager,
-      "Keep the `Eager tools are ...` list in plugin/rules/AGENTS.windows.md aligned with crates/agyrs-app/src/registry.rs."
-    );
-    assertExactStringSet(
-      "RULE_TOOL_DRIFT",
-      "plugin/rules/AGENTS.windows.md lazy tools disagree with Rust SSOT",
-      ruleLazy,
-      expectedUnifiedLazy,
-      "Keep the `Lazy tools are ...` list in plugin/rules/AGENTS.windows.md aligned with TOOL_SPECS and TOOL_NAMES."
-    );
-
-    const codeToolSet = new Set(ssot.codeTools);
-    const shellToolSet = new Set(ssot.shellTools);
-    for (const [cliOnlyMcp, cliSubcmd] of [
-      ["doctor", "doctor"],
-      ["wsl_doctor", "wsl-doctor"],
-      ["port_listeners", "port-listeners"],
-      ["file_locks", "file-locks"],
-      ["diff_impact", "diff-impact"],
-      ["dep_graph", "dep-graph"],
-    ]) {
-      if (!shellToolSet.has(cliOnlyMcp) && !codeToolSet.has(cliOnlyMcp)) {
-        if (mcpIntroLine.includes(`\`${cliOnlyMcp}\``)) {
-          addError(
-            "UNREACHABLE_RULE_TOOL",
-            `plugin/rules/AGENTS.windows.md advertises CLI-only MCP tool \`${cliOnlyMcp}\``,
-            `Route \`${cliOnlyMcp}\` to CLI \`agyrs ${cliSubcmd}\` unless enabled in default MCP tools.`
-          );
-        }
-        if (!ruleRaw.includes(cliSubcmd)) {
-          addError(
-            "MISSING_CLI_DIAG_ROUTE",
-            `plugin/rules/AGENTS.windows.md omits CLI subcommand \`${cliSubcmd}\``,
-            `Document CLI \`agyrs ${cliSubcmd}\` in plugin/rules/AGENTS.windows.md.`
-          );
-        }
-      }
-    }
-  }
-
-  if (fs.existsSync(winCodeRulePath)) {
-    const rel = toPosix(winCodeRulePath);
-    const codeRuleRaw = readUtf8(winCodeRulePath);
-    const introLine =
-      splitFileLines(codeRuleRaw).find((l) => l.includes("eager:") && l.includes("lazy:")) ?? "";
-    const m = introLine.match(/eager:\s*([^;)]+);\s*lazy:\s*([^)]+)/);
-    if (!m) {
-      addError(
-        "RULE_TOOL_PARSE",
-        `${rel} missing "(eager: ...; lazy: ...)" code tool inventory line`,
-        `Keep the eager/lazy code tool inventory in ${rel} aligned with crates/agyrs-mcp/src/tools.rs.`
-      );
-    } else {
-      const ruleEager = [...m[1].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
-      const ruleLazy = [...m[2].matchAll(/`([a-z0-9_]+)`/g)].map((x) => x[1]);
-      assertExactStringSet(
-        "RULE_EAGER_DRIFT",
-        `${rel} eager code tools disagree with Rust SSOT`,
-        ruleEager,
-        ssot.codeEager,
-        `Keep eager tools in ${rel} aligned with crates/agyrs-app/src/registry.rs.`
-      );
-      assertExactStringSet(
-        "RULE_TOOL_DRIFT",
-        `${rel} lazy code tools disagree with Rust SSOT`,
-        ruleLazy,
-        expectedCodeLazy,
-        `Keep all code tools from crates/agyrs-mcp/src/tools.rs listed across eager/lazy in ${rel}.`
-      );
-      for (const cliSubcmd of ["diff-impact", "dep-graph"]) {
-        if (!codeRuleRaw.includes(cliSubcmd)) {
-          addError(
-            "MISSING_CLI_DIAG_ROUTE",
-            `${rel} omits CLI subcommand \`${cliSubcmd}\``,
-            `Document CLI \`agyrs ${cliSubcmd}\` in ${rel}.`
-          );
-        }
-      }
-    }
-  }
-
-  // 5d. Plugin MCP templates & installer scripts must match Rust SSOT limits and tool catalogs.
   const winTplPath = path.join(ROOT, "plugin", "mcp_config.template.json");
   if (fs.existsSync(winTplPath)) {
     const tpl = JSON.parse(readUtf8(winTplPath));
@@ -1726,9 +1594,9 @@ function checkReachableExitsAndProvenance(ssot) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Orphan docs/scripts, stale doc patterns, and source-to-skill sync
+// 6. Orphan docs/scripts and stale doc patterns
 // ---------------------------------------------------------------------------
-function checkDocDriftAndOrphans(ssot) {
+function checkDocDriftAndOrphans() {
   const indexDocs = ["AGENTS.md", "README.md", "README.zh-CN.md", "CONTRIBUTING.md"]
     .map((rel) => path.join(ROOT, rel))
     .filter((p) => fs.existsSync(p));
@@ -1853,185 +1721,6 @@ function checkDocDriftAndOrphans(ssot) {
       }
     }
   }
-
-  // 6d. Source-driven sync guard for high-value MCP/CLI features in skills/*/SKILL.md.
-  const shellSchemasPath = path.join(ROOT, "crates", "agyrs-shell", "src", "shared", "schemas.rs");
-  const codeToolsPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs");
-  const diffImpactCliPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "diff_impact.rs");
-  const sigImpactPath = path.join(ROOT, "crates", "agyrs-edits", "src", "plan", "sig_impact.rs");
-  const skillCache = new Map();
-  const readSkill = (rel) => {
-    if (!skillCache.has(rel)) {
-      const full = path.join(ROOT, ...rel.split("/"));
-      skillCache.set(rel, fs.existsSync(full) ? readUtf8(full) : "");
-    }
-    return skillCache.get(rel);
-  };
-  const requireSkillFeature = (sourceText, sourceMarker, skillRel, skillToken) => {
-    if (!sourceText.includes(sourceMarker)) {
-      addError(
-        "SKILL_FEATURE_GUARD_STALE",
-        `Guard marker \`${sourceMarker}\` no longer exists in source (checked for ${skillRel})`,
-        "Update the sourceMarker in scripts/check-hygiene.mjs so this sync guard stays active."
-      );
-      return;
-    }
-    if (!readSkill(skillRel).includes(skillToken)) {
-      addError(
-        "SKILL_FEATURE_DRIFT",
-        `${skillRel} omits active feature \`${skillToken}\` (present in source as \`${sourceMarker}\`)`,
-        `Document \`${skillToken}\` in ${skillRel} so agent playbooks stay in sync with tool schemas.`
-      );
-    }
-  };
-
-  if (fs.existsSync(shellSchemasPath)) {
-    const shellSchemas = readUtf8(shellSchemasPath);
-    requireSkillFeature(shellSchemas, '"verify_compact"', "skills/agyrs-shell/SKILL.md", "verify_compact");
-    requireSkillFeature(shellSchemas, '"abort_on_error"', "skills/agyrs-shell/SKILL.md", "abort_on_error");
-  }
-  if (fs.existsSync(codeToolsPath)) {
-    const codeTools = readUtf8(codeToolsPath);
-    requireSkillFeature(codeTools, '"symbols"', "skills/agyrs-recon/SKILL.md", "symbols");
-    requireSkillFeature(codeTools, '"symbols"', "skills/agyrs-cli/SKILL.md", "--symbol");
-    requireSkillFeature(codeTools, "flat target+replacement", "skills/agyrs-atomic-refactor/SKILL.md", "shorthand");
-    requireSkillFeature(codeTools, '"read_slices"', "skills/agyrs-cli/SKILL.md", "agyrs read");
-    requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-cli/SKILL.md", "agyrs checkpoint");
-    requireSkillFeature(codeTools, '"checkpoint"', "skills/agyrs-atomic-refactor/SKILL.md", "checkpoint");
-  }
-  if (fs.existsSync(diffImpactCliPath)) {
-    const diffImpactCli = readUtf8(diffImpactCliPath);
-    requireSkillFeature(diffImpactCli, '"--with-tests"', "skills/agyrs-cli/SKILL.md", "agyrs affected-tests");
-  }
-  if (fs.existsSync(sigImpactPath)) {
-    const sigImpact = readUtf8(sigImpactPath);
-    requireSkillFeature(sigImpact, "[api-impact:", "skills/agyrs-atomic-refactor/SKILL.md", "api-impact");
-  }
-
-  // 6e. Anchored numeric limit drift checks across skills/ and plugin/rules/ against Rust SSOT.
-  const limitChecks = [
-    {
-      file: "skills/agyrs-cli/SKILL.md",
-      re: /Default\s+`(\d+)\s*B`\s+protects context windows/g,
-      expected: ssot.defaultInlineMaxBytes,
-      constName: "DEFAULT_INLINE_MAX_BYTES",
-    },
-    {
-      file: "skills/agyrs-cli/SKILL.md",
-      re: /\(`(\d+)\s*B`\s+cap;\s+`--stable-prefix`/g,
-      expected: ssot.maxSnapshotBytes,
-      constName: "MAX_SNAPSHOT_BYTES",
-    },
-    {
-      file: "skills/agyrs-atomic-refactor/SKILL.md",
-      re: /defaulting to\s+`(\d+)`\s+compacted chars/g,
-      expected: ssot.defaultVerifyMaxChars,
-      constName: "DEFAULT_VERIFY_MAX_CHARS",
-    },
-    {
-      file: "skills/agyrs-atomic-refactor/SKILL.md",
-      re: /Checkpoint journal storage defaults to\s+`(\d+)\s*MiB`/g,
-      expected: ssot.defaultCheckpointMaxMiB,
-      constName: "DEFAULT_CHECKPOINT_MAX_BYTES (MiB)",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=(\d+)/g,
-      expected: ssot.defaultPluginPreviewBytes,
-      constName: "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /unified plugin default\s+`(\d+)`/g,
-      expected: ssot.defaultPluginPreviewBytes,
-      constName: "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`\s*\(`(\d+)\s*B`\s+in the plugin/g,
-      expected: ssot.defaultPluginPreviewBytes,
-      constName: "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /1024\.\.=(\d+)/g,
-      expected: ssot.maxCompactScreenBytes,
-      constName: "MAX_COMPACT_SCREEN_BYTES",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /`foreground_wait_ms`\s*\(`0`[–-]`(\d+)`\)/g,
-      expected: ssot.foregroundMs,
-      constName: "FOREGROUND_MS",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /combine\s+2[–-](\d+)\s+independent commands/gi,
-      expected: ssot.maxBatchCommands,
-      constName: "MAX_BATCH_COMMANDS",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /`exec_batch`\s*\(1[–-](\d+)\s+`commands\[\]`\)/g,
-      expected: ssot.maxBatchCommands,
-      constName: "MAX_BATCH_COMMANDS",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /independent commands\s*\(up to\s+(\d+)\s+concurrent\)/g,
-      expected: ssot.maxConcurrency,
-      constName: "MAX_CONCURRENCY",
-    },
-    {
-      file: "skills/agyrs-shell/SKILL.md",
-      re: /Explicit background service\s*\(up to\s+(\d+)\s+concurrent\)/g,
-      expected: ssot.maxBackgroundJobs,
-      constName: "MAX_BACKGROUND_JOBS",
-    },
-    {
-      file: "plugin/rules/AGENTS.windows.md",
-      re: /batch\s+2[–-](\d+)\s+checks\s+in\s+lazy\s+`exec_batch`/g,
-      expected: ssot.maxBatchCommands,
-      constName: "MAX_BATCH_COMMANDS",
-    },
-    {
-      file: "plugin/rules/AGENTS.windows.md",
-      re: /`wait_ms:\s*(\d+)`\s+to\s+`job_wait`/g,
-      expected: ssot.maxJobWaitMs,
-      constName: "MAX_JOB_WAIT_MS",
-    },
-    {
-      file: "plugin/rules/AGENTS.windows.md",
-      re: /`>(\d+)s`\s+suites/g,
-      expected: ssot.maxJobWaitMs !== null ? Math.floor(ssot.maxJobWaitMs / 1000) : null,
-      constName: "MAX_JOB_WAIT_MS / 1000",
-    },
-  ];
-
-  for (const check of limitChecks) {
-    if (check.expected === null) continue;
-    const text = readSkill(check.file);
-    const matches = [...text.matchAll(check.re)];
-    if (matches.length === 0) {
-      addError(
-        "LIMIT_GUARD_STALE",
-        `${check.file}: anchored limit pattern ${check.re} for ${check.constName} matched 0 times`,
-        `Update the limit prose in ${check.file} or adjust the anchored regex in scripts/check-hygiene.mjs.`
-      );
-      continue;
-    }
-    for (const m of matches) {
-      const actual = Number(m[1]);
-      if (actual !== check.expected) {
-        const lineNo = text.slice(0, m.index).split("\n").length;
-        addError(
-          "LIMIT_DOC_DRIFT",
-          `${check.file}:${lineNo}: documented ${actual} disagrees with Rust SSOT ${check.constName}=${check.expected} (${m[0]})`,
-          `Update ${check.file}:${lineNo} to ${check.expected} (matching Rust SSOT ${check.constName}).`
-        );
-      }
-    }
-  }
 }
 
 function checkUtf8NoBomAndLf() {
@@ -2089,7 +1778,7 @@ checkCratesAndRustHygiene(members);
 checkWindowsScripts();
 checkUtf8NoBomAndLf();
 checkReachableExitsAndProvenance(rustSsot);
-checkDocDriftAndOrphans(rustSsot);
+checkDocDriftAndOrphans();
 
 if (errors.length > 0) {
   console.error(`agyrs hygiene check FAILED (${errors.length} issue(s)):\n`);

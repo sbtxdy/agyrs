@@ -373,6 +373,34 @@ test('CLI exec --verify-compact compacts noisy build logs with the injected comp
   )
 })
 
+test('read-only shell guides advertise exactly the selected inspection tools', options, async t => {
+  const inspect = ['log_read', 'job_wait', 'job_list']
+  for (const enabled of [['job_list'], ['log_read', 'job_wait'], inspect, ['job_kill']]) {
+    const readOnly = !enabled.includes('job_kill')
+    const args = readOnly ? ['--read-only'] : []
+    const { client } = await connect(t, [...args, '--tools', enabled.join(',')])
+    assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), enabled)
+    const name = 'agyrs-shell-guide'
+    const uri = 'skill://agyrs-shell/SKILL.md'
+    const promptEntry = (await client.listPrompts()).prompts.find(p => p.name === name)
+    const prompt = await client.getPrompt({ name })
+    const metadata = (await client.request('resources/list', {})).resources.find(r => r.uri === uri)
+    const resource = (await client.request('resources/read', { uri })).contents[0]
+    const body = prompt.messages[0].content.text
+    assert.equal(body, resource.text)
+    assert.equal(metadata.size, Buffer.byteLength(resource.text))
+    assert.equal(metadata._meta.sha256, createHash('sha256').update(resource.text).digest('hex'))
+    if (!readOnly) {
+      assert.doesNotMatch(client.instructions, /read-only inspection mode/)
+      assert.doesNotMatch(body, /read-only mode/)
+    }
+    for (const tool of [...inspect, 'job_kill']) {
+      for (const field of [client.instructions, promptEntry.description, prompt.description, metadata.description, body]) {
+        assert.equal(field.includes(tool), enabled.includes(tool), `${enabled}: ${tool} in ${field}`)
+      }
+    }
+  }
+})
 test('mcp --profile code scopes prompts, resources, and resource templates away from agyrs-shell', options, async t => {
   const { client } = await connect(t, ['--profile', 'code'])
   const prompts = await client.listPrompts()

@@ -23,7 +23,7 @@ use crate::shared::limits::{
 };
 use crate::shared::settings::use_compact;
 use crate::shared::tools::{
-    READ_ONLY_SHELL_GUIDE, ReachableExits, SHELL_READ_ONLY_GUIDE_DESCRIPTION, ToolFilter,
+    ReachableExits, ToolFilter, inspection_guide_body, inspection_guide_description,
     instructions_for, shell_guide_body,
 };
 use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext, RpcError};
@@ -147,12 +147,6 @@ impl McpSession {
 
     pub fn execution(&self) -> &Arc<ExecutionService> {
         &self.execution
-    }
-
-    fn can_execute(&self) -> bool {
-        self.tool_filter.is_enabled("exec")
-            || self.tool_filter.is_enabled("exec_batch")
-            || self.tool_filter.is_enabled("job_start")
     }
 
     /// Idempotently close the session: abort workspace lookups, stop diagnostics and all active
@@ -317,10 +311,10 @@ impl McpHandler for McpSession {
     }
 
     fn list_prompts(&self) -> Value {
-        let description = if self.can_execute() {
-            PROMPT_DESCRIPTION
+        let description = if self.tool_filter.can_execute() {
+            Cow::Borrowed(PROMPT_DESCRIPTION)
         } else {
-            SHELL_READ_ONLY_GUIDE_DESCRIPTION
+            inspection_guide_description(&self.tool_filter)
         };
         json!({
             "prompts": [{
@@ -335,15 +329,18 @@ impl McpHandler for McpSession {
         if name != PROMPT_NAME {
             return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
         }
-        let (description, body) = if self.can_execute() {
+        let (description, body) = if self.tool_filter.can_execute() {
             let raw_body = shell_guide_body();
             let body = match raw_body.find("\n## References") {
                 Some(pos) => raw_body[..pos].trim(),
                 None => raw_body,
             };
-            (PROMPT_DESCRIPTION, body)
+            (Cow::Borrowed(PROMPT_DESCRIPTION), Cow::Borrowed(body))
         } else {
-            (SHELL_READ_ONLY_GUIDE_DESCRIPTION, READ_ONLY_SHELL_GUIDE)
+            (
+                inspection_guide_description(&self.tool_filter),
+                inspection_guide_body(&self.tool_filter),
+            )
         };
         Ok(json!({
             "description": description,
@@ -367,7 +364,7 @@ impl McpHandler for McpSession {
     }
 
     fn list_resources(&self) -> Value {
-        list_resources(self.can_execute())
+        list_resources(&self.tool_filter)
     }
 
     fn list_resource_templates(&self) -> Value {
@@ -375,7 +372,7 @@ impl McpHandler for McpSession {
     }
 
     fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
-        read_resource(uri, self.can_execute())
+        read_resource(uri, &self.tool_filter)
     }
 }
 

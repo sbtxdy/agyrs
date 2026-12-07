@@ -36,6 +36,38 @@ fn split_sections(text: &str, count: usize) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn text_and_regex_word_boundaries_match_in_resident_and_disk_search() {
+    let ws = TempWorkspace::new("ascii-word-boundary");
+    ws.write_file(
+        "tokens.txt",
+        "foo\néfoo中\n$foo\nfoo_\nafoo\nfooZ\n0foo\nfoo9\n",
+    );
+    let payload = json!({"queries": [
+        {"type": "text", "pattern": "foo", "word_boundary": true},
+        {"type": "regex", "pattern": "fo+", "word_boundary": true}
+    ]});
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let cold = run_batch_search(
+        payload.clone(),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(payload, &ws.root, hot_config(), analyzer).await;
+    assert!(!cold.is_error, "{}", cold.text);
+    assert!(!hot.is_error, "{}", hot.text);
+    assert_eq!(hot.text, cold.text);
+    for section in split_sections(&cold.text, 2) {
+        let hits: Vec<_> = section
+            .lines()
+            .filter(|line| line.starts_with("  "))
+            .collect();
+        assert_eq!(hits, ["  1: foo", "  2: éfoo中"], "{section}");
+    }
+}
+
+#[tokio::test]
 async fn indexed_hidden_default_ignored_and_gitignored_subdirs_fallback_cleanly() {
     let ws = TempWorkspace::new("indexed-subdir-fallback");
     std::fs::create_dir_all(ws.root.join(".git")).expect("create .git marker");

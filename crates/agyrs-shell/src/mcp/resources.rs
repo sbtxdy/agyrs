@@ -2,11 +2,12 @@
 //! the embedded `agyrs-shell` skill document.
 
 use crate::shared::tools::{
-    EMBEDDED_SKILL_MD, READ_ONLY_SHELL_GUIDE, SHELL_READ_ONLY_GUIDE_DESCRIPTION,
+    EMBEDDED_SKILL_MD, ToolFilter, inspection_guide_body, inspection_guide_description,
 };
 use agyrs_core::mcp_proto::RpcError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -22,31 +23,31 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 static SKILL_SHA256: LazyLock<String> = LazyLock::new(|| sha256_hex(EMBEDDED_SKILL_MD.as_bytes()));
-static READ_ONLY_SKILL_SHA256: LazyLock<String> =
-    LazyLock::new(|| sha256_hex(READ_ONLY_SHELL_GUIDE.as_bytes()));
 
 const FULL_SHELL_GUIDE_DESCRIPTION: &str =
     "Usage rules and examples for agyrs-shell tools (exec, exec_batch, jobs, logs, diagnostics).";
 
-fn resource_payload(can_execute: bool) -> (&'static str, &'static str, &'static str) {
-    if can_execute {
-        (
-            FULL_SHELL_GUIDE_DESCRIPTION,
-            EMBEDDED_SKILL_MD,
-            SKILL_SHA256.as_str(),
-        )
+fn resource_text(filter: &ToolFilter) -> Cow<'static, str> {
+    if filter.can_execute() {
+        Cow::Borrowed(EMBEDDED_SKILL_MD)
     } else {
-        (
-            SHELL_READ_ONLY_GUIDE_DESCRIPTION,
-            READ_ONLY_SHELL_GUIDE,
-            READ_ONLY_SKILL_SHA256.as_str(),
-        )
+        inspection_guide_body(filter)
     }
 }
 
-/// Build the MCP `resources/list` payload: static embedded `SKILL.md` (or read-only guide when execution is disabled).
-pub(crate) fn list_resources(can_execute: bool) -> Value {
-    let (description, text, sha256) = resource_payload(can_execute);
+pub(crate) fn list_resources(filter: &ToolFilter) -> Value {
+    let text = resource_text(filter);
+    let (description, sha256) = if filter.can_execute() {
+        (
+            Cow::Borrowed(FULL_SHELL_GUIDE_DESCRIPTION),
+            Cow::Borrowed(SKILL_SHA256.as_str()),
+        )
+    } else {
+        (
+            inspection_guide_description(filter),
+            Cow::Owned(sha256_hex(text.as_bytes())),
+        )
+    };
     json!({
         "resources": [{
             "uri": SKILL_RESOURCE_URI,
@@ -67,9 +68,9 @@ pub(crate) fn list_resource_templates() -> Value {
 }
 
 /// Serve MCP `resources/read` for `skill://agyrs-shell/SKILL.md`.
-pub(crate) fn read_resource(uri: &str, can_execute: bool) -> Result<Value, RpcError> {
+pub(crate) fn read_resource(uri: &str, filter: &ToolFilter) -> Result<Value, RpcError> {
     if uri == SKILL_RESOURCE_URI {
-        let (_, text, _) = resource_payload(can_execute);
+        let text = resource_text(filter);
         return Ok(json!({
             "contents": [{
                 "uri": SKILL_RESOURCE_URI,
@@ -87,6 +88,7 @@ pub(crate) fn read_resource(uri: &str, can_execute: bool) -> Result<Value, RpcEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::tools::{READ_ONLY_SHELL_GUIDE, SHELL_READ_ONLY_GUIDE_DESCRIPTION};
     use agyrs_core::mcp_proto::JSONRPC_RESOURCE_NOT_FOUND;
 
     #[test]
@@ -99,7 +101,9 @@ mod tests {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
 
-        let listed = list_resources(true);
+        let full = ToolFilter::default();
+        let read_only = ToolFilter::parse_with_read_only(None, None, true).unwrap();
+        let listed = list_resources(&full);
         let resources = listed["resources"].as_array().unwrap();
         assert_eq!(resources.len(), 1);
         assert_eq!(resources[0]["uri"], json!(SKILL_RESOURCE_URI));
@@ -110,7 +114,7 @@ mod tests {
             json!(SKILL_SHA256.as_str())
         );
 
-        let ro_listed = list_resources(false);
+        let ro_listed = list_resources(&read_only);
         let ro_resources = ro_listed["resources"].as_array().unwrap();
         assert_eq!(
             ro_resources[0]["description"],
@@ -119,7 +123,7 @@ mod tests {
         assert_eq!(ro_resources[0]["size"], json!(READ_ONLY_SHELL_GUIDE.len()));
         assert_eq!(
             ro_resources[0]["_meta"]["sha256"],
-            json!(READ_ONLY_SKILL_SHA256.as_str())
+            json!(sha256_hex(READ_ONLY_SHELL_GUIDE.as_bytes()))
         );
 
         assert_eq!(
@@ -127,12 +131,12 @@ mod tests {
             json!({ "resourceTemplates": [] })
         );
 
-        let skill = read_resource(SKILL_RESOURCE_URI, true).unwrap();
+        let skill = read_resource(SKILL_RESOURCE_URI, &full).unwrap();
         assert_eq!(skill["contents"][0]["uri"], json!(SKILL_RESOURCE_URI));
         assert_eq!(skill["contents"][0]["mimeType"], json!("text/markdown"));
         assert_eq!(skill["contents"][0]["text"], json!(EMBEDDED_SKILL_MD));
 
-        let ro_skill = read_resource(SKILL_RESOURCE_URI, false).unwrap();
+        let ro_skill = read_resource(SKILL_RESOURCE_URI, &read_only).unwrap();
         assert_eq!(
             ro_skill["contents"][0]["text"],
             json!(READ_ONLY_SHELL_GUIDE)
@@ -147,7 +151,7 @@ mod tests {
             "skill://other/SKILL.md",
             "",
         ] {
-            let err = read_resource(unknown, true).unwrap_err();
+            let err = read_resource(unknown, &full).unwrap_err();
             assert_eq!(
                 err.code, JSONRPC_RESOURCE_NOT_FOUND,
                 "unknown={unknown}, err={err:?}"

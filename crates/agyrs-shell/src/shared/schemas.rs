@@ -307,8 +307,9 @@ fn tool_entry(
 
 /// Build base MCP `tools/list` definitions for all seven tools (without `_meta`, applied per [`ToolFilter`]).
 fn build_base_tool_definitions() -> Vec<Value> {
-    let fg_timeout_desc =
-        format!("Lifetime ms (default {DEFAULT_TIMEOUT_MS}, cleared on handoff).");
+    let fg_timeout_desc = format!(
+        "Lifetime ms (default {DEFAULT_TIMEOUT_MS}). Handoff keeps only explicit timeouts."
+    );
     let wait_ms_desc =
         format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 

@@ -147,6 +147,65 @@ fn tool_definitions_for_applies_subset_and_eager_override() {
     assert_eq!(d2[1]["_meta"]["anthropic/alwaysLoad"], Value::Bool(true));
 }
 
+#[test]
+fn published_shell_limits_match_request_validation() {
+    use crate::session::{prepare_batch_items, validate_execute_request};
+    use crate::shared::limits::MAX_BATCH_COMMANDS;
+
+    for (tool, field, base) in [
+        ("exec", "foreground_wait_ms", json!({"command": "true"})),
+        (
+            "exec_batch",
+            "foreground_wait_ms",
+            json!({"commands": [{"command": "true"}]}),
+        ),
+        (
+            "exec_batch",
+            "concurrency",
+            json!({"commands": [{"command": "true"}]}),
+        ),
+        ("job_wait", "wait_ms", json!({"job_id": "job-test"})),
+    ] {
+        let definition = tool_definition_by_name(tool).expect("registered tool");
+        let property = &definition["inputSchema"]["properties"][field];
+        let min = property["minimum"].as_i64().expect("schema minimum");
+        let max = property["maximum"].as_i64().expect("schema maximum");
+        for (value, expected) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+            let mut args = base.clone();
+            args[field] = json!(value);
+            let result = match tool {
+                "exec" => {
+                    parse_exec_args(args).and_then(|req| validate_execute_request(&req).map(|_| ()))
+                }
+                "exec_batch" => parse_exec_batch_args(args)
+                    .and_then(|req| prepare_batch_items(&req).map(|_| ())),
+                "job_wait" => parse_job_wait_args(args).map(|_| ()),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                result.is_ok(),
+                expected,
+                "{tool}.{field}={value}: {result:?}"
+            );
+        }
+    }
+
+    let batch = tool_definition_by_name("exec_batch").expect("registered batch");
+    let commands = &batch["inputSchema"]["properties"]["commands"];
+    assert_eq!(commands["minItems"], 1);
+    assert_eq!(commands["maxItems"], MAX_BATCH_COMMANDS);
+    for (count, expected) in [
+        (0, false),
+        (1, true),
+        (MAX_BATCH_COMMANDS, true),
+        (MAX_BATCH_COMMANDS + 1, false),
+    ] {
+        let args = json!({"commands": vec![json!({"command": "true"}); count]});
+        let result =
+            parse_exec_batch_args(args).and_then(|req| prepare_batch_items(&req).map(|_| ()));
+        assert_eq!(result.is_ok(), expected, "batch of {count}: {result:?}");
+    }
+}
 fn parse_tool_canonical(name: &str, args: Value) -> Result<Value, String> {
     match name {
         "exec" => Ok(json!(parse_exec_args(args)?)),

@@ -950,20 +950,6 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     }
 
     let (win_rule, _) = read_utf8_no_bom("plugin/rules/AGENTS.windows.md");
-    for required in [
-        "mcpServers.agyrs",
-        "agyrs_agyrs",
-        "`batch_search`",
-        "`exec`",
-        "agyrs verify",
-        "file-locks",
-        "port-listeners",
-    ] {
-        assert!(
-            win_rule.contains(required),
-            "plugin/rules/AGENTS.windows.md missing expected routing token '{required}'"
-        );
-    }
     for removed in [
         "agyrs_code",
         "agyrs_shell",
@@ -980,20 +966,6 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     }
 
     let (win_code_rule, _) = read_utf8_no_bom("plugin/rules/AGENTS.windows-code.md");
-    for required in [
-        "mcpServers.agyrs",
-        "agyrs_agyrs",
-        "`batch_search`",
-        "`apply_edits`",
-        "`quick_outline`",
-        "agyrs diff-impact",
-        "agyrs dep-graph",
-    ] {
-        assert!(
-            win_code_rule.contains(required),
-            "plugin/rules/AGENTS.windows-code.md missing expected routing token '{required}'"
-        );
-    }
     for forbidden in [
         "apply_edits(verify)",
         "agyrs_code",

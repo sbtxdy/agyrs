@@ -5,10 +5,11 @@ use crate::registry::Registry;
 use agyrs_core::mcp_proto::RpcError;
 use agyrs_shell::mcp::sha256_hex;
 use agyrs_shell::shared::tools::{
-    EMBEDDED_SKILL_MD as SHELL_SKILL_MD, READ_ONLY_SHELL_GUIDE, SHELL_READ_ONLY_GUIDE_DESCRIPTION,
+    EMBEDDED_SKILL_MD as SHELL_SKILL_MD, inspection_guide_body, inspection_guide_description,
     strip_frontmatter,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 const RECON_SKILL_MD: &str = include_str!("../../../skills/agyrs-recon/SKILL.md");
@@ -87,8 +88,6 @@ static GUIDE_SHA256: LazyLock<[String; 4]> = LazyLock::new(|| {
         sha256_hex(SHELL_SKILL_MD.as_bytes()),
     ]
 });
-static READ_ONLY_SHELL_SHA256: LazyLock<String> =
-    LazyLock::new(|| sha256_hex(READ_ONLY_SHELL_GUIDE.as_bytes()));
 
 fn is_enabled(spec: GuideSpec, registry: &Registry) -> bool {
     let has_code = !registry.code_names().is_empty();
@@ -102,46 +101,34 @@ fn is_enabled(spec: GuideSpec, registry: &Registry) -> bool {
     }
 }
 
-fn prompt_description_for(spec: GuideSpec, registry: &Registry) -> &'static str {
+fn prompt_description_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> {
     if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
-        SHELL_READ_ONLY_GUIDE_DESCRIPTION
+        inspection_guide_description(&registry.shell_filter())
     } else {
-        spec.prompt_description
+        Cow::Borrowed(spec.prompt_description)
     }
 }
 
-fn resource_payload_for(
-    idx: usize,
-    spec: GuideSpec,
-    registry: &Registry,
-) -> (&'static str, &'static str, &'static str) {
+fn resource_text_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> {
     if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
-        (
-            SHELL_READ_ONLY_GUIDE_DESCRIPTION,
-            READ_ONLY_SHELL_GUIDE,
-            READ_ONLY_SHELL_SHA256.as_str(),
-        )
+        inspection_guide_body(&registry.shell_filter())
     } else {
-        (
-            spec.resource_description,
-            spec.raw_markdown,
-            GUIDE_SHA256[idx].as_str(),
-        )
+        Cow::Borrowed(spec.raw_markdown)
     }
 }
 
-fn prompt_body_for(spec: GuideSpec, registry: &Registry) -> &'static str {
+fn prompt_body_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> {
     if matches!(spec.scope, GuideScope::Shell) {
         if !registry.can_execute() {
-            return READ_ONLY_SHELL_GUIDE;
+            return inspection_guide_body(&registry.shell_filter());
         }
         let body = strip_frontmatter(spec.raw_markdown);
-        return match body.find("\n## References") {
+        return Cow::Borrowed(match body.find("\n## References") {
             Some(pos) => body[..pos].trim(),
             None => body,
-        };
+        });
     }
-    strip_frontmatter(spec.raw_markdown)
+    Cow::Borrowed(strip_frontmatter(spec.raw_markdown))
 }
 
 pub fn enabled_prompt_names(registry: &Registry) -> Vec<&'static str> {
@@ -195,7 +182,19 @@ pub fn list_resources(registry: &Registry) -> Value {
         .enumerate()
         .filter(|(_, spec)| is_enabled(**spec, registry))
         .map(|(idx, spec)| {
-            let (description, text, sha256) = resource_payload_for(idx, *spec, registry);
+            let text = resource_text_for(*spec, registry);
+            let (description, sha256) =
+                if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
+                    (
+                        inspection_guide_description(&registry.shell_filter()),
+                        Cow::Owned(sha256_hex(text.as_bytes())),
+                    )
+                } else {
+                    (
+                        Cow::Borrowed(spec.resource_description),
+                        Cow::Borrowed(GUIDE_SHA256[idx].as_str()),
+                    )
+                };
             json!({
                 "uri": spec.uri,
                 "name": spec.resource_name,
@@ -212,16 +211,15 @@ pub fn list_resources(registry: &Registry) -> Value {
 }
 
 pub fn read_resource(registry: &Registry, uri: &str) -> Result<Value, RpcError> {
-    let Some((idx, spec)) = GUIDES
+    let Some(spec) = GUIDES
         .iter()
-        .enumerate()
-        .find(|(_, spec)| spec.uri == uri && is_enabled(**spec, registry))
+        .find(|spec| spec.uri == uri && is_enabled(**spec, registry))
     else {
         return Err(RpcError::resource_not_found(format!(
             "Resource not found: {uri}"
         )));
     };
-    let (_, text, _) = resource_payload_for(idx, *spec, registry);
+    let text = resource_text_for(*spec, registry);
     Ok(json!({
         "contents": [{
             "uri": spec.uri,
