@@ -524,6 +524,20 @@ pub(crate) fn insert_if_true(map: &mut Map<String, Value>, key: &str, flag: bool
     }
 }
 
+pub(crate) async fn try_forward_request(
+    tool: &str,
+    request: &impl serde::Serialize,
+    cwd: &Path,
+    config: &ToolRuntimeConfig,
+    no_ipc: bool,
+) -> Option<CliOutcome> {
+    if no_ipc {
+        return None;
+    }
+    let mut payload = serde_json::to_value(request).ok()?;
+    try_forward_cli_ipc(tool, payload.as_object_mut()?, cwd, config, false).await
+}
+
 pub(crate) async fn try_forward_cli_ipc(
     tool: &str,
     payload: &mut Map<String, Value>,

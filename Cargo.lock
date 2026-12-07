@@ -16,6 +16,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rayon",
  "regex",
+ "serde",
  "serde_json",
  "tokio",
 ]

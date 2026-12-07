@@ -2,16 +2,15 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, parse_inline_bool_flag, reject_inline_flag_value,
-    resolve_cli_cwd, split_flag, take_enum_flag, take_int_flag, try_forward_cli_ipc,
-    unknown_option_error,
+    CliOutcome, CommonCliFlags, parse_inline_bool_flag, reject_inline_flag_value, resolve_cli_cwd,
+    split_flag, take_enum_flag, take_int_flag, try_forward_request, unknown_option_error,
 };
 use agyrs_analyze::{
     DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH,
     MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -176,37 +175,16 @@ pub(crate) async fn run_dep_graph_cli(
         PrepareDepGraphOutcome::Immediate(out) => return Ok(out),
         PrepareDepGraphOutcome::Ready(p) => *p,
     };
-    if !prepared.no_ipc {
-        let dir_str = match prepared.request.direction {
-            DepDirection::Both => "both",
-            DepDirection::Deps => "deps",
-            DepDirection::Rdeps => "rdeps",
-        };
-        let mut ipc_args = Map::from_iter([
-            ("paths".to_string(), json!(prepared.request.paths)),
-            ("direction".to_string(), json!(dir_str)),
-            ("depth".to_string(), json!(prepared.request.depth)),
-            (
-                "detect_cycles".to_string(),
-                json!(prepared.request.detect_cycles),
-            ),
-            (
-                "include_external".to_string(),
-                json!(prepared.request.include_external),
-            ),
-        ]);
-        insert_opt(&mut ipc_args, "max_chars", prepared.request.max_chars);
-        if let Some(out) = try_forward_cli_ipc(
-            "dep_graph",
-            &mut ipc_args,
-            &prepared.base_cwd,
-            &prepared.runtime_cfg,
-            prepared.no_ipc,
-        )
-        .await
-        {
-            return Ok(out);
-        }
+    if let Some(out) = try_forward_request(
+        "dep_graph",
+        &prepared.request,
+        &prepared.base_cwd,
+        &prepared.runtime_cfg,
+        prepared.no_ipc,
+    )
+    .await
+    {
+        return Ok(out);
     }
     let out = run_dep_graph_request(
         prepared.request,

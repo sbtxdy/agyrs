@@ -120,14 +120,19 @@ fn skipped_pair(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DiffImpactRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub staged: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     pub with_callers: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub with_tests: bool,
     pub max_callers_per_symbol: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<usize>,
 }
 

@@ -2,16 +2,15 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_if_true, insert_opt, parse_inline_bool_flag,
-    reject_inline_flag_value, resolve_cli_cwd, split_flag, take_int_flag, take_value,
-    try_forward_cli_ipc, unknown_option_error,
+    CliOutcome, CommonCliFlags, parse_inline_bool_flag, reject_inline_flag_value, resolve_cli_cwd,
+    split_flag, take_int_flag, take_value, try_forward_request, unknown_option_error,
 };
 use agyrs_analyze::{
     DiffImpactRequest, MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json,
     run_diff_impact_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -159,35 +158,16 @@ pub(crate) async fn run_diff_impact_cli(
         PrepareDiffImpactOutcome::Immediate(out) => return Ok(out),
         PrepareDiffImpactOutcome::Ready(p) => *p,
     };
-    if !prepared.no_ipc {
-        let mut ipc_args = Map::from_iter([
-            (
-                "with_callers".to_string(),
-                json!(prepared.request.with_callers),
-            ),
-            (
-                "max_callers_per_symbol".to_string(),
-                json!(prepared.request.max_callers_per_symbol),
-            ),
-        ]);
-        insert_if_true(&mut ipc_args, "with_tests", prepared.request.with_tests);
-        insert_opt(&mut ipc_args, "base", prepared.request.base.as_deref());
-        insert_if_true(&mut ipc_args, "staged", prepared.request.staged);
-        if !prepared.request.paths.is_empty() {
-            ipc_args.insert("paths".to_string(), json!(prepared.request.paths));
-        }
-        insert_opt(&mut ipc_args, "max_chars", prepared.request.max_chars);
-        if let Some(out) = try_forward_cli_ipc(
-            "diff_impact",
-            &mut ipc_args,
-            &prepared.base_cwd,
-            &prepared.runtime_cfg,
-            prepared.no_ipc,
-        )
-        .await
-        {
-            return Ok(out);
-        }
+    if let Some(out) = try_forward_request(
+        "diff_impact",
+        &prepared.request,
+        &prepared.base_cwd,
+        &prepared.runtime_cfg,
+        prepared.no_ipc,
+    )
+    .await
+    {
+        return Ok(out);
     }
     let out = run_diff_impact_request(
         prepared.request,

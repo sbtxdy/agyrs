@@ -45,7 +45,8 @@ const MAX_JS_WORKSPACE_PROBE_STEPS: usize = 8;
 const FALLBACK_ADVICE: &str =
     "fall back to `batch_search` regex import queries on the target files.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DepDirection {
     #[default]
     Both,
@@ -84,13 +85,14 @@ impl DepDirection {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DepGraphRequest {
     pub paths: Vec<String>,
     pub direction: DepDirection,
     pub depth: usize,
     pub detect_cycles: bool,
     pub include_external: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<usize>,
 }
 
