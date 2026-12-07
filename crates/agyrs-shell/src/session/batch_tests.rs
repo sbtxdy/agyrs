@@ -79,6 +79,36 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
 }
 
 #[test]
+fn item_options_override_fields_and_validate_the_combination_before_launch() {
+    let make_request = |item_options| {
+        serde_json::from_value::<BatchRequest>(serde_json::json!({
+            "options": {"strip_ansi": true, "max_output_bytes": 400},
+            "commands": [
+                {"command": "echo first"},
+                {"command": "echo second", "options": item_options}
+            ]
+        }))
+        .unwrap()
+    };
+    let request = make_request(serde_json::json!({
+        "max_output_bytes": 180, "strip_ansi": false, "filter_regex": "second"
+    }));
+    let items = prepare_batch_items(&request).unwrap();
+    assert_eq!(items[0].request.options.max_output_bytes, Some(400));
+    assert_eq!(items[1].request.options.max_output_bytes, Some(180));
+    assert_eq!(items[1].request.options.strip_ansi, Some(false));
+    assert!(items[1].filter.is_some());
+    let mut invalid = make_request(serde_json::json!({"filter_regex": "second"}));
+    invalid.options =
+        Some(serde_json::from_value(serde_json::json!({"verify_compact": true})).unwrap());
+    assert!(
+        prepare_batch_items(&invalid)
+            .unwrap_err()
+            .contains("commands[1]")
+    );
+}
+
+#[test]
 fn maximal_failure_summaries_fit_inside_compact_screen_budgets() {
     use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
 

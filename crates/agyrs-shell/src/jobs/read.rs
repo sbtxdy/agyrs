@@ -104,7 +104,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
         None => None,
     };
     validate_read_options(&req.options)?;
-    if req.options.verify_compact == Some(true)
+    if req.options.verify_compact.unwrap_or_default().applies(true)
         && (req.options.filter_regex.is_some()
             || req.options.tail_bytes.is_some()
             || req.options.tail_lines.is_some()

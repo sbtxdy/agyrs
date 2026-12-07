@@ -260,7 +260,10 @@ pub(crate) fn assemble_completed_result(
                 spill_errors.set(stream, err);
             }
         }
-    } else if options.verify_compact == Some(true)
+    } else if options
+        .verify_compact
+        .unwrap_or_default()
+        .applies(failed || snapshot.killed_by.is_some())
         && apply_verify_compact(handle, snapshot, ctx, &mut outcome)
     {
         used_verify_compact = true;
@@ -625,7 +628,7 @@ pub(crate) fn assemble_handoff_result(
         kill_failed,
         reachable_exits,
         silence_diag,
-        verify_compact: req.options.verify_compact == Some(true),
+        verify_compact: req.options.verify_compact == Some(crate::exec::VerifyCompact::Always),
     }));
     if !line_selection
         && req.compact != Some(false)

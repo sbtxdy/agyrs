@@ -65,11 +65,26 @@ fn matches_verify_compact_request(
     req: &ReadJobRequest,
     is_running: bool,
 ) -> bool {
-    let explicit = req.options.verify_compact == Some(true);
+    let failed = match target {
+        ReadTarget::Job(job) => {
+            let snap = job.state_snapshot();
+            snap.exit_code != Some(0)
+                || snap.killed_by.is_some()
+                || snap.kill_failed
+                || snap.timed_out
+        }
+        ReadTarget::Log(log) => log.failed,
+        ReadTarget::Missing => return false,
+    };
+    let explicit = req
+        .options
+        .verify_compact
+        .unwrap_or_default()
+        .applies(failed);
     let inherited = req.options.verify_compact.is_none()
         && matches!(
             target,
-            ReadTarget::Job(job) if job.default_verify_compact() && !is_running
+            ReadTarget::Job(job) if job.default_verify_compact().applies(failed) && !is_running
         )
         && !req.wait_for_output
         && req.offset_bytes.is_none()
@@ -90,7 +105,10 @@ pub(super) fn will_attempt_verify_compact(
     summary: bool,
     has_compactor: bool,
 ) -> bool {
-    if !has_compactor || summary || req.ready.is_some() || req.options.verify_compact == Some(false)
+    if !has_compactor
+        || summary
+        || req.ready.is_some()
+        || req.options.verify_compact == Some(crate::exec::VerifyCompact::Off)
     {
         return false;
     }
@@ -114,10 +132,12 @@ pub(super) fn maybe_apply_verify_compact(
     compact_screen_budget: Option<usize>,
     compactor: Option<&dyn BuildOutputCompactor>,
 ) -> bool {
-    if req.options.verify_compact == Some(false) || body.render_opts.summary {
+    if req.options.verify_compact == Some(crate::exec::VerifyCompact::Off)
+        || body.render_opts.summary
+    {
         return false;
     }
-    let explicit = req.options.verify_compact == Some(true);
+    let explicit = req.options.verify_compact.unwrap_or_default().applies(true);
     let is_running = body.payload.get("still_running").and_then(Value::as_bool) == Some(true)
         || matches!(target, ReadTarget::Job(job) if job.is_running());
     if !matches_verify_compact_request(target, req, is_running) || is_running {

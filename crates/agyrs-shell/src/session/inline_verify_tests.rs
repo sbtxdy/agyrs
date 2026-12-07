@@ -25,12 +25,81 @@ fn assert_no_retained_handles(svc: &ExecutionService) {
 
 fn request(dir: &Path, command: &str, timeout: Duration) -> InlineVerifyRequest {
     InlineVerifyRequest {
+        runtime: None,
+        foreground_wait_ms: None,
         command: command.to_owned(),
         cwd: dir.to_owned(),
         deadline: Instant::now() + timeout,
         capture_bytes: 128,
         retain_log: true,
     }
+}
+
+#[tokio::test]
+async fn verify_handoff_owns_the_same_process_and_preserves_the_hard_deadline() {
+    let dir = std::env::temp_dir().join(format!("agyrs-verify-handoff-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(&dir);
+    for (command, deadline, code, timeout) in [
+        (
+            "Start-Sleep -Milliseconds 150; Write-Output handoff; exit 7",
+            15_000,
+            Some(7),
+            false,
+        ),
+        ("Start-Sleep -Seconds 60", 4_000, None, true),
+    ] {
+        let mut req = request(&dir, command, Duration::from_millis(deadline));
+        req.runtime = Some(Runtime::Pwsh);
+        req.foreground_wait_ms = Some(10);
+        let result = svc
+            .execute_inline_verify(req, CancellationToken::new())
+            .await;
+        let job = svc
+            .jobs()
+            .get_job(result.job_id.as_deref().expect("handoff"))
+            .expect("registered job");
+        let settled = tokio::time::timeout(Duration::from_secs(20), job.handle.wait_settled())
+            .await
+            .unwrap();
+        if let Some(code) = code {
+            assert_eq!(settled.exit_code, code);
+        }
+        assert_eq!(settled.timed_out, timeout, "{settled:?}");
+        assert_eq!(
+            job.default_verify_compact(),
+            crate::exec::VerifyCompact::Always
+        );
+    }
+    svc.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn verify_foreground_wait_without_job_wait_keeps_the_result_inline() {
+    let dir = std::env::temp_dir().join(format!("agyrs-verify-limited-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        audit_target: AuditTarget::Disabled,
+        reachable_exits: Some(ReachableExits::cli_only()),
+        ..Default::default()
+    });
+    let mut req = request(
+        &dir,
+        "import time; time.sleep(.1); print('inline')",
+        Duration::from_secs(15),
+    );
+    req.runtime = Some(Runtime::Python);
+    req.foreground_wait_ms = Some(1);
+    let result = svc
+        .execute_inline_verify(req, CancellationToken::new())
+        .await;
+    assert_eq!(result.exit_code, Some(0), "{result:?}");
+    assert_eq!(result.stdout.trim(), "inline");
+    assert!(result.job_id.is_none());
+    drop(result);
+    svc.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

@@ -368,7 +368,7 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
 fn job_wait_accepts_verify_compact_and_forwards_to_read_options() {
     let wait_def = tool_definition_by_name("job_wait").expect("job_wait schema");
     let vc_schema = &wait_def["inputSchema"]["properties"]["verify_compact"];
-    assert_eq!(vc_schema["type"], json!("boolean"));
+    assert_eq!(vc_schema["enum"], json!([true, false, "on_fail"]));
     assert!(
         vc_schema["description"]
             .as_str()
@@ -380,14 +380,20 @@ fn job_wait_accepts_verify_compact_and_forwards_to_read_options() {
         "verify_compact": true,
     }))
     .expect("job_wait verify_compact: true must parse");
-    assert_eq!(req_true.options.verify_compact, Some(true));
+    assert_eq!(
+        req_true.options.verify_compact,
+        Some(crate::exec::VerifyCompact::Always)
+    );
 
     let req_false = parse_job_wait_args(json!({
         "job_id": "job-vc",
         "verify_compact": false,
     }))
     .expect("job_wait verify_compact: false must parse");
-    assert_eq!(req_false.options.verify_compact, Some(false));
+    assert_eq!(
+        req_false.options.verify_compact,
+        Some(crate::exec::VerifyCompact::Off)
+    );
 
     let req_null = parse_job_wait_args(json!({
         "job_id": "job-vc",

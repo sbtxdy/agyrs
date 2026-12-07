@@ -46,6 +46,7 @@ pub struct BatchCommandItem {
     pub shell: Option<Runtime>,
     pub timeout_ms: Option<u64>,
     pub login: Option<bool>,
+    pub options: Option<ExecOptions>,
 }
 
 /// Request payload for `exec_batch`.
@@ -129,7 +130,10 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
             login: item.login.or(req.login).unwrap_or(false),
             timeout_ms: item.timeout_ms.or(req.timeout_ms),
             foreground_wait_ms: None,
-            options: req.options.clone().unwrap_or_default(),
+            options: item.options.as_ref().map_or_else(
+                || req.options.clone().unwrap_or_default(),
+                |options| options.with_defaults(req.options.as_ref()),
+            ),
             run_in_background: false,
             ready: None,
             compact: None,

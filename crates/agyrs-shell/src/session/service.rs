@@ -555,6 +555,10 @@ impl ExecutionService {
         )
     }
 
+    pub(super) fn can_handoff_verify(&self) -> bool {
+        !self.one_shot_default && self.reachable_exits.job_wait
+    }
+
     fn effective_exits(&self, one_shot: bool) -> ReachableExits {
         if one_shot {
             ReachableExits::cli_only()

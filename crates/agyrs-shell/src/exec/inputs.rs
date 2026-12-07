@@ -8,6 +8,45 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::shared::limits::{MAX_CONTEXT_LINES, MAX_TAIL_LINES};
 
+/// Wire-compatible compaction policy shared by foreground and settled job previews.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Value", into = "serde_json::Value")]
+#[repr(u8)]
+pub enum VerifyCompact {
+    #[default]
+    Off,
+    Always,
+    OnFail,
+}
+
+impl VerifyCompact {
+    pub fn applies(self, failed: bool) -> bool {
+        matches!(self, Self::Always) || (failed && matches!(self, Self::OnFail))
+    }
+}
+
+impl TryFrom<serde_json::Value> for VerifyCompact {
+    type Error = &'static str;
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        match value {
+            serde_json::Value::Bool(true) => Ok(Self::Always),
+            serde_json::Value::Bool(false) => Ok(Self::Off),
+            serde_json::Value::String(s) if s == "on_fail" => Ok(Self::OnFail),
+            _ => Err("verify_compact must be true, false, or on_fail"),
+        }
+    }
+}
+
+impl From<VerifyCompact> for serde_json::Value {
+    fn from(mode: VerifyCompact) -> Self {
+        match mode {
+            VerifyCompact::Off => Self::Bool(false),
+            VerifyCompact::Always => Self::Bool(true),
+            VerifyCompact::OnFail => Self::from("on_fail"),
+        }
+    }
+}
+
 /// Per-execution output decoding, preview, line selection and stderr-merging options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,7 +70,7 @@ pub struct ExecOptions {
     #[serde(default)]
     pub merge_stderr: Option<bool>,
     #[serde(default)]
-    pub verify_compact: Option<bool>,
+    pub verify_compact: Option<VerifyCompact>,
 }
 
 /// Validate numeric bounds shared by `ExecOptions` and `ReadOptions`.
@@ -73,6 +112,29 @@ pub fn validate_common_option_bounds(
 }
 
 impl ExecOptions {
+    /// Batch items inherit omitted fields from the top-level execution options.
+    pub(crate) fn with_defaults(&self, defaults: Option<&Self>) -> Self {
+        let Some(base) = defaults else {
+            return self.clone();
+        };
+        Self {
+            encoding: self.encoding.or(base.encoding),
+            max_output_bytes: self.max_output_bytes.or(base.max_output_bytes),
+            tail_bytes: self.tail_bytes.or(base.tail_bytes),
+            tail_lines: self.tail_lines.or(base.tail_lines),
+            filter_regex: self
+                .filter_regex
+                .as_ref()
+                .or(base.filter_regex.as_ref())
+                .cloned(),
+            context_lines: self.context_lines.or(base.context_lines),
+            case_sensitive: self.case_sensitive.or(base.case_sensitive),
+            strip_ansi: self.strip_ansi.or(base.strip_ansi),
+            merge_stderr: self.merge_stderr.or(base.merge_stderr),
+            verify_compact: self.verify_compact.or(base.verify_compact),
+        }
+    }
+
     /// Effective ANSI stripping flag, falling back to `AGYRS_SHELL_STRIP_ANSI` (default `true`).
     pub fn effective_strip_ansi(&self) -> bool {
         self.strip_ansi.unwrap_or_else(is_strip_ansi_default)
@@ -96,7 +158,7 @@ impl ExecOptions {
     /// Validate numeric bounds and encoding compatibility without compiling `filter_regex`.
     pub fn validate_without_filter(&self) -> Result<(), String> {
         self.validate_bounds_only()?;
-        if self.verify_compact == Some(true)
+        if self.verify_compact.unwrap_or_default().applies(true)
             && (self.filter_regex.is_some()
                 || self.tail_lines.is_some()
                 || self.tail_bytes.is_some())

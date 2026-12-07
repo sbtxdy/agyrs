@@ -40,6 +40,13 @@ impl Obj {
         self
     }
 
+    fn verify_compact(self, desc: &str) -> Self {
+        self.p(
+            "verify_compact",
+            json!({"enum": [true, false, "on_fail"], "description": desc}),
+        )
+    }
+
     fn bool(self, name: &str, desc: &str) -> Self {
         let val = if desc.is_empty() {
             json!({ "type": "boolean" })
@@ -197,10 +204,7 @@ fn exec_options_schema() -> Value {
             "Head bytes.",
         )
         .bool("merge_stderr", DESC_MERGE_STDERR)
-        .bool(
-            "verify_compact",
-            "Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).",
-        )
+        .verify_compact("Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).")
         .enm("encoding", &["auto", "utf-16le", "gb18030"], DESC_OUTPUT_ENC)
         .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
 }
@@ -246,8 +250,7 @@ fn log_options_schema() -> Value {
             MAX_MATCHES_CAP as u64,
             "Max matches (default 100).",
         )
-        .bool(
-            "verify_compact",
+        .verify_compact(
             "Compact build/test logs + first-error context (excludes filter_regex/tail_*).",
         )
         .build_desc("Byte page, tail, or RE2 filter.")
@@ -323,6 +326,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .enm("shell", &RUNTIME_NAMES, "Item shell override.")
         .timeout("Item lifetime ms.")
         .bool("login", "Item bash login.")
+        .p("options", exec_options_schema())
         .build_req(&["command"]);
     let batch_commands = json!({
         "type": "array",
@@ -424,10 +428,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     "include_output",
                     "Include output (default !ready; auto-tail on fail/timeout).",
                 )
-                .bool(
-                    "verify_compact",
-                    "Compact exited build/test logs + first-error context.",
-                )
+                .verify_compact("Compact exited build/test logs + first-error context.")
                 .build_req(&["job_id"]),
         ),
         tool_entry(

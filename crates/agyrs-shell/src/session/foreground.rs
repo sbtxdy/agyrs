@@ -410,8 +410,8 @@ impl ExecutionService {
                 queued_ms,
             ))
             .expect("JobMode::Foreground reuses its pre-launch slot and cannot fail admission");
-        if req.options.verify_compact == Some(true) {
-            job.set_default_verify_compact(true);
+        if let Some(policy) = req.options.verify_compact {
+            job.set_default_verify_compact(policy);
         }
 
         let closed_during_handoff = self.tracked_handles.remove_in_flight(handle_key);

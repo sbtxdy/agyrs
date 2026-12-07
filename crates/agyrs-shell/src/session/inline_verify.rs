@@ -1,9 +1,9 @@
 //! Deadline-bound verification on an independent slot, sharing the session's job objects and log registry.
 
 use crate::audit::AuditRecord;
-use crate::env::{DetectError, build_child_env, detect_bash};
+use crate::env::{DetectError, build_child_env, detect_bash, detect_pwsh, detect_python};
 use crate::exec::{ExecOptions, KillReason, LaunchRequest, Runtime, launch_with_interpreter};
-use crate::jobs::{JobRegistry, RetainedLogRegistration};
+use crate::jobs::{JobMode, JobRegistration, JobRegistry, RetainedLogRegistration};
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
 use crate::session::admission::{build_exec_audit, spawn_session_audit};
 use crate::session::semaphore::AcquireError;
@@ -21,6 +21,8 @@ pub struct InlineVerifyRequest {
     pub cwd: PathBuf,
     pub deadline: Instant,
     pub capture_bytes: usize,
+    pub runtime: Option<Runtime>,
+    pub foreground_wait_ms: Option<u64>,
     pub retain_log: bool,
 }
 
@@ -55,6 +57,7 @@ impl Drop for PendingRetainedLog {
 
 #[derive(Debug, Default)]
 pub struct InlineVerifyOutput {
+    pub job_id: Option<String>,
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
@@ -85,6 +88,14 @@ impl InlineVerifyOutput {
             error: Some(message.into()),
             ..Self::default()
         }
+    }
+}
+
+fn detection_failure(error: DetectError) -> InlineVerifyOutput {
+    match error {
+        DetectError::Timeout { .. } => InlineVerifyOutput::stopped(KillReason::Timeout),
+        DetectError::Cancelled => InlineVerifyOutput::stopped(KillReason::Kill),
+        DetectError::NotFound { .. } => InlineVerifyOutput::failure(format!("{error}")),
     }
 }
 
@@ -236,28 +247,51 @@ impl ExecutionService {
             }
         };
         let deadline = tokio::time::Instant::from_std(req.deadline);
-        let bash = tokio::select! {
+        let runtime = req.runtime.unwrap_or(Runtime::Bash);
+        let timeout = req.deadline.saturating_duration_since(Instant::now());
+        let detect = async {
+            match runtime {
+                Runtime::Bash => match detect_bash(false, timeout, cancel.clone()).await {
+                    Ok(info) => Ok((info.path.clone(), Some(info), false)),
+                    Err(DetectError::NotFound { .. }) if req.runtime.is_none() => {
+                        std::env::var_os("SystemRoot")
+                            .map(|root| {
+                                (
+                                    PathBuf::from(root).join("System32").join("cmd.exe"),
+                                    None,
+                                    true,
+                                )
+                            })
+                            .ok_or_else(|| {
+                                InlineVerifyOutput::failure(
+                                    "SystemRoot is unavailable for cmd.exe fallback",
+                                )
+                            })
+                    }
+                    Err(e) => Err(detection_failure(e)),
+                },
+                Runtime::Pwsh => detect_pwsh(false, timeout, cancel.clone())
+                    .await
+                    .map(|path| (path, None, false))
+                    .map_err(detection_failure),
+                Runtime::Python => detect_python(false, timeout, cancel.clone())
+                    .await
+                    .map(|path| (path, None, false))
+                    .map_err(detection_failure),
+                Runtime::Wsl => Err(InlineVerifyOutput::failure(
+                    "verify_shell requires a Windows workspace interpreter",
+                )),
+            }
+        };
+        let (executable, bash, cmd_fallback) = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return InlineVerifyOutput::stopped(KillReason::Shutdown),
             () = cancel.cancelled() => return InlineVerifyOutput::stopped(KillReason::Kill),
             () = tokio::time::sleep_until(deadline) => return InlineVerifyOutput::stopped(KillReason::Timeout),
-            result = detect_bash(false, req.deadline.saturating_duration_since(Instant::now()), cancel.clone()) => match result {
-                Ok(bash) => Some(bash),
-                Err(DetectError::NotFound { .. }) => None,
-                Err(DetectError::Timeout { .. }) => return InlineVerifyOutput::stopped(KillReason::Timeout),
-                Err(DetectError::Cancelled) => return InlineVerifyOutput::stopped(KillReason::Kill),
-            },
-        };
-        let executable = match &bash {
-            Some(detection) => detection.path.clone(),
-            None => match std::env::var_os("SystemRoot") {
-                Some(root) => PathBuf::from(root).join("System32").join("cmd.exe"),
-                None => {
-                    return InlineVerifyOutput::failure(
-                        "SystemRoot is unavailable for cmd.exe fallback",
-                    );
-                }
-            },
+            result = detect => match result {
+                Ok(resolved) => resolved,
+                Err(failure) => return failure,
+            }
         };
         let mut env = build_child_env(bash.as_ref(), None, bash.is_some()).vars;
         if !env.iter().any(|(key, _)| key.eq_ignore_ascii_case("CI")) {
@@ -268,16 +302,15 @@ impl ExecutionService {
         let stderr = preview_channel(cap);
         let audit_id = new_audit_id();
         let cwd = req.cwd.to_string_lossy().into_owned();
-        let mut audit =
-            build_exec_audit(&audit_id, Runtime::Bash, Some(&cwd), &req.command, "start");
+        let mut audit = build_exec_audit(&audit_id, runtime, Some(&cwd), &req.command, "start");
         audit.tool = Some(audit_tool.into());
-        if bash.is_none() {
+        if cmd_fallback {
             audit.shell = Some("cmd".into());
         }
         let launch = LaunchRequest {
-            runtime: Runtime::Bash,
+            runtime,
             executable,
-            command: req.command,
+            command: req.command.clone(),
             cwd: req.cwd,
             wsl_context: None,
             env,
@@ -305,7 +338,7 @@ impl ExecutionService {
             });
         }
         ensure_server_job_attached();
-        let handle = match launch_with_interpreter(launch, bash.is_none()).await {
+        let handle = match launch_with_interpreter(launch, cmd_fallback).await {
             Ok(handle) => handle,
             Err(error) => {
                 audit.phase = Some("error".into());
@@ -319,12 +352,60 @@ impl ExecutionService {
         audit.pid = Some(handle.pid());
         spawn_session_audit(&self.audit_target, audit.clone());
 
-        let reason = tokio::select! {
-            biased;
-            () = self.shutdown.cancelled() => Some(KillReason::Shutdown),
-            () = cancel.cancelled() => Some(KillReason::Kill),
-            _ = handle.wait_settled() => None,
-            () = tokio::time::sleep_until(deadline) => Some(KillReason::Timeout),
+        // Ownership moves to the registry before the foreground tracking slot is released.
+        // If the background quota is full, keep waiting on the original process and deadline.
+        let handoff_allowed = self.can_handoff_verify();
+        let foreground_wait = req
+            .foreground_wait_ms
+            .filter(|_| handoff_allowed)
+            .map(Duration::from_millis);
+        let handoff_at = foreground_wait.map(|wait| tokio::time::Instant::now() + wait);
+        let mut registration = foreground_wait.map(|_| JobRegistration {
+            mode: JobMode::Background,
+            audit_id: Some(audit_id.clone()),
+            runtime,
+            distro: None,
+            command: req.command,
+            cwd: cwd.clone(),
+            handle: Arc::clone(&handle),
+            requested_timeout_ms: handle.elapsed_ms()
+                + req
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        });
+        let reason = loop {
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break Some(KillReason::Shutdown),
+                () = cancel.cancelled() => break Some(KillReason::Kill),
+                _ = handle.wait_settled() => break None,
+                () = tokio::time::sleep_until(deadline) => break Some(KillReason::Timeout),
+                () = tokio::time::sleep_until(handoff_at.unwrap_or(deadline)), if registration.is_some() => {
+                    let remaining = req.deadline.saturating_duration_since(Instant::now());
+                    if remaining.as_millis() == 0 {
+                        break Some(KillReason::Timeout);
+                    }
+                    let reg = registration.take().expect("handoff branch has a registration");
+                    let foreground = self.in_flight_count().saturating_sub(1);
+                    if let Ok(job) = self.jobs.register_job_with_foreground_active(reg, foreground) {
+                        job.set_default_verify_compact(crate::exec::VerifyCompact::Always);
+                        handle.arm_timeout(remaining);
+                        if self.tracked_handles.remove_in_flight(tracked) {
+                            let _ = handle.stop(KillReason::Shutdown, 0).await;
+                            self.jobs.discard_job(&job.job_id);
+                            return InlineVerifyOutput::stopped(KillReason::Shutdown);
+                        }
+                        audit.phase = Some("handoff".into());
+                        audit.job_id = Some(job.job_id.clone());
+                        spawn_session_audit(&self.audit_target, audit);
+                        return InlineVerifyOutput { job_id: Some(job.job_id.clone()), ..Default::default() };
+                    }
+                }
+            }
         };
         let mut error = None;
         let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -392,7 +473,7 @@ impl ExecutionService {
                 jobs: Arc::clone(&self.jobs),
                 registration: Some(RetainedLogRegistration {
                     audit_id: Some(audit_id),
-                    runtime: Runtime::Bash,
+                    runtime,
                     cwd,
                     merge_stderr: false,
                     stdout: handle.stdout().clone(),
@@ -409,6 +490,7 @@ impl ExecutionService {
             None
         };
         InlineVerifyOutput {
+            job_id: None,
             stdout,
             stderr,
             exit_code,

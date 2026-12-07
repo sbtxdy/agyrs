@@ -1305,7 +1305,7 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
             ExecuteRequest {
                 command: "echo NOISE_STDOUT; echo 'ERROR_ROOT: bad symbol' >&2; exit 2".to_string(),
                 options: ExecOptions {
-                    verify_compact: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
                     ..ExecOptions::default()
                 },
                 ..ExecuteRequest::default()
@@ -1352,6 +1352,32 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
         "retained log must keep original stdout: {raw}"
     );
 
+    for (command, want_summary) in [
+        ("echo raw-success", false),
+        ("echo 'ERROR_ROOT: broken' >&2; exit 1", true),
+    ] {
+        let res = svc
+            .execute(
+                ExecuteRequest {
+                    command: command.to_owned(),
+                    options: ExecOptions {
+                        verify_compact: Some(crate::exec::VerifyCompact::OnFail),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+                None,
+                Some(COMPACT_SCREEN_BYTES),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.get("verify_summary").is_some(), want_summary, "{res}");
+        if !want_summary {
+            assert_eq!(res["stdout"].as_str().unwrap().trim(), "raw-success");
+        }
+    }
+
     // 2. Without an injected compactor, standalone agyrs-shell falls back cleanly with a warning.
     let plain = test_service(dir.clone());
     let fallback = plain
@@ -1359,7 +1385,7 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
             ExecuteRequest {
                 command: "echo PLAIN_FALLBACK".to_string(),
                 options: ExecOptions {
-                    verify_compact: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
                     ..ExecOptions::default()
                 },
                 ..ExecuteRequest::default()
@@ -1388,7 +1414,7 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
             ExecuteRequest {
                 command: "echo hi".to_string(),
                 options: ExecOptions {
-                    verify_compact: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
                     filter_regex: Some("hi".to_string()),
                     ..ExecOptions::default()
                 },
@@ -1427,7 +1453,7 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
                     })
                     .collect(),
                 options: Some(ExecOptions {
-                    verify_compact: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
                     ..ExecOptions::default()
                 }),
                 ..crate::session::BatchRequest::default()
@@ -1766,7 +1792,7 @@ async fn verify_compact_handoff_auto_compacts_on_job_wait_once_finished() {
                     .to_string(),
                 foreground_wait_ms: Some(150),
                 options: ExecOptions {
-                    verify_compact: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
                     ..ExecOptions::default()
                 },
                 ..ExecuteRequest::default()
