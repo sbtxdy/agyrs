@@ -30,6 +30,7 @@ pub use service::{
     ReadOptions, ReadTarget, ReadySpec, StreamSelection, directory_key, job_payload,
     suggested_log_page_bytes, suggested_log_page_bytes_with_encoding,
 };
+pub(crate) use text_wait::error_abort_regex;
 pub use text_wait::{
     ReadyTextSpec, SearchResume, TextMatch, TextWaitOutcome, WaitOptions, wait_for_text,
 };

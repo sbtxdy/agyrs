@@ -186,7 +186,8 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         .get("log_id")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let mut diagnostic = None;
+    let mut fallback = None;
+    let mut cause = None;
     for field in [
         "hint",
         "verify_summary",
@@ -202,15 +203,22 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         if cleaned.is_empty() {
             continue;
         }
-        let line = match cleaned.rfind(['\n', '\r']) {
-            Some(pos) => cleaned[pos + 1..].trim_start(),
-            None => cleaned.trim_start(),
-        };
-        let (u16_clipped, _) = clip_utf16(line, FAILURE_DIAG_UTF16);
-        let (u8_clipped, _) = clip_json_utf8_bytes(&u16_clipped, FAILURE_DIAG_JSON_BYTES);
-        diagnostic = Some(u8_clipped);
-        break;
+        let mut lines = cleaned.split(['\n', '\r']).map(str::trim_start);
+        if let Some(line) = lines
+            .clone()
+            .find(|line| crate::jobs::error_abort_regex().is_match(line))
+        {
+            cause = Some(line.to_owned());
+            break;
+        }
+        if fallback.is_none() {
+            fallback = lines.next_back().map(str::to_owned);
+        }
     }
+    let diagnostic = cause.or(fallback).map(|line| {
+        let (clipped, _) = clip_utf16(&line, FAILURE_DIAG_UTF16);
+        clip_json_utf8_bytes(&clipped, FAILURE_DIAG_JSON_BYTES).0
+    });
     BatchFailureRow {
         index,
         name,

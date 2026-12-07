@@ -109,6 +109,20 @@ fn item_options_override_fields_and_validate_the_combination_before_launch() {
 }
 
 #[test]
+fn failure_summary_preserves_the_error_before_followup_advice() {
+    let row = summarize_failure(&json!({
+        "stderr": "\x1b[31mfatal: detected dubious ownership in repository\x1b[0m\r\n\nTo trust this directory, run:\n  git config ...",
+        "hint": "See the full log",
+        "stderr_tail": "See followup text",
+    }));
+    assert_eq!(
+        row["diagnostic"],
+        "fatal: detected dubious ownership in repository"
+    );
+    let unclassified = summarize_failure(&json!({"stderr": "task output\nlast detail\n"}));
+    assert_eq!(unclassified["diagnostic"], "last detail");
+}
+#[test]
 fn maximal_failure_summaries_fit_inside_compact_screen_budgets() {
     use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
 
