@@ -184,7 +184,11 @@ pub(crate) fn suggest(
                     Reason {
                         broad: !narrow,
                         evidence: Evidence::Package,
-                        why: "owning Cargo target".into(),
+                        why: if narrow {
+                            "owning Cargo integration target"
+                        } else {
+                            "owning Cargo tests (if every target runs 0 tests, this checks compilation only)"
+                        }.into(),
                     },
                 );
             }

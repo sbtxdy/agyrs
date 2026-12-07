@@ -198,6 +198,67 @@ async fn finds_js_directory_tests_and_cargo_contracts_without_project_specific_n
 }
 
 #[tokio::test]
+async fn thin_binary_recommendation_runs_package_tests_and_explains_zero_cases() {
+    let ws = TempDirGuard::new("affected-thin-bin");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname=\"thin\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    );
+    ws.write("src/main.rs", "fn main() {}\n");
+    for cases in [false, true] {
+        if cases {
+            ws.write("src/lib.rs", "#[test]\nfn library_case() {}\n");
+            ws.write("tests/cli.rs", "#[test]\nfn cli_case() {}\n");
+        }
+        let suggestion = run_affected_tests(
+            vec!["src/main.rs".into()],
+            None,
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(!suggestion.is_error, "{}", suggestion.text);
+        let args = suggestion
+            .text
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("- [pkg-scope] cargo ")?
+                    .split_once(" — ")
+                    .map(|(command, _)| command)
+            })
+            .expect("Cargo package command");
+        let result = std::process::Command::new(env!("CARGO"))
+            .args(args.split_ascii_whitespace())
+            .env("CARGO_TARGET_DIR", ws.path().join("target"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .current_dir(ws.path())
+            .output()
+            .expect("run suggested Cargo command");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8_lossy(&result.stdout);
+        if cases {
+            assert!(
+                output.contains("test library_case ... ok")
+                    && output.contains("test cli_case ... ok"),
+                "{args}: {output}"
+            );
+        } else {
+            assert!(output.contains("running 0 tests"), "{output}");
+            assert!(
+                suggestion.text.contains("compilation only"),
+                "{}",
+                suggestion.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn deleted_integration_targets_do_not_generate_stale_cargo_commands() {
     let ws = TempDirGuard::new("affected-deleted");
     ws.write(
