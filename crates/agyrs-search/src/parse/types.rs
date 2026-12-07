@@ -179,6 +179,8 @@ pub struct SearchQuery {
     pub word_boundary: bool,
     pub enclosing: bool,
     pub enclosing_role: EnclosingRole,
+    pub definition_body: bool,
+    pub exclude_tests: bool,
     pub exclude_comments: bool,
     pub exclude_strings: bool,
     pub kind: GlobKind,
@@ -209,11 +211,18 @@ impl SearchQuery {
             word_boundary: false,
             enclosing: false,
             enclosing_role: EnclosingRole::All,
+            definition_body: false,
+            exclude_tests: false,
             exclude_comments: false,
             exclude_strings: false,
             kind: GlobKind::File,
             max_depth: None,
         }
+    }
+
+    /// Path-only classification; inline test modules remain in ordinary source files.
+    pub(crate) fn includes_test_path(&self, root: &Path, relative: &str) -> bool {
+        !self.exclude_tests || agyrs_core::lang::test_base(&root.join(relative)).is_none()
     }
 
     pub fn has_ast_filters(&self) -> bool {
@@ -348,6 +357,12 @@ impl EnclosingTag {
 }
 
 #[derive(Debug, Clone)]
+pub struct DefinitionPreview {
+    pub locator: String,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SearchLine {
     pub line_number: usize,
     pub text: String,
@@ -359,6 +374,7 @@ pub struct SearchLine {
     /// Additional match spans on this line (populated by multiline scans with >1 match on a line).
     pub extra_match_spans: Vec<(usize, usize)>,
     pub annotation: Option<EnclosingTag>,
+    pub definition: Option<Box<DefinitionPreview>>,
 }
 
 impl SearchLine {
@@ -371,6 +387,7 @@ impl SearchLine {
             match_end: None,
             extra_match_spans: Vec::new(),
             annotation: None,
+            definition: None,
         }
     }
 
@@ -388,6 +405,7 @@ impl SearchLine {
             match_end: match_span.map(|(_, e)| e),
             extra_match_spans,
             annotation: None,
+            definition: None,
         }
     }
 }

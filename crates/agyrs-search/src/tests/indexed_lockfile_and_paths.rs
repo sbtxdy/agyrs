@@ -1388,6 +1388,20 @@ async fn filtered_cold_batch_loads_only_its_subtrees_and_types_then_extends_cove
     run_pair(scope).await;
     assert!(!repo.read_state().content_loaded);
 
+    run_pair(
+        json!([{ "type": "text", "pattern": "marker", "path": "elsewhere", "file_type": "rs" }]),
+    )
+    .await;
+    {
+        let state = repo.read_state();
+        assert!(state.covers_search_content("elsewhere", Some("rs")));
+        assert!(!state.content_loaded);
+        assert_eq!(
+            state.files[state.path_to_idx["src/c.md"]].decode_kind,
+            IndexedDecodeKind::Unloaded
+        );
+    }
+
     run_pair(json!([{ "type": "text", "pattern": "marker" }])).await;
     {
         let state = repo.read_state();

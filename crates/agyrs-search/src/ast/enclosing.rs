@@ -304,3 +304,90 @@ pub fn annotate_enclosing_matches(
         })
         .reduce(|| (0, 0), |(d1, r1), (d2, r2)| (d1 + d2, r1 + r2))
 }
+
+/// Definition bodies and edit revisions use the exact decoded snapshot seeded by
+/// the scan. Take one forward pass per file, even with many matches in that file.
+pub(crate) fn attach_definition_previews(
+    query: &SearchQuery,
+    result: &mut TextSearchResult,
+    caches: &AstCaches,
+) {
+    const MAX_LINES: usize = 12;
+    const MAX_BYTES: usize = 1_200;
+    for file in &mut result.files {
+        let mut defs: Vec<_> = file
+            .lines
+            .iter_mut()
+            .filter_map(|line| {
+                let Some(EnclosingTag::Def {
+                    start_line,
+                    end_line,
+                    ..
+                }) = line.annotation.as_ref()
+                else {
+                    return None;
+                };
+                Some((*start_line, *end_line, line))
+            })
+            .collect();
+        if defs.is_empty() {
+            continue;
+        }
+        defs.sort_by_key(|(start, _, _)| *start);
+        let entry = caches.entry(&file.abs_path, query.encoding);
+        let source = entry
+            .source
+            .get()
+            .and_then(Option::as_deref)
+            .filter(|s| !s.contains('\u{fffd}'))
+            .map(agyrs_core::encoding::normalize_crlf_cow);
+        let rev = source.as_deref().map(agyrs_core::rev::content_rev);
+        let mut lines = source.as_deref().unwrap_or_default().split('\n');
+        let mut position = 1;
+        // External subtrees display their paths relative to [Base: ...].
+        let path = if result.external_base.is_some() {
+            agyrs_core::paths::to_posix_path(&file.abs_path.to_string_lossy())
+        } else {
+            file.file.clone()
+        };
+        for (start, end, line) in defs {
+            let locator = format!(
+                "read_slices {}",
+                serde_json::json!({
+                    "slices":[{"path":path, "start_line":start, "end_line":end}]
+                })
+            );
+            let mut body = None;
+            if let Some(rev) = &rev
+                && end.saturating_sub(start) < MAX_LINES
+            {
+                if start > position {
+                    let _ = lines.nth(start - position - 1);
+                    position = start;
+                }
+                let mut chunk = String::new();
+                let mut rows = lines.clone();
+                let mut complete = true;
+                for _ in start..=end {
+                    let Some(row) = rows.next() else {
+                        complete = false;
+                        break;
+                    };
+                    if chunk.len() + row.len() + 1 > MAX_BYTES {
+                        complete = false;
+                        break;
+                    }
+                    chunk.push('\n');
+                    chunk.push_str(row);
+                }
+                if complete {
+                    body = Some(format!("[rev:{rev}]{chunk}"));
+                }
+            }
+            line.definition = Some(Box::new(crate::parse::types::DefinitionPreview {
+                locator,
+                body,
+            }));
+        }
+    }
+}

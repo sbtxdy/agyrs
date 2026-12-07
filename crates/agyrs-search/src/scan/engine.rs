@@ -197,6 +197,9 @@ pub(crate) fn finalize_text_or_regex_section(
     if !query.has_ast_filters() {
         ast_stats = annotate_enclosing_postpass(query, &mut res, ast_analyzer, ast_caches);
     }
+    if query.definition_body {
+        crate::ast::enclosing::attach_definition_previews(query, &mut res, ast_caches);
+    }
     let suffix = ast_stats.format_header_suffix();
     let section_header = if suffix.is_empty() {
         header

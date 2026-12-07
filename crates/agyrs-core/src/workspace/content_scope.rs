@@ -86,6 +86,32 @@ impl RepoState {
                 .any(|s| s.covers(prefix, file_type))
     }
 
+    /// An empty list means full content coverage. Bound the cost of checking scopes on
+    /// each file change when a session keeps visiting unrelated subtrees.
+    pub(super) fn extended_search_scopes(
+        &self,
+        requested: &[SearchContentScope],
+    ) -> Vec<SearchContentScope> {
+        const MAX_TRACKED_SCOPES: usize = 64;
+        if self.content_loaded || requested.is_empty() {
+            return Vec::new();
+        }
+        let mut scopes = self.search_scopes.clone();
+        for next in requested {
+            if scopes
+                .iter()
+                .any(|s| s.covers(&next.sub_prefix, next.file_type.as_deref()))
+            {
+                continue;
+            }
+            scopes.retain(|s| !next.covers(&s.sub_prefix, s.file_type.as_deref()));
+            scopes.push(next.clone());
+        }
+        if scopes.len() > MAX_TRACKED_SCOPES {
+            scopes.clear();
+        }
+        scopes
+    }
     pub(super) fn covers_request(&self, scopes: &[SearchContentScope]) -> bool {
         self.content_loaded
             || (!scopes.is_empty()
@@ -96,8 +122,7 @@ impl RepoState {
 }
 
 impl RepoHandle {
-    /// Load the union required by this batch. A later query outside that coverage
-    /// completes the existing index, reusing decoded files and their postings.
+    /// Extend coverage across batches and reuse decoded files and their postings.
     pub fn sync_search_scopes(&self, scopes: &[SearchContentScope]) {
         if scopes.iter().any(SearchContentScope::is_unrestricted) {
             self.sync_if_needed(true);

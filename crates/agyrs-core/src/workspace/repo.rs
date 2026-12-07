@@ -487,12 +487,10 @@ impl RepoHandle {
             let (initialized, watcher_active, has_content, scopes) = {
                 let state = self.state.read();
                 let has_content = state.trigrams.is_some();
-                let scopes = if !has_content {
-                    requested.to_vec()
-                } else if !want_content || state.covers_request(requested) {
+                let scopes = if !want_content {
                     state.search_scopes.clone()
                 } else {
-                    Vec::new()
+                    state.extended_search_scopes(requested)
                 };
                 (state.initialized, state.watcher_active, has_content, scopes)
             };

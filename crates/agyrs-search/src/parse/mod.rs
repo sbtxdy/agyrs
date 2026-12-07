@@ -177,7 +177,19 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
     if query.encoding_label.is_none() && query.encoding != RequestedEncoding::Auto {
         query.encoding_label = Some(encoding_cache_key(query.encoding).to_string());
     }
-    query.enclosing |= query.enclosing_role != EnclosingRole::All;
+    if query.definition_body
+        && (!matches!(
+            query.query_type,
+            SearchQueryType::Text | SearchQueryType::Regex
+        ) || query.output_mode != OutputMode::Content
+            || query.enclosing_role == EnclosingRole::Ref)
+    {
+        return Err("definition_body requires text/regex content results with definitions".into());
+    }
+    if query.exclude_tests && query.query_type == SearchQueryType::Git {
+        return Err("exclude_tests is unavailable for git commands".into());
+    }
+    query.enclosing |= query.enclosing_role != EnclosingRole::All || query.definition_body;
     query.context_lines = query.context_lines.min(MAX_CONTEXT_LINES);
     query.max_results = query.max_results.clamp(MIN_MAX_RESULTS, MAX_MAX_RESULTS);
     query.max_line_chars = query

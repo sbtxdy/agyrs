@@ -356,7 +356,9 @@ pub(crate) fn try_run_indexed_glob(
         let display_rel = rel_prefix
             .as_deref()
             .map(|prefix| format!("{prefix}/{rel_from_search}"));
-        (is_dir || type_matcher.matches(rel_from_search))
+        (is_dir
+            || (type_matcher.matches(rel_from_search)
+                && query.includes_test_path(search_root, rel_from_search)))
             && pattern_filter.matches_paths(rel_from_search, display_rel.as_deref(), is_dir)
             && extra_glob_filter.as_ref().is_none_or(|extra| {
                 extra.matches_paths(rel_from_search, display_rel.as_deref(), is_dir)
@@ -538,6 +540,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 &type_matcher,
                 glob_filter.as_ref(),
                 rel_prefix_non_empty,
+                search_root,
                 rel_sub,
                 false,
             )

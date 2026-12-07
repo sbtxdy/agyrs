@@ -6,6 +6,7 @@ use crate::workspace_io::{
     DualBudget, compute_analyze_budget, read_bounded_text, resolve_canonical_paths,
     validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
+use agyrs_core::lang::{named_js_test, test_base};
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::WorkspaceEngine;
@@ -53,38 +54,6 @@ fn add(checks: &mut BTreeMap<String, Reason>, cmd: Option<String>, why: Reason) 
             }
             _ => {}
         }
-    }
-}
-
-fn named_js_test(stem: &str) -> Option<&str> {
-    stem.strip_suffix(".test")
-        .or_else(|| stem.strip_suffix(".spec"))
-}
-
-fn test_base(path: &Path) -> Option<&str> {
-    let stem = path.file_stem()?.to_str()?;
-    match path.extension()?.to_str()? {
-        "rs" => stem
-            .strip_suffix("_tests")
-            .or_else(|| stem.strip_suffix("_test"))
-            .or_else(|| {
-                path.components()
-                    .any(|c| c.as_os_str() == "tests")
-                    .then_some(stem)
-            }),
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => {
-            named_js_test(stem).or_else(|| {
-                path.parent()?
-                    .components()
-                    .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "__tests__")
-                    .then_some(stem)
-            })
-        }
-        "py" => stem
-            .strip_prefix("test_")
-            .or_else(|| stem.strip_suffix("_test")),
-        "go" => stem.strip_suffix("_test"),
-        _ => None,
     }
 }
 
