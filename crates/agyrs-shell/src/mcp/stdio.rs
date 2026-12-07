@@ -26,8 +26,7 @@ pub async fn run_stdio_server_with_filter(tool_filter: ToolFilter) -> io::Result
 /// Run the MCP server over process `stdin` / `stdout` with an explicit [`ToolFilter`] and
 /// optional static `--workspace` directory until EOF, broken pipe, or OS exit signal.
 ///
-/// All diagnostic status messages are written exclusively to `stderr` so `stdout` carries only
-/// NDJSON JSON-RPC 2.0 protocol frames.
+/// Diagnostics go to `stderr` to keep the negotiated JSON-RPC framing intact on `stdout`.
 pub async fn run_stdio_server_with_options(
     tool_filter: ToolFilter,
     default_workspace: Option<PathBuf>,

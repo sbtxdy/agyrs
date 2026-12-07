@@ -44,22 +44,7 @@ const FORBIDDEN_BUCKET_NAMES = new Set([
   "misc",
 ]);
 
-/**
- * Explicit ratchet baseline for pre-existing items scheduled for removal.
- * If an exempted item is fixed, this script fails and instructs you to delete the stale exemption.
- */
-const BASELINE_EXEMPTIONS = {
-  badNames: [],
-  prodUnwrap: [],
-  intraCrateCycles: [],
-};
-
 const errors = [];
-const matchedExemptions = {
-  badNames: new Set(),
-  prodUnwrap: new Set(),
-  intraCrateCycles: new Set(),
-};
 
 function addError(rule, location, fix) {
   errors.push(`[${rule}] ${location}\n  -> Fix: ${fix}`);
@@ -942,15 +927,11 @@ function checkCratesAndRustHygiene(members) {
 
       // Check forbidden bucket names (both files & dirs in src/)
       if (relInSrc.some((seg) => FORBIDDEN_BUCKET_NAMES.has(seg.toLowerCase()))) {
-        if (BASELINE_EXEMPTIONS.badNames.includes(rel)) {
-          matchedExemptions.badNames.add(rel);
-        } else {
-          addError(
-            "FORBIDDEN_BUCKET_NAME",
-            rel,
-            "Rename this file/directory to a specific capability name (never utils/helpers/common/misc)."
-          );
-        }
+        addError(
+          "FORBIDDEN_BUCKET_NAME",
+          rel,
+          "Rename this file/directory to a specific capability name (never utils/helpers/common/misc)."
+        );
       }
 
       if (testOnly) continue;
@@ -1005,15 +986,11 @@ function checkCratesAndRustHygiene(members) {
 
         if (/\.unwrap\(\)/.test(trimmedCode)) {
           const key = `${rel}:${lineNo}`;
-          if (BASELINE_EXEMPTIONS.prodUnwrap.includes(key)) {
-            matchedExemptions.prodUnwrap.add(key);
-          } else {
-            addError(
-              "PROD_UNWRAP",
-              `${key}: ${rawLine.trim()}`,
-              "Avoid bare .unwrap() in production paths; handle None/Err via if-let, match, ?, or a documented invariant."
-            );
-          }
+          addError(
+            "PROD_UNWRAP",
+            `${key}: ${rawLine.trim()}`,
+            "Avoid bare .unwrap() in production paths; handle None/Err via if-let, match, ?, or a documented invariant."
+          );
         }
       }
 
@@ -1203,29 +1180,11 @@ function checkIntraCrateModuleCycles(crateName, srcDir) {
     .sort();
 
   for (const cyc of canonicalCycles) {
-    if (BASELINE_EXEMPTIONS.intraCrateCycles.includes(cyc)) {
-      matchedExemptions.intraCrateCycles.add(cyc);
-    } else {
-      addError(
-        "INTRA_CRATE_CYCLE",
-        cyc,
-        "Break this mutual module import by extracting shared types/helpers into a lower-level module or moving orchestration upward."
-      );
-    }
-  }
-}
-
-function checkStaleExemptions() {
-  for (const [kind, list] of Object.entries(BASELINE_EXEMPTIONS)) {
-    for (const item of list) {
-      if (!matchedExemptions[kind].has(item)) {
-        addError(
-          "STALE_EXEMPTION",
-          `BASELINE_EXEMPTIONS.${kind} still lists fixed item "${item}"`,
-          `Delete "${item}" from BASELINE_EXEMPTIONS.${kind} in scripts/check-hygiene.mjs to lock in the ratchet.`
-        );
-      }
-    }
+    addError(
+      "INTRA_CRATE_CYCLE",
+      cyc,
+      "Break this mutual module import by extracting shared types/helpers into a lower-level module or moving orchestration upward."
+    );
   }
 }
 
@@ -1434,12 +1393,15 @@ function checkReachableExitsAndProvenance(ssot) {
     "AGYRS_BUILD_TARGET",
   ];
   for (const crateRel of ["crates/agyrs-mcp", "crates/agyrs-shell"]) {
-    const buildRs = path.join(ROOT, ...crateRel.split("/"), "build.rs");
+    const crateRoot = path.join(ROOT, crateRel);
+    const manifest = readUtf8(path.join(crateRoot, "Cargo.toml"));
+    const script = manifest.match(/^build\s*=\s*"([^"]+)"\s*$/m)?.[1] ?? "build.rs";
+    const buildRs = path.resolve(crateRoot, script);
     if (!fs.existsSync(buildRs)) {
       addError(
         "BUILD_PROVENANCE_MISSING",
-        `${crateRel}/build.rs is missing`,
-        `Add ${crateRel}/build.rs emitting ${requiredBuildEnvs.join(", ")} for --build-info verification.`
+        `${toPosix(buildRs)} is missing`,
+        `Add ${toPosix(buildRs)} emitting ${requiredBuildEnvs.join(", ")} for --build-info verification.`
       );
       continue;
     }
@@ -1448,8 +1410,8 @@ function checkReachableExitsAndProvenance(ssot) {
       if (!content.includes(`cargo:rustc-env=${envKey}=`)) {
         addError(
           "BUILD_PROVENANCE_ENV",
-          `${crateRel}/build.rs does not emit ${envKey}`,
-          `Emit cargo:rustc-env=${envKey}=... in ${crateRel}/build.rs so build provenance stays complete.`
+          `${toPosix(buildRs)} does not emit ${envKey}`,
+          `Emit cargo:rustc-env=${envKey}=... in ${toPosix(buildRs)} so build provenance stays complete.`
         );
       }
     }
@@ -2128,7 +2090,6 @@ checkWindowsScripts();
 checkUtf8NoBomAndLf();
 checkReachableExitsAndProvenance(rustSsot);
 checkDocDriftAndOrphans(rustSsot);
-checkStaleExemptions();
 
 if (errors.length > 0) {
   console.error(`agyrs hygiene check FAILED (${errors.length} issue(s)):\n`);
@@ -2138,10 +2099,6 @@ if (errors.length > 0) {
   process.exit(1);
 }
 
-const activeExemptions = Object.values(BASELINE_EXEMPTIONS).reduce(
-  (sum, arr) => sum + arr.length,
-  0
-);
 console.log(
-  `agyrs hygiene check PASSED (crates=${members.length}, active_baseline_exemptions=${activeExemptions}).`
+  `agyrs hygiene check PASSED (crates=${members.length}, active_baseline_exemptions=0).`
 );

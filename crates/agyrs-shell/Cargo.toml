@@ -10,6 +10,7 @@ readme.workspace = true
 keywords = ["mcp", "windows", "git-bash", "wsl", "cli"]
 categories.workspace = true
 publish = false
+build = "../agyrs-mcp/build.rs"
 
 [[bin]]
 name = "agyrs-shell"
