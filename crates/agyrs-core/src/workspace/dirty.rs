@@ -46,16 +46,16 @@ impl RepoHandle {
             abs_path: PathBuf,
         }
 
-        // Deduplicate & normalize dirty paths without holding `state.write()`.
-        let mut deduped: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(dirty_paths.len());
-        let mut seen_keys: HashSet<PathBuf> = HashSet::with_capacity(dirty_paths.len());
-        for raw_path in dirty_paths {
-            let norm = normalize_event_path(raw_path, &self.root);
-            let norm_key = abs_lookup_key(&norm);
-            if seen_keys.insert(norm_key.clone()) {
-                deduped.push((norm, norm_key));
-            }
-        }
+        // Keep both spellings of a case-only rename until checked against the catalog.
+        // Updates to the same file are deduplicated by ID below.
+        let paths: Vec<_> = dirty_paths
+            .iter()
+            .map(|raw| {
+                let norm = normalize_event_path(raw, &self.root);
+                let key = abs_lookup_key(&norm);
+                (norm, key)
+            })
+            .collect();
 
         let structural_keys: HashSet<PathBuf> = structural_dirty_paths
             .iter()
@@ -64,10 +64,9 @@ impl RepoHandle {
 
         // Stat dirty paths in parallel using `symlink_metadata` so symlinks/junctions are never
         // silently followed and indexed as regular files or directories.
-        let stat_results: Vec<(PathBuf, PathBuf, Option<std::fs::Metadata>)> = if deduped.len() >= 4
-        {
+        let stat_results: Vec<(PathBuf, PathBuf, Option<std::fs::Metadata>)> = if paths.len() >= 4 {
             run_on_sync_pool(move || {
-                deduped
+                paths
                     .into_par_iter()
                     .map(|(norm, key)| {
                         let meta = std::fs::symlink_metadata(&norm).ok();
@@ -76,7 +75,7 @@ impl RepoHandle {
                     .collect()
             })
         } else {
-            deduped
+            paths
                 .into_iter()
                 .map(|(norm, key)| {
                     let meta = std::fs::symlink_metadata(&norm).ok();
@@ -125,6 +124,11 @@ impl RepoHandle {
                             return true;
                         };
                         let f = &state.files[idx];
+                        // A folded lookup may find an entry under its previous spelling.
+                        // Rewalk to apply path-based ignores, lookup maps and ordering together.
+                        if f.abs_path != norm && norm_key == abs_lookup_key(&f.abs_path) {
+                            return true;
+                        }
                         if seen_remove_ids.contains(&f.id) {
                             return true;
                         }

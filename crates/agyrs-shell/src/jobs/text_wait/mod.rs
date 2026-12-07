@@ -100,7 +100,7 @@ pub struct TextWaitOutcome {
     pub matched: Option<TextMatch>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub long_lines_skipped: usize,
-    #[serde(skip)]
+    #[serde(flatten)]
     pub search_resume: Option<SearchResume>,
 }
 

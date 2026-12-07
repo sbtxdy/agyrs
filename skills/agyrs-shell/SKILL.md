@@ -41,6 +41,7 @@ Native Windows shell server for Git, builds, tests, scripts and native programs 
 | Combine 2–16 independent commands (up to 8 concurrent) or sequential gates | `exec_batch` (1–16 `commands[]`) with `omit_passing_output: true` (keeps `log_id`) and `fail_fast`. Sequential gates: `concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`. Inspect `failure_summary`, `success_log_summary`, `not_started_summary`, `handoff_summary` by 0-based `index`. |
 | Chain dependent steps or control handoff | Chain with `&&` / multi-line script in one `exec`; set `foreground_wait_ms` (`0`–`120000`). On handoff, continue with `job_wait` `{"job_id":"..."}` instead of rerunning. |
 | Explicit background service (up to 16 concurrent) | `job_start` with `ready.text`, Windows `ready.port`, and early-abort guards (`ready.abort_on_text` / `ready.abort_on_error: true`). |
+| Retry a timed-out text readiness wait | Repeat `job_wait` with the same `job_id` and `ready`. Copy the returned `offset_bytes` and/or `stderr_offset_bytes` into the request, including zero. These offsets retain partially matched markers. |
 | Observe or stop running jobs | `job_wait` (`wait_for_output`, `ready`, pure abort wait, or `verify_compact: true`); `job_list` (`active_total`); `job_kill` (`job_id`/`job_ids`, `graceful_ms`, `discard`). |
 
 ## Diagnostics & One-Shot CLI

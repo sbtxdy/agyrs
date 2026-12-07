@@ -19,8 +19,8 @@ const options = { timeout: 45_000 }
 const original = 'original\n'
 const edited = 'edited\n'
 
-async function connect(testContext, extraArgs = []) {
-  const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-test-'))
+async function connect(testContext, extraArgs = [], workspaceParent = tmpdir()) {
+  const dir = mkdtempSync(join(workspaceParent, 'agyrs-unified-test-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-unified-state-'))
   writeFileSync(join(dir, 'subject.txt'), original)
   const client = new NativeStdioMcpClient({ name: 'unified-cross-engine', version: '1' })
@@ -136,6 +136,86 @@ test('a checkpoint restores selected bytes and refuses a later manual edit', opt
   await checked('checkpoint', { ...rollback, force:true })
   assert.equal(readFileSync(file,'utf8'), original)
   assert.equal(readFileSync(join(dir,'other.txt'),'utf8'), 'keep\n')
+})
+
+test('resident search follows file name casing through edits and checkpoint rollback', options, async t => {
+  // The system temp directory uses a fresh catalog walk on each access. Exercise the watcher here.
+  const { client, dir, state } = await connect(t, [], join(root, 'target'))
+  mkdirSync(join(dir, '.git'))
+  const names = ['widget.ts', 'Widget.ts', 'WIDGET.ts']
+  const queries = [
+    ...names.map(pattern => ({ type: 'glob', pattern, case_sensitive: true })),
+    { type: 'text', pattern: 'widget-content-' },
+  ]
+  async function checked(session, name, args) {
+    const result = await call(session, name, { cwd: dir, ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    return text(result)
+  }
+  async function compareWithFreshSession(name, content) {
+    const warm = await checked(client, 'batch_search', { queries })
+    const fresh = new NativeStdioMcpClient({ name: 'cold-search', version: '1' })
+    try {
+      await fresh.connect({
+        command: executable, args: ['mcp', '--workspace', dir], cwd: dir,
+        env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+      })
+      assert.equal(warm, await checked(fresh, 'batch_search', { queries }))
+    } finally {
+      await fresh.close()
+    }
+    if (name) {
+      assert.ok(warm.includes(`\n${name}\n  1: ${content}`), warm)
+    }
+  }
+  await compareWithFreshSession()
+  await checked(client, 'apply_edits', { edits: [{ path: names[0], create: 'widget-content-0\n' }] })
+  await compareWithFreshSession(names[0], 'widget-content-0')
+  await checked(client, 'checkpoint', { action: 'mark', label: 'before-case-renames' })
+  for (let i = 1; i < names.length; i++) {
+    const before = `widget-content-${i - 1}`
+    const after = `widget-content-${i}`
+    await checked(client, 'apply_edits', { edits: [{ path: names[i - 1], rename_to: names[i] }] })
+    await compareWithFreshSession(names[i], before)
+    await checked(client, 'apply_edits', { edits: [{ path: names[i], target: before, replacement: after }] })
+    await compareWithFreshSession(names[i], after)
+  }
+  await checked(client, 'checkpoint', { action: 'rollback', target: 'before-case-renames' })
+  await compareWithFreshSession(names[0], 'widget-content-0')
+})
+
+test('job_wait returns reusable offsets for every split of a readiness marker', options, async t => {
+  const { client, dir } = await connect(t)
+  const marker = 'READY'
+  for (const stream of ['stdout', 'stderr']) {
+    const cursor = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
+    for (let split = 1; split < marker.length; split++) {
+      const gate = `continue-${stream}-${split}`
+      const prefix = 'service ' + marker.slice(0, split)
+      const command = [
+        'import pathlib, sys, time',
+        `print('${prefix}', file=sys.${stream}, end='', flush=True)`,
+        `while not pathlib.Path('${gate}').exists(): time.sleep(0.01)`,
+        `print('${marker.slice(split)}', file=sys.${stream}, flush=True)`,
+      ].join('\n')
+      const started = await shell(client, 'job_start', {
+        cwd: dir, shell: 'python', command, timeout_ms: 10000,
+        ready: { text: prefix, stream, line_end: false, wait_ms: 5000 },
+      })
+      assert.equal(started.wait_reason, 'matched')
+      const request = { job_id: started.job_id, ready: { text: marker, stream, line_end: false } }
+      const timeout = await call(client, 'job_wait', { ...request, wait_ms: 10, include_output: split % 2 === 0 })
+      assert.equal(Boolean(timeout.isError), false, text(timeout))
+      const partial = JSON.parse(text(timeout))
+      assert.equal(partial[cursor], timeout.structuredContent[cursor])
+      assert.equal(partial.wait_reason, 'timeout')
+      assert.ok(Number.isInteger(partial[cursor]) && partial[cursor] <= 'service '.length, JSON.stringify(partial))
+      writeFileSync(join(dir, gate), '')
+      const resumed = await shell(client, 'job_wait', { ...request, [cursor]: partial[cursor], wait_ms: 5000 })
+      assert.equal(resumed.wait_reason, 'matched')
+      assert.equal(resumed.match.text, marker)
+    }
+  }
 })
 
 test('inline rollback guards manual edits when apply runs outside the journal', options, t => {
