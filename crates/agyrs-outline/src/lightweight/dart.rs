@@ -5,8 +5,8 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 use super::code::{
-    BraceLexState, find_brace_end_ex, get_symbol_mut, indent_width, is_raw_quote_prefix,
-    scan_brace_line_ex, skip_quoted_bytes, skip_raw_quoted_bytes, strip_at_annotations,
+    BraceLexState, QuoteMode, find_brace_end_ex, get_symbol_mut, indent_width, scan_brace_line_ex,
+    strip_at_annotations,
 };
 use crate::ts::extract::{MAX_CONTAINER_DEPTH, leaf_symbol};
 
@@ -114,67 +114,10 @@ fn find_semicolon_end(lines: &[&str], start_idx: usize) -> usize {
     let mut state = BraceLexState::default();
     for (idx, line) in lines.iter().enumerate().take(limit).skip(start_idx) {
         let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            let next = bytes.get(i + 1).copied();
-            if state.block_comment_depth > 0 {
-                if b == b'/' && next == Some(b'*') {
-                    state.block_comment_depth += 1;
-                    i += 2;
-                } else if b == b'*' && next == Some(b'/') {
-                    state.block_comment_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if state.in_triple_quote {
-                let delim = if state.triple_quote_delim == b'\'' {
-                    b"'''"
-                } else {
-                    b"\"\"\""
-                };
-                if !state.raw_triple_quote && b == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i..].starts_with(delim) {
-                    state.in_triple_quote = false;
-                    state.triple_quote_delim = 0;
-                    state.raw_triple_quote = false;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'/' && next == Some(b'/') {
-                break;
-            }
-            if b == b'/' && next == Some(b'*') {
-                state.block_comment_depth += 1;
-                i += 2;
-                continue;
-            }
-            if bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''") {
-                state.in_triple_quote = true;
-                state.triple_quote_delim = b;
-                state.raw_triple_quote = is_raw_quote_prefix(bytes, i);
-                i += 3;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                i = if is_raw_quote_prefix(bytes, i) {
-                    skip_raw_quoted_bytes(bytes, i)
-                } else {
-                    skip_quoted_bytes(bytes, i)
-                };
-                continue;
-            }
+        for (_, b) in state.code_bytes(bytes, 0, QuoteMode::Dart) {
             if b == b';' {
                 return idx + 1;
             }
-            i += 1;
         }
     }
     start_idx + 1
@@ -186,38 +129,8 @@ fn find_dart_getter_end(lines: &[&str], start_idx: usize) -> Option<usize> {
     let mut state = BraceLexState::default();
     for (idx, line) in lines.iter().enumerate().take(limit).skip(start_idx) {
         let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
+        for (i, b) in state.code_bytes(bytes, 0, QuoteMode::DartHeader) {
             let next = bytes.get(i + 1).copied();
-            if state.block_comment_depth > 0 {
-                if b == b'/' && next == Some(b'*') {
-                    state.block_comment_depth += 1;
-                    i += 2;
-                } else if b == b'*' && next == Some(b'/') {
-                    state.block_comment_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'/' && next == Some(b'/') {
-                break;
-            }
-            if b == b'/' && next == Some(b'*') {
-                state.block_comment_depth += 1;
-                i += 2;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                i = if is_raw_quote_prefix(bytes, i) {
-                    skip_raw_quoted_bytes(bytes, i)
-                } else {
-                    skip_quoted_bytes(bytes, i)
-                };
-                continue;
-            }
             if b == b'{' {
                 return Some(find_brace_end_ex(lines, start_idx, true));
             }
@@ -227,7 +140,6 @@ fn find_dart_getter_end(lines: &[&str], start_idx: usize) -> Option<usize> {
             if b == b';' {
                 return Some(idx + 1);
             }
-            i += 1;
         }
     }
     None
@@ -261,67 +173,12 @@ fn find_dart_callable_end(
 
     'outer: for (idx, line) in lines.iter().enumerate().take(limit).skip(start_idx) {
         let bytes = line.as_bytes();
-        let mut i = if idx == start_idx {
+        let start_col = if idx == start_idx {
             first_line_skip_col
         } else {
             0
         };
-        while i < bytes.len() {
-            let b = bytes[i];
-            let next = bytes.get(i + 1).copied();
-            if state.block_comment_depth > 0 {
-                if b == b'/' && next == Some(b'*') {
-                    state.block_comment_depth += 1;
-                    i += 2;
-                } else if b == b'*' && next == Some(b'/') {
-                    state.block_comment_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if state.in_triple_quote {
-                let delim = if state.triple_quote_delim == b'\'' {
-                    b"'''"
-                } else {
-                    b"\"\"\""
-                };
-                if !state.raw_triple_quote && b == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                } else if bytes[i..].starts_with(delim) {
-                    state.in_triple_quote = false;
-                    state.triple_quote_delim = 0;
-                    state.raw_triple_quote = false;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'/' && next == Some(b'/') {
-                break;
-            }
-            if b == b'/' && next == Some(b'*') {
-                state.block_comment_depth += 1;
-                i += 2;
-                continue;
-            }
-            if bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''") {
-                state.in_triple_quote = true;
-                state.triple_quote_delim = b;
-                state.raw_triple_quote = is_raw_quote_prefix(bytes, i);
-                i += 3;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                i = if is_raw_quote_prefix(bytes, i) {
-                    skip_raw_quoted_bytes(bytes, i)
-                } else {
-                    skip_quoted_bytes(bytes, i)
-                };
-                continue;
-            }
+        for (i, b) in state.code_bytes(bytes, start_col, QuoteMode::Dart) {
             if !seen_open && b == b'=' {
                 return None;
             }
@@ -335,7 +192,6 @@ fn find_dart_callable_end(
                     break 'outer;
                 }
             }
-            i += 1;
         }
     }
 
@@ -347,38 +203,8 @@ fn find_dart_callable_end(
             line
         };
         let bytes = slice.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
+        for (i, b) in state.code_bytes(bytes, 0, QuoteMode::DartHeader) {
             let next = bytes.get(i + 1).copied();
-            if state.block_comment_depth > 0 {
-                if b == b'/' && next == Some(b'*') {
-                    state.block_comment_depth += 1;
-                    i += 2;
-                } else if b == b'*' && next == Some(b'/') {
-                    state.block_comment_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'/' && next == Some(b'/') {
-                break;
-            }
-            if b == b'/' && next == Some(b'*') {
-                state.block_comment_depth += 1;
-                i += 2;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                i = if is_raw_quote_prefix(bytes, i) {
-                    skip_raw_quoted_bytes(bytes, i)
-                } else {
-                    skip_quoted_bytes(bytes, i)
-                };
-                continue;
-            }
             if b == b'{' {
                 return Some(find_brace_end_ex(lines, start_idx, true));
             }
@@ -388,7 +214,6 @@ fn find_dart_callable_end(
             if b == b';' {
                 return (in_type || allow_abstract_semi).then_some(idx + 1);
             }
-            i += 1;
         }
     }
     None

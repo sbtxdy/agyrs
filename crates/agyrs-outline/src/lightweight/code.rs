@@ -111,7 +111,7 @@ pub(super) fn strip_at_annotations(
     text
 }
 
-pub(super) fn skip_quoted_bytes(bytes: &[u8], start: usize) -> usize {
+fn skip_quoted_bytes(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut idx = start + 1;
     while idx < bytes.len() && bytes[idx] != quote {
@@ -491,7 +491,7 @@ pub(super) struct BraceLexState {
     pub(super) raw_triple_quote: bool,
 }
 
-pub(super) fn is_raw_quote_prefix(bytes: &[u8], quote_idx: usize) -> bool {
+fn is_raw_quote_prefix(bytes: &[u8], quote_idx: usize) -> bool {
     quote_idx > 0
         && bytes[quote_idx - 1] == b'r'
         && (quote_idx == 1
@@ -499,7 +499,7 @@ pub(super) fn is_raw_quote_prefix(bytes: &[u8], quote_idx: usize) -> bool {
                 || matches!(bytes[quote_idx - 2], b'_' | b'$')))
 }
 
-pub(super) fn skip_raw_quoted_bytes(bytes: &[u8], start: usize) -> usize {
+fn skip_raw_quoted_bytes(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut idx = start + 1;
     while idx < bytes.len() && bytes[idx] != quote {
@@ -517,82 +517,110 @@ pub(super) fn scan_brace_line_ex(
     state: &mut BraceLexState,
     allow_triple_single: bool,
 ) -> (usize, usize) {
-    let bytes = line.as_bytes();
-    let mut open = 0usize;
-    let mut close = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        let next = bytes.get(i + 1).copied();
-        if state.block_comment_depth > 0 {
-            if b == b'/' && next == Some(b'*') {
-                state.block_comment_depth += 1;
-                i += 2;
-            } else if b == b'*' && next == Some(b'/') {
-                state.block_comment_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
+    let mode = if allow_triple_single {
+        QuoteMode::Dart
+    } else {
+        QuoteMode::KotlinSwift
+    };
+    let mut open = 0;
+    let mut close = 0;
+    for (_, byte) in state.code_bytes(line.as_bytes(), 0, mode) {
+        match byte {
+            b'{' => open += 1,
+            b'}' => close += 1,
+            _ => {}
         }
-        if state.in_triple_quote {
-            let delim = if state.triple_quote_delim == b'\'' {
-                b"'''"
-            } else {
-                b"\"\"\""
-            };
-            if !state.raw_triple_quote && b == b'\\' {
-                i = (i + 2).min(bytes.len());
-            } else if bytes[i..].starts_with(delim) {
-                state.in_triple_quote = false;
-                state.triple_quote_delim = 0;
-                state.raw_triple_quote = false;
-                i += 3;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && next == Some(b'/') {
-            break;
-        }
-        if b == b'/' && next == Some(b'*') {
-            state.block_comment_depth += 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i..].starts_with(b"\"\"\"") {
-            state.in_triple_quote = true;
-            state.triple_quote_delim = b'"';
-            state.raw_triple_quote = allow_triple_single && is_raw_quote_prefix(bytes, i);
-            i += 3;
-            continue;
-        }
-        if allow_triple_single && bytes[i..].starts_with(b"'''") {
-            state.in_triple_quote = true;
-            state.triple_quote_delim = b'\'';
-            state.raw_triple_quote = is_raw_quote_prefix(bytes, i);
-            i += 3;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            i = if allow_triple_single && is_raw_quote_prefix(bytes, i) {
-                skip_raw_quoted_bytes(bytes, i)
-            } else {
-                skip_quoted_bytes(bytes, i)
-            };
-            continue;
-        }
-        if b == b'{' {
-            open += 1;
-        } else if b == b'}' {
-            close += 1;
-        }
-        i += 1;
     }
     (open, close)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QuoteMode {
+    KotlinSwift,
+    Dart,
+    /// Getter and post-parameter lookahead use single-line Dart string rules.
+    DartHeader,
+}
+
+impl BraceLexState {
+    pub(super) fn code_bytes<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        mut i: usize,
+        mode: QuoteMode,
+    ) -> impl Iterator<Item = (usize, u8)> + 'a {
+        std::iter::from_fn(move || {
+            while i < bytes.len() {
+                let b = bytes[i];
+                let next = bytes.get(i + 1).copied();
+                if self.block_comment_depth > 0 {
+                    if b == b'/' && next == Some(b'*') {
+                        self.block_comment_depth += 1;
+                        i += 2;
+                    } else if b == b'*' && next == Some(b'/') {
+                        self.block_comment_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if self.in_triple_quote {
+                    let delim = if self.triple_quote_delim == b'\'' {
+                        b"'''"
+                    } else {
+                        b"\"\"\""
+                    };
+                    if !self.raw_triple_quote && b == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i..].starts_with(delim) {
+                        self.in_triple_quote = false;
+                        self.triple_quote_delim = 0;
+                        self.raw_triple_quote = false;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'/' && next == Some(b'/') {
+                    i = bytes.len();
+                    break;
+                }
+                if b == b'/' && next == Some(b'*') {
+                    self.block_comment_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if mode != QuoteMode::DartHeader && bytes[i..].starts_with(b"\"\"\"") {
+                    self.in_triple_quote = true;
+                    self.triple_quote_delim = b'"';
+                    self.raw_triple_quote =
+                        mode == QuoteMode::Dart && is_raw_quote_prefix(bytes, i);
+                    i += 3;
+                    continue;
+                }
+                if mode == QuoteMode::Dart && bytes[i..].starts_with(b"'''") {
+                    self.in_triple_quote = true;
+                    self.triple_quote_delim = b'\'';
+                    self.raw_triple_quote = is_raw_quote_prefix(bytes, i);
+                    i += 3;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    i = if mode != QuoteMode::KotlinSwift && is_raw_quote_prefix(bytes, i) {
+                        skip_raw_quoted_bytes(bytes, i)
+                    } else {
+                        skip_quoted_bytes(bytes, i)
+                    };
+                    continue;
+                }
+                i += 1;
+                return Some((i - 1, b));
+            }
+            None
+        })
+    }
 }
 
 pub(super) fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
