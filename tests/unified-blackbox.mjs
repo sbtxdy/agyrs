@@ -38,6 +38,7 @@ async function connect(testContext, extraArgs = []) {
       ...process.env,
       LOCALAPPDATA: state,
       XDG_STATE_HOME: state,
+      AGYRS_IPC_DIR: join(state, 'ipc'),
       AGYRS_MAX_INLINE_BYTES: '9800',
       AGYRS_SHELL_STRUCTURED_CONTENT: '1',
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
@@ -121,7 +122,9 @@ test('a checkpoint restores selected bytes and refuses a later manual edit', opt
   assert.match(result.split('\n')[0], /\[tx: t\d+\]/)
   assert.match(await checked('checkpoint', { action: 'diff', target: 'before' }), /subject\.txt/)
   const cli = spawnSync(executable, ['checkpoint', 'list', '--cwd', dir], {
-    encoding:'utf8', env:{ ...process.env, LOCALAPPDATA:state }, timeout:5000
+    encoding: 'utf8',
+    env: { ...process.env, LOCALAPPDATA: state, AGYRS_IPC_DIR: join(state, 'ipc') },
+    timeout: 5000,
   })
   assert.equal(cli.status, 0, cli.stderr)
   assert.match(cli.stdout, /before/)
