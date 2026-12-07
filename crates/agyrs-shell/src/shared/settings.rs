@@ -136,6 +136,14 @@ pub fn is_env_scrubbing_enabled() -> bool {
     cached_bool_env(&CACHE, "AGYRS_SHELL_SCRUB_ENV", false)
 }
 
+pub fn is_direct_spawn_enabled() -> bool {
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_DIRECT_SPAWN", true)
+}
+
 pub fn is_pathconv_enabled_from<'a, F>(get: F) -> bool
 where
     F: Fn(&str) -> Option<&'a str>,

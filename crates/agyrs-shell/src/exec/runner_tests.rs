@@ -447,3 +447,84 @@ async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
         "unexpected python stdout: {out:?}"
     );
 }
+
+#[tokio::test]
+async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears() {
+    crate::env::clear_direct_exec_cache();
+    let dir = std::env::temp_dir().join(format!("agyrs-direct-run-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sys32 = crate::env::system32_dir();
+    let where_exe = sys32.join("where.exe");
+    let copied_name = "agyrs_direct_probe.exe";
+    let copied_exe = dir.join(copied_name);
+    std::fs::copy(&where_exe, &copied_exe).expect("copy where.exe");
+
+    let mut env = build_child_env(None, None, true).vars;
+    for (k, v) in &mut env {
+        if k.eq_ignore_ascii_case("PATH") {
+            *v = format!("{};{v}", dir.display());
+        }
+    }
+
+    // Verify PYTHONIOENCODING=utf-8 is populated by build_child_env.
+    assert!(
+        env.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("PYTHONIOENCODING") && v == "utf-8")
+    );
+
+    // 1. Direct spawn succeeds with placeholder interpreter executable (proving Bash was skipped).
+    let handle = launch(LaunchRequest {
+        runtime: Runtime::Bash,
+        executable: PathBuf::from(r"C:\nonexistent\bash.exe"),
+        command: format!("{copied_name} where.exe"),
+        cwd: std::env::temp_dir(),
+        wsl_context: None,
+        env: env.clone(),
+        stdin: None,
+        login: false,
+        options: ExecOptions::default(),
+        reachable_exits: ReachableExits::all_mcp(),
+        session_id: None,
+        session_close: None,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+    })
+    .await
+    .expect("direct spawn should succeed without launching bash");
+    let snap = handle.wait_settled().await;
+    assert_eq!(snap.exit_code, 0);
+    let out = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
+    assert!(
+        out.to_ascii_lowercase().contains("where.exe"),
+        "out={out:?}"
+    );
+
+    // 2. If the cached exe disappears, direct spawn invalidates cache and falls back to real Bash.
+    std::fs::remove_file(&copied_exe).expect("remove copied exe");
+    if let Ok(det) = detect_bash(false, Duration::from_secs(5), CancellationToken::new()).await {
+        let fallback = launch(LaunchRequest {
+            runtime: Runtime::Bash,
+            executable: det.path,
+            command: format!("{copied_name} --missing"),
+            cwd: std::env::temp_dir(),
+            wsl_context: None,
+            env,
+            stdin: None,
+            login: false,
+            options: ExecOptions::default(),
+            reachable_exits: ReachableExits::all_mcp(),
+            session_id: None,
+            session_close: None,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+        })
+        .await
+        .expect("fallback to bash must succeed when direct spawn misses");
+        let fb_snap = fallback.wait_settled().await;
+        assert_ne!(fb_snap.exit_code, 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

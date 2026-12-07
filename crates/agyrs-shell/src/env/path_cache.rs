@@ -1,0 +1,304 @@
+//! Bounded local-volume `PATH`/`PATHEXT` cache for direct native executable launches.
+//!
+//! Strictly avoids caching UNC/network paths or relative `PATH` directories, and protects
+//! against `.cmd`/`.bat`/`.ps1` or extensionless POSIX-script shadowing before accepting `.exe`/`.com`.
+
+use super::detect::{clean_configured_path, is_windowsapps_dir};
+use super::path_stat::is_network_path;
+use crate::shared::settings::DEFAULT_PATHEXT;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_ENV_SLOTS: usize = 4;
+const CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Resolution semantics matching the caller's target shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirectResolveMode {
+    Bash,
+    Pwsh,
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    resolved: Option<PathBuf>,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct DirectPathCache {
+    next_env_id: u64,
+    tick: u64,
+    envs: Vec<(u64, String, String)>,
+    entries: HashMap<(u64, DirectResolveMode, String), CacheEntry>,
+}
+
+impl DirectPathCache {
+    fn intern_env(&mut self, path_env: &str, pathext: &str) -> u64 {
+        if let Some(pos) = self
+            .envs
+            .iter()
+            .position(|(_, p, pe)| p == path_env && pe == pathext)
+        {
+            let entry = self.envs.remove(pos);
+            let id = entry.0;
+            self.envs.insert(0, entry);
+            return id;
+        }
+        self.next_env_id = self.next_env_id.wrapping_add(1).max(1);
+        let id = self.next_env_id;
+        if self.envs.len() >= MAX_ENV_SLOTS
+            && let Some((evicted_id, _, _)) = self.envs.pop()
+        {
+            self.entries.retain(|(eid, _, _), _| *eid != evicted_id);
+        }
+        self.envs
+            .insert(0, (id, path_env.to_string(), pathext.to_string()));
+        id
+    }
+
+    fn get(
+        &mut self,
+        env_id: u64,
+        mode: DirectResolveMode,
+        key_lower: &str,
+    ) -> Option<Option<PathBuf>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let now = Instant::now();
+        let key = (env_id, mode, key_lower.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now < entry.expires_at {
+                entry.last_used = tick;
+                return Some(entry.resolved.clone());
+            }
+            self.entries.remove(&key);
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        env_id: u64,
+        mode: DirectResolveMode,
+        key_lower: String,
+        resolved: Option<PathBuf>,
+    ) {
+        self.tick = self.tick.wrapping_add(1);
+        let now = Instant::now();
+        let key = (env_id, mode, key_lower);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_CACHE_ENTRIES {
+            self.entries.retain(|_, v| now < v.expires_at);
+            if self.entries.len() >= MAX_CACHE_ENTRIES
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            CacheEntry {
+                resolved,
+                expires_at: now + CACHE_TTL,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    fn invalidate_by_path(&mut self, target_lower: &str) {
+        self.entries.retain(|_, entry| {
+            !entry
+                .resolved
+                .as_ref()
+                .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase() == target_lower)
+        });
+    }
+
+    fn clear(&mut self) {
+        self.envs.clear();
+        self.entries.clear();
+    }
+}
+
+static DIRECT_PATH_CACHE: LazyLock<Mutex<DirectPathCache>> =
+    LazyLock::new(|| Mutex::new(DirectPathCache::default()));
+
+enum LookupOutcome {
+    Cacheable(Option<PathBuf>),
+    UncacheableSkip,
+}
+
+fn has_valid_ext(name: &str) -> Option<&str> {
+    let dot = name.rfind('.')?;
+    let ext = &name[dot..];
+    (ext.len() > 1 && ext[1..].bytes().all(|b| b.is_ascii_alphanumeric())).then_some(ext)
+}
+
+fn is_native_exe_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com")
+}
+
+fn is_regular_nonempty_file(path: &Path, require_nonempty: bool) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (!require_nonempty || m.len() > 0))
+        .unwrap_or(false)
+}
+
+fn parse_pathext(pathext: &str) -> Vec<String> {
+    let raw = if pathext.trim().is_empty() {
+        DEFAULT_PATHEXT
+    } else {
+        pathext
+    };
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(';') {
+        let trimmed = part.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dot_ext = if trimmed.starts_with('.') {
+            trimmed
+        } else {
+            format!(".{trimmed}")
+        };
+        if !out.contains(&dot_ext) {
+            out.push(dot_ext);
+        }
+    }
+    if out.is_empty() {
+        return parse_pathext(DEFAULT_PATHEXT);
+    }
+    out
+}
+
+fn probe_local_path(
+    name: &str,
+    path_env: &str,
+    pathext: &str,
+    mode: DirectResolveMode,
+) -> LookupOutcome {
+    let explicit_ext = has_valid_ext(name);
+    if let Some(ext) = explicit_ext
+        && !is_native_exe_ext(ext)
+    {
+        return LookupOutcome::Cacheable(None);
+    }
+
+    let exts = if explicit_ext.is_some() {
+        Vec::new()
+    } else {
+        parse_pathext(pathext)
+    };
+
+    for raw_dir in path_env.split(';') {
+        let cleaned = clean_configured_path(raw_dir);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if is_network_path(&cleaned) {
+            return LookupOutcome::UncacheableSkip;
+        }
+        let dir = Path::new(&cleaned);
+        if !dir.is_absolute() {
+            return LookupOutcome::UncacheableSkip;
+        }
+
+        if explicit_ext.is_some() {
+            let candidate = dir.join(name);
+            if is_regular_nonempty_file(&candidate, false) {
+                if is_windowsapps_dir(dir) || !is_regular_nonempty_file(&candidate, true) {
+                    return LookupOutcome::Cacheable(None);
+                }
+                return LookupOutcome::Cacheable(Some(candidate));
+            }
+            continue;
+        }
+
+        match mode {
+            DirectResolveMode::Bash => {
+                let bare = dir.join(name);
+                let exe = dir.join(format!("{name}.exe"));
+                if is_regular_nonempty_file(&bare, false) && !is_regular_nonempty_file(&exe, false)
+                {
+                    return LookupOutcome::Cacheable(None);
+                }
+            }
+            DirectResolveMode::Pwsh => {
+                if is_regular_nonempty_file(&dir.join(format!("{name}.ps1")), false) {
+                    return LookupOutcome::Cacheable(None);
+                }
+            }
+        }
+
+        for ext in &exts {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if is_regular_nonempty_file(&candidate, false) {
+                if is_native_exe_ext(ext) {
+                    if is_windowsapps_dir(dir) || !is_regular_nonempty_file(&candidate, true) {
+                        return LookupOutcome::Cacheable(None);
+                    }
+                    return LookupOutcome::Cacheable(Some(candidate));
+                }
+                return LookupOutcome::Cacheable(None);
+            }
+        }
+    }
+
+    LookupOutcome::Cacheable(None)
+}
+
+/// Resolve a bare native `.exe`/`.com` command along `path_env` + `pathext` using a bounded
+/// 256-entry local cache, returning `None` on UNC/relative paths, scripts, or shadowing matches.
+pub fn resolve_direct_executable(
+    name: &str,
+    path_env: &str,
+    pathext: &str,
+    mode: DirectResolveMode,
+) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || path_env.trim().is_empty() {
+        return None;
+    }
+
+    let key_lower = name.to_ascii_lowercase();
+    let env_id = {
+        let mut cache = DIRECT_PATH_CACHE.lock();
+        let env_id = cache.intern_env(path_env, pathext);
+        if let Some(hit) = cache.get(env_id, mode, &key_lower) {
+            return hit;
+        }
+        env_id
+    };
+
+    match probe_local_path(name, path_env, pathext, mode) {
+        LookupOutcome::Cacheable(resolved) => {
+            let mut cache = DIRECT_PATH_CACHE.lock();
+            cache.insert(env_id, mode, key_lower, resolved.clone());
+            resolved
+        }
+        LookupOutcome::UncacheableSkip => None,
+    }
+}
+
+/// Remove any cached direct-spawn entry resolving to `path` (case-insensitively on Windows).
+pub fn invalidate_direct_exec_path(path: &Path) {
+    let target = path.to_string_lossy().to_ascii_lowercase();
+    DIRECT_PATH_CACHE.lock().invalidate_by_path(&target);
+}
+
+/// Clear all cached direct-spawn `PATH` entries.
+pub fn clear_direct_exec_cache() {
+    DIRECT_PATH_CACHE.lock().clear();
+}
+
+#[cfg(test)]
+#[path = "path_cache_tests.rs"]
+mod tests;

@@ -1,8 +1,9 @@
 //! Unified subprocess launch primitive (`launch`) and foreground budget/handoff orchestrator
 //! (`run_with_foreground_budget`), independent of MCP protocol transport.
 
-use crate::env::WslContext;
+use crate::env::{WslContext, invalidate_direct_exec_path};
 use crate::exec::bash_process::prepare_bash_spawn;
+use crate::exec::direct_spawn::try_prepare_direct_spawn;
 use crate::exec::failure_hint::describe_spawn_failure;
 use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
 use crate::exec::native_process::{prepare_pwsh_spawn, prepare_python_spawn};
@@ -160,6 +161,9 @@ pub(crate) async fn launch_with_interpreter(
             Some(wsl_spawned.control),
         )
     } else {
+        let direct_spec = (!cmd_fallback)
+            .then(|| try_prepare_direct_spawn(&req))
+            .flatten();
         let has_stdin = req.stdin.is_some();
         let env = std::mem::take(&mut req.env);
         let runtime = req.runtime;
@@ -169,6 +173,12 @@ pub(crate) async fn launch_with_interpreter(
         let login = req.login;
         let stdin_owned = req.stdin.take();
         let spawn_res = tokio::task::spawn_blocking(move || {
+            if let Some(direct) = direct_spec {
+                match spawn_process(&direct) {
+                    Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
+                    Err(_) => invalidate_direct_exec_path(&direct.executable),
+                }
+            }
             if cmd_fallback {
                 let spec = SpawnSpec {
                     executable: exe,

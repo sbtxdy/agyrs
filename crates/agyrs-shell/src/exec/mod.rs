@@ -1,6 +1,7 @@
 //! Tier 3 multi-runtime process execution engine (`bash`, `pwsh`, `python`, `wsl`).
 
 mod bash_process;
+mod direct_spawn;
 mod failure_hint;
 mod inputs;
 mod native_process;
