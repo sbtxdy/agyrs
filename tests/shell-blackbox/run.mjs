@@ -122,7 +122,7 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       ['exec', { command: 'true', compact: false }],
       ['exec', { command: 'true', options: { stdout_encoding: 'utf-16le' } }],
       ['job_start', { command: 'true', options: { stderr_encoding: 'gb18030' } }],
-      ['exec_batch', { commands: [{ command: 'true', options: { tail_lines: 1 } }] }],
+      ['exec_batch', { commands: [{ command: 'true', options: { stdout_encoding: 'utf-16le' } }] }],
       ['job_wait', { job_id: 'unused', legacy_cursor: 0 }],
       ['log_read', { log_id: 'unused', options: { encoding: 'latin1' } }],
       ['job_list', { page_size: 1 }],
@@ -132,6 +132,12 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       assert.match(denied.text, /-32602/)
     }
 
+    const accepted = await session.call('exec_batch', {
+      cwd: repoRoot, commands: [{ command: 'echo first && echo last', options: { tail_lines: 1 } }],
+    })
+    assert.equal(accepted.json.ok, true, accepted.text)
+    assert.equal(accepted.json.results[0].exit_code, 0, accepted.text)
+    assert.match(accepted.text, /last/)
     const validWaitCursor = await session.call('job_wait', { job_id: 'unused', offset_bytes: 0 })
     assert.equal(validWaitCursor.raw.isError, true)
     assert.doesNotMatch(validWaitCursor.text, /-32602/)
