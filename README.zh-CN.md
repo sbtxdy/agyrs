@@ -151,7 +151,7 @@ node scripts/verify-install.mjs --check-source
 | `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
 | `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
 | `agyrs verify` | 压缩噪声的构建/测试校验器 | 受控 `CI=1 NO_COLOR=1` 捕获、短通过原样保留、Cargo 多目标汇总、按根因折叠重复诊断，附多处源码上下文 |
-| `session-start` / `agyrs snapshot` | 毫秒级工作区速览（`SessionStart` 钩子） | `gix-odb` 最近提交 + 并发 `git status`（拆分 `Modified`/`Untracked`）+ 项目清单与顶层目录树 + 规则超限预警 |
+| `session-start` / `agyrs snapshot` | 毫秒级工作区速览（`SessionStart` 钩子） | 并发运行 `git log` 和 `git status`（拆分 `Modified`/`Untracked`）+ 项目清单与顶层目录树 + 规则超限预警 |
 
 ### Windows 终端与诊断引擎（`mcpServers.agyrs`）
 

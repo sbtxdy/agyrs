@@ -150,6 +150,36 @@ fn help_version_and_unknown_subcommand_exit_codes() {
 }
 
 #[test]
+fn snapshot_reports_git_ownership_refusal_at_repo_root_and_in_subdirectories() {
+    let repo = TempDirGuard::new("snapshot-ownership");
+    run_git_sync(repo.path(), &["init", "-b", "main"]);
+    let nested = repo.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let empty_config = repo.path().join("empty-git-config");
+    std::fs::write(&empty_config, "").unwrap();
+    let env = [
+        ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"),
+        ("GIT_CONFIG_GLOBAL", empty_config.to_str().unwrap()),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    for cwd in [repo.path(), nested.as_path()] {
+        let out = run_bin_with_env(
+            &["snapshot", "--git-timeout-ms", "3000"],
+            Some(cwd),
+            None,
+            &env,
+            &["GIT_DIR", "GIT_WORK_TREE"],
+        );
+        let text = stdout_str(&out);
+        assert!(
+            out.status.success()
+                && text.contains("Git: branch `main`")
+                && text.contains("Working tree: unknown (Git refused dubious ownership"),
+            "{text}"
+        );
+    }
+}
+#[test]
 fn snapshot_and_outline_subcommands() {
     let ws = TempDirGuard::new("snap-outline");
     let root = ws.path();

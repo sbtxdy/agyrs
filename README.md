@@ -151,7 +151,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | `agyrs diff-impact` | AST Git diff summary & caller blast radius | CLI-only (reuses warm `--ipc` caches), pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
 | `agyrs dep-graph` | Static module dependency graph & cycle detection | CLI-only (reuses warm `--ipc` caches), incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
 | `agyrs verify` | Noise-compacted build/test runner | Controlled `CI=1 NO_COLOR=1` capture, verbatim short passes, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts |
-| `session-start` / `agyrs snapshot` | Fast workspace briefing (`SessionStart` hook) | `gix-odb` recent commits + concurrent `git status` (`Modified`/`Untracked`) + manifests & top-level tree + rule-cap warning |
+| `session-start` / `agyrs snapshot` | Fast workspace briefing (`SessionStart` hook) | Concurrent `git log` and `git status` (`Modified`/`Untracked`) + manifests & top-level tree + rule-cap warning |
 
 ### Windows Shell & Diagnostics Engine (`mcpServers.agyrs`)
 
