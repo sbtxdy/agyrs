@@ -4,20 +4,37 @@ use crate::jobs::service::test_support::test_registry;
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding};
 use crate::shared::present::compact_wire_len;
 
+fn finished_log(
+    audit_id: &str,
+    stdout: OutputChannel,
+    stderr: OutputChannel,
+    exit_code: i32,
+) -> RetainedLogRegistration {
+    RetainedLogRegistration {
+        audit_id: Some(audit_id.to_owned()),
+        runtime: Runtime::Bash,
+        cwd: r"C:\Work".to_owned(),
+        merge_stderr: false,
+        stdout,
+        stderr,
+        exit_code,
+        failed: exit_code != 0,
+        timed_out: false,
+        killed_by: None,
+    }
+}
+
 #[test]
 fn prepare_read_enforces_merged_stream_cursor_and_mutex_validation() {
     let reg = test_registry();
     let merged_log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-merged".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
         merge_stderr: true,
-        stdout: OutputChannel::new(StreamEncoding::Auto, true),
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
+        ..finished_log(
+            "a-merged",
+            OutputChannel::new(StreamEncoding::Auto, true),
+            OutputChannel::new(StreamEncoding::Auto, true),
+            0,
+        )
     });
 
     // Merged handle rejects stream: stderr and stderr_offset_bytes.
@@ -140,18 +157,12 @@ async fn log_read_supports_filtering_clipped_line_hint_screen_budget_and_wrong_k
     ch.push(long_line.as_bytes());
     ch.finish();
 
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("aud-log".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log(
+        "aud-log",
+        ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        1,
+    ));
 
     // Tail regex filter clips head of long matching line -> emits read_hint jumping to `prefix.len()`.
     let res = read_job(
@@ -202,18 +213,12 @@ async fn log_read_supports_filtering_clipped_line_hint_screen_budget_and_wrong_k
     let big_ch = OutputChannel::new(StreamEncoding::Auto, true);
     big_ch.push(&vec![b'Z'; 6_000]);
     big_ch.finish();
-    let big_log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("aud-big".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: big_ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+    let big_log = reg.register_log(finished_log(
+        "aud-big",
+        big_ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
     let over = read_job(
         &ReadJobRequest {
             log_id: Some(big_log.log_id.clone()),
@@ -262,18 +267,12 @@ async fn heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_recons
     ch.finish();
     let total_bytes = ch.total_bytes();
 
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("aud-hetero".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log(
+        "aud-hetero",
+        ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
 
     // Initial full read overflows 4 KiB and provides starting page size from head sampling.
     let initial = read_job(
@@ -418,16 +417,13 @@ async fn utf16le_stream_read_hint_uses_reasonable_page_size_and_reconstructs_los
     let total_bytes = ch.total_bytes();
 
     let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("aud-utf16".to_string()),
         runtime: Runtime::Pwsh,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
+        ..finished_log(
+            "aud-utf16",
+            ch,
+            OutputChannel::new(StreamEncoding::Auto, true),
+            0,
+        )
     });
 
     let initial = read_job(
@@ -749,18 +745,12 @@ async fn default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint() {
     let out_ch = OutputChannel::new(StreamEncoding::Auto, true);
     out_ch.push(big_stdout.as_bytes());
     out_ch.finish();
-    let log_one = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-20k-single".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: out_ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log_one = reg.register_log(finished_log(
+        "a-20k-single",
+        out_ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
 
     let snap_one = read_job(
         &ReadJobRequest {
@@ -808,18 +798,7 @@ async fn default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint() {
     let err_ch2 = OutputChannel::new(StreamEncoding::Auto, true);
     err_ch2.push(big_stderr.as_bytes());
     err_ch2.finish();
-    let log_two = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-20k-dual".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: out_ch2,
-        stderr: err_ch2,
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log_two = reg.register_log(finished_log("a-20k-dual", out_ch2, err_ch2, 1));
 
     let snap_two = read_job(
         &ReadJobRequest {
@@ -1010,18 +989,12 @@ async fn default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint
     let line = "2026-12-03 INFO compiling crate agyrs-shell step=ok\n";
     stdout.push(line.repeat(500).as_bytes());
     stdout.finish();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-16kib-snap".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
+    let log = reg.register_log(finished_log(
+        "a-16kib-snap",
         stdout,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
 
     let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
     let out = read_job(
@@ -1061,18 +1034,12 @@ async fn default_snapshot_log_read_fits_9kib_screen_budget_with_scaled_read_hint
 #[test]
 fn verify_compact_rejects_conflicting_read_options() {
     let reg = test_registry();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-vc-conflict".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: OutputChannel::new(StreamEncoding::Auto, true),
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log(
+        "a-vc-conflict",
+        OutputChannel::new(StreamEncoding::Auto, true),
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
 
     for bad in [
         ReadJobRequest {
@@ -1131,18 +1098,7 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
     let err = OutputChannel::new(StreamEncoding::Auto, true);
     err.push(b"ERROR_ROOT: bad symbol in log_read\n");
     err.finish();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-vc-log".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: out,
-        stderr: err,
-        exit_code: 2,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log("a-vc-log", out, err, 2));
 
     // 1. Explicit verify_compact on log_read produces verify_summary and drops raw previews.
     let compacted = read_job_with_compactor(
@@ -1303,18 +1259,12 @@ async fn filter_regex_without_offsets_overflowing_screen_budget_preserves_earlie
     let ch = OutputChannel::new(StreamEncoding::Auto, true);
     ch.push(text.as_bytes());
     ch.finish();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-filter-earliest".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log(
+        "a-filter-earliest",
+        ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        1,
+    ));
 
     let out = read_job(
         &ReadJobRequest {
@@ -1366,18 +1316,12 @@ async fn forward_filter_regex_read_hint_advances_without_looping_across_pages() 
     let ch = OutputChannel::new(StreamEncoding::Auto, true);
     ch.push(text.as_bytes());
     ch.finish();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-filter-forward-loop".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log(
+        "a-filter-forward-loop",
+        ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        1,
+    ));
 
     let mut page = read_job(
         &ReadJobRequest {
@@ -1452,18 +1396,12 @@ async fn filter_regex_max_matches_under_screen_budget_emits_next_offset_read_hin
     let ch = OutputChannel::new(StreamEncoding::Auto, true);
     ch.push(text.as_bytes());
     ch.finish();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-max-matches-hint".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log(
+        "a-max-matches-hint",
+        ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
 
     let p1 = read_job(
         &ReadJobRequest {
@@ -1573,18 +1511,7 @@ async fn read_hint_excludes_exhausted_finished_stderr_during_stdout_paging() {
     err_ch.push(b"tiny err\n");
     err_ch.finish();
 
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-eof-exclude".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: out_ch,
-        stderr: err_ch,
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log("a-eof-exclude", out_ch, err_ch, 0));
 
     let page = read_job(
         &ReadJobRequest {
@@ -1749,18 +1676,7 @@ async fn forward_filter_regex_omits_completed_companion_stream_from_read_hint() 
     }
     stderr.push(err_buf.as_bytes());
     stderr.finish();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-fwd-companion".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout,
-        stderr,
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log("a-fwd-companion", stdout, stderr, 1));
 
     let out = read_job(
         &ReadJobRequest {
@@ -1813,18 +1729,12 @@ async fn paging_log_read_without_tail_bytes_defaults_within_screen_budget_for_si
     let single_out = OutputChannel::new(StreamEncoding::Auto, true);
     single_out.push(out_line.repeat(400).as_bytes());
     single_out.finish();
-    let single_log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-page-default-single".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: single_out,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
-    });
+    let single_log = reg.register_log(finished_log(
+        "a-page-default-single",
+        single_out,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
     let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
     let p_single = read_job(
         &ReadJobRequest {
@@ -1857,18 +1767,7 @@ async fn paging_log_read_without_tail_bytes_defaults_within_screen_budget_for_si
     let dual_err = OutputChannel::new(StreamEncoding::Auto, true);
     dual_err.push(err_line.repeat(400).as_bytes());
     dual_err.finish();
-    let dual_log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-page-default-dual".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: dual_out,
-        stderr: dual_err,
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let dual_log = reg.register_log(finished_log("a-page-default-dual", dual_out, dual_err, 1));
     let p_dual = read_job(
         &ReadJobRequest {
             log_id: Some(dual_log.log_id.clone()),
@@ -1911,18 +1810,7 @@ async fn verify_compact_falls_back_to_raw_preview_when_compactor_returns_none() 
     let err = OutputChannel::new(StreamEncoding::Auto, true);
     err.push(b"RAW_STDERR_FALLBACK\n");
     err.finish();
-    let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-vc-none".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: out,
-        stderr: err,
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let log = reg.register_log(finished_log("a-vc-none", out, err, 1));
 
     let res = read_job_with_compactor(
         &ReadJobRequest {
@@ -1953,18 +1841,7 @@ async fn verify_compact_falls_back_to_raw_preview_when_compactor_returns_none() 
     let err_big = OutputChannel::new(StreamEncoding::Auto, true);
     err_big.push("MATCH_ERR_LINE_0123456789abcdef\n".repeat(400).as_bytes());
     err_big.finish();
-    let paged_log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-vc-none-paged".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: out_big,
-        stderr: err_big,
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
-    });
+    let paged_log = reg.register_log(finished_log("a-vc-none-paged", out_big, err_big, 1));
     let budget = crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
     let paged_res = read_job_with_compactor(
         &ReadJobRequest {
@@ -2008,16 +1885,13 @@ async fn log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits() {
     );
     out.finish();
     let log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-cursor-render".to_string()),
-        runtime: Runtime::Bash,
-        cwd: r"C:\Work".to_string(),
         merge_stderr: true,
-        stdout: out,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 0,
-        failed: false,
-        timed_out: false,
-        killed_by: None,
+        ..finished_log(
+            "a-cursor-render",
+            out,
+            OutputChannel::new(StreamEncoding::Auto, true),
+            0,
+        )
     });
 
     // 1. `log_read(tail_lines)` renders `\r`, `\x08`, and horizontal CSI edits cleanly.
@@ -2144,16 +2018,13 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
     ch_u16.push(&u16_raw);
     ch_u16.finish();
     let u16_log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-redecode-u16".to_string()),
         runtime: Runtime::Pwsh,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch_u16,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
+        ..finished_log(
+            "a-redecode-u16",
+            ch_u16,
+            OutputChannel::new(StreamEncoding::Auto, true),
+            1,
+        )
     });
 
     // Default read under `Auto` omits binary UTF-16LE BOM stream and preserves raw bytes.
@@ -2323,16 +2194,13 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
     ch_gb.push(&gb_bytes);
     ch_gb.finish();
     let gb_log = reg.register_log(RetainedLogRegistration {
-        audit_id: Some("a-redecode-gb".to_string()),
         runtime: Runtime::Pwsh,
-        cwd: r"C:\Work".to_string(),
-        merge_stderr: false,
-        stdout: ch_gb,
-        stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        exit_code: 1,
-        failed: true,
-        timed_out: false,
-        killed_by: None,
+        ..finished_log(
+            "a-redecode-gb",
+            ch_gb,
+            OutputChannel::new(StreamEncoding::Auto, true),
+            1,
+        )
     });
 
     let gb_paged = read_job(

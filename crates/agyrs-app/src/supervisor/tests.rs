@@ -270,6 +270,48 @@ async fn read_host_msg<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+struct ProxyHost {
+    reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    commands: mpsc::Sender<ControlCommand>,
+    task: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl ProxyHost {
+    async fn start(spawner: Arc<dyn WorkerSpawner>) -> Self {
+        let worker = spawner.spawn_worker().await.expect("initial worker");
+        let (host, supervisor) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(host);
+        let (input, output) = tokio::io::split(supervisor);
+        let (commands, receiver) = mpsc::channel(8);
+        let task = tokio::spawn(run_proxy(
+            BufReader::new(input),
+            output,
+            spawner,
+            worker,
+            None,
+            receiver,
+        ));
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+            commands,
+            task,
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = self.writer.shutdown().await;
+        drop(self.writer);
+        drop(self.reader);
+        timeout(Duration::from_secs(3), self.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn legacy_handshake_reload_and_tools_list_changed() {
     let jobs = Arc::new(AtomicU64::new(0));
@@ -289,38 +331,24 @@ async fn legacy_handshake_reload_and_tools_list_changed() {
             ),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.expect("w1");
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let init_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let init_reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(
         init_reply["result"]["capabilities"]["tools"]["listChanged"],
         true
     );
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
     )
@@ -328,17 +356,17 @@ async fn legacy_handshake_reload_and_tools_list_changed() {
     .unwrap();
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).to_string(),
     )
     .await
     .unwrap();
-    let list_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let list_reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(list_reply["result"]["tools"].as_array().unwrap().len(), 1);
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "tool_a"}})
             .to_string(),
@@ -346,12 +374,12 @@ async fn legacy_handshake_reload_and_tools_list_changed() {
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         100
     );
 
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: Some("sha2".into()),
             force: false,
@@ -365,11 +393,11 @@ async fn legacy_handshake_reload_and_tools_list_changed() {
     assert_eq!(outcome.old_worker_pid, 100);
     assert_eq!(outcome.new_worker_pid, Some(200));
 
-    let notif = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let notif = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(notif["method"], "notifications/tools/list_changed");
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "tool_b"}})
             .to_string(),
@@ -377,18 +405,11 @@ async fn legacy_handshake_reload_and_tools_list_changed() {
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         200
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -406,35 +427,21 @@ async fn modern_2026_discover_and_content_length_batch_preserved() {
             scripted_worker(vec![json!({"name": "t1"})], Arc::clone(&jobs), "normal"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::ContentLength,
         json!({"jsonrpc": "2.0", "id": "d1", "method": "server/discover", "params": {}})
             .to_string(),
     )
     .await
     .unwrap();
-    let disc = read_host_msg(&mut host_reader, WireFormat::ContentLength).await;
+    let disc = read_host_msg(&mut host.reader, WireFormat::ContentLength).await;
     assert_eq!(disc["result"]["supportedVersions"][0], "2026-07-28");
 
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -448,7 +455,7 @@ async fn modern_2026_discover_and_content_length_batch_preserved() {
 
     // Same tools digest -> no tools/list_changed notification emitted; next batch goes straight to W2.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::ContentLength,
         json!([
             {"jsonrpc": "2.0", "id": "b1", "method": "ping", "params": {}},
@@ -458,19 +465,12 @@ async fn modern_2026_discover_and_content_length_batch_preserved() {
     )
     .await
     .unwrap();
-    let batch = read_host_msg(&mut host_reader, WireFormat::ContentLength).await;
+    let batch = read_host_msg(&mut host.reader, WireFormat::ContentLength).await;
     let arr = batch.as_array().expect("batch array");
     assert_eq!(arr[0]["result"]["pid"], 202);
     assert_eq!(arr[1]["result"]["pid"], 202);
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -525,48 +525,34 @@ async fn reverse_roots_list_and_queued_cancel_across_reload() {
         )),
         Ok((20, Some("s2".into()), w2_script)),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"roots": {}}}}).to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     // Start in-flight request 10 which triggers reverse roots/list from W1.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "tool_a"}})
             .to_string(),
     )
     .await
     .unwrap();
-    let rev_req = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let rev_req = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(rev_req["method"], "roots/list");
     let remapped_id = rev_req["id"].as_str().unwrap().to_string();
     assert!(remapped_id.starts_with("__agyrs_w1_"));
 
     // Start reload while id 10 is waiting on reverse roots/list -> supervisor enters Draining.
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -575,7 +561,7 @@ async fn reverse_roots_list_and_queued_cancel_across_reload() {
         .await
         .unwrap();
     let (stx, srx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Status(StatusRequest { reply: stx }))
         .await
         .unwrap();
@@ -584,7 +570,7 @@ async fn reverse_roots_list_and_queued_cancel_across_reload() {
 
     // Queue id 12 while draining, then immediately cancel id 12 while queued.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "tool_a"}})
             .to_string(),
@@ -592,7 +578,7 @@ async fn reverse_roots_list_and_queued_cancel_across_reload() {
     .await
     .unwrap();
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 12}})
             .to_string(),
@@ -602,7 +588,7 @@ async fn reverse_roots_list_and_queued_cancel_across_reload() {
 
     // Now answer W1's reverse roots/list -> Draining completes -> swap to W2 happens!
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": remapped_id, "result": {"roots": [{"uri": "file:///d:/proj"}]}})
             .to_string(),
@@ -610,7 +596,7 @@ async fn reverse_roots_list_and_queued_cancel_across_reload() {
     .await
     .unwrap();
 
-    let call10_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let call10_reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(call10_reply["id"], 10);
     assert_eq!(call10_reply["result"]["pid"], 10);
 
@@ -621,14 +607,7 @@ async fn reverse_roots_list_and_queued_cancel_across_reload() {
     // Confirm queued+cancelled id 12 never reached W2.
     assert_eq!(w2_calls.load(Ordering::SeqCst), 0);
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -646,24 +625,10 @@ async fn busy_defer_blocks_until_idle_then_auto_swaps() {
             scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -678,28 +643,28 @@ async fn busy_defer_blocks_until_idle_then_auto_swaps() {
 
     // W1 is still serving while job is active.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         110
     );
 
     // Job ends; next completing request or 2s tick triggers automatic swap to W2.
     jobs.store(0, Ordering::SeqCst);
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         110
     );
 
@@ -708,13 +673,13 @@ async fn busy_defer_blocks_until_idle_then_auto_swaps() {
     for seq in 3..20 {
         tokio::time::sleep(Duration::from_millis(25)).await;
         write_framed(
-            &mut host_write,
+            &mut host.writer,
             WireFormat::Ndjson,
             json!({"jsonrpc": "2.0", "id": seq, "method": "ping", "params": {}}).to_string(),
         )
         .await
         .unwrap();
-        let reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+        let reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
         if reply["result"]["pid"] == 220 {
             swapped_to_w2 = true;
             break;
@@ -725,14 +690,7 @@ async fn busy_defer_blocks_until_idle_then_auto_swaps() {
         "deferred reload must auto-swap once active_jobs drops to 0"
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -750,34 +708,20 @@ async fn blue_green_rollback_keeps_w1_alive_on_broken_w2() {
             scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "fail_init"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -791,25 +735,18 @@ async fn blue_green_rollback_keeps_w1_alive_on_broken_w2() {
 
     // W1 must still respond normally after rollback.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         310
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -844,81 +781,67 @@ async fn crash_self_heals_once_and_trips_after_three_crashes() {
             ),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     // Crash 1 -> Host receives -32603 error, supervisor respawns worker 402.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "a"}})
             .to_string(),
     )
     .await
     .unwrap();
-    let err1 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let err1 = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(err1["id"], 77);
     assert_eq!(err1["error"]["code"], -32603);
 
     // Ping succeeds on recovered worker 402!
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 78, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         402
     );
 
     // Crash 2 -> respawns worker 403.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 79, "method": "tools/call", "params": {"name": "a"}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     // Crash 3 -> trips circuit breaker and aborts supervisor with Err.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 80, "method": "tools/call", "params": {"name": "a"}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
-    let res = timeout(Duration::from_secs(3), proxy)
+    let res = timeout(Duration::from_secs(3), host.task)
         .await
         .unwrap()
         .unwrap();
@@ -961,34 +884,20 @@ async fn checkpoints_reset_reflects_drain_status() {
             scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -1004,7 +913,7 @@ async fn checkpoints_reset_reflects_drain_status() {
     );
 
     let (tx2, rx2) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -1019,14 +928,7 @@ async fn checkpoints_reset_reflects_drain_status() {
         "checkpoints_reset should be false when has_checkpoints=false"
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1057,34 +959,20 @@ async fn active_worker_exit_during_failed_swap_recovers_to_fresh_worker() {
             scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -1096,23 +984,16 @@ async fn active_worker_exit_during_failed_swap_recovers_to_fresh_worker() {
     assert_eq!(out.status, "failed");
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
-    let ping_res = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let ping_res = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(ping_res["result"]["pid"], 603);
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1125,56 +1006,35 @@ async fn split_content_length_frame_survives_interleaved_control_commands() {
         Some("s1".into()),
         scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
     ))]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     let init_body =
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string();
     let header = format!("Content-Length: {}\r\n\r\n", init_body.len());
-    host_write.write_all(header.as_bytes()).await.unwrap();
-    host_write.flush().await.unwrap();
+    host.writer.write_all(header.as_bytes()).await.unwrap();
+    host.writer.flush().await.unwrap();
 
     // Force select! to take ControlCommand::Status while Content-Length body is still pending.
     let (stx, srx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Status(StatusRequest { reply: stx }))
         .await
         .unwrap();
     let status = timeout(Duration::from_secs(3), srx).await.unwrap().unwrap();
     assert_eq!(status.worker_pid, 701);
 
-    host_write.write_all(init_body.as_bytes()).await.unwrap();
-    host_write.flush().await.unwrap();
+    host.writer.write_all(init_body.as_bytes()).await.unwrap();
+    host.writer.flush().await.unwrap();
 
-    let init_reply = read_host_msg(&mut host_reader, WireFormat::ContentLength).await;
+    let init_reply = read_host_msg(&mut host.reader, WireFormat::ContentLength).await;
     assert_eq!(init_reply["id"], 1);
     assert_eq!(
         init_reply["result"]["capabilities"]["tools"]["listChanged"],
         true
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1302,34 +1162,20 @@ async fn cancelled_non_reporting_request_unblocks_hot_reload() {
             scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 50, "method": "tools/call", "params": {"name": "batch_search", "arguments": {}}})
             .to_string(),
@@ -1342,7 +1188,7 @@ async fn cancelled_non_reporting_request_unblocks_hot_reload() {
 
     // Cancel id=50: worker sends NO reply for id=50.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 50}})
             .to_string(),
@@ -1357,7 +1203,7 @@ async fn cancelled_non_reporting_request_unblocks_hot_reload() {
 
     // Synchronize via Status barrier and verify supervisor cleared in_flight_client_reqs.
     let (stx, srx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Status(StatusRequest { reply: stx }))
         .await
         .unwrap();
@@ -1370,7 +1216,7 @@ async fn cancelled_non_reporting_request_unblocks_hot_reload() {
 
     // While worker's in_flight_requests is still 1, drainStatus must defer cleanly (not hang 10s).
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: false,
@@ -1386,7 +1232,7 @@ async fn cancelled_non_reporting_request_unblocks_hot_reload() {
     release_worker.notify_one();
     tokio::task::yield_now().await;
     let (tx2, rx2) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: false,
@@ -1399,14 +1245,7 @@ async fn cancelled_non_reporting_request_unblocks_hot_reload() {
     assert_eq!(reloaded.status, "reloaded");
     assert_eq!(reloaded.new_worker_pid, Some(802));
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1417,27 +1256,13 @@ async fn leading_blank_line_before_content_length_preserves_framing() {
         Some("s1".into()),
         scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
     ))]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     // Leading blank line must NOT lock host_format to Ndjson.
-    host_write.write_all(b"\r\n").await.unwrap();
-    host_write.flush().await.unwrap();
+    host.writer.write_all(b"\r\n").await.unwrap();
+    host.writer.flush().await.unwrap();
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::ContentLength,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
@@ -1448,7 +1273,7 @@ async fn leading_blank_line_before_content_length_preserves_framing() {
     let mut buf = Vec::new();
     let frame = timeout(
         Duration::from_secs(3),
-        read_frame(&mut host_reader, &mut buf, MAX_MCP_FRAME_BYTES),
+        read_frame(&mut host.reader, &mut buf, MAX_MCP_FRAME_BYTES),
     )
     .await
     .unwrap()
@@ -1464,14 +1289,7 @@ async fn leading_blank_line_before_content_length_preserves_framing() {
         true
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1554,35 +1372,21 @@ async fn concurrent_reload_during_swap_verifies_expected_sha256_and_chains() {
             scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     // First reload starts swapping W1 -> W2 (sha_v2), pausing inside W2 initialize.
     let (tx1, rx1) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: Some("sha_v2".into()),
             force: false,
@@ -1596,7 +1400,7 @@ async fn concurrent_reload_during_swap_verifies_expected_sha256_and_chains() {
 
     // While Swapping to sha_v2 is in flight, a second reload arrives demanding sha_v3.
     let (tx2, rx2) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: Some("sha_v3".into()),
             force: false,
@@ -1605,7 +1409,7 @@ async fn concurrent_reload_during_swap_verifies_expected_sha256_and_chains() {
         .await
         .unwrap();
     let (stx, srx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Status(StatusRequest { reply: stx }))
         .await
         .unwrap();
@@ -1626,14 +1430,7 @@ async fn concurrent_reload_during_swap_verifies_expected_sha256_and_chains() {
         "concurrent reload demanding sha_v3 must chain past sha_v2 to W3"
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1745,49 +1542,35 @@ async fn stale_reverse_rpc_reply_is_dropped_after_swap() {
         Ok((821, Some("s1".into()), w1_script)),
         Ok((822, Some("s2".into()), w2_script)),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "a", "arguments": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let rev = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let rev = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     let remapped_id = rev["id"].as_str().unwrap().to_string();
     assert!(remapped_id.starts_with("__agyrs_w1_"));
-    let call_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let call_reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(call_reply["id"], 10);
 
     // Swap W1 -> W2 BEFORE host answers W1's reverse request.
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -1800,20 +1583,20 @@ async fn stale_reverse_rpc_reply_is_dropped_after_swap() {
 
     // Host sends late response for W1's reverse request, followed by ping.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": remapped_id, "result": {"roots": []}}).to_string(),
     )
     .await
     .unwrap();
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
-    let ping_res = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let ping_res = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(ping_res["result"]["pid"], 822);
 
     let seen = w2_received.lock().clone();
@@ -1823,14 +1606,7 @@ async fn stale_reverse_rpc_reply_is_dropped_after_swap() {
         "stale W1 reverse-RPC reply must be dropped before reaching W2: {seen:?}"
     );
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
@@ -1916,42 +1692,28 @@ async fn supervisor_recovers_from_active_worker_broken_pipe_without_exiting() {
             scripted_worker(vec![json!({"name": "a"})], Arc::clone(&jobs), "normal"),
         )),
     ]));
-    let w1 = spawner.spawn_worker().await.unwrap();
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     // Trigger W1 to drop its stdin pipe after serving id=2.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         901
     );
     timeout(Duration::from_secs(3), w1_stdin_closed.notified())
@@ -1960,13 +1722,13 @@ async fn supervisor_recovers_from_active_worker_broken_pipe_without_exiting() {
 
     // Send id=3 while W1's stdin is broken -> supervisor recovers W2 and serves id=3 on W2.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
-    let ping3 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let ping3 = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(ping3["id"], 3);
     assert_eq!(ping3["result"]["pid"], 902);
     w1_release_stdout.notify_one();
@@ -1976,7 +1738,7 @@ async fn supervisor_recovers_from_active_worker_broken_pipe_without_exiting() {
         .await
         .unwrap();
     let (tx, rx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Reload(ReloadRequest {
             expected_sha256: None,
             force: true,
@@ -1991,24 +1753,17 @@ async fn supervisor_recovers_from_active_worker_broken_pipe_without_exiting() {
 
     // Supervisor stays alive on W3 and serves subsequent requests cleanly.
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 4, "method": "ping", "params": {}}).to_string(),
     )
     .await
     .unwrap();
-    let ping4 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let ping4 = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(ping4["id"], 4);
     assert_eq!(ping4["result"]["pid"], 903);
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[test]
@@ -2129,35 +1884,20 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
             sha256: "sha_v1".into(),
         })),
     });
-    let w1 = spawner.spawn_worker().await.expect("w1");
-    let (host_side, sup_side) = tokio::io::duplex(64 * 1024);
-    let (host_read, mut host_write) = tokio::io::split(host_side);
-    let (sup_read, sup_write) = tokio::io::split(sup_side);
-    let mut host_reader = BufReader::new(host_read);
-    let (cmd_tx, cmd_rx) = mpsc::channel(8);
-
-    let spawner_dyn: Arc<dyn WorkerSpawner> = spawner.clone();
-    let proxy = tokio::spawn(run_proxy(
-        BufReader::new(sup_read),
-        sup_write,
-        spawner_dyn,
-        w1,
-        None,
-        cmd_rx,
-    ));
+    let mut host = ProxyHost::start(spawner.clone()).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}})
             .to_string(),
     )
     .await
     .unwrap();
-    let _ = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
     )
@@ -2165,17 +1905,17 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
     .unwrap();
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).to_string(),
     )
     .await
     .unwrap();
-    let list_reply = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let list_reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(list_reply["result"]["tools"].as_array().unwrap().len(), 1);
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "tool_a"}})
             .to_string(),
@@ -2183,7 +1923,7 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
     .await
     .unwrap();
     assert_eq!(
-        read_host_msg(&mut host_reader, WireFormat::Ndjson).await["result"]["pid"],
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
         510
     );
 
@@ -2193,36 +1933,36 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
     tokio::time::sleep(super::traffic::DRIFT_STAT_INTERVAL + Duration::from_millis(30)).await;
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "tool_a"}})
             .to_string(),
     )
     .await
     .unwrap();
-    let call4 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let call4 = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(call4["id"], 4);
     assert_eq!(call4["result"]["pid"], 510);
 
     // Completing id=4 returns the supervisor to idle, triggering passive drift check and
     // automatic blue-green handover to W2 (which advertises tool_b).
-    let notif = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let notif = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(notif["method"], "notifications/tools/list_changed");
 
     write_framed(
-        &mut host_write,
+        &mut host.writer,
         WireFormat::Ndjson,
         json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "tool_b"}})
             .to_string(),
     )
     .await
     .unwrap();
-    let call5 = read_host_msg(&mut host_reader, WireFormat::Ndjson).await;
+    let call5 = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(call5["id"], 5);
     assert_eq!(call5["result"]["pid"], 520);
 
     let (stx, srx) = oneshot::channel();
-    cmd_tx
+    host.commands
         .send(ControlCommand::Status(StatusRequest { reply: stx }))
         .await
         .unwrap();
@@ -2231,14 +1971,7 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
     assert_eq!(st.worker_pid, 520);
     assert_eq!(st.worker_sha256.as_deref(), Some("sha_v2"));
 
-    let _ = host_write.shutdown().await;
-    drop(host_write);
-    drop(host_reader);
-    timeout(Duration::from_secs(3), proxy)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    host.close().await;
 }
 
 #[tokio::test]
