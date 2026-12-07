@@ -74,7 +74,13 @@ fn removed_tool_arguments_are_absent_and_rejected() {
         assert!(parse_job_list_args(json!({key:null})).is_err(), "{key}");
     }
     assert!(
-        parse_exec_batch_args(json!({"commands":[{"command":"echo hi", "options":{}}]})).is_err()
+        parse_exec_batch_args(json!({"commands":[{"command":"echo hi", "options":{}}]})).is_ok()
+    );
+    assert!(
+        parse_exec_batch_args(
+            json!({"commands":[{"command":"echo hi", "options":{"stdout_encoding":"auto"}}]})
+        )
+        .is_err()
     );
     for key in ["stdout_encoding", "stderr_encoding"] {
         assert!(parse_exec_args(json!({"command":"echo hi","options":{key:"auto"}})).is_err());
