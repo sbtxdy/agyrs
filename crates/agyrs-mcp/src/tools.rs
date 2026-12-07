@@ -1,5 +1,3 @@
-//! Public MCP tool schema definitions, single-source tool registry, and unified dispatch wiring.
-
 use crate::edit_services::EditServices;
 use crate::protocol::{RegisteredTool, ToolCallOverrides, extract_abs_targets_for_tool};
 use agyrs_analyze::{run_dep_graph, run_diff_impact};

@@ -1,5 +1,3 @@
-//! Core data structures and SSOT constants for `agyrs-edits`.
-
 use std::fs::Permissions;
 use std::path::PathBuf;
 use std::str::FromStr;

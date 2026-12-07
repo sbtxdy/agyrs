@@ -1,7 +1,3 @@
-//! Class-level regression tests for encoding, glob filtering/pruning, case-insensitive
-//! extensions, content probe skip preservation, symlink mtime sorting, and real Tree-sitter AST
-//! multiline noise filtering + syntactic-regex `enclosing_role: "def"` classification.
-
 use super::TempWorkspace;
 use crate::parse::types::{GlobKind, QueryBudget, sort_by_mtime_desc};
 use crate::scan::glob_filter::parse_glob_filter;

@@ -5,7 +5,7 @@
 ## 1. 代码引擎（Code Engine）
 
 - **进程与缓存**：一次性 CLI 不暗起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 短连）；热切换仅在显式 `--hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作薄 stdio 代理且不持 `<plugin_dir>` 目录监听句柄；索引与 AST 仅驻留内存，绝不写仓库缓存。
-- **`batch_search`**: `-w`（`word_boundary`）对文本/正则均保持 ASCII 词集 `[A-Za-z0-9_$]`；`type: "git"` 严格只读；未命中内存索引激活条件时透明降级并保持输出契约一致。
+- **`batch_search`**：Git 查询严格只读。
 - **`quick_outline`**: 纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `dep_graph`）；不做整文件倾倒；不把 `method` 并入 `fn|func|function|def` 同义词。
 - **`apply_edits`**: 会话撤回检查点仅存于用户私有临时区，绝不写工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换；提交成功且 `rollback_on_verify_fail == false` 时，即使 `verify` 失败仍须返回 `is_error == false` 与 `[effects: applied — ...]`。
 - **CLI-only `diff-impact` / `dep-graph` / `verify`**（`diff-impact` 与 `dep-graph` 经 `--ipc` 复用常驻分析缓存）：调用方必须与差异右端来自同一版本（提交、暂存区或工作区），读取受限时标出结果不完整；不做 LSP/编译器级调用图；不隐藏焦点与深度内的真实双向循环；校验失败时 `stderr` 附于 `stdout` 后，不按时间戳交错合并。
@@ -18,10 +18,10 @@
 ## 3. 插件同步与热重启边界（`plugin` / `scripts`）
 
 - **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换，绝不暴力强杀在服宿主；`--hot-reload` 在存在未完成前台调用或运行中后台/淘汰后代作业时延迟切换；不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`。
-- **`#7c` 热重启检查点重置**：`checkpoints_reset == true` 允许热切换并显式告警，绝不跨 worker 重启持久化检查点日志。
+- **热重启检查点**：检查点只属于当前 worker，不跨重启保存。
 - **`#10c` 故意不兜底的窄竞态与 OS 边界**：
   - 游离孙进程继承 stdout/stderr 管道导致阻塞 `ReadFile` 线程在有限退出排空硬上限后仍存活。
   - 多工作区并发下全局检查点预算底线的跨工作区标签淘汰。
   - 冷启动 `job_start` 与内嵌 `ExecutionService::close` 的并发关闭竞态。
   - Windows 上并发 `job_kill(discard: true)` 与 `log_read` 触发的 `STATUS_DELETE_PENDING`。
-  - Windows Restart Manager / `port-listeners` 在不可强杀内核/驱动文件锁上的阻塞。
+  - Windows Restart Manager 查询文件锁（`file-locks`）时可能阻塞在内核或驱动持有的锁上。

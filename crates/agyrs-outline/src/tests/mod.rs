@@ -1,5 +1,3 @@
-//! Shared test fixtures and unit test module declarations for `agyrs-outline`.
-
 mod ast_analysis;
 mod audit_regressions;
 mod dir_and_kinds;

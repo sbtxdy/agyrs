@@ -1,6 +1,6 @@
 # agyrs Tool Routing Rules (Windows Code-Only Profile)
 
-Use the single `agyrs` MCP service (`mcpServers.agyrs`, prefix `agyrs_agyrs`) with 5 code tools (eager: `batch_search`, `apply_edits`; lazy: `read_slices`, `checkpoint`, `quick_outline`), built-in `read_file`/`edit_file`/`write_file` for direct small-file ops, and the host shell for builds, tests, and git writes.
+Check the current `tools/list` on `mcpServers.agyrs` (prefix `agyrs_agyrs`). Use built-in tools for direct small-file operations and the host shell for builds, tests and authorized Git writes.
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
@@ -15,7 +15,7 @@ Use the single `agyrs` MCP service (`mcpServers.agyrs`, prefix `agyrs_agyrs`) wi
 ## Core Guardrails
 
 1. **Snapshot & cwd**: Read `SessionStart` snapshot before `ls`/`git status`. Pass Windows absolute `cwd` (omittable when all targets are absolute). Never claim exhaustive coverage on `[incomplete scan: ...]`.
-2. **`apply_edits` safety**: Never call in read-only Plan Mode; writes stay inside `cwd` and authorized roots (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root siblings, `AGYRS_ALLOW_OUTSIDE_CWD=1`). Check `[effects: ...]` before retrying (never re-apply `[effects: applied]`; on CAS conflict, `read_file` first). On nested-arg serialization corruption, fall back to parallel `edit_file`/`write_file`.
+2. **`apply_edits` safety**: Never call in read-only Plan Mode; writes stay inside `cwd` and authorized roots (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root siblings, `AGYRS_ALLOW_OUTSIDE_CWD=1`). Check `[effects: ...]` before retrying (never re-apply `[effects: applied]`; on CAS conflict, `read_file` first). If arguments were corrupted, establish the disk state before retrying. When no writes occurred, fix the arguments and retry the atomic batch.
 3. **Host shell discipline**: Run all builds, tests, and git writes in the host shell; never pipe builds/tests through `| head`/`| tail`.
 4. **Failure handoff**: Fix `file:line` errors via `read_file` + `apply_edits` (never `sed`/`perl`/`python`). On `EBUSY`/`EPERM`/`EACCES`, check holding processes before retrying.
 5. **Playbooks**: Load on-demand skills (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`) for detailed workflows.

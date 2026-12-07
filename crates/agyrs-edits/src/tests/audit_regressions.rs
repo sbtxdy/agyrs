@@ -1,7 +1,3 @@
-//! Class-level regression tests for drive-relative paths, sibling external display paths,
-//! LIFO directory rollback, regex path/UNC preservation, anchored/space-step/EOF-after edits,
-//! strict validation, exported schema key constants, and real Tree-sitter `syntax_check`.
-
 use super::{TestDir, default_cfg};
 use crate::commit::cas::verify_plans_unchanged_on_disk;
 use crate::commit::transaction::commit_planned_writes_with_hook;

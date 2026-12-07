@@ -1,7 +1,3 @@
-//! Regression tests for signature decl_line anchoring, nested containers,
-//! decorator/annotation/template decl_line, Go const/generic receiver,
-//! JS/TS destructured/aliased/CJS exports, slash-filter path literals, and Rust `::std::` filtering.
-
 use super::{TempWorkspace, block_on, extract};
 use crate::{OutlineRuntimeConfig, TreeSitterAstAnalyzer, run_quick_outline};
 use agyrs_core::AstAnalyzer;

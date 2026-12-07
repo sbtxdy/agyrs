@@ -5,29 +5,13 @@ description: Standalone agyrs CLI playbook (snapshot, search, outline, read, app
 
 # `agyrs` CLI Playbook (No-MCP / Shell Fallback)
 
-Use directly for CLI-only analysis/diagnostics (`diff-impact`, `dep-graph`, `affected-tests`, `verify`, `snapshot`, `doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) or when **`agyrs` MCP tools are unavailable** (subagents, sandboxes, CI, shell pipes). When MCP tools are loaded, `diff-impact` and `dep-graph` still reuse the resident `--ipc` workspace caches automatically; prefer MCP directly for the 12 loaded tools for lower Windows latency.
-
-## Command Selection
-
-| Goal | Command | Key Notes |
-| :--- | :--- | :--- |
-| Orient in repo (<50 ms) | `agyrs snapshot [DIR] [--stable-prefix]` | Static-first manifests + 2-level tree, then Git (`3600 B` cap; `--stable-prefix` omits Git) |
-| Map symbols / dirs / APIs | `agyrs outline [FLAGS] <PATHS...>` | 18 Tree-sitter + 14 lightweight formats; dirs auto-use compact `--view names` (<=200 files); `-k/--kinds`, `--signatures`, `-f`, exact `-s/--symbol Parent::member` |
-| Read slices / symbols + `rev` | `agyrs read <LOCATORS...>` | Ranges (`file:10-40`), hit windows (`file:42` / `file:42~8`), or symbol bodies (`file::Sym`, `file::Sym~5`, `file::::TopSym`, `-C N`) with `rev` hashes |
-| Search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 queries via `--json-stdin` |
-| Atomic edits (1–100 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | CAS + rollback, flat single-hunk shorthand or `hunks[]`, whole-line `end_target`/`insert`, `--syntax-check strict\|warn`, `--strict-rev`, `--verify-timeout-ms`, `--rollback-on-verify-fail`, `[api-impact]` |
-| Session checkpoint / undo | `agyrs checkpoint <mark\|list\|diff\|rollback>` | Resident IPC session edits (`rollback last`, `diff TARGET [--path FILE]...`, selective `rollback TARGET --path FILE --dry-run`) |
-| AST diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | `+`/`-`/`[SIG CHANGED]` + cross-file callers (`--base ref\|a..b\|a...b\|main...WORKTREE`, `--with-tests`) |
-| Suggest affected tests | `agyrs affected-tests [FLAGS] [PATHS...]` | Narrow Cargo/JS/Py/Go test commands for diff or paths (`--base`, `--cwd`, `--max-bytes`, `--timeout`) |
-| Static module dep graph | `agyrs dep-graph [FLAGS] <PATHS...>` | Zero-LSP deps/rdeps & focus cycles (TS/JS workspaces + tsconfig refs/extends, Rust/Py/Go/C/C++/Vue/Svelte; `-d deps` forward-only) |
-| Compact build/test check | `agyrs verify [FLAGS] [--] <COMMAND...>` | Captures up to 8 MiB, folds green noise, extracts failures (`CI=1 NO_COLOR=1`) |
-| Inspect MCP JSON schemas | `agyrs schema [TOOL] [--pretty]` | Sync single-source schema dump (accepts MCP name or CLI alias) |
+Use the CLI for standalone work and for analysis or diagnostics that the current MCP session does not expose. Run `agyrs help` to choose a command, `agyrs help COMMAND` for its arguments, and `agyrs schema TOOL --pretty` for the MCP input contract.
 
 ## Core Usage Patterns
 
 ```bash
 # Orient, outline & slice
-agyrs snapshot . --max-bytes 3600
+agyrs snapshot .
 agyrs outline crates/agyrs-outline/src --kinds struct,enum,fn
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
 agyrs read src/a.ts::Service::handle src/lib.rs:42~8 src/huge.rs:1500-3000
@@ -73,5 +57,5 @@ agyrs schema batch_search --pretty
 
 - Never pass multiline source through shell flags: feed `apply` via `--json-file` or single-quoted `<<'EOF'` heredoc.
 - Always put `--` before patterns or git flags starting with `-` (e.g. `agyrs search -t git -- diff --stat`).
-- Keep `--max-bytes` bounded in agent turns: Default `9800 B` protects context windows; raise only when piping/redirecting.
+- Keep output bounded in agent turns. Raise `--max-bytes` only when redirecting the result.
 - Never use `sed`/`perl`/`python` regex one-liners to patch source files when `agyrs apply` is available.

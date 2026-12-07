@@ -1,5 +1,3 @@
-//! Shared test fixtures and feature-grouped unit test modules for `agyrs-search`.
-
 mod ast_enclosing;
 mod ast_modes_and_caps;
 mod audit_regressions;

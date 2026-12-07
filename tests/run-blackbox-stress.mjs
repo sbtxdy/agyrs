@@ -3,18 +3,7 @@
  * Self-contained black-box regression & performance stress suite for `agyrs`.
  *
  * Zero external repo or npm dependencies — exercises the compiled release binary
- * (`target/release/agyrs.exe`) end-to-end across:
- *   S1: MCP stdio framing (NDJSON + Content-Length + malformed recovery + 40-way concurrency)
- *   S2: `batch_search` 20-query parallel mix + AST def/ref & comment/string noise filtering
- *   S3: `quick_outline` multi-language + 6k-line file + `signatures` + symbol source reads
- *   S4: `apply_edits` 50-file 250-hunk atomic CAS + UTF-16LE/CRLF + `syntaxCheck: strict` + `verify` + `rollbackOnVerifyFail`
- *   S5: `agyrs diff-impact` AST `[SIG CHANGED]` + cross-file caller blast radius (noise-free)
- *   S6: `agyrs dep-graph` static deps/rdeps + cycle detection + non-code/lockfile exclusion
- *   S7: `session-start` hook latency, UTF-8 byte ceiling, and fail-open safety
- *   S8: Dual-shell CLI subcommand & exit-code contracts
- *   S9: End-to-end regressions & features (B1-B11, U1-U6, F1-F5)
- *   S10: Deep audit regressions (#1-#19, NF1-NF3)
- *   S11: Plugin sync script dry-run, spaced-path templates, stale cleanup & locked hot-swap
+ * (`target/release/agyrs.exe`) through its public interfaces.
  *
  * Usage:
  *   node tests/run-blackbox-stress.mjs [--json] [--bin <PATH>]
@@ -423,7 +412,6 @@ async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
     assert.equal(u16After[1], 0xfe);
     assert.equal(u16After.subarray(2).toString("utf16le"), "alpha = 1\r\nbeta = 99\r\n");
 
-    // syntaxCheck: strict blocks invalid syntax without modifying disk
     writeFile(dir, "checked.ts", "export function ok(x: number): number {\n  return x + 1;\n}\n");
     const strictFail = await client.callTool("apply_edits", {
       cwd: dir,
@@ -434,7 +422,6 @@ async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
     assert.ok(strictFail.text.includes("Syntax check failed"), strictFail.text);
     assert.ok(fs.readFileSync(path.join(dir, "checked.ts"), "utf8").includes("return x + 1;"));
 
-    // Inline verify failure WITHOUT rollback keeps commit & returns isError === false
     const noRollback = await client.callTool("apply_edits", {
       cwd: dir,
       edits: [{ path: "checked.ts", hunks: [{ target: "return x + 1;", replacement: "return x + 2;" }] }],
@@ -444,7 +431,6 @@ async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
     assert.ok(noRollback.text.includes("Verify [FAIL"), noRollback.text);
     assert.ok(fs.readFileSync(path.join(dir, "checked.ts"), "utf8").includes("return x + 2;"));
 
-    // Inline verify failure WITH rollbackOnVerifyFail restores disk & returns isError === true
     const withRollback = await client.callTool("apply_edits", {
       cwd: dir,
       edits: [{ path: "checked.ts", hunks: [{ target: "return x + 2;", replacement: "return x + 999;" }] }],

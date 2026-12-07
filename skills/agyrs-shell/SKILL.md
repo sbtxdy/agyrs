@@ -25,27 +25,27 @@ Native Windows shell server for Git, builds, tests, scripts and native programs 
 ## Output & Filtering
 
 - Inspect `exit_code`, `error_code`, `hint`, `read_hint`, and on truncated failures `stderr_tail` / `stdout_tail`.
-- Compact text-only screen fitting activates with `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216` (plugin default; valid range `1024..=9800`; set `AGYRS_SHELL_COMPACT_DEFAULT=0` for full fields).
-- Pass decoding/filtering flags under `options`: `encoding` (`auto`/`utf-16le`/`gb18030`), `merge_stderr`, `strip_ansi`, `max_output_bytes`, `tail_bytes`, `tail_lines`, `filter_regex`, `context_lines`, `case_sensitive` (default `true`; pass `false` for case-insensitive), and `verify_compact` (top-level `verify_compact: true` on `job_wait`). Tool-level errors (`JOB_NOT_FOUND`, `LOG_NOT_FOUND`, `CWD_REQUIRED`) set `isError: true`, while child command non-zero `exit_code` returns `isError: false`.
+- Inspect the tool schema for its decoding, filtering and preview options. A nonzero child `exit_code` is a command outcome. An MCP `isError` can indicate an invalid request or missing job/log handle.
 
 | Goal | Exact `options` shape | Notes |
 | :--- | :--- | :--- |
 | Compact noisy builds/tests (`exec` / `exec_batch` / `log_read`) | `{"options":{"verify_compact":true}}` | Compacts output + first-error context while keeping `log_id` (propagates across handoff); mutually exclusive with `filter_regex`/`tail_*`. |
 | Search newest matching lines (`log_read`) | `{"options":{"tail_lines":200,"filter_regex":"ERR","max_matches":50}}` | `max_matches` is `log_read`-only. Omit byte cursor for latest matches; pass cursor (including `0`) to search forward. |
-| Page retained compact log | `log_read` `{"log_id":"...","stream":"stdout","offset_bytes":0,"options":{"tail_bytes":4096}}` | Active in compact mode (`1024..=9800`, unified plugin default `9216`). Follow `read_hint` (`offset_bytes` / `tail_bytes`); use `stderr_offset_bytes` for separate stderr. |
+| Page retained compact log | `log_read` with the returned `log_id` | Follow `read_hint`. Separate stderr has its own byte offset. |
 
 ## Batches & Background Jobs
 
 | Need | Tool & key parameters |
 | :--- | :--- |
-| Combine 2–16 independent commands (up to 8 concurrent) or sequential gates | `exec_batch` (1–16 `commands[]`) with `omit_passing_output: true` (keeps `log_id`) and `fail_fast`. Sequential gates: `concurrency: 1`, `fail_fast: true`, `omit_passing_output: true`. Inspect `failure_summary`, `success_log_summary`, `not_started_summary`, `handoff_summary` by 0-based `index`. |
-| Chain dependent steps or control handoff | Chain with `&&` / multi-line script in one `exec`; set `foreground_wait_ms` (`0`–`120000`). On handoff, continue with `job_wait` `{"job_id":"..."}` instead of rerunning. |
-| Explicit background service (up to 16 concurrent) | `job_start` with `ready.text`, Windows `ready.port`, and early-abort guards (`ready.abort_on_text` / `ready.abort_on_error: true`). |
-| Observe or stop running jobs | `job_wait` (`wait_for_output`, `ready`, pure abort wait, or `verify_compact: true`); `job_list` (`active_total`); `job_kill` (`job_id`/`job_ids`, `graceful_ms`, `discard`). |
+| Batch independent checks | Use `exec_batch`. For sequential gates set `concurrency: 1` and `fail_fast: true`. Inspect each item's result and continue handed-off jobs by ID. |
+| Continue a handed-off command | Pass its original `job_id` to `job_wait`. The default process timeout clears on handoff. An explicit `timeout_ms` keeps running. |
+| Wait for a service | Use `job_start` with `ready.text` or Windows `ready.port`. Set `ready.abort_on_text` or `ready.abort_on_error` for early failure. |
+| Retry a text-readiness wait | Use the same `job_id` and `ready` query. Keep the last known safe starting byte offsets, including zero. A timeout's diagnostic tail or ordinary log-page end can lie inside a split marker. |
+| Inspect or stop a job | Check the session's `tools/list` first. Use `job_list` for the available summary, `job_wait` to wait, or `job_kill` to stop an authorized job. |
 
 ## Diagnostics & One-Shot CLI
 
-Default unified plugin registers the 7 stateful shell MCP tools (`exec` eager; `exec_batch`, `log_read`, `job_*` lazy), keeping 4 stateless diagnostics on CLI (zero MCP schema overhead):
+Run Windows diagnostics from the CLI.
 
 ```bash
 agyrs doctor --json                                 # optional: --cwd <DIR> --which <CMD> --which-shell bash|pwsh
@@ -54,7 +54,7 @@ agyrs port-listeners <PORT> --check-excluded --json # Windows TCP listeners + ex
 agyrs file-locks "<ABS_PATH>" --json                # up to 16 processes holding file handles
 ```
 
-- **MCP subsetting & log paging**: Start with `--tools`, `--eager-tools`, `--read-only`, or `--workspace <DIR>`. Compact screen previews cap to `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` (`9216 B` in the plugin, `16 KiB` standalone); use `log_read` (supporting `options.encoding` `auto|utf-16le|gb18030` on retained bytes) and `job_wait` (`offset_bytes` / `stderr_offset_bytes`, with auto diagnostic tail on `ready` timeouts) for paging.
+- **Filtered sessions**: Use the current `tools/list` to check which actions are available. With only `job_list`, report the job summary. If more detail is needed, request an authorized inspection session exposing `job_wait` or `log_read`.
 - **Direct CLI**: `agyrs schema [TOOL] [--pretty]`, `agyrs audit [clean]`, or `agyrs exec` (mutually exclusive: named flags, single JSON arg, or `--stdin-json` / `-`; optional `--pretty`, `--log-dir DIR`).
 
 ## Anti-Patterns

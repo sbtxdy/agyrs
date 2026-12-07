@@ -1,6 +1,3 @@
-//! Targeted regression tests for anchored ranges (B1), ignore_indentation/reindent (B2),
-//! regex replacement expansion (B3), nullable JSON fields (U2), and regex miss hints (U3).
-
 use super::{TestDir, default_cfg};
 use crate::run_apply_edits;
 use serde_json::json;

@@ -5,8 +5,6 @@ description: Read-only codebase recon via agyrs (snapshot, batch_search, quick_o
 
 # Codebase Recon & Blast-Radius Mapping (`agyrs`)
 
-Read-only workflow before planning or editing unfamiliar code. Works with **`agyrs` MCP** (preferred when loaded) or **`agyrs` CLI**.
-
 ## 4-Step Recon Protocol
 
 ### 1. Orient Once
@@ -16,7 +14,6 @@ Read-only workflow before planning or editing unfamiliar code. Works with **`agy
 ### 2. Broad-to-Narrow Discovery
 - Pack 2–6 independent probes into **one** `batch_search` call (e.g. `kind: "directory"` + `max_depth: 2` for layout, `with_stats: true` for file line counts, and `output_mode: "summary"` / `"count"` for hit distribution before pulling `"content"`).
 - Combine `count` with `enclosing: true` for per-file top symbol hit counts; narrow noise with `glob` exclusions (`"*.ts,!*.test.ts,!tests/"`), `file_type`, `case_sensitive: false`, or `max_depth`. Pass `include_ignored: true` only when intentionally inspecting generated/build output.
-- Shared deep directory prefixes auto-fold under `[Base: "<prefix>"]`.
 
 ### 3. AST-Guided Navigation
 - **Files `<=800` lines**: Read in full in parallel via `read_file`.

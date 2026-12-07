@@ -5,8 +5,6 @@ description: Atomic multi-file edits and compact TDD verification via agyrs (app
 
 # Atomic Multi-File Refactor & Compact Verify Loop (`agyrs`)
 
-Workflow for coordinated multi-file changes, symbol refactors, and TDD red-green cycles via **`agyrs` MCP** (`apply_edits`) or **`agyrs` CLI** (`agyrs apply` + `agyrs verify`).
-
 ## 4-Step Execution Protocol
 
 ### 1. Lock Scope & Read Exact Context
@@ -21,9 +19,9 @@ Workflow for coordinated multi-file changes, symbol refactors, and TDD red-green
 - Confirm zero match failures, zero net-new Tree-sitter errors (`syntax_check` defaults to `"warn"` with delta filtering; `"strict"` blocks broken syntax), and clean rename targets.
 
 ### 3. Atomic CAS Commit (+ Fast Verify & Optional Rollback)
-- Before large multi-step refactors in an MCP/IPC session, optionally call `checkpoint({ action: "mark", label: "before-refactor" })` to inspect (`diff`, optional `paths`) or selectively undo (`rollback`) session edits without touching `git`. Checkpoint journal storage defaults to `128 MiB` (`AGYRS_CHECKPOINT_MAX_BYTES`: `16 MiB`–`1 GiB`).
+- Before a multi-step refactor, mark the current MCP/IPC session if you need to inspect or selectively roll back its edits. See `agyrs help checkpoint` for the journal budget.
 - Commit coupled files in **one** transaction (`best_effort: false` default; set `best_effort: true` only for `>=3` independent files).
-- With command execution enabled, attach inline `verify` for one deterministic `<15s` check. Use `verify_cwd` to set its working directory and `verify_timeout_ms` for its timeout (`1000..=150000` ms). Set the output limit with `max_verify_chars`, defaulting to `6000` compacted chars. Add `rollback_on_verify_fail: true` (`--rollback-on-verify-fail`) on speculative edits to auto-restore disk on verify failure. Page clipped verify output via the returned `log_id` with `log_read`; run slower checks via `exec`, `job_start`, or CLI `agyrs verify`.
+- With command execution enabled, attach one short, deterministic `verify`. Set `rollback_on_verify_fail: true` when a failed check should restore the files. Follow the returned `log_id` if output is clipped. Run longer checks separately.
 - With `-SkipShell`, `--profile code`, or a tool selection that disables command execution, omit `verify` and `verify_cwd` from `apply_edits`. After the edit commits, run the relevant check in the host shell.
 
 ### 4. Compact Red-Green Loop & Caller Self-Check
@@ -32,15 +30,15 @@ Workflow for coordinated multi-file changes, symbol refactors, and TDD red-green
 
 ## Failure Recovery & Red Flags
 
-Check the `[effects: ...]` header before retrying:
+Read the edit receipt before retrying.
 
-| Output Header | Disk State | Action |
-| :--- | :--- | :--- |
-| `[effects: none]` | Unmodified (abort or full rollback; `is_error = true`) | Fix hunk/conflict/test cause and re-send |
-| `[effects: applied — edits committed; do NOT re-apply, fix forward]` | Committed; inline `verify` failed (`is_error = false`, CLI exit `0`) | **Never replay patch**; fix forward from `Verify [FAIL]` |
-| `[effects: unknown — inspect disk state before retrying]` | Incomplete rollback or I/O error (`is_error = true`) | Stop; inspect disk and `git status` / `git diff` |
+| Receipt | Next action |
+| :--- | :--- |
+| `[effects: none]` on failure | Fix the cause and retry. |
+| `[effects: applied — edits committed; do NOT re-apply, fix forward]` | The files changed despite `Verify [FAIL]`. Inspect the failure, fix forward and rerun verification. |
+| `[effects: unknown — inspect disk state before retrying]` | Inspect the files and Git diff before deciding what to do. |
+| Partial `best_effort` batch | Use the applied and failed file lists. Correct and retry only the failed entries. |
 
 - **CAS conflict**: Re-read the changed file from disk before retrying (or inspect stale-rev failures when `strict_rev: true`).
-- **`best_effort` partial failure**: Retry only failed entries—never re-send already written files.
 - **No shell patching**: Never use `sed`/`perl`/`python` one-liners when `apply_edits` / `agyrs apply` is available.
 - **Windows encoding & quoting**: UTF-16 BOM and CRLF are preserved automatically; in CLI mode pass JSON via `--json-file` or single-quoted `<<'EOF'` heredoc.

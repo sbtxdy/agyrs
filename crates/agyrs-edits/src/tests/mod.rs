@@ -1,5 +1,3 @@
-//! Shared fixtures and module index for `agyrs-edits` unit tests.
-
 mod audit_regressions;
 mod diagnostics_and_regex;
 mod hardening;
