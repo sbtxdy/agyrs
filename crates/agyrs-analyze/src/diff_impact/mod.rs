@@ -2,6 +2,7 @@
 
 pub(crate) mod callers;
 mod callers_ctor;
+mod callers_git;
 pub(crate) mod diff_parse;
 pub(crate) mod format;
 pub(crate) mod git;
@@ -22,7 +23,7 @@ use agyrs_core::lang::is_lockfile_path;
 use agyrs_core::paths::{infer_common_existing_dir, is_full_abs_path, rel_posix_under};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use callers::{collect_caller_targets, scan_callers};
+use callers::{CallerSource, collect_caller_targets, scan_callers};
 use diff_parse::{FileDiffStatus, LineRange, ParsedFileDiff, parse_unified_diff};
 use format::{DiffImpactRenderInput, format_diff_impact_output, format_no_diff_output};
 use git::{
@@ -784,22 +785,43 @@ pub(crate) async fn run_diff_analysis(
         return ToolOutput::ok(budgeted);
     }
 
-    let engine_for_callers = workspace_engine;
-    let compute_result = spawn_rayon(move || {
-        let summaries: Vec<FileImpactSummary> = pairs
+    let symbol_root = repo_root.clone();
+    let symbol_analyzer = Arc::clone(&ast_analyzer);
+    let Some(summaries) = spawn_rayon(move || {
+        pairs
             .par_iter()
-            .map(|pair| analyze_file_symbols(pair, &repo_root, ast_analyzer.as_ref()))
-            .collect();
-
+            .map(|pair| analyze_file_symbols(pair, &symbol_root, symbol_analyzer.as_ref()))
+            .collect::<Vec<FileImpactSummary>>()
+    })
+    .await
+    else {
+        return ToolOutput::err("Internal error: diff_impact worker panicked.");
+    };
+    let collected = with_callers.then(|| collect_caller_targets(&summaries));
+    let caller_source = match (&collected, &new_source) {
+        (Some(collected), ContentSource::GitIndex | ContentSource::GitRef(_))
+            if !collected.targets.is_empty() =>
+        {
+            callers_git::load_revision_callers(
+                &repo_root,
+                &new_source,
+                &collected.targets,
+                ast_analyzer.as_ref(),
+                deadline,
+            )
+            .await
+        }
+        _ => CallerSource::Workspace(workspace_engine),
+    };
+    let compute_result = spawn_rayon(move || {
         let (caller_reports, caller_scan_truncated, skipped_caller_symbols, noise_skipped_symbols) =
-            if with_callers {
-                let collected = collect_caller_targets(&summaries);
+            if let Some(collected) = collected {
                 let (reports, truncated) = scan_callers(
                     &repo_root,
                     &collected.targets,
                     max_callers_per_symbol,
                     ast_analyzer.as_ref(),
-                    engine_for_callers,
+                    caller_source,
                     deadline,
                 );
                 (

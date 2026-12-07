@@ -56,6 +56,11 @@ fn add(checks: &mut BTreeMap<String, Reason>, cmd: Option<String>, why: Reason) 
     }
 }
 
+fn named_js_test(stem: &str) -> Option<&str> {
+    stem.strip_suffix(".test")
+        .or_else(|| stem.strip_suffix(".spec"))
+}
+
 fn test_base(path: &Path) -> Option<&str> {
     let stem = path.file_stem()?.to_str()?;
     match path.extension()?.to_str()? {
@@ -67,15 +72,14 @@ fn test_base(path: &Path) -> Option<&str> {
                     .any(|c| c.as_os_str() == "tests")
                     .then_some(stem)
             }),
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => stem
-            .strip_suffix(".test")
-            .or_else(|| stem.strip_suffix(".spec"))
-            .or_else(|| {
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            named_js_test(stem).or_else(|| {
                 path.parent()?
                     .components()
                     .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "__tests__")
                     .then_some(stem)
-            }),
+            })
+        }
         "py" => stem
             .strip_prefix("test_")
             .or_else(|| stem.strip_suffix("_test")),
@@ -309,6 +313,17 @@ pub(crate) fn suggest(
             Some("py") => (packages.pytest(rel), false),
             Some("go") => (packages.go(rel), true),
             _ => {
+                let explicitly_named = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(named_js_test)
+                    .is_some();
+                if !explicitly_named
+                    && !read_bounded_text(&root.join(path), 2 * 1024 * 1024)
+                        .is_some_and(|text| analyzer.has_js_test_entrypoint(path, &text))
+                {
+                    continue;
+                }
                 let Some((cmd, name)) = packages.js(rel) else {
                     continue;
                 };

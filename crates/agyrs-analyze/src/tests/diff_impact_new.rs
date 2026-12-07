@@ -5,6 +5,97 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn historical_and_staged_callers_follow_the_diff_endpoint() {
+    let dir = TempDirGuard::new("caller-endpoint");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write("api.rs", "pub fn widget_cost() -> u32 { 1 }\n");
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "base"]);
+    dir.write("api.rs", "pub fn widget_cost(x: u32) -> u32 { x }\n");
+    dir.write("旧 caller.rs", "fn historical() { widget_cost(1); }\n");
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "right endpoint"]);
+
+    run_git_sync(dir.path(), &["rm", "旧 caller.rs"]);
+    dir.write(
+        "api.rs",
+        "pub fn widget_cost(x: u32, y: u32) -> u32 { x + y }\n",
+    );
+    dir.write("next.rs", "\nfn staged() { widget_cost(1, 2); }\n");
+    run_git_sync(dir.path(), &["add", "."]);
+    dir.write(
+        "api.rs",
+        "\n\npub fn widget_cost(x: u32, y: u32) -> u32 { x + y }\n",
+    );
+    dir.write("next.rs", "fn unrelated() {}\n");
+    dir.write("local.rs", "fn worktree_only() { widget_cost(3, 4); }\n");
+
+    for (query, expected) in [
+        (
+            json!({ "base": "HEAD~1..HEAD", "paths": ["api.rs"] }),
+            "旧 caller.rs:1",
+        ),
+        (
+            json!({ "base": "HEAD~1...HEAD", "paths": ["api.rs"] }),
+            "旧 caller.rs:1",
+        ),
+        (json!({ "staged": true, "paths": ["api.rs"] }), "next.rs:2"),
+    ] {
+        let out = run_diff_impact(
+            query,
+            dir.path(),
+            AnalyzeRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        let callers = out
+            .text
+            .split_once("## Impacted Callers")
+            .expect("caller section")
+            .1;
+        assert!(
+            callers.contains("widget_cost (1 caller)") && callers.contains(expected),
+            "{callers}"
+        );
+        assert!(
+            !callers.contains("local.rs:") && !callers.contains("api.rs:"),
+            "{callers}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn js_test_titles_are_changed_symbols_without_callers() {
+    let dir = TempDirGuard::new("js-title-callers");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write(
+        "suite.mjs",
+        "test('handles manual', () => {});\ndescribe('outer label', () => {});\n",
+    );
+    dir.write(
+        "other.mjs",
+        "export const manual = true;\nexport const label = 'ok';\n",
+    );
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "tests"]);
+    dir.write("suite.mjs", "test('accepts input', () => {});\n");
+    let out = run_diff_impact(
+        json!({}),
+        dir.path(),
+        AnalyzeRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(
+        !out.is_error && out.text.contains("handles manual") && out.text.contains("outer label"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("## Impacted Callers"), "{}", out.text);
+}
+
+#[tokio::test]
 async fn diff_impact_scans_rust_python_ts_constructors_and_marks_noise_skipped() {
     let dir = TempDirGuard::new("diff-impact-b1-constructors");
     run_git_sync(dir.path(), &["init"]);

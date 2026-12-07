@@ -8,7 +8,7 @@
 - **`batch_search`**: `-w`（`word_boundary`）对文本/正则均保持 ASCII 词集 `[A-Za-z0-9_$]`；`type: "git"` 严格只读；未命中内存索引激活条件时透明降级并保持输出契约一致。
 - **`quick_outline`**: 纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `dep_graph`）；不做整文件倾倒；不把 `method` 并入 `fn|func|function|def` 同义词。
 - **`apply_edits`**: 会话撤回检查点仅存于用户私有临时区，绝不写工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换；提交成功且 `rollback_on_verify_fail == false` 时，即使 `verify` 失败仍须返回 `is_error == false` 与 `[effects: applied — ...]`。
-- **CLI-only `diff-impact` / `dep-graph` / `verify`**（`diff-impact` 与 `dep-graph` 经 `--ipc` 复用常驻分析缓存）：不做 LSP/编译器级调用图；不隐藏焦点与深度内的真实双向循环；校验失败时 `stderr` 附于 `stdout` 后，不按时间戳交错合并。
+- **CLI-only `diff-impact` / `dep-graph` / `verify`**（`diff-impact` 与 `dep-graph` 经 `--ipc` 复用常驻分析缓存）：调用方必须与差异右端来自同一版本（提交、暂存区或工作区），读取受限时标出结果不完整；不做 LSP/编译器级调用图；不隐藏焦点与深度内的真实双向循环；校验失败时 `stderr` 附于 `stdout` 后，不按时间戳交错合并。
 
 ## 2. Windows 终端与诊断引擎（`agyrs-shell` / `agyrs-win32`）
 

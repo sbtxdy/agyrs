@@ -265,6 +265,13 @@ pub trait AstAnalyzer: Send + Sync {
         self.extract_symbols(path, lines)
     }
 
+    /// Recognizes JS/TS test registration or checks that run at module scope.
+    fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
+        self.extract_symbols_from_str(path, source)
+            .iter()
+            .any(|symbol| matches!(symbol.kind.as_str(), "test" | "suite"))
+    }
+
     /// Runs lightweight Tree-sitter syntax validation on `source`.
     fn check_syntax(&self, _path: &Path, _source: &str) -> SyntaxCheckReport {
         SyntaxCheckReport::unsupported()

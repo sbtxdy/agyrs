@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_CALLER_SCAN_FILES: usize = 10_000;
+pub(super) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_CALLER_SCAN_FILES: usize = 10_000;
 pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 24;
 const MAX_SNIPPET_CHARS: usize = 120;
 
@@ -63,6 +63,17 @@ pub(crate) struct CallerTarget {
     pub exported: bool,
     pub source_paths: Vec<String>,
     pub def_exclusions: Vec<(String, usize, usize)>,
+}
+
+impl CallerTarget {
+    pub(super) fn trigger_literal(&self) -> &str {
+        match &self.match_kind {
+            CallerMatchKind::BareIdent => &self.bare_name,
+            CallerMatchKind::RustNew { type_name } => type_name,
+            CallerMatchKind::PythonInit { class_name }
+            | CallerMatchKind::NewConstructor { class_name } => class_name,
+        }
+    }
 }
 
 pub(crate) struct CollectedCallerTargets {
@@ -109,6 +120,8 @@ fn is_caller_eligible_symbol_kind(kind: &str) -> bool {
             | "header"
             | "column"
             | "row"
+            | "test"
+            | "suite"
             | "target"
             | "stage"
     )
@@ -293,12 +306,20 @@ struct CallerScanFile {
     ram_text: Option<Arc<str>>,
 }
 
+pub(crate) enum CallerSource<'a> {
+    Workspace(Option<&'a WorkspaceEngine>),
+    Git {
+        files: Vec<(String, String)>,
+        partial: bool,
+    },
+}
+
 pub(crate) fn scan_callers(
     repo_root: &Path,
     targets: &[CallerTarget],
     max_callers_per_symbol: usize,
     ast_analyzer: &dyn AstAnalyzer,
-    workspace_engine: Option<&WorkspaceEngine>,
+    source: CallerSource<'_>,
     deadline: Instant,
 ) -> (Vec<CallerReport>, bool /* scan_truncated */) {
     if targets.is_empty() {
@@ -350,7 +371,30 @@ pub(crate) fn scan_callers(
         truncated: bool,
         reused_resolver: Option<Arc<ImportResolver>>,
     }
-    let mut scan_files: Option<WorkspaceCallerScan> = None;
+    let historical = matches!(&source, CallerSource::Git { .. });
+    let (workspace_engine, mut scan_files) = match source {
+        CallerSource::Workspace(engine) => (engine, None),
+        CallerSource::Git { files, partial } => {
+            let files = files
+                .into_iter()
+                .map(|(rel_path, text)| CallerScanFile {
+                    abs_path: repo_root.join(&rel_path),
+                    rel_path,
+                    fingerprint: None,
+                    ram_text: Some(Arc::from(text)),
+                })
+                .collect();
+            (
+                None,
+                Some(WorkspaceCallerScan {
+                    files,
+                    known_files: HashSet::new(),
+                    truncated: partial,
+                    reused_resolver: None,
+                }),
+            )
+        }
+    };
     if let Some(engine) = workspace_engine {
         let repo = engine.get_or_create_repo(repo_root);
         if repo.root() == canonicalize_best_effort(repo_root) {
@@ -392,18 +436,7 @@ pub(crate) fn scan_callers(
                 let candidate_indices: Vec<usize> = if let Some(ref tri) = state.trigrams {
                     let mut trigger_literals: Vec<&str> = Vec::with_capacity(targets.len());
                     for target in targets {
-                        match &target.match_kind {
-                            CallerMatchKind::BareIdent => {
-                                trigger_literals.push(target.bare_name.as_str());
-                            }
-                            CallerMatchKind::RustNew { type_name } => {
-                                trigger_literals.push(type_name.as_str());
-                            }
-                            CallerMatchKind::PythonInit { class_name }
-                            | CallerMatchKind::NewConstructor { class_name } => {
-                                trigger_literals.push(class_name.as_str());
-                            }
-                        }
+                        trigger_literals.push(target.trigger_literal());
                     }
                     match tri.query_any_literals(&trigger_literals, true) {
                         TrigramQueryResult::Candidates(ids) => {
@@ -503,17 +536,18 @@ pub(crate) fn scan_callers(
         }
     };
 
-    let resolver: Option<Arc<ImportResolver>> = if !has_source_paths || Instant::now() >= deadline {
-        None
-    } else if let Some(cached) = reused_resolver {
-        Some(cached)
-    } else {
-        let mut known_files = known_for_resolver;
-        for t in targets {
-            known_files.extend(t.source_paths.iter().cloned());
-        }
-        Some(Arc::new(ImportResolver::build(repo_root, known_files)))
-    };
+    let resolver: Option<Arc<ImportResolver>> =
+        if historical || !has_source_paths || Instant::now() >= deadline {
+            None
+        } else if let Some(cached) = reused_resolver {
+            Some(cached)
+        } else {
+            let mut known_files = known_for_resolver;
+            for t in targets {
+                known_files.extend(t.source_paths.iter().cloned());
+            }
+            Some(Arc::new(ImportResolver::build(repo_root, known_files)))
+        };
 
     let deadline_hit = AtomicBool::new(false);
     let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files

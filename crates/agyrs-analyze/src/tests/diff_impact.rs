@@ -1,5 +1,5 @@
 use super::{TempDirGuard, run_git_sync};
-use crate::diff_impact::callers::{CallerMatchKind, CallerTarget, scan_callers};
+use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
 use crate::diff_impact::diff_parse::{FileDiffStatus, parse_unified_diff};
 use crate::diff_impact::git::{
     BaseRefSpec, ContentSource, fetch_file_content, validate_git_base_ref,
@@ -611,7 +611,14 @@ fn scan_callers_marks_truncated_when_deadline_expires() {
 
     let deadline = Instant::now() + Duration::from_millis(120);
     let analyzer = DeadlineExpiringAnalyzer { deadline };
-    let (reports, truncated) = scan_callers(dir.path(), &targets, 100, &analyzer, None, deadline);
+    let (reports, truncated) = scan_callers(
+        dir.path(),
+        &targets,
+        100,
+        &analyzer,
+        CallerSource::Workspace(None),
+        deadline,
+    );
     assert!(
         truncated,
         "expected scan_callers to report truncated=true once deadline expires"

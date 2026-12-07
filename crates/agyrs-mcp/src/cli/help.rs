@@ -281,7 +281,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Options:\n\
                --base <REF>             Git ref or range: ref, a..b, a...b, or main...WORKTREE\n\
-                                        (e.g. HEAD~1, main..HEAD, main...WORKTREE; default: HEAD..WORKTREE)\n\
+                                        Omit --base to compare HEAD with the working tree (equivalent to --base HEAD when HEAD exists).\n\
                --staged, --cached       Inspect staged index changes instead of worktree\n\
                --with-callers           Include cross-file caller blast radius (default)\n\
                --with-tests             Suggest commands for affected tests (default off)\n\

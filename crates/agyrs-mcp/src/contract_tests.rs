@@ -655,6 +655,9 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
         );
     }
 
+    assert!(diff_help.contains("--base HEAD"));
+    assert!(!diff_help.contains("HEAD..WORKTREE"));
+
     let dg_help = subcommand_help_text("dep-graph").expect("dep-graph help");
     for token in [
         "--direction",

@@ -151,8 +151,18 @@ async fn finds_js_directory_tests_and_cargo_contracts_without_project_specific_n
     );
     ws.write("assets/data.json", "{}");
     ws.write("web/package.json", r#"{"scripts":{"test":"vitest"}}"#);
-    ws.write("web/__tests__/check.ts", "export const check = 1;");
-    ws.write("web/tests/check.mjs", "export const check = 1;");
+    ws.write(
+        "web/tests/client.mjs",
+        "import assert from 'node:assert/strict';\nfunction configure() {}\nconfigure();\n(() => configure())();\nexport class Client { check() { assert.ok(true); } }",
+    );
+    ws.write(
+        "web/__tests__/check.ts",
+        "import { Client } from '../tests/client.mjs';\nimport { test } from 'vitest';\ntest('client works', () => new Client().check());",
+    );
+    ws.write(
+        "web/tests/check.mjs",
+        "import { Client } from './client.mjs';\nimport assert from 'node:assert/strict';\n(() => assert.ok(new Client()))();",
+    );
     for (path, expected) in [
         (
             "assets/data.json",
@@ -164,6 +174,10 @@ async fn finds_js_directory_tests_and_cargo_contracts_without_project_specific_n
         ),
         (
             "web/package.json",
+            &["./__tests__/check.ts", "./tests/check.mjs"][..],
+        ),
+        (
+            "web/tests/client.mjs",
             &["./__tests__/check.ts", "./tests/check.mjs"][..],
         ),
     ] {
@@ -178,6 +192,7 @@ async fn finds_js_directory_tests_and_cargo_contracts_without_project_specific_n
         for target in expected {
             assert!(out.text.contains(target), "{path}: {}", out.text);
         }
+        assert!(!out.text.contains("./tests/client.mjs"), "{}", out.text);
         assert!(!out.text.contains("cd ./crates/app"), "{}", out.text);
     }
 }

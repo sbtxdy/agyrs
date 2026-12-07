@@ -571,6 +571,10 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#35", name: "wsl_short_cwd_budget_with_active_sibling_does_not_evict_shared_guard" },
   { id: "#36", name: "text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abort_wait" },
   { id: "#37", name: "exec_filter_regex_keeps_earliest_matches_when_exceeding_preview_budget" },
+  { id: "#38", name: "historical_and_staged_callers_follow_the_diff_endpoint" },
+  { id: "#39", name: "js_test_titles_are_changed_symbols_without_callers" },
+  { id: "#40", name: "finds_js_directory_tests_and_cargo_contracts_without_project_specific_names" },
+  { id: "#41", name: "snapshot_honors_workspace_ignore_files_in_precedence_order" },
 ];
 
 function checkRequiredRegressionTests() {

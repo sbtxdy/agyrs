@@ -323,23 +323,27 @@ async fn drain_exact<R: tokio::io::AsyncRead + Unpin>(
     Ok(())
 }
 
-async fn batch_cat_file_fallback(
+pub(super) async fn batch_cat_file(
     repo_root: &Path,
     specs: &[&str],
     deadline: Instant,
+    max_blob_bytes: usize,
+    retain_text: impl FnMut(&str) -> bool,
 ) -> Vec<Option<Result<Option<String>, String>>> {
     if specs.is_empty() {
         return Vec::new();
     }
     let cmd = hardened_git_command(repo_root, &["cat-file", "--batch"]);
     let timeout_ms = remaining_timeout_ms(deadline, GIT_SHOW_TIMEOUT_MS.saturating_mul(2));
-    run_batch_cat_file_cmd(cmd, specs, timeout_ms).await
+    run_batch_cat_file_cmd(cmd, specs, timeout_ms, max_blob_bytes, retain_text).await
 }
 
 async fn run_batch_cat_file_cmd(
     mut cmd: tokio::process::Command,
     specs: &[&str],
     timeout_ms: u64,
+    max_blob_bytes: usize,
+    mut retain_text: impl FnMut(&str) -> bool,
 ) -> Vec<Option<Result<Option<String>, String>>> {
     let mut out: Vec<Option<Result<Option<String>, String>>> = vec![None; specs.len()];
     if specs.is_empty() {
@@ -401,21 +405,21 @@ async fn run_batch_cat_file_cmd(
                 drain_exact(&mut reader, size.saturating_add(1)).await?;
                 continue;
             }
-            if size > MAX_AST_FILE_BYTES as u64 {
+            if size > max_blob_bytes as u64 {
                 drain_exact(&mut reader, size.saturating_add(1)).await?;
-                out[idx] = Some(Err("exceeds 2 MiB limit".to_string()));
+                out[idx] = Some(Err(format!(
+                    "exceeds {} MiB limit",
+                    max_blob_bytes / (1024 * 1024)
+                )));
                 continue;
             }
             let mut blob = vec![0u8; size as usize];
             reader.read_exact(&mut blob).await?;
             let mut nl = [0u8; 1];
             reader.read_exact(&mut nl).await?;
-            out[idx] = Some(map_decoded_text(decode_text_vec(
-                blob,
-                spec,
-                RequestedEncoding::Auto,
-                false,
-            )));
+            let decoded =
+                map_decoded_text(decode_text_vec(blob, spec, RequestedEncoding::Auto, false));
+            out[idx] = Some(decoded.map(|text| text.filter(|value| retain_text(value))));
         }
         Ok::<bool, std::io::Error>(completed_all)
     })
@@ -482,7 +486,8 @@ pub(super) async fn batch_load_git_blobs(
             .iter()
             .map(|&idx| reqs_arc[idx].spec.as_str())
             .collect();
-        let batch_out = batch_cat_file_fallback(repo_root, &specs, deadline).await;
+        let batch_out =
+            batch_cat_file(repo_root, &specs, deadline, MAX_AST_FILE_BYTES, |_| true).await;
         for (slot_pos, &orig_idx) in unresolved_indices.iter().enumerate() {
             if let Some(res) = batch_out[slot_pos].clone() {
                 resolved[orig_idx] = Some(res);
@@ -640,7 +645,8 @@ mod tests {
         stalled_cmd.kill_on_drop(true);
 
         let started = Instant::now();
-        let out = run_batch_cat_file_cmd(stalled_cmd, &specs, 120).await;
+        let out =
+            run_batch_cat_file_cmd(stalled_cmd, &specs, 120, MAX_AST_FILE_BYTES, |_| true).await;
         assert_eq!(out.len(), specs.len());
         assert!(out.iter().all(Option::is_none));
         assert!(

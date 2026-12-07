@@ -67,6 +67,10 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         lang::extract_outline_symbols_with_lines(path, source, lines)
     }
 
+    fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
+        ts::js::has_test_entrypoint(path, source)
+    }
+
     fn check_syntax(&self, path: &Path, source: &str) -> SyntaxCheckReport {
         ts::syntax::check_syntax(path, source)
     }

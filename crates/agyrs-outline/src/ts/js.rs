@@ -2,6 +2,8 @@
 
 use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::slice_safe_chars;
+use agyrs_core::lang::{FileLang, detect_file_lang};
+use std::path::Path;
 use tree_sitter::Node;
 
 use super::extract::{
@@ -603,6 +605,79 @@ pub(super) fn collect_ts_class_members(
         }
     }
     members
+}
+
+/// Test helpers often contain assertions inside exported functions or classes. Only
+/// inspect code executed by loading the module itself, including top-level runners.
+pub(crate) fn has_test_entrypoint(path: &Path, source: &str) -> bool {
+    use super::walk::{MAX_AST_ANALYSIS_BYTES, WalkControl, strip_utf8_bom, walk_tree_preorder};
+
+    let Some(lang @ (FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx)) =
+        detect_file_lang(path)
+    else {
+        return false;
+    };
+    let (source, _) = strip_utf8_bom(source);
+    if source.len() > MAX_AST_ANALYSIS_BYTES {
+        return false;
+    }
+    let Some(tree) = super::extract::parse_tree_for_lang(lang, source) else {
+        return false;
+    };
+    let mut found = false;
+    walk_tree_preorder(tree.root_node(), |node| {
+        if (is_js_fn_expr(node) && !is_immediately_invoked(node))
+            || is_js_class_expr(node)
+            || matches!(
+                node.kind(),
+                "function_declaration" | "generator_function_declaration" | "method_definition"
+            )
+        {
+            return WalkControl::SkipChildren;
+        }
+        if node.kind() == "throw_statement"
+            || (node.kind() == "call_expression" && is_module_check_call(node, source))
+        {
+            found = true;
+            return WalkControl::Stop;
+        }
+        WalkControl::Continue
+    });
+    found
+}
+
+fn is_immediately_invoked(mut expr: Node<'_>) -> bool {
+    while let Some(parent) = expr.parent() {
+        if parent.kind() != "parenthesized_expression" {
+            return parent.kind() == "call_expression"
+                && parent.child_by_field_name("function") == Some(expr);
+        }
+        expr = parent;
+    }
+    false
+}
+fn is_module_check_call(call: Node<'_>, source: &str) -> bool {
+    let Some(callee) = call.child_by_field_name("function").map(unwrap_js_parens) else {
+        return false;
+    };
+    let text = callee.utf8_text(source.as_bytes()).unwrap_or("");
+    let is_test_api = |name: &str| {
+        matches!(
+            name.trim(),
+            "test" | "it" | "suite" | "describe" | "assert" | "expect"
+        )
+    };
+    match callee.kind() {
+        "identifier" => is_test_api(text) || matches!(text, "main" | "runTests"),
+        "member_expression" => {
+            text.split('.').next().is_some_and(is_test_api)
+                || callee
+                    .child_by_field_name("property")
+                    .and_then(|p| p.utf8_text(source.as_bytes()).ok())
+                    .is_some_and(is_test_api)
+        }
+        _ => false,
+    }
 }
 
 fn try_extract_js_test_call(

@@ -149,7 +149,7 @@ fn append_callers_warnings(
     skipped_caller_symbols: &[String],
 ) {
     if caller_scan_truncated {
-        out.push_str("\n(note: caller scan reached file or time cap; results may be partial)");
+        out.push_str("\n(note: caller scan incomplete (input unavailable or scan limit reached); results may be partial)");
     }
     if !skipped_caller_symbols.is_empty() {
         let _ = write!(
