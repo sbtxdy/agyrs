@@ -254,7 +254,7 @@ pub(crate) fn build_manifest_summary_from_scan(
             }
             let prefix = format!("{sub}/");
             let filtered_sub: Option<HashSet<String>> = scan.subdir_files.get(&sub).map(|files| {
-                if let Some(ref ig) = scan.agy_ignore {
+                if let Some(ref ig) = scan.root_ignore {
                     files
                         .iter()
                         .filter(|name| {

@@ -604,6 +604,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_honors_workspace_ignore_files_in_precedence_order() {
+        let ws = TempDirGuard::new("standard-ignore");
+        let root = ws.path();
+        std::fs::create_dir(root.join("体检报告")).expect("mkdir reports");
+        std::fs::write(root.join("体检报告/old.md"), "archived").expect("write archived report");
+        std::fs::create_dir(root.join("app")).expect("mkdir app");
+        for file in ["hidden.log", "keep.log", "omit.log"] {
+            std::fs::write(root.join("app").join(file), "").expect("write fixture");
+        }
+        std::fs::write(root.join(".gitignore"), "*.log\n").expect("write .gitignore");
+        std::fs::write(root.join(".ignore"), "体检报告/\n!keep.log\n!omit.log\n")
+            .expect("write .ignore");
+        let stable = || {
+            build_workspace_snapshot_with_options(
+                root,
+                MAX_SNAPSHOT_BYTES,
+                2_000,
+                SnapshotOptions {
+                    stable_prefix_only: true,
+                },
+            )
+        };
+        let snapshot = stable().await.expect("stable snapshot");
+        assert!(snapshot.contains("app/ (keep.log, omit.log)"), "{snapshot}");
+        assert!(!snapshot.contains("体检报告"), "{snapshot}");
+
+        std::fs::write(root.join(".antigravityignore"), "omit.log\n")
+            .expect("write .antigravityignore");
+        let snapshot = stable().await.expect("snapshot with custom ignore");
+        assert!(snapshot.contains("app/ (keep.log)"), "{snapshot}");
+    }
+
+    #[tokio::test]
     async fn enforces_utf8_byte_budget_under_heavy_cjk_and_emoji_filenames() {
         let ws = TempDirGuard::new("cjk-budget");
         let root = ws.path();

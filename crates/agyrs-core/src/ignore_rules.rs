@@ -1,4 +1,4 @@
-//! Shared `.antigravityignore` filename constants and root-level matcher.
+//! Shared workspace ignore filenames and bounded root-level matching.
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::fs::File;
@@ -12,45 +12,61 @@ pub const ANTIGRAVITY_IGNORE_FILENAME: &str = ".antigravityignore";
 pub const STANDARD_IGNORE_FILENAMES: &[&str] =
     &[".gitignore", ".ignore", ANTIGRAVITY_IGNORE_FILENAME];
 
-const MAX_ANTIGRAVITY_IGNORE_BYTES: u64 = 256 * 1024;
+const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
 
-/// Root-level `.antigravityignore` matcher backed by `ignore::gitignore::Gitignore`.
-/// Fails open (matches nothing) when absent, unreadable, or oversized.
+/// Matcher for ignore rules at a workspace root.
 #[derive(Debug, Default)]
-pub struct AntigravityIgnore {
+pub struct RootIgnore {
     root: PathBuf,
     matcher: Option<Gitignore>,
 }
 
-impl AntigravityIgnore {
-    /// Loads `<root>/.antigravityignore` if present as a bounded regular UTF-8 file.
+/// Compatibility name for the custom ignore-file matcher.
+pub type AntigravityIgnore = RootIgnore;
+
+impl RootIgnore {
+    /// Loads only the root `.antigravityignore`.
     pub fn from_root(root: &Path) -> Self {
-        let ignore_path = root.join(ANTIGRAVITY_IGNORE_FILENAME);
-        let Ok(file) = File::open(&ignore_path) else {
-            return Self::default();
-        };
-        if !file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= MAX_ANTIGRAVITY_IGNORE_BYTES)
-        {
-            return Self::default();
-        }
-        let mut raw = Vec::new();
-        if file
-            .take(MAX_ANTIGRAVITY_IGNORE_BYTES.saturating_add(1))
-            .read_to_end(&mut raw)
-            .is_err()
-            || raw.len() as u64 > MAX_ANTIGRAVITY_IGNORE_BYTES
-        {
-            return Self::default();
-        }
-        let text = String::from_utf8_lossy(&raw);
-        let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+        Self::from_filenames(root, [ANTIGRAVITY_IGNORE_FILENAME])
+    }
+
+    /// Loads the regular ignore files found in the root scan, in precedence order.
+    pub fn from_workspace_files(root: &Path, files: &[String]) -> Self {
+        let names = STANDARD_IGNORE_FILENAMES
+            .iter()
+            .copied()
+            .filter(|name| files.iter().any(|file| file.as_str() == *name));
+        Self::from_filenames(root, names)
+    }
+
+    fn from_filenames<'a>(root: &Path, names: impl IntoIterator<Item = &'a str>) -> Self {
         let mut builder = GitignoreBuilder::new(root);
         let mut added_any = false;
-        for line in clean.lines() {
-            if builder.add_line(None, line).is_ok() {
-                added_any = true;
+        for name in names {
+            let Ok(file) = File::open(root.join(name)) else {
+                continue;
+            };
+            if !file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_IGNORE_FILE_BYTES)
+            {
+                continue;
+            }
+            let mut raw = Vec::new();
+            if file
+                .take(MAX_IGNORE_FILE_BYTES + 1)
+                .read_to_end(&mut raw)
+                .is_err()
+                || raw.len() as u64 > MAX_IGNORE_FILE_BYTES
+            {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let clean = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            for line in clean.lines() {
+                if builder.add_line(None, line).is_ok() {
+                    added_any = true;
+                }
             }
         }
         let matcher = if added_any {
@@ -64,7 +80,7 @@ impl AntigravityIgnore {
         }
     }
 
-    /// Returns true if a matcher was loaded from `<root>/.antigravityignore`.
+    /// Returns true if any rules were loaded.
     pub fn has_rules(&self) -> bool {
         self.matcher.is_some()
     }
