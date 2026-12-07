@@ -3,6 +3,7 @@
 
 pub mod ast_cache;
 mod catalog;
+mod content_scope;
 mod dirty;
 pub mod repo;
 mod sync;
@@ -12,6 +13,7 @@ mod watcher_idle;
 
 pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
 pub use catalog::collect_walk_errors;
+pub use content_scope::SearchContentScope;
 pub use repo::{
     IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix,
     is_agy_transient_file,
@@ -429,6 +431,61 @@ mod tests {
         ));
         fs::create_dir_all(&base).expect("create temp test dir");
         base
+    }
+
+    #[test]
+    fn scoped_index_updates_only_selected_files_and_obeys_budget_when_widened() {
+        let root = make_local_test_dir("scoped-write-through");
+        let files = ["a.rs", "b.md", "c.rs", "d.txt"];
+        for name in files {
+            fs::write(root.join(name), format!("original {name}")).unwrap();
+        }
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            128 * 1024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        // Use the watcher-backed path deterministically; every mutation below is
+        // explicitly delivered through the same write-through queue as apply_edits.
+        repo.full_catalog_sync(true, false);
+        let scopes = [SearchContentScope::new("", Some("rs")).unwrap()];
+        repo.sync_search_scopes(&scopes);
+        let mut changed = Vec::new();
+        for name in files {
+            let path = root.join(name);
+            fs::write(&path, format!("replacement {name}")).unwrap();
+            changed.push(path);
+        }
+        repo.apply_write_through(&changed);
+        repo.sync_if_needed(false);
+        {
+            let state = repo.read_state();
+            for name in files {
+                let file = &state.files[state.path_to_idx[name]];
+                if name.ends_with(".rs") {
+                    assert_eq!(
+                        file.text.as_deref(),
+                        Some(format!("replacement {name}").as_str())
+                    );
+                } else {
+                    assert_eq!(file.decode_kind, IndexedDecodeKind::Unloaded);
+                }
+            }
+            assert!(state.covers_search_content("", Some("rs")));
+            assert!(!state.content_loaded);
+        }
+        let large = root.join("d.txt");
+        fs::write(&large, vec![b'x'; 160 * 1024]).unwrap();
+        repo.apply_write_through(&[large]);
+        repo.sync_if_needed(true);
+        let state = repo.read_state();
+        assert!(state.content_partial);
+        assert!(!state.covers_search_content("", Some("rs")));
+        assert!(state.trigrams.is_none() && state.files.iter().all(|f| f.text.is_none()));
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Full catalog diff-merge and RAM content/trigram population on an isolated Rayon pool.
 
+use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;
 use super::catalog::{LoadedFileContent, read_and_decode_for_index, walk_workspace_catalog};
 use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
@@ -127,13 +128,14 @@ impl RepoHandle {
     /// single write lock so concurrent readers never observe empty or half-built state.
     #[cfg(test)]
     pub(super) fn full_catalog_sync(&self, watcher_active: bool, load_content: bool) {
-        self.full_catalog_sync_with_retries(watcher_active, load_content, &HashMap::new());
+        self.full_catalog_sync_with_retries(watcher_active, load_content, &[], &HashMap::new());
     }
 
     pub(super) fn full_catalog_sync_with_retries(
         &self,
         watcher_active: bool,
         load_content: bool,
+        scopes: &[SearchContentScope],
         due_attempts: &HashMap<PathBuf, u8>,
     ) {
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
@@ -289,6 +291,10 @@ impl RepoHandle {
             } else {
                 let load_targets: Vec<(usize, PathBuf, String, u64)> = to_load_indices
                     .iter()
+                    .filter(|&&idx| {
+                        scopes.is_empty()
+                            || scopes.iter().any(|s| s.matches(&new_files[idx].rel_posix))
+                    })
                     .map(|&idx| {
                         let f = &new_files[idx];
                         (
@@ -465,7 +471,12 @@ impl RepoHandle {
             } else {
                 state.refresh_decode_skip_indices();
             }
-            state.content_loaded = load_content && !content_partial;
+            state.content_loaded = load_content && !content_partial && scopes.is_empty();
+            state.search_scopes = if load_content && !content_partial {
+                scopes.to_vec()
+            } else {
+                Vec::new()
+            };
             state.content_partial = content_partial;
             state.content_bytes = total_content_bytes;
             state.trigrams = final_trigrams;
@@ -487,9 +498,9 @@ impl RepoHandle {
         );
     }
 
-    /// Populates RAM text and `TrigramIndex` for an already-initialized catalog-only `RepoState`.
-    pub(super) fn populate_content_and_trigrams(&self) {
-        let (targets, ids_by_idx, paths_by_idx): (Vec<LoadTarget>, Vec<u32>, Vec<PathBuf>) = {
+    /// Extends an initialized catalog's content index, retaining previously loaded files.
+    pub(super) fn populate_content_and_trigrams(&self, scopes: &[SearchContentScope]) {
+        let (targets, ids_by_idx, paths_by_idx, previous_bytes, previous_index_bytes) = {
             let state = self.state.read();
             if state.content_loaded || state.content_partial {
                 return;
@@ -498,6 +509,10 @@ impl RepoHandle {
                 .files
                 .iter()
                 .enumerate()
+                .filter(|(_, f)| {
+                    f.decode_kind == IndexedDecodeKind::Unloaded
+                        && (scopes.is_empty() || scopes.iter().any(|s| s.matches(&f.rel_posix)))
+                })
                 .map(|(idx, f)| {
                     (
                         idx,
@@ -507,15 +522,22 @@ impl RepoHandle {
                     )
                 })
                 .collect();
-            let ids = state.files.iter().map(|f| f.id).collect();
-            let paths = state.files.iter().map(|f| f.abs_path.clone()).collect();
-            (targets, ids, paths)
+            let ids: Vec<_> = state.files.iter().map(|f| f.id).collect();
+            let paths: Vec<_> = state.files.iter().map(|f| f.abs_path.clone()).collect();
+            (
+                targets,
+                ids,
+                paths,
+                state.content_bytes,
+                state.trigrams.as_ref().map(TrigramIndex::approx_bytes),
+            )
         };
 
         let loaded = load_targets_on_sync_pool(targets);
 
-        let mut total_bytes = 0usize;
-        let mut estimated_budget_bytes = 0usize;
+        let mut total_bytes = previous_bytes;
+        let mut estimated_budget_bytes =
+            previous_bytes.saturating_add(previous_index_bytes.unwrap_or(0));
         let mut partial = false;
         let mut loaded_updates: Vec<(usize, u32, IndexedDecodeKind, Option<Arc<str>>)> =
             Vec::with_capacity(loaded.len());
@@ -555,26 +577,39 @@ impl RepoHandle {
             }
         }
 
-        let built_trigrams = if partial {
-            None
+        let new_index = if !partial && previous_index_bytes.is_none() {
+            let entries = std::mem::take(&mut tri_entries);
+            Some(run_on_sync_pool(move || {
+                TrigramIndex::build_from_files(entries)
+            }))
         } else {
-            let tri = run_on_sync_pool(move || TrigramIndex::build_from_files(tri_entries));
-            if total_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes {
-                partial = true;
-                loaded_updates.clear();
-                None
-            } else {
-                Some(tri)
-            }
+            None
         };
-
         let watcher_active = {
             let mut state = self.state.write();
             if partial {
                 state.clear_content(true);
                 return;
             }
-            let mut applied_bytes = 0usize;
+            let index = if let Some(index) = new_index {
+                index
+            } else {
+                let Some(existing) = state.trigrams.take() else {
+                    // Never publish truncated postings as complete coverage.
+                    state.clear_content(false);
+                    return;
+                };
+                if tri_entries.is_empty() {
+                    existing
+                } else {
+                    run_on_sync_pool(move || existing.extend_new_files(tri_entries))
+                }
+            };
+            if total_bytes.saturating_add(index.approx_bytes()) > self.max_content_bytes {
+                state.clear_content(true);
+                return;
+            }
+            let mut applied_bytes = previous_bytes;
             for (idx, id, decode_kind, text) in loaded_updates {
                 let Some(file) = state.files.get_mut(idx) else {
                     continue;
@@ -594,8 +629,9 @@ impl RepoHandle {
             state.refresh_decode_skip_indices();
             state.content_bytes = applied_bytes;
             state.content_partial = false;
-            state.content_loaded = true;
-            state.trigrams = built_trigrams;
+            state.content_loaded = scopes.is_empty();
+            state.search_scopes = scopes.to_vec();
+            state.trigrams = Some(index);
             state.watcher_active
         };
         self.sync_unreadable_retries(

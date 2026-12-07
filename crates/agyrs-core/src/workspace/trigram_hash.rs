@@ -56,6 +56,12 @@ impl BuildHasher for FastU32BuildHasher {
 
 pub(super) type FastU32Map<V> = HashMap<u32, V, FastU32BuildHasher>;
 
+/// Keep all three packed input bytes involved when choosing a table slot or shard.
+#[inline]
+pub(super) fn trigram_hash(trigram: u32) -> u32 {
+    trigram.wrapping_mul(0x9e37_79b1)
+}
+
 /// Reusable open-addressed generation-stamped deduplication table for O(N) trigram extraction.
 pub(super) struct TrigramDedupTable {
     pub(super) slots: Vec<(u32, u32)>,
@@ -111,7 +117,7 @@ impl TrigramDedupTable {
         let gen_now = self.generation;
         let mask = self.mask;
         for &tri in existing {
-            let mut idx = ((tri.wrapping_mul(0x9e37_79b1)) as usize) & mask;
+            let mut idx = (trigram_hash(tri).rotate_left(16) as usize) & mask;
             loop {
                 let slot = &mut self.slots[idx];
                 if slot.1 != gen_now {
@@ -128,7 +134,7 @@ impl TrigramDedupTable {
     pub(super) fn insert(&mut self, tri: u32) -> bool {
         let gen_now = self.generation;
         let mask = self.mask;
-        let mut idx = ((tri.wrapping_mul(0x9e37_79b1)) as usize) & mask;
+        let mut idx = (trigram_hash(tri).rotate_left(16) as usize) & mask;
         loop {
             let slot = &mut self.slots[idx];
             if slot.1 != gen_now {

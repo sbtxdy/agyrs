@@ -29,7 +29,7 @@ use agyrs_core::args::{
 };
 use agyrs_core::paths::{resolve_checked_path, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+use agyrs_core::workspace::{RepoHandle, SearchContentScope, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -261,23 +261,15 @@ fn execute_indexed_batch(
         repo: Arc<RepoHandle>,
         sub_prefix: String,
     }
-    let mut repo_plan: HashMap<PathBuf, (Arc<RepoHandle>, bool)> = HashMap::new();
+    let mut repo_plan: HashMap<PathBuf, (Arc<RepoHandle>, Vec<SearchContentScope>)> =
+        HashMap::new();
     let mut search_root_map: HashMap<PathBuf, Option<ResolvedSearchRoot>> = HashMap::new();
 
     for (_, _, query, search_root, _) in &candidates {
         if query_requires_cold_scan(query) {
             continue;
         }
-        let needs_content = matches!(
-            query.query_type,
-            SearchQueryType::Text | SearchQueryType::Regex
-        );
-        if let Some(resolved) = search_root_map.get(search_root) {
-            if let Some(r) = resolved
-                && let Some(entry) = repo_plan.get_mut(r.repo.root())
-            {
-                entry.1 |= needs_content;
-            }
+        if search_root_map.contains_key(search_root) {
             continue;
         }
         let penetrates_ignored = if search_root != base_cwd {
@@ -290,9 +282,13 @@ fn execute_indexed_batch(
             continue;
         }
         let repo_seed = effective_repo_seed(search_root, base_cwd);
-        let root_key = engine.resolve_tracked_root(repo_seed);
-        let existing_no_symlinks = engine
-            .get_tracked_repo(repo_seed)
+        let tracked = engine.get_tracked_repo(repo_seed);
+        let root_key = tracked.as_ref().map_or_else(
+            || engine.resolve_tracked_root(repo_seed),
+            |repo| repo.root().to_path_buf(),
+        );
+        let existing_no_symlinks = tracked
+            .as_ref()
             .is_some_and(|r| !r.read_state().has_symlinks);
         let Some(sub_prefix) =
             eligible_repo_sub_prefix_fast(&root_key, search_root, existing_no_symlinks)
@@ -300,22 +296,42 @@ fn execute_indexed_batch(
             search_root_map.insert(search_root.clone(), None);
             continue;
         };
-        let entry = repo_plan
-            .entry(root_key)
-            .or_insert_with(|| (engine.get_or_create_repo(repo_seed), false));
-        entry.1 |= needs_content;
-        search_root_map.insert(
-            search_root.clone(),
-            Some(ResolvedSearchRoot {
-                repo: Arc::clone(&entry.0),
-                sub_prefix,
-            }),
-        );
+        let repo = tracked.unwrap_or_else(|| engine.get_or_create_repo(repo_seed));
+        // A concurrently changed repository boundary invalidates the prefix.
+        let resolved = (repo.root() == root_key).then_some(ResolvedSearchRoot { repo, sub_prefix });
+        search_root_map.insert(search_root.clone(), resolved);
+    }
+
+    // Directory and file type are conservative filters for every indexed text mode.
+    // Glob/regex options still run through the normal scanner after content selection.
+    for (_, _, query, search_root, _) in &candidates {
+        let Some(Some(resolved)) = search_root_map.get(search_root) else {
+            continue;
+        };
+        let (_, scopes) = repo_plan
+            .entry(resolved.repo.root().to_path_buf())
+            .or_insert_with(|| (Arc::clone(&resolved.repo), Vec::new()));
+        if !matches!(
+            query.query_type,
+            SearchQueryType::Text | SearchQueryType::Regex
+        ) {
+            continue;
+        }
+        if scopes
+            .iter()
+            .any(|s| s.covers(&resolved.sub_prefix, query.file_type.as_deref()))
+        {
+            continue;
+        }
+        if let Ok(scope) = SearchContentScope::new(&resolved.sub_prefix, query.file_type.as_deref())
+        {
+            scopes.push(scope);
+        } // Invalid types retain the query's original validation error.
     }
     if repo_plan.is_empty() {
         return (Vec::new(), candidates);
     }
-    for (repo, want_content) in repo_plan.values() {
+    for (repo, scopes) in repo_plan.values() {
         if budget.is_cancelled() {
             let cancelled = candidates
                 .into_iter()
@@ -325,7 +341,7 @@ fn execute_indexed_batch(
                 .collect();
             return (cancelled, Vec::new());
         }
-        repo.sync_if_needed(*want_content);
+        repo.sync_search_scopes(scopes);
     }
 
     let mut completed: Vec<(usize, ExecutedQuerySection)> = Vec::new();

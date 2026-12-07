@@ -1,8 +1,8 @@
 //! Per-repository live file catalog, in-memory content store, trigram index, and OS file watcher.
 
-use super::RepoRegistry;
 use super::ast_cache::{FileAstCache, FileFingerprint};
 use super::trigram::TrigramIndex;
+use super::{RepoRegistry, SearchContentScope};
 use crate::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
     rel_posix_under, strip_windows_verbatim,
@@ -100,7 +100,9 @@ pub struct RepoState {
     /// Indices of files with `IndexedDecodeKind::NonUtf8Auto` or `IndexedDecodeKind::Utf16Bomless`
     /// (usually empty in UTF-8 repos; consulted under strict `RequestedEncoding::Utf8`).
     pub non_utf8_auto_indices: Vec<usize>,
+    /// True only for complete, repository-wide content coverage.
     pub content_loaded: bool,
+    pub(super) search_scopes: Vec<SearchContentScope>,
     /// True when the repo exceeded the engine's memory budget so RAM content is incomplete.
     pub content_partial: bool,
     pub content_bytes: usize,
@@ -136,6 +138,7 @@ impl RepoState {
             special_skip_indices: Vec::new(),
             non_utf8_auto_indices: Vec::new(),
             content_loaded: false,
+            search_scopes: Vec::new(),
             content_partial: false,
             content_bytes: 0,
             trigrams: None,
@@ -172,6 +175,7 @@ impl RepoState {
         self.content_bytes = 0;
         self.trigrams = None;
         self.content_loaded = false;
+        self.search_scopes.clear();
         self.content_partial = mark_partial;
         self.refresh_decode_skip_indices();
     }
@@ -441,16 +445,20 @@ impl RepoHandle {
     /// - Ephemeral temp dirs (no OS handle held so Windows `fs.rmSync` never hits `EBUSY`): fast parallel
     ///   catalog diff preserving unchanged `Arc<str>` + trigrams.
     pub fn sync_if_needed(&self, want_content: bool) {
+        self.sync_content(want_content, &[]);
+    }
+
+    pub(super) fn sync_content(&self, want_content: bool, requested: &[SearchContentScope]) {
         // Ultra-fast warm path: skip only when no sync is in flight and no dirty events exist.
         // Re-check `sync_in_flight` while holding `dirty` so a concurrent sync that already
         // drained `dirty` cannot be bypassed before committing its new state.
         if !self.sync_in_flight.load(Ordering::Acquire) {
             let state = self.state.read();
-            let content_ready = state.content_loaded || state.content_partial;
+            let content_ready = state.covers_request(requested) || state.content_partial;
             if state.initialized && state.watcher_active && (!want_content || content_ready) {
                 let dirty = self.dirty.lock();
                 let now = Instant::now();
-                let unreadable_due = (want_content || state.content_loaded)
+                let unreadable_due = (want_content || state.trigrams.is_some())
                     && dirty
                         .pending_unreadable
                         .values()
@@ -476,14 +484,17 @@ impl RepoHandle {
             }
 
             // Double-check after acquiring singleflight sync lock.
-            let (initialized, watcher_active, content_loaded, content_partial) = {
+            let (initialized, watcher_active, has_content, scopes) = {
                 let state = self.state.read();
-                (
-                    state.initialized,
-                    state.watcher_active,
-                    state.content_loaded,
-                    state.content_partial,
-                )
+                let has_content = state.trigrams.is_some();
+                let scopes = if !has_content {
+                    requested.to_vec()
+                } else if !want_content || state.covers_request(requested) {
+                    state.search_scopes.clone()
+                } else {
+                    Vec::new()
+                };
+                (state.initialized, state.watcher_active, has_content, scopes)
             };
 
             if !initialized {
@@ -507,7 +518,12 @@ impl RepoHandle {
                     d.worktree_event_dirty = false;
                     (gm, we)
                 };
-                self.full_catalog_sync_with_retries(watcher_ok, want_content, &HashMap::new());
+                self.full_catalog_sync_with_retries(
+                    watcher_ok,
+                    want_content,
+                    &scopes,
+                    &HashMap::new(),
+                );
                 if pre_git_meta_dirty || pre_worktree_event_dirty {
                     let mut state = self.state.write();
                     if pre_git_meta_dirty {
@@ -544,7 +560,7 @@ impl RepoHandle {
                         for (key, (_, _, attempts)) in d.pending_unreadable.drain() {
                             due_attempts.insert(key, attempts);
                         }
-                    } else if (want_content || content_loaded) && !d.pending_unreadable.is_empty() {
+                    } else if (want_content || has_content) && !d.pending_unreadable.is_empty() {
                         let due_keys: Vec<PathBuf> = d
                             .pending_unreadable
                             .iter()
@@ -588,18 +604,20 @@ impl RepoHandle {
                 let watcher_active = watcher_active || watcher_restarted;
                 if !watcher_active {
                     // A directory without a watcher uses a parallel diff walk on every access.
-                    let load = want_content || content_loaded;
+                    let load = want_content || has_content;
                     self.full_catalog_sync_with_retries(
                         false,
                         load,
+                        &scopes,
                         &drained.due_unreadable_attempts,
                     );
                     load
                 } else if drained.full_rescan || watcher_restarted {
-                    let load = want_content || content_loaded;
+                    let load = want_content || has_content;
                     self.full_catalog_sync_with_retries(
                         true,
                         load,
+                        &scopes,
                         &drained.due_unreadable_attempts,
                     );
                     load
@@ -613,26 +631,27 @@ impl RepoHandle {
                             &drained.due_unreadable_attempts,
                         );
                         if need_full {
-                            let load = want_content || content_loaded;
+                            let load = want_content || has_content;
                             self.full_catalog_sync_with_retries(
                                 true,
                                 load,
+                                &scopes,
                                 &drained.due_unreadable_attempts,
                             );
                             ran_full = true;
                             updated_content = load;
                         } else {
-                            updated_content = content_loaded;
+                            updated_content = has_content;
                         }
                     }
 
-                    if !ran_full && want_content && !content_loaded && !content_partial {
+                    if !ran_full && want_content {
                         let (loaded_now, partial_now) = {
                             let s = self.state.read();
-                            (s.content_loaded, s.content_partial)
+                            (s.covers_request(requested), s.content_partial)
                         };
                         if !loaded_now && !partial_now {
-                            self.populate_content_and_trigrams();
+                            self.populate_content_and_trigrams(&scopes);
                             updated_content = true;
                         }
                     }
@@ -644,7 +663,7 @@ impl RepoHandle {
         // Enforce cross-repo LRU budget strictly AFTER releasing `sync_lock` and `sync_in_flight`
         // so concurrent syncs across repositories can never form an AB-BA lock cycle.
         if did_load_content
-            && self.state.read().content_loaded
+            && self.state.read().trigrams.is_some()
             && let Some(registry) = self.budget_registry.as_ref().and_then(Weak::upgrade)
         {
             registry.enforce_memory_budget(&self.root);
@@ -783,7 +802,7 @@ impl RepoHandle {
     pub(super) fn populate_content_under_sync_lock_for_test(&self) {
         let _sync = self.sync_lock.lock();
         let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
-        self.populate_content_and_trigrams();
+        self.populate_content_and_trigrams(&[]);
     }
 
     #[cfg(test)]

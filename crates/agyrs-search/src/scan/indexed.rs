@@ -518,7 +518,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
     if !state.initialized
         || state.has_symlinks
         || state.catalog_truncated
-        || !state.content_loaded
+        || !state.covers_search_content(&sub_prefix, query.file_type.as_deref())
         || state.content_partial
         || has_blind_spot_scope_mismatch(&state, &sub_prefix, query, &[glob_filter.as_ref()])
         || !is_indexed_subdir_tracked(&state, &sub_prefix)
@@ -815,7 +815,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         } else {
             let state_guard = repo.read_state();
             if state_guard.catalog_generation != expected_generation
-                || !state_guard.content_loaded
+                || !state_guard.covers_search_content(&sub_prefix, query.file_type.as_deref())
                 || state_guard.content_partial
                 || state_guard.has_symlinks
                 || state_guard.catalog_truncated
@@ -882,7 +882,8 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 } else {
                     let state_guard = repo.read_state();
                     if state_guard.catalog_generation != expected_generation
-                        || !state_guard.content_loaded
+                        || !state_guard
+                            .covers_search_content(&sub_prefix, query.file_type.as_deref())
                         || state_guard.content_partial
                         || state_guard.has_symlinks
                         || state_guard.catalog_truncated

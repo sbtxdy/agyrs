@@ -1323,3 +1323,93 @@ async fn warm_glob_sort_by_mtime_scans_past_2000_entries_for_newest_file() {
         out.text
     );
 }
+
+#[tokio::test]
+async fn filtered_cold_batch_loads_only_its_subtrees_and_types_then_extends_coverage() {
+    use agyrs_core::workspace::IndexedDecodeKind;
+
+    let ws = TempWorkspace::new("filtered-content-coverage");
+    std::fs::create_dir(ws.root.join(".git")).unwrap();
+    ws.write_file("src/a.RS", "marker rust\n");
+    ws.write_file("src/b.py", "marker python\n");
+    ws.write_file("src/c.md", "marker markdown\n");
+    ws.write_file("elsewhere/d.rs", "marker outside src\n");
+    ws.write_file("scripts/e.py", "marker script\n");
+
+    let cfg = hot_config();
+    let root = ws.root.as_path();
+    let run_pair = |queries: serde_json::Value| async move {
+        let request = json!({"queries": queries});
+        let output = run_batch_search(request.clone(), root, cfg, Arc::new(NoopAstAnalyzer)).await;
+        let disk = run_batch_search(
+            request,
+            root,
+            SearchRuntimeConfig::default(),
+            Arc::new(NoopAstAnalyzer),
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.text);
+        assert_eq!(output.text, disk.text);
+    };
+    let scope = json!([
+        { "type": "text", "pattern": "marker", "file_type": "rust", "path": "src" },
+        { "type": "regex", "pattern": "mark.r", "file_type": "py", "path": "scripts" }
+    ]);
+    run_pair(scope.clone()).await;
+    let engine = cfg.workspace_engine.unwrap();
+    let repo = engine.get_tracked_repo(&ws.root).unwrap();
+    let retained = {
+        let state = repo.read_state();
+        assert!(!state.content_loaded);
+        for p in ["src/b.py", "src/c.md", "elsewhere/d.rs"] {
+            assert_eq!(
+                state.files[state.path_to_idx[p]].decode_kind,
+                IndexedDecodeKind::Unloaded
+            );
+        }
+        assert!(
+            state.files[state.path_to_idx["scripts/e.py"]]
+                .text
+                .is_some()
+        );
+        Arc::clone(
+            state.files[state.path_to_idx["src/a.RS"]]
+                .text
+                .as_ref()
+                .unwrap(),
+        )
+    };
+    run_pair(scope.clone()).await;
+    run_pair(json!([{ "type": "text", "pattern": "marker", "file_type": ".RS", "path": "src" }]))
+        .await;
+    assert!(!repo.read_state().content_loaded);
+    let changed = ws.write_file("scripts/e.py", "different\n");
+    repo.apply_write_through(&[changed]);
+    run_pair(scope).await;
+    assert!(!repo.read_state().content_loaded);
+
+    run_pair(json!([{ "type": "text", "pattern": "marker" }])).await;
+    {
+        let state = repo.read_state();
+        assert!(state.content_loaded);
+        assert!(Arc::ptr_eq(
+            &retained,
+            state.files[state.path_to_idx["src/a.RS"]]
+                .text
+                .as_ref()
+                .unwrap()
+        ));
+    }
+    repo.evict_content();
+    assert!(!repo.read_state().covers_search_content("src", Some("rust")));
+
+    // A catalog-only initialization must take the same filtered path on the next content load.
+    run_pair(json!([{ "type": "glob", "pattern": "*.rs" }])).await;
+    run_pair(json!([{ "type": "text", "pattern": "marker", "file_type": "rs" }])).await;
+    let state = repo.read_state();
+    assert!(!state.content_loaded);
+    assert_eq!(
+        state.files[state.path_to_idx["src/c.md"]].decode_kind,
+        IndexedDecodeKind::Unloaded
+    );
+}

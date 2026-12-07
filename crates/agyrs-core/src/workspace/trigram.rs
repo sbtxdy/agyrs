@@ -5,7 +5,7 @@
 //! candidate list (or `TrigramQueryResult::All` is returned when sound pruning is
 //! not possible), and downstream exact verification preserves 100% accuracy.
 
-use super::trigram_hash::{FastU32BuildHasher, FastU32Map, TrigramDedupTable};
+use super::trigram_hash::{FastU32BuildHasher, FastU32Map, TrigramDedupTable, trigram_hash};
 use rayon::prelude::*;
 use regex_syntax::hir::{Class, Hir, HirKind};
 use std::cell::RefCell;
@@ -194,7 +194,9 @@ impl TrigramIndex {
 
     #[inline]
     fn shard_idx(tri: u32) -> usize {
-        (tri as usize) & (POSTING_SHARDS - 1)
+        // Partition on high hash bits so entries in a shard can still use every
+        // low bucket in its HashMap.
+        (trigram_hash(tri) >> (u32::BITS - POSTING_SHARDS.ilog2())) as usize
     }
 
     fn compute_approx_bytes(&self) -> usize {
@@ -206,6 +208,26 @@ impl TrigramIndex {
             .sum();
         let file_entries: usize = self.file_trigrams.values().map(vec_entry_bytes).sum();
         posting_entries + file_entries + self.overflow_files.capacity() * 4
+    }
+
+    /// Extend a scoped index with previously unloaded, distinct file IDs.
+    /// For a majority-new expansion, reuse the retained vectors to emit sorted
+    /// posting lists once instead of inserting each new ID into the middle.
+    pub(super) fn extend_new_files(mut self, mut entries: Vec<(u32, Option<Vec<u32>>)>) -> Self {
+        let retained_count = self.file_trigrams.len() + self.overflow_files.len();
+        if entries.len() < Self::PARALLEL_BATCH_THRESHOLD || entries.len() < retained_count {
+            self.batch_update_files(&[], entries);
+            return self;
+        }
+        drop(self.shards);
+        entries.reserve(retained_count);
+        entries.extend(
+            self.file_trigrams
+                .into_iter()
+                .map(|(id, tris)| (id, Some(tris))),
+        );
+        entries.extend(self.overflow_files.into_iter().map(|id| (id, None)));
+        Self::build_from_files(entries)
     }
 
     /// Incrementally removes `file_id` from all posting lists.
@@ -784,6 +806,50 @@ mod tests {
             idx.query_regex(r"extract_symbols|ab", true),
             TrigramQueryResult::All
         );
+    }
+
+    #[test]
+    fn expanded_index_preserves_interleaved_ids_and_overflow_in_both_update_paths() {
+        let retained = vec![(4, extract_unique_trigrams(b"old shared")), (7, None)];
+        let added = [
+            (3, extract_unique_trigrams(b"new shared")),
+            (8, None),
+            (1, extract_unique_trigrams(b"only new")),
+            (6, extract_unique_trigrams(b"new shared again")),
+        ];
+        for n in [1, added.len()] {
+            let expected = TrigramIndex::build_from_files(
+                retained.iter().chain(&added[..n]).cloned().collect(),
+            );
+            let mut actual = TrigramIndex::build_from_files(retained.clone())
+                .extend_new_files(added[..n].to_vec());
+            assert_eq!(actual.shards, expected.shards);
+            assert_eq!(actual.overflow_files, expected.overflow_files);
+            assert_eq!(actual.file_trigrams, expected.file_trigrams);
+            assert_eq!(actual.approx_bytes(), actual.compute_approx_bytes());
+            actual.remove_file(4);
+            actual.remove_file(7);
+            let fresh = TrigramIndex::build_from_files(added[..n].to_vec());
+            assert_eq!(actual.shards, fresh.shards);
+            assert_eq!(actual.overflow_files, fresh.overflow_files);
+        }
+    }
+
+    #[test]
+    fn trigram_dedup_rehashes_retained_keys_into_their_new_slots() {
+        let mut table = TrigramDedupTable::new(2048);
+        table.reset_for(40);
+        let keys: Vec<_> = (0..=255).map(|first| (first << 16) | 0x6172).collect();
+        for &key in &keys {
+            assert!(table.insert(key));
+        }
+        table.grow_preserving(&keys);
+        for &key in &keys {
+            assert!(!table.insert(key));
+            assert!(table.insert(key ^ 1));
+        }
+        table.reset_for(40);
+        assert!(keys.iter().all(|&key| table.insert(key)));
     }
 
     #[test]

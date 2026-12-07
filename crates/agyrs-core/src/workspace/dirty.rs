@@ -38,6 +38,7 @@ impl RepoHandle {
             rel_posix: String,
             abs_path: PathBuf,
             new_fp: FileFingerprint,
+            load_content: bool,
         }
 
         struct PendingRemove {
@@ -95,7 +96,7 @@ impl RepoHandle {
         // targeting the same file never emit duplicate/conflicting trigram updates.
         {
             let state = self.state.read();
-            content_loaded = state.content_loaded;
+            content_loaded = state.trigrams.is_some();
             has_symlinks = state.has_symlinks;
             let mut seen_update_ids: HashSet<u32> = HashSet::with_capacity(stat_results.len());
             let mut seen_remove_ids: HashSet<u32> = HashSet::new();
@@ -139,6 +140,8 @@ impl RepoHandle {
                                 rel_posix: f.rel_posix.clone(),
                                 abs_path: f.abs_path.clone(),
                                 new_fp: FileFingerprint::from_metadata(&meta),
+                                load_content: state.content_loaded
+                                    || state.search_scopes.iter().any(|s| s.matches(&f.rel_posix)),
                             });
                         }
                     }
@@ -184,15 +187,16 @@ impl RepoHandle {
         {
             if updates.len() == 1 {
                 let u = &updates[0];
-                vec![Some(read_and_decode_for_index(
-                    &u.abs_path,
-                    &u.rel_posix,
-                    u.new_fp.len,
-                ))]
+                vec![
+                    u.load_content.then(|| {
+                        read_and_decode_for_index(&u.abs_path, &u.rel_posix, u.new_fp.len)
+                    }),
+                ]
             } else {
                 let targets: Vec<LoadTarget> = updates
                     .iter()
                     .enumerate()
+                    .filter(|(_, u)| u.load_content)
                     .map(|(pos, u)| (pos, u.abs_path.clone(), u.rel_posix.clone(), u.new_fp.len))
                     .collect();
                 let mut slots: Vec<Option<LoadedFileContent>> =
@@ -220,12 +224,11 @@ impl RepoHandle {
 
             let mut loaded_iter = loaded_by_pos.into_iter();
             for upd in updates {
+                let loaded = loaded_iter.next().flatten();
                 let Some(file) = state.files.get_mut(upd.idx) else {
-                    let _ = loaded_iter.next();
                     continue;
                 };
                 if file.id != upd.file_id {
-                    let _ = loaded_iter.next();
                     continue;
                 }
                 let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
@@ -234,8 +237,8 @@ impl RepoHandle {
                     manifest_changed = true;
                 }
 
-                if state.content_loaded && !budget_exceeded {
-                    let loaded = loaded_iter.next().flatten().unwrap_or_else(|| {
+                if upd.load_content && !budget_exceeded {
+                    let loaded = loaded.unwrap_or_else(|| {
                         read_and_decode_for_index(&upd.abs_path, &upd.rel_posix, upd.new_fp.len)
                     });
                     state.content_bytes = state.content_bytes.saturating_sub(old_bytes);
@@ -274,7 +277,6 @@ impl RepoHandle {
                         tri_remove_ids.push(upd.file_id);
                     }
                 } else {
-                    let _ = loaded_iter.next();
                     resolved_paths.push(upd.abs_path);
                     state.files[upd.idx].fingerprint = upd.new_fp;
                     state.files[upd.idx].text = None;
@@ -348,7 +350,7 @@ impl RepoHandle {
             if content_changed || removed_any {
                 self.incremental_sync_count.fetch_add(1, Ordering::Relaxed);
             }
-            state.watcher_active && state.content_loaded
+            state.watcher_active && state.trigrams.is_some()
         };
 
         self.sync_unreadable_retries(
