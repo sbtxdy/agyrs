@@ -7,6 +7,8 @@ description: Windows shell MCP server (bash/pwsh/python/wsl) with foreground han
 
 Native Windows shell server for Git, builds, tests, scripts and native programs (runs outside any sandbox with full user permissions; one-shot CLI `agyrs exec --stdin-json` runs directly without MCP confirmation).
 
+Check the current session's `tools/list` before using any MCP route in this guide. If a follow-up tool is unavailable, use a reachable option in the receipt or ask the operator of the originating process for its output.
+
 ## Runtime Selection
 
 | Scenario | Call shape | Notes |
@@ -54,7 +56,7 @@ agyrs port-listeners <PORT> --check-excluded --json # Windows TCP listeners + ex
 agyrs file-locks "<ABS_PATH>" --json                # up to 16 processes holding file handles
 ```
 
-- **Filtered sessions**: Use the current `tools/list` to check which actions are available. With only `job_list`, report the job summary. If more detail is needed, request an authorized inspection session exposing `job_wait` or `log_read`.
+- **Filtered sessions**: With only `job_list`, report the available summary. Job and log IDs belong to their originating MCP process. For unavailable details, request output from an authorized operator of that process. A new process cannot look up the old ID.
 - **Direct CLI**: `agyrs schema [TOOL] [--pretty]`, `agyrs audit [clean]`, or `agyrs exec` (mutually exclusive: named flags, single JSON arg, or `--stdin-json` / `-`; optional `--pretty`, `--log-dir DIR`).
 
 ## Anti-Patterns
