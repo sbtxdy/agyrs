@@ -2,7 +2,7 @@
 
 use crate::edit_services::EditServices;
 use crate::protocol::{RegisteredTool, ToolCallOverrides, extract_abs_targets_for_tool};
-use agyrs_analyze::{run_dep_graph, run_diff_impact};
+use agyrs_analyze::{run_affected_tests_json, run_dep_graph, run_diff_impact};
 use agyrs_core::limits::{
     DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS, DEFAULT_VERIFY_MAX_CHARS,
     DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS, MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS,
@@ -136,6 +136,7 @@ async fn dispatch_tool(
         "quick_outline" => run_quick_outline(args, &cwd, cfg).await,
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
         "dep_graph" => run_dep_graph(args, &cwd, cfg, ctx.analyzer).await,
+        "affected_tests" => run_affected_tests_json(args, &cwd, cfg, ctx.analyzer).await,
         other => ToolOutput::err(format!("Unknown tool: {other}")),
     }
 }
@@ -187,6 +188,11 @@ pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
         name: "dep_graph",
         cli_subcommand: "dep-graph",
         extract_absolute_targets: |a| extract_abs_targets_for_tool("dep_graph", a),
+    },
+    IpcCodeToolSpec {
+        name: "affected_tests",
+        cli_subcommand: "affected-tests",
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("affected_tests", a),
     },
 ];
 

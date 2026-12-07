@@ -64,12 +64,7 @@ pub fn suppress_wer_dialogs() {
     }
 }
 
-/// Checks whether a Windows process with `pid` is currently alive.
-///
-/// Prefers `WaitForSingleObject(handle, 0) == WAIT_TIMEOUT` to avoid ambiguity when a process
-/// exits with code `259` (`STILL_ACTIVE`), falling back to `GetExitCodeProcess` if `SYNCHRONIZE`
-/// access is denied.
-pub fn is_pid_alive(pid: u32) -> bool {
+fn check_pid_alive(pid: u32, treat_access_denied_as_alive: bool) -> bool {
     if pid == 0 {
         return false;
     }
@@ -89,12 +84,30 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     let Some(handle) = open_process_query(pid) else {
         // `ERROR_ACCESS_DENIED` means the PID exists (e.g. elevated/protected process).
-        return last_error_code() == ERROR_ACCESS_DENIED;
+        return treat_access_denied_as_alive && last_error_code() == ERROR_ACCESS_DENIED;
     };
     let mut exit_code: u32 = 0;
     // SAFETY: `handle` is a valid process handle opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
     let ok = unsafe { GetExitCodeProcess(handle.as_raw(), &mut exit_code) };
     ok != 0 && exit_code == STILL_ACTIVE_CODE
+}
+
+/// Checks whether a Windows process with `pid` is currently alive.
+///
+/// Prefers `WaitForSingleObject(handle, 0) == WAIT_TIMEOUT` to avoid ambiguity when a process
+/// exits with code `259` (`STILL_ACTIVE`), falling back to `GetExitCodeProcess` if `SYNCHRONIZE`
+/// access is denied.
+pub fn is_pid_alive(pid: u32) -> bool {
+    check_pid_alive(pid, true)
+}
+
+/// Checks whether a same-user owned process with `pid` is currently alive.
+///
+/// Unlike [`is_pid_alive`], `ERROR_ACCESS_DENIED` returns `false` because same-user
+/// artifacts (`agyrs` supervisors/sessions/spills) are always queryable by the owning user,
+/// so `ACCESS_DENIED` indicates Windows reused the PID for an elevated or system process.
+pub fn is_owned_pid_alive(pid: u32) -> bool {
+    check_pid_alive(pid, false)
 }
 
 /// Returns the process creation timestamp as Unix epoch milliseconds via `GetProcessTimes`.
@@ -158,12 +171,14 @@ mod tests {
         suppress_wer_dialogs();
         assert!(active_code_page() > 0);
         assert!(!is_pid_alive(0));
+        assert!(!is_owned_pid_alive(0));
         assert!(process_start_ms(0).is_none());
         assert!(process_creation_time_100ns(0).is_none());
         assert!(!is_same_process_alive(0, 1));
 
         let self_pid = std::process::id();
         assert!(is_pid_alive(self_pid));
+        assert!(is_owned_pid_alive(self_pid));
         let started = process_start_ms(self_pid).expect("self process start time should be Some");
         // Must be a plausible Unix epoch ms after 2020-01-01.
         assert!(

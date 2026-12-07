@@ -16,7 +16,7 @@ use uuid::Uuid;
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 
 pub const SPILL_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
-pub const DEAD_OWNER_MAX_AGE_MS: u64 = 2 * 60 * 60 * 1000;
+pub const DEAD_OWNER_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const PID_REUSE_JITTER_MS: u64 = 2_000;
 const SPILL_WRITE_BUF_BYTES: usize = 64 * 1024;
 
@@ -465,7 +465,7 @@ pub fn clean_orphaned_spill_dir() -> SpillCleanReport {
         true,
         now_epoch_ms(),
         SPILL_TOTAL_CAP_BYTES,
-        crate::win32::is_pid_alive,
+        crate::win32::is_owned_pid_alive,
         crate::win32::process_start_ms,
     )
 }
@@ -476,7 +476,7 @@ pub fn clean_spill_dir_at(dir: &Path, force: bool) -> SpillCleanReport {
         force,
         now_epoch_ms(),
         SPILL_TOTAL_CAP_BYTES,
-        crate::win32::is_pid_alive,
+        crate::win32::is_owned_pid_alive,
         crate::win32::process_start_ms,
     )
 }

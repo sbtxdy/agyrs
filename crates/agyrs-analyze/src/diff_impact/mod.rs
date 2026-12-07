@@ -268,6 +268,35 @@ pub async fn run_diff_impact_request(
     run_diff_analysis(request, base_cwd, config, ast_analyzer, false).await
 }
 
+async fn unborn_staged_hint_if_needed(
+    repo_root: &Path,
+    scope_label: &str,
+    repo_paths: &[String],
+    deadline: Instant,
+) -> &'static str {
+    if scope_label != "INDEX..WORKTREE" {
+        return "";
+    }
+    let mut args = vec![
+        "diff".to_string(),
+        "--cached".to_string(),
+        "--name-only".to_string(),
+    ];
+    args.extend(build_diff_pathspec_args(repo_paths));
+    let out = run_git(
+        repo_root,
+        &args,
+        remaining_timeout_ms(deadline, GIT_DIFF_TIMEOUT_MS),
+        64 * 1024,
+    )
+    .await;
+    if git_ok(&out) && !out.stdout.is_empty() {
+        "\nHint: repository has no HEAD commit yet and has staged changes; re-run with --staged to inspect them."
+    } else {
+        ""
+    }
+}
+
 pub(crate) async fn run_diff_analysis(
     request: DiffImpactRequest,
     base_cwd: &Path,
@@ -394,6 +423,15 @@ pub(crate) async fn run_diff_analysis(
     .into_iter()
     .map(str::to_string)
     .collect();
+
+    if let Some(BaseRefSpec::Single(ref_name)) = &base_spec
+        && ref_name == "HEAD"
+        && !git_has_head(&repo_root, deadline).await
+    {
+        return ToolOutput::err(
+            "Error: repository has no HEAD commit yet; use --staged to inspect staged changes before the first commit.",
+        );
+    }
 
     let (old_source, new_source, scope_label, check_untracked) = if staged {
         diff_args.push("--cached".to_string());
@@ -527,11 +565,12 @@ pub(crate) async fn run_diff_analysis(
             .collect();
         if paths.is_empty() {
             if checks_only {
-                let budgeted = enforce_char_and_byte_budget(
-                    "No git diff changes detected; no affected tests to suggest.",
-                    budget.chars,
-                    budget.bytes,
-                );
+                let hint =
+                    unborn_staged_hint_if_needed(&repo_root, &scope_label, &repo_paths, deadline)
+                        .await;
+                let msg =
+                    format!("No git diff changes detected; no affected tests to suggest.{hint}");
+                let budgeted = enforce_char_and_byte_budget(&msg, budget.chars, budget.bytes);
                 if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
                     engine.put_diff_cache(key, budgeted.clone());
                 }
@@ -561,6 +600,9 @@ pub(crate) async fn run_diff_analysis(
                 return ToolOutput::err("Test discovery worker failed.");
             };
             if checks_only {
+                if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
+                    engine.put_diff_cache(key, text.clone());
+                }
                 return ToolOutput::ok(text);
             }
             Some(text)
@@ -782,7 +824,10 @@ pub(crate) async fn run_diff_analysis(
     }
 
     if pairs.is_empty() {
-        let msg = format_no_diff_output(&remaining_untracked);
+        let mut msg = format_no_diff_output(&remaining_untracked);
+        let hint =
+            unborn_staged_hint_if_needed(&repo_root, &scope_label, &repo_paths, deadline).await;
+        msg.push_str(hint);
         let budgeted = append_checks(enforce_char_and_byte_budget(&msg, max_chars, max_bytes));
         if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
             engine.put_diff_cache(key, budgeted.clone());

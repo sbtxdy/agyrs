@@ -52,7 +52,12 @@ fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
     Ok(())
 }
 
+const ORPHAN_TX_GRACE: Duration = Duration::from_secs(60);
 fn collect_orphans(base: &Path) {
+    collect_orphans_with_grace(base, ORPHAN_TX_GRACE);
+}
+
+fn collect_orphans_with_grace(base: &Path, grace: Duration) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };
@@ -72,24 +77,54 @@ fn collect_orphans(base: &Path) {
             continue;
         };
         if !meta.is_dir()
+            || meta.file_type().is_symlink()
             || !meta
                 .modified()
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|d| d > Duration::from_secs(86_400))
+                .is_some_and(|d| d > grace)
         {
             continue;
         }
         // The OS releases this lease on process death; a live session holds it even during idle hours.
-        let Ok(lease) = File::open(path.join("owner.lock")) else {
-            continue;
-        };
-        if lease.try_lock().is_err() {
-            continue;
+        match File::open(path.join("owner.lock")) {
+            Ok(lease) => {
+                if lease.try_lock().is_err() {
+                    continue;
+                }
+                drop(lease);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => continue,
         }
-        drop(lease);
         let _ = fs::remove_dir_all(path);
     }
+}
+
+fn resolve_tx_store_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|base| base.join("agyrs").join("tx"))
+}
+
+/// Sweeps orphaned checkpoint transaction directories left by exited processes.
+pub fn sweep_orphan_tx_dirs() {
+    let Some(store) = resolve_tx_store_dir() else {
+        return;
+    };
+    if let Some(parent) = store.parent()
+        && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+    {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(&store) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    collect_orphans(&store);
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -104,11 +139,8 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 impl Session {
     pub fn open(root: &Path) -> io::Result<Self> {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+        let store = resolve_tx_store_dir()
             .ok_or_else(|| io::Error::other("private runtime directory unavailable"))?;
-        let store = base.join("agyrs").join("tx");
         if crate::commit::fs_ops::inside_writable_workspace(
             &agyrs_core::paths::canonicalize_best_effort(&store),
             root,
@@ -291,5 +323,53 @@ mod limit_tests {
         assert_eq!(format_byte_limit(128 * 1024 * 1024), "128 MiB");
         assert_eq!(format_byte_limit(64 * 1024), "64 KiB");
         assert_eq!(format_byte_limit(1500), "1500 B");
+    }
+
+    #[test]
+    fn collect_orphans_reclaims_unlocked_and_missing_lock_dirs_while_keeping_live_and_fresh() {
+        let base = std::env::temp_dir().join(format!(
+            "ag-tx-orphan-{}-{}",
+            std::process::id(),
+            now_ms() % 100_000
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        let unlocked_dir = base.join("11111-0123456789abcdef");
+        let missing_lock_dir = base.join("22222-0123456789abcdef");
+        let live_dir = base.join("33333-0123456789abcdef");
+        fs::create_dir_all(&unlocked_dir).unwrap();
+        fs::create_dir_all(&missing_lock_dir).unwrap();
+        fs::create_dir_all(&live_dir).unwrap();
+
+        fs::write(unlocked_dir.join("owner.lock"), b"").unwrap();
+        let live_lock = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .read(true)
+            .open(live_dir.join("owner.lock"))
+            .unwrap();
+        live_lock.lock().unwrap();
+
+        // Advance clock past a tiny grace window, then sweep.
+        std::thread::sleep(Duration::from_millis(30));
+        collect_orphans_with_grace(&base, Duration::from_millis(10));
+        assert!(!unlocked_dir.exists(), "unlocked orphan dir must be swept");
+        assert!(
+            !missing_lock_dir.exists(),
+            "orphan dir missing owner.lock past grace must be swept"
+        );
+        assert!(live_dir.exists(), "locked live tx dir must be preserved");
+
+        // Fresh directory missing owner.lock within 60s grace must be preserved.
+        let fresh_dir = base.join("44444-0123456789abcdef");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        collect_orphans(&base);
+        assert!(
+            fresh_dir.exists(),
+            "fresh dir within 60s grace must not be removed"
+        );
+
+        drop(live_lock);
+        let _ = fs::remove_dir_all(&base);
     }
 }

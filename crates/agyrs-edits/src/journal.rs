@@ -21,6 +21,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use storage::sweep_orphan_tx_dirs;
+
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 fn with_session<T>(

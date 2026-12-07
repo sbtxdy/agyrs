@@ -5,7 +5,7 @@ description: Standalone agyrs CLI playbook (snapshot, search, outline, read, app
 
 # `agyrs` CLI Playbook (No-MCP / Shell Fallback)
 
-Use directly for CLI-only analysis/diagnostics (`diff-impact`, `dep-graph`, `affected-tests`, `verify`, `snapshot`, `doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) or when **`agyrs` MCP tools are unavailable** (subagents, sandboxes, CI, shell pipes). When MCP tools are loaded, `diff-impact` and `dep-graph` still reuse the resident `--ipc` workspace caches automatically; prefer MCP directly for the 12 loaded tools for lower Windows latency.
+Use directly for CLI-only analysis/diagnostics (`diff-impact`, `dep-graph`, `affected-tests`, `verify`, `snapshot`, `doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) or when **`agyrs` MCP tools are unavailable** (subagents, sandboxes, CI, shell pipes). When MCP tools are loaded, `diff-impact`, `dep-graph`, and `affected-tests` still reuse the resident `--ipc` workspace caches automatically; prefer MCP directly for the 12 loaded tools for lower Windows latency.
 
 ## Command Selection
 
@@ -17,8 +17,8 @@ Use directly for CLI-only analysis/diagnostics (`diff-impact`, `dep-graph`, `aff
 | Search / glob / read-only git | `agyrs search [FLAGS] <PATTERN>` | Single query (`--max-depth 1..=32`, `--role def\|ref`, `--code-only`, `-m count --enclosing`); 1–20 queries via `--json-stdin` |
 | Atomic edits (1–100 files) | `agyrs apply --json-stdin\|--json-file <FILE>` | CAS + rollback, flat single-hunk shorthand or `hunks[]`, whole-line `end_target`/`insert`, `--syntax-check strict\|warn`, `--strict-rev`, `--verify-timeout-ms`, `--rollback-on-verify-fail`, `[api-impact]` |
 | Session checkpoint / undo | `agyrs checkpoint <mark\|list\|diff\|rollback>` | Resident IPC session edits (`rollback last`, `diff TARGET [--path FILE]...`, selective `rollback TARGET --path FILE --dry-run`) |
-| AST diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | `+`/`-`/`[SIG CHANGED]` + cross-file callers (`--base ref\|a..b\|a...b\|main...WORKTREE`, `--with-tests`) |
-| Suggest affected tests | `agyrs affected-tests [FLAGS] [PATHS...]` | Narrow Cargo/JS/Py/Go test commands for diff or paths (`--base`, `--cwd`, `--max-bytes`, `--timeout`) |
+| AST diff & caller blast radius | `agyrs diff-impact [FLAGS] [PATHS...]` | `+`/`-`/`[SIG CHANGED]` + cross-file callers (`--base ref\|a..b\|a...b\|main...WORKTREE`, `--staged`, `--with-tests`; with `HEAD`, omitting `--base` matches `--base HEAD`; before the first commit, `--base HEAD` fails and omitting `--base` hides staged new files — use `--staged`) |
+| Suggest affected tests | `agyrs affected-tests [FLAGS] [PATHS...]` | Narrow Cargo/JS/Py/Go test commands for diff or paths (`--base`, `--staged`, `--cwd`, `--max-bytes`, `--timeout`, `--no-ipc`) |
 | Static module dep graph | `agyrs dep-graph [FLAGS] <PATHS...>` | Zero-LSP deps/rdeps & focus cycles (TS/JS workspaces + tsconfig refs/extends, Rust/Py/Go/C/C++/Vue/Svelte; `-d deps` forward-only) |
 | Compact build/test check | `agyrs verify [FLAGS] [--] <COMMAND...>` | Captures up to 8 MiB, folds green noise, extracts failures (`CI=1 NO_COLOR=1`) |
 | Inspect MCP JSON schemas | `agyrs schema [TOOL] [--pretty]` | Sync single-source schema dump (accepts MCP name or CLI alias) |

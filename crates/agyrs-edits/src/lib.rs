@@ -4,7 +4,7 @@ mod commit;
 mod journal;
 pub use journal::{
     close_checkpoint_session, has_active_checkpoints, run_checkpoint, run_checkpoint_with_services,
-    run_checkpoint_with_writable_dirs,
+    run_checkpoint_with_writable_dirs, sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;

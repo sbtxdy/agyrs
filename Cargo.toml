@@ -64,6 +64,7 @@ similar = "3.2"
 gix-odb = { version = "0.88", features = ["sha1", "sha256"] }
 gix-hash = { version = "0.29", features = ["sha1", "sha256"] }
 gix-object = "0.67"
+sha2 = "0.11"
 notify = "9.0"
 parking_lot = "0.13"
 regex-syntax = "0.8"

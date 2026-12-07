@@ -664,6 +664,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![ws.clone(), extra.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await

@@ -209,6 +209,24 @@ fn exec_options_schema() -> Value {
         .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
 }
 
+fn exec_options_schema_compact() -> Value {
+    let mut schema = exec_options_schema();
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "description".to_string(),
+            json!("Item overrides (same fields as top-level options)."),
+        );
+        if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+            for val in props.values_mut() {
+                if let Some(prop_obj) = val.as_object_mut() {
+                    prop_obj.remove("description");
+                }
+            }
+        }
+    }
+    schema
+}
+
 fn job_start_options_schema() -> Value {
     Obj::new()
         .bool("merge_stderr", DESC_MERGE_STDERR)
@@ -326,7 +344,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .enm("shell", &RUNTIME_NAMES, "Item shell override.")
         .timeout("Item lifetime ms.")
         .bool("login", "Item bash login.")
-        .p("options", exec_options_schema())
+        .p("options", exec_options_schema_compact())
         .build_req(&["command"]);
     let batch_commands = json!({
         "type": "array",
@@ -536,6 +554,16 @@ pub(crate) fn reject_v3_legacy_keys(val: &Value) -> Result<(), String> {
                 check_obj(obj)?;
             }
         }
+        if let Some(commands) = root.get("commands").and_then(Value::as_array) {
+            for item in commands {
+                if let Some(obj) = item.as_object() {
+                    check_obj(obj)?;
+                    if let Some(opts) = obj.get("options").and_then(Value::as_object) {
+                        check_obj(opts)?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -560,5 +588,34 @@ mod tests {
             job_wait["inputSchema"]["properties"]["include_output"]["description"],
             json!("Include output (default !ready; auto-tail on fail/timeout).")
         );
+    }
+
+    #[test]
+    fn exec_batch_item_options_omits_nested_descriptions_while_preserving_constraints() {
+        let exec_def = tool_definition_by_name("exec").expect("exec must exist");
+        let batch_def = tool_definition_by_name("exec_batch").expect("exec_batch must exist");
+
+        let full_props = exec_def["inputSchema"]["properties"]["options"]["properties"]
+            .as_object()
+            .expect("exec options properties");
+        let top_batch_props = batch_def["inputSchema"]["properties"]["options"]["properties"]
+            .as_object()
+            .expect("exec_batch top-level options properties");
+        assert_eq!(top_batch_props, full_props);
+
+        let item_opts =
+            &batch_def["inputSchema"]["properties"]["commands"]["items"]["properties"]["options"];
+        assert_eq!(item_opts["additionalProperties"], json!(false));
+        let compact_props = item_opts["properties"]
+            .as_object()
+            .expect("commands[].options properties");
+        assert_eq!(compact_props.len(), full_props.len());
+        for (key, full_val) in full_props {
+            let compact_val = compact_props.get(key).expect("same option key");
+            let mut stripped = full_val.clone();
+            stripped.as_object_mut().unwrap().remove("description");
+            assert_eq!(compact_val, &stripped, "mismatch for key {key}");
+            assert!(compact_val.get("description").is_none());
+        }
     }
 }

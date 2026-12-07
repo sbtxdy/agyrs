@@ -41,6 +41,8 @@ pub struct SupervisorDiscoveryRecord {
     #[serde(default)]
     pub worker_sha256: Option<String>,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_creation_100ns: Option<u64>,
 }
 
 impl SupervisorDiscoveryRecord {
@@ -167,6 +169,13 @@ impl SupervisorControl {
         ensure_private_dir(&runtime_dir)?;
 
         let pid = std::process::id();
+        let _ = agyrs_mcp::ipc::sweep_stale_discovery_files_with(
+            &runtime_dir,
+            &[SUPERVISOR_DISCOVERY_PREFIX, "session-"],
+            pid,
+            now_unix_ms(),
+            super::reload_cli::is_owned_process_record_alive,
+        );
         let token = generate_session_token();
         let endpoint = format!(r"\\.\pipe\agyrs-sup-{pid}-{}", &token[..8]);
         let first_pipe = ServerOptions::new()
@@ -188,6 +197,7 @@ impl SupervisorControl {
             worker_pid,
             worker_sha256,
             created_at_ms: now_unix_ms(),
+            process_creation_100ns: agyrs_win32::win32::process_creation_time_100ns(pid),
         };
         write_discovery_atomic(&discovery_path, &record)?;
 

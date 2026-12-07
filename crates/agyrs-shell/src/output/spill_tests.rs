@@ -326,3 +326,52 @@ fn clean_spill_dir_refuses_symlink_or_junction_root() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn background_orphan_spill_gc_reclaims_dead_owner_after_ten_minutes_even_under_cap() {
+    let dir = temp_test_dir("orphan-gc-10m");
+    let now = now_epoch_ms();
+    let cur_pid = std::process::id();
+    let dead_pid = cur_pid.saturating_add(900_005);
+    let live_pid = cur_pid.saturating_add(900_006);
+
+    let dead_old = dir.join(format!("{dead_pid}-{}-11111111.log", now - 15 * 60_000));
+    let dead_fresh = dir.join(format!("{dead_pid}-{}-22222222.log", now - 5 * 60_000));
+    let live_old = dir.join(format!("{live_pid}-{}-33333333.log", now - 15 * 60_000));
+
+    let write_with_age = |path: &Path, age_mins: u64| {
+        let f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        f.set_len(256).unwrap();
+        let ts = SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(age_mins * 60))
+            .unwrap_or(UNIX_EPOCH);
+        f.set_modified(ts).unwrap();
+    };
+    write_with_age(&dead_old, 15);
+    write_with_age(&dead_fresh, 5);
+    write_with_age(&live_old, 15);
+
+    let report = clean_spill_dir_at_with_policy(
+        &dir,
+        false,
+        true,
+        now,
+        SPILL_TOTAL_CAP_BYTES,
+        |pid| pid == live_pid,
+        |pid| (pid == live_pid).then_some(now - 20 * 60_000),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(
+        !dead_old.exists(),
+        "dead-owner spill >10m must be reclaimed"
+    );
+    assert!(dead_fresh.exists(), "dead-owner spill <10m must be kept");
+    assert!(live_old.exists(), "live-owner spill must be kept");
+    assert_eq!(report.removed, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

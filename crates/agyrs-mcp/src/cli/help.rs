@@ -20,7 +20,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
-           agyrs affected-tests [--base REF] [PATHS...]             Suggest narrowly scoped tests\n\
+           agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
            agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
@@ -153,7 +153,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "affected-tests" => Some(
-            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [--max-bytes N] [--timeout SEC] [PATHS...]\nExplicit paths work without Git. With --base, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
+            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [--staged] [--max-bytes N] [--timeout SEC] [--no-ipc] [PATHS...]\nExplicit paths work without Git. With --base or --staged, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
         ),
         "read" => Some(
             "Usage: agyrs read [OPTIONS] <SLICES...>\n\

@@ -189,7 +189,7 @@ pub(crate) fn extract_abs_targets_for_tool(
             Some(out)
         }
         "quick_outline" => extract_abs_targets_from_raw(args.get("paths")),
-        "diff_impact" | "dep_graph" | "checkpoint" => {
+        "diff_impact" | "dep_graph" | "affected_tests" | "checkpoint" => {
             extract_abs_targets_from_raw(args.get("paths"))
         }
         _ => None,

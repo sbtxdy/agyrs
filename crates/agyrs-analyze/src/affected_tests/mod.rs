@@ -99,18 +99,60 @@ pub(crate) fn suggest(
         .filter(|p| !root.join(p).is_dir())
         .cloned()
         .collect();
-    let inventory = walk_repo_files(
-        root,
-        root,
-        crate::dep_graph::MAX_SCAN_FILES,
-        deadline,
-        |_, rel| {
-            test_base(Path::new(rel)).is_some()
-                || dirs
+    let inventory = engine
+        .and_then(|eng| {
+            let repo = eng.get_or_create_repo(root);
+            if agyrs_core::paths::canonicalize_best_effort(root) != repo.root() {
+                return None;
+            }
+            repo.sync_if_needed(false);
+            let state = repo.read_state();
+            if !state.initialized || state.has_symlinks || state.catalog_truncated {
+                return None;
+            }
+            // Explicit hidden/ignored directories absent from the tracked catalog fall back to disk walk.
+            if !dirs.iter().all(|d| {
+                state
+                    .files
                     .iter()
-                    .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
-        },
-    );
+                    .any(|f| crate::workspace_io::is_posix_path_in_dir(&f.rel_posix, d))
+            }) {
+                return None;
+            }
+            let mut files = Vec::new();
+            let mut truncated = false;
+            for f in &state.files {
+                if test_base(Path::new(&f.rel_posix)).is_some()
+                    || dirs
+                        .iter()
+                        .any(|d| crate::workspace_io::is_posix_path_in_dir(&f.rel_posix, d))
+                {
+                    if files.len() >= crate::dep_graph::MAX_SCAN_FILES {
+                        truncated = true;
+                        break;
+                    }
+                    files.push(crate::workspace_io::WalkedFile {
+                        abs_path: f.abs_path.clone(),
+                        rel_path: f.rel_posix.clone(),
+                    });
+                }
+            }
+            Some(crate::workspace_io::RepoWalkResult { files, truncated })
+        })
+        .unwrap_or_else(|| {
+            walk_repo_files(
+                root,
+                root,
+                crate::dep_graph::MAX_SCAN_FILES,
+                deadline,
+                |_, rel| {
+                    test_base(Path::new(rel)).is_some()
+                        || dirs
+                            .iter()
+                            .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
+                },
+            )
+        });
     for f in &inventory.files {
         if dirs
             .iter()
@@ -335,6 +377,7 @@ pub(crate) fn suggest(
 pub(crate) async fn for_paths(
     paths: Vec<String>,
     path_limit: usize,
+    max_chars: Option<usize>,
     cwd: &Path,
     config: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
@@ -364,7 +407,7 @@ pub(crate) async fn for_paths(
         }
         relative.push(rel);
     }
-    let (budget, deadline) = compute_analyze_budget(&config, None);
+    let (budget, deadline) = compute_analyze_budget(&config, max_chars);
     spawn_rayon(move || {
         suggest(
             &root,

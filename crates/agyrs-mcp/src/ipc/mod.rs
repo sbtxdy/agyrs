@@ -36,7 +36,22 @@ pub const IPC_CONNECT_HANDSHAKE_TIMEOUT_MS: u64 = 50;
 pub const IPC_SERVER_READ_TIMEOUT_SECS: u64 = 10;
 pub const MAX_DISCOVERY_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_DISCOVERY_SCAN_FILES: usize = 64;
+pub const MAX_DISCOVERY_DIR_ENTRIES: usize = 1024;
 pub const STALE_DISCOVERY_GRACE_MS: u64 = 2_000;
+
+pub type OwnedProcessAliveFn = fn(u32, u64, Option<u64>) -> bool;
+
+static OWNED_PROCESS_ALIVE_HOOK: std::sync::OnceLock<OwnedProcessAliveFn> =
+    std::sync::OnceLock::new();
+
+/// Registers the host platform's owned-process liveness check (`pid`, `created_at_ms`, `process_creation_100ns`).
+pub fn register_owned_process_alive(checker: OwnedProcessAliveFn) {
+    let _ = OWNED_PROCESS_ALIVE_HOOK.set(checker);
+}
+
+pub(crate) fn owned_process_alive_hook() -> Option<OwnedProcessAliveFn> {
+    OWNED_PROCESS_ALIVE_HOOK.get().copied()
+}
 
 pub const ENV_SESSION_IPC: &str = "AGYRS_SESSION_IPC";
 pub const ENV_NO_IPC: &str = "AGYRS_NO_IPC";
@@ -50,6 +65,7 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "quick_outline",
     "diff_impact",
     "dep_graph",
+    "affected_tests",
     "read_slices",
     "checkpoint",
 ];
@@ -147,6 +163,8 @@ pub struct SessionDiscoveryRecord {
     pub roots: Vec<String>,
     #[serde(default)]
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_creation_100ns: Option<u64>,
 }
 
 impl SessionDiscoveryRecord {
@@ -165,6 +183,127 @@ impl SessionDiscoveryRecord {
         rec.roots.retain(|s| !s.is_empty());
         Some(rec)
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DiscoveryIdentity {
+    version: u32,
+    pid: u32,
+    endpoint: String,
+    token: String,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    process_creation_100ns: Option<u64>,
+}
+
+impl DiscoveryIdentity {
+    fn from_json_str(raw: &str) -> Option<Self> {
+        let rec: Self = serde_json::from_str(raw).ok()?;
+        if rec.version != IPC_PROTOCOL_VERSION
+            || rec.endpoint.trim().is_empty()
+            || rec.token.len() < 16
+        {
+            return None;
+        }
+        Some(rec)
+    }
+}
+
+/// Lists bounded regular discovery `.json` files in `dir` matching any of `prefixes`,
+/// sorted by filesystem modification time newest-first.
+pub fn collect_discovery_files_newest_first(dir: &Path, prefixes: &[&str]) -> Vec<PathBuf> {
+    if !is_safe_discovery_dir(dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dated = Vec::new();
+    for entry in entries.flatten().take(MAX_DISCOVERY_DIR_ENTRIES) {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || !prefixes.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_DISCOVERY_FILE_BYTES {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        dated.push((modified, path));
+    }
+    dated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    dated.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Removes a stale discovery file only if past `STALE_DISCOVERY_GRACE_MS` and its
+/// `(token, created_at_ms, endpoint)` still matches on disk.
+/// Returns `true` if removed or already missing, `false` if still within grace or replaced.
+pub fn reclaim_stale_discovery_file_if_unchanged(
+    path: &Path,
+    expected_token: &str,
+    expected_created_at_ms: u64,
+    expected_endpoint: &str,
+    now_ms: u64,
+) -> bool {
+    if now_ms.saturating_sub(expected_created_at_ms) < STALE_DISCOVERY_GRACE_MS {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return true;
+    };
+    let Some(current) = DiscoveryIdentity::from_json_str(&raw) else {
+        return false;
+    };
+    if current.token == expected_token
+        && current.created_at_ms == expected_created_at_ms
+        && current.endpoint == expected_endpoint
+    {
+        let _ = fs::remove_file(path);
+        return true;
+    }
+    false
+}
+
+/// Sweeps dead discovery files in `dir` matching `prefixes` whose owning process is reported dead
+/// by `is_alive`, preserving `self_pid` and records still within `STALE_DISCOVERY_GRACE_MS`.
+pub fn sweep_stale_discovery_files_with<F>(
+    dir: &Path,
+    prefixes: &[&str],
+    self_pid: u32,
+    now_ms: u64,
+    is_alive: F,
+) -> usize
+where
+    F: Fn(u32, u64, Option<u64>) -> bool,
+{
+    let mut reclaimed = 0usize;
+    for path in collect_discovery_files_newest_first(dir, prefixes) {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(rec) = DiscoveryIdentity::from_json_str(&raw) else {
+            continue;
+        };
+        if rec.pid == self_pid || is_alive(rec.pid, rec.created_at_ms, rec.process_creation_100ns) {
+            continue;
+        }
+        if reclaim_stale_discovery_file_if_unchanged(
+            &path,
+            &rec.token,
+            rec.created_at_ms,
+            &rec.endpoint,
+            now_ms,
+        ) {
+            reclaimed += 1;
+        }
+    }
+    reclaimed
 }
 
 /// Resolves the private per-user runtime directory for IPC discovery files.
@@ -459,6 +598,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![],
             created_at_ms: 12345,
+            process_creation_100ns: None,
         };
         let text = serde_json::to_string(&rec.to_json_value()).expect("serialize");
         let parsed = SessionDiscoveryRecord::from_json_str(&text).expect("parse");
@@ -548,6 +688,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -567,6 +708,7 @@ mod tests {
             token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: 1,
+            process_creation_100ns: None,
         };
         write_discovery_file_atomic(&stale_path, &stale_rec).expect("write stale record");
         assert!(stale_path.is_file());
@@ -726,6 +868,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: now_unix_ms(),
+            process_creation_100ns: None,
         };
         write_discovery_file_atomic(&ipc_dir.join("session-stall.json"), &rec)
             .expect("write stall record");
@@ -789,6 +932,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -858,6 +1002,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: now_unix_ms(),
+            process_creation_100ns: None,
         };
         write_discovery_file_atomic(&drop_dir.join("session-drop.json"), &drop_rec)
             .expect("write drop rec");
@@ -904,6 +1049,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: None,
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -989,6 +1135,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: None,
                 plugin_root: Some(plugin_guard),
+                process_creation_100ns: None,
             },
         )
         .await
@@ -1184,6 +1331,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![default_ws.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -1317,6 +1465,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir),
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -1489,8 +1638,10 @@ mod tests {
         );
         assert!(!tools.has_tool("dep_graph"));
         assert!(!tools.has_tool("diff_impact"));
+        assert!(!tools.has_tool("affected_tests"));
         assert!(tools.has_ipc_tool("dep_graph"));
         assert!(tools.has_ipc_tool("diff_impact"));
+        assert!(tools.has_ipc_tool("affected_tests"));
 
         let (_tx, roots_rx) = watch::channel(vec![ws.clone()]);
         let handle = start_ipc_server_for_tools(
@@ -1500,6 +1651,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -1530,7 +1682,96 @@ mod tests {
             di_out.text
         );
 
+        let at_args: Map<String, Value> = json!({ "paths": ["src/b.ts"] })
+            .as_object()
+            .expect("obj")
+            .clone();
+        let at_out =
+            try_forward_tool_in_dir("affected_tests", &at_args, &ws, 9_800, 30, Some(&ipc_dir))
+                .await
+                .expect("affected_tests must hit IPC instead of falling back");
+        assert!(!at_out.is_error, "{}", at_out.text);
+        assert!(
+            at_out.text.contains("Suggested Checks"),
+            "unexpected IPC affected_tests output: {}",
+            at_out.text
+        );
+
         handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
+        use crate::ipc::client::collect_candidates_with;
+
+        let base = short_ipc_test_base("sweep64");
+        let ipc_dir = base.join("rt");
+        let ws = base.join("ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        let ws_str = canonicalize_best_effort(&ws).to_string_lossy().into_owned();
+
+        // Create 80 stale files with older mtime and PIDs sorted alphabetically around the live PID.
+        let now = now_unix_ms();
+        let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for i in 0..80u32 {
+            let pid = 10_000 + i;
+            let p = ipc_dir.join(format!("session-{pid}.json"));
+            let rec = SessionDiscoveryRecord {
+                version: IPC_PROTOCOL_VERSION,
+                pid,
+                endpoint: format!(r"\\.\pipe\agyrs-ipc-dead-{pid}"),
+                token: format!("{pid:032x}"),
+                roots: vec![ws_str.clone()],
+                created_at_ms: now.saturating_sub(100_000),
+                process_creation_100ns: None,
+            };
+            write_discovery_file_atomic(&p, &rec).expect("write stale");
+            let file = fs::File::options().write(true).open(&p).expect("open");
+            let _ = file.set_modified(old_time);
+        }
+
+        // Write a live session whose PID sorts lexicographically late (session-99999.json)
+        // with a newer mtime.
+        let live_pid = 99_999u32;
+        let live_path = ipc_dir.join(format!("session-{live_pid}.json"));
+        let live_rec = SessionDiscoveryRecord {
+            version: IPC_PROTOCOL_VERSION,
+            pid: live_pid,
+            endpoint: format!(r"\\.\pipe\agyrs-ipc-live-{live_pid}"),
+            token: format!("{live_pid:032x}"),
+            roots: vec![ws_str],
+            created_at_ms: now.saturating_sub(50_000),
+            process_creation_100ns: Some(4242),
+        };
+        write_discovery_file_atomic(&live_path, &live_rec).expect("write live");
+
+        // 1. Even with no OS liveness hook, newest-first mtime ordering surfaces live_pid first.
+        let ordered = collect_candidates_with(&ws, Some(&ipc_dir), None);
+        assert!(
+            !ordered.is_empty(),
+            "newest-first scan should find live record"
+        );
+        assert_eq!(ordered[0].pid, Some(live_pid));
+
+        // 2. With a liveness hook reporting only live_pid alive, dead records are skipped &
+        //    reclaimed rather than consuming the 64-file cap, even if the live file had old mtime.
+        let file = fs::File::options()
+            .write(true)
+            .open(&live_path)
+            .expect("open live");
+        let _ = file.set_modified(old_time - std::time::Duration::from_secs(60));
+        let checker = |pid: u32, _: u64, _: Option<u64>| pid == live_pid;
+        let filtered = collect_candidates_with(&ws, Some(&ipc_dir), Some(&checker));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pid, Some(live_pid));
+        assert!(live_path.is_file(), "live discovery file must remain");
+        assert!(
+            !ipc_dir.join("session-10000.json").is_file(),
+            "stale discovery file should have been reclaimed"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

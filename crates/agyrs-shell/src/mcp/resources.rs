@@ -15,7 +15,7 @@ pub(crate) const SKILL_RESOURCE_URI: &str = "skill://agyrs-shell/SKILL.md";
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
-    for byte in digest {
+    for byte in digest.as_slice() {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     hex

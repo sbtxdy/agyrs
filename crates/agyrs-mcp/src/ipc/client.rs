@@ -2,10 +2,10 @@
 
 use super::{
     ENV_IPC_ENDPOINT, ENV_IPC_TOKEN, FrameReadError, IPC_CONNECT_HANDSHAKE_TIMEOUT_MS,
-    IPC_PROTOCOL_VERSION, MAX_DISCOVERY_FILE_BYTES, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES,
-    STALE_DISCOVERY_GRACE_MS, SessionDiscoveryRecord, ipc_disabled_by_env, is_forwardable_tool,
-    is_safe_discovery_dir, match_root_specificity_canon, now_unix_ms, read_bounded_ndjson_line_buf,
-    resolve_ipc_runtime_dir, write_ndjson_value,
+    IPC_PROTOCOL_VERSION, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES, SessionDiscoveryRecord,
+    collect_discovery_files_newest_first, ipc_disabled_by_env, is_forwardable_tool,
+    match_root_specificity_canon, now_unix_ms, read_bounded_ndjson_line_buf,
+    reclaim_stale_discovery_file_if_unchanged, resolve_ipc_runtime_dir, write_ndjson_value,
 };
 use agyrs_core::ToolOutput;
 use agyrs_core::paths::canonicalize_best_effort;
@@ -18,16 +18,15 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::time::{Duration, Instant, timeout};
 
 const MAX_DISCOVERY_CANDIDATES: usize = 3;
-const MAX_DISCOVERY_DIR_ENTRIES: usize = 512;
 
 #[derive(Debug, Clone)]
-struct IpcCandidate {
-    endpoint: String,
-    token: String,
-    discovery_path: Option<PathBuf>,
-    pid: Option<u32>,
-    created_at_ms: u64,
-    specificity: usize,
+pub(super) struct IpcCandidate {
+    pub(super) endpoint: String,
+    pub(super) token: String,
+    pub(super) discovery_path: Option<PathBuf>,
+    pub(super) pid: Option<u32>,
+    pub(super) created_at_ms: u64,
+    pub(super) specificity: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +46,15 @@ enum CandidateAttempt {
 }
 
 fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<IpcCandidate> {
+    let hook = super::owned_process_alive_hook();
+    collect_candidates_with(cwd, runtime_dir_override, hook.as_ref().map(|f| f as &_))
+}
+
+pub(super) fn collect_candidates_with(
+    cwd: &Path,
+    runtime_dir_override: Option<&Path>,
+    alive_checker: Option<&dyn Fn(u32, u64, Option<u64>) -> bool>,
+) -> Vec<IpcCandidate> {
     if let (Ok(ep), Ok(tok)) = (
         std::env::var(ENV_IPC_ENDPOINT),
         std::env::var(ENV_IPC_TOKEN),
@@ -71,41 +79,42 @@ fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<Ip
     else {
         return Vec::new();
     };
-    if !is_safe_discovery_dir(&dir) {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
 
+    let files = collect_discovery_files_newest_first(&dir, &["session-"]);
     let canon_cwd = canonicalize_best_effort(cwd);
     let mut canon_root_cache: HashMap<String, PathBuf> = HashMap::new();
     let mut candidates = Vec::new();
-    let mut matched_files = 0usize;
-    for entry in entries.flatten().take(MAX_DISCOVERY_DIR_ENTRIES) {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.starts_with("session-") || !name.ends_with(".json") {
-            continue;
-        }
-        matched_files += 1;
-        if matched_files > MAX_DISCOVERY_SCAN_FILES {
-            break;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_DISCOVERY_FILE_BYTES {
-            continue;
-        }
+    let mut live_scanned = 0usize;
+    let now_ms = now_unix_ms();
+    let self_pid = std::process::id();
+    for path in files {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
         let Some(record) = SessionDiscoveryRecord::from_json_str(&raw) else {
             continue;
         };
+        if let Some(is_alive) = alive_checker
+            && record.pid != self_pid
+            && !is_alive(
+                record.pid,
+                record.created_at_ms,
+                record.process_creation_100ns,
+            )
+            && reclaim_stale_discovery_file_if_unchanged(
+                &path,
+                &record.token,
+                record.created_at_ms,
+                &record.endpoint,
+                now_ms,
+            )
+        {
+            continue;
+        }
+        live_scanned += 1;
+        if live_scanned > MAX_DISCOVERY_SCAN_FILES {
+            break;
+        }
         let Some(specificity) =
             match_root_specificity_canon(&canon_cwd, &record.roots, &mut canon_root_cache)
         else {
@@ -263,24 +272,13 @@ fn maybe_reclaim_stale_discovery(candidate: &IpcCandidate) {
     if candidate.pid == Some(std::process::id()) {
         return;
     }
-    let age_ms = now_unix_ms().saturating_sub(candidate.created_at_ms);
-    if age_ms < STALE_DISCOVERY_GRACE_MS {
-        return;
-    }
-    // Re-read and confirm identity before removing so a freshly spawned session reusing the
-    // same PID/filename cannot be accidentally unlinked.
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    let Some(current) = SessionDiscoveryRecord::from_json_str(&raw) else {
-        return;
-    };
-    if current.token == candidate.token
-        && current.created_at_ms == candidate.created_at_ms
-        && current.endpoint == candidate.endpoint
-    {
-        let _ = fs::remove_file(path);
-    }
+    let _ = reclaim_stale_discovery_file_if_unchanged(
+        path,
+        &candidate.token,
+        candidate.created_at_ms,
+        &candidate.endpoint,
+        now_unix_ms(),
+    );
 }
 
 async fn connect_endpoint(

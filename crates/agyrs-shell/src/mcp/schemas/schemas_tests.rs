@@ -86,6 +86,19 @@ fn removed_tool_arguments_are_absent_and_rejected() {
         assert!(parse_exec_args(json!({"command":"echo hi","options":{key:"auto"}})).is_err());
         assert!(parse_job_start_args(json!({"command":"echo hi","options":{key:"auto"}})).is_err());
     }
+    let err_enc = parse_exec_batch_args(
+        json!({"commands":[{"command":"echo hi","options":{"output_encoding":"auto"}}]}),
+    )
+    .unwrap_err();
+    assert!(err_enc.contains("did you mean 'encoding'?"), "{err_enc}");
+    let err_ci = parse_exec_batch_args(
+        json!({"commands":[{"command":"echo hi","options":{"case_insensitive":true}}]}),
+    )
+    .unwrap_err();
+    assert!(
+        err_ci.contains("did you mean 'case_sensitive'?"),
+        "{err_ci}"
+    );
 }
 
 #[test]
