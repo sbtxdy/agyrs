@@ -1123,21 +1123,32 @@ mod tests {
             .filter_map(|v| v["name"].as_str().map(str::to_owned))
             .collect();
         assert_eq!(listed.len(), 12);
-        assert!(
-            !listed
-                .iter()
-                .any(|n| n == "diff_impact" || n == "dep_graph")
-        );
+        assert!(!listed.iter().any(|n| matches!(
+            n.as_str(),
+            "diff_impact" | "dep_graph" | "symbol_refs" | "repo_map" | "pack_context"
+        )));
         assert!(all.code.has_ipc_tool("diff_impact"));
         assert!(all.code.has_ipc_tool("dep_graph"));
+        assert!(all.code.has_ipc_tool("symbol_refs"));
+        assert!(all.code.has_ipc_tool("repo_map"));
+        assert!(all.code.has_ipc_tool("pack_context"));
         assert!(!all.code.has_tool("diff_impact"));
         assert!(!all.code.has_tool("dep_graph"));
+        assert!(!all.code.has_tool("symbol_refs"));
+        assert!(!all.code.has_tool("repo_map"));
+        assert!(!all.code.has_tool("pack_context"));
 
         for (call_name, expected) in [
             ("diff_impact", "agyrs diff-impact"),
             ("agyrs_agyrs_diff_impact", "agyrs diff-impact"),
             ("dep_graph", "agyrs dep-graph"),
             ("agyrs_agyrs_dep_graph", "agyrs dep-graph"),
+            ("symbol_refs", "agyrs refs"),
+            ("agyrs_agyrs_symbol_refs", "agyrs refs"),
+            ("repo_map", "agyrs repo-map"),
+            ("agyrs_agyrs_repo_map", "agyrs repo-map"),
+            ("pack_context", "agyrs pack"),
+            ("agyrs_agyrs_pack_context", "agyrs pack"),
         ] {
             let res = all
                 .call_tool(call_name.to_string(), json!({}), all_ctx.clone())
@@ -1155,6 +1166,9 @@ mod tests {
         assert_eq!(code_ro.list_tools().len(), 3);
         assert!(code_ro.code.has_ipc_tool("diff_impact"));
         assert!(code_ro.code.has_ipc_tool("dep_graph"));
+        assert!(code_ro.code.has_ipc_tool("symbol_refs"));
+        assert!(code_ro.code.has_ipc_tool("repo_map"));
+        assert!(code_ro.code.has_ipc_tool("pack_context"));
         code_ro.shell.close().await;
 
         let (shell, _) = test_session(Profile::Shell);

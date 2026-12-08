@@ -10,6 +10,7 @@ Discover the active tools on `mcpServers.agyrs` (prefix `agyrs_agyrs`) through t
 | Edit/create 1 file (no rename/CAS/syntax/verify gate) | Built-in `edit_file` / `write_file` | Fast path (supports `Edits[]`) |
 | Edit `>=2` files, rename/delete, CAS/syntax gate, or `<15s` verify | `apply_edits` | Atomic CAS + rollback (`best_effort: false`); prefer `syntax_check: "strict"` |
 | Git diff impact or module deps/cycles | CLI `agyrs diff-impact` / `agyrs dep-graph` | `dep-graph` before refactors; `diff-impact` before review/handoff (reuses resident `--ipc` caches) |
+| Symbol refs, PageRank map, or module pack | CLI `agyrs refs` / `agyrs repo-map` / `agyrs pack` | `refs` for cross-file callers; `repo-map` for ranked skeletons; `pack` for budgeted module context (reuses `--ipc`) |
 | Simple read-only `git`, `ANTIGRAVITY_*` host-token RPC, or high-risk remote/destructive ops | Built-in `run_command` | Keep `git push`, history rewrites, bulk deletes, global config edits, and host-token calls on host approval |
 | Multi-step shell, local git commits, builds/tests, service readiness | `exec` / `exec_batch` | Chain dependent steps or batch independent checks; prefer host `run_command` for general async/daemon tasks (keep `job_start`/`job_wait` for `exec` handoff, port/text readiness, or WSL 2); page truncated logs via `log_read` |
 | Host, WSL 2, port, or file-lock diagnostics | CLI `agyrs <cmd> --json` | `doctor`, `wsl-doctor`, `port-listeners <port>`, `file-locks <path>` |

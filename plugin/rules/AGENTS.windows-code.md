@@ -10,6 +10,7 @@ Check the current `tools/list` on `mcpServers.agyrs` (prefix `agyrs_agyrs`). Use
 | Edit/create 1 file (no rename/CAS/syntax gate) | Built-in `edit_file` / `write_file` | Fast path (supports `Edits[]`) |
 | Edit `>=2` files, rename/delete, or CAS/syntax gate | `apply_edits` | Atomic CAS + rollback (`best_effort: false`); prefer `syntax_check: "strict"`; omit `verify`/`verify_cwd` |
 | Git diff impact or module deps/cycles | CLI `agyrs diff-impact` / `agyrs dep-graph` | `dep-graph` before refactors; `diff-impact` before review/handoff (reuses resident `--ipc` caches) |
+| Symbol refs, PageRank map, or module pack | CLI `agyrs refs` / `agyrs repo-map` / `agyrs pack` | `refs` for cross-file callers; `repo-map` for ranked skeletons; `pack` for budgeted module context (reuses `--ipc`) |
 | Builds, tests, git writes | Host shell | `-SkipShell` disables MCP shell tools and inline `apply_edits` `verify`/`verify_cwd`; standalone `agyrs verify` still works in the host shell |
 
 ## Core Guardrails

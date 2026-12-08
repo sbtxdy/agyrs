@@ -1,6 +1,6 @@
 ---
 name: agyrs-recon
-description: Read-only codebase recon via agyrs (snapshot, batch_search, quick_outline, read_slices, CLI diff-impact/dep-graph). Use before unfamiliar edits or refactors.
+description: Read-only codebase recon via agyrs (snapshot, batch_search, quick_outline, read_slices, CLI diff-impact/dep-graph/refs/repo-map/pack). Use before unfamiliar edits or refactors.
 ---
 
 # Codebase Recon & Blast-Radius Mapping (`agyrs`)
@@ -21,7 +21,7 @@ description: Read-only codebase recon via agyrs (snapshot, batch_search, quick_o
 - **Unfamiliar dirs & large files (`>800` lines)**: Pass dirs to `quick_outline` / `agyrs outline <dir>` for a compact `names` surface map (up to 200 files; pass `kinds` or `view: "standard"` to narrow). For large files, pass `exported_only` + `signatures`, or narrow via `filter` / exact `symbols[]` (`-s`). Read exact bodies + edit `rev` hashes with `read_slices` / `agyrs read src/lib.rs:20-40 src/api.rs::Client::send`.
 - `read_slices` accepts `symbols: ["Client::send", "Client::close"]` on one path. Add `kind` to disambiguate names. Multiple windows share the response budget. For a clipped symbol, pass the JSON object in `[resume slice: ...]` as the next `slices` entry. For a compact line-only hint, use the same path and the returned line range without the original symbol selector.
 - **Symbol tracing**: Use `batch_search` / `agyrs search -w --enclosing <symbol>` with `enclosing_role: "def"|"ref"` and `exclude_comments`/`exclude_strings` (`--code-only`).
-- **Architecture & active diffs**: Run CLI `agyrs dep-graph --direction deps <path>` (parses only the forward subgraph; detects focus-scoped cycles) and `agyrs diff-impact --base main...WORKTREE` (covers merge-base through worktree with `[SIG CHANGED]` and callers); both reuse the resident `--ipc` workspace index automatically.
+- **Architecture, refs & context packing**: Run CLI `agyrs dep-graph --direction deps <path>` (forward subgraph + focus-scoped cycles), `agyrs diff-impact --base main...WORKTREE` (merge-base through worktree with `[SIG CHANGED]` and callers), `agyrs refs <symbol> [--def-file <file>]` (AST definitions + import-ranked callers), `agyrs repo-map [--focus <path>|--diff]` (Personalized PageRank AST skeletons), and `agyrs pack <paths> --from-deps 1 --compress deps` (tree + token-estimated context bundle); all reuse the resident `--ipc` workspace index automatically.
 
 ### 4. Lock Blast-Radius Map Before Editing
 Summarize before writing code:

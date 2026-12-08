@@ -370,6 +370,12 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
         ("diff_impact", json!({ "paths": [file_a, file_b] })),
         ("dep_graph", json!({ "paths": [file_a, file_b] })),
         ("affected_tests", json!({ "paths": [file_a, file_b] })),
+        (
+            "symbol_refs",
+            json!({ "symbol": "a", "def_file": file_a, "paths": [file_b] }),
+        ),
+        ("repo_map", json!({ "paths": [file_a], "focus": [file_b] })),
+        ("pack_context", json!({ "paths": [file_a, file_b] })),
     ];
 
     for (name, payload) in cases {

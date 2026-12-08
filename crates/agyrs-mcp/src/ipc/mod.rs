@@ -1643,9 +1643,15 @@ mod tests {
         assert!(!tools.has_tool("dep_graph"));
         assert!(!tools.has_tool("diff_impact"));
         assert!(!tools.has_tool("affected_tests"));
+        assert!(!tools.has_tool("symbol_refs"));
+        assert!(!tools.has_tool("repo_map"));
+        assert!(!tools.has_tool("pack_context"));
         assert!(tools.has_ipc_tool("dep_graph"));
         assert!(tools.has_ipc_tool("diff_impact"));
         assert!(tools.has_ipc_tool("affected_tests"));
+        assert!(tools.has_ipc_tool("symbol_refs"));
+        assert!(tools.has_ipc_tool("repo_map"));
+        assert!(tools.has_ipc_tool("pack_context"));
 
         let (_tx, roots_rx) = watch::channel(vec![ws.clone()]);
         let handle = start_ipc_server_for_tools(
@@ -1699,6 +1705,51 @@ mod tests {
             at_out.text.contains("Suggested Checks"),
             "unexpected IPC affected_tests output: {}",
             at_out.text
+        );
+
+        let sr_args: Map<String, Value> = json!({ "symbol": "b", "def_file": "src/b.ts" })
+            .as_object()
+            .expect("obj")
+            .clone();
+        let sr_out =
+            try_forward_tool_in_dir("symbol_refs", &sr_args, &ws, 9_800, 30, Some(&ipc_dir))
+                .await
+                .expect("symbol_refs must hit IPC instead of falling back");
+        assert!(!sr_out.is_error, "{}", sr_out.text);
+        assert!(
+            sr_out.text.contains("src/a.ts"),
+            "unexpected IPC symbol_refs output: {}",
+            sr_out.text
+        );
+
+        let rm_args: Map<String, Value> = json!({ "focus": ["src/b.ts"] })
+            .as_object()
+            .expect("obj")
+            .clone();
+        let rm_out = try_forward_tool_in_dir("repo_map", &rm_args, &ws, 9_800, 30, Some(&ipc_dir))
+            .await
+            .expect("repo_map must hit IPC instead of falling back");
+        assert!(!rm_out.is_error, "{}", rm_out.text);
+        assert!(
+            rm_out.text.contains("src/b.ts"),
+            "unexpected IPC repo_map output: {}",
+            rm_out.text
+        );
+
+        let pk_args: Map<String, Value> =
+            json!({ "paths": ["src/a.ts"], "from_deps": 1, "compress": "deps" })
+                .as_object()
+                .expect("obj")
+                .clone();
+        let pk_out =
+            try_forward_tool_in_dir("pack_context", &pk_args, &ws, 9_800, 30, Some(&ipc_dir))
+                .await
+                .expect("pack_context must hit IPC instead of falling back");
+        assert!(!pk_out.is_error, "{}", pk_out.text);
+        assert!(
+            pk_out.text.contains("src/b.ts"),
+            "unexpected IPC pack_context output: {}",
+            pk_out.text
         );
 
         handle.shutdown().await;
