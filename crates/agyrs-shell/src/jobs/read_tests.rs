@@ -2460,3 +2460,81 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
 
     reg.kill_all_jobs().await;
 }
+
+#[tokio::test]
+async fn log_read_digest_renders_json_skeleton_with_read_hint_and_rejects_conflicts() {
+    let reg = test_registry();
+    let mut rows = Vec::new();
+    for i in 0..40 {
+        rows.push(serde_json::json!({ "id": i, "name": format!("item-{i}"), "active": true }));
+    }
+    let raw = serde_json::to_string_pretty(&serde_json::json!({ "items": rows })).unwrap();
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(raw.as_bytes());
+    ch.finish();
+    let log = reg.register_log(finished_log(
+        "aud-digest",
+        ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
+
+    // Mutual-exclusion check
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(log.log_id.clone()),
+                offset_bytes: Some(0),
+                options: ReadOptions {
+                    digest: Some(true),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(log.log_id.clone()),
+                options: ReadOptions {
+                    digest: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+
+    let res = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            options: ReadOptions {
+                digest: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let digest = res["digest"].as_str().expect("must emit digest");
+    assert!(digest.contains("[digest: json |"), "digest={digest}");
+    assert!(digest.contains("40 items"), "digest={digest}");
+    assert!(res.get("stdout").is_none());
+    let rh = res["read_hint"].as_str().expect("must emit read_hint");
+    assert!(rh.contains("\"offset_bytes\":0"), "rh={rh}");
+    assert!(
+        compact_wire_len(&res, false) <= COMPACT_SCREEN_BYTES,
+        "digest log_read must fit compact screen budget"
+    );
+}

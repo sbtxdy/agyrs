@@ -5,6 +5,8 @@
 mod ansi;
 mod channel;
 mod compact;
+mod digest;
+mod digest_outline;
 mod encoding;
 mod line_scan;
 mod log_lines;
@@ -22,6 +24,10 @@ pub use channel::{ChannelConfig, OutputChannel, RawByteTap};
 pub use compact::{
     BuildOutputCompactor, CompactChannelsArgs, CompactCommandInput, capture_channel_for_compact,
     compact_channels_to_budget, shrink_verify_summary_with,
+};
+pub use digest::{
+    DigestChannelsArgs, DigestKind, classify_and_digest, digest_channels_to_budget, digest_text,
+    shrink_digest_with,
 };
 pub use encoding::{
     StreamEncoding, bytes_through_text, bytes_through_text_with_fallback, decode_bytes,

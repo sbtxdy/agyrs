@@ -73,6 +73,9 @@ pub struct ExecArgs {
     /// Preserve successful stdout and compact only failing build/test logs.
     #[arg(long, conflicts_with = "verify_compact")]
     pub verify_compact_on_fail: bool,
+    /// Render structural digest for JSON/CSV/markdown/long-text output (excludes --verify-compact/--filter-regex/--tail-*).
+    #[arg(long, conflicts_with_all = ["verify_compact", "verify_compact_on_fail"])]
+    pub digest: bool,
 }
 
 impl ExecArgs {
@@ -95,6 +98,7 @@ impl ExecArgs {
             || self.max_output_bytes.is_some()
             || self.verify_compact
             || self.verify_compact_on_fail
+            || self.digest
     }
 }
 
@@ -198,6 +202,7 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
             args.verify_compact
                 .then_some(crate::exec::VerifyCompact::Always)
         },
+        digest: args.digest.then_some(true),
     };
 
     let req = ExecuteRequest {
@@ -552,5 +557,27 @@ mod tests {
                 "expected verify_compact conflict error, got: {err}"
             );
         }
+
+        let digest_req = match resolve_exec_input(&ExecArgs {
+            command: Some("echo {}".to_string()),
+            digest: true,
+            ..ExecArgs::default()
+        })
+        .unwrap()
+        {
+            ResolvedExecInput::Ready(req) => req,
+            ResolvedExecInput::StdinJson => panic!("expected Ready"),
+        };
+        assert_eq!(digest_req.options.digest, Some(true));
+        assert!(
+            resolve_exec_input(&ExecArgs {
+                command: Some("echo {}".to_string()),
+                digest: true,
+                tail_lines: Some(5),
+                ..ExecArgs::default()
+            })
+            .unwrap_err()
+            .contains("digest")
+        );
     }
 }

@@ -2,11 +2,11 @@
 //! and `job_wait`, including inherited foreground handoff compaction.
 
 use crate::jobs::read::{ReadBody, ReadJobRequest};
-use crate::jobs::registry::JobStatus;
 use crate::jobs::service::{ReadTarget, StreamSelection, suggested_log_page_bytes_with_encoding};
 use crate::output::{
-    BuildOutputCompactor, CompactChannelsArgs, ReadHintArgs, ReadHintHandle, build_read_hint,
-    compact_channels_to_budget, shrink_verify_summary_with,
+    BuildOutputCompactor, CompactChannelsArgs, DigestChannelsArgs, OutputChannel, ReadHintArgs,
+    ReadHintHandle, build_read_hint, compact_channels_to_budget, digest_channels_to_budget,
+    shrink_digest_with, shrink_verify_summary_with,
 };
 use crate::shared::present::compact_wire_len;
 use serde_json::{Map, Value, json};
@@ -35,7 +35,12 @@ fn push_missing_compactor_warning(body: &mut ReadBody) {
     body.observation.insert("warnings".to_string(), val);
 }
 
-fn build_verify_payload(base: &Value, read_hint: Option<&str>, summary: Option<&str>) -> Value {
+fn build_compacted_payload(
+    base: &Value,
+    read_hint: Option<&str>,
+    field: &str,
+    summary: Option<&str>,
+) -> Value {
     let mut obj = base.as_object().cloned().unwrap_or_else(Map::new);
     for key in [
         "stdout",
@@ -46,6 +51,8 @@ fn build_verify_payload(base: &Value, read_hint: Option<&str>, summary: Option<&
         "next_offset",
         "stderr_offset",
         "next_stderr_offset",
+        "verify_summary",
+        "digest",
     ] {
         obj.remove(key);
     }
@@ -53,9 +60,7 @@ fn build_verify_payload(base: &Value, read_hint: Option<&str>, summary: Option<&
         obj.insert("read_hint".to_string(), json!(hint));
     }
     if let Some(text) = summary {
-        obj.insert("verify_summary".to_string(), json!(text));
-    } else {
-        obj.remove("verify_summary");
+        obj.insert(field.to_string(), json!(text));
     }
     Value::Object(obj)
 }
@@ -93,8 +98,148 @@ fn matches_verify_compact_request(
         && req.options.tail_bytes.is_none()
         && req.options.tail_lines.is_none()
         && req.options.context_lines.is_none()
-        && req.options.max_matches.is_none();
+        && req.options.max_matches.is_none()
+        && req.options.digest != Some(true);
     explicit || inherited
+}
+
+struct TargetStreamInfo<'a> {
+    stdout: &'a OutputChannel,
+    stderr: &'a OutputChannel,
+    merge_stderr: bool,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cwd: &'a str,
+    raw_hint: Option<String>,
+    include_stdout: bool,
+    include_stderr: bool,
+}
+
+fn extract_target_streams<'a>(
+    target: &'a ReadTarget,
+    req: &ReadJobRequest,
+    compact_screen_budget: Option<usize>,
+) -> Option<TargetStreamInfo<'a>> {
+    let (stdout, stderr, merge_stderr, exit_code, timed_out, cwd, handle) = match target {
+        ReadTarget::Job(job) => {
+            let snap = job.state_snapshot();
+            (
+                job.handle.stdout(),
+                job.handle.stderr(),
+                job.handle.merge_stderr(),
+                snap.exit_code,
+                snap.timed_out,
+                job.cwd.as_str(),
+                ReadHintHandle::JobId(job.job_id.clone()),
+            )
+        }
+        ReadTarget::Log(log) => (
+            &log.stdout,
+            &log.stderr,
+            log.merge_stderr,
+            Some(log.exit_code),
+            log.timed_out,
+            log.cwd.as_str(),
+            ReadHintHandle::LogId(log.log_id.clone()),
+        ),
+        ReadTarget::Missing => return None,
+    };
+
+    let sel = req.stream.unwrap_or(StreamSelection::Both);
+    let include_stdout = sel.includes_stdout();
+    let include_stderr = sel.includes_stderr() && !merge_stderr;
+    let mut raw_streams = Vec::with_capacity(2);
+    if include_stdout && stdout.readable_bytes() > 0 {
+        raw_streams.push("stdout");
+    }
+    if include_stderr && stderr.readable_bytes() > 0 {
+        raw_streams.push("stderr");
+    }
+
+    let raw_hint = (!raw_streams.is_empty()).then(|| {
+        let page_bytes = compact_screen_budget.map(|budget| {
+            suggested_log_page_bytes_with_encoding(
+                target,
+                &raw_streams,
+                budget,
+                req.options.encoding,
+            )
+        });
+        build_read_hint(
+            &ReadHintArgs::for_streams(
+                handle,
+                (
+                    raw_streams.contains(&"stdout"),
+                    raw_streams.contains(&"stderr"),
+                ),
+                (Some(0), Some(0)),
+                (None, None),
+                page_bytes,
+                req.options.effective_strip_ansi(),
+            )
+            .with_encoding(req.options.encoding),
+        )
+    });
+
+    Some(TargetStreamInfo {
+        stdout,
+        stderr,
+        merge_stderr,
+        exit_code,
+        timed_out,
+        cwd,
+        raw_hint,
+        include_stdout,
+        include_stderr,
+    })
+}
+
+fn finalize_compacted_field(
+    body: &mut ReadBody,
+    raw_hint: Option<&str>,
+    field: &str,
+    summary: String,
+    compact_screen_budget: Option<usize>,
+) {
+    let mut next_payload = build_compacted_payload(&body.payload, raw_hint, field, Some(&summary));
+    if let Some(budget) = compact_screen_budget {
+        let measure = |cand: Option<&str>| {
+            compact_wire_len(
+                &build_compacted_payload(&body.payload, raw_hint, field, cand),
+                false,
+            )
+        };
+        let adjusted = if field == "digest" {
+            shrink_digest_with(&summary, budget, measure)
+        } else {
+            shrink_verify_summary_with(&summary, budget, measure)
+        };
+        if let Some(adjusted) = adjusted
+            && let Some(obj) = next_payload.as_object_mut()
+        {
+            match adjusted {
+                Some(clipped) => {
+                    obj.insert(field.to_string(), json!(clipped));
+                }
+                None => {
+                    obj.remove(field);
+                }
+            }
+        }
+    }
+    body.payload = next_payload;
+}
+
+/// Returns `true` when `read_target_body` can safely skip raw window decoding for `options.digest`.
+pub(super) fn will_attempt_digest(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    summary: bool,
+) -> bool {
+    !summary
+        && req.ready.is_none()
+        && req.options.digest == Some(true)
+        && !matches!(target, ReadTarget::Missing)
 }
 
 /// Returns `true` when `read_target_body` can safely skip redundant raw window decoding
@@ -151,111 +296,89 @@ pub(super) fn maybe_apply_verify_compact(
         return false;
     };
 
-    let (stdout_ch, stderr_ch, merge_stderr, exit_code, timed_out, cwd, handle) = match target {
-        ReadTarget::Job(job) => {
-            let snap = job.state_snapshot();
-            if snap.status == JobStatus::Running {
-                return false;
-            }
-            (
-                job.handle.stdout(),
-                job.handle.stderr(),
-                job.handle.merge_stderr(),
-                snap.exit_code,
-                snap.timed_out,
-                job.cwd.as_str(),
-                ReadHintHandle::JobId(job.job_id.clone()),
-            )
-        }
-        ReadTarget::Log(log) => (
-            &log.stdout,
-            &log.stderr,
-            log.merge_stderr,
-            Some(log.exit_code),
-            log.timed_out,
-            log.cwd.as_str(),
-            ReadHintHandle::LogId(log.log_id.clone()),
-        ),
-        ReadTarget::Missing => return false,
+    let Some(info) = extract_target_streams(target, req, compact_screen_budget) else {
+        return false;
     };
-
-    let sel = req.stream.unwrap_or(StreamSelection::Both);
-    let include_stdout = sel.includes_stdout();
-    let include_stderr = sel.includes_stderr() && !merge_stderr;
-    let mut raw_streams = Vec::with_capacity(2);
-    if include_stdout && stdout_ch.readable_bytes() > 0 {
-        raw_streams.push("stdout");
-    }
-    if include_stderr && stderr_ch.readable_bytes() > 0 {
-        raw_streams.push("stderr");
-    }
-
-    let raw_hint = (!raw_streams.is_empty()).then(|| {
-        let page_bytes = compact_screen_budget.map(|budget| {
-            suggested_log_page_bytes_with_encoding(
-                target,
-                &raw_streams,
-                budget,
-                req.options.encoding,
-            )
-        });
-        build_read_hint(
-            &ReadHintArgs::for_streams(
-                handle,
-                (
-                    raw_streams.contains(&"stdout"),
-                    raw_streams.contains(&"stderr"),
-                ),
-                (Some(0), Some(0)),
-                (None, None),
-                page_bytes,
-                req.options.effective_strip_ansi(),
-            )
-            .with_encoding(req.options.encoding),
-        )
-    });
+    let raw_hint = info.raw_hint;
 
     let Some(summary) = compact_channels_to_budget(
         &CompactChannelsArgs {
-            stdout: stdout_ch,
-            stderr: stderr_ch,
-            merge_stderr,
-            include_stdout,
-            include_stderr,
-            exit_code,
-            timed_out,
-            cwd: Path::new(cwd),
+            stdout: info.stdout,
+            stderr: info.stderr,
+            merge_stderr: info.merge_stderr,
+            include_stdout: info.include_stdout,
+            include_stderr: info.include_stderr,
+            exit_code: info.exit_code,
+            timed_out: info.timed_out,
+            cwd: Path::new(info.cwd),
             compactor,
             screen_budget: compact_screen_budget,
             encoding: req.options.encoding,
         },
         |cand| {
-            let probed = build_verify_payload(&body.payload, raw_hint.as_deref(), Some(cand));
+            let probed = build_compacted_payload(
+                &body.payload,
+                raw_hint.as_deref(),
+                "verify_summary",
+                Some(cand),
+            );
             compact_wire_len(&probed, false)
         },
     ) else {
         return false;
     };
 
-    let mut next_payload = build_verify_payload(&body.payload, raw_hint.as_deref(), Some(&summary));
-    if let Some(budget) = compact_screen_budget
-        && let Some(adjusted) = shrink_verify_summary_with(&summary, budget, |cand| {
-            compact_wire_len(
-                &build_verify_payload(&body.payload, raw_hint.as_deref(), cand),
-                false,
-            )
-        })
-        && let Some(obj) = next_payload.as_object_mut()
-    {
-        match adjusted {
-            Some(clipped) => {
-                obj.insert("verify_summary".to_string(), json!(clipped));
-            }
-            None => {
-                obj.remove("verify_summary");
-            }
-        }
+    finalize_compacted_field(
+        body,
+        raw_hint.as_deref(),
+        "verify_summary",
+        summary,
+        compact_screen_budget,
+    );
+    true
+}
+
+/// Apply structured `options.digest` onto `body.payload` for `log_read`.
+pub(super) fn maybe_apply_digest(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    body: &mut ReadBody,
+    compact_screen_budget: Option<usize>,
+) -> bool {
+    if req.options.digest != Some(true) || body.render_opts.summary {
+        return false;
     }
-    body.payload = next_payload;
+    let Some(info) = extract_target_streams(target, req, compact_screen_budget) else {
+        return false;
+    };
+    let raw_hint = info.raw_hint;
+
+    let Some(digest) = digest_channels_to_budget(
+        &DigestChannelsArgs {
+            stdout: info.stdout,
+            stderr: info.stderr,
+            merge_stderr: info.merge_stderr,
+            include_stdout: info.include_stdout,
+            include_stderr: info.include_stderr,
+            strip_ansi: req.options.effective_strip_ansi(),
+            screen_budget: compact_screen_budget,
+            encoding: req.options.encoding,
+        },
+        |cand| {
+            let probed =
+                build_compacted_payload(&body.payload, raw_hint.as_deref(), "digest", Some(cand));
+            compact_wire_len(&probed, false)
+        },
+    ) else {
+        return false;
+    };
+
+    finalize_compacted_field(
+        body,
+        raw_hint.as_deref(),
+        "digest",
+        digest,
+        compact_screen_budget,
+    );
     true
 }

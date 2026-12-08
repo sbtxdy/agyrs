@@ -246,6 +246,7 @@ pub(crate) fn assemble_completed_result(
     let mut clipped_starts: (Option<u64>, Option<u64>) = (None, None);
     let mut overlap = PreviewOverlap::default();
     let mut used_verify_compact = false;
+    let mut used_digest = false;
 
     if !one_shot && ctx.omit_passing_output() && !failed {
         let head_budget = preview_budget.clamp(1, OUTPUT_CAP_BYTES) as u64;
@@ -267,6 +268,14 @@ pub(crate) fn assemble_completed_result(
         && apply_verify_compact(handle, snapshot, ctx, &mut outcome)
     {
         used_verify_compact = true;
+        unread_streams = captured_streams(handle);
+        any_truncated |= unread_streams
+            .iter()
+            .any(|&s| stream_channel(handle, s).total_bytes() > 0);
+    } else if options.digest == Some(true)
+        && crate::session::verify_compact::apply_output_digest(handle, ctx, &mut outcome)
+    {
+        used_digest = true;
         unread_streams = captured_streams(handle);
         any_truncated |= unread_streams
             .iter()
@@ -384,6 +393,7 @@ pub(crate) fn assemble_completed_result(
         let use_head_offsets = !line_selection
             && !omit_passing
             && !used_verify_compact
+            && !used_digest
             && options.tail_bytes.is_none();
 
         if !unread_streams.is_empty() {
@@ -442,6 +452,8 @@ pub(crate) fn assemble_completed_result(
                         &mut outcome,
                         budget,
                     );
+                } else if used_digest {
+                    crate::session::verify_compact::shrink_digest_to_budget(&mut outcome, budget);
                 } else {
                     shrink_non_head_outcome_to_budget(&mut outcome, ctx, budget);
                 }

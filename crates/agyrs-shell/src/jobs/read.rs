@@ -119,6 +119,22 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
                 .to_string(),
         );
     }
+    if req.options.digest == Some(true)
+        && (req.options.verify_compact.unwrap_or_default().applies(true)
+            || req.options.filter_regex.is_some()
+            || req.options.tail_bytes.is_some()
+            || req.options.tail_lines.is_some()
+            || req.options.context_lines.is_some()
+            || req.options.max_matches.is_some()
+            || req.offset_bytes.is_some()
+            || req.stderr_offset_bytes.is_some()
+            || req.include_output == Some(false))
+    {
+        return Err(
+            "options.digest cannot be combined with verify_compact, filter_regex, tail_bytes, tail_lines, context_lines, max_matches, byte offsets, or include_output: false."
+                .to_string(),
+        );
+    }
 
     if req.wait_for_output && (readiness || req.options.tail_lines.is_some()) {
         return Err("wait_for_output cannot be combined with ready or tail_lines.".to_string());
@@ -318,14 +334,19 @@ pub async fn read_prepared_job(
     };
 
     if !matches!(prepared.target, ReadTarget::Missing) {
-        let used_verify_compact = crate::jobs::verify_compact::maybe_apply_verify_compact(
+        let used_compacted = crate::jobs::verify_compact::maybe_apply_verify_compact(
             &prepared.target,
             req,
             &mut body,
             compact_screen_budget,
             compactor,
+        ) || crate::jobs::verify_compact::maybe_apply_digest(
+            &prepared.target,
+            req,
+            &mut body,
+            compact_screen_budget,
         );
-        if !used_verify_compact {
+        if !used_compacted {
             if body.raw_window_skipped {
                 let page_tail_bytes = body.page_tail_bytes;
                 populate_raw_window(
@@ -611,7 +632,8 @@ async fn read_target_body(
         req,
         render_opts.summary,
         has_compactor,
-    ) {
+    ) || crate::jobs::verify_compact::will_attempt_digest(target, req, render_opts.summary)
+    {
         let skeleton_opts = PayloadRenderOptions {
             summary: true,
             ..render_opts.clone()

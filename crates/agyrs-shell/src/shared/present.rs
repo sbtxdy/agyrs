@@ -45,6 +45,7 @@ const OUTCOME_PRIORITY_KEYS: &[&str] = &[
 const OUTCOME_TRAILING_KEYS: &[&str] = &[
     "match",
     "verify_summary",
+    "digest",
     "stderr",
     "warnings",
     "command",
@@ -495,7 +496,7 @@ fn clone_with_text_delta(val: &Value, extra_bytes: &mut usize) -> Value {
         let cloned = if !has_overlap
             && matches!(
                 k.as_str(),
-                "stdout" | "stderr" | "stdout_tail" | "stderr_tail"
+                "stdout" | "stderr" | "stdout_tail" | "stderr_tail" | "digest"
             )
             && let Value::String(s) = v
             && s.len() > 64

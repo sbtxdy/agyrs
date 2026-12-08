@@ -205,6 +205,10 @@ fn exec_options_schema() -> Value {
         )
         .bool("merge_stderr", DESC_MERGE_STDERR)
         .verify_compact("Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).")
+        .bool(
+            "digest",
+            "Structure digest for JSON/CSV/text (keeps log_id; excludes verify_compact/filter_regex/tail_*).",
+        )
         .enm("encoding", &["auto", "utf-16le", "gb18030"], DESC_OUTPUT_ENC)
         .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
 }
@@ -270,6 +274,10 @@ fn log_options_schema() -> Value {
         )
         .verify_compact(
             "Compact build/test logs + first-error context (excludes filter_regex/tail_*).",
+        )
+        .bool(
+            "digest",
+            "Structure digest for JSON/CSV/text (excludes verify_compact/filter_regex/tail_*/offsets).",
         )
         .build_desc("Byte page, tail, or RE2 filter.")
 }

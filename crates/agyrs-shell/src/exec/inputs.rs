@@ -71,6 +71,8 @@ pub struct ExecOptions {
     pub merge_stderr: Option<bool>,
     #[serde(default)]
     pub verify_compact: Option<VerifyCompact>,
+    #[serde(default)]
+    pub digest: Option<bool>,
 }
 
 /// Validate numeric bounds shared by `ExecOptions` and `ReadOptions`.
@@ -132,6 +134,7 @@ impl ExecOptions {
             strip_ansi: self.strip_ansi.or(base.strip_ansi),
             merge_stderr: self.merge_stderr.or(base.merge_stderr),
             verify_compact: self.verify_compact.or(base.verify_compact),
+            digest: self.digest.or(base.digest),
         }
     }
 
@@ -165,6 +168,17 @@ impl ExecOptions {
         {
             return Err(
                 "options.verify_compact cannot be combined with filter_regex, tail_lines, or tail_bytes."
+                    .to_string(),
+            );
+        }
+        if self.digest == Some(true)
+            && (self.verify_compact.unwrap_or_default().applies(true)
+                || self.filter_regex.is_some()
+                || self.tail_lines.is_some()
+                || self.tail_bytes.is_some())
+        {
+            return Err(
+                "options.digest cannot be combined with verify_compact, filter_regex, tail_lines, or tail_bytes."
                     .to_string(),
             );
         }

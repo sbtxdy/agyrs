@@ -191,6 +191,7 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
     for field in [
         "hint",
         "verify_summary",
+        "digest",
         "stderr_tail",
         "stderr",
         "stdout_tail",

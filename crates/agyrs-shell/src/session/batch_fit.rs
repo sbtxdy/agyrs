@@ -15,12 +15,13 @@ use crate::shared::preview::{clip_json_utf8_bytes, clip_json_utf8_bytes_tail, js
 use serde_json::{Map, Value, json};
 
 const MIN_SINGLE_REFIT_ITEM_BUDGET: usize = 1_024;
-const INLINE_STREAM_KEYS: [&str; 5] = [
+const INLINE_STREAM_KEYS: [&str; 6] = [
     "stdout",
     "stdout_tail",
     "stderr",
     "stderr_tail",
     "verify_summary",
+    "digest",
 ];
 
 /// Fit a completed `exec_batch` outcome within `budget` (compact screen 1024..=9800 B,
@@ -85,9 +86,7 @@ fn retain_deferred_batch_logs(
         let keep_omitted_passing_compact = omit_passing_output
             && item.get("log_id").and_then(Value::as_str).is_some()
             && item.get("read_hint").is_none()
-            && item.get("stdout").is_none()
-            && item.get("stderr").is_none()
-            && item.get("verify_summary").is_none();
+            && INLINE_STREAM_KEYS.iter().all(|k| item.get(*k).is_none());
         if !keep_omitted_passing_compact {
             retainer.retain_into(registry, item);
         }
@@ -351,6 +350,7 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
             let stdout_len =
                 non_empty_str_len(item, "stdout") + non_empty_str_len(item, "stdout_tail");
             let protect_stdout = non_empty_str_len(item, "verify_summary") > 0
+                || non_empty_str_len(item, "digest") > 0
                 || has_failure_signal(item, ["stdout_tail", "stdout"]);
             (has_stderr && stdout_len > 0 && !protect_stdout).then_some((i, stdout_len))
         })
@@ -610,7 +610,7 @@ fn clear_inline_streams(item: &mut Value) {
 }
 
 fn clip_batch_slot_text(key: &str, text: &str, cap: usize) -> (String, bool) {
-    if key == "verify_summary" {
+    if key == "verify_summary" || key == "digest" {
         clip_json_utf8_bytes(text, cap)
     } else {
         clip_json_utf8_bytes_tail(text, cap)
@@ -643,9 +643,8 @@ fn preferred_stream_slot(item: &Value, keys: [&'static str; 2]) -> Option<(&'sta
 fn collect_text_slots(results: &[Value], allow_dual: bool) -> Vec<(usize, &'static str, usize)> {
     let mut slots = Vec::new();
     for (idx, item) in results.iter().enumerate() {
-        let verify_len = non_empty_str_len(item, "verify_summary");
-        if verify_len > 0 {
-            slots.push((idx, "verify_summary", verify_len));
+        if let Some((sk, sl)) = preferred_stream_slot(item, ["verify_summary", "digest"]) {
+            slots.push((idx, sk, sl));
             continue;
         }
         match (

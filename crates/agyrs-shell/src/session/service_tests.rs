@@ -2064,3 +2064,52 @@ async fn exec_filter_regex_keeps_earliest_matches_when_exceeding_preview_budget(
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_git_bash_exec_digest_renders_csv_skeleton_and_retains_log_id() {
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-digest-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    let cmd = "printf 'id,name,status\\n'; i=1; while [ $i -le 40 ]; do printf '%d,row_%02d,ok\\n' $i $i; i=$((i+1)); done";
+    let res = svc
+        .execute(
+            ExecuteRequest {
+                command: cmd.to_string(),
+                options: ExecOptions {
+                    digest: Some(true),
+                    ..ExecOptions::default()
+                },
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+
+    let (compact, wire) = present_to_json_string(res, PresentOptions::new(true, false, None));
+    assert!(wire.len() <= COMPACT_SCREEN_BYTES, "len={}", wire.len());
+    let digest = compact["digest"].as_str().expect("must emit digest");
+    assert!(
+        digest.contains("table (csv) | 40 rows x 3 cols"),
+        "{digest}"
+    );
+    assert!(compact.get("stdout").is_none());
+    let log_id = compact["log_id"].as_str().expect("must retain log_id");
+    assert!(svc.jobs().get_log(log_id).is_some());
+    assert!(
+        compact["read_hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("\"offset_bytes\":0"))
+    );
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
