@@ -246,7 +246,7 @@ pub(crate) fn materialize_dep_env(
     outputs: &[Option<DagNodeOutput>],
     items: &[PreparedBatchItem],
     spill: &mut DagTempDir,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, String> {
     let mut env = Vec::new();
     let mut total_out_bytes = 0usize;
     for &u in dep_indices {
@@ -267,11 +267,14 @@ pub(crate) fn materialize_dep_env(
         } else {
             need_file = true;
         }
-        if need_file && let Ok(path) = spill.ensure_spill_file(u, id, raw) {
+        if need_file {
+            let path = spill.ensure_spill_file(u, id, raw).map_err(|err| {
+                format!("Failed to write DAG spill file for dependency '{id}': {err}")
+            })?;
             env.push((format!("FILE_{id}"), path.to_string_lossy().into_owned()));
         }
     }
-    env
+    Ok(env)
 }
 
 struct DagState {
@@ -357,10 +360,10 @@ impl DagScheduler {
         }
     }
 
-    pub(crate) fn build_dep_env(&self, idx: usize) -> Vec<(String, String)> {
+    pub(crate) fn build_dep_env(&self, idx: usize) -> Result<Vec<(String, String)>, String> {
         let item = &self.items[idx];
         if item.after.is_empty() && item.after_any.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let deps: Vec<usize> = item
             .after

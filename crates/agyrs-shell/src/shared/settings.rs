@@ -8,7 +8,7 @@ pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 pub const BASH_SETTINGS: [&str; 2] = ["AGYRS_BASH", "AGYRS_SHELL_BASH"];
 
-pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
+pub const SETTING_DESCRIPTIONS: [(&str, &str); 15] = [
     (BASH_SETTINGS[0], "Bash path"),
     (BASH_SETTINGS[1], "Deprecated alias for AGYRS_BASH"),
     (
@@ -58,6 +58,10 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     (
         "AGYRS_SHELL_PRESERVE_ENV",
         "comma-separated exceptions to the credential filter (AGYRS_SHELL_SCRUB_ENV=1)",
+    ),
+    (
+        "AGYRS_SHELL_DIRECT_SPAWN",
+        "0 or false disables direct .exe fast path",
     ),
 ];
 
@@ -236,7 +240,7 @@ mod tests {
         assert_eq!(parse_bool_str("Off"), Some(false));
         assert_eq!(parse_bool_str(""), None);
         assert_eq!(parse_bool_str("banana"), None);
-        assert_eq!(SETTING_DESCRIPTIONS.len(), 14);
+        assert_eq!(SETTING_DESCRIPTIONS.len(), 15);
     }
 
     #[test]

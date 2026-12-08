@@ -423,11 +423,8 @@ fn split_csv_row(line: &str, delim: char) -> Vec<String> {
 
 fn split_pipe_row(line: &str) -> Vec<String> {
     let trimmed = line.trim();
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
+    let no_prefix = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = no_prefix.strip_suffix('|').unwrap_or(no_prefix);
     inner.split('|').map(|s| s.trim().to_string()).collect()
 }
 
@@ -513,7 +510,7 @@ fn detect_table<'a>(non_empty: &[(usize, &'a str)]) -> Option<DetectedTable<'a>>
             .iter()
             .filter(|(_, l)| {
                 let c = split_aligned_cols(l).len();
-                c + 1 >= aligned_header.len() && c <= aligned_header.len() + 1
+                c >= 2 && c + 1 >= aligned_header.len() && c <= aligned_header.len() + 1
             })
             .count();
         if matching * 4 >= sample.len() * 3 {

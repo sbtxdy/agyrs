@@ -104,6 +104,11 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
         "git `\"hi`\"",
         "git \"a\"\"b\"",
         "git 'a''b'",
+        "git \"a\"b",
+        "git 'a'\"b\"",
+        "\"git\" --version",
+        "git -p:foo=bar",
+        "fc file1 file2",
         "git “smart”",
     ] {
         assert!(
@@ -111,6 +116,14 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
             "Pwsh unexpectedly direct-spawned: {bad_pwsh}"
         );
     }
+    // `--flag="a b"` keeps unquoted prefix + quoted suffix cleanly in Pwsh.
+    let pwsh_eq_quote = try_prepare_direct_spawn(&make_request(
+        Runtime::Pwsh,
+        "git --msg=\"a b\"",
+        env.clone(),
+    ))
+    .expect("pwsh --flag=\"a b\" stays one token");
+    assert_eq!(pwsh_eq_quote.args, vec!["--msg=a b"]);
 
     // Rejects login or BASH_ENV.
     let mut login_req = make_request(Runtime::Bash, "git status", env.clone());
@@ -124,16 +137,19 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
             .is_none()
     );
 
-    // Rejects leading `/` argument in Bash when path conversion is enabled.
+    // Rejects POSIX path-conversion triggers in Bash when path conversion is enabled.
     let env_pathconv = vec![("PATH".to_string(), dir.to_string_lossy().into_owned())];
-    assert!(
-        try_prepare_direct_spawn(&make_request(
-            Runtime::Bash,
-            "git log /foo/bar",
-            env_pathconv.clone()
-        ))
-        .is_none()
-    );
+    for hazard in [
+        "git log /foo/bar",
+        "git --git-dir=/c/repo/.git status",
+        "git -I/usr/include status",
+    ] {
+        assert!(
+            try_prepare_direct_spawn(&make_request(Runtime::Bash, hazard, env_pathconv.clone()))
+                .is_none(),
+            "Bash unexpectedly bypassed pathconv for: {hazard}"
+        );
+    }
     assert!(
         try_prepare_direct_spawn(&make_request(Runtime::Bash, "git status", env_pathconv))
             .is_some()

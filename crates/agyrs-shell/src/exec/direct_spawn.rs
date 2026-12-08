@@ -63,11 +63,15 @@ const BASH_BUILTINS_AND_KEYWORDS: &[&str] = &[
     "caller",
     "compgen",
     "complete",
+    "compopt",
+    "bind",
     "dirs",
     "pushd",
     "popd",
+    "disown",
     "fc",
     "getopts",
+    "logout",
     "mapfile",
     "readarray",
     "suspend",
@@ -91,15 +95,21 @@ const BASH_BUILTINS_AND_KEYWORDS: &[&str] = &[
 ];
 
 const PWSH_ALIASES_AND_KEYWORDS: &[&str] = &[
-    "ls", "dir", "cat", "type", "gc", "cp", "copy", "mv", "move", "rm", "del", "erase", "rd",
-    "rmdir", "mkdir", "md", "pwd", "gl", "cd", "chdir", "sl", "echo", "write", "ps", "gps", "kill",
-    "spps", "curl", "iwr", "wget", "irm", "tee", "sort", "diff", "compare", "clear", "cls",
-    "sleep", "man", "help", "history", "h", "where", "which", "select", "foreach", "measure",
-    "group", "gci", "gp", "gm", "gal", "gcm", "gi", "gsv", "icm", "iex", "ni", "ri", "rni", "rp",
-    "rv", "sa", "sc", "set", "si", "sls", "sp", "spsv", "sv", "swmi", "pushd", "popd", "exit",
-    "return", "throw", "try", "catch", "finally", "if", "else", "elseif", "for", "while", "do",
-    "switch", "function", "filter", "param", "class", "enum", "using", "trap", "begin", "process",
-    "end", "clean", "start", "mount", "nd", "r",
+    "?", "%", "ac", "cat", "cd", "chdir", "clc", "clear", "clhy", "cli", "clp", "cls", "clv",
+    "cnsn", "compare", "copy", "cp", "cpi", "cpp", "curl", "cvpa", "dbp", "del", "diff", "dir",
+    "dnsn", "ebp", "echo", "epal", "epcsv", "erase", "etsn", "exsn", "fc", "fhx", "fl", "foreach",
+    "ft", "fw", "gal", "gbp", "gc", "gci", "gcm", "gcs", "gdr", "gerr", "ghy", "gi", "gjb", "gl",
+    "gm", "gmo", "gp", "gps", "gpv", "group", "gsn", "gsv", "gu", "gv", "h", "history", "icm",
+    "iex", "ihy", "ii", "ipal", "ipcsv", "ipmo", "irm", "iwr", "kill", "ls", "man", "md",
+    "measure", "mi", "mount", "move", "mp", "mv", "nal", "ndr", "ni", "nmo", "nsn", "nv", "ogv",
+    "oh", "popd", "ps", "pushd", "pwd", "r", "rbp", "rcjb", "rcsn", "rd", "rdr", "ren", "ri",
+    "rjb", "rm", "rmdir", "rmo", "rni", "rnp", "rp", "rsn", "rv", "rvpa", "sajb", "sal", "saps",
+    "sasv", "sbp", "select", "set", "shcm", "si", "sl", "sleep", "sls", "sort", "sp", "spjb",
+    "spps", "spsv", "start", "sv", "tee", "type", "wget", "where", "which", "wjb", "write",
+    // Keywords
+    "if", "else", "elseif", "for", "while", "do", "switch", "function", "filter", "param", "class",
+    "enum", "using", "trap", "begin", "process", "end", "clean", "exit", "return", "throw", "try",
+    "catch", "finally",
 ];
 
 const PWSH_CMDLET_VERBS: &[&str] = &[
@@ -173,6 +183,7 @@ const PWSH_CMDLET_VERBS: &[&str] = &[
     "unpublish",
     "connect",
     "disconnect",
+    "tee",
 ];
 
 fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -228,6 +239,7 @@ pub(crate) fn parse_simple_command(
     let mut cur = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
+    let mut closed_quote = false;
     let mut chars = command.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -238,6 +250,7 @@ pub(crate) fn parse_simple_command(
                         return None;
                     }
                     quote = None;
+                    closed_quote = true;
                 } else if ch.is_control() && ch != ' ' && ch != '\t' {
                     return None;
                 } else {
@@ -250,6 +263,7 @@ pub(crate) fn parse_simple_command(
                         return None;
                     }
                     quote = None;
+                    closed_quote = true;
                 } else if (ch.is_control() && ch != ' ' && ch != '\t')
                     || ch == '$'
                     || ch == '`'
@@ -266,11 +280,20 @@ pub(crate) fn parse_simple_command(
                     if in_token {
                         tokens.push(std::mem::take(&mut cur));
                         in_token = false;
+                        closed_quote = false;
                     }
                 } else if ch == '\'' || ch == '"' {
+                    if runtime == Runtime::Pwsh
+                        && ((!in_token && tokens.is_empty()) || closed_quote)
+                    {
+                        return None;
+                    }
                     in_token = true;
                     quote = Some(ch);
-                } else if is_disallowed_unquoted(ch, runtime) {
+                } else if is_disallowed_unquoted(ch, runtime)
+                    || (runtime == Runtime::Pwsh
+                        && (closed_quote || (cur.starts_with('-') && ch == ':')))
+                {
                     return None;
                 } else {
                     in_token = true;
@@ -324,7 +347,12 @@ fn is_shell_builtin_or_alias(cmd: &str, runtime: Runtime) -> bool {
 }
 
 fn has_msys_path_hazard(arg: &str) -> bool {
-    arg.starts_with('/') || arg.contains(":/")
+    arg.starts_with('/')
+        || arg.contains(":/")
+        || arg.contains("=/")
+        || arg.contains(",/")
+        || arg.contains(";/")
+        || (arg.starts_with('-') && arg.contains('/'))
 }
 
 /// Attempt to build a direct [`SpawnSpec`] bypassing `bash.exe`/`pwsh.exe` for trivial commands.

@@ -211,9 +211,15 @@ fn collapse_repeated_lines(lines: &[&str]) -> Vec<(usize, String)> {
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i];
+        if is_signal_line(line) {
+            collapsed.push((i + 1, clip_row(line).to_string()));
+            i += 1;
+            continue;
+        }
         let norm = normalize_digits_key(line);
         let mut j = i + 1;
-        while j < lines.len() && normalize_digits_key(lines[j]) == norm {
+        while j < lines.len() && !is_signal_line(lines[j]) && normalize_digits_key(lines[j]) == norm
+        {
             j += 1;
         }
         let run = j - i;

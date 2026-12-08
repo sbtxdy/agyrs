@@ -89,6 +89,26 @@ fn digests_csv_tsv_markdown_pipe_and_aligned_tables() {
         aligned_out.contains("table (aligned) | 10 rows x 4 cols"),
         "{aligned_out}"
     );
+
+    // 4. Plain single-column log with 2 spaces on first line must NOT classify as 2-col table
+    let mut plain_log = vec![
+        "2026-12-08  INFO starting worker",
+        "step 1 ready",
+        "step 2 processing",
+        "step 3 waiting",
+        "ERROR: hidden panic detail",
+        "step 4 finished",
+    ];
+    plain_log.extend(std::iter::repeat_n("heartbeat ok", 30));
+    let (plain_kind, plain_out) = classify_and_digest(&plain_log.join("\n"), 4_000);
+    assert_eq!(plain_kind, DigestKind::Text, "{plain_out}");
+    assert!(
+        plain_out.contains("ERROR: hidden panic detail"),
+        "{plain_out}"
+    );
+
+    // 5. Pipe row without trailing `|` must not gain spurious leading empty column
+    assert_eq!(split_pipe_row("| alpha | beta"), vec!["alpha", "beta"]);
 }
 
 #[test]
@@ -131,6 +151,18 @@ fn digests_long_text_folding_repeated_lines_and_honoring_utf8_byte_cap() {
     assert_eq!(kind, DigestKind::Text);
     assert!(out.contains("[x50 similar lines]"), "{out}");
     assert!(out.contains("ERROR: database connection refused"), "{out}");
+
+    // Lines sharing a >120-char prefix where a signal keyword appears after char 120 must NOT fold
+    let prefix = "prefix_segment_".repeat(9); // 135 chars
+    let long_prefix_log = [
+        format!("{prefix} ok 1"),
+        format!("{prefix} ok 2"),
+        format!("{prefix} ERROR late failure"),
+        format!("{prefix} ok 3"),
+    ];
+    let (lp_kind, lp_out) = classify_and_digest(&long_prefix_log.join("\n"), 4_000);
+    assert_eq!(lp_kind, DigestKind::Text);
+    assert!(lp_out.contains("ERROR late failure"), "{lp_out}");
 
     // Strict UTF-8 byte boundary with CJK text
     let cjk = (0..60)

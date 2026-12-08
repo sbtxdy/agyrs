@@ -10,6 +10,7 @@ use crate::session::batch_fit::fit_batch_to_compact_screen;
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::{
     BatchFailureRow, BatchHandoffRow, BatchNotStartedItem, BatchNotStartedRow, BatchOutcome,
+    ExecOutcome,
 };
 use crate::session::service::{
     BatchItemExecOpts, ExecuteRequest, ExecutionService, validate_execute_request_with_cache,
@@ -394,7 +395,24 @@ async fn dispatch_or_skip_item(
         return (DagOutcome::NotStarted, None);
     }
 
-    let extra_env = scheduler.map(|s| s.build_dep_env(idx)).unwrap_or_default();
+    let extra_env = match scheduler {
+        Some(s) => match s.build_dep_env(idx) {
+            Ok(env) => env,
+            Err(err_msg) => {
+                let err_val = tag_result(
+                    ident,
+                    ExecOutcome::failure(ErrorCode::ExecFailed, err_msg).into_value(),
+                );
+                shared.failed.store(true, Ordering::Release);
+                shared.results.lock()[idx] = Some(BatchSlot {
+                    value: err_val,
+                    clean_success: false,
+                });
+                return (DagOutcome::Failed, None);
+            }
+        },
+        None => Vec::new(),
+    };
     let res = shared
         .svc
         .execute_batch_item(

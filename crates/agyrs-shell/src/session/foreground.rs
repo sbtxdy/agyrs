@@ -180,6 +180,25 @@ struct ActiveForeground {
     rem_after_dir: Duration,
 }
 
+fn capture_dag_stdout_if_needed(
+    handle: &ProcessHandle,
+    req: &ExecuteRequest,
+    fg_opts: &ForegroundRunOpts,
+) -> Option<String> {
+    if !fg_opts.capture_dag_stdout {
+        return None;
+    }
+    let raw = crate::output::capture_channel_for_compact_with_encoding(
+        handle.stdout(),
+        req.options.encoding,
+    );
+    Some(if req.options.effective_strip_ansi() {
+        crate::output::strip_ansi(&raw)
+    } else {
+        raw
+    })
+}
+
 impl ExecutionService {
     pub(super) async fn run_foreground(
         &self,
@@ -372,19 +391,7 @@ impl ExecutionService {
             .finish_in_flight(handle_key, retain_descendant, &self.shutdown);
         drop(permit);
 
-        let dag_stdout = if fg_opts.capture_dag_stdout {
-            let raw = crate::output::capture_channel_for_compact_with_encoding(
-                handle.stdout(),
-                req.options.encoding,
-            );
-            Some(if req.options.effective_strip_ansi() {
-                crate::output::strip_ansi(&raw)
-            } else {
-                raw
-            })
-        } else {
-            None
-        };
+        let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts);
 
         let assembly = assemble_completed_result(
             &handle,
@@ -532,6 +539,7 @@ impl ExecutionService {
         drop(permit);
 
         if let Some(snap) = handle.snapshot() {
+            let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts);
             let assembly = assemble_completed_result(
                 &handle,
                 &snap,
@@ -551,7 +559,7 @@ impl ExecutionService {
                 payload: assembly.payload,
                 clean_success: assembly.clean_success,
                 deferred_log: None,
-                dag_stdout: None,
+                dag_stdout,
             };
         }
 

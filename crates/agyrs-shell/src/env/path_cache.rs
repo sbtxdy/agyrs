@@ -225,10 +225,7 @@ fn probe_local_path(
 
         match mode {
             DirectResolveMode::Bash => {
-                let bare = dir.join(name);
-                let exe = dir.join(format!("{name}.exe"));
-                if is_regular_nonempty_file(&bare, false) && !is_regular_nonempty_file(&exe, false)
-                {
+                if is_regular_nonempty_file(&dir.join(name), false) {
                     return LookupOutcome::Cacheable(None);
                 }
             }

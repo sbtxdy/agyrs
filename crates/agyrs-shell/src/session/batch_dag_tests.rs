@@ -142,7 +142,7 @@ fn materialize_dep_env_honors_inline_spill_total_cap_nul_strip_and_drop_cleanup(
     {
         let mut spill = DagTempDir::default();
         // small <= 4 KiB: OUT_ only; mid 4..=16 KiB: OUT_ + FILE_; big > 16 KiB: FILE_ only
-        let env1 = materialize_dep_env(&[0, 1, 2], &outputs, &items, &mut spill);
+        let env1 = materialize_dep_env(&[0, 1, 2], &outputs, &items, &mut spill).unwrap();
         let map1: HashMap<String, String> = env1.into_iter().collect();
         assert_eq!(map1.get("OUT_small").map(String::as_str), Some("hithere"));
         assert!(!map1.contains_key("FILE_small"));
@@ -157,7 +157,7 @@ fn materialize_dep_env_honors_inline_spill_total_cap_nul_strip_and_drop_cleanup(
 
         // Cumulative cap (24 KiB): mid (5000) + big (omitted) + overflow (12000) = 17000 <= 24576,
         // wait: if two 13 KiB nodes are passed together, second exceeds 24 KiB and spills FILE_ only.
-        let env2 = materialize_dep_env(&[3, 1], &outputs, &items, &mut spill);
+        let env2 = materialize_dep_env(&[3, 1], &outputs, &items, &mut spill).unwrap();
         let map2: HashMap<String, String> = env2.into_iter().collect();
         assert_eq!(map2.get("OUT_overflow").map(String::len), Some(12_000));
         assert_eq!(map2.get("OUT_mid").map(String::len), Some(5_000));
@@ -192,6 +192,7 @@ fn materialize_dep_env_honors_inline_spill_total_cap_nul_strip_and_drop_cleanup(
     let mut cap_spill = DagTempDir::default();
     let cap_env: HashMap<String, String> =
         materialize_dep_env(&[0, 1, 2], &cap_outs, &cap_items, &mut cap_spill)
+            .unwrap()
             .into_iter()
             .collect();
     assert!(cap_env.contains_key("OUT_x1"));

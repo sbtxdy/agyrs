@@ -74,7 +74,8 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
         None
     );
 
-    // Same directory containing both `git` (no ext) and `git.exe` resolves `git.exe` cleanly.
+    // Same directory containing both `coexist` (no ext) and `coexist.exe`: Bash resolves the
+    // extensionless script first (must return None), while Pwsh resolves `coexist.exe`.
     fs::write(dir1.join("coexist"), b"#!/bin/sh\n").expect("write script");
     fs::write(dir1.join("coexist.exe"), b"MZ-test").expect("write exe");
     assert_eq!(
@@ -83,6 +84,15 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
             &path_env,
             DEFAULT_PATHEXT,
             DirectResolveMode::Bash
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_direct_executable(
+            "coexist",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Pwsh
         )
         .as_deref(),
         Some(dir1.join("coexist.exe").as_path())
