@@ -357,12 +357,16 @@ struct AtomicSwapTarget<'a> {
 ///
 /// Returns `Ok(Some(tmp))` if `hard_link` succeeded but immediate unlink of `tmp` failed, so
 /// the caller can queue `tmp` for end-of-transaction cleanup and warning reporting.
-fn publish_exclusive_new_file(
+pub(crate) fn publish_exclusive_new_file_with_link<L>(
     tmp: &Path,
     target: &Path,
     bytes: &[u8],
-) -> io::Result<Option<PathBuf>> {
-    match fs::hard_link(tmp, target) {
+    link_fn: L,
+) -> io::Result<Option<PathBuf>>
+where
+    L: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    match link_fn(tmp, target) {
         Ok(()) => match remove_file_ignore_not_found(tmp) {
             Ok(()) => Ok(None),
             Err(_) => Ok(Some(tmp.to_path_buf())),
@@ -372,23 +376,32 @@ fn publish_exclusive_new_file(
             Err(err)
         }
         Err(_) => {
+            let _ = remove_file_ignore_not_found(tmp);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)?;
             let write_res = (|| -> io::Result<()> {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(target)?;
                 file.write_all(bytes)?;
                 file.flush()?;
                 Ok(())
             })();
-            let _ = remove_file_ignore_not_found(tmp);
             if let Err(err) = write_res {
+                drop(file);
                 let _ = remove_file_ignore_not_found(target);
                 return Err(err);
             }
             Ok(None)
         }
     }
+}
+
+fn publish_exclusive_new_file(
+    tmp: &Path,
+    target: &Path,
+    bytes: &[u8],
+) -> io::Result<Option<PathBuf>> {
+    publish_exclusive_new_file_with_link(tmp, target, bytes, |src, dst| fs::hard_link(src, dst))
 }
 
 struct SwapOutcomePaths {

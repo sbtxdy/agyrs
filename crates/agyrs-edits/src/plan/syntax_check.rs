@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use similar::{ChangeTag, TextDiff};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 const MAX_REPORTED_SYNTAX_ISSUES: usize = 20;
 const ANALYZER_ISSUE_CAP: usize = 512;
@@ -34,6 +35,57 @@ fn plan_target_key(plan: &PlannedWrite) -> String {
             .as_deref()
             .unwrap_or(&plan.write_target_path),
     )
+}
+
+fn insert_dropped_vacator_keys(
+    dropped_vacator_keys: &mut HashMap<String, String>,
+    path: &Path,
+    rel_path: &str,
+) {
+    dropped_vacator_keys.insert(normalize_path_key(path), rel_path.to_string());
+    if let Some(resolved) = crate::commit::fs_ops::resolve_windows_short_alias_path(path) {
+        dropped_vacator_keys.insert(normalize_path_key(&resolved), rel_path.to_string());
+    }
+}
+
+fn lookup_dropped_vacator(
+    path: &Path,
+    dropped_vacator_keys: &HashMap<String, String>,
+) -> Option<String> {
+    if let Some(vacator_rel) = dropped_vacator_keys.get(&normalize_path_key(path)) {
+        return Some(vacator_rel.clone());
+    }
+    crate::commit::fs_ops::resolve_windows_short_alias_path(path).and_then(|resolved| {
+        dropped_vacator_keys
+            .get(&normalize_path_key(&resolved))
+            .cloned()
+    })
+}
+
+fn find_dropped_vacator_for_plan(
+    plan: &PlannedWrite,
+    dropped_vacator_keys: &HashMap<String, String>,
+) -> Option<String> {
+    if plan.is_no_op || plan.kind == PlanKind::Delete {
+        return None;
+    }
+    let dest_path = plan
+        .rename_target_path
+        .as_deref()
+        .unwrap_or(&plan.write_target_path);
+    if plan.dest_was_vacated_in_batch
+        && let Some(vacator_rel) = lookup_dropped_vacator(dest_path, dropped_vacator_keys)
+    {
+        return Some(vacator_rel);
+    }
+    let mut cur = dest_path.parent();
+    while let Some(ancestor) = cur {
+        if let Some(vacator_rel) = lookup_dropped_vacator(ancestor, dropped_vacator_keys) {
+            return Some(vacator_rel);
+        }
+        cur = ancestor.parent();
+    }
+    None
 }
 
 fn filter_net_new_syntax_issues(
@@ -328,32 +380,32 @@ pub(crate) fn run_syntax_preflight(
                     ));
                 }
                 if best_effort && plan.kind == PlanKind::Rename && !plan.is_case_only_rename {
-                    dropped_vacator_keys.insert(
-                        normalize_path_key(&plan.write_target_path),
-                        plan.rel_path.clone(),
+                    insert_dropped_vacator_keys(
+                        &mut dropped_vacator_keys,
+                        &plan.write_target_path,
+                        &plan.rel_path,
                     );
                 }
             }
 
-            // In best_effort mode, skip any remaining plan whose destination depended on a dropped rename.
+            // In best_effort mode, skip any remaining plan whose destination or ancestor depended on a dropped rename.
             if best_effort && !dropped_vacator_keys.is_empty() {
                 loop {
                     let mut changed = false;
                     let mut next_valid = Vec::with_capacity(valid_plans.len());
                     for plan in valid_plans {
-                        if !plan.is_no_op
-                            && plan.dest_was_vacated_in_batch
-                            && let Some(vacator_rel) =
-                                dropped_vacator_keys.get(&plan_target_key(&plan)).cloned()
+                        if let Some(vacator_rel) =
+                            find_dropped_vacator_for_plan(&plan, &dropped_vacator_keys)
                         {
                             errors.push(format!(
                                 "{}: skipped because vacating rename '{vacator_rel}' failed syntax check",
                                 plan.rel_path
                             ));
                             if plan.kind == PlanKind::Rename && !plan.is_case_only_rename {
-                                dropped_vacator_keys.insert(
-                                    normalize_path_key(&plan.write_target_path),
-                                    plan.rel_path.clone(),
+                                insert_dropped_vacator_keys(
+                                    &mut dropped_vacator_keys,
+                                    &plan.write_target_path,
+                                    &plan.rel_path,
                                 );
                             }
                             changed = true;

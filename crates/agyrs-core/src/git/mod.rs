@@ -152,42 +152,66 @@ fn validate_branch_or_tag_args(subcmd: &str, rest: &[String]) -> Result<(), Stri
             break;
         }
         if arg.starts_with("--") {
-            let eq_idx = arg.find('=');
-            let flag_name = eq_idx.map(|i| &arg[..i]).unwrap_or(arg.as_str());
-            let is_mutating = match subcmd {
-                "branch" => {
-                    flag_name.starts_with("--delete")
-                        || matches!(
-                            flag_name,
-                            "--move"
-                                | "--copy"
-                                | "--force"
-                                | "--edit-description"
-                                | "--set-upstream-to"
-                                | "--unset-upstream"
-                                | "--create-reflog"
-                                | "--track"
-                                | "--no-track"
-                        )
-                }
+            let (flag_name, has_eq) = match arg.split_once('=') {
+                Some((k, _)) => (k, true),
+                None => (arg.as_str(), false),
+            };
+            // Strict exact allowlist of read-only `--` options so any Git `parse-options`
+            // abbreviation of a mutating flag (e.g. `--unset-up`, `--edit-descr`, `--for`,
+            // `--del`, `--tra`, `--no-tra`) is rejected regardless of length or `=` suffix.
+            let is_allowed_no_value = match subcmd {
+                "branch" => matches!(
+                    flag_name,
+                    "--list"
+                        | "--all"
+                        | "--remotes"
+                        | "--show-current"
+                        | "--verbose"
+                        | "--no-verbose"
+                        | "--quiet"
+                        | "--no-quiet"
+                        | "--ignore-case"
+                        | "--no-ignore-case"
+                        | "--omit-empty"
+                        | "--no-omit-empty"
+                        | "--no-color"
+                        | "--no-column"
+                        | "--no-abbrev"
+                        | "--no-sort"
+                        | "--no-points-at"
+                        | "--no-format"
+                ),
                 "tag" => matches!(
                     flag_name,
-                    "--delete"
-                        | "--annotate"
-                        | "--sign"
-                        | "--local-user"
-                        | "--force"
-                        | "--message"
-                        | "--file"
-                        | "--edit"
-                        | "--create-reflog"
-                        | "--cleanup"
+                    "--list"
+                        | "--verify"
+                        | "--ignore-case"
+                        | "--no-ignore-case"
+                        | "--omit-empty"
+                        | "--no-omit-empty"
+                        | "--no-color"
+                        | "--no-column"
+                        | "--no-sort"
+                        | "--no-points-at"
+                        | "--no-format"
                 ),
                 _ => false,
             };
-            if is_mutating {
+            let is_allowed_opt_eq_only = matches!(flag_name, "--color" | "--column")
+                || (subcmd == "branch" && flag_name == "--abbrev");
+            let is_allowed_opt_next_non_flag = matches!(flag_name, "--merged" | "--no-merged");
+            let is_allowed_value = matches!(
+                flag_name,
+                "--contains" | "--no-contains" | "--points-at" | "--sort" | "--format"
+            );
+
+            if !((is_allowed_no_value && !has_eq)
+                || is_allowed_opt_eq_only
+                || is_allowed_opt_next_non_flag
+                || is_allowed_value)
+            {
                 return Err(format!(
-                    "Mutating flag '{arg}' is not allowed in read-only git {subcmd} query"
+                    "Flag '{arg}' is not allowed in read-only git {subcmd} query"
                 ));
             }
             if matches!(
@@ -202,36 +226,36 @@ fn validate_branch_or_tag_args(subcmd: &str, rest: &[String]) -> Result<(), Stri
             ) {
                 allows_positionals = true;
             }
-            if eq_idx.is_none() {
-                if matches!(
-                    flag_name,
-                    "--contains" | "--no-contains" | "--points-at" | "--sort" | "--format"
-                ) {
+            if !has_eq {
+                if is_allowed_value {
                     skip_next = true;
-                } else if matches!(flag_name, "--merged" | "--no-merged") {
+                } else if is_allowed_opt_next_non_flag {
                     skip_next_if_non_flag = true;
                 }
             }
         } else if let Some(short) = arg.strip_prefix('-')
             && !short.is_empty()
         {
-            if subcmd == "tag"
-                && let Some(digits) = short.strip_prefix('n')
-                && digits.chars().all(|c| c.is_ascii_digit())
-            {
-                allows_positionals = true;
-                if digits.is_empty() {
-                    skip_next_if_digits = true;
+            for (idx, ch) in short.char_indices() {
+                if subcmd == "tag" && ch == 'n' {
+                    let tail = &short[idx + ch.len_utf8()..];
+                    if tail.chars().all(|c| c.is_ascii_digit()) {
+                        allows_positionals = true;
+                        if tail.is_empty() {
+                            skip_next_if_digits = true;
+                        }
+                        break;
+                    }
+                    return Err(format!(
+                        "Flag '{arg}' is not allowed in read-only git {subcmd} query"
+                    ));
                 }
-                continue;
-            }
-            for ch in short.chars() {
-                let is_mutating = match subcmd {
-                    "branch" => matches!(ch, 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f' | 'u' | 't'),
-                    "tag" => matches!(ch, 'd' | 'a' | 's' | 'u' | 'f' | 'm' | 'F' | 'e'),
+                let is_allowed_short = match subcmd {
+                    "branch" => matches!(ch, 'v' | 'q' | 'r' | 'a' | 'l' | 'i'),
+                    "tag" => matches!(ch, 'l' | 'v' | 'i'),
                     _ => false,
                 };
-                if is_mutating {
+                if !is_allowed_short {
                     return Err(format!(
                         "Mutating flag '{arg}' is not allowed in read-only git {subcmd} query"
                     ));
@@ -642,6 +666,7 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn blocks_mutating_git_payloads_and_allows_readonly() {
@@ -966,5 +991,322 @@ mod tests {
             .expect("stash show");
         assert_eq!(stash_smuggled[sh_idx + 1], "--no-ext-diff");
         assert_eq!(stash_smuggled[sh_idx + 2], "--no-textconv");
+    }
+
+    #[test]
+    fn branch_and_tag_block_abbreviations_and_list_combinations_while_allowing_readonly() {
+        for rejected in [
+            "branch --list -D main",
+            "branch --list --unset-up",
+            "branch --merged -D main",
+            "branch --no-merged --delete",
+            "branch --",
+            "branch -- main",
+            "branch -a main",
+            "branch -v main",
+            "branch --unset-up",
+            "branch --set-upstream-t origin/main",
+            "branch --set-upstream-t=origin/main",
+            "branch --edit-descr",
+            "branch --del main",
+            "branch --mov old new",
+            "branch --cop old new",
+            "branch --for",
+            "branch --for=evil",
+            "branch --cre main",
+            "branch --tra main",
+            "branch --no-tra main",
+            "branch --delete-merged main",
+            "branch --dry-run",
+            "branch --list=main",
+            "tag -l -d v1.0",
+            "tag -l --delete v1.0",
+            "tag --ann v1.0",
+            "tag --sig v1.0",
+            "tag --mes evil v1.0",
+            "tag --fil secret.txt v1.0",
+            "tag --cle strip v1.0",
+            "tag --cre v1.0",
+            "tag --trai key=val v1.0",
+            "tag --for v1.0",
+        ] {
+            assert!(
+                validate_readonly_git_args(rejected).is_err(),
+                "expected mutating/abbreviated branch or tag query to be rejected: {rejected}"
+            );
+        }
+
+        for allowed in [
+            "branch --list",
+            "branch --list -- main",
+            "branch --all",
+            "branch --remotes",
+            "branch --show-current",
+            "branch --merged",
+            "branch --merged main",
+            "branch --merged=main",
+            "branch --no-merged",
+            "branch --no-merged=main",
+            "branch --contains HEAD",
+            "branch --contains=HEAD",
+            "branch --no-contains HEAD",
+            "branch --no-contains=HEAD",
+            "branch --points-at HEAD",
+            "branch --points-at=HEAD",
+            "branch --format=%(refname)",
+            "branch --format %(refname)",
+            "branch --sort=-committerdate",
+            "branch --sort -committerdate",
+            "branch --abbrev",
+            "branch --abbrev=8",
+            "branch --no-abbrev",
+            "branch --color",
+            "branch --color=always",
+            "branch --no-color",
+            "branch --column",
+            "branch --column=dense",
+            "branch --no-column",
+            "branch --verbose",
+            "branch --quiet",
+            "branch --ignore-case",
+            "tag --verify v1.0",
+            "tag -v v1.0",
+            "tag --list",
+            "tag --merged=main",
+            "tag --no-merged=main",
+            "tag --contains=HEAD",
+            "tag --no-contains=HEAD",
+            "tag --points-at=HEAD",
+            "tag --format=%(refname)",
+            "tag --sort=-creatordate",
+            "tag --color=never",
+            "tag --no-color",
+            "tag --column=plain",
+            "tag --no-column",
+            "tag --ignore-case",
+            "tag -ln 5",
+        ] {
+            assert!(
+                validate_readonly_git_args(allowed).is_ok(),
+                "expected read-only branch or tag query to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn grep_regexp_shortlog_author_eq_and_tokenize_quotes_escapes() {
+        assert_eq!(
+            validate_readonly_git_args("grep --regexp -e").expect("grep --regexp -e"),
+            vec!["grep", "--regexp", "-e"]
+        );
+        assert!(validate_readonly_git_args("grep --regexp").is_err());
+        assert!(validate_readonly_git_args("grep --regexp=foo --ext-diff").is_err());
+
+        let sl_validated =
+            validate_readonly_git_args("shortlog --author=alice").expect("shortlog --author=alice");
+        assert_eq!(sl_validated, vec!["shortlog", "--author=alice"]);
+        let sl_exec = harden_git_exec_args(&sl_validated);
+        assert_eq!(sl_exec.last().map(String::as_str), Some("HEAD"));
+
+        let sl_dashdash = harden_git_exec_args(&[
+            "shortlog".to_string(),
+            "--author=alice".to_string(),
+            "--".to_string(),
+            "src/".to_string(),
+        ]);
+        let dd_idx = sl_dashdash.iter().position(|a| a == "--").expect("--");
+        assert_eq!(
+            sl_dashdash.get(dd_idx - 1).map(String::as_str),
+            Some("HEAD")
+        );
+
+        let sl_spaced = harden_git_exec_args(&[
+            "shortlog".to_string(),
+            "--author".to_string(),
+            "alice".to_string(),
+        ]);
+        assert_eq!(sl_spaced.last().map(String::as_str), Some("HEAD"));
+
+        assert_eq!(
+            tokenize_args(r#"log --format="%H %s""#).expect("double-quoted arg"),
+            vec!["log", "--format=%H %s"]
+        );
+        assert_eq!(
+            tokenize_args(r#""foo \"bar\" baz\\""#).expect("escaped quotes and backslash"),
+            vec![r#"foo "bar" baz\"#]
+        );
+        assert_eq!(
+            tokenize_args(r#""C:\dir\file""#).expect("non-special backslash in double quotes"),
+            vec![r"C:\dir\file"]
+        );
+        assert_eq!(
+            tokenize_args(r#"'say "hi"'"#).expect("double quotes inside single quotes"),
+            vec![r#"say "hi""#]
+        );
+        assert_eq!(
+            tokenize_args(r"diff -- src\main.rs").expect("unquoted windows backslash path"),
+            vec!["diff", "--", r"src\main.rs"]
+        );
+        assert!(tokenize_args(r#""unterminated \""#).is_err());
+        assert!(tokenize_args("'unterminated").is_err());
+    }
+
+    const BRANCH_DANGEROUS_LONG_FLAGS: &[&str] = &[
+        "delete",
+        "no-delete",
+        "delete-merged",
+        "no-delete-merged",
+        "dry-run",
+        "no-dry-run",
+        "move",
+        "no-move",
+        "copy",
+        "no-copy",
+        "force",
+        "no-force",
+        "create-reflog",
+        "no-create-reflog",
+        "set-upstream-to",
+        "no-set-upstream-to",
+        "unset-upstream",
+        "no-unset-upstream",
+        "edit-description",
+        "no-edit-description",
+        "track",
+        "no-track",
+        "recurse-submodules",
+        "no-recurse-submodules",
+    ];
+
+    const TAG_DANGEROUS_LONG_FLAGS: &[&str] = &[
+        "delete",
+        "annotate",
+        "no-annotate",
+        "sign",
+        "no-sign",
+        "local-user",
+        "no-local-user",
+        "force",
+        "no-force",
+        "message",
+        "file",
+        "no-file",
+        "edit",
+        "no-edit",
+        "cleanup",
+        "no-cleanup",
+        "create-reflog",
+        "no-create-reflog",
+        "trailer",
+        "no-trailer",
+    ];
+
+    proptest! {
+        #[test]
+        fn prop_tokenize_args_never_panics_on_quotes_escapes_and_whitespace(
+            chars in proptest::collection::vec(
+                prop_oneof![
+                    Just('"'),
+                    Just('\''),
+                    Just('\\'),
+                    Just(' '),
+                    Just('\t'),
+                    Just('\n'),
+                    Just('a'),
+                    Just('b'),
+                    Just('-'),
+                ],
+                0..64,
+            )
+        ) {
+            let input: String = chars.into_iter().collect();
+            let res = tokenize_args(&input);
+            if !input.contains('\'') && !input.contains('\\') {
+                let quotes = input.bytes().filter(|&b| b == b'"').count();
+                if quotes % 2 == 1 {
+                    prop_assert!(res.is_err());
+                } else {
+                    prop_assert!(res.is_ok());
+                }
+            }
+        }
+
+        #[test]
+        fn prop_tokenize_args_rejects_odd_unclosed_unescaped_quotes_with_escapes(
+            balanced_pairs in 0usize..4,
+            use_double_quote in any::<bool>(),
+            pieces in proptest::collection::vec(
+                prop_oneof![
+                    Just("a"),
+                    Just(" "),
+                    Just(r#"\""#),
+                    Just(r"\\"),
+                    Just(r"\x"),
+                ],
+                0..16,
+            ),
+            trailing_backslash in any::<bool>(),
+        ) {
+            let mut input = String::new();
+            if use_double_quote {
+                for _ in 0..balanced_pairs {
+                    input.push_str(r#""tok \"q\" \\" "#);
+                }
+                input.push('"');
+                for p in pieces {
+                    input.push_str(p);
+                }
+                if trailing_backslash {
+                    input.push('\\');
+                }
+            } else {
+                for _ in 0..balanced_pairs {
+                    input.push_str("'tok' ");
+                }
+                input.push('\'');
+                for p in pieces {
+                    input.push_str(p);
+                }
+                if trailing_backslash {
+                    input.push('\\');
+                }
+            }
+            prop_assert!(
+                tokenize_args(&input).is_err(),
+                "expected unterminated quote to fail: {input:?}"
+            );
+        }
+
+        #[test]
+        fn prop_branch_and_tag_reject_dangerous_long_option_prefixes(
+            is_branch in any::<bool>(),
+            flag_idx in 0usize..24,
+            prefix_seed in 1usize..32,
+            with_list in any::<bool>(),
+            with_eq_val in any::<bool>(),
+        ) {
+            let (subcmd, flags): (&str, &[&str]) = if is_branch {
+                ("branch", BRANCH_DANGEROUS_LONG_FLAGS)
+            } else {
+                ("tag", TAG_DANGEROUS_LONG_FLAGS)
+            };
+            let flag = flags[flag_idx % flags.len()];
+            let prefix_len = ((prefix_seed - 1) % flag.len()) + 1;
+            let prefix = &flag[..prefix_len];
+            let opt = if with_eq_val {
+                format!("--{prefix}=val")
+            } else {
+                format!("--{prefix}")
+            };
+            let query = if with_list {
+                format!("{subcmd} --list {opt} target")
+            } else {
+                format!("{subcmd} {opt} target")
+            };
+            prop_assert!(
+                validate_readonly_git_args(&query).is_err(),
+                "expected dangerous prefix query to be rejected: {query}"
+            );
+        }
     }
 }

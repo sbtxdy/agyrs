@@ -462,7 +462,9 @@ pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {
             trailing.push(name.to_os_string());
         }
         current = parent.to_path_buf();
-        if let Ok(real_ancestor) = fs::canonicalize(&current) {
+        if let Ok(real_ancestor) = fs::canonicalize(&current)
+            && real_ancestor.is_dir()
+        {
             let mut joined = strip_windows_verbatim(real_ancestor);
             for seg in trailing.into_iter().rev() {
                 joined.push(seg);

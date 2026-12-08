@@ -477,7 +477,9 @@ impl RepoHandle {
             } else {
                 Vec::new()
             };
-            state.content_partial = content_partial;
+            if load_content {
+                state.content_partial = content_partial;
+            }
             state.content_bytes = total_content_bytes;
             state.trigrams = final_trigrams;
             if prev_catalog_changed || catalog_changed_by_len || walk_errors_changed {

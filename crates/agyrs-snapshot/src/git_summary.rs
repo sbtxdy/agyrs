@@ -1022,11 +1022,9 @@ mod tests {
         use std::process::Command;
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        let git_ok = Command::new("git")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !git_ok {
+        if !crate::require_git_or_skip(
+            "collect_git_summary_filters_nested_log_to_subdir_and_falls_back_when_empty",
+        ) {
             return;
         }
 
@@ -1173,11 +1171,9 @@ mod tests {
         use std::process::Command;
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        let git_ok = Command::new("git")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !git_ok {
+        if !crate::require_git_or_skip(
+            "uno_status_output_parses_tracked_changes_and_omits_untracked",
+        ) {
             return;
         }
 

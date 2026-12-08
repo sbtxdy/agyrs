@@ -679,3 +679,71 @@ async fn sig_impact_handles_single_quoted_strings_python_comments_and_rust_lifet
         rs_sig_change.text
     );
 }
+
+#[tokio::test]
+async fn best_effort_strict_syntax_drops_descendant_create_of_failed_rename() {
+    let dir = TestDir::new("best-effort-failed-rename-descendant");
+    let mod_file = dir.path().join("mod_file.rs");
+    let moved_bad = dir.path().join("moved_bad.rs");
+    let child_file = mod_file.join("nested").join("child.rs");
+    let good_file = dir.path().join("good.rs");
+
+    let orig_mod = "pub fn broken_source() {\n    let x = 1;\n}\n";
+    fs::write(&mod_file, orig_mod).expect("seed mod_file.rs");
+    fs::write(&good_file, "pub fn good() -> i32 { 1 }\n").expect("seed good.rs");
+
+    let out = run_with_syntax(
+        json!({
+            "best_effort": true,
+            "syntax_check": "strict",
+            "edits": [
+                {
+                    "path": "mod_file.rs",
+                    "rename_to": "moved_bad.rs",
+                    "hunks": [{ "target": "let x = 1;", "replacement": "let x = SYNTAX_ERR;" }]
+                },
+                {
+                    "path": "mod_file.rs/nested/child.rs",
+                    "create": "pub fn child() -> i32 { 42 }\n"
+                },
+                {
+                    "path": "good.rs",
+                    "hunks": [{ "target": "1", "replacement": "2" }]
+                }
+            ]
+        }),
+        &dir,
+        default_cfg(),
+    )
+    .await;
+
+    assert!(
+        out.is_error,
+        "best_effort partial with syntax failures must set is_error=true: {}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("Partial edit applied (1/3 file(s) written; 2 file(s) failed"),
+        "expected 1 applied and 2 failed: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("mod_file.rs/nested/child.rs: skipped because vacating rename 'mod_file.rs' failed syntax check"),
+        "expected descendant skip reason: {}",
+        out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&mod_file).expect("mod_file intact"),
+        orig_mod
+    );
+    assert!(
+        !moved_bad.exists(),
+        "failed rename destination must not exist"
+    );
+    assert!(!child_file.exists(), "descendant create must not exist");
+    assert_eq!(
+        fs::read_to_string(&good_file).expect("good.rs updated"),
+        "pub fn good() -> i32 { 2 }\n"
+    );
+}

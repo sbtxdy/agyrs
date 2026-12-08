@@ -84,6 +84,7 @@ pub const HARDENED_GIT_CONFIG_ENTRIES: &[(&str, &str)] = &[
     ("core.fsmonitor", "false"),
     ("core.hooksPath", NULL_DEVICE),
     ("core.pager", "cat"),
+    ("core.editor", "false"),
     ("core.untrackedCache", "false"),
     ("core.askPass", ""),
     ("core.sshCommand", "false"),
@@ -113,6 +114,8 @@ pub const HARDENED_GIT_BASE_ARGS: &[&str] = &[
     HARDENED_HOOKS_PATH_KV,
     "-c",
     "core.pager=cat",
+    "-c",
+    "core.editor=false",
     "-c",
     "core.untrackedCache=false",
     "-c",
@@ -150,6 +153,9 @@ pub const NON_INTERACTIVE_GIT_ENV: &[(&str, &str)] = &[
     ("GCM_INTERACTIVE", "never"),
     ("GIT_LFS_SKIP_SMUDGE", "1"),
     ("GIT_CONFIG_PARAMETERS", ""),
+    ("GIT_EDITOR", "false"),
+    ("VISUAL", "false"),
+    ("EDITOR", "false"),
 ];
 
 /// Reads up to `max_bytes` of a regular file into a lossy UTF-8 string.
@@ -841,11 +847,19 @@ mod tests {
         }
 
         let env = hardened_git_env_for_dir(&root);
-        assert!(
-            env.iter()
-                .any(|(k, v)| k == "GIT_LFS_SKIP_SMUDGE" && v == "1"),
-            "missing GIT_LFS_SKIP_SMUDGE=1"
-        );
+        for (k_exp, v_exp) in [
+            ("GIT_LFS_SKIP_SMUDGE", "1"),
+            ("GIT_EDITOR", "false"),
+            ("VISUAL", "false"),
+            ("EDITOR", "false"),
+        ] {
+            assert!(
+                env.iter().any(|(k, v)| k == k_exp && v == v_exp),
+                "missing {k_exp}={v_exp}"
+            );
+        }
+        assert!(HARDENED_GIT_CONFIG_ENTRIES.contains(&("core.editor", "false")));
+        assert!(HARDENED_GIT_BASE_ARGS.contains(&"core.editor=false"));
         let count_val: usize = env
             .iter()
             .find(|(k, _)| k == "GIT_CONFIG_COUNT")
@@ -916,6 +930,7 @@ mod tests {
             r#"
 [core]
     fsmonitor = {payload}
+    editor = {payload}
 [diff]
     external = {payload}
 # comment ending with backslash must NOT swallow next section \
@@ -978,6 +993,26 @@ mod tests {
         assert!(
             !marker.exists(),
             "GitSpawn sink fired during `git status -v`!"
+        );
+
+        // Hardened `core.editor=false` + env overrides neutralize malicious `.git/config` `core.editor`.
+        let mut editor_args: Vec<String> = HARDENED_GIT_BASE_ARGS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        editor_args.push("var".to_string());
+        editor_args.push("GIT_EDITOR".to_string());
+        let editor_out = exec_hardened_git_async(&editor_args, &root, 10_000, 16 * 1024).await;
+        assert_eq!(
+            editor_out.exit_code,
+            Some(0),
+            "hardened `git var GIT_EDITOR` failed: {}",
+            editor_out.stderr
+        );
+        assert_eq!(editor_out.stdout.trim(), "false");
+        assert!(
+            !marker.exists(),
+            "malicious core.editor fired under hardened env!"
         );
 
         let _ = std::fs::remove_dir_all(&root);

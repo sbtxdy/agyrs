@@ -151,6 +151,55 @@ pub(super) fn handle_drain_status<H: McpHandler>(
     Some(response(id, outcome))
 }
 
+fn parse_roots_array(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Vec<std::path::PathBuf>, RpcError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut roots = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(s) => roots.push(std::path::PathBuf::from(s)),
+                    None => {
+                        return Err(RpcError::invalid_params(format!(
+                            "agyrs/restoreRoots params.{field} elements must be strings."
+                        )));
+                    }
+                }
+            }
+            Ok(roots)
+        }
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "agyrs/restoreRoots params.{field} must be an array of strings."
+        ))),
+    }
+}
+
+fn handle_restore_roots<H: McpHandler>(
+    handler: &H,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let (workspace_roots, active_roots) = match params {
+        None | Some(Value::Null) => (Vec::new(), Vec::new()),
+        Some(Value::Object(obj)) => (
+            parse_roots_array(obj, "workspace_roots")?,
+            parse_roots_array(obj, "active_roots")?,
+        ),
+        Some(_) => {
+            return Err(RpcError::invalid_params(
+                "agyrs/restoreRoots params must be a JSON object.",
+            ));
+        }
+    };
+    if handler.restore_worker_roots(workspace_roots, active_roots) {
+        Ok(json!({ "ok": true }))
+    } else {
+        Err(RpcError::method_not_found("agyrs/restoreRoots"))
+    }
+}
+
 pub(super) async fn handle_client_request<H: McpHandler>(
     peer: &PeerHandle,
     handler: &H,
@@ -184,6 +233,7 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         "ping" => check_optional_object_params(params.as_ref(), "ping")
             .map(|()| decorate_result(json!({}), era, None)),
         "agyrs/drainStatus" => Err(RpcError::method_not_found("agyrs/drainStatus")),
+        "agyrs/restoreRoots" => handle_restore_roots(handler, params.as_ref()),
         "tools/list" => {
             if let Err(err) = check_optional_object_params(params.as_ref(), "tools/list") {
                 Err(err)

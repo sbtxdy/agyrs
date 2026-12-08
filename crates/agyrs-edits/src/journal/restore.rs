@@ -1,254 +1,26 @@
-use super::{Change, Image, Session, digest};
+#[cfg(test)]
+use super::Session;
+pub(super) use super::snapshot::{
+    RestoreScope, RollbackOptions, RollbackRange, SessionSnapshot, bytes_for_dir, preview,
+    resolve_selected_keys, since_selected, snapshot_from_session, summarize_snapshot,
+};
+use super::{Change, Image, digest};
 use crate::commit::cas::{
     LockBoundaryPolicy, verify_plans_boundaries_under_lock, verify_plans_unchanged_on_disk,
 };
 use crate::commit::file_lock::{DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout};
 use crate::commit::fs_ops::{
-    canonicalize_link_path, collect_read_only_dir_boundaries, collect_writable_roots,
-    format_capped_read_error, is_path_within_dir, is_within_boundary_root, normalize_path_key,
-    read_file_bytes_capped, resolve_actual_disk_path,
+    collect_read_only_dir_boundaries, collect_writable_roots, format_capped_read_error,
+    normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
 };
 use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::cas_meta_from_fs;
 use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, PlanKind, PlannedWrite};
 use agyrs_core::ToolRuntimeConfig;
-use agyrs_core::paths::{is_windows_unc_path, resolve_checked_path};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-#[derive(Clone, Copy)]
-pub(super) struct RestoreScope<'a> {
-    pub(super) norm_root: &'a Path,
-    pub(super) canon_root: &'a Path,
-    pub(super) allow_outside_cwd: bool,
-    pub(super) extra_writable_dirs: &'a [PathBuf],
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RollbackRange {
-    pub(super) first_tx: u64,
-    pub(super) last_tx: u64,
-    pub(super) kept_baseline: u64,
-}
-
-impl RollbackRange {
-    fn format_clause(self) -> String {
-        let range = if self.first_tx == self.last_tx {
-            format!("t{:03}", self.first_tx)
-        } else {
-            format!("t{:03}..=t{:03}", self.first_tx, self.last_tx)
-        };
-        let kept = if self.kept_baseline == 0 {
-            "initial baseline kept".to_string()
-        } else {
-            format!("t{:03} kept", self.kept_baseline)
-        };
-        format!("{range} ({kept})")
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct RollbackOptions {
-    pub(super) force: bool,
-    pub(super) dry_run: bool,
-    pub(super) range: Option<RollbackRange>,
-}
-
-pub(super) fn since(
-    s: &Session,
-    scope: RestoreScope<'_>,
-    id: u64,
-    paths: Option<&[String]>,
-    force: bool,
-    rolling: bool,
-) -> Result<(Vec<Change>, Option<RollbackRange>), String> {
-    let RestoreScope {
-        norm_root,
-        canon_root,
-        allow_outside_cwd,
-        extra_writable_dirs,
-    } = scope;
-    if paths.is_some_and(|p| p.is_empty() || p.len() > 500 || p.iter().any(|p| p.trim().is_empty()))
-    {
-        return Err("paths must contain 1-500 file paths".into());
-    }
-    let selected = if let Some(paths) = paths {
-        let roots = (!allow_outside_cwd)
-            .then(|| collect_writable_roots((norm_root, canon_root), extra_writable_dirs))
-            .transpose()?;
-        let mut keys = BTreeSet::new();
-        for raw in paths {
-            let path = resolve_checked_path(raw, norm_root)?;
-            let entry = if let Some(roots) = roots.as_deref() {
-                // Only probe parents inside an authorized spelling. A delete/rename
-                // checkpoint records a leaf symlink as an entry, never as its referent.
-                if is_windows_unc_path(&path.to_string_lossy())
-                    && !roots.iter().any(|(norm, canon)| {
-                        is_path_within_dir(&path, norm) || is_path_within_dir(&path, canon)
-                    })
-                {
-                    return Err(format!(
-                        "Path outside workspace and configured writable directories: {raw}"
-                    ));
-                }
-                let entry = canonicalize_link_path(&path);
-                if !roots.iter().any(|(norm, canon)| {
-                    is_within_boundary_root(&path, norm, canon, is_path_within_dir(&entry, canon))
-                }) {
-                    return Err(format!(
-                        "Path outside workspace and configured writable directories: {raw}"
-                    ));
-                }
-                if !roots.iter().any(|(norm, canon)| {
-                    let canon_ok = is_path_within_dir(&entry, canon);
-                    is_within_boundary_root(&path, norm, canon, canon_ok) && canon_ok
-                }) {
-                    return Err(format!(
-                        "Checkpoint path resolves outside its authorized directory: {raw}"
-                    ));
-                }
-                entry
-            } else {
-                canonicalize_link_path(&path)
-            };
-            keys.insert(normalize_path_key(&entry));
-        }
-        Some(keys)
-    } else {
-        None
-    };
-    let mut net: BTreeMap<String, Change> = BTreeMap::new();
-    let mut touched_tx: BTreeSet<u64> = BTreeSet::new();
-    for record in s
-        .records
-        .iter()
-        .filter(|r| r.id > id && r.root == canon_root)
-    {
-        for change in &record.changes {
-            let key = normalize_path_key(&change.after_path);
-            if selected.as_ref().is_some_and(|p| !p.contains(&key)) {
-                continue;
-            }
-            if rolling && s.pending.contains(&record.id) {
-                return Err(format!(
-                    "t{:03} is still running inline verify; retry after it finishes",
-                    record.id
-                ));
-            }
-            touched_tx.insert(record.id);
-            if let Some(previous) = net.get_mut(&key) {
-                if rolling && !force && !previous.after.same_content(&change.before) {
-                    return Err(format!(
-                        "Conflict: {} was changed outside this session between transactions. No files restored.",
-                        change.before_path.display()
-                    ));
-                }
-                previous.after = change.after.clone();
-                previous.after_path = change.after_path.clone();
-            } else {
-                net.insert(key, change.clone());
-            }
-        }
-    }
-    if let Some(sel) = selected
-        && let Some(missing) = sel.iter().find(|key| !net.contains_key(*key))
-    {
-        return Err(format!(
-            "Path has no changes since this checkpoint: {missing}"
-        ));
-    }
-    let range = match (touched_tx.first().copied(), touched_tx.last().copied()) {
-        (Some(first_tx), Some(last_tx)) => Some(RollbackRange {
-            first_tx,
-            last_tx,
-            kept_baseline: id,
-        }),
-        _ => None,
-    };
-    Ok((net.into_values().collect(), range))
-}
-
-fn bytes_for(s: &Session, image: &Image) -> Result<Vec<u8>, String> {
-    match image {
-        Image::Absent => Ok(Vec::new()),
-        Image::Directory => Ok(b"(directory)\n".to_vec()),
-        Image::Link(path) => Ok(format!("symlink -> {}\n", path.display()).into_bytes()),
-        Image::File(hash) => {
-            let (bytes, _) = read_file_bytes_capped(&s.dir.join(hash), s.limit as u64)
-                .map_err(|_| "Unreadable checkpoint blob".to_owned())?;
-            if digest(&bytes).map_err(|e| e.to_string())? != *hash {
-                return Err("Checkpoint blob hash mismatch; no files restored".into());
-            }
-            Ok(bytes)
-        }
-    }
-}
-
-fn preview(before: &[u8], after: &[u8], path: &Path, max: usize) -> String {
-    // Avoid running a quadratic text diff or decoding megabytes just to generate an inline preview.
-    if before.len().max(after.len()) > 128 * 1024 || before.contains(&0) || after.contains(&0) {
-        return format!(
-            "{}: {} -> {} bytes",
-            path.display(),
-            before.len(),
-            after.len()
-        );
-    }
-    let (Ok(old), Ok(new)) = (std::str::from_utf8(before), std::str::from_utf8(after)) else {
-        return format!(
-            "{}: {} -> {} bytes",
-            path.display(),
-            before.len(),
-            after.len()
-        );
-    };
-    let d = similar::TextDiff::configure()
-        .timeout(std::time::Duration::from_millis(50))
-        .diff_lines(old, new);
-    let p = path.to_string_lossy();
-    let text = d
-        .unified_diff()
-        .context_radius(2)
-        .header(&p, &p)
-        .to_string();
-    agyrs_core::budget::truncate_with_byte_notice(&text, max)
-}
-
-pub(super) fn summarize(s: &Session, changes: &[Change], max: usize) -> Result<String, String> {
-    let mut out = String::from("Changes since checkpoint:");
-    for c in changes {
-        if c.before.same_content(&c.after) && c.before_path == c.after_path {
-            continue;
-        }
-        let rem = max.saturating_sub(out.len());
-        if rem < 80 {
-            out.push_str("\n...");
-            break;
-        }
-        out.push('\n');
-        if c.before_path != c.after_path {
-            out.push_str(&format!(
-                "{} -> {}\n",
-                c.before_path.display(),
-                c.after_path.display()
-            ));
-        }
-        let diff = preview(
-            &bytes_for(s, &c.before)?,
-            &bytes_for(s, &c.after)?,
-            &c.after_path,
-            rem,
-        );
-        if diff.is_empty() {
-            out.push_str(&format!("{}: changed file entry", c.after_path.display()));
-        } else {
-            out.push_str(&diff);
-        }
-    }
-    Ok(out)
-}
 
 struct Disk {
     bytes: Option<Vec<u8>>,
@@ -355,7 +127,8 @@ pub(super) fn verify_committed_images(changes: &[Change]) -> Result<(), String> 
 }
 
 fn plan_restore(
-    s: &Session,
+    dir: &Path,
+    limit: usize,
     c: &Change,
     disk: Disk,
     actual_after: Option<&Path>,
@@ -394,7 +167,7 @@ fn plan_restore(
     }
     match &c.before {
         Image::File(_) => {
-            plan.new_bytes = bytes_for(s, &c.before)?;
+            plan.new_bytes = bytes_for_dir(dir, limit, &c.before)?;
         }
         Image::Link(link) => {
             plan.restore_link = Some(link.clone());
@@ -407,8 +180,8 @@ fn plan_restore(
 
 // Journal blobs are deduplicated on disk, but each atomic plan holds its own
 // current and restored bytes. Bound the whole batch before allocating its images.
-pub(super) fn preflight_restore_size(
-    s: &Session,
+fn preflight_restore_size_with(
+    mut blob_size: impl FnMut(&str) -> Option<usize>,
     changes: &[Change],
     budget: u64,
 ) -> Result<(), String> {
@@ -423,8 +196,8 @@ pub(super) fn preflight_restore_size(
     let mut bytes = 0u64;
     for change in changes {
         if let Image::File(hash) = &change.before {
-            let (size, _) = s.blobs.get(hash).ok_or("Missing checkpoint blob")?;
-            bytes = bytes.saturating_add(*size as u64);
+            let size = blob_size(hash).ok_or("Missing checkpoint blob")?;
+            bytes = bytes.saturating_add(size as u64);
         }
         if let Ok(meta) = fs::symlink_metadata(&change.after_path)
             && meta.is_file()
@@ -451,14 +224,93 @@ pub(super) fn preflight_restore_size(
     Ok(())
 }
 
-pub(super) fn rollback(
-    s: &mut Session,
-    scope: RestoreScope<'_>,
+#[cfg(test)]
+pub(super) fn preflight_restore_size(
+    s: &Session,
     changes: &[Change],
+    budget: u64,
+) -> Result<(), String> {
+    preflight_restore_size_with(
+        |hash| s.blobs.get(hash).map(|(size, _)| *size),
+        changes,
+        budget,
+    )
+}
+
+pub(super) struct RollbackCommitted {
+    pub(super) plans: Vec<PlannedWrite>,
+    pub(super) created_dirs: Vec<PathBuf>,
+    pub(super) remove_dirs: Vec<PathBuf>,
+    pub(super) count: usize,
+    pub(super) paths_text: String,
+    pub(super) warnings: Vec<String>,
+    pub(super) range: Option<RollbackRange>,
+}
+
+pub(super) enum RollbackExecOutcome {
+    NoOp(String),
+    DryRun(String),
+    Committed(RollbackCommitted),
+}
+
+pub(super) fn format_rollback_committed(committed: RollbackCommitted, suffix: &str) -> String {
+    let header = match committed.range {
+        Some(r) => format!(
+            "Restored {} path(s) — Rolled back {}{suffix}",
+            committed.count,
+            r.format_clause()
+        ),
+        None => format!("Restored {} path(s){suffix}", committed.count),
+    };
+    let warnings = committed.warnings.join("\n");
+    format!("{header}\n{}\n{warnings}", committed.paths_text)
+        .trim_end()
+        .to_owned()
+}
+
+fn append_conflict_diff(
+    snapshot: &SessionSnapshot,
+    diffs: &mut String,
+    inline_max_bytes: usize,
+    path: &Path,
+    expected: &Image,
+    actual: &Disk,
+    header: Option<&str>,
+) -> Result<(), String> {
+    let rem = inline_max_bytes.saturating_sub(diffs.len());
+    if rem <= 100 {
+        return Ok(());
+    }
+    if let Some(hdr) = header {
+        diffs.push_str(hdr);
+    }
+    let rem = inline_max_bytes.saturating_sub(diffs.len());
+    if rem > 80 {
+        let current = match &actual.image {
+            Image::File(_) => actual.bytes.as_deref().unwrap_or_default().to_vec(),
+            _ => bytes_for_dir(&snapshot.dir, snapshot.limit, &actual.image)?,
+        };
+        let diff = preview(
+            &bytes_for_dir(&snapshot.dir, snapshot.limit, expected)?,
+            &current,
+            path,
+            rem,
+        );
+        if !diff.is_empty() || header.is_none() {
+            diffs.push_str(&diff);
+            diffs.push('\n');
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn execute_rollback_snapshot(
+    snapshot: &SessionSnapshot,
+    scope: RestoreScope<'_>,
     opts: RollbackOptions,
     cfg: ToolRuntimeConfig,
     locks: &LockConflicts,
-) -> Result<String, String> {
+) -> Result<RollbackExecOutcome, String> {
     let RollbackOptions {
         force,
         dry_run: dry,
@@ -470,6 +322,7 @@ pub(super) fn rollback(
         allow_outside_cwd,
         extra_writable_dirs,
     } = scope;
+    let changes = &snapshot.changes;
     let mut refs = Vec::new();
     for c in changes {
         refs.extend([c.before_path.as_path(), c.after_path.as_path()]);
@@ -492,8 +345,12 @@ pub(super) fn rollback(
     if checked.stale_count > 0 {
         return Err(checked.errors.join("\n"));
     }
-    let restore_budget = (s.limit as u64).saturating_mul(2);
-    preflight_restore_size(s, changes, restore_budget)?;
+    let restore_budget = (snapshot.limit as u64).saturating_mul(2);
+    preflight_restore_size_with(
+        |hash| snapshot.blob_sizes.get(hash).copied(),
+        changes,
+        restore_budget,
+    )?;
     struct PreparedRestore<'a> {
         change: &'a Change,
         disk: Disk,
@@ -524,20 +381,15 @@ pub(super) fn rollback(
             .is_some_and(|actual| actual != c.after_path);
         if !force && (!disk.image.same_content(&c.after) || changed_case) {
             conflicts.push(c.after_path.display().to_string());
-            let rem = cfg.inline_max_bytes.saturating_sub(diffs.len());
-            if rem > 100 {
-                let current = match &disk.image {
-                    Image::File(_) => disk.bytes.unwrap_or_default(),
-                    _ => bytes_for(s, &disk.image)?,
-                };
-                diffs.push_str(&preview(
-                    &bytes_for(s, &c.after)?,
-                    &current,
-                    &c.after_path,
-                    rem,
-                ));
-                diffs.push('\n');
-            }
+            append_conflict_diff(
+                snapshot,
+                &mut diffs,
+                cfg.inline_max_bytes,
+                &c.after_path,
+                &c.after,
+                &disk,
+                None,
+            )?;
             continue;
         }
         if c.before.same_content(&disk.image)
@@ -607,37 +459,32 @@ pub(super) fn rollback(
                 if !matches!(disk_at_before.image, Image::Absent) {
                     if !force {
                         conflicts.push(c.before_path.display().to_string());
-                        let rem = cfg.inline_max_bytes.saturating_sub(diffs.len());
-                        if rem > 100 {
-                            diffs.push_str(&format!(
-                                "External file exists at original path {}:\n",
-                                c.before_path.display()
-                            ));
-                            let rem = cfg.inline_max_bytes.saturating_sub(diffs.len());
-                            if rem > 80 {
-                                let current = match &disk_at_before.image {
-                                    Image::File(_) => disk_at_before.bytes.unwrap_or_default(),
-                                    _ => bytes_for(s, &disk_at_before.image)?,
-                                };
-                                let diff = preview(
-                                    &bytes_for(s, &c.before)?,
-                                    &current,
-                                    &c.before_path,
-                                    rem,
-                                );
-                                if !diff.is_empty() {
-                                    diffs.push_str(&diff);
-                                    diffs.push('\n');
-                                }
-                            }
-                        }
+                        let hdr = format!(
+                            "External file exists at original path {}:\n",
+                            c.before_path.display()
+                        );
+                        append_conflict_diff(
+                            snapshot,
+                            &mut diffs,
+                            cfg.inline_max_bytes,
+                            &c.before_path,
+                            &c.before,
+                            &disk_at_before,
+                            Some(&hdr),
+                        )?;
                         continue;
                     }
                     before_disk = Some(disk_at_before);
                 }
             }
         }
-        let mut plan = plan_restore(s, c, item.disk, item.actual_after.as_deref())?;
+        let mut plan = plan_restore(
+            &snapshot.dir,
+            snapshot.limit,
+            c,
+            item.disk,
+            item.actual_after.as_deref(),
+        )?;
         if before_vacated {
             plan.dest_was_vacated_in_batch = true;
         } else if let Some(dest_disk) = before_disk {
@@ -659,18 +506,11 @@ pub(super) fn rollback(
                 }
             }
         }
+        let opt_bytes = |b: &Option<Vec<u8>>| b.as_ref().map_or(0, |v| v.len() as u64);
         plan_bytes = plan_bytes
             .saturating_add(plan.new_bytes.len() as u64)
-            .saturating_add(
-                plan.original_bytes
-                    .as_ref()
-                    .map_or(0, |bytes| bytes.len() as u64),
-            )
-            .saturating_add(
-                plan.dest_original_bytes
-                    .as_ref()
-                    .map_or(0, |bytes| bytes.len() as u64),
-            );
+            .saturating_add(opt_bytes(&plan.original_bytes))
+            .saturating_add(opt_bytes(&plan.dest_original_bytes));
         if plan_bytes > restore_budget {
             return Err(
                 "Rollback exceeds the in-memory restore budget. Select fewer paths in each call."
@@ -706,21 +546,18 @@ pub(super) fn rollback(
     plans.extend(held_dirs);
 
     if plans.is_empty() && remove_dirs.is_empty() && restore_dirs.is_empty() {
-        return Ok("No changes to restore.".into());
+        return Ok(RollbackExecOutcome::NoOp("No changes to restore.".into()));
     }
     let paths: BTreeSet<_> = plans
         .iter()
         .map(|p| {
-            if p.is_case_only_rename {
-                p.rename_target_path
-                    .as_ref()
-                    .unwrap_or(&p.write_target_path)
-            } else {
-                &p.write_target_path
-            }
+            p.rename_target_path
+                .as_deref()
+                .filter(|_| p.is_case_only_rename)
+                .unwrap_or(&p.write_target_path)
         })
-        .chain(remove_dirs.iter())
-        .chain(restore_dirs.iter())
+        .chain(remove_dirs.iter().map(PathBuf::as_path))
+        .chain(restore_dirs.iter().map(PathBuf::as_path))
         .collect();
     let count = paths.len();
     let paths = paths
@@ -736,31 +573,71 @@ pub(super) fn rollback(
             ),
             None => format!("Would restore {count} path(s):"),
         };
-        return Ok(format!("{header}\n{paths}"));
+        return Ok(RollbackExecOutcome::DryRun(format!("{header}\n{paths}")));
     }
+    let mutated_refs: Vec<PathBuf> = refs.iter().map(|p| p.to_path_buf()).collect();
     let (plans, created_dirs, warnings) =
-        commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, locks)?;
-    if let Some(engine) = cfg.workspace_engine {
-        engine.notify_paths_mutated(&refs.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>());
+        match commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, locks) {
+            Ok(res) => res,
+            Err(err) => {
+                if err.maybe_mutated
+                    && let Some(engine) = cfg.workspace_engine
+                    && !mutated_refs.is_empty()
+                {
+                    engine.notify_paths_mutated(&mutated_refs);
+                }
+                return Err(err.message);
+            }
+        };
+    if let Some(engine) = cfg.workspace_engine
+        && !mutated_refs.is_empty()
+    {
+        engine.notify_paths_mutated(&mutated_refs);
     }
-    let suffix = match s.record(canon_root, &plans, &created_dirs, &remove_dirs) {
-        Ok(id) => format!(" [tx: t{id:03}]"),
-        Err(e) => format!(" [checkpoint unavailable: {e}]"),
-    };
-    let header = match range {
-        Some(r) => format!(
-            "Restored {count} path(s) — Rolled back {}{suffix}",
-            r.format_clause()
-        ),
-        None => format!("Restored {count} path(s){suffix}"),
-    };
-    let warnings = warnings.join("\n");
-    Ok(format!("{header}\n{paths}\n{warnings}")
-        .trim_end()
-        .to_owned())
+    Ok(RollbackExecOutcome::Committed(RollbackCommitted {
+        plans,
+        created_dirs,
+        remove_dirs,
+        count,
+        paths_text: paths,
+        warnings,
+        range,
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn rollback(
+    s: &mut Session,
+    scope: RestoreScope<'_>,
+    changes: &[Change],
+    opts: RollbackOptions,
+    cfg: ToolRuntimeConfig,
+    locks: &LockConflicts,
+) -> Result<String, String> {
+    let snapshot = snapshot_from_session(s, changes.to_vec(), opts.range);
+    match execute_rollback_snapshot(&snapshot, scope, opts, cfg, locks)? {
+        RollbackExecOutcome::NoOp(msg) | RollbackExecOutcome::DryRun(msg) => Ok(msg),
+        RollbackExecOutcome::Committed(committed) => {
+            let suffix = match s.record(
+                scope.canon_root,
+                &committed.plans,
+                &committed.created_dirs,
+                &committed.remove_dirs,
+            ) {
+                Ok(id) => format!(" [tx: t{id:03}]"),
+                Err(e) => format!(" [checkpoint unavailable: {e}]"),
+            };
+            Ok(format_rollback_committed(committed, &suffix))
+        }
+    }
 }
 
 type RestoredBatch = (Vec<PlannedWrite>, Vec<PathBuf>, Vec<String>);
+
+struct CommitDirError {
+    message: String,
+    maybe_mutated: bool,
+}
 
 /// Delete recorded descendants before converting their directory back into a file.
 /// remove_dir is deliberately nonrecursive: a racing insertion aborts the batch.
@@ -770,9 +647,12 @@ fn commit_with_directory_changes(
     remove_dirs: &mut [PathBuf],
     restore_dirs: &mut [PathBuf],
     conflicts: &LockConflicts,
-) -> Result<RestoredBatch, String> {
+) -> Result<RestoredBatch, CommitDirError> {
     if remove_dirs.is_empty() && restore_dirs.is_empty() {
-        let receipt = commit_planned_writes(&plans, conflicts).map_err(|e| e.to_string())?;
+        let receipt = commit_planned_writes(&plans, conflicts).map_err(|e| CommitDirError {
+            maybe_mutated: !e.rollback_failures.is_empty(),
+            message: e.to_string(),
+        })?;
         return Ok((plans, receipt.created_dirs(), receipt.cleanup_warnings));
     }
     remove_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
@@ -783,9 +663,13 @@ fn commit_with_directory_changes(
         .iter()
         .map(|p| normalize_path_key(&p.write_target_path))
         .collect();
-    let first = commit_planned_writes(&early, conflicts).map_err(|e| e.to_string())?;
+    let first = commit_planned_writes(&early, conflicts).map_err(|e| CommitDirError {
+        maybe_mutated: !e.rollback_failures.is_empty(),
+        message: e.to_string(),
+    })?;
     let mut removed = Vec::new();
     let mut created = Vec::new();
+    let mut later_rollback_failed = false;
     let result = (|| {
         for dir in remove_dirs.iter() {
             fs::remove_dir(dir).map_err(|e| format!("Cannot remove {}: {e}", dir.display()))?;
@@ -811,7 +695,10 @@ fn commit_with_directory_changes(
             return Err(checked.errors.join("\n"));
         }
         let later = checked.fresh_plans;
-        let receipt = commit_planned_writes(&later, conflicts).map_err(|e| e.to_string())?;
+        let receipt = commit_planned_writes(&later, conflicts).map_err(|e| {
+            later_rollback_failed = !e.rollback_failures.is_empty();
+            e.to_string()
+        })?;
         Ok((later, receipt))
     })();
     match result {
@@ -823,6 +710,8 @@ fn commit_with_directory_changes(
             Ok((early, created, warnings))
         }
         Err(error) => {
+            let had_prior_disk_mutation =
+                !early.is_empty() || !removed.is_empty() || !created.is_empty();
             let mut recovery = Vec::new();
             for dir in created.iter().rev() {
                 if let Err(e) = fs::remove_dir(dir) {
@@ -839,14 +728,17 @@ fn commit_with_directory_changes(
                     .into_iter()
                     .map(|f| format!("{}: {}", f.path, f.reason)),
             );
-            if recovery.is_empty() {
-                Err(error)
+            let maybe_mutated =
+                later_rollback_failed || !recovery.is_empty() || had_prior_disk_mutation;
+            let message = if recovery.is_empty() {
+                error
             } else {
-                Err(format!(
-                    "{error}; incomplete rollback: {}",
-                    recovery.join(", ")
-                ))
-            }
+                format!("{error}; incomplete rollback: {}", recovery.join(", "))
+            };
+            Err(CommitDirError {
+                message,
+                maybe_mutated,
+            })
         }
     }
 }

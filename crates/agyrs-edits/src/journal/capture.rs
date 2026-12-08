@@ -88,12 +88,14 @@ impl<'a> Capture<'a> {
             let change = paths
                 .entry(normalize_path_key(dir))
                 .or_insert_with(|| Change::new(dir, Image::Absent));
+            change.after_path = dir.clone();
             change.after = Image::Directory;
         }
         for dir in removed_dirs {
             let change = paths
                 .entry(normalize_path_key(dir))
                 .or_insert_with(|| Change::new(dir, Image::Directory));
+            change.before_path = dir.clone();
             change.before = Image::Directory;
         }
         batch.record.changes = paths.into_values().collect();

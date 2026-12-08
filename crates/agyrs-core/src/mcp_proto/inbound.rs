@@ -150,6 +150,7 @@ fn is_sync_inline_method(method: &str) -> bool {
         method,
         "ping"
             | "agyrs/drainStatus"
+            | "agyrs/restoreRoots"
             | "tools/list"
             | "prompts/list"
             | "prompts/get"

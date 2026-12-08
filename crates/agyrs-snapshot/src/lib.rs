@@ -392,6 +392,23 @@ pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn require_git_or_skip(test_name: &str) -> bool {
+    let git_ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !git_ok {
+        if std::env::var_os("CI").is_some() || std::env::var_os("AGYRS_REQUIRE_ENV_TESTS").is_some()
+        {
+            panic!("{test_name}: `git` is required when CI or AGYRS_REQUIRE_ENV_TESTS is set");
+        }
+        eprintln!("[SKIP] {test_name}: `git` executable unavailable");
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use agyrs_core::paths::{get_home_dir, to_posix_path};
@@ -687,11 +704,7 @@ mod tests {
 
     #[tokio::test]
     async fn collects_git_summary_in_real_repo_when_git_available() {
-        let git_ok = Command::new("git")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !git_ok {
+        if !require_git_or_skip("collects_git_summary_in_real_repo_when_git_available") {
             return;
         }
 
@@ -785,11 +798,9 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_orders_static_prefix_before_git_and_skips_git_for_subagents() {
-        let git_ok = Command::new("git")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !git_ok {
+        if !require_git_or_skip(
+            "snapshot_orders_static_prefix_before_git_and_skips_git_for_subagents",
+        ) {
             return;
         }
 

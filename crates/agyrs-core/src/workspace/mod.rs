@@ -691,6 +691,19 @@ mod tests {
         repo.apply_write_through(&[root.join("vendor/lib.go")]);
         repo.sync_if_needed(false);
         assert!(repo.read_state().worktree_event_generation > wgen_before);
+        assert!(repo.read_state().content_partial);
+
+        // Metadata-only full rescan (`load_content = false`) must preserve `content_partial = true`
+        // so subsequent warm `sync_if_needed(true)` calls do not re-trigger `populate_content_and_trigrams`.
+        repo.mark_full_rescan_for_test();
+        repo.sync_if_needed(false);
+        assert!(repo.read_state().content_partial);
+        let full_syncs_before_warm = repo.full_sync_count();
+        repo.sync_if_needed(true);
+        assert_eq!(repo.full_sync_count(), full_syncs_before_warm);
+        assert!(repo.read_state().content_partial);
+        assert!(!repo.read_state().content_loaded);
+        assert!(repo.read_state().trigrams.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

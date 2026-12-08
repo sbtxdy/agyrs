@@ -1,6 +1,7 @@
 //! Session-scoped checkpoint history. Full byte hashes protect manual edits, including encoding changes.
 mod capture;
 mod restore;
+mod snapshot;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -510,16 +511,70 @@ enum Action {
     Rollback,
 }
 
+fn record_rollback_in_session(
+    expected_dir: &Path,
+    canon_root: &Path,
+    plans: &[PlannedWrite],
+    created_dirs: &[PathBuf],
+    removed_dirs: &[PathBuf],
+) -> String {
+    let mut guard = SESSION.lock();
+    let Some(session) = guard.as_mut() else {
+        return " [checkpoint unavailable: Checkpoint session is closed]".to_string();
+    };
+    if session.dir != expected_dir {
+        return " [checkpoint unavailable: Checkpoint session changed]".to_string();
+    }
+    if let Err(err) = session.check_workspace(canon_root) {
+        return format!(" [checkpoint unavailable: {err}]");
+    }
+    match session.record(canon_root, plans, created_dirs, removed_dirs) {
+        Ok(id) => format!(" [tx: t{id:03}]"),
+        Err(e) => format!(" [checkpoint unavailable: {e}]"),
+    }
+}
+
+fn mark_label_in_session(
+    s: &mut Session,
+    canon_root: &Path,
+    label: Option<String>,
+) -> Result<String, String> {
+    let label = label
+        .filter(|s| {
+            !s.trim().is_empty()
+                && s.len() <= 128
+                && !s.chars().any(char::is_control)
+                && parse_id(s).is_none()
+                && !matches!(s.as_str(), "initial" | "last")
+        })
+        .ok_or_else(|| {
+            "mark requires a label of 1-128 bytes distinct from a transaction ID or reserved target (\"initial\" or \"last\")"
+                .to_string()
+        })?;
+    if s.labels.len() >= 1024 {
+        return Err("Session checkpoint label limit reached".into());
+    }
+    let key = (canon_root.to_owned(), label.clone());
+    if s.labels.contains_key(&key) {
+        return Err(format!("Checkpoint '{label}' already exists"));
+    }
+    let id = s
+        .records
+        .iter()
+        .rev()
+        .find(|r| r.root == canon_root)
+        .map_or(s.floor, |r| r.id.max(s.floor));
+    s.labels.insert(key, id);
+    Ok(format!("Marked {label} at t{id:03}"))
+}
+
+enum PreparedCheckpointWork {
+    Early(String),
+    Snapshot(restore::SessionSnapshot),
+}
+
 impl Request {
-    fn execute(
-        self,
-        s: &mut Session,
-        scope: restore::RestoreScope<'_>,
-        max_bytes: usize,
-        config: ToolRuntimeConfig,
-        locks: &LockConflicts,
-    ) -> Result<String, String> {
-        let canon_root = scope.canon_root;
+    fn validate_shape(&self) -> Result<(), String> {
         if self.action != Action::Rollback && (self.force || self.dry_run) {
             return Err("dry_run and force apply only to rollback".into());
         }
@@ -532,49 +587,121 @@ impl Request {
         if matches!(self.action, Action::List | Action::Mark) && self.target.is_some() {
             return Err("target applies only to diff or rollback".into());
         }
+        Ok(())
+    }
+
+    fn execute_detached(
+        self,
+        scope: restore::RestoreScope<'_>,
+        max_bytes: usize,
+        config: ToolRuntimeConfig,
+        locks: &LockConflicts,
+    ) -> Result<String, String> {
+        self.validate_shape()?;
+        let canon_root = scope.canon_root;
         match self.action {
             Action::Mark => {
-                let label = self
-                    .label
-                    .filter(|s| {
-                        !s.trim().is_empty()
-                            && s.len() <= 128
-                            && !s.chars().any(char::is_control)
-                            && parse_id(s).is_none()
-                            && !matches!(s.as_str(), "initial" | "last")
-                    })
-                    .ok_or_else(|| {
-                        "mark requires a label of 1-128 bytes distinct from a transaction ID or reserved target (\"initial\" or \"last\")"
-                            .to_string()
-                    })?;
-                if s.labels.len() >= 1024 {
-                    return Err("Session checkpoint label limit reached".into());
-                }
-                let key = (canon_root.to_owned(), label.clone());
-                if s.labels.contains_key(&key) {
-                    return Err(format!("Checkpoint '{label}' already exists"));
-                }
-                let id = s
-                    .records
-                    .iter()
-                    .rev()
-                    .find(|r| r.root == canon_root)
-                    .map_or(s.floor, |r| r.id.max(s.floor));
-                s.labels.insert(key, id);
-                Ok(format!("Marked {label} at t{id:03}"))
+                let label = self.label;
+                with_session(Some(canon_root), |s| {
+                    mark_label_in_session(s, canon_root, label)
+                })
             }
+            Action::List => with_session(Some(canon_root), |s| Ok(s.list(canon_root))),
+            Action::Rollback | Action::Diff => {
+                let target = self
+                    .target
+                    .as_deref()
+                    .ok_or("target must name a checkpoint or transaction")?;
+                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
+                let is_rollback = self.action == Action::Rollback;
+                let force = self.force;
+                // Extract the snapshot while briefly holding SESSION, then release SESSION before
+                // waiting on cross-process file locks, reading disk files, or writing commits.
+                let prepared = with_session(Some(canon_root), |s| {
+                    let id = s.resolve(canon_root, target)?;
+                    let (changes, range) =
+                        restore::since_selected(s, canon_root, id, selected, force, is_rollback)?;
+                    if changes.is_empty()
+                        && let Some(hint) = s.previous_baseline_hint(canon_root, id)
+                    {
+                        return Ok(PreparedCheckpointWork::Early(if !is_rollback {
+                            format!("No changes since t{id:03}. {hint}")
+                        } else {
+                            format!("No changes to restore. {hint}")
+                        }));
+                    }
+                    Ok(PreparedCheckpointWork::Snapshot(
+                        restore::snapshot_from_session(s, changes, range),
+                    ))
+                })?;
+
+                let snapshot = match prepared {
+                    PreparedCheckpointWork::Early(msg) => return Ok(msg),
+                    PreparedCheckpointWork::Snapshot(snap) => snap,
+                };
+                if !is_rollback {
+                    restore::summarize_snapshot(
+                        &snapshot.dir,
+                        snapshot.limit,
+                        &snapshot.changes,
+                        max_bytes,
+                    )
+                } else {
+                    match restore::execute_rollback_snapshot(
+                        &snapshot,
+                        scope,
+                        restore::RollbackOptions {
+                            force: self.force,
+                            dry_run: self.dry_run,
+                            range: snapshot.range,
+                        },
+                        config,
+                        locks,
+                    )? {
+                        restore::RollbackExecOutcome::NoOp(msg)
+                        | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
+                        restore::RollbackExecOutcome::Committed(committed) => {
+                            let suffix = record_rollback_in_session(
+                                &snapshot.dir,
+                                canon_root,
+                                &committed.plans,
+                                &committed.created_dirs,
+                                &committed.remove_dirs,
+                            );
+                            Ok(restore::format_rollback_committed(committed, &suffix))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn execute(
+        self,
+        s: &mut Session,
+        scope: restore::RestoreScope<'_>,
+        max_bytes: usize,
+        config: ToolRuntimeConfig,
+        locks: &LockConflicts,
+    ) -> Result<String, String> {
+        self.validate_shape()?;
+        let canon_root = scope.canon_root;
+        match self.action {
+            Action::Mark => mark_label_in_session(s, canon_root, self.label),
             Action::List => Ok(s.list(canon_root)),
             Action::Rollback | Action::Diff => {
                 let target = self
                     .target
                     .as_deref()
                     .ok_or("target must name a checkpoint or transaction")?;
+                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
                 let id = s.resolve(canon_root, target)?;
-                let (changes, range) = restore::since(
+                let (changes, range) = restore::since_selected(
                     s,
-                    scope,
+                    canon_root,
                     id,
-                    self.paths.as_deref(),
+                    selected,
                     self.force,
                     self.action == Action::Rollback,
                 )?;
@@ -587,21 +714,41 @@ impl Request {
                         format!("No changes to restore. {hint}")
                     });
                 }
+                let snapshot = restore::snapshot_from_session(s, changes, range);
                 if self.action == Action::Diff {
-                    restore::summarize(s, &changes, max_bytes)
+                    restore::summarize_snapshot(
+                        &snapshot.dir,
+                        snapshot.limit,
+                        &snapshot.changes,
+                        max_bytes,
+                    )
                 } else {
-                    restore::rollback(
-                        s,
+                    match restore::execute_rollback_snapshot(
+                        &snapshot,
                         scope,
-                        &changes,
                         restore::RollbackOptions {
                             force: self.force,
                             dry_run: self.dry_run,
-                            range,
+                            range: snapshot.range,
                         },
                         config,
                         locks,
-                    )
+                    )? {
+                        restore::RollbackExecOutcome::NoOp(msg)
+                        | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
+                        restore::RollbackExecOutcome::Committed(committed) => {
+                            let suffix = match s.record(
+                                canon_root,
+                                &committed.plans,
+                                &committed.created_dirs,
+                                &committed.remove_dirs,
+                            ) {
+                                Ok(id) => format!(" [tx: t{id:03}]"),
+                                Err(e) => format!(" [checkpoint unavailable: {e}]"),
+                            };
+                            Ok(restore::format_rollback_committed(committed, &suffix))
+                        }
+                    }
                 }
             }
         }
@@ -691,15 +838,13 @@ async fn run_checkpoint_inner(
     let conflicts_bg = conflicts.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _commit = commit_mutex().blocking_lock();
-        with_session(Some(&canon_cwd), |s| {
-            let scope = restore::RestoreScope {
-                norm_root: &norm_cwd,
-                canon_root: &canon_cwd,
-                allow_outside_cwd,
-                extra_writable_dirs: &extra_writable_dirs,
-            };
-            req.execute(s, scope, max_bytes, config, &conflicts_bg)
-        })
+        let scope = restore::RestoreScope {
+            norm_root: &norm_cwd,
+            canon_root: &canon_cwd,
+            allow_outside_cwd,
+            extra_writable_dirs: &extra_writable_dirs,
+        };
+        req.execute_detached(scope, max_bytes, config, &conflicts_bg)
     })
     .await;
     let out = match result {

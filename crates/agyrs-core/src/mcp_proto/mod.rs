@@ -192,6 +192,14 @@ pub trait McpHandler: Send + Sync + 'static {
     fn drain_status(&self) -> Option<Value> {
         None
     }
+    /// Internal supervisor-only workspace roots seed (active only in hot-reload worker mode).
+    fn restore_worker_roots(
+        &self,
+        _workspace_roots: Vec<std::path::PathBuf>,
+        _active_roots: Vec<std::path::PathBuf>,
+    ) -> bool {
+        false
+    }
     fn list_tools(&self) -> Vec<Value>;
     fn list_tools_raw_json(&self) -> Option<&str> {
         None
@@ -582,11 +590,24 @@ mod tests {
         second_entered: Notify,
         second_cancelled: AtomicBool,
         second_done: Notify,
+        worker_mode: AtomicBool,
+        restored_roots: Mutex<Option<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>>,
     }
 
     impl McpHandler for StubHandler {
         fn on_initialize(&self, _client_supports_roots: bool, _client_roots_list_changed: bool) {}
         fn on_roots_list_changed(&self) {}
+        fn restore_worker_roots(
+            &self,
+            workspace_roots: Vec<std::path::PathBuf>,
+            active_roots: Vec<std::path::PathBuf>,
+        ) -> bool {
+            if !self.worker_mode.load(Ordering::Acquire) {
+                return false;
+            }
+            *self.restored_roots.lock() = Some((workspace_roots, active_roots));
+            true
+        }
         fn list_tools(&self) -> Vec<Value> {
             Vec::new()
         }
@@ -931,5 +952,155 @@ mod tests {
         .await;
         assert!(dropped.is_err());
         assert!(peer.pending_outbound.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_roots_accepts_worker_roots_and_validates_params() {
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut client_reader = BufReader::new(client_read);
+
+        let (_peer, driver) = create_peer();
+        let handler = Arc::new(StubHandler {
+            worker_mode: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let handler_run = Arc::clone(&handler);
+        let driver_task = tokio::spawn(async move {
+            driver
+                .run(BufReader::new(server_read), server_write, handler_run)
+                .await
+        });
+
+        let req_valid = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "agyrs/restoreRoots",
+            "params": {
+                "workspace_roots": ["/ws/a", "/ws/b"],
+                "active_roots": ["/ws/a"]
+            }
+        });
+        client_write
+            .write_all(format!("{req_valid}\n").as_bytes())
+            .await
+            .expect("send valid restoreRoots");
+        client_write.flush().await.expect("flush");
+        let resp1 = read_json_line(&mut client_reader).await;
+        assert_eq!(resp1["id"], json!(1));
+        assert_eq!(resp1["result"], json!({ "ok": true }));
+        assert!(resp1.get("error").is_none());
+        assert_eq!(
+            *handler.restored_roots.lock(),
+            Some((
+                vec![
+                    std::path::PathBuf::from("/ws/a"),
+                    std::path::PathBuf::from("/ws/b"),
+                ],
+                vec![std::path::PathBuf::from("/ws/a")],
+            ))
+        );
+
+        let req_nulls = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "agyrs/restoreRoots",
+            "params": { "active_roots": null }
+        });
+        client_write
+            .write_all(format!("{req_nulls}\n").as_bytes())
+            .await
+            .expect("send null restoreRoots");
+        client_write.flush().await.expect("flush");
+        let resp2 = read_json_line(&mut client_reader).await;
+        assert_eq!(resp2["id"], json!(2));
+        assert_eq!(resp2["result"], json!({ "ok": true }));
+        assert_eq!(
+            *handler.restored_roots.lock(),
+            Some((Vec::new(), Vec::new()))
+        );
+
+        let req_omitted = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "agyrs/restoreRoots"
+        });
+        client_write
+            .write_all(format!("{req_omitted}\n").as_bytes())
+            .await
+            .expect("send omitted params restoreRoots");
+        client_write.flush().await.expect("flush");
+        let resp3 = read_json_line(&mut client_reader).await;
+        assert_eq!(resp3["id"], json!(3));
+        assert_eq!(resp3["result"], json!({ "ok": true }));
+
+        for (id, bad_params) in [
+            (4, json!("not-an-object")),
+            (5, json!({ "workspace_roots": "not-an-array" })),
+            (6, json!({ "active_roots": [123] })),
+        ] {
+            let bad_req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "agyrs/restoreRoots",
+                "params": bad_params
+            });
+            client_write
+                .write_all(format!("{bad_req}\n").as_bytes())
+                .await
+                .expect("send invalid restoreRoots");
+            client_write.flush().await.expect("flush");
+            let err_resp = read_json_line(&mut client_reader).await;
+            assert_eq!(err_resp["id"], json!(id));
+            assert_eq!(err_resp["error"]["code"], json!(JSONRPC_INVALID_PARAMS));
+        }
+
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(client_reader);
+        driver_task.await.expect("driver join").expect("driver ok");
+    }
+
+    #[tokio::test]
+    async fn restore_roots_rejects_non_worker_with_method_not_found() {
+        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut client_reader = BufReader::new(client_read);
+
+        let (_peer, driver) = create_peer();
+        let handler = Arc::new(StubHandler::default());
+        let handler_run = Arc::clone(&handler);
+        let driver_task = tokio::spawn(async move {
+            driver
+                .run(BufReader::new(server_read), server_write, handler_run)
+                .await
+        });
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "agyrs/restoreRoots",
+            "params": {
+                "workspace_roots": ["/ws/a"],
+                "active_roots": []
+            }
+        });
+        client_write
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .expect("send restoreRoots");
+        client_write.flush().await.expect("flush");
+        let resp = read_json_line(&mut client_reader).await;
+        assert_eq!(resp["id"], json!(1));
+        assert!(resp.get("result").is_none());
+        assert_eq!(resp["error"]["code"], json!(JSONRPC_METHOD_NOT_FOUND));
+        assert!(handler.restored_roots.lock().is_none());
+
+        client_write.shutdown().await.expect("shutdown");
+        drop(client_write);
+        drop(client_reader);
+        driver_task.await.expect("driver join").expect("driver ok");
     }
 }

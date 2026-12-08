@@ -1850,3 +1850,157 @@ async fn checkpoint_rejects_legacy_dry_run_key_loudly() {
         out.text
     );
 }
+
+#[tokio::test]
+async fn single_tx_replace_file_with_different_case_dir_rolls_back_cleanly() {
+    let dir = TestDir::new("single-tx-case-dir-rollback");
+    let root = dir.path();
+    let orig_bytes = b"original-foo-payload\r\n";
+    fs::write(root.join("foo"), orig_bytes).expect("seed foo");
+
+    apply(
+        root,
+        json!([
+            { "path": "foo", "delete": true },
+            { "path": "FOO/bar.txt", "create": "child\n" }
+        ]),
+    )
+    .await;
+    assert!(root.join("FOO/bar.txt").is_file());
+    assert!(
+        fs::symlink_metadata(root.join("FOO"))
+            .expect("dir meta")
+            .is_dir()
+    );
+
+    checkpoint(root, json!({ "action": "rollback", "target": "last" })).await;
+    assert!(!root.join("FOO/bar.txt").exists());
+    let restored_meta = fs::symlink_metadata(root.join("foo")).expect("restored foo meta");
+    assert!(
+        restored_meta.is_file(),
+        "foo must be restored as a regular file"
+    );
+    assert_eq!(
+        fs::read(root.join("foo")).expect("read restored foo"),
+        orig_bytes
+    );
+    let names: Vec<String> = fs::read_dir(root)
+        .expect("read_dir")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["foo".to_string()]);
+}
+
+#[tokio::test]
+async fn checkpoint_dir_commit_failure_invalidates_workspace_ast_cache() {
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+    use std::sync::Arc;
+
+    fn set_file_readonly(path: &Path, readonly: bool) {
+        let mut perms = fs::metadata(path).expect("meta").permissions();
+        perms.set_readonly(readonly);
+        fs::set_permissions(path, perms).expect("set_permissions");
+    }
+
+    let dir = TestDir::new("checkpoint-dir-commit-fail-cache");
+    let root = dir.path();
+    let b_path = root.join("b.rs");
+    let a_path = root.join("sub").join("a.rs");
+    fs::write(&b_path, "pub fn b() -> i32 { 1 }\n").expect("seed b.rs");
+
+    let engine: &'static WorkspaceEngine = Box::leak(Box::new(WorkspaceEngine::new_default()));
+    let iso_cfg = ToolRuntimeConfig {
+        workspace_engine: Some(engine),
+        ..Default::default()
+    };
+    let applied = crate::run_apply_edits(
+        json!({
+            "edits": [
+                { "path": "sub/a.rs", "create": "pub fn a() -> i32 { 2 }\n" },
+                { "path": "b.rs", "target": "1", "replacement": "2" }
+            ]
+        }),
+        root,
+        iso_cfg,
+    )
+    .await;
+    assert!(!applied.is_error, "{}", applied.text);
+
+    for path in [&a_path, &b_path] {
+        let src = fs::read_to_string(path).expect("read rs");
+        let fp = FileFingerprint::from_path(path).expect("fp");
+        engine
+            .ast_cache()
+            .put_outline(path, fp, Arc::from(src), Arc::new(Vec::new()));
+    }
+    assert!(engine.ast_cache().approx_bytes() > 0);
+
+    set_file_readonly(&b_path, true);
+    let rb = run_checkpoint(
+        json!({ "action": "rollback", "target": "last" }),
+        root,
+        iso_cfg,
+    )
+    .await;
+    set_file_readonly(&b_path, false);
+
+    assert!(rb.is_error, "rollback over readonly b.rs must fail");
+    assert_eq!(
+        engine.ast_cache().approx_bytes(),
+        0,
+        "directory commit recovery failure must invalidate cached paths"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_lock_wait_does_not_block_has_active_checkpoints() {
+    use crate::commit::file_lock::acquire_for_paths_with_timeout;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = TestDir::new("checkpoint-lock-wait-nonblocking");
+    let root = dir.path();
+    let target = root.join("locked.txt");
+    fs::write(&target, "v0\n").expect("seed locked.txt");
+    apply(
+        root,
+        json!([{ "path": "locked.txt", "target": "v0", "replacement": "v1" }]),
+    )
+    .await;
+
+    let lock_guard = acquire_for_paths_with_timeout(&[target.as_path()], Duration::from_secs(5))
+        .expect("acquire test file lock");
+    let root_owned = root.to_path_buf();
+    let rb_handle = tokio::spawn(async move {
+        run_checkpoint(
+            json!({ "action": "rollback", "target": "last" }),
+            &root_owned,
+            cfg(),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !rb_handle.is_finished(),
+        "rollback must still be blocked waiting on file lock"
+    );
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::has_active_checkpoints());
+    });
+    let active = rx.recv_timeout(Duration::from_millis(100)).expect(
+        "has_active_checkpoints must return in <100ms without blocking on checkpoint lock wait",
+    );
+    assert!(active);
+
+    drop(lock_guard);
+    let rb_out = rb_handle.await.expect("join rollback task");
+    assert!(!rb_out.is_error, "rollback should succeed: {}", rb_out.text);
+    assert_eq!(
+        fs::read_to_string(&target).expect("read restored target"),
+        "v0\n"
+    );
+}

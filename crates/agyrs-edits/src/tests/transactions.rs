@@ -883,3 +883,126 @@ async fn rollback_on_verify_fail_reports_unknown_when_created_dir_has_bystander_
         "applied"
     );
 }
+
+#[test]
+fn publish_exclusive_new_file_fallback_does_not_delete_existing_target() {
+    use crate::commit::transaction::publish_exclusive_new_file_with_link;
+
+    let dir = TestDir::new("exclusive-fallback-preserve");
+    let existing = dir.path().join("existing.txt");
+    let existing_bytes = b"keep-existing-content\r\n";
+    fs::write(&existing, existing_bytes).expect("seed existing target");
+
+    let tmp_existing = dir.path().join("staged-existing.tmp");
+    fs::write(&tmp_existing, b"new-content\n").expect("seed staged temp");
+    let err = publish_exclusive_new_file_with_link(
+        &tmp_existing,
+        &existing,
+        b"new-content\n",
+        |_src, _dst| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "simulated unsupported hard_link",
+            ))
+        },
+    )
+    .expect_err("fallback must reject existing target");
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert!(
+        !tmp_existing.exists(),
+        "staged temp file must be cleaned on fallback error"
+    );
+    assert_eq!(
+        fs::read(&existing).expect("existing target must remain intact"),
+        existing_bytes
+    );
+
+    let fresh = dir.path().join("fresh.txt");
+    let tmp_fresh = dir.path().join("staged-fresh.tmp");
+    let fresh_bytes = b"fresh-content\r\n";
+    fs::write(&tmp_fresh, fresh_bytes).expect("seed fresh temp");
+    let extra =
+        publish_exclusive_new_file_with_link(&tmp_fresh, &fresh, fresh_bytes, |_src, _dst| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "simulated unsupported hard_link",
+            ))
+        })
+        .expect("fallback create_new should succeed for absent target");
+    assert!(extra.is_none());
+    assert!(!tmp_fresh.exists());
+    assert_eq!(fs::read(&fresh).expect("read fresh"), fresh_bytes);
+}
+
+#[test]
+fn partial_commit_rollback_failure_invalidates_workspace_ast_cache() {
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+    use std::sync::Arc;
+
+    let dir = TestDir::new("unknown-effects-cache-invalidation");
+    let nested_dir = dir.path().join("nested");
+    let bystander_path = nested_dir.join("bystander.txt");
+    let keep_path = dir.path().join("keep.rs");
+    let fail_path = dir.path().join("zzz_fail.rs");
+    let keep_src = "pub fn keep() -> i32 { 1 }\n";
+    let fail_src = "pub fn fail() -> i32 { 2 }\n";
+    fs::write(&keep_path, keep_src).expect("seed keep.rs");
+    fs::write(&fail_path, fail_src).expect("seed zzz_fail.rs");
+
+    let engine: &'static WorkspaceEngine = Box::leak(Box::new(WorkspaceEngine::new_default()));
+    for (path, src) in [(&keep_path, keep_src), (&fail_path, fail_src)] {
+        let fp = FileFingerprint::from_path(path).expect("fp");
+        engine
+            .ast_cache()
+            .put_outline(path, fp, Arc::from(src), Arc::new(Vec::new()));
+    }
+    assert!(engine.ast_cache().approx_bytes() > 0);
+
+    let args = json!({
+        "edits": [
+            { "path": "keep.rs", "rename_to": "nested/moved.rs" },
+            { "path": "zzz_fail.rs", "hunks": [{ "target": "{ 2 }", "replacement": "{ 20 }" }] }
+        ]
+    });
+    let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+    assert!(errors.is_empty(), "plan errors: {errors:?}");
+
+    let commit_err = commit_planned_writes_with_hook(&plans, |target| {
+        if target
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == "zzz_fail.rs")
+        {
+            fs::write(&bystander_path, "keep-me\n").expect("write bystander");
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected disk write failure",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .expect_err("expected injected failure");
+    assert!(
+        !commit_err.rollback_failures.is_empty(),
+        "expected incomplete rollback failure"
+    );
+
+    let out = crate::handle_commit_write_error(
+        commit_err,
+        &plans,
+        Some(engine),
+        &crate::lock_diagnostics::LockConflicts::default(),
+        crate::types::VerifyStatus::NotRun,
+        8_192,
+    );
+    assert!(out.is_error);
+    let state = out.structured_content.as_ref().expect("structured state");
+    assert_eq!(state["effects"], "unknown");
+    assert_eq!(
+        engine.ast_cache().approx_bytes(),
+        0,
+        "incomplete rollback (effects: unknown) must invalidate cached paths in WorkspaceEngine"
+    );
+}

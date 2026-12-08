@@ -287,6 +287,40 @@ fn apply_lock_check(
     Ok(check.fresh_plans)
 }
 
+pub(crate) fn handle_commit_write_error(
+    commit_err: crate::commit::CommitWriteError,
+    active_plans: &[crate::types::PlannedWrite],
+    workspace_engine: Option<&'static agyrs_core::workspace::WorkspaceEngine>,
+    conflicts: &lock_diagnostics::LockConflicts,
+    verify_status: VerifyStatus,
+    max_bytes: usize,
+) -> ToolOutput {
+    if let Some(path) = &commit_err.conflicting_path {
+        conflicts.record(path);
+    }
+    if !commit_err.rollback_failures.is_empty()
+        && let Some(engine) = workspace_engine
+    {
+        let mutated = crate::commit::file_lock::collect_plan_lock_paths(active_plans);
+        if !mutated.is_empty() {
+            engine.notify_paths_mutated(&mutated);
+        }
+    }
+    let output = clamp_output_to_bytes(
+        ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
+        max_bytes,
+    );
+    with_edit_state(
+        output,
+        if commit_err.rollback_failures.is_empty() {
+            EditEffects::None
+        } else {
+            EditEffects::Unknown
+        },
+        verify_status,
+    )
+}
+
 async fn run_transaction(
     request: ApplyEditsRequest,
     base_cwd: &Path,
@@ -419,21 +453,13 @@ async fn run_transaction(
 
             let receipt =
                 commit_planned_writes(&active_plans, &conflicts_bg).map_err(|commit_err| {
-                    if let Some(path) = &commit_err.conflicting_path {
-                        conflicts_bg.record(path);
-                    }
-                    let output = clamp_output_to_bytes(
-                        ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
-                        max_bytes,
-                    );
-                    with_edit_state(
-                        output,
-                        if commit_err.rollback_failures.is_empty() {
-                            EditEffects::None
-                        } else {
-                            EditEffects::Unknown
-                        },
+                    handle_commit_write_error(
+                        commit_err,
+                        &active_plans,
+                        workspace_engine,
+                        &conflicts_bg,
                         verify_status,
+                        max_bytes,
                     )
                 })?;
 
