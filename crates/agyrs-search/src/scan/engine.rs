@@ -84,6 +84,23 @@ pub(crate) enum FileScanOutcome {
     Cancelled,
 }
 
+impl FileScanOutcome {
+    pub(super) fn counted(target: &TargetFile, count: usize) -> Self {
+        Self::Matched(Box::new(MatchedFileOutcome {
+            rel_file: target.rel.clone(),
+            abs_path: target.abs.clone(),
+            lines: Vec::new(),
+            count,
+            file_truncated: false,
+            filtered_noise: 0,
+            filtered_defs: 0,
+            filtered_refs: 0,
+            kept_defs: 0,
+            kept_refs: 0,
+        }))
+    }
+}
+
 pub(crate) enum RawReadResult {
     Bytes(Vec<u8>),
     NoMatch,
@@ -291,18 +308,7 @@ pub(crate) fn scan_decoded_content_with_seed(
                 return FileScanOutcome::NoMatch;
             }
             if ctx.probe_files_only {
-                return FileScanOutcome::Matched(Box::new(MatchedFileOutcome {
-                    rel_file: target.rel.clone(),
-                    abs_path: target.abs.clone(),
-                    lines: Vec::new(),
-                    count: 1,
-                    file_truncated: false,
-                    filtered_noise: 0,
-                    filtered_defs: 0,
-                    filtered_refs: 0,
-                    kept_defs: 0,
-                    kept_refs: 0,
-                }));
+                return FileScanOutcome::counted(target, 1);
             }
             let mut sink = LineCollectSink {
                 matcher,

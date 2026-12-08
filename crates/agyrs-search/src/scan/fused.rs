@@ -14,6 +14,7 @@ use super::glob_filter::{
     ParsedGlobFilter, build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
     resolve_unignored_dirs,
 };
+use super::literal_counts::{LiteralCounts, MIN_FUSED_COUNT_BYTES};
 use super::matcher::{CompiledMatcher, FileTypeMatcher, compile_matcher};
 use super::walk::{WalkOptions, WalkResult, walk_files};
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches};
@@ -402,6 +403,7 @@ pub(crate) fn run_fused_text_group(
         })
         .unzip();
 
+    let literal_counts = OnceLock::new();
     let probe_ctxs: Vec<ScanContext<'_>> =
         scan_ctxs.iter().map(|ctx| ctx.for_probe(budget)).collect();
 
@@ -536,7 +538,20 @@ pub(crate) fn run_fused_text_group(
                     return out;
                 }
 
-                for_each_bit(want_active, |q| {
+                let counted =
+                    if content.len() >= MIN_FUSED_COUNT_BYTES && want_active.count_ones() >= 2 {
+                        literal_counts
+                            .get_or_init(|| {
+                                LiteralCounts::build(active_items.iter().map(|item| &item.query))
+                            })
+                            .as_ref()
+                            .map_or(0, |counter| {
+                                counter.scan(target, &content, want_active, budget, &mut out)
+                            })
+                    } else {
+                        0
+                    };
+                for_each_bit(want_active & !counted, |q| {
                     let ctx = &scan_ctxs[q];
                     let outcome = with_pooled_searcher(
                         ctx.query.context_lines,

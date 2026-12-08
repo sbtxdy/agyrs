@@ -130,6 +130,7 @@ version = "4.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
+ "aho-corasick",
  "globset",
  "grep-matcher",
  "grep-regex",

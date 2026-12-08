@@ -36,6 +36,68 @@ fn split_sections(text: &str, count: usize) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn cold_literal_counts_match_individual_queries() {
+    let ws = TempWorkspace::new("fused-counts");
+    ws.write_file("src/one.rs", "ababa ababa\r\naba中\n\nABA\n最后中aba");
+    let mut utf16 = vec![0xff, 0xfe];
+    for unit in "aba中\r\n中中\r\n".encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    ws.write_bytes("src/two.txt", &utf16);
+    // These files exceed the grouped matcher's size gate. Sparse lines exercise it,
+    // while dense overlaps require a clean fallback before any counts are emitted.
+    ws.write_file(
+        "src/large.rs",
+        &format!("{}\naba中 aba\r\nbaba", "padding ".repeat(24_000)),
+    );
+    ws.write_file("src/dense.rs", &"ababa".repeat(40_000));
+    // Past the binary probe prefix, leave grep-searcher in charge of its NUL semantics.
+    let mut late_nul = "abaaba\n".repeat(24_000);
+    late_nul.push_str("aba\0中aba\n");
+    ws.write_file("src/late.txt", &late_nul);
+
+    let queries = [
+        json!({"type": "text", "pattern": "aba", "output_mode": "count"}),
+        json!({"type": "text", "pattern": "ba", "output_mode": "count", "glob": "*.rs"}),
+        json!({"type": "text", "pattern": "aba", "output_mode": "count", "max_results": 1}),
+        json!({"type": "text", "pattern": "中", "output_mode": "count"}),
+        json!({"type": "text", "pattern": "aba", "word_boundary": true, "output_mode": "count"}),
+        json!({"type": "text", "pattern": "aba", "case_sensitive": false, "output_mode": "count"}),
+        json!({"type": "regex", "pattern": "a.a", "output_mode": "count"}),
+    ];
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let batch = run_batch_search(
+        json!({"queries": queries}),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!batch.is_error, "{}", batch.text);
+    for (query, section) in queries
+        .iter()
+        .zip(split_sections(&batch.text, queries.len()))
+    {
+        let single = run_batch_search(
+            json!({"queries": [query]}),
+            &ws.root,
+            SearchRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(!single.is_error, "{}", single.text);
+        let body = |s: &str| {
+            s.split_once('\n')
+                .expect("query header")
+                .1
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(body(section), body(&single.text), "query {query}");
+    }
+}
+
+#[tokio::test]
 async fn text_and_regex_word_boundaries_match_in_resident_and_disk_search() {
     let ws = TempWorkspace::new("ascii-word-boundary");
     ws.write_file(
