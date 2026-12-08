@@ -26,6 +26,7 @@ const MAX_MANIFEST_PROBE_BYTES: u64 = 64 * 1024;
 const CONTEXT_RADIUS_LINES: usize = 3;
 const MAX_LINE_DISPLAY_CHARS: usize = 160;
 const MAX_SCAN_LINES: usize = 400;
+const MAX_UNRESOLVED_PROBES: usize = 30;
 const FALLBACK_HEAD_LINES: usize = 800;
 const FALLBACK_TAIL_LINES: usize = 1_200;
 const ALWAYS_DEPENDENCY_DIR_SEGMENTS: &[&str] = &[
@@ -427,13 +428,35 @@ fn find_enclosing_workspace_roots(canon_cwd: &Path) -> Vec<PathBuf> {
     roots
 }
 
+fn is_sensitive_source_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), ".env" | ".npmrc" | ".netrc" | ".pypirc")
+        || lower.starts_with(".env.")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_dsa")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
+}
+
 fn verify_candidate_under_root(candidate: &Path, canon_root: &Path) -> Option<PathBuf> {
+    if is_sensitive_source_path(candidate) {
+        return None;
+    }
     let meta = fs::metadata(candidate).ok()?;
     if !meta.is_file() || meta.len() > MAX_CONTEXT_FILE_BYTES {
         return None;
     }
     let canon_file = fs::canonicalize(candidate).ok()?;
-    if !canon_file.starts_with(canon_root) {
+    if !canon_file.starts_with(canon_root) || is_sensitive_source_path(&canon_file) {
         return None;
     }
     Some(canon_file)
@@ -448,6 +471,7 @@ fn resolve_workspace_file(
     if is_windows_reserved_device_path(raw_path)
         || is_windows_drive_relative_path(raw_path)
         || is_external_unc_rejected_lexically(raw_path, cwd)
+        || is_sensitive_source_path(Path::new(raw_path))
     {
         return None;
     }
@@ -707,6 +731,44 @@ fn block_location_groups(lines: &[&str], blocks: &[Diagnostic]) -> Vec<Vec<(Stri
 
 type ResolvedWorkspacePath = Option<(PathBuf, PathBuf, bool)>;
 
+struct WindowResolveState<'a> {
+    cwd: &'a Path,
+    canon_cwd: &'a Path,
+    fallback_roots: &'a [PathBuf],
+    paths: HashMap<String, ResolvedWorkspacePath>,
+    unresolved_probes: usize,
+}
+
+impl<'a> WindowResolveState<'a> {
+    fn new(cwd: &'a Path, canon_cwd: &'a Path, fallback_roots: &'a [PathBuf]) -> Self {
+        Self {
+            cwd,
+            canon_cwd,
+            fallback_roots,
+            paths: HashMap::new(),
+            unresolved_probes: 0,
+        }
+    }
+
+    fn resolve(&mut self, raw: &str) -> Option<&(PathBuf, PathBuf, bool)> {
+        if !self.paths.contains_key(raw) {
+            if self.unresolved_probes >= MAX_UNRESOLVED_PROBES {
+                return None;
+            }
+            let res = resolve_workspace_file(raw, self.cwd, self.canon_cwd, self.fallback_roots)
+                .map(|(canon, resolved_root)| {
+                    let dep = is_dependency_workspace_file(&resolved_root, &canon);
+                    (canon, resolved_root, dep)
+                });
+            if res.is_none() {
+                self.unresolved_probes += 1;
+            }
+            self.paths.insert(raw.to_owned(), res);
+        }
+        self.paths.get(raw).and_then(Option::as_ref)
+    }
+}
+
 fn pick_readable_candidate(
     candidates: &[(PathBuf, PathBuf, usize, bool)],
     dep_only: bool,
@@ -772,12 +834,9 @@ fn push_window(
 
 fn collect_windows(
     raw_groups: Vec<Vec<(String, usize)>>,
-    cwd: &Path,
-    canon_cwd: &Path,
-    fallback_roots: &[PathBuf],
     limit: usize,
     demote_dep_groups: bool,
-    paths: &mut HashMap<String, ResolvedWorkspacePath>,
+    resolver: &mut WindowResolveState<'_>,
 ) -> (Vec<Window>, SourceCache) {
     let mut wanted = HashMap::<PathBuf, BTreeSet<usize>>::new();
     let groups: Vec<Vec<_>> = raw_groups
@@ -786,17 +845,7 @@ fn collect_windows(
             group
                 .into_iter()
                 .filter_map(|(raw, n)| {
-                    let (path, root, is_dep) = paths
-                        .entry(raw.clone())
-                        .or_insert_with(|| {
-                            resolve_workspace_file(&raw, cwd, canon_cwd, fallback_roots).map(
-                                |(canon, resolved_root)| {
-                                    let dep = is_dependency_workspace_file(&resolved_root, &canon);
-                                    (canon, resolved_root, dep)
-                                },
-                            )
-                        })
-                        .as_ref()?;
+                    let (path, root, is_dep) = resolver.resolve(&raw)?;
                     let radius = CONTEXT_RADIUS_LINES;
                     wanted
                         .entry(path.clone())
@@ -869,38 +918,20 @@ pub fn extract_top_error_contexts(
     let fallback_roots = find_enclosing_workspace_roots(&canon_cwd);
     let lines: Vec<_> = text.lines().collect();
     let blocks = diagnostics(&lines);
-    let mut paths = HashMap::new();
+    let mut resolver = WindowResolveState::new(cwd, &canon_cwd, &fallback_roots);
     let (mut windows, mut sources) = if blocks.is_empty() {
-        collect_windows(
-            fallback_location_groups(&lines),
-            cwd,
-            &canon_cwd,
-            &fallback_roots,
-            limit,
-            true,
-            &mut paths,
-        )
+        collect_windows(fallback_location_groups(&lines), limit, true, &mut resolver)
     } else {
         collect_windows(
             block_location_groups(&lines, &blocks),
-            cwd,
-            &canon_cwd,
-            &fallback_roots,
             limit,
             false,
-            &mut paths,
+            &mut resolver,
         )
     };
     if windows.is_empty() && !blocks.is_empty() {
-        (windows, sources) = collect_windows(
-            fallback_location_groups(&lines),
-            cwd,
-            &canon_cwd,
-            &fallback_roots,
-            limit,
-            true,
-            &mut paths,
-        );
+        (windows, sources) =
+            collect_windows(fallback_location_groups(&lines), limit, true, &mut resolver);
     }
     let mut snippets = Vec::new();
     let mut remaining = budget_bytes;
@@ -1775,5 +1806,124 @@ mod tests {
             extract_first_error_source_context(escape_log, &web).is_none(),
             "relative path escaping enclosing repo root must be rejected"
         );
+    }
+
+    #[test]
+    fn skips_sensitive_workspace_files_including_symlinks_while_hydrating_normal_code() {
+        let work = TempDir::new("sensitive_guard");
+        fs::create_dir_all(work.path().join("certs")).expect("mkdir certs");
+        fs::create_dir_all(work.path().join("tls")).expect("mkdir tls");
+        fs::create_dir_all(work.path().join("keys")).expect("mkdir keys");
+        fs::create_dir_all(work.path().join("src")).expect("mkdir src");
+
+        fs::write(work.path().join(".env"), "API_TOKEN=super-secret-env\n").expect("write .env");
+        fs::write(
+            work.path().join(".env.local"),
+            "DB_PASS=super-secret-local\n",
+        )
+        .expect("write .env.local");
+        fs::write(
+            work.path().join("certs").join("server.key"),
+            "PRIVATE_KEY=super-secret-key\n",
+        )
+        .expect("write server.key");
+        fs::write(
+            work.path().join("tls").join("ca.pem"),
+            "CERT_DATA=super-secret-pem\n",
+        )
+        .expect("write ca.pem");
+        fs::write(
+            work.path().join(".npmrc"),
+            "//registry/:_authToken=secret\n",
+        )
+        .expect("write .npmrc");
+        fs::write(
+            work.path().join("keys").join("id_ed25519"),
+            "OPENSSH_PRIVATE_KEY=secret\n",
+        )
+        .expect("write id_ed25519");
+        fs::write(
+            work.path().join("src").join("app.rs"),
+            "fn run() {\n    broken_call();\n}\n",
+        )
+        .expect("write app.rs");
+
+        assert!(!extract_line_candidates(" --> .env:1:1").is_empty());
+        assert!(!extract_line_candidates(" --> keys/id_ed25519:1:1").is_empty());
+
+        let mut log = String::from(concat!(
+            "error: parse failure\n --> .env:1:1\n",
+            "error: parse failure\n --> .env.local:1:1\n",
+            "error: key failure\n --> certs/server.key:1:1\n",
+            "error: cert failure\n --> tls/ca.pem:1:1\n",
+            "error: npmrc failure\n --> .npmrc:1:1\n",
+            "error: ssh key failure\n --> keys/id_ed25519:1:1\n",
+        ));
+
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(
+            work.path().join(".env"),
+            work.path().join("safe.txt"),
+        );
+        #[cfg(unix)]
+        let symlink_res =
+            std::os::unix::fs::symlink(work.path().join(".env"), work.path().join("safe.txt"));
+        if symlink_res.is_ok() {
+            log.push_str("error: symlink failure\n --> safe.txt:1:1\n");
+        }
+        log.push_str("error[E0425]: cannot find function `broken_call`\n --> src/app.rs:2:5\n");
+
+        let contexts = extract_top_error_contexts(&log, work.path(), 5, 9800);
+        let joined = contexts.join("\n");
+        assert!(
+            joined.contains("Source context (src/app.rs:2):"),
+            "normal source file must still hydrate:\n{joined}"
+        );
+        for leaked in [
+            "super-secret-env",
+            "super-secret-local",
+            "super-secret-key",
+            "super-secret-pem",
+            "_authToken=secret",
+            "OPENSSH_PRIVATE_KEY",
+        ] {
+            assert!(
+                !joined.contains(leaked),
+                "sensitive content '{leaked}' must never be hydrated:\n{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn caps_unresolved_file_probes_for_adversarial_logs() {
+        let work = TempDir::new("probe_cap");
+        fs::create_dir_all(work.path().join("src")).expect("mkdir src");
+        fs::write(work.path().join("src").join("real.rs"), "fn ok() {}\n").expect("write real.rs");
+
+        let mut adversarial = String::new();
+        for i in 0..50 {
+            let _ = writeln!(
+                adversarial,
+                "error[E0001]: bad\n --> src/missing_{i:02}.rs:1:1"
+            );
+        }
+        adversarial.push_str("error[E0002]: real\n --> src/real.rs:1:1\n");
+        let capped = extract_top_error_contexts(&adversarial, work.path(), 3, 9800);
+        assert!(
+            capped.is_empty(),
+            "expected probe budget to stop before 51st distinct path: {capped:?}"
+        );
+
+        let mut moderate = String::new();
+        for i in 0..10 {
+            let _ = writeln!(
+                moderate,
+                "error[E0001]: bad\n --> src/missing_{i:02}.rs:1:1"
+            );
+        }
+        moderate.push_str("error[E0002]: real\n --> src/real.rs:1:1\n");
+        let hydrated = extract_top_error_contexts(&moderate, work.path(), 3, 9800);
+        assert_eq!(hydrated.len(), 1, "{hydrated:?}");
+        assert!(hydrated[0].contains("src/real.rs:1"), "{hydrated:?}");
     }
 }
