@@ -208,35 +208,45 @@ export function checkCrateDependencyBoundaries(members, cargoDepsByCrate) {
   return issues;
 }
 
-export function findProdExpectViolations(rel, prodEntries) {
-  const violations = [];
-  const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
-  const re = /#(!?)\[expect\s*\(/g;
+function findBalancedAttrs(prodCodeJoined, headRe) {
+  const results = [];
   let match;
-  while ((match = re.exec(prodCodeJoined)) !== null) {
+  while ((match = headRe.exec(prodCodeJoined)) !== null) {
     const isInner = match[1] === "!";
     let depth = 1;
-    let idx = re.lastIndex;
+    let idx = headRe.lastIndex;
     while (idx < prodCodeJoined.length && depth > 0) {
       const ch = prodCodeJoined[idx];
       if (ch === "(") depth += 1;
       else if (ch === ")") depth -= 1;
       idx += 1;
     }
-    const args = prodCodeJoined.slice(re.lastIndex, Math.max(re.lastIndex, idx - 1)).trim();
+    const args = prodCodeJoined.slice(headRe.lastIndex, Math.max(headRe.lastIndex, idx - 1)).trim();
+    results.push({ index: match.index, raw: match[0], isInner, args });
+  }
+  return results;
+}
+
+export function findProdExpectViolations(rel, prodEntries) {
+  const violations = [];
+  const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
+  for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*expect\s*\(/g)) {
     if (
       rel === "crates/agyrs-edits/src/commit/fs_ops.rs" &&
-      !isInner &&
-      /^clippy::permissions_set_readonly_false(?:\s*,\s*reason\s*=[\s\S]*)?$/.test(args)
+      !hit.isInner &&
+      /^clippy::permissions_set_readonly_false(?:\s*,\s*reason\s*=[\s\S]*)?$/.test(hit.args)
     ) {
       continue;
     }
-    const entryIdx = prodCodeJoined.slice(0, match.index).split("\n").length - 1;
-    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: match[0] };
-    violations.push({
-      lineNo: entry.lineNo,
-      rawLine: entry.rawLine.trim(),
-    });
+    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
+    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
+    violations.push({ lineNo: entry.lineNo, rawLine: entry.rawLine.trim() });
+  }
+  for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*cfg_attr\s*\(/g)) {
+    if (!/\bexpect\s*\(/.test(hit.args)) continue;
+    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
+    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
+    violations.push({ lineNo: entry.lineNo, rawLine: entry.rawLine.trim() });
   }
   return violations;
 }
@@ -1061,18 +1071,30 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
       // Production #[allow(...)] check on stripped production code
       // (only #![allow(unsafe_code)] in crates/agyrs-win32/src/win32/mod.rs is allowed).
       const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
-      for (const am of prodCodeJoined.matchAll(/#(!?)\[allow\(([^)]*)\)\]/g)) {
-        const isInner = am[1] === "!";
-        const args = am[2].trim();
-        if (rel === "crates/agyrs-win32/src/win32/mod.rs" && isInner && args === "unsafe_code") {
+      for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*allow\s*\(/g)) {
+        if (
+          rel === "crates/agyrs-win32/src/win32/mod.rs" &&
+          hit.isInner &&
+          hit.args === "unsafe_code"
+        ) {
           continue;
         }
-        const entryIdx = prodCodeJoined.slice(0, am.index).split("\n").length - 1;
-        const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: am[0] };
+        const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
+        const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
         addError(
           "PROD_ALLOW",
           `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
           "Remove #[allow(...)] in production code and fix the underlying lint/warning cleanly."
+        );
+      }
+      for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*cfg_attr\s*\(/g)) {
+        if (!/\ballow\s*\(/.test(hit.args)) continue;
+        const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
+        const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
+        addError(
+          "PROD_ALLOW",
+          `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
+          "Remove #[cfg_attr(..., allow(...))] in production code and fix the underlying lint/warning cleanly."
         );
       }
 
@@ -1891,6 +1913,34 @@ function checkTestSandboxIsolation() {
     }
   }
 
+  const s11Path = path.join(ROOT, "tests", "s11-plugin-sync.mjs");
+  if (fs.existsSync(s11Path)) {
+    const s11Text = readUtf8(s11Path);
+    const rawSyncCalls = [...s11Text.matchAll(/\brunSyncScript\s*\(/g)].length;
+    if (rawSyncCalls !== 2) {
+      addError(
+        "TEST_SANDBOX_ISOLATION",
+        `tests/s11-plugin-sync.mjs has ${rawSyncCalls} runSyncScript(...) matches (expected 2: function declaration + runSync wrapper)`,
+        "Call runSync(...) in tests/s11-plugin-sync.mjs so every sync-plugin.ps1 run receives isolatedEnv."
+      );
+    }
+    const verifyScriptRefs = [...s11Text.matchAll(/\bverifyScript\b/g)].length;
+    if (verifyScriptRefs !== 2) {
+      addError(
+        "TEST_SANDBOX_ISOLATION",
+        `tests/s11-plugin-sync.mjs references verifyScript ${verifyScriptRefs} times (expected 2: declaration + runVerifyInstall wrapper)`,
+        "Route all verify-install.mjs calls through runVerifyInstall(...) with isolatedEnv."
+      );
+    }
+    if (!s11Text.includes("env: isolatedEnv")) {
+      addError(
+        "TEST_SANDBOX_ISOLATION",
+        "tests/s11-plugin-sync.mjs must pass env: isolatedEnv to verify-install, sync-plugin -Verify, and binaries",
+        "Pass isolatedEnv to every child process in tests/s11-plugin-sync.mjs."
+      );
+    }
+  }
+
   const cliItPath = path.join(ROOT, "crates", "agyrs-app", "tests", "cli_integration.rs");
   if (fs.existsSync(cliItPath)) {
     const cliText = readUtf8(cliItPath);
@@ -1900,6 +1950,14 @@ function checkTestSandboxIsolation() {
         "TEST_SANDBOX_ISOLATION",
         `crates/agyrs-app/tests/cli_integration.rs has ${directSpawns} Command::new(BIN) calls (expected exactly 1 inside sandboxed_bin_cmd)`,
         "Route every agyrs binary spawn in cli_integration.rs through sandboxed_bin_cmd() or run_bin_with_env()."
+      );
+    }
+    const cargoBinRefs = [...cliText.matchAll(/CARGO_BIN_EXE_agyrs/g)].length;
+    if (cargoBinRefs !== 1) {
+      addError(
+        "TEST_SANDBOX_ISOLATION",
+        `crates/agyrs-app/tests/cli_integration.rs references CARGO_BIN_EXE_agyrs ${cargoBinRefs} times (expected 1)`,
+        "Keep BIN = env!(\"CARGO_BIN_EXE_agyrs\") as the sole binary path and spawn via sandboxed_bin_cmd()."
       );
     }
     for (const token of [

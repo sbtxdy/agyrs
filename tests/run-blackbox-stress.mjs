@@ -375,12 +375,22 @@ async function s3QuickOutlineMultiLangAndHugeFile(client) {
   }
 }
 
+function decodeExpectedBufferText(buf) {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString("utf16le");
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return Buffer.from(buf.subarray(2)).swap16().toString("utf16le");
+  }
+  return buf.toString("utf8");
+}
+
 function assertAllExpectedFilesMatchBytes(rootDir, expectedMap) {
   for (const [rel, expectedBuf] of expectedMap) {
     const actualBuf = fs.readFileSync(path.join(rootDir, rel));
     if (!actualBuf.equals(expectedBuf)) {
-      const expLines = expectedBuf.toString("utf8").split("\n");
-      const actLines = actualBuf.toString("utf8").split("\n");
+      const expLines = decodeExpectedBufferText(expectedBuf).split("\n");
+      const actLines = decodeExpectedBufferText(actualBuf).split("\n");
       const maxLen = Math.max(expLines.length, actLines.length);
       let diffLine = maxLen;
       for (let i = 0; i < maxLen; i++) {
@@ -422,22 +432,44 @@ async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
     assert.equal(bulk.isError, false, bulk.text);
     assertAllExpectedFilesMatchBytes(dir, expected50);
 
-    // UTF-16LE BOM + CRLF round-trip fidelity
+    // UTF-16LE and UTF-16BE BOM + CRLF round-trip fidelity
     const u16Path = path.join(dir, "utf16.txt");
     const u16Body = Buffer.concat([
       Buffer.from([0xff, 0xfe]),
       Buffer.from("alpha = 1\r\nbeta = 2\r\n", "utf16le"),
     ]);
+    const u16Expected = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from("alpha = 1\r\nbeta = 99\r\n", "utf16le"),
+    ]);
     fs.writeFileSync(u16Path, u16Body);
+
+    const u16BePath = path.join(dir, "utf16be.txt");
+    const u16BeBody = Buffer.concat([
+      Buffer.from([0xfe, 0xff]),
+      Buffer.from("alpha = 1\r\nbeta = 2\r\n", "utf16le").swap16(),
+    ]);
+    const u16BeExpected = Buffer.concat([
+      Buffer.from([0xfe, 0xff]),
+      Buffer.from("alpha = 1\r\nbeta = 99\r\n", "utf16le").swap16(),
+    ]);
+    fs.writeFileSync(u16BePath, u16BeBody);
+
     const u16Res = await client.callTool("apply_edits", {
       cwd: dir,
-      edits: [{ path: "utf16.txt", hunks: [{ target: "beta = 2", replacement: "beta = 99" }] }],
+      edits: [
+        { path: "utf16.txt", hunks: [{ target: "beta = 2", replacement: "beta = 99" }] },
+        { path: "utf16be.txt", hunks: [{ target: "beta = 2", replacement: "beta = 99" }] },
+      ],
     });
     assert.equal(u16Res.isError, false, u16Res.text);
-    const u16After = fs.readFileSync(u16Path);
-    assert.equal(u16After[0], 0xff);
-    assert.equal(u16After[1], 0xfe);
-    assert.equal(u16After.subarray(2).toString("utf16le"), "alpha = 1\r\nbeta = 99\r\n");
+    assertAllExpectedFilesMatchBytes(
+      dir,
+      new Map([
+        ["utf16.txt", u16Expected],
+        ["utf16be.txt", u16BeExpected],
+      ]),
+    );
 
     writeFile(dir, "checked.ts", "export function ok(x: number): number {\n  return x + 1;\n}\n");
     const strictFail = await client.callTool("apply_edits", {
@@ -838,12 +870,14 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(emptyUri.error?.code, -32602);
 
     // 3) Phase C: Opt-in `--ipc` host bridge, write-through invalidation, fallback, and cleanup.
-    const host = spawn(RUST_BIN, ["mcp", "--ipc"], {
-      cwd: wsDir,
-      env: buildIsolatedEnv(BB_STATE_DIR, { AGYRS_IPC_DIR: ipcDir }),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    let host = null;
+    try {
+      host = spawn(RUST_BIN, ["mcp", "--ipc"], {
+        cwd: wsDir,
+        env: buildIsolatedEnv(BB_STATE_DIR, { AGYRS_IPC_DIR: ipcDir }),
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
     const discPath = path.join(ipcDir, `session-${host.pid}.json`);
     const deadline = performance.now() + 5000;
     while (!fs.existsSync(discPath) && performance.now() < deadline) {
@@ -946,12 +980,24 @@ async function s12SchemaResourcesAndIpcBridge(client) {
 
     host.stdin.end();
     await new Promise((resolve) => host.once("close", resolve));
+    host = null;
     assert.ok(!fs.existsSync(discPath), "IPC discovery file must be deleted on host exit");
 
     return { ok: true, elapsedMs: +(performance.now() - t0).toFixed(1) };
+    } finally {
+      if (host && host.exitCode === null && host.signalCode === null) {
+        try {
+          host.stdin.end();
+        } catch {
+          // Ignore pipe close errors during failure cleanup.
+        }
+        host.kill();
+        await new Promise((resolve) => host.once("close", resolve));
+      }
+    }
   } finally {
-    fs.rmSync(wsDir, { recursive: true, force: true });
-    fs.rmSync(ipcDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    fs.rmSync(ipcDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
 }
 
@@ -1024,7 +1070,7 @@ async function main() {
       console.log(`  S12 schema + resources + IPC  : ${s12.elapsedMs} ms`);
     }
   } finally {
-    fs.rmSync(BB_STATE_DIR, { recursive: true, force: true });
+    fs.rmSync(BB_STATE_DIR, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
 }
 

@@ -116,6 +116,18 @@ test("PROD_EXPECT allows only the single documented fs_ops readonly exemption an
     findProdExpectViolations("crates/agyrs-edits/src/lib.rs", extractProdEntries(illegalOtherFile)).length,
     1
   );
+
+  const spacedExpect = '# [ expect ( dead_code ) ]\nfn sneaky() {}\n';
+  assert.equal(
+    findProdExpectViolations("crates/agyrs-edits/src/lib.rs", extractProdEntries(spacedExpect)).length,
+    1
+  );
+
+  const cfgAttrExpect = '#[cfg_attr(all(), expect(dead_code))]\nfn sneaky_cfg() {}\n';
+  assert.equal(
+    findProdExpectViolations("crates/agyrs-edits/src/lib.rs", extractProdEntries(cfgAttrExpect)).length,
+    1
+  );
 });
 
 test("WIN32_LINTS_LOCKSTEP passes on repo manifests and catches missing or drifted clippy lints", () => {

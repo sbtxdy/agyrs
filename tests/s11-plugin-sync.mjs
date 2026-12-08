@@ -37,7 +37,9 @@ function runSyncScript({
   dryRun = false,
   forceTemplates = false,
   forceRules = false,
+  env,
 }) {
+  assert.ok(env, "runSyncScript must receive an explicit sandboxed env");
   const shell = findWindowsShell();
   const script = path.join(repoRoot, "scripts", "sync-plugin.ps1");
   const args = [
@@ -76,6 +78,7 @@ function runSyncScript({
   if (forceRules) args.push("-ForceRules");
   const stdout = execFileSync(shell, args, {
     cwd,
+    env,
     encoding: "utf8",
     timeout: 60_000,
     stdio: ["ignore", "pipe", "pipe"],
@@ -102,7 +105,8 @@ function readJsonNoBom(filePath) {
   return { raw, parsed: JSON.parse(raw) };
 }
 
-function spawnExclusiveFileLockWindows(filePath) {
+function spawnExclusiveFileLockWindows(filePath, env) {
+  assert.ok(env, "spawnExclusiveFileLockWindows must receive an explicit sandboxed env");
   const shell = findWindowsShell();
   const cmd = [
     "$fs = [System.IO.File]::Open($env:AGYRS_LOCK_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)",
@@ -110,7 +114,7 @@ function spawnExclusiveFileLockWindows(filePath) {
   ].join("; ");
   return new Promise((resolve, reject) => {
     const child = spawn(shell, ["-NoProfile", "-Command", cmd], {
-      env: { ...process.env, AGYRS_LOCK_PATH: filePath },
+      env: { ...env, AGYRS_LOCK_PATH: filePath },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -257,6 +261,15 @@ export async function s11PluginPackagingAndSync({
   const baseTmp = fs.realpathSync.native(makeTmpDir("s11-plugin"));
   const stateDir = path.join(baseTmp, "state");
   const isolatedEnv = buildIsolatedEnv(stateDir);
+  const runSync = (opts) => runSyncScript({ ...opts, env: isolatedEnv });
+  const verifyScript = path.join(repoRoot, "scripts", "verify-install.mjs");
+  const runVerifyInstall = (verifyArgs) =>
+    execFileSync(process.execPath, [verifyScript, ...verifyArgs], {
+      cwd: repoRoot,
+      env: isolatedEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
   // Intentionally include spaces in the target path to verify quoting & JSON escaping.
   const pluginDir = path.join(baseTmp, "agyrs plugin dir");
   const binName = "agyrs.exe";
@@ -277,7 +290,7 @@ export async function s11PluginPackagingAndSync({
   let sourceLockHolder = null;
   try {
     // 1. Dry-run (code-only via -SkipShell) must not mutate disk.
-    const dryOut = runSyncScript({
+    const dryOut = runSync({
       repoRoot,
       pluginDir,
       binPath,
@@ -296,9 +309,8 @@ export async function s11PluginPackagingAndSync({
     assert.equal(fs.existsSync(pluginDir), false, "DryRun must not create target pluginDir");
 
     // 2. First code-only install into spaced path: renders valid UTF-8 (no BOM) JSON & syncs assets/rules/skills.
-    runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true });
+    runSync({ repoRoot, pluginDir, binPath, skipShell: true });
 
-    const verifyScript = path.join(repoRoot, "scripts", "verify-install.mjs");
     const installManifestPath = path.join(pluginDir, ".install-manifest.json");
     assert.ok(fs.existsSync(installManifestPath), "Missing .install-manifest.json");
     const { parsed: codeInstallManifest } = readJsonNoBom(installManifestPath);
@@ -310,11 +322,14 @@ export async function s11PluginPackagingAndSync({
     assert.equal(codeInstallManifest.binaries?.agyrs?.sha256, sha256File(targetBin));
     assert.equal(codeInstallManifest.binaries?.agyrs?.build_info?.name, "agyrs");
 
-    const codeVerifyRaw = execFileSync(
-      process.execPath,
-      [verifyScript, "--plugin-dir", pluginDir, "--mode", "code-only", "--check-source", "--json"],
-      { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const codeVerifyRaw = runVerifyInstall([
+      "--plugin-dir",
+      pluginDir,
+      "--mode",
+      "code-only",
+      "--check-source",
+      "--json",
+    ]);
     const codeVerify = JSON.parse(codeVerifyRaw);
     assert.equal(codeVerify.ok, true, `Code-only install verify failed: ${codeVerifyRaw}`);
     assert.equal(codeVerify.errors.length, 0);
@@ -390,7 +405,7 @@ export async function s11PluginPackagingAndSync({
     lockHolder = await spawnLockedMcpProcess(targetBin, ["mcp"], isolatedEnv);
     const lockedHotSwapTested = true;
 
-    const upgradeOut = runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true });
+    const upgradeOut = runSync({ repoRoot, pluginDir, binPath, skipShell: true });
 
     const { parsed: customRuleManifest } = readJsonNoBom(installManifestPath);
     assert.equal(
@@ -398,11 +413,14 @@ export async function s11PluginPackagingAndSync({
       true,
       "Manifest must record rules_customized=true when preserving user-edited AGENTS.md",
     );
-    const customVerifyRaw = execFileSync(
-      process.execPath,
-      [verifyScript, "--plugin-dir", pluginDir, "--mode", "code-only", "--check-source", "--json"],
-      { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const customVerifyRaw = runVerifyInstall([
+      "--plugin-dir",
+      pluginDir,
+      "--mode",
+      "code-only",
+      "--check-source",
+      "--json",
+    ]);
     const customVerify = JSON.parse(customVerifyRaw);
     assert.equal(
       customVerify.ok,
@@ -415,18 +433,21 @@ export async function s11PluginPackagingAndSync({
     );
 
     // Re-syncing with -SkipRules / --skip-rules must keep rules_customized=true.
-    runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true, skipRules: true });
+    runSync({ repoRoot, pluginDir, binPath, skipShell: true, skipRules: true });
     const { parsed: skipRulesManifest } = readJsonNoBom(installManifestPath);
     assert.equal(
       skipRulesManifest.rules_customized,
       true,
       "-SkipRules / --skip-rules must preserve rules_customized=true for existing customized rules",
     );
-    const skipRulesVerifyRaw = execFileSync(
-      process.execPath,
-      [verifyScript, "--plugin-dir", pluginDir, "--mode", "code-only", "--check-source", "--json"],
-      { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const skipRulesVerifyRaw = runVerifyInstall([
+      "--plugin-dir",
+      pluginDir,
+      "--mode",
+      "code-only",
+      "--check-source",
+      "--json",
+    ]);
     assert.equal(JSON.parse(skipRulesVerifyRaw).ok, true);
 
     assert.equal(
@@ -462,7 +483,7 @@ export async function s11PluginPackagingAndSync({
     }
 
     // 4. Force-templates + force-rules overwrites custom configs/rules and cleans up prior Windows `.old.*` backups.
-    runSyncScript({
+    runSync({
       repoRoot,
       pluginDir,
       binPath,
@@ -514,7 +535,7 @@ export async function s11PluginPackagingAndSync({
     const expectedAbsPluginDir = path.resolve(callerCwd, relPluginDir);
     const expectedAbsBin = path.join(expectedAbsPluginDir, "bin", binName);
 
-    const releaseInstallOut = runSyncScript({
+    const releaseInstallOut = runSync({
       repoRoot: releasePkgDir,
       cwd: callerCwd,
       pluginDir: relPluginDir,
@@ -557,7 +578,7 @@ export async function s11PluginPackagingAndSync({
       updatedRuleV2,
       "utf8",
     );
-    const ruleAutoUpgradeOut = runSyncScript({
+    const ruleAutoUpgradeOut = runSync({
       repoRoot: releasePkgDir,
       cwd: callerCwd,
       pluginDir: relPluginDir,
@@ -582,11 +603,11 @@ export async function s11PluginPackagingAndSync({
       const lockedSourceExe = path.join(baseTmp, "unreadable-source.exe");
       fs.writeFileSync(lockedSourceExe, "corrupted-locked-payload", "utf8");
 
-      sourceLockHolder = await spawnExclusiveFileLockWindows(lockedSourceExe);
+      sourceLockHolder = await spawnExclusiveFileLockWindows(lockedSourceExe, isolatedEnv);
 
       let copyErr = null;
       try {
-        runSyncScript({ repoRoot, pluginDir, binPath: lockedSourceExe, skipShell: true });
+        runSync({ repoRoot, pluginDir, binPath: lockedSourceExe, skipShell: true });
       } catch (err) {
         copyErr = err;
       } finally {
@@ -638,7 +659,7 @@ export async function s11PluginPackagingAndSync({
         const unifiedSkillPath = path.join(unifiedDir, "skills", "agyrs-shell", "SKILL.md");
         const unifiedRulePath = path.join(unifiedDir, "rules", "AGENTS.md");
 
-        runSyncScript({
+        runSync({
           repoRoot,
           pluginDir: unifiedDir,
           binPath,
@@ -696,7 +717,7 @@ export async function s11PluginPackagingAndSync({
             "-PluginDir",
             unifiedDir,
           ],
-          { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+          { cwd: repoRoot, env: isolatedEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
         );
         assert.ok(
           verifySwitchOut.includes("agyrs install verify PASSED"),
@@ -708,11 +729,7 @@ export async function s11PluginPackagingAndSync({
         fs.writeFileSync(cliSkillInUnified, `${origCliSkill}\n<!-- tampered -->\n`, "utf8");
         let tamperErr = null;
         try {
-          execFileSync(
-            process.execPath,
-            [verifyScript, "--plugin-dir", unifiedDir, "--json"],
-            { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-          );
+          runVerifyInstall(["--plugin-dir", unifiedDir, "--json"]);
         } catch (err) {
           tamperErr = err;
         } finally {
@@ -752,7 +769,7 @@ export async function s11PluginPackagingAndSync({
           },
         };
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(customUnified));
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         const updatedUnified = readJsonNoBom(unifiedMcpPath).parsed;
         assert.equal(updatedUnified.marker, "preserve");
         assert.deepEqual(updatedUnified.mcpServers.agyrs.args, [
@@ -769,7 +786,7 @@ export async function s11PluginPackagingAndSync({
         for (const badTools of ["exec,totally_unknown_tool", " , "]) {
           let invalidToolErr = null;
           try {
-            runSyncScript({
+            runSync({
               repoRoot,
               pluginDir: unifiedDir,
               binPath,
@@ -789,9 +806,9 @@ export async function s11PluginPackagingAndSync({
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(updatedUnified));
 
         // A normal resync preserves the effective code-only profile in both the manifest and skills.
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
         const codeOnlyConfig = fs.readFileSync(unifiedMcpPath, "utf8");
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(fs.readFileSync(unifiedMcpPath, "utf8"), codeOnlyConfig);
         assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
         assert.equal(fs.existsSync(unifiedSkillPath), false);
@@ -808,7 +825,7 @@ export async function s11PluginPackagingAndSync({
             tools: { batch_search: { eager: true }, apply_edits: { eager: true }, exec: { eager: true } },
           },
         }}));
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, shellTools: "exec,log_read" });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath, shellTools: "exec,log_read" });
         const { parsed: resyncedRo } = readJsonNoBom(unifiedMcpPath);
         assert.ok(resyncedRo.mcpServers.agyrs.args.includes("--read-only"));
         const roTools = resyncedRo.mcpServers.agyrs.args[resyncedRo.mcpServers.agyrs.args.indexOf("--tools") + 1].split(",");
@@ -846,7 +863,7 @@ export async function s11PluginPackagingAndSync({
           },
         };
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(preHotReloadUnified, null, 2) + "\n", "utf8");
-        const migratedHotOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const migratedHotOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         const migratedHotDoc = readJsonNoBom(unifiedMcpPath).parsed;
         assert.ok(
           migratedHotDoc.mcpServers.agyrs.args.includes("--hot-reload"),
@@ -873,7 +890,7 @@ export async function s11PluginPackagingAndSync({
             2,
           ) + "\n";
         fs.writeFileSync(unifiedMcpPath, staleUnifiedRaw, "utf8");
-        const staleNoticeOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const staleNoticeOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(
           fs.readFileSync(unifiedMcpPath, "utf8"),
           staleUnifiedRaw,
@@ -911,7 +928,7 @@ export async function s11PluginPackagingAndSync({
             2,
           ) + "\n";
         fs.writeFileSync(unifiedMcpPath, legacy16kRaw, "utf8");
-        const legacy16kOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const legacy16kOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(
           fs.readFileSync(unifiedMcpPath, "utf8"),
           legacy16kRaw,
@@ -947,7 +964,7 @@ export async function s11PluginPackagingAndSync({
             2,
           ) + "\n";
         fs.writeFileSync(unifiedMcpPath, optOutRaw, "utf8");
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs.args.includes("--hot-reload"), false);
 
         // Adding AGYRS_HOT_RELOAD=0 to an existing --hot-reload config strips --hot-reload cleanly on sync.
@@ -970,7 +987,7 @@ export async function s11PluginPackagingAndSync({
             2,
           ) + "\n";
         fs.writeFileSync(unifiedMcpPath, optOutStripRaw, "utf8");
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         const strippedOptOutDoc = readJsonNoBom(unifiedMcpPath).parsed;
         assert.equal(
           strippedOptOutDoc.mcpServers.agyrs.args.includes("--hot-reload"),
@@ -984,8 +1001,8 @@ export async function s11PluginPackagingAndSync({
         assert.equal(strippedOptOutDoc.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, "0");
 
         // Up-to-date unified mcp_config.json must not emit the upgrade NOTICE.
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, forceTemplates: true });
-        const freshResyncOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath, forceTemplates: true });
+        const freshResyncOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(
           freshResyncOut.includes("NOTICE:"),
           false,
@@ -994,7 +1011,7 @@ export async function s11PluginPackagingAndSync({
 
         // Default unified installs enable AGYRS_SHELL_SCRUB_ENV=1, so -PreserveEnv works immediately;
         // -ScrubEnv:$false explicitly opts out ("0"), clears AGYRS_SHELL_PRESERVE_ENV, and rejects -PreserveEnv.
-        runSyncScript({
+        runSync({
           repoRoot,
           pluginDir: unifiedDir,
           binPath,
@@ -1005,11 +1022,11 @@ export async function s11PluginPackagingAndSync({
         assert.equal(scrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, "GH_TOKEN,OPENAI_API_KEY");
         assert.equal(scrubbedMcp.args.includes("--tools"), false);
 
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, scrubEnv: false });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath, scrubEnv: false });
         const unscrubbedMcp = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
         assert.equal(unscrubbedMcp.env.AGYRS_SHELL_SCRUB_ENV, "0");
         assert.equal(unscrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, undefined);
-        const optOutResyncOut = runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath });
+        const optOutResyncOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(
           optOutResyncOut.includes("AGYRS_SHELL_SCRUB_ENV"),
           false,
@@ -1018,23 +1035,23 @@ export async function s11PluginPackagingAndSync({
 
         let preserveWithoutScrubErr = null;
         try {
-          runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, preserveEnv: "GH_TOKEN" });
+          runSync({ repoRoot, pluginDir: unifiedDir, binPath, preserveEnv: "GH_TOKEN" });
         } catch (err) {
           preserveWithoutScrubErr = err;
         }
         assert.ok(preserveWithoutScrubErr, "-PreserveEnv while AGYRS_SHELL_SCRUB_ENV=0 should fail fast");
 
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, scrubEnv: true, preserveEnv: "GH_TOKEN" });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath, scrubEnv: true, preserveEnv: "GH_TOKEN" });
         const reEnabledScrub = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
         assert.equal(reEnabledScrub.env.AGYRS_SHELL_SCRUB_ENV, "1");
         assert.equal(reEnabledScrub.env.AGYRS_SHELL_PRESERVE_ENV, "GH_TOKEN");
 
         // Existing code-only profile rejects -ScrubEnv / -PreserveEnv instead of silently ignoring them.
-        runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
         for (const badOpts of [{ scrubEnv: true }, { preserveEnv: "GH_TOKEN" }]) {
           let codeOnlyScrubErr = null;
           try {
-            runSyncScript({ repoRoot, pluginDir: unifiedDir, binPath, ...badOpts });
+            runSync({ repoRoot, pluginDir: unifiedDir, binPath, ...badOpts });
           } catch (err) {
             codeOnlyScrubErr = err;
           }
@@ -1060,6 +1077,6 @@ export async function s11PluginPackagingAndSync({
   } finally {
     await stopChild(lockHolder);
     await stopChild(sourceLockHolder);
-    fs.rmSync(baseTmp, { recursive: true, force: true });
+    fs.rmSync(baseTmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
 }

@@ -29,18 +29,19 @@ $SkippedNotes = [System.Collections.Generic.List[string]]::new()
 $LogDir = $null
 
 function Get-ToolVersion([string]$Exe, [string[]]$ToolArgs) {
+    $prevEap = $ErrorActionPreference
     try {
-        $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         $raw = @(& $Exe @ToolArgs 2>&1)
         $exitCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
         if (($null -eq $exitCode -or $exitCode -eq 0) -and $raw.Count -gt 0) {
             $first = ([string]$raw[0]).Trim()
             if ($first) { return $first }
         }
     } catch {
         # Best-effort version probe only.
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
     return "unknown"
 }
@@ -66,7 +67,7 @@ function Format-FirstRootCause([string]$LogFile) {
     if ($lines.Count -eq 0) {
         return @("(empty output)")
     }
-    $pattern = '(?i)(^error(\[[^\]]+\])?:|^FAIL\b|FAILED|AssertionError|not ok |panicked at|^ERROR:|agyrs hygiene check FAILED|ParseError)'
+    $pattern = '(?-i:^FAIL\b|\bFAILED\b)|(?i:^error(\[[^\]]+\])?:|^ERROR:|AssertionError|panicked at|agyrs hygiene check FAILED|ParseError|\bnot ok\b)'
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match $pattern) {
             $start = [Math]::Max(0, $i - 1)
@@ -82,7 +83,8 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile) {
     if (-not (Test-Path -LiteralPath $LogFile)) { return }
     $raw = Get-Content -LiteralPath $LogFile -Raw
     if (-not $raw) { return }
-    foreach ($m in [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests run:\s+(\d+)\s+passed,\s+(\d+)\s+skipped')) {
+    $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests run:\s+(\d+)\s+passed,\s+(\d+)\s+skipped')
+    foreach ($m in $nextestMatches) {
         $run = [int]$m.Groups[1].Value
         $skipped = [int]$m.Groups[3].Value
         if ($run -eq 0) {
@@ -91,6 +93,24 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile) {
         }
         if ($skipped -gt 0) {
             $SkippedNotes.Add("${Label}: $skipped skipped")
+        }
+    }
+    if ($nextestMatches.Count -eq 0) {
+        $cargoTestMatches = [regex]::Matches($raw, 'test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;')
+        if ($cargoTestMatches.Count -gt 0) {
+            $totalRan = 0
+            $totalIgnored = 0
+            foreach ($cm in $cargoTestMatches) {
+                $totalRan += [int]$cm.Groups[1].Value + [int]$cm.Groups[2].Value
+                $totalIgnored += [int]$cm.Groups[3].Value
+            }
+            if ($totalRan -eq 0) {
+                [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 cargo tests.")
+                exit 4
+            }
+            if ($totalIgnored -gt 0) {
+                $SkippedNotes.Add("${Label}: $totalIgnored ignored")
+            }
         }
     }
     if ($raw -match '(?m)^# tests (\d+)' -and [int]$Matches[1] -eq 0) {
@@ -116,12 +136,12 @@ function Test-PowerShellSyntax {
     }
     if ($parseFailures.Count -gt 0) {
         foreach ($msg in $parseFailures) {
-            [Console]::Error.WriteLine("ParseError: $msg")
+            Write-Output "ParseError: $msg"
         }
         $global:LASTEXITCODE = 1
         return
     }
-    Write-Host "PowerShell AST syntax OK ($($psFiles.Count) script(s))."
+    Write-Output "PowerShell AST syntax OK ($($psFiles.Count) script(s))."
     $global:LASTEXITCODE = 0
 }
 
@@ -135,20 +155,30 @@ function Invoke-Step {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $global:LASTEXITCODE = 0
 
-    if ($Compact) {
-        $dir = Ensure-LogDir
-        $slug = ($Label.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
-        $logFile = Join-Path $dir ("{0:D2}-{1}.log" -f $script:StepIndex, $slug)
-        $prevEap = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = "Continue"
+    $dir = Ensure-LogDir
+    $slug = ($Label.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
+    $logFile = Join-Path $dir ("{0:D2}-{1}.log" -f $script:StepIndex, $slug)
+
+    if (-not $Compact) {
+        Write-Host "==> $Label" -ForegroundColor Cyan
+    }
+
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        if ($Compact) {
             & $Action *>&1 | Out-File -FilePath $logFile -Encoding utf8
-            $exitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
+        } else {
+            & $Action *>&1 | Tee-Object -FilePath $logFile
         }
-        $sw.Stop()
-        if ($exitCode -ne 0) {
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $sw.Stop()
+
+    if ($exitCode -ne 0) {
+        if ($Compact) {
             $secs = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
             [Console]::Error.WriteLine("FAIL check.ps1 $Level at step `"$Label`" (exit $exitCode, ${secs}s)")
             if ($RerunHint) {
@@ -159,23 +189,19 @@ function Invoke-Step {
             foreach ($line in (Format-FirstRootCause $logFile)) {
                 [Console]::Error.WriteLine("  $line")
             }
-            exit $exitCode
+        } else {
+            [Console]::Error.WriteLine("ERROR: Step failed ($Label) with exit code $exitCode")
+            if ($RerunHint) {
+                [Console]::Error.WriteLine("Rerun: $RerunHint")
+            }
         }
-        Inspect-StepSummary -Label $Label -LogFile $logFile
-        return
+        exit $exitCode
     }
 
-    Write-Host "==> $Label" -ForegroundColor Cyan
-    & $Action
-    if ($LASTEXITCODE -ne 0) {
-        [Console]::Error.WriteLine("ERROR: Step failed ($Label) with exit code $LASTEXITCODE")
-        if ($RerunHint) {
-            [Console]::Error.WriteLine("Rerun: $RerunHint")
-        }
-        exit $LASTEXITCODE
+    Inspect-StepSummary -Label $Label -LogFile $logFile
+    if (-not $Compact) {
+        Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
     }
-    $sw.Stop()
-    Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
 }
 
 function Record-Degraded {
@@ -320,6 +346,8 @@ try {
         if ($SkippedNotes.Count -gt 0) {
             Write-Host "  SKIPPED: $($SkippedNotes -join '; ')"
         }
+    } elseif ($SkippedNotes.Count -gt 0) {
+        Write-Host "SKIPPED: $($SkippedNotes -join '; ')" -ForegroundColor Yellow
     }
 } finally {
     Pop-Location

@@ -262,9 +262,12 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
   ];
   try {
+    const childEnv = { ...process.env, ...server.env, AGYRS_SESSION_IPC: "0", AGYRS_HOT_RELOAD: "0" };
+    delete childEnv.AGYRS_IPC_ENDPOINT;
+    delete childEnv.AGYRS_IPC_TOKEN;
     const wire = execFileSync(binary, ["mcp", ...flags], {
       input: messages.map((message) => JSON.stringify(message)).join("\n") + "\n",
-      env: { ...process.env, ...server.env, AGYRS_SESSION_IPC: "0", AGYRS_HOT_RELOAD: "0" },
+      env: childEnv,
       encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
     });
     const replies = wire.trim().split(/\r?\n/).map((line) => JSON.parse(line));
