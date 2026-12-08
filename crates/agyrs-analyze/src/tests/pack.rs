@@ -216,7 +216,7 @@ fn pack_context_supports_globs_diff_seeds_and_skeleton_compress() {
     // Git NUL record truncation surfaces an incomplete_reason for list_changed_repo_files callers.
     let truncated_out = agyrs_core::process::ExecOutput {
         exit_code: Some(0),
-        stdout: "a.ts\0b.ts\0c.ts\0".to_string(),
+        stdout: "a.ts\0b.ts\0partial".to_string(),
         stderr: String::new(),
         timed_out: false,
         error: None,
@@ -227,7 +227,7 @@ fn pack_context_supports_globs_diff_seeds_and_skeleton_compress() {
         "changed files",
         8,
     );
-    assert_eq!(paths, vec!["a.ts".to_string()]);
+    assert_eq!(paths, vec!["a.ts".to_string(), "b.ts".to_string()]);
     assert!(
         reason
             .as_deref()
