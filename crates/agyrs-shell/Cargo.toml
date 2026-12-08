@@ -21,6 +21,7 @@ workspace = true
 
 [dev-dependencies]
 proc-macro2 = "1"
+proptest.workspace = true
 
 [dependencies]
 agyrs-core.workspace = true

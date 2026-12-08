@@ -27,3 +27,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 agyrs-outline.workspace = true
+proptest.workspace = true

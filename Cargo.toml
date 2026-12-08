@@ -70,6 +70,7 @@ parking_lot = "0.13"
 regex-syntax = "0.8"
 clap = { version = "4", features = ["derive"] }
 tokio-util = "0.7"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 tree-sitter = "0.25"
 tree-sitter-typescript = "0.23.2"
