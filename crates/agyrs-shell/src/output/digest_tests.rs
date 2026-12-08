@@ -139,6 +139,42 @@ Final notes
 }
 
 #[test]
+fn markdown_budget_removes_previews_before_folding_sections() {
+    let preview = "界".repeat(80);
+    let mut doc = format!("# Setup\n{preview}\n");
+    for i in 0..160 {
+        writeln!(doc, "## Detail {i}\n{preview}").unwrap();
+    }
+    doc.push_str("# Recovery\nlast section\n");
+
+    let headings_only = digest_text(&doc, 6_000);
+    assert!(headings_only.contains("Detail 159 (L321-L322)"));
+    assert!(headings_only.contains("Recovery (L323-L324)"));
+    assert!(!headings_only.contains(" :: "));
+
+    let folded = digest_text(&doc, 256);
+    assert!(folded.len() <= 256, "{folded}");
+    assert!(folded.contains("Setup (L1-L322)"), "{folded}");
+    assert!(folded.contains("Recovery (L323-L324)"), "{folded}");
+    assert!(!folded.contains("Detail"));
+}
+
+#[test]
+fn markdown_overflow_keeps_last_root_and_respects_tiny_utf8_caps() {
+    let mut doc = String::new();
+    for i in 0..80 {
+        writeln!(doc, "## 章 {i}").unwrap();
+    }
+    doc.push_str("## Recovery");
+    let out = digest_text(&doc, 220);
+    assert!(out.contains("章 0 (L1-L1)"), "{out}");
+    assert!(out.contains("Recovery (L81-L81)"), "{out}");
+    for budget in [1, 2, 3, 8, 32, 63, 128, 220] {
+        assert!(digest_text(&doc, budget).len() <= budget);
+    }
+}
+
+#[test]
 fn digests_long_text_folding_repeated_lines_and_honoring_utf8_byte_cap() {
     let mut lines = vec!["boot sequence started"];
     lines.extend(std::iter::repeat_n("heartbeat tick 100ms ok", 50));

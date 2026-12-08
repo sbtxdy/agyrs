@@ -1,7 +1,7 @@
 //! Structural outline (Markdown/INI/TOML/YAML) and generic repeated-line text digests
 //! used by [`super::digest`].
 
-use agyrs_core::budget::slice_safe_chars;
+use agyrs_core::budget::{slice_safe_chars, truncate_with_byte_notice};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -116,7 +116,11 @@ fn finalize_sections(lines: &[&str], heads: Vec<(usize, usize, String)>) -> Vec<
         .collect()
 }
 
-pub(super) fn try_render_outline(lines: &[&str], raw_bytes: usize) -> Option<String> {
+pub(super) fn try_render_outline(
+    lines: &[&str],
+    raw_bytes: usize,
+    max_bytes: usize,
+) -> Option<String> {
     let (kind, sections) = if let Some(md) = collect_markdown_sections(lines) {
         md
     } else {
@@ -141,13 +145,51 @@ pub(super) fn try_render_outline(lines: &[&str], raw_bytes: usize) -> Option<Str
         }
     };
 
-    let mut out = format!(
-        "[digest: outline ({kind}) | {} lines | {raw_bytes} B]\n",
+    let header = format!(
+        "[digest: outline ({kind}) | {} lines | {raw_bytes} B]",
         lines.len()
     );
+    if kind != "markdown" {
+        return Some(render_sections(
+            &header,
+            &sections,
+            usize::MAX,
+            true,
+            usize::MAX,
+        ));
+    }
+
+    let deepest = sections.iter().map(|s| s.level).max()?;
+    let shallowest = sections.iter().map(|s| s.level).min()?;
+    let full = render_sections(&header, &sections, deepest, true, max_bytes);
+    if full.len() <= max_bytes {
+        return Some(full);
+    }
+    for depth in (shallowest + 1..=deepest).rev() {
+        let headings = render_sections(&header, &sections, depth, false, max_bytes);
+        if headings.len() <= max_bytes {
+            return Some(headings);
+        }
+    }
+    let roots = render_sections(&header, &sections, shallowest, false, usize::MAX);
+    Some(keep_last_heading(roots, max_bytes))
+}
+
+fn render_sections(
+    header: &str,
+    sections: &[SectionEntry],
+    depth: usize,
+    previews: bool,
+    stop_after: usize,
+) -> String {
+    let mut out = header.to_string();
     let mut i = 0usize;
     while i < sections.len() {
         let cur = &sections[i];
+        if cur.level > depth {
+            i += 1;
+            continue;
+        }
         let mut run_end = i + 1;
         while run_end < sections.len()
             && sections[run_end].level == cur.level
@@ -155,12 +197,16 @@ pub(super) fn try_render_outline(lines: &[&str], raw_bytes: usize) -> Option<Str
         {
             run_end += 1;
         }
+        let mut next = run_end;
+        while next < sections.len() && sections[next].level > depth {
+            next += 1;
+        }
+        let end_line = sections[next - 1].end_line;
         let indent = "  ".repeat(cur.level.saturating_sub(1));
         if run_end - i > 1 {
-            let last_end = sections[run_end - 1].end_line;
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "{indent}- {} (x{}, L{}-L{last_end})",
+                "\n{indent}- {} (x{}, L{}-L{end_line})",
                 cur.title,
                 run_end - i,
                 cur.start_line
@@ -168,18 +214,59 @@ pub(super) fn try_render_outline(lines: &[&str], raw_bytes: usize) -> Option<Str
         } else {
             let _ = write!(
                 out,
-                "{indent}- {} (L{}-L{})",
-                cur.title, cur.start_line, cur.end_line
+                "\n{indent}- {} (L{}-L{end_line})",
+                cur.title, cur.start_line
             );
-            if let Some(ref prev) = cur.preview {
+            if previews && let Some(ref prev) = cur.preview {
                 let _ = write!(out, " :: {prev}");
             }
-            out.push('\n');
         }
-        i = run_end;
+        if next > run_end {
+            let _ = write!(out, " [+{} subsections]", next - run_end);
+        }
+        if out.len() > stop_after {
+            break;
+        }
+        i = next;
     }
+    out
+}
 
-    Some(out.trim_end().to_string())
+/// Keep complete heading rows from the front and reserve space for the last one.
+fn keep_last_heading(map: String, max_bytes: usize) -> String {
+    if map.len() <= max_bytes {
+        return map;
+    }
+    let (header, body) = map.split_once('\n').expect("outline contains heading rows");
+    if body.len() <= max_bytes {
+        return body.to_string();
+    }
+    let Some((prefix, last)) = body.rsplit_once('\n') else {
+        return truncate_with_byte_notice(body, max_bytes);
+    };
+    const MARKER: &str = "\n...\n";
+    let budget = max_bytes.saturating_sub(MARKER.len() + last.len());
+    let mut rows = prefix.lines().peekable();
+    let mut head = String::new();
+    if rows
+        .peek()
+        .is_some_and(|first| header.len() + 1 + first.len() <= budget)
+    {
+        head.push_str(header);
+    }
+    for row in rows {
+        if head.len() + usize::from(!head.is_empty()) + row.len() > budget {
+            break;
+        }
+        if !head.is_empty() {
+            head.push('\n');
+        }
+        head.push_str(row);
+    }
+    if head.is_empty() {
+        return truncate_with_byte_notice(last.trim_start(), max_bytes);
+    }
+    format!("{head}{MARKER}{last}")
 }
 
 fn normalize_digits_key(line: &str) -> String {

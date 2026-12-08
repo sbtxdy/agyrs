@@ -46,12 +46,7 @@ pub struct DigestChannelsArgs<'a> {
 
 /// Digest raw text into a structured skeleton bounded to `max_bytes` UTF-8 bytes.
 pub fn digest_text(raw: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || raw.is_empty() {
-        return String::new();
-    }
-    let normalized = normalize_text(raw);
-    let body = render_digest_body(&normalized, raw.len());
-    truncate_with_byte_notice(&body, max_bytes)
+    classify_and_digest(raw, max_bytes).1
 }
 
 /// Classify `raw` and return both the detected [`DigestKind`] and bounded digest text.
@@ -60,7 +55,7 @@ pub fn classify_and_digest(raw: &str, max_bytes: usize) -> (DigestKind, String) 
         return (DigestKind::Text, String::new());
     }
     let normalized = normalize_text(raw);
-    let (kind, body) = classify_and_render(&normalized, raw.len());
+    let (kind, body) = classify_and_render(&normalized, raw.len(), max_bytes);
     (kind, truncate_with_byte_notice(&body, max_bytes))
 }
 
@@ -167,11 +162,11 @@ fn normalize_text(raw: &str) -> String {
     }
 }
 
-fn render_digest_body(normalized: &str, raw_bytes: usize) -> String {
-    classify_and_render(normalized, raw_bytes).1
-}
-
-fn classify_and_render(normalized: &str, raw_bytes: usize) -> (DigestKind, String) {
+fn classify_and_render(
+    normalized: &str,
+    raw_bytes: usize,
+    max_bytes: usize,
+) -> (DigestKind, String) {
     let trimmed = normalized.trim();
     if (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
@@ -186,7 +181,7 @@ fn classify_and_render(normalized: &str, raw_bytes: usize) -> (DigestKind, Strin
     if let Some(table) = try_render_table(&lines, raw_bytes) {
         return (DigestKind::Table, table);
     }
-    if let Some(outline) = try_render_outline(&lines, raw_bytes) {
+    if let Some(outline) = try_render_outline(&lines, raw_bytes, max_bytes) {
         return (DigestKind::Outline, outline);
     }
     (DigestKind::Text, render_text_digest(&lines, raw_bytes))
