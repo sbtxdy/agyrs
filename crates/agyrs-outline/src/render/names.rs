@@ -93,6 +93,21 @@ pub(crate) fn count_additional_names(
         .count()
 }
 
+/// Formats grouped symbol names as indented `  kind: a, b` lines without a file header.
+pub(crate) fn format_names_group_lines(groups: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(groups.len());
+    for (kind, names) in groups {
+        if names.len() > MAX_NAMES_PER_KIND_LINE {
+            let shown = names[..MAX_NAMES_PER_KIND_LINE].join(", ");
+            let rest = names.len() - MAX_NAMES_PER_KIND_LINE;
+            lines.push(format!("  {kind}: {shown}, ... (+{rest} more)"));
+        } else {
+            lines.push(format!("  {kind}: {}", names.join(", ")));
+        }
+    }
+    lines
+}
+
 /// Renders pre-collected grouped names for one file, or `None` when empty.
 pub(crate) fn format_names_groups(
     display_path: &str,
@@ -105,15 +120,7 @@ pub(crate) fn format_names_groups(
 
     let mut lines = Vec::with_capacity(groups.len() + 1);
     lines.push(format!("## {display_path} ({line_count}L)"));
-    for (kind, names) in groups {
-        if names.len() > MAX_NAMES_PER_KIND_LINE {
-            let shown = names[..MAX_NAMES_PER_KIND_LINE].join(", ");
-            let rest = names.len() - MAX_NAMES_PER_KIND_LINE;
-            lines.push(format!("  {kind}: {shown}, ... (+{rest} more)"));
-        } else {
-            lines.push(format!("  {kind}: {}", names.join(", ")));
-        }
-    }
+    lines.extend(format_names_group_lines(groups));
     Some(lines.join("\n"))
 }
 

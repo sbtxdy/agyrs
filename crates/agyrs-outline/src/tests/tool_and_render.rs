@@ -917,3 +917,69 @@ void Foo<T>::other() {}
     );
     assert!(!cpp_gen.text.contains("other"), "{}", cpp_gen.text);
 }
+
+#[test]
+fn render_file_skeleton_supports_signatures_names_and_exported_fallback() {
+    use crate::TreeSitterAstAnalyzer;
+    use agyrs_core::{AstAnalyzer, SkeletonMode};
+    use std::path::Path;
+
+    let rust_src = "\
+/// Public greeting function.
+pub fn greet(name: &str) -> usize {
+    name.len()
+}
+
+fn internal_helper() -> bool {
+    true
+}
+";
+    let syms = super::extract("lib.rs", rust_src);
+    let sigs = TreeSitterAstAnalyzer
+        .render_file_skeleton(
+            Path::new("lib.rs"),
+            rust_src,
+            &syms,
+            true,
+            SkeletonMode::Signatures,
+        )
+        .expect("exported signatures");
+    assert!(sigs.contains("greet(name: &str) -> usize"), "{sigs}");
+    assert!(!sigs.contains("internal_helper"), "{sigs}");
+
+    let names = TreeSitterAstAnalyzer
+        .render_file_skeleton(
+            Path::new("lib.rs"),
+            rust_src,
+            &syms,
+            false,
+            SkeletonMode::Names,
+        )
+        .expect("all names");
+    assert!(names.contains("fn: greet, internal_helper"), "{names}");
+
+    let private_only = "fn hidden_a() {}\nfn hidden_b() {}\n";
+    let private_syms = super::extract("priv.rs", private_only);
+    let fallback = TreeSitterAstAnalyzer
+        .render_file_skeleton(
+            Path::new("priv.rs"),
+            private_only,
+            &private_syms,
+            true,
+            SkeletonMode::Names,
+        )
+        .expect("falls back to non-exported symbols when no exported symbols exist");
+    assert!(fallback.contains("hidden_a"), "{fallback}");
+
+    assert!(
+        TreeSitterAstAnalyzer
+            .render_file_skeleton(
+                Path::new("empty.rs"),
+                "",
+                &[],
+                true,
+                SkeletonMode::Signatures,
+            )
+            .is_none()
+    );
+}

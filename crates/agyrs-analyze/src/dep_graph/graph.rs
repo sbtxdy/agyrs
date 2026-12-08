@@ -36,6 +36,16 @@ pub(super) struct BuiltDependencyGraph {
     pub scan_truncated: bool,
 }
 
+/// Full-repository dependency graph edges and scanned file list for `repo-map` and `pack`.
+#[derive(Debug, Clone)]
+pub(crate) struct FullDepGraphSnapshot {
+    pub forward_edges: BTreeMap<String, BTreeSet<String>>,
+    pub reverse_edges: BTreeMap<String, BTreeSet<String>>,
+    pub all_files: Vec<String>,
+    pub scanned_files: usize,
+    pub scan_truncated: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DepGraphView<'a> {
     pub forward_edges: &'a BTreeMap<String, BTreeSet<String>>,

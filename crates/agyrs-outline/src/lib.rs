@@ -17,7 +17,7 @@ mod tests;
 
 use agyrs_core::{
     AstAnalyzer, AstBundle, AstBundleRequest, ImportedModule, NoiseSpan, OutlineSymbol,
-    SyntaxCheckReport, ToolRuntimeConfig,
+    SkeletonMode, SyntaxCheckReport, ToolRuntimeConfig,
 };
 use std::path::Path;
 
@@ -105,6 +105,48 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
 
     fn analyze_bundle(&self, path: &Path, source: &str, req: AstBundleRequest) -> AstBundle {
         bundle::analyze_bundle(path, source, req)
+    }
+
+    fn render_file_skeleton(
+        &self,
+        path: &Path,
+        source: &str,
+        symbols: &[OutlineSymbol],
+        exported_only: bool,
+        mode: SkeletonMode,
+    ) -> Option<String> {
+        if symbols.is_empty() {
+            return None;
+        }
+        let mut flat =
+            render::filter::filter_and_flatten_symbols(symbols, exported_only, None, None);
+        if flat.is_empty() && exported_only {
+            flat = render::filter::filter_and_flatten_symbols(symbols, false, None, None);
+        }
+        if flat.is_empty() {
+            return None;
+        }
+        match mode {
+            SkeletonMode::Signatures => {
+                let file_lang = agyrs_core::lang::detect_file_lang(path);
+                let lines = lang::split_normalized_lines(source);
+                let rendered: Vec<String> = flat
+                    .iter()
+                    .map(|sym| {
+                        render::signatures::format_signature_item(&lines, sym, file_lang, true)
+                    })
+                    .collect();
+                Some(rendered.join("\n"))
+            }
+            SkeletonMode::Names => {
+                let groups = render::names::collect_names_by_kind(&flat, false);
+                if groups.is_empty() {
+                    None
+                } else {
+                    Some(render::names::format_names_group_lines(&groups).join("\n"))
+                }
+            }
+        }
     }
 }
 

@@ -7,6 +7,7 @@ use agyrs_core::git::{HARDENED_GIT_BASE_ARGS, exec_hardened_git_async, hardened_
 use agyrs_core::lang::LOCKFILE_NAMES;
 use agyrs_core::paths::canonicalize_best_effort;
 use parking_lot::Mutex;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -157,6 +158,37 @@ pub(crate) fn validate_git_base_ref(raw: &str) -> Result<BaseRefSpec, String> {
     Ok(BaseRefSpec::Single(trimmed.to_string()))
 }
 
+pub(crate) fn validate_base_and_staged_spec(
+    base: Option<&str>,
+    staged: bool,
+) -> Result<Option<BaseRefSpec>, String> {
+    let base_spec = match base {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(validate_git_base_ref(raw)?),
+    };
+
+    if staged {
+        match base_spec {
+            Some(BaseRefSpec::ThreeDotWorktree { .. }) => {
+                return Err(
+                    "Error: 'base' with '...WORKTREE' cannot be combined with 'staged: true'."
+                        .to_string(),
+                );
+            }
+            Some(BaseRefSpec::TwoDot { .. } | BaseRefSpec::ThreeDot { .. }) => {
+                return Err(
+                    "Error: 'base' cannot be a commit range ('..' / '...') when 'staged' is true."
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok(base_spec)
+}
+
 pub(super) fn remaining_timeout_ms(deadline: Instant, cap_ms: u64) -> u64 {
     let rem = deadline.saturating_duration_since(Instant::now());
     let ms = u64::try_from(rem.as_millis()).unwrap_or(cap_ms);
@@ -236,7 +268,7 @@ pub(super) fn map_decoded_text(
     }
 }
 
-pub(super) async fn resolve_repo_root(cwd: &Path, deadline: Instant) -> Result<PathBuf, String> {
+pub(crate) async fn resolve_repo_root(cwd: &Path, deadline: Instant) -> Result<PathBuf, String> {
     if let Some(fast_root) = super::odb::try_fast_repo_root(cwd) {
         return Ok(fast_root);
     }
@@ -314,15 +346,14 @@ pub(crate) struct UntrackedScanResult {
     pub incomplete_reason: Option<String>,
 }
 
-pub(crate) fn parse_untracked_ls_files_output(
+fn parse_nul_path_records(
     out: &agyrs_core::process::ExecOutput,
+    cmd_label: &str,
+    item_kind: &str,
     max_bytes: usize,
-) -> UntrackedScanResult {
+) -> (Vec<String>, Option<String>) {
     if !git_ok(out) {
-        return UntrackedScanResult {
-            files: Vec::new(),
-            incomplete_reason: Some(format_git_failure_body("git ls-files", out)),
-        };
+        return (Vec::new(), Some(format_git_failure_body(cmd_label, out)));
     }
 
     let mut truncated = out.stdout.len() > max_bytes || out.stdout.contains("...[truncated ");
@@ -353,9 +384,18 @@ pub(crate) fn parse_untracked_ls_files_output(
 
     let incomplete_reason = truncated.then(|| {
         format!(
-            "git ls-files output truncated at {max_bytes} bytes; some untracked files may be omitted"
+            "{cmd_label} output truncated at {max_bytes} bytes; some {item_kind} may be omitted"
         )
     });
+    (files, incomplete_reason)
+}
+
+pub(crate) fn parse_untracked_ls_files_output(
+    out: &agyrs_core::process::ExecOutput,
+    max_bytes: usize,
+) -> UntrackedScanResult {
+    let (files, incomplete_reason) =
+        parse_nul_path_records(out, "git ls-files", "untracked files", max_bytes);
     UntrackedScanResult {
         files,
         incomplete_reason,
@@ -385,6 +425,107 @@ pub(crate) async fn list_untracked_files(
     )
     .await;
     parse_untracked_ls_files_output(&out, MAX_UNTRACKED_OUTPUT_BYTES)
+}
+
+/// Lists deduplicated, sorted repo-relative POSIX paths for files added/copied/modified/renamed
+/// (plus untracked files when comparing against worktree) that currently exist on disk.
+pub(crate) async fn list_changed_repo_files(
+    repo_root: &Path,
+    base: Option<&str>,
+    staged: bool,
+    deadline: Instant,
+) -> Result<Vec<String>, String> {
+    let base_spec = validate_base_and_staged_spec(base, staged)?;
+    if let Some(BaseRefSpec::Single(ref_name)) = &base_spec
+        && ref_name == "HEAD"
+        && !git_has_head(repo_root, deadline).await
+    {
+        return Err(
+            "Error: repository has no HEAD commit yet; use --staged to inspect staged changes before the first commit."
+                .to_string(),
+        );
+    }
+
+    let mut diff_args: Vec<String> = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--name-only",
+        "-z",
+        "--diff-filter=ACMR",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let check_untracked = if staged {
+        diff_args.push("--cached".to_string());
+        if let Some(BaseRefSpec::Single(ref_name)) = base_spec {
+            diff_args.push(ref_name);
+        }
+        false
+    } else {
+        match base_spec {
+            Some(BaseRefSpec::ThreeDotWorktree { raw, left }) => {
+                if !git_has_head(repo_root, deadline).await {
+                    return Err(format!(
+                        "Error: cannot resolve '{raw}' because repository has no HEAD commit."
+                    ));
+                }
+                let merge_base = git_merge_base(repo_root, &left, "HEAD", deadline).await?;
+                diff_args.push(merge_base);
+                true
+            }
+            Some(BaseRefSpec::ThreeDot { raw, .. } | BaseRefSpec::TwoDot { raw, .. }) => {
+                diff_args.push(raw);
+                false
+            }
+            Some(BaseRefSpec::Single(ref_name)) => {
+                diff_args.push(ref_name);
+                true
+            }
+            None => {
+                if git_has_head(repo_root, deadline).await {
+                    diff_args.push("HEAD".to_string());
+                }
+                true
+            }
+        }
+    };
+    diff_args.extend(build_diff_pathspec_args(&[]));
+
+    let diff_fut = run_git(
+        repo_root,
+        &diff_args,
+        remaining_timeout_ms(deadline, GIT_DIFF_TIMEOUT_MS),
+        MAX_DIFF_OUTPUT_BYTES + 1,
+    );
+    let untracked_fut = async {
+        if check_untracked {
+            list_untracked_files(repo_root, &[], deadline).await
+        } else {
+            UntrackedScanResult::default()
+        }
+    };
+    let (diff_out, untracked) = tokio::join!(diff_fut, untracked_fut);
+    if !git_ok(&diff_out) {
+        return Err(format_git_failure("git diff", &diff_out));
+    }
+
+    let (diff_paths, _) = parse_nul_path_records(
+        &diff_out,
+        "git diff --name-only",
+        "changed files",
+        MAX_DIFF_OUTPUT_BYTES,
+    );
+    let mut unique = BTreeSet::new();
+    for rel in diff_paths.into_iter().chain(untracked.files) {
+        let norm = rel.replace('\\', "/");
+        if !norm.is_empty() && repo_root.join(&norm).is_file() {
+            unique.insert(norm);
+        }
+    }
+    Ok(unique.into_iter().collect())
 }
 
 #[cfg(test)]
