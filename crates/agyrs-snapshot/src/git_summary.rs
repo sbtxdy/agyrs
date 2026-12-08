@@ -412,14 +412,35 @@ fn format_status_group(
     format!("{prefix}{}{more}", shown.join(", "))
 }
 
+#[cfg(test)]
 pub(crate) fn format_working_tree_status_line(status_lines: &[String], truncated: bool) -> String {
+    format_working_tree_status_line_with_omitted(status_lines, truncated, false)
+}
+
+pub(crate) fn format_working_tree_status_line_with_omitted(
+    status_lines: &[String],
+    truncated: bool,
+    untracked_omitted: bool,
+) -> String {
     if status_lines.is_empty() {
-        return if truncated {
-            "Working tree: dirty (git status output truncated)".to_string()
-        } else {
-            "Working tree: clean".to_string()
+        return match (truncated, untracked_omitted) {
+            (true, true) => {
+                "Working tree: clean (tracked only, output truncated; untracked omitted due to timeout)"
+                    .to_string()
+            }
+            (false, true) => {
+                "Working tree: clean (tracked only; untracked omitted due to timeout)".to_string()
+            }
+            (true, false) => "Working tree: dirty (git status output truncated)".to_string(),
+            (false, false) => "Working tree: clean".to_string(),
         };
     }
+
+    let suffix = if untracked_omitted {
+        " | Untracked: omitted (timeout)"
+    } else {
+        ""
+    };
 
     let mut modified: Vec<&str> = Vec::new();
     let mut untracked: Vec<&str> = Vec::new();
@@ -431,7 +452,7 @@ pub(crate) fn format_working_tree_status_line(status_lines: &[String], truncated
         }
     }
 
-    match (modified.is_empty(), untracked.is_empty()) {
+    let base = match (modified.is_empty(), untracked.is_empty()) {
         (true, true) => "Working tree: clean".to_string(),
         (false, true) => format_status_group(
             "Modified",
@@ -457,7 +478,7 @@ pub(crate) fn format_working_tree_status_line(status_lines: &[String], truncated
             let mod_len = mod_full.chars().count();
             let unt_len = unt_full.chars().count();
             if mod_len + unt_len <= avail {
-                return format!("{mod_full}{SEP}{unt_full}");
+                return format!("{mod_full}{SEP}{unt_full}{suffix}");
             }
 
             let mod_share = (avail * 60) / 100;
@@ -494,7 +515,8 @@ pub(crate) fn format_working_tree_status_line(status_lines: &[String], truncated
             };
             format!("{mod_part}{SEP}{unt_part}")
         }
-    }
+    };
+    format!("{base}{suffix}")
 }
 
 fn build_hardened_git_args(sub_args: &[&str]) -> Vec<String> {
@@ -502,6 +524,23 @@ fn build_hardened_git_args(sub_args: &[&str]) -> Vec<String> {
     args.extend(HARDENED_GIT_BASE_ARGS.iter().map(|s| (*s).to_string()));
     args.extend(sub_args.iter().map(|s| (*s).to_string()));
     args
+}
+
+fn build_status_args(is_nested: bool, untracked_no: bool) -> Vec<String> {
+    let mut sub = vec!["status", "--porcelain=v1", "-b"];
+    if untracked_no {
+        sub.push("-uno");
+    }
+    if is_nested {
+        sub.push("--");
+        sub.push(".");
+    }
+    build_hardened_git_args(&sub)
+}
+
+fn compute_uno_fallback_timeout_ms(timeout_ms: u64) -> Option<u64> {
+    let ms = (timeout_ms / 3).min(500);
+    (ms >= 50).then_some(ms)
 }
 
 pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -> Option<String> {
@@ -520,11 +559,7 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
     let started = std::time::Instant::now();
     let is_nested = nesting_depth > 0;
 
-    let status_args = if is_nested {
-        build_hardened_git_args(&["status", "--porcelain=v1", "-b", "--", "."])
-    } else {
-        build_hardened_git_args(&["status", "--porcelain=v1", "-b"])
-    };
+    let status_args = build_status_args(is_nested, false);
     let log_args = if is_nested {
         build_hardened_git_args(&[
             "log",
@@ -589,7 +624,27 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
         }
     };
 
-    let (status_res, log_res, head_tree_res) = tokio::join!(status_fut, log_fut, head_tree_fut);
+    let (mut status_res, log_res, head_tree_res) = tokio::join!(status_fut, log_fut, head_tree_fut);
+
+    let mut untracked_omitted = false;
+    if status_res.timed_out
+        && let Some(fallback_ms) = compute_uno_fallback_timeout_ms(timeout_ms)
+    {
+        let uno_args = build_status_args(is_nested, true);
+        let uno_res = exec_binary_async(
+            "git",
+            &uno_args,
+            workspace_dir,
+            fallback_ms,
+            STATUS_MAX_OUTPUT_BYTES,
+            git_env_slice,
+        )
+        .await;
+        if uno_res.error.is_none() && !uno_res.timed_out && uno_res.exit_code == Some(0) {
+            status_res = uno_res;
+            untracked_omitted = true;
+        }
+    }
 
     let status_ok =
         status_res.error.is_none() && !status_res.timed_out && status_res.exit_code == Some(0);
@@ -719,9 +774,10 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
             "Working tree: unknown (git status failed)".to_string()
         });
     } else {
-        parts.push(format_working_tree_status_line(
+        parts.push(format_working_tree_status_line_with_omitted(
             &status_lines,
             status_truncated,
+            untracked_omitted,
         ));
     }
 
@@ -1054,6 +1110,139 @@ mod tests {
         assert!(
             summary_c.contains("chore(pkg-b): commit 3"),
             "empty subdir log should fall back to repo-wide recent commits: {summary_c}"
+        );
+    }
+
+    #[test]
+    fn uno_fallback_timeout_budget_respects_floor_and_cap() {
+        assert_eq!(compute_uno_fallback_timeout_ms(1_500), Some(500));
+        assert_eq!(compute_uno_fallback_timeout_ms(3_000), Some(500));
+        assert_eq!(compute_uno_fallback_timeout_ms(300), Some(100));
+        assert_eq!(compute_uno_fallback_timeout_ms(150), Some(50));
+        assert_eq!(compute_uno_fallback_timeout_ms(149), None);
+        assert_eq!(compute_uno_fallback_timeout_ms(0), None);
+    }
+
+    #[test]
+    fn build_status_args_handles_root_and_nested_uno() {
+        let root_full = build_status_args(false, false);
+        assert!(root_full.ends_with(&[
+            "status".to_string(),
+            "--porcelain=v1".to_string(),
+            "-b".to_string()
+        ]));
+
+        let root_uno = build_status_args(false, true);
+        assert!(root_uno.ends_with(&[
+            "status".to_string(),
+            "--porcelain=v1".to_string(),
+            "-b".to_string(),
+            "-uno".to_string()
+        ]));
+
+        let nested_uno = build_status_args(true, true);
+        assert!(nested_uno.ends_with(&[
+            "status".to_string(),
+            "--porcelain=v1".to_string(),
+            "-b".to_string(),
+            "-uno".to_string(),
+            "--".to_string(),
+            ".".to_string()
+        ]));
+    }
+
+    #[test]
+    fn format_working_tree_status_line_marks_omitted_untracked() {
+        assert_eq!(
+            format_working_tree_status_line_with_omitted(&[], false, true),
+            "Working tree: clean (tracked only; untracked omitted due to timeout)"
+        );
+        assert_eq!(
+            format_working_tree_status_line_with_omitted(&[], true, true),
+            "Working tree: clean (tracked only, output truncated; untracked omitted due to timeout)"
+        );
+        let modified = vec![" M src/lib.rs".to_string()];
+        assert_eq!(
+            format_working_tree_status_line_with_omitted(&modified, false, true),
+            "Modified (1): M src/lib.rs | Untracked: omitted (timeout)"
+        );
+    }
+
+    #[tokio::test]
+    async fn uno_status_output_parses_tracked_changes_and_omits_untracked() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let git_ok = Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("agyrs-uno-status-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        let _guard = DirGuard(root.clone());
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(root.join("tracked.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        run_git(&["add", "tracked.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        std::fs::write(root.join("tracked.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "noise\n").unwrap();
+
+        let uno_args = build_status_args(false, true);
+        let git_env_owned = hardened_git_env_for_dir(&root);
+        let git_env: Vec<(&str, &str)> = git_env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let uno_res = exec_binary_async(
+            "git",
+            &uno_args,
+            &root,
+            2_000,
+            STATUS_MAX_OUTPUT_BYTES,
+            &git_env,
+        )
+        .await;
+        assert_eq!(uno_res.exit_code, Some(0));
+
+        let parsed = parse_git_status_output(&uno_res, STATUS_MAX_OUTPUT_BYTES, None, 0, "", false)
+            .expect("parse -uno output");
+        assert_eq!(parsed.status_lines, vec![" M tracked.rs".to_string()]);
+        let line = format_working_tree_status_line_with_omitted(
+            &parsed.status_lines,
+            parsed.truncated,
+            true,
+        );
+        assert_eq!(
+            line,
+            "Modified (1): M tracked.rs | Untracked: omitted (timeout)"
         );
     }
 }
