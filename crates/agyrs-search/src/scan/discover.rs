@@ -2,7 +2,7 @@
 
 use super::glob_filter::{
     ParsedGlobFilter, build_bare_dir_glob_hint, build_glob_path_mismatch_hint,
-    resolve_unignored_dirs, should_skip_lockfile,
+    resolve_unignored_dirs, should_skip_default_noise_file,
 };
 use super::matcher::FileTypeMatcher;
 use super::walk::{WalkOptions, walk_files};
@@ -161,7 +161,7 @@ pub(crate) fn matches_text_file(
     rel_posix: &str,
     is_dir: bool,
 ) -> bool {
-    if !is_dir && should_skip_lockfile(query, rel_posix) {
+    if !is_dir && should_skip_default_noise_file(query, rel_posix) {
         return false;
     }
     if !type_matcher.matches(rel_posix) {

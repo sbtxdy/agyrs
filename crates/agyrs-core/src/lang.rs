@@ -238,6 +238,29 @@ pub fn is_lockfile_path(path: &Path) -> bool {
         .is_some_and(|name| LOCKFILE_NAMES.iter().any(|l| name.eq_ignore_ascii_case(l)))
 }
 
+fn has_ascii_suffix_with_stem(path: &Path, suffix: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.len() > suffix.len()
+                && name.is_char_boundary(name.len() - suffix.len())
+                && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        })
+}
+
+/// Returns true for common minified JS/CSS bundle artifacts skipped by default in text/regex searches.
+pub fn is_minified_asset_path(path: &Path) -> bool {
+    const MINIFIED_SUFFIXES: [&str; 4] = [".min.js", ".min.css", ".min.mjs", ".min.cjs"];
+    MINIFIED_SUFFIXES
+        .iter()
+        .any(|suffix| has_ascii_suffix_with_stem(path, suffix))
+}
+
+/// Returns true for source-map artifacts (`*.map`) skipped by default in text/regex searches.
+pub fn is_sourcemap_path(path: &Path) -> bool {
+    has_ascii_suffix_with_stem(path, ".map")
+}
+
 /// Returns true only for executable source code files that can define or invoke code symbols.
 pub fn is_code_file_for_callers(path: &Path) -> bool {
     !is_lockfile_path(path) && detect_file_lang(path).is_some_and(FileLang::is_executable_code)
@@ -313,6 +336,15 @@ mod tests {
             Some(FileLang::Toml)
         );
         assert!(is_lockfile_path(Path::new("Cargo.lock")));
+        assert!(is_minified_asset_path(Path::new("dist/app.min.js")));
+        assert!(is_minified_asset_path(Path::new("STYLE.MIN.CSS")));
+        assert!(is_minified_asset_path(Path::new("bundle.min.mjs")));
+        assert!(is_minified_asset_path(Path::new("lib.min.cjs")));
+        assert!(!is_minified_asset_path(Path::new(".min.js")));
+        assert!(!is_minified_asset_path(Path::new("src/admin.js")));
+        assert!(is_sourcemap_path(Path::new("app.js.map")));
+        assert!(is_sourcemap_path(Path::new("APP.MIN.JS.MAP")));
+        assert!(!is_sourcemap_path(Path::new(".map")));
         assert!(!is_code_file_for_callers(Path::new("Cargo.lock")));
         assert!(!is_code_file_for_callers(Path::new("README.md")));
         assert!(is_code_file_for_callers(Path::new("src/app.tsx")));

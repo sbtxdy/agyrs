@@ -1,7 +1,7 @@
 //! Comma-separated glob filter parsing with `!` negation and hidden/ignored dir detection.
 
 use crate::parse::types::{GlobKind, SearchQuery, SearchQueryType};
-use agyrs_core::lang::is_lockfile_path;
+use agyrs_core::lang::{is_lockfile_path, is_minified_asset_path, is_sourcemap_path};
 use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, to_posix_path};
 use globset::{GlobBuilder, GlobMatcher};
 use std::collections::HashSet;
@@ -296,10 +296,10 @@ fn expand_glob_braces(pattern: &str) -> Vec<String> {
     expanded
 }
 
-/// Returns `true` when any positive (non-`!`) segment in `raw_glob` explicitly targets lockfiles
-/// (e.g. `*.lock`, `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`, `*.{toml,lock}`),
-/// rather than generic wildcards like `*`, `**/*`, `*.json`, or `*.yaml`.
-pub(crate) fn glob_explicitly_targets_lockfile(raw_glob: Option<&str>) -> bool {
+fn positive_glob_variants_match(
+    raw_glob: Option<&str>,
+    mut pred: impl FnMut(&str) -> bool,
+) -> bool {
     let Some(raw) = raw_glob else {
         return false;
     };
@@ -310,10 +310,19 @@ pub(crate) fn glob_explicitly_targets_lockfile(raw_glob: Option<&str>) -> bool {
         }
         expand_glob_braces(trimmed).into_iter().any(|variant| {
             let lower = to_posix_path(variant.trim()).to_ascii_lowercase();
-            LOCKFILE_GLOB_MARKERS
-                .iter()
-                .any(|marker| lower.contains(marker))
+            pred(&lower)
         })
+    })
+}
+
+/// Returns `true` when any positive (non-`!`) segment in `raw_glob` explicitly targets lockfiles
+/// (e.g. `*.lock`, `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`, `*.{toml,lock}`),
+/// rather than generic wildcards like `*`, `**/*`, `*.json`, or `*.yaml`.
+pub(crate) fn glob_explicitly_targets_lockfile(raw_glob: Option<&str>) -> bool {
+    positive_glob_variants_match(raw_glob, |lower| {
+        LOCKFILE_GLOB_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
     })
 }
 
@@ -327,9 +336,40 @@ fn file_type_explicitly_targets_lockfile(file_type: Option<&str>) -> bool {
         || key.eq_ignore_ascii_case("sum")
 }
 
-/// Returns `true` when `rel_posix` is a known package-manager lockfile that should be skipped by
-/// default during `text`/`regex` directory searches (consistent across indexed and disk scanners).
-pub(crate) fn should_skip_lockfile(query: &SearchQuery, rel_posix: &str) -> bool {
+fn contains_non_alpha_prefixed_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack
+        .match_indices(token)
+        .any(|(idx, _)| idx == 0 || !bytes[idx - 1].is_ascii_alphabetic())
+}
+
+pub(crate) fn glob_explicitly_targets_minified(raw_glob: Option<&str>) -> bool {
+    positive_glob_variants_match(raw_glob, |lower| {
+        lower.contains(".min.")
+            || lower.contains(".min*")
+            || lower.ends_with(".min")
+            || ["min.js", "min.css", "min.mjs", "min.cjs"]
+                .iter()
+                .any(|tok| contains_non_alpha_prefixed_token(lower, tok))
+    })
+}
+
+pub(crate) fn glob_explicitly_targets_sourcemap(raw_glob: Option<&str>) -> bool {
+    positive_glob_variants_match(raw_glob, |lower| lower.contains(".map"))
+}
+
+fn file_type_explicitly_targets_sourcemap(file_type: Option<&str>) -> bool {
+    file_type.is_some_and(|raw| {
+        raw.trim()
+            .trim_start_matches('.')
+            .eq_ignore_ascii_case("map")
+    })
+}
+
+/// Returns `true` when `rel_posix` is a default-excluded noise artifact (lockfile, minified
+/// JS/CSS bundle, or `.map` sourcemap) during `text`/`regex` directory searches unless opted in
+/// explicitly via `include_ignored`, `glob`, or `file_type`.
+pub(crate) fn should_skip_default_noise_file(query: &SearchQuery, rel_posix: &str) -> bool {
     if query.include_ignored
         || !matches!(
             query.query_type,
@@ -338,11 +378,19 @@ pub(crate) fn should_skip_lockfile(query: &SearchQuery, rel_posix: &str) -> bool
     {
         return false;
     }
-    if !is_lockfile_path(Path::new(rel_posix)) {
-        return false;
+    let path = Path::new(rel_posix);
+    if is_lockfile_path(path) {
+        return !glob_explicitly_targets_lockfile(query.glob.as_deref())
+            && !file_type_explicitly_targets_lockfile(query.file_type.as_deref());
     }
-    !glob_explicitly_targets_lockfile(query.glob.as_deref())
-        && !file_type_explicitly_targets_lockfile(query.file_type.as_deref())
+    if is_sourcemap_path(path) {
+        return !glob_explicitly_targets_sourcemap(query.glob.as_deref())
+            && !file_type_explicitly_targets_sourcemap(query.file_type.as_deref());
+    }
+    if is_minified_asset_path(path) {
+        return !glob_explicitly_targets_minified(query.glob.as_deref());
+    }
+    false
 }
 
 pub fn parse_glob_filter(
@@ -636,7 +684,10 @@ pub fn build_bare_dir_glob_hint(
 
 #[cfg(test)]
 mod tests {
-    use super::glob_explicitly_targets_lockfile;
+    use super::{
+        glob_explicitly_targets_lockfile, glob_explicitly_targets_minified,
+        glob_explicitly_targets_sourcemap,
+    };
 
     #[test]
     fn brace_expanded_lockfile_globs_recognized() {
@@ -667,6 +718,42 @@ mod tests {
             assert!(
                 !glob_explicitly_targets_lockfile(Some(pattern)),
                 "unexpected lockfile opt-in for {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn minified_and_sourcemap_glob_opt_ins_reject_generic_wildcards() {
+        for pat in [
+            "*.min.js",
+            "*.min.*",
+            "*.{ts,min.css}",
+            "*min.mjs",
+            "dist/*.min",
+            "*.min.js.map",
+        ] {
+            assert!(
+                glob_explicitly_targets_minified(Some(pat)),
+                "expected minified opt-in for {pat}"
+            );
+        }
+        for pat in ["*.js", "*.css", "**/*", "admin.js", "!*.min.js"] {
+            assert!(
+                !glob_explicitly_targets_minified(Some(pat)),
+                "unexpected minified opt-in for {pat}"
+            );
+        }
+
+        for pat in ["*.map", "*.js.map", "*.min.js.map", "*.{ts,map}"] {
+            assert!(
+                glob_explicitly_targets_sourcemap(Some(pat)),
+                "expected sourcemap opt-in for {pat}"
+            );
+        }
+        for pat in ["*.json", "src/map/**", "**/*", "!*.map"] {
+            assert!(
+                !glob_explicitly_targets_sourcemap(Some(pat)),
+                "unexpected sourcemap opt-in for {pat}"
             );
         }
     }

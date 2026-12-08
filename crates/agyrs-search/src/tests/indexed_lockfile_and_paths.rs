@@ -403,6 +403,170 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
 }
 
 #[tokio::test]
+async fn minified_and_sourcemap_skipped_by_default_across_cold_fused_and_hot_index() {
+    let ws = TempWorkspace::new("minified-map-skip");
+    ws.write_file("src/app.js", "const NOISE_NEEDLE = 'src';\n");
+    ws.write_file("assets/app.min.js", "const NOISE_NEEDLE='minjs';\n");
+    ws.write_file("assets/style.min.css", "/* NOISE_NEEDLE */\n");
+    ws.write_file("assets/bundle.min.mjs", "export const x='NOISE_NEEDLE';\n");
+    ws.write_file("assets/lib.min.cjs", "exports.x='NOISE_NEEDLE';\n");
+    ws.write_file(
+        "assets/app.js.map",
+        "{\"sourcesContent\":[\"NOISE_NEEDLE\"]}\n",
+    );
+    ws.write_file(
+        "assets/app.min.js.map",
+        "{\"sourcesContent\":[\"NOISE_NEEDLE\"]}\n",
+    );
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    for (mode, cfg) in [
+        ("cold", SearchRuntimeConfig::default()),
+        ("hot", hot_config()),
+    ] {
+        // Single-query text search exercises non-fused cold (`discover.rs`) and hot index (`indexed.rs`).
+        let single = run_batch_search(
+            json!({
+                "queries": [{ "type": "text", "pattern": "NOISE_NEEDLE" }]
+            }),
+            &ws.root,
+            cfg,
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(!single.is_error, "{mode} single error: {}", single.text);
+        assert!(
+            single.text.contains("src/app.js"),
+            "{mode} single missing src/app.js:\n{}",
+            single.text
+        );
+        for excluded in [
+            "app.min.js",
+            "style.min.css",
+            "bundle.min.mjs",
+            "lib.min.cjs",
+            "app.js.map",
+            "app.min.js.map",
+        ] {
+            assert!(
+                !single.text.contains(excluded),
+                "{mode} single leaked {excluded}:\n{}",
+                single.text
+            );
+        }
+        assert!(
+            !single.text.contains("[incomplete scan:") && !single.text.contains("skipped"),
+            "{mode} single must not report incomplete scan:\n{}",
+            single.text
+        );
+
+        let batch = run_batch_search(
+            json!({
+                "queries": [
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "output_mode": "files_with_matches" },
+                    { "type": "regex", "pattern": "NOISE_NEEDLE", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "file_type": "js", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "glob": "*.js", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "include_ignored": true, "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "glob": "*.min.js", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "glob": "*.map", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "glob": "*.{ts,map}", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "file_type": "map", "output_mode": "files_with_matches" },
+                    { "type": "text", "pattern": "NOISE_NEEDLE", "path": "assets/app.min.js" },
+                    { "type": "glob", "pattern": "**/*" }
+                ]
+            }),
+            &ws.root,
+            cfg,
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(!batch.is_error, "{mode} batch error: {}", batch.text);
+        let secs = split_sections(&batch.text, 11);
+
+        // 0-3: default text/regex, `file_type: "js"`, and generic `glob: "*.js"` all skip minified/maps.
+        for (label, s) in [
+            ("text", secs[0]),
+            ("regex", secs[1]),
+            ("file_type js", secs[2]),
+            ("glob *.js", secs[3]),
+        ] {
+            assert!(s.contains("src/app.js"), "{mode} {label}:\n{s}");
+            for excluded in [
+                "app.min.js",
+                "style.min.css",
+                "bundle.min.mjs",
+                "lib.min.cjs",
+                "app.js.map",
+                "app.min.js.map",
+            ] {
+                assert!(
+                    !s.contains(excluded),
+                    "{mode} {label} leaked {excluded}:\n{s}"
+                );
+            }
+        }
+
+        // 4: `include_ignored: true` includes everything.
+        for expected in [
+            "src/app.js",
+            "assets/app.min.js",
+            "assets/style.min.css",
+            "assets/bundle.min.mjs",
+            "assets/lib.min.cjs",
+            "assets/app.js.map",
+            "assets/app.min.js.map",
+        ] {
+            assert!(
+                secs[4].contains(expected),
+                "{mode} include_ignored missed {expected}:\n{}",
+                secs[4]
+            );
+        }
+
+        // 5: `glob: "*.min.js"` matches `app.min.js` (and excludes maps).
+        assert!(
+            secs[5].contains("assets/app.min.js") && !secs[5].contains("app.min.js.map"),
+            "{mode} glob *.min.js:\n{}",
+            secs[5]
+        );
+
+        // 6-8: `glob: "*.map"`, `glob: "*.{ts,map}"`, and `file_type: "map"` opt into sourcemaps.
+        for (label, s) in [
+            ("glob *.map", secs[6]),
+            ("glob *.{ts,map}", secs[7]),
+            ("file_type map", secs[8]),
+        ] {
+            assert!(
+                s.contains("assets/app.js.map") && s.contains("assets/app.min.js.map"),
+                "{mode} {label} missed maps:\n{s}"
+            );
+        }
+
+        // 9: Direct single-file `path` always searches `app.min.js`.
+        assert!(
+            secs[9].contains("assets/app.min.js") && secs[9].contains("NOISE_NEEDLE"),
+            "{mode} single-file path:\n{}",
+            secs[9]
+        );
+
+        // 10: `type: "glob"` never skips minified or map files.
+        for expected in [
+            "assets/app.min.js",
+            "assets/app.js.map",
+            "assets/app.min.js.map",
+        ] {
+            assert!(
+                secs[10].contains(expected),
+                "{mode} type=glob missed {expected}:\n{}",
+                secs[10]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn glob_defaults_to_case_insensitive_and_respects_explicit_case_sensitive_true() {
     let ws = TempWorkspace::new("glob-default-case");
     ws.write_file("README.md", "README_ONLY\n");
