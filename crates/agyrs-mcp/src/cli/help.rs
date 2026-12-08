@@ -205,7 +205,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -i, --ignore-case        Case-insensitive matching (default for glob)\n\
                -s, --case-sensitive     Case-sensitive matching (default for text/regex)\n\
                -U, --multiline          Enable multiline matching\n\
-               -C, --context <N>        Context lines around matches (0..=10)\n\
+               -C, --context <N>        Context lines around matches (0..=20)\n\
                --max-results <N>        Max matches/files per query (1..=200, default: 40)\n\
                --max-line-chars <N>     Max chars per displayed line (80..=2000)\n\
                --include-ignored        Search ignored directories (dist/build/target/.gitignore)\n\

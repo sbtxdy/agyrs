@@ -398,3 +398,48 @@ async fn typed_batch_search_request_validates_limits_and_errors() {
     );
     assert!(partial.text.contains("[partial: 1/3 queries failed]"));
 }
+
+#[tokio::test]
+async fn context_lines_accepts_up_to_20_and_clamps_above() {
+    let ws = TempWorkspace::new("context-lines-20");
+    let mut body = String::new();
+    for line_no in 1..=60 {
+        if line_no == 30 {
+            body.push_str("L30_NEEDLE\n");
+        } else {
+            body.push_str(&format!("L{line_no:02}_PAD\n"));
+        }
+    }
+    ws.write_file("src/sample.txt", &body);
+
+    let mut q15 = SearchQuery::new(SearchQueryType::Text, "L30_NEEDLE");
+    q15.context_lines = 15;
+    let mut q99 = SearchQuery::new(SearchQueryType::Text, "L30_NEEDLE");
+    q99.context_lines = 99;
+
+    let out = run_batch_search_request(
+        BatchSearchRequest {
+            queries: vec![q15, q99],
+            max_chars: Some(8_000),
+        },
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+
+    let mut parts = out.text.split("## Query 2 ");
+    let r15 = parts.next().expect("q1");
+    let r99 = parts.next().expect("q2");
+
+    assert!(r15.contains("L15_PAD"), "r15:\n{r15}");
+    assert!(r15.contains("L45_PAD"), "r15:\n{r15}");
+    assert!(!r15.contains("L14_PAD"), "r15:\n{r15}");
+    assert!(!r15.contains("L46_PAD"), "r15:\n{r15}");
+
+    assert!(r99.contains("L10_PAD"), "r99:\n{r99}");
+    assert!(r99.contains("L50_PAD"), "r99:\n{r99}");
+    assert!(!r99.contains("L09_PAD"), "r99:\n{r99}");
+    assert!(!r99.contains("L51_PAD"), "r99:\n{r99}");
+}

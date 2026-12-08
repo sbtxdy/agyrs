@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_QUERIES_PER_CALL: usize = 20;
-pub const MAX_CONTEXT_LINES: usize = 10;
+pub const MAX_CONTEXT_LINES: usize = 20;
 pub const MIN_MAX_RESULTS: usize = 1;
 pub const MAX_MAX_RESULTS: usize = 200;
 pub const DEFAULT_MAX_RESULTS: usize = 40;

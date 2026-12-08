@@ -251,9 +251,9 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     let query_props = json!({
-        "type": s_enum(&["text", "regex", "glob", "git"], "Literal text, regex, filename glob, or read-only git."),
+        "type": s_enum(&["text", "regex", "glob", "git"], "Query kind: text, regex, glob, or read-only git (use output_mode for summary/count)."),
         "pattern": s_str("Text/regex, glob pattern, or read-only git args (e.g. 'log -n 5')."),
-        "path": s_str("Subdir or file scope (relative or abs)."),
+        "path": s_str("Subdir or file scope (relative or abs; use path, not cwd)."),
         "glob": s_str("File filter glob (supports '!dir/' exclusions)."),
         "kind": s_enum(&["file", "directory", "all"], "Entry kind for glob queries (default file)."),
         "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Max dir depth (1-32)."),
@@ -262,7 +262,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "file_type": s_str("Language/extension filter (e.g. rs, ts, py)."),
         "sort_by": s_enum(&["path", "mtime"], "Ordering (default path; mtime newest first)."),
         "case_sensitive": s_bool("Case sensitivity (text/regex default true; glob default false)."),
-        "context_lines": s_int(0, Some(MAX_CONTEXT_LINES), "Context lines (0-10, default 0)."),
+        "context_lines": s_int(0, Some(MAX_CONTEXT_LINES), "Context lines (0-20, default 0)."),
         "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (1-200, default 40)."),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per line (80-2000, default 240)."),
         "include_ignored": s_bool("Include gitignored and hidden files."),
