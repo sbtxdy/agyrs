@@ -3,8 +3,8 @@
 //! completion or handoff settlement.
 
 use crate::exec::{
-    ExitSnapshot, ForegroundOutcome, Heartbeat, KillReason, ProcessHandle, launch,
-    run_with_foreground_budget,
+    ExitSnapshot, ForegroundOutcome, KillReason, ProcessHandle, launch,
+    run_with_foreground_budget_abortable,
 };
 use crate::jobs::JobMode;
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
@@ -16,7 +16,7 @@ use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoPermit;
 use crate::session::service::{
     BatchItemExecResult, CallCtx, ExecutionService, base_exec_audit, build_job_registration,
-    ensure_server_job_attached,
+    ensure_server_job_attached, fail_fast_not_started_result,
 };
 use crate::session::validate::ExecuteRequest;
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, FOREGROUND_MS, KILL_GRACE_MS};
@@ -169,6 +169,7 @@ pub(super) struct ForegroundRunOpts {
     pub(super) reachable_exits: ReachableExits,
     pub(super) extra_env: Vec<(String, String)>,
     pub(super) capture_dag_stdout: bool,
+    pub(super) abort: Option<CancellationToken>,
 }
 
 struct ActiveForeground {
@@ -207,17 +208,28 @@ impl ExecutionService {
         call: CallCtx<'_>,
         mut fg_opts: ForegroundRunOpts,
     ) -> BatchItemExecResult {
-        let slot = match self
-            .acquire_foreground_slot(
+        let abort = fg_opts.abort.clone();
+        if abort.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return fail_fast_not_started_result();
+        }
+        let slot_outcome = tokio::select! {
+            biased;
+            () = async {
+                match abort.as_ref() {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if abort.is_some() => return fail_fast_not_started_result(),
+            res = self.acquire_foreground_slot(
                 req,
                 admitted,
                 &call.cancel,
                 call.heartbeat,
                 fg_opts.one_shot,
                 fg_opts.reachable_exits,
-            )
-            .await
-        {
+            ) => res,
+        };
+        let slot = match slot_outcome {
             Ok(slot) => slot,
             Err(rejection) => {
                 return BatchItemExecResult {
@@ -228,6 +240,11 @@ impl ExecutionService {
                 };
             }
         };
+
+        if abort.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            drop(slot.permit);
+            return fail_fast_not_started_result();
+        }
 
         let extra_env = std::mem::take(&mut fg_opts.extra_env);
         let active = match self
@@ -246,14 +263,7 @@ impl ExecutionService {
         };
 
         let outcome = self
-            .wait_foreground_outcome(
-                req,
-                admitted,
-                &active,
-                call.cancel,
-                call.heartbeat,
-                fg_opts.one_shot,
-            )
+            .wait_foreground_outcome(req, admitted, &active, call, &fg_opts)
             .await;
 
         match outcome {
@@ -329,11 +339,10 @@ impl ExecutionService {
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
         active: &ActiveForeground,
-        cancel: CancellationToken,
-        heartbeat: Option<&dyn Heartbeat>,
-        one_shot: bool,
+        call: CallCtx<'_>,
+        fg_opts: &ForegroundRunOpts,
     ) -> ForegroundOutcome {
-        let (budget, hb) = if one_shot {
+        let (budget, hb) = if fg_opts.one_shot {
             (None, None)
         } else {
             let mcp_remaining =
@@ -354,15 +363,16 @@ impl ExecutionService {
             if let Some(batch_dl) = admitted.batch_deadline {
                 wait_budget = wait_budget.min(batch_dl.saturating_duration_since(Instant::now()));
             }
-            (Some(wait_budget), heartbeat)
+            (Some(wait_budget), call.heartbeat)
         };
-        run_with_foreground_budget(
+        run_with_foreground_budget_abortable(
             &active.handle,
             budget,
             admitted.explicit_timeout,
-            cancel,
+            call.cancel,
             self.shutdown.clone(),
             hb,
+            fg_opts.abort.clone(),
         )
         .await
     }

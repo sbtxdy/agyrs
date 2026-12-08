@@ -540,3 +540,69 @@ async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn run_with_foreground_budget_abortable_kills_process_tree_without_handoff() {
+    let cancel_probe = CancellationToken::new();
+    let Ok(det) = detect_bash(false, Duration::from_secs(5), cancel_probe).await else {
+        let _ = crate::shared::require_env_test(
+            "run_with_foreground_budget_abortable_kills_process_tree_without_handoff: Git Bash unavailable",
+        );
+        return;
+    };
+    let env = build_child_env(Some(&det), None, true).vars;
+    let handle = launch(LaunchRequest {
+        runtime: Runtime::Bash,
+        executable: det.path,
+        command: "sleep 30".to_string(),
+        cwd: std::env::temp_dir(),
+        wsl_context: None,
+        extra_env: Vec::new(),
+        env,
+        stdin: None,
+        login: false,
+        options: ExecOptions::default(),
+        reachable_exits: ReachableExits::all_mcp(),
+        session_id: None,
+        session_close: None,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+    })
+    .await
+    .expect("bash launch for abortable test");
+
+    let abort = CancellationToken::new();
+    let trigger_abort = abort.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        trigger_abort.cancel();
+    });
+
+    let started = std::time::Instant::now();
+    let outcome = run_with_foreground_budget_abortable(
+        &handle,
+        Some(Duration::from_secs(30)),
+        false,
+        CancellationToken::new(),
+        CancellationToken::new(),
+        None,
+        Some(abort),
+    )
+    .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "abort should stop quickly, elapsed={:?}",
+        started.elapsed()
+    );
+    match outcome {
+        ForegroundOutcome::Completed(snap) => {
+            assert_eq!(snap.killed_by, Some(KillReason::Kill));
+            assert_eq!(snap.exit_code, -1);
+            assert!(!snap.timed_out);
+        }
+        other => panic!("expected Completed on abort, got {other:?}"),
+    }
+    assert!(handle.is_exited());
+}

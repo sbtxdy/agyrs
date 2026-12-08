@@ -269,10 +269,12 @@ pub fn format_heartbeat_detail(handle: &ProcessHandle) -> String {
     )
 }
 
-/// Wait on `handle` up to `budget`, enforcing foreground handoff and shutdown rules:
+/// Wait on `handle` up to `budget`, enforcing foreground handoff, fail-fast abort, and shutdown rules:
 ///
 /// - When `budget` is `None` (one-shot CLI mode): never hands off; waits for natural/timeout exit,
 ///   stopping the process tree on `cancel` (`KillReason::Kill`) or `shutdown` (`KillReason::Shutdown`).
+/// - On `abort` (e.g. `exec_batch` `fail_fast`): immediately stops the process tree (`KillReason::Kill`)
+///   regardless of `budget`, returning `Completed` rather than handing off.
 /// - On natural completion (or timeout kill settling within the wait): returns [`ForegroundOutcome::Completed`].
 /// - On `shutdown`: stops the process tree immediately; returns `Completed` when stopped or
 ///   `HandedOff { timed_out: false, kill_failed: true }` if tree teardown failed while still running.
@@ -288,6 +290,29 @@ pub async fn run_with_foreground_budget(
     shutdown: CancellationToken,
     heartbeat: Option<&dyn Heartbeat>,
 ) -> ForegroundOutcome {
+    run_with_foreground_budget_abortable(
+        handle,
+        budget,
+        explicit_timeout,
+        cancel,
+        shutdown,
+        heartbeat,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`run_with_foreground_budget`] accepting an optional `abort` token that kills the
+/// process tree immediately (`KillReason::Kill`) instead of handing off to background jobs.
+pub async fn run_with_foreground_budget_abortable(
+    handle: &Arc<ProcessHandle>,
+    budget: Option<Duration>,
+    explicit_timeout: bool,
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+    heartbeat: Option<&dyn Heartbeat>,
+    abort: Option<CancellationToken>,
+) -> ForegroundOutcome {
     if let Some(hb) = heartbeat {
         let detail = format_heartbeat_detail(handle);
         hb.finish("running", Some(&detail));
@@ -300,6 +325,10 @@ pub async fn run_with_foreground_budget(
 
     if shutdown.is_cancelled() {
         return handle_stop(handle, KillReason::Shutdown).await;
+    }
+
+    if abort.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return handle_stop(handle, KillReason::Kill).await;
     }
 
     let mut kill_fail_rx = handle.subscribe_kill_failure();
@@ -322,6 +351,7 @@ pub async fn run_with_foreground_budget(
         Shutdown,
         Completed(Option<ExitSnapshot>),
         KillFailed,
+        Aborted,
         Cancelled,
         BudgetExpired,
     }
@@ -340,6 +370,12 @@ pub async fn run_with_foreground_budget(
                     break WakeReason::KillFailed;
                 }
             }
+            () = async {
+                match abort.as_ref() {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if abort.is_some() => break WakeReason::Aborted,
             () = cancel.cancelled() => break WakeReason::Cancelled,
             () = &mut budget_sleep => break WakeReason::BudgetExpired,
             _ = heartbeat_interval.tick(), if heartbeat.is_some() => {
@@ -356,6 +392,7 @@ pub async fn run_with_foreground_budget(
         WakeReason::Completed(None) => ForegroundOutcome::Completed(handle.wait_settled().await),
         WakeReason::Shutdown => handle_stop(handle, KillReason::Shutdown).await,
         WakeReason::KillFailed => settle_or_kill_failed(handle).await,
+        WakeReason::Aborted => handle_stop(handle, KillReason::Kill).await,
         WakeReason::Cancelled if budget.is_none() => handle_stop(handle, KillReason::Kill).await,
         WakeReason::BudgetExpired | WakeReason::Cancelled => {
             let budget = budget.expect("foreground handoff requires a budget");

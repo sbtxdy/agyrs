@@ -2336,3 +2336,112 @@ async fn real_git_bash_and_pwsh_exec_batch_dag_diamond_file_spill_and_failure_ga
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_git_bash_exec_batch_fail_fast_aborts_in_flight_and_keeps_outer_cancel_handoff() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-fail-fast-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // Case A: concurrent fail_fast=true actively kills in-flight sibling, skips queued item,
+    // and sorts root-cause failure ahead of BATCH_FAIL_FAST entries.
+    let started = std::time::Instant::now();
+    let ff = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        command: "sleep 30".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        command: "sleep 0.6; echo root-cause >&2; exit 7".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        command: "echo should-not-run".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                concurrency: Some(2),
+                fail_fast: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "fail_fast should abort in-flight sleep 30 promptly: elapsed={:?}, ff={ff}",
+        started.elapsed()
+    );
+    assert_eq!(ff["ok"], false, "{ff}");
+    assert_eq!(ff["handed_off"], 0, "{ff}");
+    assert_eq!(svc.jobs().running_background(), 0);
+    assert_eq!(ff["failure_summary"][0]["index"], 1, "{ff}");
+    assert_eq!(ff["failure_summary"][0]["exit_code"], 7, "{ff}");
+    assert_eq!(ff["results"][0]["error_code"], "BATCH_FAIL_FAST", "{ff}");
+    assert_eq!(ff["results"][0]["killed_by"], "kill", "{ff}");
+    assert_eq!(ff["results"][2]["status"], "not_started", "{ff}");
+    assert_eq!(ff["results"][2]["error_code"], "BATCH_FAIL_FAST", "{ff}");
+
+    // Case B: outer cancel with fail_fast=true still hands off in-flight jobs to background.
+    let outer_cancel = CancellationToken::new();
+    let cancel_trigger = outer_cancel.clone();
+    let svc_ref = &svc;
+    let cancel_fut = async move {
+        for _ in 0..100 {
+            if svc_ref.in_flight_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_trigger.cancel();
+    };
+    let batch_fut = svc.execute_batch(
+        BatchRequest {
+            commands: vec![
+                BatchCommandItem {
+                    command: "sleep 2".to_string(),
+                    ..BatchCommandItem::default()
+                },
+                BatchCommandItem {
+                    command: "sleep 2".to_string(),
+                    ..BatchCommandItem::default()
+                },
+            ],
+            concurrency: Some(2),
+            fail_fast: Some(true),
+            foreground_wait_ms: Some(15_000),
+            ..BatchRequest::default()
+        },
+        outer_cancel,
+        None,
+        None,
+    );
+
+    let (cancelled_batch, ()) = tokio::join!(batch_fut, cancel_fut);
+    let cancelled_batch = cancelled_batch.unwrap();
+    assert!(
+        cancelled_batch["handed_off"].as_u64().unwrap_or(0) >= 1,
+        "outer cancel must still hand off rather than kill via fail_fast: {cancelled_batch}"
+    );
+    let results = cancelled_batch["results"].as_array().unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.get("error_code").and_then(|v| v.as_str()) != Some("BATCH_FAIL_FAST")),
+        "outer cancel must not tag items with BATCH_FAIL_FAST: {cancelled_batch}"
+    );
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

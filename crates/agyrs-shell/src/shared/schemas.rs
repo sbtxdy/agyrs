@@ -413,7 +413,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     "Max concurrent commands.",
                 )
                 .bool("omit_passing_output", "Omit passing output (keeps log_id).")
-                .bool("fail_fast", "Skip remaining items after a failure.")
+                .bool("fail_fast", "Abort in-flight & skip remaining items after a failure.")
                 .int(
                     "foreground_wait_ms",
                     QUEUE_FLOOR_MS + 1,

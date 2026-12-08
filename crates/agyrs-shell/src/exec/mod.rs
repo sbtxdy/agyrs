@@ -38,7 +38,7 @@ pub use process_handle::{ExitSnapshot, KillReason, ProcessHandle, StopResult};
 pub(crate) use runner::launch_with_interpreter;
 pub use runner::{
     ForegroundOutcome, Heartbeat, LaunchError, LaunchRequest, format_heartbeat_detail, launch,
-    run_with_foreground_budget,
+    run_with_foreground_budget, run_with_foreground_budget_abortable,
 };
 pub use runtimes::Runtime;
 pub use wsl_process::{

@@ -259,7 +259,7 @@ struct BatchItemIdentity<'a> {
     name: Option<&'a str>,
 }
 
-fn tag_result(ident: BatchItemIdentity<'_>, result: Value) -> Value {
+fn init_tagged_map(ident: BatchItemIdentity<'_>) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("index".to_string(), json!(ident.index));
     if let Some(id) = ident.id {
@@ -268,6 +268,11 @@ fn tag_result(ident: BatchItemIdentity<'_>, result: Value) -> Value {
     if let Some(n) = ident.name {
         out.insert("name".to_string(), json!(n));
     }
+    out
+}
+
+fn tag_result(ident: BatchItemIdentity<'_>, result: Value) -> Value {
+    let mut out = init_tagged_map(ident);
     if let Value::Object(map) = result {
         for (k, v) in map {
             if k != "index" && k != "id" && k != "name" {
@@ -279,26 +284,14 @@ fn tag_result(ident: BatchItemIdentity<'_>, result: Value) -> Value {
 }
 
 fn strip_passing_body(ident: BatchItemIdentity<'_>, result: &Value) -> Value {
-    let mut out = Map::new();
-    out.insert("index".to_string(), json!(ident.index));
-    if let Some(id) = ident.id {
-        out.insert("id".to_string(), json!(id));
-    }
-    if let Some(n) = ident.name {
-        out.insert("name".to_string(), json!(n));
-    }
+    let mut out = init_tagged_map(ident);
     out.insert("exit_code".to_string(), json!(0));
-    for key in ["audit_id", "log_id"] {
-        if let Some(val) = result.get(key).filter(|v| !v.is_null()) {
-            out.insert(key.to_string(), val.clone());
-        }
-    }
     let was_truncated = result.get("truncated").and_then(Value::as_bool) == Some(true)
         || result.get("spill_truncated").and_then(Value::as_bool) == Some(true);
     if was_truncated && let Some(rh) = result.get("read_hint").filter(|v| !v.is_null()) {
         out.insert("read_hint".to_string(), rh.clone());
     }
-    for key in ["warnings", "spill_error"] {
+    for key in ["audit_id", "log_id", "warnings", "spill_error"] {
         if let Some(val) = result.get(key).filter(|v| !v.is_null()) {
             out.insert(key.to_string(), val.clone());
         }
@@ -307,6 +300,13 @@ fn strip_passing_body(ident: BatchItemIdentity<'_>, result: &Value) -> Value {
         out.insert("spill_truncated".to_string(), json!(true));
     }
     Value::Object(out)
+}
+
+fn store_slot(shared: &BatchWorkerShared, idx: usize, value: Value, clean_success: bool) {
+    shared.results.lock()[idx] = Some(BatchSlot {
+        value,
+        clean_success,
+    });
 }
 
 struct BatchSlot {
@@ -321,6 +321,7 @@ struct BatchWorkerShared {
     deferred: Arc<Mutex<HashMap<usize, DeferredScreenLog>>>,
     cursor: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
+    fail_fast_abort: CancellationToken,
     cancel: CancellationToken,
     shutdown: CancellationToken,
     batch_deadline: Instant,
@@ -388,10 +389,7 @@ async fn dispatch_or_skip_item(
             hint,
         }
         .into_value();
-        shared.results.lock()[idx] = Some(BatchSlot {
-            value: v,
-            clean_success: false,
-        });
+        store_slot(shared, idx, v, false);
         return (DagOutcome::NotStarted, None);
     }
 
@@ -404,10 +402,7 @@ async fn dispatch_or_skip_item(
                     ExecOutcome::failure(ErrorCode::ExecFailed, err_msg).into_value(),
                 );
                 shared.failed.store(true, Ordering::Release);
-                shared.results.lock()[idx] = Some(BatchSlot {
-                    value: err_val,
-                    clean_success: false,
-                });
+                store_slot(shared, idx, err_val, false);
                 return (DagOutcome::Failed, None);
             }
         },
@@ -425,37 +420,54 @@ async fn dispatch_or_skip_item(
                 allow_roots: shared.allow_roots,
                 extra_env,
                 capture_dag_stdout: item.has_dependents,
+                abort: shared.fail_fast.then(|| shared.fail_fast_abort.clone()),
             },
             shared.cancel.clone(),
         )
         .await;
 
-    let tagged = if shared.omit_passing_output && res.clean_success {
+    let is_not_started = res.payload.get("status").and_then(Value::as_str) == Some("not_started");
+    let mut tagged = if shared.omit_passing_output && res.clean_success {
         strip_passing_body(ident, &res.payload)
     } else {
         tag_result(ident, res.payload)
     };
-
-    let dag_outcome = if tagged.get("job_id").is_some_and(|v| !v.is_null()) {
+    let dag_outcome = if is_not_started {
+        DagOutcome::NotStarted
+    } else if tagged.get("job_id").is_some_and(|v| !v.is_null()) {
         DagOutcome::HandedOff
     } else if res.clean_success {
         DagOutcome::Succeeded
-    } else if tagged.get("status").and_then(Value::as_str) == Some("not_started") {
-        DagOutcome::NotStarted
     } else {
         DagOutcome::Failed
     };
 
-    if is_batch_failure(&tagged, res.clean_success) {
-        shared.failed.store(true, Ordering::Release);
+    if !is_not_started {
+        let aborted_by_fail_fast = shared.fail_fast
+            && shared.fail_fast_abort.is_cancelled()
+            && !shared.cancel.is_cancelled()
+            && !shared.shutdown.is_cancelled()
+            && tagged.get("killed_by").and_then(Value::as_str) == Some("kill")
+            && !res.clean_success;
+        if aborted_by_fail_fast {
+            if let Some(obj) = tagged.as_object_mut() {
+                obj.insert("error_code".to_string(), json!(ErrorCode::BatchFailFast));
+                obj.insert(
+                    "hint".to_string(),
+                    json!("Aborted in flight because an earlier item failed (fail_fast)."),
+                );
+            }
+        } else if is_batch_failure(&tagged, res.clean_success) {
+            shared.failed.store(true, Ordering::Release);
+            if shared.fail_fast {
+                shared.fail_fast_abort.cancel();
+            }
+        }
+        if let Some(retainer) = res.deferred_log {
+            shared.deferred.lock().insert(idx, retainer);
+        }
     }
-    if let Some(retainer) = res.deferred_log {
-        shared.deferred.lock().insert(idx, retainer);
-    }
-    shared.results.lock()[idx] = Some(BatchSlot {
-        value: tagged,
-        clean_success: res.clean_success,
-    });
+    store_slot(shared, idx, tagged, res.clean_success);
     (dag_outcome, res.dag_stdout)
 }
 
@@ -566,6 +578,7 @@ pub(crate) async fn run_batch_with_ctx(
         deferred: Arc::clone(&deferred_logs),
         cursor: Arc::new(AtomicUsize::new(0)),
         failed: Arc::new(AtomicBool::new(false)),
+        fail_fast_abort: CancellationToken::new(),
         cancel,
         shutdown: service.shutdown_token(),
         batch_deadline,
@@ -608,14 +621,8 @@ pub(crate) async fn run_batch_with_ctx(
     let mut failure_summary: Vec<BatchFailureRow> = Vec::new();
     let mut results = Vec::with_capacity(slots.len());
 
-    for (
-        idx,
-        BatchSlot {
-            value: res,
-            clean_success,
-        },
-    ) in slots.into_iter().enumerate()
-    {
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let (res, clean_success) = (slot.value, slot.clean_success);
         let row_idx = res
             .get("index")
             .and_then(Value::as_u64)
@@ -638,6 +645,8 @@ pub(crate) async fn run_batch_with_ctx(
         }
         results.push(res);
     }
+    failure_summary
+        .sort_by_key(|row| row.error_code.as_deref() == Some(ErrorCode::BatchFailFast.as_str()));
 
     let total = results.len();
     let failed_count = failure_summary.len();

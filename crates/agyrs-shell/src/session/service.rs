@@ -140,6 +140,20 @@ pub(crate) struct BatchItemExecOpts {
     pub(crate) allow_roots: bool,
     pub(crate) extra_env: Vec<(String, String)>,
     pub(crate) capture_dag_stdout: bool,
+    pub(crate) abort: Option<CancellationToken>,
+}
+
+pub(super) fn fail_fast_not_started_result() -> BatchItemExecResult {
+    BatchItemExecResult {
+        payload: json!({
+            "status": "not_started",
+            "error_code": ErrorCode::BatchFailFast,
+            "hint": "An earlier item failed before this item started.",
+        }),
+        clean_success: false,
+        deferred_log: None,
+        dag_stdout: None,
+    }
 }
 
 /// Internal result bundle returned by foreground/batch-item execution paths.
@@ -458,6 +472,7 @@ impl ExecutionService {
                 reachable_exits: self.effective_exits(false),
                 extra_env: opts.extra_env,
                 capture_dag_stdout: opts.capture_dag_stdout,
+                abort: opts.abort,
                 ..ForegroundRunOpts::default()
             },
         )
@@ -472,6 +487,13 @@ impl ExecutionService {
         fg_opts: ForegroundRunOpts,
     ) -> BatchItemExecResult {
         let run_in_background = req.effective_background();
+        if fg_opts
+            .abort
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return fail_fast_not_started_result();
+        }
         let admit_req = AdmissionRequest {
             command: req.command.clone(),
             runtime: req.shell,
@@ -485,15 +507,24 @@ impl ExecutionService {
             no_roots: !call.allow_roots,
         };
 
-        let admitted = match Box::pin(admit_execution(
-            &admit_req,
-            self.workspace.as_ref(),
-            &self.audit_target,
-            call.cancel.clone(),
-            self.shutdown.clone(),
-        ))
-        .await
-        {
+        let abort_tok = fg_opts.abort.clone();
+        let admit_outcome = tokio::select! {
+            biased;
+            () = async {
+                match abort_tok.as_ref() {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if abort_tok.is_some() => return fail_fast_not_started_result(),
+            res = Box::pin(admit_execution(
+                &admit_req,
+                self.workspace.as_ref(),
+                &self.audit_target,
+                call.cancel.clone(),
+                self.shutdown.clone(),
+            )) => res,
+        };
+        let admitted = match admit_outcome {
             AdmissionOutcome::Admitted(a) => a,
             AdmissionOutcome::Rejected(val) => {
                 return BatchItemExecResult {
