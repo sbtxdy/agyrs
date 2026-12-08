@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { buildIsolatedEnv } from "./sandbox-env.mjs";
 
 function findWindowsShell() {
   for (const exe of ["pwsh", "powershell"]) {
@@ -159,9 +160,10 @@ function spawnExclusiveFileLockWindows(filePath) {
   });
 }
 
-function spawnLockedMcpProcess(exePath, args = []) {
+function spawnLockedMcpProcess(exePath, args = [], env = undefined) {
   return new Promise((resolve, reject) => {
     const child = spawn(exePath, args, {
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -253,6 +255,8 @@ export async function s11PluginPackagingAndSync({
 }) {
   const t0 = performance.now();
   const baseTmp = fs.realpathSync.native(makeTmpDir("s11-plugin"));
+  const stateDir = path.join(baseTmp, "state");
+  const isolatedEnv = buildIsolatedEnv(stateDir);
   // Intentionally include spaces in the target path to verify quoting & JSON escaping.
   const pluginDir = path.join(baseTmp, "agyrs plugin dir");
   const binName = "agyrs.exe";
@@ -383,7 +387,7 @@ export async function s11PluginPackagingAndSync({
     fs.writeFileSync(path.join(staleSkillDir, "SKILL.md"), "# stale\n", "utf8");
     fs.writeFileSync(staleRulePath, "# stale\n", "utf8");
 
-    lockHolder = await spawnLockedMcpProcess(targetBin, ["mcp"]);
+    lockHolder = await spawnLockedMcpProcess(targetBin, ["mcp"], isolatedEnv);
     const lockedHotSwapTested = true;
 
     const upgradeOut = runSyncScript({ repoRoot, pluginDir, binPath, skipShell: true });
@@ -605,6 +609,7 @@ export async function s11PluginPackagingAndSync({
         `Rollback must move .old.* backup back to targetBin with no backup left behind, saw: ${binEntriesAfterRollback.join(", ")}`,
       );
       const verOut = execFileSync(targetBin, ["--version"], {
+        env: isolatedEnv,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -658,7 +663,7 @@ export async function s11PluginPackagingAndSync({
         const server = unifiedMcp.mcpServers.agyrs;
         assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
         assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
-        const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { encoding: "utf8" }));
+        const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { env: isolatedEnv, encoding: "utf8" }));
         assert.equal(defaultSchema.tools.length, 12);
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);

@@ -42,10 +42,32 @@ impl UnifiedSession {
         workspace: Option<PathBuf>,
         worker_mode: bool,
     ) -> Self {
+        let tool_filter = registry.shell_filter();
+        #[cfg(test)]
+        let execution_config = {
+            let reachable_exits =
+                agyrs_shell::shared::tools::ReachableExits::from_tool_filter(&tool_filter);
+            let jobs = Arc::new(agyrs_shell::jobs::JobRegistry::with_limits(
+                agyrs_shell::jobs::RegistryLimits {
+                    audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
+                    reachable_exits,
+                    ..agyrs_shell::jobs::RegistryLimits::default()
+                },
+            ));
+            Some(agyrs_shell::session::ExecutionServiceConfig {
+                jobs,
+                audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
+                reachable_exits: Some(reachable_exits),
+                ..agyrs_shell::session::ExecutionServiceConfig::default()
+            })
+        };
+        #[cfg(not(test))]
+        let execution_config = None;
         let shell = McpSession::with_config(
             peer,
             McpSessionConfig {
-                tool_filter: registry.shell_filter(),
+                execution_config,
+                tool_filter,
                 default_workspace: workspace.clone(),
                 output_compactor: Some(windows_output_compactor()),
                 ..McpSessionConfig::default()

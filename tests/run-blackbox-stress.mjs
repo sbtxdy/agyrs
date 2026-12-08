@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { s10Audit20261201 } from "./s10-audit-2026-12-01.mjs";
 import { unifiedExecutionPermissions } from "./unified-permissions.mjs";
 import { s11PluginPackagingAndSync } from "./s11-plugin-sync.mjs";
+import { buildIsolatedEnv } from "./sandbox-env.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUST_ROOT = path.resolve(__dirname, "..");
@@ -55,6 +56,8 @@ function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `agyrs-bb-${prefix}-`));
 }
 
+const BB_STATE_DIR = makeTmpDir("state");
+
 function writeFile(root, rel, content) {
   const abs = path.join(root, rel);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -67,7 +70,7 @@ function runBin(args, { cwd = RUST_ROOT, input = undefined, timeout = 60_000, en
     const stdout = execFileSync(RUST_BIN, args, {
       cwd,
       input,
-      env: env ? { ...process.env, ...env } : process.env,
+      env: buildIsolatedEnv(BB_STATE_DIR, env || {}),
       encoding: "utf8",
       maxBuffer: 16 * 1024 * 1024,
       timeout,
@@ -86,7 +89,7 @@ function runBin(args, { cwd = RUST_ROOT, input = undefined, timeout = 60_000, en
 class McpClient {
   constructor(bin, args = [], env = {}) {
     this.child = spawn(bin, args, {
-      env: { ...process.env, ...env },
+      env: buildIsolatedEnv(BB_STATE_DIR, env),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -813,7 +816,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     // 3) Phase C: Opt-in `--ipc` host bridge, write-through invalidation, fallback, and cleanup.
     const host = spawn(RUST_BIN, ["mcp", "--ipc"], {
       cwd: wsDir,
-      env: { ...process.env, AGYRS_IPC_DIR: ipcDir },
+      env: buildIsolatedEnv(BB_STATE_DIR, { AGYRS_IPC_DIR: ipcDir }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -929,71 +932,75 @@ async function s12SchemaResourcesAndIpcBridge(client) {
 }
 
 async function main() {
-  const totalStart = performance.now();
-  const s1 = await s1McpFramingAndConcurrency();
-
-  const client = new McpClient(RUST_BIN);
-  let s2, s3, s4, s5, s6, s9, s10, s12;
   try {
-    await client.init();
-    s2 = await s2BatchSearchAndAstNoise(client);
-    s3 = await s3QuickOutlineMultiLangAndHugeFile(client);
-    s4 = await s4ApplyEditsAtomicUtf16SyntaxAndRollback(client);
-    s5 = await s5DiffImpactAstAndCallers(client);
-    s6 = await s6DepGraphCyclesAndNonCodeExclusion(client);
-    s9 = await s9RegressionsAndNewFeatures(client);
-    s10 = await s10Audit20261201(client, { makeTmpDir, writeFile, runBin });
-    s12 = await s12SchemaResourcesAndIpcBridge(client);
+    const totalStart = performance.now();
+    const s1 = await s1McpFramingAndConcurrency();
+
+    const client = new McpClient(RUST_BIN);
+    let s2, s3, s4, s5, s6, s9, s10, s12;
+    try {
+      await client.init();
+      s2 = await s2BatchSearchAndAstNoise(client);
+      s3 = await s3QuickOutlineMultiLangAndHugeFile(client);
+      s4 = await s4ApplyEditsAtomicUtf16SyntaxAndRollback(client);
+      s5 = await s5DiffImpactAstAndCallers(client);
+      s6 = await s6DepGraphCyclesAndNonCodeExclusion(client);
+      s9 = await s9RegressionsAndNewFeatures(client);
+      s10 = await s10Audit20261201(client, { makeTmpDir, writeFile, runBin });
+      s12 = await s12SchemaResourcesAndIpcBridge(client);
+    } finally {
+      await client.close();
+    }
+
+    const permissions = await unifiedExecutionPermissions({ binary: RUST_BIN, McpClient, runBin, makeTmpDir });
+    const s7 = s7SessionStartHook();
+    const s8 = s8CliDualShellContracts();
+    const s11 = await s11PluginPackagingAndSync({
+      repoRoot: RUST_ROOT,
+      binPath: RUST_BIN,
+      makeTmpDir,
+    });
+
+    const report = {
+      ok: true,
+      binary: RUST_BIN,
+      totalElapsedSec: +((performance.now() - totalStart) / 1000).toFixed(2),
+      scenarios: {
+        s1_mcp_framing_and_concurrency: s1,
+        s2_batch_search_20q_ast: s2,
+        s3_quick_outline_multilang_and_huge: s3,
+        s4_apply_edits_50f_utf16_syntax_rollback: s4,
+        s5_diff_impact_sig_and_callers: s5,
+        s6_dep_graph_cycles_and_exclusion: s6,
+        s7_session_start_hook: s7,
+        s8_cli_dual_shell_contracts: s8,
+        s9_regressions_and_new_features: s9,
+        s10_audit_2026_12_01: s10,
+        s11_plugin_packaging_and_sync: s11,
+        s12_schema_resources_and_ipc: s12,
+        unified_execution_permissions: permissions,
+      },
+    };
+
+    if (JSON_MODE) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`PASS: all 12 self-contained black-box scenarios succeeded in ${report.totalElapsedSec}s`);
+      console.log(`  S1 MCP 40-way concurrent ping : ${s1.concurrent40Ms} ms`);
+      console.log(`  S2 batch_search 20q + AST     : ${s2.batch20Ms} ms`);
+      console.log(`  S3 outline 12 langs / 6k body : ${s3.multi12Ms} ms / ${s3.hugeBodyMs} ms`);
+      console.log(`  S4 apply_edits 50f/250hunks   : ${s4.atomic50Files250HunksMs} ms`);
+      console.log(`  S5 diff_impact + callers      : ${s5.diffImpactMs} ms`);
+      console.log(`  S6 dep_graph + cycles         : ${s6.depGraphMs} ms`);
+      console.log(`  S7 session-start p50 / max    : ${s7.p50Ms} ms / ${s7.maxMs} ms`);
+      console.log(`  S8 CLI dual-shell contracts   : ${s8.version}`);
+      console.log(`  S9 regressions B1-B11/U1-6/F1-5: ok`);
+      console.log(`  S10 audit 2026-12-01 #1-#19+NF: ok`);
+      console.log(`  S11 plugin sync (${s11.platform}${s11.lockedHotSwapTested ? ", locked hot-swap" : ""}): ${s11.elapsedMs} ms`);
+      console.log(`  S12 schema + resources + IPC  : ${s12.elapsedMs} ms`);
+    }
   } finally {
-    await client.close();
-  }
-
-  const permissions = await unifiedExecutionPermissions({ binary: RUST_BIN, McpClient, runBin, makeTmpDir });
-  const s7 = s7SessionStartHook();
-  const s8 = s8CliDualShellContracts();
-  const s11 = await s11PluginPackagingAndSync({
-    repoRoot: RUST_ROOT,
-    binPath: RUST_BIN,
-    makeTmpDir,
-  });
-
-  const report = {
-    ok: true,
-    binary: RUST_BIN,
-    totalElapsedSec: +((performance.now() - totalStart) / 1000).toFixed(2),
-    scenarios: {
-      s1_mcp_framing_and_concurrency: s1,
-      s2_batch_search_20q_ast: s2,
-      s3_quick_outline_multilang_and_huge: s3,
-      s4_apply_edits_50f_utf16_syntax_rollback: s4,
-      s5_diff_impact_sig_and_callers: s5,
-      s6_dep_graph_cycles_and_exclusion: s6,
-      s7_session_start_hook: s7,
-      s8_cli_dual_shell_contracts: s8,
-      s9_regressions_and_new_features: s9,
-      s10_audit_2026_12_01: s10,
-      s11_plugin_packaging_and_sync: s11,
-      s12_schema_resources_and_ipc: s12,
-      unified_execution_permissions: permissions,
-    },
-  };
-
-  if (JSON_MODE) {
-    console.log(JSON.stringify(report, null, 2));
-  } else {
-    console.log(`PASS: all 12 self-contained black-box scenarios succeeded in ${report.totalElapsedSec}s`);
-    console.log(`  S1 MCP 40-way concurrent ping : ${s1.concurrent40Ms} ms`);
-    console.log(`  S2 batch_search 20q + AST     : ${s2.batch20Ms} ms`);
-    console.log(`  S3 outline 12 langs / 6k body : ${s3.multi12Ms} ms / ${s3.hugeBodyMs} ms`);
-    console.log(`  S4 apply_edits 50f/250hunks   : ${s4.atomic50Files250HunksMs} ms`);
-    console.log(`  S5 diff_impact + callers      : ${s5.diffImpactMs} ms`);
-    console.log(`  S6 dep_graph + cycles         : ${s6.depGraphMs} ms`);
-    console.log(`  S7 session-start p50 / max    : ${s7.p50Ms} ms / ${s7.maxMs} ms`);
-    console.log(`  S8 CLI dual-shell contracts   : ${s8.version}`);
-    console.log(`  S9 regressions B1-B11/U1-6/F1-5: ok`);
-    console.log(`  S10 audit 2026-12-01 #1-#19+NF: ok`);
-    console.log(`  S11 plugin sync (${s11.platform}${s11.lockedHotSwapTested ? ", locked hot-swap" : ""}): ${s11.elapsedMs} ms`);
-    console.log(`  S12 schema + resources + IPC  : ${s12.elapsedMs} ms`);
+    fs.rmSync(BB_STATE_DIR, { recursive: true, force: true });
   }
 }
 

@@ -1437,7 +1437,13 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
             Some(repeated[..cap].to_string())
         }
     }
+    let batch_jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    }));
     let batch_svc = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs: batch_jobs,
+        audit_target: AuditTarget::Disabled,
         output_compactor: Some(Arc::new(VerboseCompactor)),
         ..ExecutionServiceConfig::default()
     });

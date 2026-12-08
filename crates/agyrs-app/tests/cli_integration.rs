@@ -35,6 +35,26 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn configure_sandbox_env(cmd: &mut Command, sandbox: &Path) {
+    let local_app_data = sandbox.join("localappdata");
+    let xdg_state = sandbox.join("xdg-state");
+    let ipc_dir = sandbox.join("ipc");
+    for dir in [&local_app_data, &xdg_state, &ipc_dir] {
+        std::fs::create_dir_all(dir).expect("create test sandbox dir");
+    }
+    cmd.env("LOCALAPPDATA", &local_app_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("AGYRS_IPC_DIR", &ipc_dir)
+        .env_remove("AGYRS_IPC_ENDPOINT")
+        .env_remove("AGYRS_IPC_TOKEN");
+}
+
+fn sandboxed_bin_cmd(sandbox: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    configure_sandbox_env(&mut cmd, sandbox);
+    cmd
+}
+
 fn run_bin(args: &[&str], cwd: Option<&Path>, stdin_bytes: Option<&[u8]>) -> Output {
     run_bin_with_env(args, cwd, stdin_bytes, &[], &[])
 }
@@ -46,7 +66,8 @@ fn run_bin_with_env(
     set_envs: &[(&str, &str)],
     remove_envs: &[&str],
 ) -> Output {
-    let mut cmd = Command::new(BIN);
+    let state = TempDirGuard::new("state");
+    let mut cmd = sandboxed_bin_cmd(state.path());
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -1494,6 +1515,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
 
     let ws = TempDirGuard::new("ipc-bridge-ws");
     let ipc_dir = TempDirGuard::new("ipc-bridge-rt");
+    let state = TempDirGuard::new("ipc-bridge-state");
     std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
     std::fs::write(
         ws.path().join("src/lib.rs"),
@@ -1502,7 +1524,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     .expect("write lib.rs");
 
     // 1. Default `agyrs mcp` (without --ipc) must NOT create any discovery files.
-    let quiet_out = Command::new(BIN)
+    let quiet_out = sandboxed_bin_cmd(state.path())
         .args(["mcp"])
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -1533,7 +1555,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     } else {
         grant.path()
     };
-    let mut host = Command::new(BIN)
+    let mut host = sandboxed_bin_cmd(state.path())
         .args(["mcp", "--ipc", "--writable-dir"])
         .arg(grant_name)
         .current_dir(ws.path())
@@ -1556,7 +1578,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     );
 
     // Warm the host cache and verify CLI search + outline + apply write-through via IPC.
-    let search1 = Command::new(BIN)
+    let search1 = sandboxed_bin_cmd(state.path())
         .args(["search", "alpha_marker"])
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -1565,7 +1587,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     assert_eq!(search1.status.code(), Some(0), "{}", stderr_str(&search1));
     assert!(stdout_str(&search1).contains("alpha_marker"));
 
-    let outline = Command::new(BIN)
+    let outline = sandboxed_bin_cmd(state.path())
         .args(["outline", "src/lib.rs"])
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -1576,7 +1598,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
 
     // Apply edit through IPC; host WorkspaceEngine must invalidate immediately.
     let patch = r#"{"edits":[{"path":"src/lib.rs","hunks":[{"target":"alpha_marker","replacement":"beta_marker"}]}]}"#;
-    let mut apply_child = Command::new(BIN)
+    let mut apply_child = sandboxed_bin_cmd(state.path())
         .args(["apply", "--json-stdin"])
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -1599,7 +1621,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
         stderr_str(&apply_out)
     );
 
-    let search2 = Command::new(BIN)
+    let search2 = sandboxed_bin_cmd(state.path())
         .args(["search", "beta_marker"])
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -1710,7 +1732,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     let disc_json: Value = serde_json::from_str(&disc_raw).expect("parse discovery json");
     let endpoint = disc_json["endpoint"].as_str().expect("endpoint");
 
-    let bad_tok_out = Command::new(BIN)
+    let bad_tok_out = sandboxed_bin_cmd(state.path())
         .args(["search", "beta_marker"])
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -1726,7 +1748,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     );
     assert!(stdout_str(&bad_tok_out).contains("beta_marker"));
 
-    let no_ipc_out = Command::new(BIN)
+    let no_ipc_out = sandboxed_bin_cmd(state.path())
         .args(["search", "--no-ipc", "beta_marker"])
         .current_dir(ws.path())
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -1913,7 +1935,8 @@ fn local_apply_with_dir_policy_notifies_resident_ipc_cache() {
     std::fs::write(ro.join("locked.txt"), "untouched_ro_token\n").expect("write ro");
     std::fs::write(extra.join("outside.txt"), "outside_v1\n").expect("write outside");
 
-    let mut host = Command::new(BIN)
+    let state = TempDirGuard::new("local-apply-ipc-state");
+    let mut host = sandboxed_bin_cmd(state.path())
         .args(["mcp", "--ipc"])
         .current_dir(&ws)
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -2133,7 +2156,8 @@ fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
     )
     .expect("write junc_file.rs");
 
-    let mut host = Command::new(BIN)
+    let state = TempDirGuard::new("junc-hook-state");
+    let mut host = sandboxed_bin_cmd(state.path())
         .args(["mcp", "--ipc"])
         .current_dir(&root_a)
         .env("AGYRS_IPC_DIR", ipc_dir.path())
@@ -2401,7 +2425,8 @@ fn env_writable_dirs_authorizes_scoped_external_edits_and_rejects_unlisted_dirs(
     std::fs::write(&denied_file, "before\n").expect("write denied");
 
     let run_with_env = |payload: Value| {
-        let mut cmd = Command::new(BIN);
+        let state = TempDirGuard::new("writable-dirs-state");
+        let mut cmd = sandboxed_bin_cmd(state.path());
         cmd.args(["apply", "--json-stdin"])
             .current_dir(&main_repo)
             .env("AGYRS_WRITABLE_DIRS", &allowed_ext)
@@ -2529,7 +2554,8 @@ fn unified_help_and_hook_post_tool_help_work_without_blocking() {
     );
 
     for flag in ["--help", "-h"] {
-        let mut child = Command::new(BIN)
+        let state = TempDirGuard::new("hook-post-help-state");
+        let mut child = sandboxed_bin_cmd(state.path())
             .args(["hook-post-tool", flag])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2682,7 +2708,8 @@ fn fail_closed_bool_env_switches_and_yes_scrub_env() {
     assert_eq!(help.status.code(), Some(0));
 
     // `AGYRS_SHELL_SCRUB_ENV=yes` actually scrubs credential-shaped env vars.
-    let mut cmd = Command::new(BIN);
+    let state = TempDirGuard::new("mcp-scrub-state");
+    let mut cmd = sandboxed_bin_cmd(state.path());
     cmd.args(["mcp", "--workspace", &ws.path().to_string_lossy()])
         .current_dir(ws.path())
         .env("AGYRS_SHELL_SCRUB_ENV", "yes")
@@ -2805,4 +2832,123 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
     );
     assert_eq!(shell_reject.status.code(), Some(2));
     assert!(stderr_str(&shell_reject).contains("belongs to the code engine"));
+}
+
+#[test]
+fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
+    let fake_host = TempDirGuard::new("fake-host");
+    let fake_audit = fake_host.path().join("agyrs-shell/audit.jsonl");
+    let fake_ipc = fake_host.path().join("ipc/session-999999.json");
+    std::fs::create_dir_all(fake_audit.parent().expect("audit parent")).expect("mkdir audit");
+    std::fs::create_dir_all(fake_ipc.parent().expect("ipc parent")).expect("mkdir ipc");
+    let sentinel_audit = b"sentinel-audit-entry\n";
+    let sentinel_ipc = br#"{"version":1,"pid":999999,"endpoint":"\\\\.\\pipe\\sentinel-bogus","token":"sentinel"}"#;
+    std::fs::write(&fake_audit, sentinel_audit).expect("write sentinel audit");
+    std::fs::write(&fake_ipc, sentinel_ipc).expect("write sentinel ipc");
+
+    let sandbox = TempDirGuard::new("isolated-state");
+    let mut probe = Command::new("agyrs");
+    probe
+        .env("LOCALAPPDATA", fake_host.path())
+        .env("XDG_STATE_HOME", fake_host.path())
+        .env("AGYRS_IPC_DIR", fake_host.path().join("ipc"))
+        .env("AGYRS_IPC_ENDPOINT", r"\\.\pipe\poisoned-endpoint")
+        .env("AGYRS_IPC_TOKEN", "poisoned-token");
+    configure_sandbox_env(&mut probe, sandbox.path());
+    let envs: std::collections::HashMap<_, _> = probe
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|x| x.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        envs.get("LOCALAPPDATA").and_then(|v| v.as_deref()),
+        Some(
+            sandbox
+                .path()
+                .join("localappdata")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(
+        envs.get("XDG_STATE_HOME").and_then(|v| v.as_deref()),
+        Some(sandbox.path().join("xdg-state").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        envs.get("AGYRS_IPC_DIR").and_then(|v| v.as_deref()),
+        Some(sandbox.path().join("ipc").to_string_lossy().as_ref())
+    );
+    assert_eq!(envs.get("AGYRS_IPC_ENDPOINT"), Some(&None));
+    assert_eq!(envs.get("AGYRS_IPC_TOKEN"), Some(&None));
+
+    let ws = TempDirGuard::new("isolated-ws");
+    std::fs::write(ws.path().join("subject.txt"), "before\n").expect("write subject");
+    let wire = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"command":"echo sandbox-exec"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"apply_edits","arguments":{"edits":[{"path":"subject.txt","target":"before","replacement":"after"}],"verify":"echo inline-verify-ok"}}}"#,
+        "\n"
+    );
+    let mut child = sandboxed_bin_cmd(sandbox.path())
+        .args(["mcp", "--workspace", &ws.path().to_string_lossy()])
+        .current_dir(ws.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sandboxed mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    stdin.write_all(wire.as_bytes()).expect("write wire");
+    stdin.flush().expect("flush wire");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut line).expect("read mcp line");
+        replies.push(serde_json::from_str::<Value>(&line).expect("valid json"));
+    }
+    drop(stdin);
+    let status = child.wait().expect("wait sandboxed mcp");
+    assert_eq!(status.code(), Some(0));
+    let exec_reply = replies
+        .iter()
+        .find(|r| r["id"] == json!(2))
+        .expect("exec reply");
+    let edit_reply = replies
+        .iter()
+        .find(|r| r["id"] == json!(3))
+        .expect("apply_edits reply");
+    assert!(
+        exec_reply["result"].get("isError").is_none(),
+        "{exec_reply}"
+    );
+    assert_eq!(
+        edit_reply["result"]["isError"],
+        json!(false),
+        "{edit_reply}"
+    );
+
+    assert_eq!(
+        std::fs::read(&fake_audit).expect("read fake audit"),
+        sentinel_audit,
+        "fake host audit.jsonl must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read(&fake_ipc).expect("read fake ipc"),
+        sentinel_ipc,
+        "fake host ipc discovery must remain untouched"
+    );
+    let sandbox_audit = sandbox.path().join("localappdata/agyrs-shell/audit.jsonl");
+    let audit_text = std::fs::read_to_string(&sandbox_audit).expect("sandbox audit.jsonl created");
+    assert!(
+        audit_text.contains("sandbox-exec"),
+        "expected audit entry in sandbox: {audit_text}"
+    );
 }

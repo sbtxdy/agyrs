@@ -5,6 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { NativeStdioMcpClient } from './client.mjs'
+import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import { createServer } from 'node:net'
 import { existsSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -33,19 +34,14 @@ mkdirSync(auditHome, { recursive: true })
 function diagnostic(args, extraEnv = {}) {
   const result = spawnSync(binPath, [...args, '--json'], {
     encoding: 'utf8', windowsHide: true, cwd: repoRoot, timeout: 30_000,
-    env: { ...process.env, LOCALAPPDATA: auditHome, XDG_STATE_HOME: auditHome, AGYRS_SHELL_COMPACT_DEFAULT: '0', ...extraEnv },
+    env: buildIsolatedEnv(auditHome, { AGYRS_SHELL_COMPACT_DEFAULT: '0', ...extraEnv }),
   })
   assert.equal(result.status, 0, result.stderr || result.stdout)
   return JSON.parse(result.stdout)
 }
 
 async function openClient(extraEnv = {}, clientOpts = {}, extraArgs = []) {
-  const env = {
-    ...process.env,
-    LOCALAPPDATA: auditHome,
-    XDG_STATE_HOME: auditHome,
-    ...extraEnv,
-  }
+  const env = buildIsolatedEnv(auditHome, extraEnv)
   const client = new NativeStdioMcpClient({ name: 'agyrs-shell-blackbox', version: '1.0.0' }, clientOpts)
   await client.connect({ command: binPath, args: shellProfile(extraArgs), cwd: repoRoot, env })
   const call = async (name, args = {}, reqOpts = {}) => {
@@ -144,7 +140,12 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
     assert.equal(JSON.parse(validWaitCursor.text).error_code, 'JOB_NOT_FOUND')
 
     for (const args of [['doctor', '--which', '   '], ['doctor', '--which-shell', 'pwsh']]) {
-      const result = spawnSync(binPath, args, { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
+      const result = spawnSync(binPath, args, {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5_000,
+        env: buildIsolatedEnv(auditHome),
+      })
       assert.equal(result.status, 1, result.stderr)
       assert.match(result.stderr, /--which/)
     }
@@ -707,6 +708,7 @@ test('14. One-shot CLI exec receives real Windows CTRL_C_EVENT (SIGINT), stops p
     encoding: 'utf8',
     windowsHide: true,
     timeout: 20_000,
+    env: buildIsolatedEnv(auditHome),
   })
   assert.equal(res.status, 0, `SIGINT driver failed: ${res.stderr}`)
   const summary = JSON.parse(res.stdout.trim())
@@ -770,6 +772,7 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
     encoding: 'utf8',
     windowsHide: true,
     timeout: 10_000,
+    env: buildIsolatedEnv(auditHome),
   })
   assert.equal(buildInfoRes.status, 0, buildInfoRes.stderr)
   const buildInfo = JSON.parse(buildInfoRes.stdout.trim())
@@ -785,7 +788,12 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
     unified ? ['mcp', '--tools', 'exec', 'unexpected'] : ['--tools', 'exec', 'doctor'],
     ['--build-info', '--tools', 'exec'],
   ]) {
-    const res = spawnSync(binPath, badArgs, { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+    const res = spawnSync(binPath, badArgs, {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10_000,
+      env: buildIsolatedEnv(auditHome),
+    })
     assert.equal(res.status, unified ? 2 : 1, `expected usage error for args ${JSON.stringify(badArgs)}, got ${res.status}`)
   }
 })
@@ -800,7 +808,12 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     await session.close()
   }
 
-  const allSchema = spawnSync(binPath, [...shellProfile(), 'schema'], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+  const allSchema = spawnSync(binPath, [...shellProfile(), 'schema'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+    env: buildIsolatedEnv(auditHome),
+  })
   assert.equal(allSchema.status, 0, allSchema.stderr)
   const parsedAll = JSON.parse(allSchema.stdout)
   const definitions = parsedAll.tools.map(({ cli_subcommand, ...tool }) => tool)
@@ -810,6 +823,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     encoding: 'utf8',
     windowsHide: true,
     timeout: 10_000,
+    env: buildIsolatedEnv(auditHome),
   })
   assert.equal(aliasSchema.status, 0, aliasSchema.stderr)
   assert.ok(aliasSchema.stdout.includes('\n  '), 'expected pretty-printed JSON')
@@ -819,6 +833,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     encoding: 'utf8',
     windowsHide: true,
     timeout: 10_000,
+    env: buildIsolatedEnv(auditHome),
   })
   assert.equal(unknownSchema.status, unified ? 2 : 1)
   assert.match(unknownSchema.stderr, /exec_batch/)
@@ -827,7 +842,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
   const named = spawnSync(
     binPath,
     ['exec', '--shell', 'bash', '--cwd', repoRoot, '--command', 'printf "named-ok"', '--pretty'],
-    { encoding: 'utf8', windowsHide: true, timeout: 15_000 },
+    { encoding: 'utf8', windowsHide: true, timeout: 15_000, env: buildIsolatedEnv(auditHome) },
   )
   assert.equal(named.status, 0, named.stderr)
   assert.ok(named.stdout.includes('\n  '), 'expected --pretty multiline JSON')
@@ -836,7 +851,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
   const positional = spawnSync(
     binPath,
     ['exec', JSON.stringify({ shell: 'bash', cwd: repoRoot, command: 'printf "pos-ok"' })],
-    { encoding: 'utf8', windowsHide: true, timeout: 15_000 },
+    { encoding: 'utf8', windowsHide: true, timeout: 15_000, env: buildIsolatedEnv(auditHome) },
   )
   assert.equal(positional.status, 0, positional.stderr)
   assert.equal(JSON.parse(positional.stdout).stdout, 'pos-ok')
@@ -846,6 +861,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     encoding: 'utf8',
     windowsHide: true,
     timeout: 15_000,
+    env: buildIsolatedEnv(auditHome),
   })
   assert.equal(stdinRes.status, 0, stdinRes.stderr)
   assert.equal(JSON.parse(stdinRes.stdout).stdout, 'stdin-ok')
@@ -856,7 +872,12 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     ['exec', '--stdin-json', '--command', 'echo hi'],
     ['exec', '{"command":"echo hi"}', '--shell', 'bash'],
   ]) {
-    const res = spawnSync(binPath, badExec, { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
+    const res = spawnSync(binPath, badExec, {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5_000,
+      env: buildIsolatedEnv(auditHome),
+    })
     assert.equal(res.status, 1, `expected exit 1 for ${JSON.stringify(badExec)}, got ${res.status}`)
   }
 })

@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
+import { buildIsolatedEnv } from './sandbox-env.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/release/agyrs.exe'))
@@ -34,15 +35,11 @@ async function connect(testContext, extraArgs = [], workspaceParent = tmpdir()) 
     command: executable,
     args: ['mcp', '--workspace', dir, ...extraArgs],
     cwd: dir,
-    env: {
-      ...process.env,
-      LOCALAPPDATA: state,
-      XDG_STATE_HOME: state,
-      AGYRS_IPC_DIR: join(state, 'ipc'),
+    env: buildIsolatedEnv(state, {
       AGYRS_MAX_INLINE_BYTES: '9800',
       AGYRS_SHELL_STRUCTURED_CONTENT: '1',
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
-    },
+    }),
   })
   return { client, dir, state, audit: join(state, 'agyrs-shell', 'audit.jsonl') }
 }
@@ -123,7 +120,7 @@ test('a checkpoint restores selected bytes and refuses a later manual edit', opt
   assert.match(await checked('checkpoint', { action: 'diff', target: 'before' }), /subject\.txt/)
   const cli = spawnSync(executable, ['checkpoint', 'list', '--cwd', dir], {
     encoding: 'utf8',
-    env: { ...process.env, LOCALAPPDATA: state, AGYRS_IPC_DIR: join(state, 'ipc') },
+    env: buildIsolatedEnv(state),
     timeout: 5000,
   })
   assert.equal(cli.status, 0, cli.stderr)
@@ -161,7 +158,7 @@ test('resident search follows file name casing through edits and checkpoint roll
     try {
       await fresh.connect({
         command: executable, args: ['mcp', '--workspace', dir], cwd: dir,
-        env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+        env: buildIsolatedEnv(state),
       })
       assert.equal(warm, await checked(fresh, 'batch_search', { queries }))
     } finally {
@@ -197,7 +194,7 @@ test('read then edit preserves mixed line endings and a newer manual edit', opti
 
   const cliRead = spawnSync(executable, ['read', '--no-ipc', path], {
     cwd: dir, encoding: 'utf8', timeout: 5000, windowsHide: true,
-    env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+    env: buildIsolatedEnv(state),
   })
   assert.equal(cliRead.status, 0, cliRead.stderr)
   const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path }] })
@@ -304,21 +301,27 @@ test('job_wait returns reusable offsets for every split of a readiness marker', 
 
 test('inline rollback guards manual edits when apply runs outside the journal', options, t => {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-inline-conflict-'))
-  t.after(() => rmSync(dir, { recursive:true, force:true }))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-inline-state-'))
+  t.after(() => {
+    rmSync(dir, { recursive:true, force:true })
+    rmSync(state, { recursive:true, force:true })
+  })
   writeFileSync(join(dir, 'subject.txt'), original)
   writeFileSync(join(dir, 'manual.cjs'), "require('node:fs').writeFileSync('subject.txt','manual\\n'); process.exitCode=1;\n")
   const result = spawnSync(executable, ['apply','--no-ipc','--json-stdin'], {
-    cwd:dir, input:JSON.stringify(editRequest(dir,{verify:'node manual.cjs',rollback_on_verify_fail:true})),encoding:'utf8',timeout:8000
+    cwd:dir, env: buildIsolatedEnv(state), input:JSON.stringify(editRequest(dir,{verify:'node manual.cjs',rollback_on_verify_fail:true})),encoding:'utf8',timeout:8000
   })
   assert.equal(result.status,1,result.stdout)
   assert.match(result.stderr,/modified after commit/)
   assert.equal(readFileSync(join(dir,'subject.txt'),'utf8'),'manual\n')
 })
 
-test('the post-write hook is fail-open without IPC or a usable path', options, () => {
+test('the post-write hook is fail-open without IPC or a usable path', options, t => {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-hook-failopen-'))
+  t.after(() => rmSync(state, { recursive:true, force:true }))
   for (const input of ['{bad','{}',JSON.stringify({cwd:root,toolCall:{args:{Path:'README.md'}}})]) {
     const out = spawnSync(executable,['hook-post-tool'],{
-      input,encoding:'utf8',env:{...process.env,AGYRS_NO_IPC:'1'},timeout:2000
+      input,encoding:'utf8',env: buildIsolatedEnv(state, {AGYRS_NO_IPC:'1'}),timeout:2000
     })
     assert.equal(out.status,0,out.stderr)
     assert.equal(out.stderr,'')
@@ -348,9 +351,7 @@ test('post-write invalidation reaches both sessions only after a successful edit
     }))
   }
   async function notify(error) {
-    const env = { ...process.env, AGYRS_IPC_DIR: dir, AGYRS_NO_IPC: '0' }
-    delete env.AGYRS_IPC_ENDPOINT
-    delete env.AGYRS_IPC_TOKEN
+    const env = buildIsolatedEnv(dir, { AGYRS_IPC_DIR: dir, AGYRS_NO_IPC: '0' })
     const child = spawn(executable, ['hook-post-tool'], { cwd: dir, env, windowsHide: true })
     const finished = once(child, 'close')
     child.stdin.end(JSON.stringify({ cwd: dir, error, toolCall: { args: { Path: 'subject.txt' } } }))
@@ -535,7 +536,7 @@ test('CLI exec --verify-compact compacts noisy build logs with the injected comp
       encoding: 'utf8',
       windowsHide: true,
       timeout: 20_000,
-      env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+      env: buildIsolatedEnv(state),
     },
   )
   assert.equal(proc.error, undefined)
@@ -631,14 +632,11 @@ async function connectHotReloadPlugin(t) {
     command: pluginExe,
     args: ['mcp', '--hot-reload', '--workspace', dir],
     cwd: dir,
-    env: {
-      ...process.env,
-      LOCALAPPDATA: state,
-      XDG_STATE_HOME: state,
+    env: buildIsolatedEnv(state, {
       AGYRS_MAX_INLINE_BYTES: '9800',
       AGYRS_SHELL_STRUCTURED_CONTENT: '1',
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
-    },
+    }),
   })
   return { client, pluginDir, pluginExe, dir, state }
 }
@@ -648,7 +646,7 @@ function runReloadCli(state, args) {
     encoding: 'utf8',
     windowsHide: true,
     timeout: 15_000,
-    env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+    env: buildIsolatedEnv(state),
   })
   assert.equal(proc.error, undefined)
   return { status: proc.status, json: JSON.parse(proc.stdout) }
@@ -747,4 +745,58 @@ test('EOF on --hot-reload stdio reaps supervisor, active worker, and live job su
   client.proc.stdin.end()
   await until(() => !pidAlive(workerPid) && pids.every(pid => !pidAlive(pid)), 4000, 'worker or job subtree survived supervisor EOF')
   await client.exitPromise
+})
+
+test('sandbox env helper redirects audit logs and ignores inherited IPC overrides', options, async t => {
+  const fakeHost = mkdtempSync(join(tmpdir(), 'agyrs-fake-host-'))
+  const ws = mkdtempSync(join(tmpdir(), 'agyrs-iso-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-iso-state-'))
+  t.after(() => {
+    rmSync(fakeHost, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    rmSync(ws, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+  })
+  const sentinelAudit = join(fakeHost, 'agyrs-shell', 'audit.jsonl')
+  const sentinelIpc = join(fakeHost, 'ipc', 'session-999999.json')
+  mkdirSync(dirname(sentinelAudit), { recursive: true })
+  mkdirSync(dirname(sentinelIpc), { recursive: true })
+  const auditSentinelBytes = Buffer.from('{"sentinel":true}\n', 'utf8')
+  const ipcSentinelBytes = Buffer.from('{"version":1,"pid":999999,"endpoint":"\\\\.\\pipe\\bogus-sentinel","token":"deadbeef"}\n', 'utf8')
+  writeFileSync(sentinelAudit, auditSentinelBytes)
+  writeFileSync(sentinelIpc, ipcSentinelBytes)
+  writeFileSync(join(ws, 'subject.txt'), original)
+
+  const poisonedHostEnv = {
+    ...process.env,
+    LOCALAPPDATA: fakeHost,
+    XDG_STATE_HOME: fakeHost,
+    AGYRS_IPC_DIR: join(fakeHost, 'ipc'),
+    AGYRS_IPC_ENDPOINT: '\\\\.\\pipe\\nonexistent-host-pipe',
+    AGYRS_IPC_TOKEN: 'poisoned-host-token',
+  }
+  const isolatedEnv = buildIsolatedEnv(state, { AGYRS_SHELL_COMPACT_DEFAULT: '0' }, poisonedHostEnv)
+  assert.equal(isolatedEnv.AGYRS_IPC_ENDPOINT, undefined)
+  assert.equal(isolatedEnv.AGYRS_IPC_TOKEN, undefined)
+
+  const client = new NativeStdioMcpClient({ name: 'iso-verify', version: '1' })
+  t.after(async () => { await client.close() })
+  await client.connect({
+    command: executable,
+    args: ['mcp', '--workspace', ws],
+    cwd: ws,
+    env: isolatedEnv,
+  })
+  const execRes = await call(client, 'exec', { cwd: ws, command: 'echo isolated-exec' })
+  assert.equal(Boolean(execRes.isError), false, text(execRes))
+  const editRes = await call(client, 'apply_edits', {
+    ...editRequest(ws),
+    verify: 'node -e "process.exit(0)"',
+  })
+  assert.equal(Boolean(editRes.isError), false, text(editRes))
+
+  assert.ok(readFileSync(sentinelAudit).equals(auditSentinelBytes), 'simulated host audit.jsonl was modified')
+  assert.ok(readFileSync(sentinelIpc).equals(ipcSentinelBytes), 'simulated host IPC file was modified')
+  const sandboxAudit = join(state, 'agyrs-shell', 'audit.jsonl')
+  const lines = readFileSync(sandboxAudit, 'utf8').trim().split(/\r?\n/)
+  assert.ok(lines.some(l => l.includes('isolated-exec')), `missing isolated exec audit entry: ${lines.join('\n')}`)
 })

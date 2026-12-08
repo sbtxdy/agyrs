@@ -267,8 +267,16 @@ mod tests {
 
     #[tokio::test]
     async fn windows_session_and_portable_verifier_render_the_same_capture() {
+        let jobs = Arc::new(agyrs_shell::jobs::JobRegistry::with_limits(
+            agyrs_shell::jobs::RegistryLimits {
+                audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
+                ..Default::default()
+            },
+        ));
         let service = ExecutionService::with_config(ExecutionServiceConfig {
             one_shot: true,
+            jobs,
+            audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
             ..Default::default()
         });
         let backend = WindowsEditBackend {
