@@ -957,4 +957,137 @@ mod tests {
             TrigramQueryResult::Candidates(vec![7, 8])
         );
     }
+
+    use proptest::prelude::*;
+
+    fn trigram_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn trigram_doc_strategy() -> impl Strategy<Value = String> {
+        const TOKS: &[&str] = &[
+            "foo",
+            "bar",
+            "baz",
+            "FOO",
+            "Bar",
+            "123",
+            "_id",
+            " ",
+            "\n",
+            "中",
+            "\u{017F}tr",
+            "\u{212A}el",
+        ];
+        prop::collection::vec(prop::sample::select(TOKS), 1..12).prop_map(|v| v.concat())
+    }
+
+    fn trigram_regex_strategy() -> impl Strategy<Value = String> {
+        prop::sample::select(
+            &[
+                "foo",
+                "foobar",
+                "foo|bar",
+                "(foo|bar)123",
+                "foo[a-z_]+",
+                "(?i)foobar",
+                "bar\\d{1,3}",
+                "foo.*baz",
+                "str",
+                "kel",
+                "(foo)?bar",
+                "[[:alpha:]]+bar",
+            ][..],
+        )
+        .prop_map(str::to_string)
+    }
+
+    proptest! {
+        #![proptest_config(trigram_prop_cfg())]
+
+        #[test]
+        fn trigram_regex_query_never_false_negatives_across_random_docs_and_patterns(
+            docs in prop::collection::vec(trigram_doc_strategy(), 2..7),
+            pattern in trigram_regex_strategy(),
+            case_sensitive in any::<bool>(),
+        ) {
+            let Ok(re) = regex::RegexBuilder::new(&pattern)
+                .case_insensitive(!case_sensitive)
+                .build()
+            else {
+                return Ok(());
+            };
+            let entries: Vec<(u32, Option<Vec<u32>>)> = docs
+                .iter()
+                .enumerate()
+                .map(|(id, body)| (id as u32, extract_unique_trigrams(body.as_bytes())))
+                .collect();
+            let idx = TrigramIndex::build_from_files(entries);
+            let res = idx.query_regex(&pattern, case_sensitive);
+
+            for (id, body) in docs.iter().enumerate() {
+                if re.is_match(body) {
+                    let found = match &res {
+                        TrigramQueryResult::All => true,
+                        TrigramQueryResult::Candidates(ids) => ids.contains(&(id as u32)),
+                    };
+                    prop_assert!(
+                        found,
+                        "trigram false negative for pattern={pattern:?} cs={case_sensitive} doc={body:?} res={res:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn trigram_incremental_updates_match_fresh_build_and_exact_byte_accounting(
+            ops in prop::collection::vec(
+                (0u32..10, prop::option::of(trigram_doc_strategy())),
+                1..20,
+            ),
+            batch_removals in prop::collection::vec(0u32..10, 0..4),
+            batch_upserts in prop::collection::vec((0u32..10, prop::option::of(trigram_doc_strategy())), 0..5),
+            probe in prop::sample::select(&["foo", "foobar", "123", "bar"][..]),
+        ) {
+            let mut idx = TrigramIndex::default();
+            let mut oracle: std::collections::BTreeMap<u32, Option<Vec<u32>>> =
+                std::collections::BTreeMap::new();
+
+            for (id, maybe_doc) in ops {
+                match maybe_doc {
+                    Some(body) => {
+                        let tris = extract_unique_trigrams(body.as_bytes());
+                        idx.upsert_file(id, tris.clone());
+                        oracle.insert(id, tris);
+                    }
+                    None => {
+                        idx.remove_file(id);
+                        oracle.remove(&id);
+                    }
+                }
+                prop_assert_eq!(idx.approx_bytes(), idx.compute_approx_bytes());
+            }
+
+            let mut upserts_vec: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(batch_upserts.len());
+            for (id, maybe_doc) in batch_upserts {
+                let tris = maybe_doc.map(|b| extract_unique_trigrams(b.as_bytes())).unwrap_or(None);
+                oracle.insert(id, tris.clone());
+                upserts_vec.push((id, tris));
+            }
+            for r in &batch_removals {
+                oracle.remove(r);
+            }
+            idx.batch_update_files(&batch_removals, upserts_vec);
+            prop_assert_eq!(idx.approx_bytes(), idx.compute_approx_bytes());
+
+            let fresh = TrigramIndex::build_from_files(oracle.into_iter().collect());
+            for cs in [true, false] {
+                prop_assert_eq!(idx.query_literal(probe, cs), fresh.query_literal(probe, cs));
+            }
+        }
+    }
 }

@@ -655,7 +655,15 @@ pub fn read_text_file(
 }
 
 pub(crate) enum BoundedBytesRead {
-    Ok(Vec<u8>),
+    Ok(Vec<u8>, std::fs::Metadata),
+    TooLarge(u64),
+    NotRegularFile,
+}
+
+/// Bounded read result carrying the open file handle's [`std::fs::Metadata`] for atomic
+/// fingerprint binding without a separate `stat` round-trip.
+pub enum BoundedTextReadWithMeta {
+    Ok(DecodedText, std::fs::Metadata),
     TooLarge(u64),
     NotRegularFile,
 }
@@ -689,7 +697,30 @@ pub(crate) fn read_file_bytes_bounded(
     if buf.len() as u64 > max_bytes {
         return Ok(BoundedBytesRead::TooLarge(buf.len() as u64));
     }
-    Ok(BoundedBytesRead::Ok(buf))
+    Ok(BoundedBytesRead::Ok(buf, meta))
+}
+
+fn read_text_file_bounded_with_meta_inner(
+    path: &Path,
+    max_bytes: u64,
+    requested: RequestedEncoding,
+    auto_gb_fallback: bool,
+    fatal_non_utf8: bool,
+) -> Result<BoundedTextReadWithMeta, TextEncodingError> {
+    match read_file_bytes_bounded(path, max_bytes)? {
+        BoundedBytesRead::Ok(buf, meta) => {
+            let (decoded, _) = decode_text_vec_core(
+                buf,
+                &path.display().to_string(),
+                requested,
+                auto_gb_fallback,
+                fatal_non_utf8,
+            )?;
+            Ok(BoundedTextReadWithMeta::Ok(decoded, meta))
+        }
+        BoundedBytesRead::TooLarge(len) => Ok(BoundedTextReadWithMeta::TooLarge(len)),
+        BoundedBytesRead::NotRegularFile => Ok(BoundedTextReadWithMeta::NotRegularFile),
+    }
 }
 
 fn read_text_file_bounded_inner(
@@ -699,19 +730,16 @@ fn read_text_file_bounded_inner(
     auto_gb_fallback: bool,
     fatal_non_utf8: bool,
 ) -> Result<BoundedTextRead, TextEncodingError> {
-    match read_file_bytes_bounded(path, max_bytes)? {
-        BoundedBytesRead::Ok(buf) => {
-            let (decoded, _) = decode_text_vec_core(
-                buf,
-                &path.display().to_string(),
-                requested,
-                auto_gb_fallback,
-                fatal_non_utf8,
-            )?;
-            Ok(BoundedTextRead::Ok(decoded))
-        }
-        BoundedBytesRead::TooLarge(len) => Ok(BoundedTextRead::TooLarge(len)),
-        BoundedBytesRead::NotRegularFile => Ok(BoundedTextRead::NotRegularFile),
+    match read_text_file_bounded_with_meta_inner(
+        path,
+        max_bytes,
+        requested,
+        auto_gb_fallback,
+        fatal_non_utf8,
+    )? {
+        BoundedTextReadWithMeta::Ok(decoded, _) => Ok(BoundedTextRead::Ok(decoded)),
+        BoundedTextReadWithMeta::TooLarge(len) => Ok(BoundedTextRead::TooLarge(len)),
+        BoundedTextReadWithMeta::NotRegularFile => Ok(BoundedTextRead::NotRegularFile),
     }
 }
 
@@ -735,6 +763,16 @@ pub fn read_text_file_bounded_auto_gb(
     fatal_non_utf8: bool,
 ) -> Result<BoundedTextRead, TextEncodingError> {
     read_text_file_bounded_inner(path, max_bytes, requested, true, fatal_non_utf8)
+}
+
+/// Same as [`read_text_file_bounded_auto_gb`], also returning the opened file handle's metadata.
+pub fn read_text_file_bounded_auto_gb_with_meta(
+    path: &Path,
+    max_bytes: u64,
+    requested: RequestedEncoding,
+    fatal_non_utf8: bool,
+) -> Result<BoundedTextReadWithMeta, TextEncodingError> {
+    read_text_file_bounded_with_meta_inner(path, max_bytes, requested, true, fatal_non_utf8)
 }
 
 pub fn detect_eol_info(raw_content: &str) -> EolInfo {

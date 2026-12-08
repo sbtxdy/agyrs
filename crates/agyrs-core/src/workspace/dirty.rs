@@ -8,6 +8,7 @@ use super::repo::{
 use super::sync::{
     LoadTarget, batch_update_trigrams_on_sync_pool, load_targets_on_sync_pool, run_on_sync_pool,
 };
+use crate::paths::rel_posix_under;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -126,8 +127,13 @@ impl RepoHandle {
                         };
                         let f = &state.files[idx];
                         // A folded lookup may find an entry under its previous spelling.
-                        // Rewalk to apply path-based ignores, lookup maps and ordering together.
-                        if f.abs_path != norm && norm_key == abs_lookup_key(&f.abs_path) {
+                        // Rewalk when the in-repo relative casing changed (ignoring drive-letter case).
+                        let rel_case_changed =
+                            rel_posix_under(&self.root, &norm).is_none_or(|rel| rel != f.rel_posix);
+                        if f.abs_path != norm
+                            && norm_key == abs_lookup_key(&f.abs_path)
+                            && rel_case_changed
+                        {
                             return true;
                         }
                         if seen_remove_ids.contains(&f.id) {
