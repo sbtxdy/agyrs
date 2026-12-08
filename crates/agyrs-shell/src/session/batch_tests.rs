@@ -231,6 +231,54 @@ fn strip_passing_body_omits_read_hint_when_untruncated_and_keeps_when_truncated(
     assert_eq!(stripped_trunc["read_hint"], trunc_pass["read_hint"]);
 }
 
+#[test]
+fn compact_batch_preserves_short_success_and_failure_before_large_successes() {
+    use crate::jobs::{AuditTarget, JobRegistry, RegistryLimits};
+    use crate::shared::present::compact_wire_len;
+
+    let reg = JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    });
+    let short = "branch-main\n";
+    let diagnostic = "check failed: marker\n";
+    let results = vec![
+        json!({"exit_code": 0, "log_id": "log-short", "stdout": short}),
+        json!({"exit_code": 0, "log_id": "log-a", "stdout": "a".repeat(15000)}),
+        json!({"exit_code": 0, "log_id": "log-b", "stdout": "b".repeat(15000)}),
+        json!({"exit_code": 1, "log_id": "log-fail", "stderr": diagnostic}),
+    ];
+    let outcome = BatchOutcome {
+        ok: false,
+        total: 4,
+        succeeded: 3,
+        failed: 1,
+        handed_off: 0,
+        not_started: 0,
+        duration_ms: 0,
+        handoff_summary: Vec::new(),
+        not_started_summary: Vec::new(),
+        failure_summary: Vec::new(),
+        success_log_summary: Vec::new(),
+        results,
+    };
+    for omit in [false, true] {
+        let fitted = fit_batch_to_compact_screen(
+            &mut outcome.clone(),
+            &[],
+            &reg,
+            omit,
+            COMPACT_SCREEN_BYTES,
+        );
+        assert!(compact_wire_len(&fitted, false) <= COMPACT_SCREEN_BYTES);
+        let items = &fitted["results"];
+        assert_eq!(items[0]["stdout"].as_str(), (!omit).then_some(short));
+        assert_eq!(items[1]["log_id"], "log-a");
+        assert_eq!(items[2]["log_id"], "log-b");
+        assert_eq!(items[3]["stderr"], diagnostic);
+    }
+}
+
 #[tokio::test]
 async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
     use crate::env::detect_bash;

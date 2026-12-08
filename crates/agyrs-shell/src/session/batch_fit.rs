@@ -1,6 +1,8 @@
 //! Compact-screen fitting (1024..=9800 B, plugin default 9216 B) for `exec_batch`: deferred log
 //! retention, single-item head/tail refit, passing-item compaction, and failure-priority tail shrinking.
 
+mod passing;
+
 use crate::exec::ProcessHandle;
 use crate::jobs::JobRegistry;
 use crate::session::foreground_result::{
@@ -12,6 +14,7 @@ use crate::shared::present::{
     binary_search_budget, compact_wire_len, estimate_fit_probe, exceeds_screen_budget,
 };
 use crate::shared::preview::{clip_json_utf8_bytes, clip_json_utf8_bytes_tail, json_content_len};
+use agyrs_core::budget::compute_water_fill_budgets;
 use serde_json::{Map, Value, json};
 
 const MIN_SINGLE_REFIT_ITEM_BUDGET: usize = 1_024;
@@ -57,9 +60,14 @@ pub(super) fn fit_batch_to_compact_screen(
         return fitted;
     }
 
-    // Step 2: Compact passing items that already have a retained `log_id` (strip inline
-    // stdout/stderr and redundant per-item `read_hint`, mark `output_omitted: true`).
-    compact_passing_items_with_log(outcome);
+    // Reserve the existing failures and handoffs, then share the remaining wire budget among successes.
+    passing::fit_passing_items(
+        outcome,
+        deferred_entries,
+        registry,
+        omit_passing_output,
+        budget,
+    );
     let val = serialize_outcome(outcome);
     if compact_wire_len(&val, false) <= budget {
         return val;
@@ -269,40 +277,6 @@ fn render_head_tail_into_map(
     (rendered.head_next_offsets, rendered.gap_unread_streams)
 }
 
-fn is_passing_item_with_log(item: &Value) -> bool {
-    item.get("exit_code").and_then(Value::as_i64) == Some(0)
-        && item.get("timed_out").and_then(Value::as_bool) != Some(true)
-        && item.get("kill_failed").and_then(Value::as_bool) != Some(true)
-        && item.get("still_running").and_then(Value::as_bool) != Some(true)
-        && item.get("log_id").and_then(Value::as_str).is_some()
-}
-
-fn compact_passing_items_with_log(outcome: &mut BatchOutcome) {
-    for item in &mut outcome.results {
-        if !is_passing_item_with_log(item) {
-            continue;
-        }
-        let Some(obj) = item.as_object_mut() else {
-            continue;
-        };
-        let had_inline = INLINE_STREAM_KEYS.iter().any(|k| {
-            obj.get(*k)
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        }) || obj.contains_key("read_hint");
-        if !had_inline {
-            continue;
-        }
-        for key in INLINE_STREAM_KEYS {
-            obj.remove(key);
-        }
-        obj.remove("previewOverlap");
-        obj.remove("read_hint");
-        obj.remove("truncated");
-        obj.insert("output_omitted".to_string(), json!(true));
-    }
-}
-
 fn non_empty_str_len(item: &Value, key: &str) -> usize {
     item.get(key)
         .and_then(Value::as_str)
@@ -407,7 +381,8 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
     }
 
     let usable = avail.saturating_sub(overhead);
-    let slot_budgets = water_fill_budgets(&active_slots, usable);
+    let sizes: Vec<_> = active_slots.iter().map(|(_, _, size)| *size).collect();
+    let slot_budgets = compute_water_fill_budgets(&sizes, usable);
     for (idx, item) in outcome.results.iter_mut().enumerate() {
         let Some(obj) = item.as_object_mut() else {
             continue;
@@ -681,19 +656,6 @@ fn measure_skeleton_len(outcome: &BatchOutcome) -> usize {
         }
     }
     compact_wire_len(&serialize_outcome(&clone), false)
-}
-
-fn water_fill_budgets(slots: &[(usize, &'static str, usize)], total_budget: usize) -> Vec<usize> {
-    let (n, mut remaining) = (slots.len(), total_budget);
-    let mut caps = vec![0usize; n];
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| slots[i].2);
-    for (pos, &idx) in order.iter().enumerate() {
-        let take = slots[idx].2.min(remaining / (n - pos));
-        caps[idx] = take;
-        remaining = remaining.saturating_sub(take);
-    }
-    caps
 }
 
 #[cfg(test)]
