@@ -171,4 +171,51 @@ fn repo_map_auto_mode_degrades_gracefully_under_tight_budget_and_supports_diff_s
         "{}",
         bad.text
     );
+
+    // Non-graph diff (README.md only) must fall back to global PageRank without claiming `1 seed(s)`.
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-m", "clean"]);
+    dir.write("README.md", "# Updated readme\n");
+    let non_graph_diff = block_on(run_repo_map_request(
+        RepoMapRequest {
+            diff: true,
+            ..RepoMapRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!non_graph_diff.is_error, "{}", non_graph_diff.text);
+    assert!(
+        non_graph_diff.text.contains("global PageRank")
+            && !non_graph_diff.text.contains("personalized;"),
+        "non-graph diff file must not claim personalized seeds:\n{}",
+        non_graph_diff.text
+    );
+
+    // Cold vs warm WorkspaceEngine parity check.
+    static MAP_TEST_ENGINE: std::sync::OnceLock<agyrs_core::workspace::WorkspaceEngine> =
+        std::sync::OnceLock::new();
+    let static_engine =
+        MAP_TEST_ENGINE.get_or_init(agyrs_core::workspace::WorkspaceEngine::new_default);
+    let cold_map = block_on(run_repo_map_request(
+        RepoMapRequest {
+            focus: vec!["src/mod_7.ts".to_string()],
+            ..RepoMapRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    let warm_map = block_on(run_repo_map_request(
+        RepoMapRequest {
+            focus: vec!["src/mod_7.ts".to_string()],
+            ..RepoMapRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(static_engine)),
+        analyzer(),
+    ));
+    assert!(!cold_map.is_error && !warm_map.is_error);
+    assert_eq!(cold_map.text, warm_map.text);
 }

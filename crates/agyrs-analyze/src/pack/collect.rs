@@ -163,6 +163,8 @@ pub(crate) struct CollectPackArgs<'a> {
     pub target_dirs: &'a [String],
     pub target_files: &'a [String],
     pub git_diff_files: &'a [String],
+    pub want_diff: bool,
+    pub git_incomplete: bool,
     pub include_globs: Option<&'a GlobSet>,
     pub exclude_globs: Option<&'a GlobSet>,
     pub from_deps: Option<usize>,
@@ -179,7 +181,7 @@ pub(crate) struct CollectPackArgs<'a> {
 fn build_ram_map(
     root: &Path,
     engine: Option<&WorkspaceEngine>,
-) -> HashMap<String, (Arc<str>, FileFingerprint)> {
+) -> HashMap<String, (PathBuf, Arc<str>, FileFingerprint)> {
     let mut ram_map = HashMap::new();
     let Some(eng) = engine else {
         return ram_map;
@@ -188,12 +190,15 @@ fn build_ram_map(
     if repo.root() != root {
         return ram_map;
     }
-    repo.sync_if_needed(true);
+    repo.sync_if_needed(false);
     let state = repo.read_state();
-    if state.initialized && state.content_loaded {
+    if state.initialized && !state.has_symlinks && state.content_loaded {
         for f in &state.files {
             if let Some(ref arc) = f.text {
-                ram_map.insert(f.rel_posix.clone(), (Arc::clone(arc), f.fingerprint));
+                ram_map.insert(
+                    f.rel_posix.clone(),
+                    (f.abs_path.clone(), Arc::clone(arc), f.fingerprint),
+                );
             }
         }
     }
@@ -224,7 +229,7 @@ fn should_keep_discovered(
 
 pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult {
     let mut candidates: BTreeMap<String, PackOrigin> = BTreeMap::new();
-    let mut scan_truncated = false;
+    let mut scan_truncated = args.git_incomplete;
 
     for rel in args.target_files {
         if should_keep_discovered(
@@ -258,7 +263,8 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
 
     let walk_roots: Vec<PathBuf> = if !args.target_dirs.is_empty() {
         args.target_dirs.iter().map(|d| args.root.join(d)).collect()
-    } else if args.include_globs.is_some()
+    } else if !args.want_diff
+        && args.include_globs.is_some()
         && args.target_files.is_empty()
         && args.git_diff_files.is_empty()
     {
@@ -343,7 +349,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
             });
             continue;
         }
-        if let Some((_, fp)) = ram_map.get(&rel) {
+        if let Some((_, _, fp)) = ram_map.get(&rel) {
             if fp.len > MAX_PACK_FILE_BYTES {
                 skipped.push(SkippedFile {
                     rel_path: rel,
@@ -370,115 +376,134 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
         eligible.push((rel, origin));
     }
 
-    let files_capped = eligible.len() > args.max_files;
-    eligible.truncate(args.max_files);
-
     enum PackEntryResult {
         Ok(PackedFile),
         Skip(SkippedFile),
     }
 
-    let processed: Vec<PackEntryResult> = eligible
-        .into_par_iter()
-        .map(|(rel, origin)| {
-            let abs = args.root.join(&rel);
-            let (raw, fp) = if let Some((arc, fp)) = ram_map.get(&rel) {
-                (arc.to_string(), Some(*fp))
-            } else {
-                match read_bounded_text(&abs, MAX_PACK_FILE_BYTES) {
-                    Some(t) => (t, None),
-                    None => {
-                        return PackEntryResult::Skip(SkippedFile {
-                            rel_path: rel,
-                            reason: "binary or unreadable",
-                        });
+    let mut files = Vec::with_capacity(args.max_files.min(eligible.len()));
+    let mut files_capped = false;
+    let batch_size = (args.max_files * 2).max(16);
+    let mut iter = eligible.into_iter();
+
+    loop {
+        let batch: Vec<(String, PackOrigin)> = iter.by_ref().take(batch_size).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let processed: Vec<PackEntryResult> = batch
+            .into_par_iter()
+            .map(|(rel, origin)| {
+                let (abs, raw, fp) = if let Some((ram_abs, arc, fp)) = ram_map.get(&rel) {
+                    (ram_abs.clone(), arc.to_string(), Some(*fp))
+                } else {
+                    let abs = args.root.join(&rel);
+                    match read_bounded_text(&abs, MAX_PACK_FILE_BYTES) {
+                        Some(t) => (abs, t, None),
+                        None => {
+                            return PackEntryResult::Skip(SkippedFile {
+                                rel_path: rel,
+                                reason: "binary or unreadable",
+                            });
+                        }
                     }
-                }
-            };
-            let normalized = normalize_crlf_cow(&raw);
-            let raw_lines = normalized.split('\n').count();
+                };
+                let normalized = normalize_crlf_cow(&raw);
+                let raw_lines = normalized.split('\n').count();
 
-            let want_skeleton = match args.compress {
-                PackCompressMode::None => false,
-                PackCompressMode::Deps => matches!(origin, PackOrigin::Dep(_)),
-                PackCompressMode::Skeleton => true,
-            };
+                let want_skeleton = match args.compress {
+                    PackCompressMode::None => false,
+                    PackCompressMode::Deps => matches!(origin, PackOrigin::Dep(_)),
+                    PackCompressMode::Skeleton => true,
+                };
 
-            let (body, skeletonized) = if want_skeleton {
-                if args.ast_analyzer.is_supported_path(&abs) {
-                    let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) =
-                        args.workspace_engine
-                        && let Some(fp) = fp
-                    {
-                        eng.ast_cache()
-                            .get_or_compute_bundle_canonical(
+                let (body, skeletonized) = if want_skeleton {
+                    if args.ast_analyzer.is_supported_path(&abs) {
+                        let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) =
+                            args.workspace_engine
+                            && let Some(fp) = fp
+                        {
+                            eng.ast_cache()
+                                .get_or_compute_bundle_canonical(
+                                    &abs,
+                                    fp,
+                                    &normalized,
+                                    args.ast_analyzer,
+                                    AstBundleRequest {
+                                        symbols: true,
+                                        noise_spans: false,
+                                        imports: false,
+                                    },
+                                )
+                                .symbols
+                                .unwrap_or_else(|| Arc::new(Vec::new()))
+                        } else {
+                            let line_vec: Vec<&str> = normalized.split('\n').collect();
+                            Arc::new(args.ast_analyzer.extract_symbols_with_lines(
                                 &abs,
-                                fp,
                                 &normalized,
-                                args.ast_analyzer,
-                                AstBundleRequest {
-                                    symbols: true,
-                                    noise_spans: false,
-                                    imports: false,
-                                },
-                            )
-                            .symbols
-                            .unwrap_or_else(|| Arc::new(Vec::new()))
-                    } else {
-                        let line_vec: Vec<&str> = normalized.split('\n').collect();
-                        Arc::new(args.ast_analyzer.extract_symbols_with_lines(
+                                &line_vec,
+                            ))
+                        };
+                        if let Some(skel) = args.ast_analyzer.render_file_skeleton(
                             &abs,
                             &normalized,
-                            &line_vec,
-                        ))
-                    };
-                    if let Some(skel) = args.ast_analyzer.render_file_skeleton(
-                        &abs,
-                        &normalized,
-                        &symbols_arc,
-                        false,
-                        SkeletonMode::Signatures,
-                    ) {
-                        (skel, true)
+                            &symbols_arc,
+                            false,
+                            SkeletonMode::Signatures,
+                        ) {
+                            (skel, true)
+                        } else {
+                            (
+                                format!("[no AST symbols extracted; {raw_lines} lines]"),
+                                true,
+                            )
+                        }
                     } else {
-                        (
-                            format!("[no AST symbols extracted; {raw_lines} lines]"),
-                            true,
-                        )
+                        (format!("[non-AST file; {raw_lines} lines]"), true)
                     }
+                } else if args.line_numbers {
+                    (format_with_line_numbers(&normalized), false)
                 } else {
-                    (format!("[non-AST file; {raw_lines} lines]"), true)
-                }
-            } else if args.line_numbers {
-                (format_with_line_numbers(&normalized), false)
-            } else {
-                (normalized.into_owned(), false)
-            };
+                    (normalized.into_owned(), false)
+                };
 
-            let bytes = body.len();
-            let lines = if body.is_empty() {
-                0
-            } else {
-                body.split('\n').count()
-            };
-            PackEntryResult::Ok(PackedFile {
-                lang_fence: lang_fence_for(&abs),
-                rel_path: rel,
-                origin,
-                skeletonized,
-                body,
-                lines,
-                bytes,
-                tokens_est: estimate_tokens(bytes),
+                let bytes = body.len();
+                let lines = if body.is_empty() {
+                    0
+                } else {
+                    body.split('\n').count()
+                };
+                PackEntryResult::Ok(PackedFile {
+                    lang_fence: lang_fence_for(&abs),
+                    rel_path: rel,
+                    origin,
+                    skeletonized,
+                    body,
+                    lines,
+                    bytes,
+                    tokens_est: estimate_tokens(bytes),
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    let mut files = Vec::new();
-    for item in processed {
-        match item {
-            PackEntryResult::Ok(pf) => files.push(pf),
-            PackEntryResult::Skip(sf) => skipped.push(sf),
+        for item in processed {
+            match item {
+                PackEntryResult::Ok(pf) => {
+                    if files.len() < args.max_files {
+                        files.push(pf);
+                    } else {
+                        files_capped = true;
+                    }
+                }
+                PackEntryResult::Skip(sf) => skipped.push(sf),
+            }
+        }
+        if files.len() >= args.max_files {
+            if !files_capped && iter.next().is_some() {
+                files_capped = true;
+            }
+            break;
         }
     }
 

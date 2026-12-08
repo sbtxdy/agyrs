@@ -5,7 +5,7 @@ mod format;
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start};
 use crate::diff_impact::callers::{
     CallerHit, CallerMatchKind, CallerSource, CallerTarget, MAX_CALLER_FILE_BYTES,
-    MAX_CALLER_SCAN_FILES, is_valid_ident_chars, scan_callers,
+    MAX_CALLER_SCAN_FILES, is_valid_ident_chars, scan_callers_with_filter,
 };
 use crate::diff_impact::callers_ctor::classify_constructor_target;
 use crate::diff_impact::signature::extract_signature_fingerprint_with_lang;
@@ -366,8 +366,11 @@ fn discover_definitions(
                 if repo.root() != root {
                     return None;
                 }
-                repo.sync_if_needed(true);
+                repo.sync_if_needed(false);
                 let state = repo.read_state();
+                if state.has_symlinks {
+                    return None;
+                }
                 let idx = *state.path_to_idx.get(def_rel)?;
                 let f = &state.files[idx];
                 Some((f.text.clone(), Some(f.fingerprint)))
@@ -713,23 +716,23 @@ pub async fn run_symbol_refs_request(
             def_exclusions,
         };
 
-        let fetch_cap = (max_results * 8).clamp(500, 2000);
-        let (mut reports, scan_truncated) = scan_callers(
+        let file_filter = |rel: &str| {
+            scope.matches(rel) && (!exclude_tests || test_base(Path::new(rel)).is_none())
+        };
+        let (mut reports, scan_truncated) = scan_callers_with_filter(
             &root,
             &[target],
-            fetch_cap,
+            usize::MAX,
             ast_analyzer.as_ref(),
             CallerSource::Workspace(workspace_engine),
             deadline,
+            Some(&file_filter),
         );
         let report = reports.pop();
-        let raw_total = report.as_ref().map_or(0, |r| r.total_hits);
         let mut hits: Vec<CallerHit> = report
             .map(|r| r.hits)
             .unwrap_or_default()
             .into_iter()
-            .filter(|h| scope.matches(&h.rel_path))
-            .filter(|h| !exclude_tests || test_base(Path::new(&h.rel_path)).is_none())
             .filter(|h| include_imports || h.priority < 2)
             .collect();
 
@@ -748,7 +751,7 @@ pub async fn run_symbol_refs_request(
         });
 
         let total_hits = hits.len();
-        let results_capped = raw_total > fetch_cap || total_hits > max_results;
+        let results_capped = total_hits > max_results;
         hits.truncate(max_results);
 
         render_symbol_refs(

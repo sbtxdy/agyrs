@@ -164,4 +164,74 @@ fn pack_context_supports_globs_diff_seeds_and_skeleton_compress() {
         "{}",
         bad.text
     );
+
+    // Clean repo with --diff --include "*.ts" must NOT fall back to scanning all *.ts files.
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-m", "clean again"]);
+    let clean_diff = block_on(run_pack_context_request(
+        PackRequest {
+            include: vec!["*.ts".to_string()],
+            diff: true,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!clean_diff.is_error, "{}", clean_diff.text);
+    assert!(
+        clean_diff.text.contains("No packable files matched."),
+        "clean diff with include glob must not scan whole repo:\n{}",
+        clean_diff.text
+    );
+
+    // Cold vs warm WorkspaceEngine parity check.
+    static PACK_TEST_ENGINE: std::sync::OnceLock<agyrs_core::workspace::WorkspaceEngine> =
+        std::sync::OnceLock::new();
+    let static_engine =
+        PACK_TEST_ENGINE.get_or_init(agyrs_core::workspace::WorkspaceEngine::new_default);
+    let cold_pack = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["src/keep.ts".to_string()],
+            compress: PackCompressMode::Skeleton,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    let warm_pack = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["src/keep.ts".to_string()],
+            compress: PackCompressMode::Skeleton,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(static_engine)),
+        analyzer(),
+    ));
+    assert!(!cold_pack.is_error && !warm_pack.is_error);
+    assert_eq!(cold_pack.text, warm_pack.text);
+
+    // Git NUL record truncation surfaces an incomplete_reason for list_changed_repo_files callers.
+    let truncated_out = agyrs_core::process::ExecOutput {
+        exit_code: Some(0),
+        stdout: "a.ts\0b.ts\0c.ts\0".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+        error: None,
+    };
+    let (paths, reason) = crate::diff_impact::git::parse_nul_path_records(
+        &truncated_out,
+        "git diff --name-only",
+        "changed files",
+        8,
+    );
+    assert_eq!(paths, vec!["a.ts".to_string()]);
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("truncated at 8 bytes")),
+        "expected truncation reason, got {reason:?}"
+    );
 }

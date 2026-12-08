@@ -37,6 +37,7 @@ pub(crate) struct RepoMapRenderInput<'a> {
     pub mode: RepoMapMode,
     pub exported_only: bool,
     pub scan_truncated: bool,
+    pub git_incomplete: bool,
     pub entries: &'a [RenderedMapEntry],
 }
 
@@ -97,6 +98,46 @@ fn try_build_blocks(
     }
 }
 
+fn render_body_with_header(
+    entries: &[RenderedMapEntry],
+    use_sigs_per_idx: &[bool],
+    budget: DualBudget,
+    make_header: &impl Fn(usize) -> String,
+) -> String {
+    // Pass 1: measure how many entries fit under the tightest header reservation, then emit exact header.
+    let probe_header = make_header(entries.len());
+    let mut body = String::new();
+    let mut rendered = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let block = format_entry_block(entry, use_sigs_per_idx[idx]);
+        let rem = entries.len().saturating_sub(idx + 1);
+        let reserve = if rem > 0 {
+            format!(
+                "\n... (+{rem} more ranked files omitted; raise --max-chars or use --mode names)"
+            )
+        } else {
+            String::new()
+        };
+        if budget.fits_joined(&probe_header, &body, &format!("{block}{reserve}")) {
+            body.push_str(&block);
+            rendered += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut out = make_header(rendered);
+    out.push_str(&body);
+    let omitted = entries.len().saturating_sub(rendered);
+    if omitted > 0 {
+        let _ = write!(
+            out,
+            "\n... (+{omitted} more ranked files omitted; raise --max-chars or use --mode names)"
+        );
+    }
+    enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
+}
+
 pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget) -> String {
     let ranking_kind = if input.seed_count > 0 {
         format!("personalized; {} seed(s)", input.seed_count)
@@ -104,7 +145,7 @@ pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget
         "global PageRank".to_string()
     };
     let mut flags = Vec::new();
-    if input.scan_truncated {
+    if input.scan_truncated || input.git_incomplete {
         flags.push("incomplete scan");
     }
     if !input.exported_only {
@@ -132,15 +173,19 @@ pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget
         )
     };
 
-    let (header_template, use_sigs_per_idx): (String, Vec<bool>) = match input.mode {
-        RepoMapMode::Signatures => (
-            make_header("signatures", input.entries.len()),
-            vec![true; input.entries.len()],
-        ),
-        RepoMapMode::Names => (
-            make_header("names", input.entries.len()),
-            vec![false; input.entries.len()],
-        ),
+    match input.mode {
+        RepoMapMode::Signatures => {
+            let sig_flags = vec![true; input.entries.len()];
+            render_body_with_header(input.entries, &sig_flags, budget, &|n| {
+                make_header("signatures", n)
+            })
+        }
+        RepoMapMode::Names => {
+            let name_flags = vec![false; input.entries.len()];
+            render_body_with_header(input.entries, &name_flags, budget, &|n| {
+                make_header("names", n)
+            })
+        }
         RepoMapMode::Auto => {
             let full_hdr = make_header("auto/signatures", input.entries.len());
             if let Some((full_out, _)) =
@@ -150,60 +195,30 @@ pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget
             }
 
             let hybrid_hdr = make_header("auto/adaptive", input.entries.len());
-            let mut chosen_cut = None;
-            // Find the largest top-K prefix that keeps Signatures while tail files fit as Names.
-            let mut lo = 0usize;
+            let mut chosen_cut = 0usize;
+            // Find the largest top-K prefix (>0) that keeps Signatures while tail files fit as Names.
+            let mut lo = 1usize;
             let mut hi = input.entries.len();
             while lo <= hi {
                 let mid = (lo + hi) / 2;
                 if try_build_blocks(input.entries, mid, budget, &hybrid_hdr).is_some() {
-                    chosen_cut = Some(mid);
+                    chosen_cut = mid;
                     lo = mid + 1;
-                } else if mid == 0 {
-                    break;
                 } else {
                     hi = mid - 1;
                 }
             }
-            if let Some(cut) = chosen_cut {
-                let (rendered, _) = try_build_blocks(input.entries, cut, budget, &hybrid_hdr)
-                    .unwrap_or_else(|| (hybrid_hdr.clone(), 0));
+            if chosen_cut > 0
+                && let Some((rendered, _)) =
+                    try_build_blocks(input.entries, chosen_cut, budget, &hybrid_hdr)
+            {
                 return enforce_char_and_byte_budget(&rendered, budget.chars, budget.bytes);
             }
-            (
-                make_header("auto/names", input.entries.len()),
-                vec![false; input.entries.len()],
-            )
-        }
-    };
 
-    let mut out = header_template;
-    let mut rendered = 0usize;
-    for (idx, entry) in input.entries.iter().enumerate() {
-        let block = format_entry_block(entry, use_sigs_per_idx[idx]);
-        let rem = input.entries.len().saturating_sub(idx + 1);
-        let reserve = if rem > 0 {
-            format!(
-                "\n... (+{rem} more ranked files omitted; raise --max-chars or use --mode names)"
-            )
-        } else {
-            String::new()
-        };
-        if budget.fits_joined(&out, &block, &reserve) {
-            out.push_str(&block);
-            rendered += 1;
-        } else {
-            break;
+            let name_flags = vec![false; input.entries.len()];
+            render_body_with_header(input.entries, &name_flags, budget, &|n| {
+                make_header("auto/names", n)
+            })
         }
     }
-
-    let omitted = input.entries.len().saturating_sub(rendered);
-    if omitted > 0 {
-        let _ = write!(
-            out,
-            "\n... (+{omitted} more ranked files omitted; raise --max-chars or use --mode names)"
-        );
-    }
-
-    enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
 }

@@ -295,6 +295,7 @@ pub async fn run_pack_context_request(
     }
 
     let mut git_diff_files = Vec::new();
+    let mut git_incomplete = false;
     if want_diff {
         let git_root = match resolve_repo_root(&root, deadline).await {
             Ok(gr) => gr,
@@ -311,7 +312,8 @@ pub async fn run_pack_context_request(
             Ok(files) => files,
             Err(err) => return ToolOutput::err(err),
         };
-        for rel in changed {
+        git_incomplete = changed.incomplete_reason.is_some();
+        for rel in changed.files {
             let abs = git_root.join(&rel);
             if let Some(in_root) = rel_posix_under(&root, &abs) {
                 git_diff_files.push(in_root);
@@ -331,6 +333,8 @@ pub async fn run_pack_context_request(
             target_dirs: &target_dirs,
             target_files: &target_files,
             git_diff_files: &git_diff_files,
+            want_diff,
+            git_incomplete,
             include_globs: include_globs.as_ref(),
             exclude_globs: exclude_globs.as_ref(),
             from_deps,

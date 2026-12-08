@@ -11,11 +11,12 @@ use agyrs_analyze::{
     parse_pack_compress_mode, parse_pack_from_json, run_pack_context_request,
 };
 use agyrs_core::paths::{
-    is_windows_drive_relative_path, is_windows_reserved_device_path, resolve_path,
+    canonicalize_best_effort, is_windows_drive_relative_path, is_windows_reserved_device_path,
+    resolve_path,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::Value;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -35,6 +36,12 @@ enum PreparePackOutcome {
     Immediate(CliOutcome),
 }
 
+fn is_git_internal_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['\\', '/'])
+        .any(|seg| seg.eq_ignore_ascii_case(".git"))
+}
+
 fn validate_and_resolve_out_file(raw: &str) -> Result<PathBuf, CliOutcome> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -46,6 +53,11 @@ fn validate_and_resolve_out_file(raw: &str) -> Result<PathBuf, CliOutcome> {
         return Err(CliOutcome::usage_err(
             "Error: --out path contains control characters.",
         ));
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: --out target looks like a directory path (trailing separator): {trimmed:?}"
+        )));
     }
     if is_windows_drive_relative_path(trimmed) {
         return Err(CliOutcome::usage_err(format!(
@@ -59,16 +71,20 @@ fn validate_and_resolve_out_file(raw: &str) -> Result<PathBuf, CliOutcome> {
     }
     let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let abs = resolve_path(trimmed, &proc_cwd);
-    if abs
-        .components()
-        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
-    {
+    let canon = canonicalize_best_effort(&abs);
+    if is_git_internal_path(&abs) || is_git_internal_path(&canon) {
         return Err(CliOutcome::usage_err(format!(
             "Error: refusing to write --out inside .git directory: {}",
             abs.display()
         )));
     }
-    if abs.is_dir() {
+    if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: refusing to overwrite symbolic link --out target: {}",
+            abs.display()
+        )));
+    }
+    if abs.is_dir() || canon.is_dir() {
         return Err(CliOutcome::usage_err(format!(
             "Error: --out target is an existing directory: {}",
             abs.display()
@@ -80,6 +96,13 @@ fn validate_and_resolve_out_file(raw: &str) -> Result<PathBuf, CliOutcome> {
 static PACK_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn write_packed_output_atomic(path: &Path, content: &str) -> Result<usize, String> {
+    let canon = canonicalize_best_effort(path);
+    if is_git_internal_path(path) || is_git_internal_path(&canon) {
+        return Err(format!(
+            "refusing to write --out inside .git directory: {}",
+            path.display()
+        ));
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -102,16 +125,8 @@ fn write_packed_output_atomic(path: &Path, content: &str) -> Result<usize, Strin
         )
     })?;
     if let Err(err) = std::fs::rename(&tmp_path, path) {
-        // Fallback if target already exists on a filesystem where rename doesn't replace.
-        if path.exists() && std::fs::remove_file(path).is_ok() {
-            if let Err(err2) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("failed to rename to '{}': {err2}", path.display()));
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("failed to rename to '{}': {err}", path.display()));
-        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to rename to '{}': {err}", path.display()));
     }
     Ok(byte_len)
 }
@@ -276,18 +291,21 @@ async fn prepare_pack_cli(
     if !exclude.is_empty() {
         request.exclude = exclude;
     }
-    if let Some(d) = diff {
-        request.diff = d;
-    }
     if let Some(b) = base {
         request.base = Some(b);
-        request.diff = true;
     }
     if let Some(s) = staged {
         request.staged = s;
-        if s {
-            request.diff = true;
-        }
+    }
+    if diff == Some(false) && (request.base.is_some() || request.staged) {
+        return Err(CliOutcome::usage_err(
+            "Error: --base/--staged cannot be combined with --diff=false.",
+        ));
+    }
+    if let Some(d) = diff {
+        request.diff = d;
+    } else if request.base.is_some() || request.staged {
+        request.diff = true;
     }
     if let Some(fd) = from_deps {
         request.from_deps = Some(fd);
@@ -464,6 +482,106 @@ mod tests {
         .err()
         .expect("reject .git out path");
         assert_eq!(git_err.exit_code, 2);
+
+        let git_upper_err = prepare_pack_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd,
+                "--out",
+                &dir.join(".GIT/hooks/pre-commit").to_string_lossy(),
+                "src",
+            ]),
+            None,
+        )
+        .await
+        .err()
+        .expect("reject case-variant .GIT out path");
+        assert_eq!(git_upper_err.exit_code, 2);
+
+        let trailing_err = prepare_pack_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd,
+                "--out",
+                &format!("{}/", dir.join("future_dir").to_string_lossy()),
+                "src",
+            ]),
+            None,
+        )
+        .await
+        .err()
+        .expect("reject trailing slash directory --out");
+        assert_eq!(trailing_err.exit_code, 2);
+
+        let diff_conflict = prepare_pack_cli(
+            &vec_s(&["--cwd", &cwd, "--diff=false", "--base", "HEAD", "src"]),
+            None,
+        )
+        .await
+        .err()
+        .expect("reject --diff=false with --base");
+        assert_eq!(diff_conflict.exit_code, 2);
+
+        // Junction pointing to .git must be blocked via canonicalize_best_effort.
+        let real_git = dir.join(".git");
+        let link_git = dir.join("git_junction");
+        std::fs::create_dir_all(&real_git).expect("mkdir .git");
+        let j_status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_git.to_string_lossy(),
+                &real_git.to_string_lossy(),
+            ])
+            .status()
+            .expect("run mklink /J");
+        if j_status.success() {
+            let j_err = prepare_pack_cli(
+                &vec_s(&[
+                    "--cwd",
+                    &cwd,
+                    "--out",
+                    &link_git.join("config").to_string_lossy(),
+                    "src",
+                ]),
+                None,
+            )
+            .await
+            .err()
+            .expect("reject junction into .git");
+            assert_eq!(j_err.exit_code, 2);
+        }
+
+        // Atomic write overwrites an existing file safely and preserves original on failure.
+        let atomic_target = dir.join("existing.md");
+        std::fs::write(&atomic_target, "original content").expect("seed existing.md");
+        let bytes =
+            write_packed_output_atomic(&atomic_target, "line1\r\nline2").expect("overwrite");
+        assert_eq!(bytes, "line1\nline2".len());
+        assert_eq!(
+            std::fs::read_to_string(&atomic_target).expect("read overwritten"),
+            "line1\nline2"
+        );
+
+        let mut perms = std::fs::metadata(&atomic_target)
+            .expect("meta")
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&atomic_target, perms).expect("set readonly");
+        let err_ro = write_packed_output_atomic(&atomic_target, "should not wipe");
+        assert!(err_ro.is_err(), "readonly target rename should fail");
+        assert_eq!(
+            std::fs::read_to_string(&atomic_target).expect("preserved after failed rename"),
+            "line1\nline2",
+            "existing file must NOT be deleted when rename fails"
+        );
+        let mut rw_perms = std::fs::metadata(&atomic_target)
+            .expect("meta")
+            .permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw_perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&atomic_target, rw_perms);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -221,3 +221,50 @@ fn symbol_refs_json_validation_and_warm_engine_parity() {
     assert!(!cold.is_error && !warm.is_error);
     assert_eq!(cold.text, warm.text);
 }
+
+#[test]
+fn symbol_refs_scoped_or_test_excluded_does_not_drop_hits_past_500() {
+    let dir = TempDirGuard::new("refs_over_500");
+    dir.write(
+        "package.json",
+        "{\n  \"name\": \"refs-500\",\n  \"private\": true\n}\n",
+    );
+    dir.write(
+        "src/core/api.ts",
+        "export function hotFn(v: number): number { return v + 1; }\n",
+    );
+    // 550 lines calling hotFn in tests/noise.test.ts (sorts before src/zz/caller.ts or fills >500).
+    let mut test_body = String::from("import { hotFn } from '../src/core/api';\n");
+    for i in 0..550 {
+        test_body.push_str(&format!("export const t_{i} = hotFn({i});\n"));
+    }
+    dir.write("tests/noise.test.ts", &test_body);
+    dir.write(
+        "src/zz/caller.ts",
+        "import { hotFn } from '../core/api';\nexport const prodHit = hotFn(99);\n",
+    );
+
+    let out_prod = block_on(run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "hotFn".to_string(),
+            def_file: Some("src/core/api.ts".to_string()),
+            paths: vec!["src/zz".to_string()],
+            exclude_tests: true,
+            ..SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!out_prod.is_error, "{}", out_prod.text);
+    assert!(
+        out_prod.text.contains("src/zz/caller.ts:2"),
+        "scoped production hit after >500 test hits must not be dropped:\n{}",
+        out_prod.text
+    );
+    assert!(
+        !out_prod.text.contains("tests/noise.test.ts"),
+        "tests/ must remain excluded:\n{}",
+        out_prod.text
+    );
+}

@@ -105,10 +105,6 @@ pub(crate) fn render_pack_context(
     compress: PackCompressMode,
     budget: DualBudget,
 ) -> String {
-    let total_bytes: usize = result.files.iter().map(|f| f.bytes).sum();
-    let total_tokens: usize = estimate_tokens(total_bytes);
-    let total_lines: usize = result.files.iter().map(|f| f.lines).sum();
-
     let mut flags = Vec::new();
     if let Some(scanned) = result.graph_scanned_files {
         flags.push(format!("graph: {scanned} files"));
@@ -125,23 +121,31 @@ pub(crate) fn render_pack_context(
         format!(" [{}]", flags.join("; "))
     };
 
-    let mut header = format!(
-        "Pack Context: {}/{} files ({total_lines}L, {total_bytes} B, ~{total_tokens} tok, compress: {}){flags_suffix}\n",
-        result.files.len(),
-        result.total_candidates,
-        compress.as_str()
-    );
+    let make_header = |shown_files: &[PackedFile]| -> String {
+        let total_bytes: usize = shown_files.iter().map(|f| f.bytes).sum();
+        let total_tokens: usize = estimate_tokens(total_bytes);
+        let total_lines: usize = shown_files.iter().map(|f| f.lines).sum();
+        format!(
+            "Pack Context: {}/{} files ({total_lines}L, {total_bytes} B, ~{total_tokens} tok, compress: {}){flags_suffix}\n",
+            shown_files.len(),
+            result.total_candidates,
+            compress.as_str()
+        )
+    };
 
     if result.files.is_empty() {
-        header.push_str(&format_skipped_section(&result.skipped));
-        header.push_str("\nNo packable files matched.");
-        return enforce_char_and_byte_budget(&header, budget.chars, budget.bytes);
+        let mut empty_out = make_header(&[]);
+        empty_out.push_str(&format_skipped_section(&result.skipped));
+        empty_out.push_str("\nNo packable files matched.");
+        return enforce_char_and_byte_budget(&empty_out, budget.chars, budget.bytes);
     }
 
+    let probe_header = make_header(&result.files);
+    let mut prefix = String::with_capacity(probe_header.len() + 512);
     let tree = render_ascii_tree(&result.files);
     let tree_block = format!("\nTree:\n```text\n{tree}\n```\n");
-    if budget.fits_joined(&header, &tree_block, "") {
-        header.push_str(&tree_block);
+    if budget.fits_joined(&probe_header, &tree_block, "") {
+        prefix.push_str(&tree_block);
     } else {
         let compact_tree = format!(
             "\nTree: {} files across {} roots (omitted under tight budget)\n",
@@ -153,18 +157,18 @@ pub(crate) fn render_pack_context(
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
         );
-        if budget.fits_joined(&header, &compact_tree, "") {
-            header.push_str(&compact_tree);
+        if budget.fits_joined(&probe_header, &compact_tree, "") {
+            prefix.push_str(&compact_tree);
         }
     }
 
     let skipped_sec = format_skipped_section(&result.skipped);
-    if !skipped_sec.is_empty() && budget.fits_joined(&header, &skipped_sec, "") {
-        header.push_str(&skipped_sec);
+    if !skipped_sec.is_empty() && budget.fits_joined(&probe_header, &prefix, &skipped_sec) {
+        prefix.push_str(&skipped_sec);
     }
 
-    let mut out = header;
     let total_files = result.files.len();
+    let mut body = String::new();
     let mut rendered = 0usize;
 
     for (idx, file) in result.files.iter().enumerate() {
@@ -177,13 +181,17 @@ pub(crate) fn render_pack_context(
         } else {
             String::new()
         };
-        if budget.fits_joined(&out, &block, &reserve) {
-            out.push_str(&block);
+        if budget.fits_joined(&probe_header, &prefix, &format!("{body}{block}{reserve}")) {
+            body.push_str(&block);
             rendered += 1;
         } else {
             break;
         }
     }
+
+    let mut out = make_header(&result.files[..rendered]);
+    out.push_str(&prefix);
+    out.push_str(&body);
 
     let omitted = total_files.saturating_sub(rendered);
     if omitted > 0 {

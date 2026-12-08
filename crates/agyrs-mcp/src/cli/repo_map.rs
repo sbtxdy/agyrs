@@ -146,18 +146,21 @@ async fn prepare_repo_map_cli(
     if !focus.is_empty() {
         request.focus = focus;
     }
-    if let Some(d) = diff {
-        request.diff = d;
-    }
     if let Some(b) = base {
         request.base = Some(b);
-        request.diff = true;
     }
     if let Some(s) = staged {
         request.staged = s;
-        if s {
-            request.diff = true;
-        }
+    }
+    if diff == Some(false) && (request.base.is_some() || request.staged) {
+        return Err(CliOutcome::usage_err(
+            "Error: --base/--staged cannot be combined with --diff=false.",
+        ));
+    }
+    if let Some(d) = diff {
+        request.diff = d;
+    } else if request.base.is_some() || request.staged {
+        request.diff = true;
     }
     if let Some(m) = mode {
         request.mode = m;
@@ -270,6 +273,15 @@ mod tests {
         };
         assert!(!json_override.request.exported_only);
         assert_eq!(json_override.request.mode, RepoMapMode::Signatures);
+
+        let diff_conflict = prepare_repo_map_cli(
+            &vec_s(&["--cwd", &cwd, "--diff=false", "--base", "HEAD"]),
+            None,
+        )
+        .await
+        .err()
+        .expect("reject --diff=false with --base");
+        assert_eq!(diff_conflict.exit_code, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -244,20 +244,20 @@ fn classify_targets(
 fn read_source_entry(
     root: &Path,
     rel_path: &str,
-    ram_map: &HashMap<String, (Arc<str>, FileFingerprint)>,
-) -> Option<(String, Option<FileFingerprint>)> {
-    if let Some((arc, fp)) = ram_map.get(rel_path) {
-        return Some((arc.to_string(), Some(*fp)));
+    ram_map: &HashMap<String, (std::path::PathBuf, Arc<str>, FileFingerprint)>,
+) -> Option<(std::path::PathBuf, String, Option<FileFingerprint>)> {
+    if let Some((abs, arc, fp)) = ram_map.get(rel_path) {
+        return Some((abs.clone(), arc.to_string(), Some(*fp)));
     }
     let abs = root.join(rel_path);
     let text = read_bounded_text(&abs, MAX_SKELETON_FILE_BYTES)?;
-    Some((text, None))
+    Some((abs, text, None))
 }
 
 fn collect_rendered_entries(
     nodes: &[RankedNode],
     root: &Path,
-    ram_map: &HashMap<String, (Arc<str>, FileFingerprint)>,
+    ram_map: &HashMap<String, (std::path::PathBuf, Arc<str>, FileFingerprint)>,
     ast_analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     max_files: usize,
@@ -270,9 +270,8 @@ fn collect_rendered_entries(
         let rendered_chunk: Vec<Option<RenderedMapEntry>> = chunk
             .par_iter()
             .map(|node| {
-                let (raw, fp) = read_source_entry(root, &node.rel_path, ram_map)?;
+                let (abs, raw, fp) = read_source_entry(root, &node.rel_path, ram_map)?;
                 let normalized = normalize_crlf_cow(&raw);
-                let abs = root.join(&node.rel_path);
                 let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) = engine
                     && let Some(fp) = fp
                 {
@@ -390,6 +389,7 @@ pub async fn run_repo_map_request(
     };
 
     let mut git_seed_rel_paths = Vec::new();
+    let mut git_incomplete = false;
     if want_diff {
         let git_root = match resolve_repo_root(&root, deadline).await {
             Ok(gr) => gr,
@@ -406,7 +406,8 @@ pub async fn run_repo_map_request(
             Ok(files) => files,
             Err(err) => return ToolOutput::err(err),
         };
-        for rel in changed {
+        git_incomplete = changed.incomplete_reason.is_some();
+        for rel in changed.files {
             let abs = git_root.join(&rel);
             if let Some(in_root) = rel_posix_under(&root, &abs) {
                 git_seed_rel_paths.push(in_root);
@@ -422,6 +423,7 @@ pub async fn run_repo_map_request(
     let rendered = spawn_rayon(move || {
         let snapshot =
             load_full_dep_graph(&root, ast_analyzer.as_ref(), workspace_engine, deadline);
+        let graph_files: HashSet<&str> = snapshot.all_files.iter().map(String::as_str).collect();
 
         let mut seeds = BTreeSet::new();
         for f in &snapshot.all_files {
@@ -434,7 +436,9 @@ pub async fn run_repo_map_request(
             }
         }
         for s in git_seed_rel_paths {
-            seeds.insert(s);
+            if graph_files.contains(s.as_str()) {
+                seeds.insert(s);
+            }
         }
 
         let eligible: BTreeSet<String> = snapshot
@@ -447,16 +451,20 @@ pub async fn run_repo_map_request(
 
         let ranked = rank_files_pagerank(&snapshot, &seeds, &eligible);
 
-        let mut ram_map: HashMap<String, (Arc<str>, FileFingerprint)> = HashMap::new();
+        let mut ram_map: HashMap<String, (std::path::PathBuf, Arc<str>, FileFingerprint)> =
+            HashMap::new();
         if let Some(eng) = workspace_engine {
             let repo = eng.get_or_create_repo(&root);
             if repo.root() == root {
-                repo.sync_if_needed(true);
+                repo.sync_if_needed(false);
                 let state = repo.read_state();
-                if state.initialized && state.content_loaded {
+                if state.initialized && !state.has_symlinks && state.content_loaded {
                     for f in &state.files {
                         if let Some(ref arc) = f.text {
-                            ram_map.insert(f.rel_posix.clone(), (Arc::clone(arc), f.fingerprint));
+                            ram_map.insert(
+                                f.rel_posix.clone(),
+                                (f.abs_path.clone(), Arc::clone(arc), f.fingerprint),
+                            );
                         }
                     }
                 }
@@ -481,6 +489,7 @@ pub async fn run_repo_map_request(
                 mode,
                 exported_only,
                 scan_truncated: snapshot.scan_truncated,
+                git_incomplete,
                 entries: &entries,
             },
             budget,

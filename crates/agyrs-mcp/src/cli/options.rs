@@ -338,7 +338,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--contextLines" | "--context_lines" if matches!(subcmd, "search" | "read") => {
             Some("Hint: use '-C' / '--context'.")
         }
-        "--maxResults" | "--max_results" if subcmd == "search" => {
+        "--maxResults" | "--max_results" if matches!(subcmd, "search" | "refs") => {
             Some("Hint: use '--max-results'.")
         }
         "--maxLineChars" | "--max_line_chars" if subcmd == "search" => {
@@ -359,8 +359,11 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--excludeStrings" | "--exclude_strings" if subcmd == "search" => {
             Some("Hint: use '--no-strings' (or '--code-only').")
         }
-        "--exportedOnly" | "--exported_only" if matches!(subcmd, "outline" | "repo-map") => {
-            Some("Hint: use '-e' / '--exported' (or '--exported-only' for `repo-map`).")
+        "--exportedOnly" | "--exported_only" if subcmd == "outline" => {
+            Some("Hint: use '-e' / '--exported'.")
+        }
+        "--exportedOnly" | "--exported_only" if subcmd == "repo-map" => {
+            Some("Hint: use '--exported-only' or '--all-symbols'.")
         }
         "--dryRun" | "--dry_run" if matches!(subcmd, "apply" | "checkpoint") => {
             Some("Hint: use '--dry-run'.")
@@ -402,6 +405,25 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         }
         "--includeExternal" | "--include_external" if subcmd == "dep-graph" => {
             Some("Hint: use '--external'.")
+        }
+        "--defFile" | "--def_file" if subcmd == "refs" => Some("Hint: use '--def-file <FILE>'."),
+        "--includeImports" | "--include_imports" if subcmd == "refs" => {
+            Some("Hint: use '--imports' or '--no-imports'.")
+        }
+        "--maxFiles" | "--max_files" if matches!(subcmd, "repo-map" | "pack") => {
+            Some("Hint: use '--max-files <N>'.")
+        }
+        "--excludeTests" | "--exclude_tests" if matches!(subcmd, "refs" | "repo-map" | "pack") => {
+            Some("Hint: use '--exclude-tests'.")
+        }
+        "--fromDeps" | "--from_deps" if subcmd == "pack" => {
+            Some("Hint: use '--from-deps[=<N>]' or '--deps'.")
+        }
+        "--includeRdeps" | "--include_rdeps" if subcmd == "pack" => {
+            Some("Hint: use '--include-rdeps'.")
+        }
+        "--lineNumbers" | "--line_numbers" if subcmd == "pack" => {
+            Some("Hint: use '--line-numbers' or '--no-line-numbers'.")
         }
         "--gitTimeoutMs" | "--git_timeout_ms" if subcmd == "snapshot" => {
             Some("Hint: use '--git-timeout-ms <MS>'.")

@@ -427,6 +427,11 @@ pub(crate) async fn list_untracked_files(
     parse_untracked_ls_files_output(&out, MAX_UNTRACKED_OUTPUT_BYTES)
 }
 
+pub(crate) struct ChangedRepoFiles {
+    pub files: Vec<String>,
+    pub incomplete_reason: Option<String>,
+}
+
 /// Lists deduplicated, sorted repo-relative POSIX paths for files added/copied/modified/renamed
 /// (plus untracked files when comparing against worktree) that currently exist on disk.
 pub(crate) async fn list_changed_repo_files(
@@ -434,7 +439,7 @@ pub(crate) async fn list_changed_repo_files(
     base: Option<&str>,
     staged: bool,
     deadline: Instant,
-) -> Result<Vec<String>, String> {
+) -> Result<ChangedRepoFiles, String> {
     let base_spec = validate_base_and_staged_spec(base, staged)?;
     if let Some(BaseRefSpec::Single(ref_name)) = &base_spec
         && ref_name == "HEAD"
@@ -512,12 +517,20 @@ pub(crate) async fn list_changed_repo_files(
         return Err(format_git_failure("git diff", &diff_out));
     }
 
-    let (diff_paths, _) = parse_nul_path_records(
+    let (diff_paths, diff_incomplete) = parse_nul_path_records(
         &diff_out,
         "git diff --name-only",
         "changed files",
         MAX_DIFF_OUTPUT_BYTES,
     );
+    let mut reasons = Vec::new();
+    if let Some(reason) = diff_incomplete {
+        reasons.push(reason);
+    }
+    if let Some(reason) = untracked.incomplete_reason {
+        reasons.push(reason);
+    }
+    let incomplete_reason = (!reasons.is_empty()).then(|| reasons.join("; "));
     let mut unique = BTreeSet::new();
     for rel in diff_paths.into_iter().chain(untracked.files) {
         let norm = rel.replace('\\', "/");
@@ -525,7 +538,10 @@ pub(crate) async fn list_changed_repo_files(
             unique.insert(norm);
         }
     }
-    Ok(unique.into_iter().collect())
+    Ok(ChangedRepoFiles {
+        files: unique.into_iter().collect(),
+        incomplete_reason,
+    })
 }
 
 #[cfg(test)]
