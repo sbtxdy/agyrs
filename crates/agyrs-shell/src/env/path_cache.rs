@@ -39,15 +39,19 @@ struct DirectPathCache {
 }
 
 impl DirectPathCache {
-    fn intern_env(&mut self, path_env: &str, pathext: &str) -> u64 {
-        if let Some(pos) = self
+    fn find_env(&mut self, path_env: &str, pathext: &str) -> Option<u64> {
+        let pos = self
             .envs
             .iter()
-            .position(|(_, p, pe)| p == path_env && pe == pathext)
-        {
-            let entry = self.envs.remove(pos);
-            let id = entry.0;
-            self.envs.insert(0, entry);
+            .position(|(_, p, pe)| p == path_env && pe == pathext)?;
+        let entry = self.envs.remove(pos);
+        let id = entry.0;
+        self.envs.insert(0, entry);
+        Some(id)
+    }
+
+    fn intern_env(&mut self, path_env: &str, pathext: &str) -> u64 {
+        if let Some(id) = self.find_env(path_env, pathext) {
             return id;
         }
         self.next_env_id = self.next_env_id.wrapping_add(1).max(1);
@@ -253,9 +257,8 @@ fn probe_local_path(
     LookupOutcome::Cacheable(None)
 }
 
-/// Resolve a bare native `.exe`/`.com` command along `path_env` + `pathext` using a bounded
-/// 256-entry local cache, returning `None` on UNC/relative paths, scripts, or shadowing matches.
-pub fn resolve_direct_executable(
+fn resolve_direct_executable_in(
+    cache_lock: &Mutex<DirectPathCache>,
     name: &str,
     path_env: &str,
     pathext: &str,
@@ -266,18 +269,19 @@ pub fn resolve_direct_executable(
     }
 
     let key_lower = name.to_ascii_lowercase();
-    let env_id = {
-        let mut cache = DIRECT_PATH_CACHE.lock();
-        let env_id = cache.intern_env(path_env, pathext);
-        if let Some(hit) = cache.get(env_id, mode, &key_lower) {
+    {
+        let mut cache = cache_lock.lock();
+        if let Some(env_id) = cache.find_env(path_env, pathext)
+            && let Some(hit) = cache.get(env_id, mode, &key_lower)
+        {
             return hit;
         }
-        env_id
-    };
+    }
 
     match probe_local_path(name, path_env, pathext, mode) {
         LookupOutcome::Cacheable(resolved) => {
-            let mut cache = DIRECT_PATH_CACHE.lock();
+            let mut cache = cache_lock.lock();
+            let env_id = cache.intern_env(path_env, pathext);
             cache.insert(env_id, mode, key_lower, resolved.clone());
             resolved
         }
@@ -285,10 +289,25 @@ pub fn resolve_direct_executable(
     }
 }
 
+fn invalidate_direct_exec_path_in(cache_lock: &Mutex<DirectPathCache>, path: &Path) {
+    let target = path.to_string_lossy().to_ascii_lowercase();
+    cache_lock.lock().invalidate_by_path(&target);
+}
+
+/// Resolve a bare native `.exe`/`.com` command along `path_env` + `pathext` using a bounded
+/// 256-entry local cache, returning `None` on UNC/relative paths, scripts, or shadowing matches.
+pub fn resolve_direct_executable(
+    name: &str,
+    path_env: &str,
+    pathext: &str,
+    mode: DirectResolveMode,
+) -> Option<PathBuf> {
+    resolve_direct_executable_in(&DIRECT_PATH_CACHE, name, path_env, pathext, mode)
+}
+
 /// Remove any cached direct-spawn entry resolving to `path` (case-insensitively on Windows).
 pub fn invalidate_direct_exec_path(path: &Path) {
-    let target = path.to_string_lossy().to_ascii_lowercase();
-    DIRECT_PATH_CACHE.lock().invalidate_by_path(&target);
+    invalidate_direct_exec_path_in(&DIRECT_PATH_CACHE, path);
 }
 
 /// Clear all cached direct-spawn `PATH` entries.

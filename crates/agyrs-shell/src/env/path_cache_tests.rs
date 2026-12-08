@@ -10,13 +10,14 @@ fn make_temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn caches_local_exe_and_honors_invalidate() {
-    clear_direct_exec_cache();
+    let cache = Mutex::new(DirectPathCache::default());
     let dir = make_temp_dir("hit");
     let exe = dir.join("mytool.exe");
     fs::write(&exe, b"MZ-test").expect("write fake exe");
 
     let path_env = dir.to_string_lossy().into_owned();
-    let first = resolve_direct_executable(
+    let first = resolve_direct_executable_in(
+        &cache,
         "mytool",
         &path_env,
         DEFAULT_PATHEXT,
@@ -26,7 +27,8 @@ fn caches_local_exe_and_honors_invalidate() {
 
     // Deleting the file hits the 30s positive cache until explicit invalidation.
     fs::remove_file(&exe).expect("remove exe");
-    let cached = resolve_direct_executable(
+    let cached = resolve_direct_executable_in(
+        &cache,
         "mytool",
         &path_env,
         DEFAULT_PATHEXT,
@@ -34,8 +36,9 @@ fn caches_local_exe_and_honors_invalidate() {
     );
     assert_eq!(cached.as_deref(), Some(exe.as_path()));
 
-    invalidate_direct_exec_path(&exe);
-    let after_invalidate = resolve_direct_executable(
+    invalidate_direct_exec_path_in(&cache, &exe);
+    let after_invalidate = resolve_direct_executable_in(
+        &cache,
         "mytool",
         &path_env,
         DEFAULT_PATHEXT,
@@ -48,7 +51,7 @@ fn caches_local_exe_and_honors_invalidate() {
 
 #[test]
 fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
-    clear_direct_exec_cache();
+    let cache = Mutex::new(DirectPathCache::default());
     let dir1 = make_temp_dir("shadow1");
     let dir2 = make_temp_dir("shadow2");
     let path_env = format!("{};{}", dir1.display(), dir2.display());
@@ -57,7 +60,13 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
     fs::write(dir1.join("shim.cmd"), b"@echo off\r\n").expect("write cmd");
     fs::write(dir2.join("shim.exe"), b"MZ-test").expect("write exe");
     assert_eq!(
-        resolve_direct_executable("shim", &path_env, DEFAULT_PATHEXT, DirectResolveMode::Bash),
+        resolve_direct_executable_in(
+            &cache,
+            "shim",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash
+        ),
         None
     );
 
@@ -65,7 +74,8 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
     fs::write(dir1.join("posixtool"), b"#!/bin/sh\necho ok\n").expect("write script");
     fs::write(dir2.join("posixtool.exe"), b"MZ-test").expect("write later exe");
     assert_eq!(
-        resolve_direct_executable(
+        resolve_direct_executable_in(
+            &cache,
             "posixtool",
             &path_env,
             DEFAULT_PATHEXT,
@@ -79,7 +89,8 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
     fs::write(dir1.join("coexist"), b"#!/bin/sh\n").expect("write script");
     fs::write(dir1.join("coexist.exe"), b"MZ-test").expect("write exe");
     assert_eq!(
-        resolve_direct_executable(
+        resolve_direct_executable_in(
+            &cache,
             "coexist",
             &path_env,
             DEFAULT_PATHEXT,
@@ -88,7 +99,8 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
         None
     );
     assert_eq!(
-        resolve_direct_executable(
+        resolve_direct_executable_in(
+            &cache,
             "coexist",
             &path_env,
             DEFAULT_PATHEXT,
@@ -102,7 +114,8 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
     fs::write(dir1.join("psscript.ps1"), b"Write-Output 1").expect("write ps1");
     fs::write(dir2.join("psscript.exe"), b"MZ-test").expect("write later exe");
     assert_eq!(
-        resolve_direct_executable(
+        resolve_direct_executable_in(
+            &cache,
             "psscript",
             &path_env,
             DEFAULT_PATHEXT,
@@ -117,7 +130,7 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
 
 #[test]
 fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
-    clear_direct_exec_cache();
+    let cache = Mutex::new(DirectPathCache::default());
     let dir = make_temp_dir("unc-rel");
     let exe = dir.join("localtool.exe");
     fs::write(&exe, b"MZ-test").expect("write exe");
@@ -125,7 +138,8 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
     // UNC share before local dir must bail out uncached.
     let unc_path = format!(r"\\server\share\bin;{}", dir.display());
     assert_eq!(
-        resolve_direct_executable(
+        resolve_direct_executable_in(
+            &cache,
             "localtool",
             &unc_path,
             DEFAULT_PATHEXT,
@@ -134,17 +148,22 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
         None
     );
     {
-        let cache = DIRECT_PATH_CACHE.lock();
+        let guard = cache.lock();
         assert!(
-            cache.entries.is_empty(),
-            "UNC paths must never populate DIRECT_PATH_CACHE"
+            guard.entries.is_empty(),
+            "UNC paths must never populate cache entries"
+        );
+        assert!(
+            guard.envs.is_empty(),
+            "UNC paths must never populate cache envs"
         );
     }
 
     // Relative entry before local dir must bail out uncached.
     let rel_path = format!(r".\bin;{}", dir.display());
     assert_eq!(
-        resolve_direct_executable(
+        resolve_direct_executable_in(
+            &cache,
             "localtool",
             &rel_path,
             DEFAULT_PATHEXT,
@@ -153,8 +172,9 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
         None
     );
     {
-        let cache = DIRECT_PATH_CACHE.lock();
-        assert!(cache.entries.is_empty());
+        let guard = cache.lock();
+        assert!(guard.entries.is_empty());
+        assert!(guard.envs.is_empty());
     }
 
     // WindowsApps alias must never be direct-spawned.
@@ -163,7 +183,8 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
     fs::write(winapps.join("aliasapp.exe"), b"MZ-alias").expect("write alias");
     let winapps_path = winapps.to_string_lossy().into_owned();
     assert_eq!(
-        resolve_direct_executable(
+        resolve_direct_executable_in(
+            &cache,
             "aliasapp",
             &winapps_path,
             DEFAULT_PATHEXT,
@@ -177,24 +198,61 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
 
 #[test]
 fn evicts_entries_past_256_bound() {
-    clear_direct_exec_cache();
+    let cache = Mutex::new(DirectPathCache::default());
     let dir = make_temp_dir("evict");
     let path_env = dir.to_string_lossy().into_owned();
 
     for i in 0..300 {
-        let _ = resolve_direct_executable(
+        let _ = resolve_direct_executable_in(
+            &cache,
             &format!("missing_cmd_{i}"),
             &path_env,
             DEFAULT_PATHEXT,
             DirectResolveMode::Bash,
         );
     }
-    let cache = DIRECT_PATH_CACHE.lock();
+    let guard = cache.lock();
     assert!(
-        cache.entries.len() <= MAX_CACHE_ENTRIES,
+        guard.entries.len() <= MAX_CACHE_ENTRIES,
         "cache size {} exceeded {MAX_CACHE_ENTRIES}",
-        cache.entries.len()
+        guard.entries.len()
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn public_global_resolve_and_invalidate_work_on_unique_temp_dir() {
+    let dir = make_temp_dir("global");
+    let exe = dir.join("globaltool.exe");
+    fs::write(&exe, b"MZ-test").expect("write global fake exe");
+    let path_env = dir.to_string_lossy().into_owned();
+
+    let first = resolve_direct_executable(
+        "globaltool",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(first.as_deref(), Some(exe.as_path()));
+
+    fs::remove_file(&exe).expect("remove global fake exe");
+    let cached = resolve_direct_executable(
+        "globaltool",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(cached.as_deref(), Some(exe.as_path()));
+
+    invalidate_direct_exec_path(&exe);
+    let after_invalidate = resolve_direct_executable(
+        "globaltool",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(after_invalidate, None);
 
     let _ = fs::remove_dir_all(&dir);
 }

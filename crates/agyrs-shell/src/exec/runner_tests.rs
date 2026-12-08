@@ -461,7 +461,6 @@ async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
 
 #[tokio::test]
 async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears() {
-    crate::env::clear_direct_exec_cache();
     let dir = std::env::temp_dir().join(format!("agyrs-direct-run-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let sys32 = crate::env::system32_dir();

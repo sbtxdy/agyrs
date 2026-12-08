@@ -1,5 +1,4 @@
 use super::*;
-use crate::env::clear_direct_exec_cache;
 use crate::exec::inputs::ExecOptions;
 use crate::shared::tools::ReachableExits;
 use std::fs;
@@ -29,7 +28,6 @@ fn make_request(runtime: Runtime, command: &str, env: Vec<(String, String)>) -> 
 
 #[test]
 fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
-    clear_direct_exec_cache();
     let dir = std::env::temp_dir().join(format!("agyrs-direct-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir).expect("mkdir");
     let fake_git = dir.join("git.exe");
