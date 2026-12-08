@@ -555,12 +555,18 @@ fn is_shell_builtin_or_alias(cmd: &str, runtime: Runtime) -> bool {
     }
 }
 
+fn is_non_msvc_direct_exe(cmd: &str) -> bool {
+    cmd.eq_ignore_ascii_case("cmd") || cmd.eq_ignore_ascii_case("cmd.exe")
+}
+
 fn has_msys_path_hazard(arg: &str) -> bool {
     arg.starts_with('/')
         || arg.contains(":/")
         || arg.contains("=/")
         || arg.contains(",/")
         || arg.contains(";/")
+        || arg.contains("@/")
+        || arg.contains("+/")
         || (arg.starts_with('-') && arg.contains('/'))
 }
 
@@ -580,7 +586,10 @@ pub(crate) fn try_prepare_direct_spawn(req: &LaunchRequest) -> Option<SpawnSpec>
     }
 
     let (cmd_name, args) = parse_simple_command(&req.command, req.runtime)?;
-    if !is_valid_bare_command_name(&cmd_name) || is_shell_builtin_or_alias(&cmd_name, req.runtime) {
+    if !is_valid_bare_command_name(&cmd_name)
+        || is_non_msvc_direct_exe(&cmd_name)
+        || is_shell_builtin_or_alias(&cmd_name, req.runtime)
+    {
         return None;
     }
 
@@ -614,6 +623,13 @@ pub(crate) fn try_prepare_direct_spawn(req: &LaunchRequest) -> Option<SpawnSpec>
     };
 
     let executable = resolve_direct_executable(&cmd_name, path_env, pathext, mode)?;
+    if executable
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_non_msvc_direct_exe)
+    {
+        return None;
+    }
     Some(SpawnSpec {
         executable,
         args,

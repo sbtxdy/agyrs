@@ -473,6 +473,10 @@ impl ExecutionService {
         drop(permit);
         if closed_during_handoff {
             let _ = handle.stop(KillReason::Shutdown, 0).await;
+            if job.is_running() {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(2_200), job.wait_finished()).await;
+            }
             self.jobs.discard_job(&job.job_id);
             let out = ExecOutcome::server_closed(
                 &admitted.audit_id,
@@ -836,5 +840,113 @@ mod tests {
             listed["jobs"].as_array().is_some_and(Vec::is_empty),
             "JobRegistry must retain no discarded handoff job: {listed}"
         );
+    }
+
+    #[tokio::test]
+    async fn closed_during_handoff_waits_for_job_settlement_and_discards_without_ghost_records() {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
+        else {
+            let _ = crate::shared::require_env_test(
+                "closed_during_handoff_waits_for_job_settlement_and_discards_without_ghost_records: Git Bash unavailable",
+            );
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-fg-close-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        }));
+        let svc = ExecutionService::with_config(ExecutionServiceConfig {
+            jobs,
+            workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+            spill_dir: Some(dir.join("spill")),
+            audit_target: AuditTarget::Disabled,
+            ..ExecutionServiceConfig::default()
+        });
+
+        // Fast-exiting process settles concurrently with `close()` + handoff so completion hooks
+        // must finish settling before `discard_job`, leaving zero ghost records or spill files.
+        let handle = launch(LaunchRequest {
+            runtime: Runtime::Bash,
+            executable: bash.path.clone(),
+            command: "echo fast-exit".to_string(),
+            cwd: dir.clone(),
+            wsl_context: None,
+            extra_env: Vec::new(),
+            env: Vec::new(),
+            stdin: None,
+            login: false,
+            options: ExecOptions::default(),
+            spill_dir: Some(dir.join("spill")),
+            stdout_tap: None,
+            stderr_tap: None,
+            reachable_exits: ReachableExits::all_mcp(),
+            session_id: None,
+            session_close: None,
+        })
+        .await
+        .expect("launch fast bash handle");
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle.wait_settled())
+            .await
+            .expect("fast command settles");
+
+        let handle_key = svc.tracked_handles.register_in_flight(Arc::clone(&handle));
+        let permit = svc
+            .semaphore
+            .acquire(
+                Instant::now() + Duration::from_secs(5),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("acquire permit");
+        let _ = svc.tracked_handles.drain_for_close();
+
+        let admitted = AdmittedLaunch {
+            runtime: Runtime::Bash,
+            executable: bash.path,
+            cwd: dir.clone(),
+            cwd_display: dir.to_string_lossy().into_owned(),
+            cwd_verified: true,
+            wsl_context: None,
+            env: Vec::new(),
+            path_conversion: false,
+            known_python_dir: None,
+            warnings: Vec::new(),
+            audit_id: "aud-fast-close-race".to_string(),
+            requested_timeout_ms: 5_000,
+            explicit_timeout: true,
+            foreground_budget_ms: 5_000,
+            call_start: Instant::now(),
+            batch_deadline: None,
+        };
+        let req = ExecuteRequest {
+            command: "echo fast-exit".to_string(),
+            ..ExecuteRequest::default()
+        };
+        let active = ActiveForeground {
+            permit,
+            handle: Arc::clone(&handle),
+            handle_key,
+            queued_ms: 0,
+            waited_in_queue: false,
+            rem_after_dir: Duration::from_secs(5),
+        };
+        let fg_opts = ForegroundRunOpts::default();
+
+        let res = svc
+            .settle_foreground_handoff(&req, &admitted, active, &fg_opts, false, false)
+            .await;
+        assert!(!res.clean_success);
+        assert_eq!(res.payload["error_code"], "SERVER_CLOSED");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap = svc.jobs().list_snapshot(true);
+        assert!(snap.jobs.is_empty(), "ghost jobs left: {:?}", snap.jobs);
+        assert!(snap.logs.is_empty(), "ghost logs left: {:?}", snap.logs);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

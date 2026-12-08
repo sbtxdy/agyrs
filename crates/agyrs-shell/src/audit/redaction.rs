@@ -405,10 +405,15 @@ fn strip_outer_quotes(seg: &str, allow_backtick_escape: bool) -> Option<(&str, &
 }
 
 fn extract_assignment_var_name(lhs: &str) -> Option<&str> {
-    let trimmed = lhs
-        .strip_prefix("$env:")
-        .or_else(|| lhs.strip_prefix("$ENV:"))
-        .unwrap_or(lhs);
+    let trimmed = if lhs
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"$env:"))
+    {
+        &lhs[5..]
+    } else {
+        lhs
+    };
     is_valid_env_ident(trimmed).then_some(trimmed)
 }
 

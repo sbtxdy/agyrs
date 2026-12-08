@@ -397,6 +397,13 @@ impl ExecutionService {
                         handle.arm_timeout(remaining);
                         if self.tracked_handles.remove_in_flight(tracked) {
                             let _ = handle.stop(KillReason::Shutdown, 0).await;
+                            if job.is_running() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(2_200),
+                                    job.wait_finished(),
+                                )
+                                .await;
+                            }
                             self.jobs.discard_job(&job.job_id);
                             return InlineVerifyOutput::stopped(KillReason::Shutdown);
                         }

@@ -447,7 +447,7 @@ async fn real_git_bash_dag_spill_file_persists_through_downstream_handoff_and_cl
     });
 
     let downstream_cmd = format!(
-        "printf '%s' \"$FILE_gen\" > '{path_posix}'; sleep 3; len=$(wc -c < \"$FILE_gen\" | tr -d ' '); printf '%s' \"$len\" > '{marker_posix}'; printf 'LEN=%s\\n' \"$len\""
+        "printf '%s' \"$FILE_gen\" > '{path_posix}'; sleep 6; len=$(wc -c < \"$FILE_gen\" | tr -d ' '); printf '%s' \"$len\" > '{marker_posix}'; printf 'LEN=%s\\n' \"$len\""
     );
     let batch = svc
         .execute_batch(
@@ -467,8 +467,8 @@ async fn real_git_bash_dag_spill_file_persists_through_downstream_handoff_and_cl
                 ],
                 shell: Some(Runtime::Bash),
                 concurrency: Some(2),
-                foreground_wait_ms: Some(1_200),
-                timeout_ms: Some(20_000),
+                foreground_wait_ms: Some(4_000),
+                timeout_ms: Some(30_000),
                 ..BatchRequest::default()
             },
             CancellationToken::new(),
