@@ -1866,7 +1866,7 @@ mod tests {
         .expect("write id_ed25519");
         fs::write(
             work.path().join(".git").join("config"),
-            "url = https://oauth2:secret-git-token@example.com/repo.git\n",
+            "git-secret-marker-xyz\n",
         )
         .expect("write .git/config");
         fs::write(
@@ -1954,7 +1954,8 @@ mod tests {
             "super-secret-pem",
             "_authToken=secret",
             "OPENSSH_PRIVATE_KEY",
-            "secret-git-token",
+            "git-secret-marker-xyz",
+            "Source context (.git/config",
             "super-secret-aws",
             "secret-ssh-cfg",
             "super-secret-kube",
