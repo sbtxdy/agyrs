@@ -130,7 +130,7 @@ node scripts/verify-install.mjs --check-source
 </p>
 
 - **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
-- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`agyrs diff-impact` 调用方影响面与 `agyrs dep-graph` Tarjan 环检测。
+- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`agyrs diff-impact` 调用方影响面、`agyrs dep-graph` Tarjan 环检测、`agyrs refs` 导入优先级符号引用、`agyrs repo-map` PageRank 骨架图与 `agyrs pack` 依赖闭包打包。
 - **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 检查（`syntax_check` 默认 `warn`，设为 `strict` 时拦截新增语法错误）、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verify_cwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail` 默认 `false`，设为 `true` 时校验失败会撤回本次编辑）。
 - **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、布尔环境变量失败即闭（fail-closed）校验、按 profile 与只读权限作用域裁剪的 4 份 MCP Skill Prompt/Resource（`skill://agyrs-*/SKILL.md`）、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
 
@@ -150,6 +150,9 @@ node scripts/verify-install.mjs --check-source
 | `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`syntax_check`、`strict_rev`、`verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、改后 `[api-impact]` 轻预警 |
 | `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
 | `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
+| `agyrs refs` | 零 LSP AST 定义发现与跨文件引用 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、自动发现定义与 `--def-file` 锚定、构造函数调用匹配、按导入关系分层排序（`--no-imports` / `--exclude-tests`） |
+| `agyrs repo-map` | Personalized PageRank 全仓 AST 骨架图 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、全局 / `--focus` / `--diff` 图排序、`DualBudget` 下的 `auto`/`signatures`/`names` 自适应降级骨架 |
+| `agyrs pack` | 带目录树与 Token 统计的依赖打包器 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、路径/Glob/`--diff` + `--from-deps` 闭包、`--compress none\|deps\|skeleton`、跳过二进制与 lockfile、支持 `--out` 原子落盘 |
 | `agyrs verify` | 压缩噪声的构建/测试校验器 | 受控 `CI=1 NO_COLOR=1` 捕获、短通过原样保留、Cargo 多目标汇总、按根因折叠重复诊断，附多处源码上下文 |
 | `session-start` / `agyrs snapshot` | 毫秒级工作区速览（`SessionStart` 钩子） | 并发运行 `git log` 和 `git status`（拆分 `Modified`/`Untracked`）+ 项目清单与顶层目录树 + 规则超限预警 |
 

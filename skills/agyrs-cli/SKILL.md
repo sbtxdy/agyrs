@@ -1,6 +1,6 @@
 ---
 name: agyrs-cli
-description: Standalone agyrs CLI playbook (snapshot, search, outline, read, apply, checkpoint, diff-impact, dep-graph, affected-tests, verify) for subagents and shell/CI fallback.
+description: Standalone agyrs CLI playbook (snapshot, search, outline, read, apply, checkpoint, diff-impact, dep-graph, affected-tests, refs, repo-map, pack, verify) for subagents and shell/CI fallback.
 ---
 
 # `agyrs` CLI Playbook (No-MCP / Shell Fallback)
@@ -37,10 +37,13 @@ agyrs checkpoint mark before-refactor
 agyrs checkpoint diff before-refactor
 agyrs checkpoint rollback before-refactor --path src/config.rs --dry-run
 
-# Diff impact, affected tests, dep graph, verify & schema
+# Diff impact, affected tests, dep graph, refs, repo-map, pack, verify & schema
 agyrs diff-impact --base main...WORKTREE --with-tests
 agyrs affected-tests crates/agyrs-core/src/lib.rs
 agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both --depth 2
+agyrs refs Client::new --def-file src/client.rs --exclude-tests
+agyrs repo-map --focus src/api --mode auto --max-files 30
+agyrs pack src/api --from-deps 1 --compress deps --out context.md
 agyrs verify --timeout 120 cargo test -p agyrs-mcp
 agyrs schema batch_search --pretty
 # Warm-index reuse: auto-reuses active `agyrs mcp --ipc` (pass `--no-ipc` or `AGYRS_NO_IPC=1` to bypass).

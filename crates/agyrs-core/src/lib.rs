@@ -230,6 +230,15 @@ pub struct AstBundle {
     pub imports: Vec<ImportedModule>,
 }
 
+/// Skeleton rendering style shared between `quick_outline`, `repo_map`, and `pack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkeletonMode {
+    #[default]
+    Signatures,
+    Names,
+}
+
 /// Dependency-inversion boundary so downstream crates (`agyrs-search`, `agyrs-edits`, `agyrs-analyze`)
 /// can consume Tree-sitter symbols, syntax checks, noise spans, and imports without depending
 /// directly on `agyrs-outline` or its C grammars.
@@ -316,6 +325,65 @@ pub trait AstAnalyzer: Send + Sync {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    /// Renders compact file skeleton lines (API signatures or grouped symbol names) without
+    /// file headers, returning `None` when no symbols are available.
+    fn render_file_skeleton(
+        &self,
+        _path: &Path,
+        _source: &str,
+        symbols: &[OutlineSymbol],
+        exported_only: bool,
+        mode: SkeletonMode,
+    ) -> Option<String> {
+        if symbols.is_empty() {
+            return None;
+        }
+        let mut selected: Vec<&OutlineSymbol> = symbols
+            .iter()
+            .filter(|s| !exported_only || s.exported)
+            .collect();
+        if selected.is_empty() && exported_only {
+            selected = symbols.iter().collect();
+        }
+        if selected.is_empty() {
+            return None;
+        }
+        match mode {
+            SkeletonMode::Names => {
+                let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+                for sym in selected {
+                    if let Some((_, names)) = groups.iter_mut().find(|(k, _)| *k == sym.kind) {
+                        if !names.contains(&sym.name.as_str()) {
+                            names.push(sym.name.as_str());
+                        }
+                    } else {
+                        groups.push((sym.kind.as_str(), vec![sym.name.as_str()]));
+                    }
+                }
+                let lines: Vec<String> = groups
+                    .into_iter()
+                    .map(|(kind, names)| format!("  {kind}: {}", names.join(", ")))
+                    .collect();
+                Some(lines.join("\n"))
+            }
+            SkeletonMode::Signatures => {
+                let lines: Vec<String> = selected
+                    .into_iter()
+                    .map(|sym| {
+                        format!(
+                            "  {} {} (L{}-L{})",
+                            sym.kind,
+                            sym.name,
+                            sym.start_line,
+                            sym.end_line.max(sym.start_line)
+                        )
+                    })
+                    .collect();
+                Some(lines.join("\n"))
+            }
         }
     }
 }

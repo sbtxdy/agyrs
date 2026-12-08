@@ -273,7 +273,15 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--maxChars" | "--max_chars"
             if matches!(
                 subcmd,
-                "search" | "outline" | "read" | "verify" | "diff-impact" | "dep-graph"
+                "search"
+                    | "outline"
+                    | "read"
+                    | "verify"
+                    | "diff-impact"
+                    | "dep-graph"
+                    | "refs"
+                    | "repo-map"
+                    | "pack"
             ) =>
         {
             Some("Hint: MCP field 'max_chars' maps to CLI flag '--max-chars'.")
@@ -303,9 +311,16 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--slices" if subcmd == "read" => Some(
             "Hint: pass slice locators as positional arguments or via --json-stdin / --json-file <FILE>.",
         ),
-        "--paths" if matches!(subcmd, "outline" | "diff-impact" | "dep-graph") => Some(
-            "Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.",
-        ),
+        "--paths"
+            if matches!(
+                subcmd,
+                "outline" | "diff-impact" | "dep-graph" | "refs" | "repo-map" | "pack"
+            ) =>
+        {
+            Some(
+                "Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.",
+            )
+        }
         "--paths" if subcmd == "checkpoint" => Some(
             "Hint: use repeatable '--path <FILE>' (or pass JSON via --json-stdin / --json-file <FILE>).",
         ),
@@ -323,7 +338,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--contextLines" | "--context_lines" if matches!(subcmd, "search" | "read") => {
             Some("Hint: use '-C' / '--context'.")
         }
-        "--maxResults" | "--max_results" if subcmd == "search" => {
+        "--maxResults" | "--max_results" if matches!(subcmd, "search" | "refs") => {
             Some("Hint: use '--max-results'.")
         }
         "--maxLineChars" | "--max_line_chars" if subcmd == "search" => {
@@ -346,6 +361,9 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         }
         "--exportedOnly" | "--exported_only" if subcmd == "outline" => {
             Some("Hint: use '-e' / '--exported'.")
+        }
+        "--exportedOnly" | "--exported_only" if subcmd == "repo-map" => {
+            Some("Hint: use '--exported-only' or '--all-symbols'.")
         }
         "--dryRun" | "--dry_run" if matches!(subcmd, "apply" | "checkpoint") => {
             Some("Hint: use '--dry-run'.")
@@ -387,6 +405,25 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         }
         "--includeExternal" | "--include_external" if subcmd == "dep-graph" => {
             Some("Hint: use '--external'.")
+        }
+        "--defFile" | "--def_file" if subcmd == "refs" => Some("Hint: use '--def-file <FILE>'."),
+        "--includeImports" | "--include_imports" if subcmd == "refs" => {
+            Some("Hint: use '--imports' or '--no-imports'.")
+        }
+        "--maxFiles" | "--max_files" if matches!(subcmd, "repo-map" | "pack") => {
+            Some("Hint: use '--max-files <N>'.")
+        }
+        "--excludeTests" | "--exclude_tests" if matches!(subcmd, "refs" | "repo-map" | "pack") => {
+            Some("Hint: use '--exclude-tests'.")
+        }
+        "--fromDeps" | "--from_deps" if subcmd == "pack" => {
+            Some("Hint: use '--from-deps[=<N>]' or '--deps'.")
+        }
+        "--includeRdeps" | "--include_rdeps" if subcmd == "pack" => {
+            Some("Hint: use '--include-rdeps'.")
+        }
+        "--lineNumbers" | "--line_numbers" if subcmd == "pack" => {
+            Some("Hint: use '--line-numbers' or '--no-line-numbers'.")
         }
         "--gitTimeoutMs" | "--git_timeout_ms" if subcmd == "snapshot" => {
             Some("Hint: use '--git-timeout-ms <MS>'.")

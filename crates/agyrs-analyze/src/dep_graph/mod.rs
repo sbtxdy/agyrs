@@ -21,10 +21,11 @@ use agyrs_core::paths::{
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use format::render_dep_graph;
+pub(crate) use graph::FullDepGraphSnapshot;
 use graph::build_dependency_graph;
 use resolve::ImportResolver;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -550,12 +551,154 @@ pub(crate) fn reverse_dependents(
         deadline,
     };
     if engine
-        .and_then(|engine| cache::execute_cached(&opts, analyzer, engine, Some(&mut reached)))
+        .and_then(|engine| {
+            cache::execute_cached(
+                &opts,
+                analyzer,
+                engine,
+                cache::CachedGraphSink::Reverse(&mut reached),
+            )
+        })
         .is_none()
     {
         execute_disk_graph(opts, analyzer, Some(&mut reached));
     }
     reached
+}
+
+/// Loads the full repository dependency graph (preferring warm `WorkspaceEngine` cache).
+pub(crate) fn load_full_dep_graph(
+    root: &Path,
+    analyzer: &dyn AstAnalyzer,
+    engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
+    deadline: Instant,
+) -> FullDepGraphSnapshot {
+    let canon_root = canonicalize_best_effort(root);
+    let opts = DepGraphOpts {
+        root: canon_root.clone(),
+        input_cwd: canon_root,
+        raw_paths: Vec::new(),
+        direction: DepDirection::Both,
+        depth: 1,
+        detect_cycles: false,
+        include_external: false,
+        max_chars: 0,
+        max_bytes: 0,
+        deadline,
+    };
+    if let Some(engine) = engine {
+        let mut slot = None;
+        if cache::execute_cached(
+            &opts,
+            analyzer,
+            engine,
+            cache::CachedGraphSink::FullSnapshot(&mut slot),
+        )
+        .is_some()
+            && let Some(snap) = slot
+        {
+            return snap;
+        }
+    }
+    execute_full_dep_graph_disk(opts, analyzer)
+}
+
+fn execute_full_dep_graph_disk(
+    opts: DepGraphOpts,
+    ast_analyzer: &dyn AstAnalyzer,
+) -> FullDepGraphSnapshot {
+    let walked = walk_repo_files(
+        &opts.root,
+        &opts.root,
+        MAX_KNOWN_FILES,
+        opts.deadline,
+        |_, _| true,
+    );
+    let mut known_files: HashSet<String> = HashSet::with_capacity(walked.files.len());
+    let mut supported_abs_map: HashMap<String, PathBuf> = HashMap::new();
+    let mut supported_list: Vec<(String, PathBuf)> = Vec::new();
+    let mut all_files: Vec<String> = Vec::new();
+    let mut scan_truncated = walked.truncated;
+
+    for wf in walked.files {
+        known_files.insert(wf.rel_path.clone());
+        if is_dep_graph_source_path(&wf.abs_path, ast_analyzer) {
+            if supported_list.len() < MAX_SCAN_FILES {
+                all_files.push(wf.rel_path.clone());
+                supported_list.push((wf.rel_path.clone(), wf.abs_path.clone()));
+                supported_abs_map.insert(wf.rel_path, wf.abs_path);
+            } else {
+                scan_truncated = true;
+            }
+        }
+    }
+
+    let resolver = ImportResolver::build(&opts.root, known_files);
+    let built = build_dependency_graph(
+        &opts,
+        &[],
+        &HashSet::new(),
+        supported_list,
+        &supported_abs_map,
+        ast_analyzer,
+        &resolver,
+    );
+    all_files.sort_unstable();
+    FullDepGraphSnapshot {
+        forward_edges: built.forward_edges,
+        reverse_edges: built.reverse_edges,
+        all_files,
+        scanned_files: built.scanned_files,
+        scan_truncated: scan_truncated || built.scan_truncated,
+    }
+}
+
+/// Computes BFS dependency closure from `seeds`, returning minimum hop distance `1..=depth`.
+pub(crate) fn expand_dep_closure(
+    seeds: &[String],
+    direction: DepDirection,
+    depth: usize,
+    graph: &FullDepGraphSnapshot,
+) -> BTreeMap<String, usize> {
+    let mut visited: HashSet<String> = seeds.iter().cloned().collect();
+    let mut frontier: Vec<String> = Vec::new();
+    let mut seen_frontier: HashSet<String> = HashSet::new();
+    for s in seeds {
+        if seen_frontier.insert(s.clone()) {
+            frontier.push(s.clone());
+        }
+    }
+    let mut discovered: BTreeMap<String, usize> = BTreeMap::new();
+    for hop in 1..=depth {
+        let mut next: Vec<String> = Vec::new();
+        for cur in &frontier {
+            if direction.include_deps()
+                && let Some(nbs) = graph.forward_edges.get(cur)
+            {
+                for nb in nbs {
+                    if visited.insert(nb.clone()) {
+                        discovered.insert(nb.clone(), hop);
+                        next.push(nb.clone());
+                    }
+                }
+            }
+            if direction.include_rdeps()
+                && let Some(nbs) = graph.reverse_edges.get(cur)
+            {
+                for nb in nbs {
+                    if visited.insert(nb.clone()) {
+                        discovered.insert(nb.clone(), hop);
+                        next.push(nb.clone());
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    discovered
 }
 
 fn execute_disk_graph(

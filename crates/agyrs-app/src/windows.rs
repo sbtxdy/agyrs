@@ -186,6 +186,9 @@ pub fn run(args: Vec<String>) -> ! {
         "diff_impact" => sub = "diff-impact".to_owned(),
         "dep_graph" => sub = "dep-graph".to_owned(),
         "affected_tests" => sub = "affected-tests".to_owned(),
+        "symbol_refs" => sub = "refs".to_owned(),
+        "repo_map" => sub = "repo-map".to_owned(),
+        "pack_context" => sub = "pack".to_owned(),
         _ => {}
     }
     if !is_cli_subcommand(&sub) {

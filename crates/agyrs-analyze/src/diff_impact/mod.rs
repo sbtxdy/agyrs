@@ -1,7 +1,7 @@
 //! `diff_impact`: AST-level Git diff summary + signature-change blast radius analysis.
 
 pub(crate) mod callers;
-mod callers_ctor;
+pub(crate) mod callers_ctor;
 mod callers_git;
 pub(crate) mod diff_parse;
 pub(crate) mod format;
@@ -29,7 +29,8 @@ use format::{DiffImpactRenderInput, format_diff_impact_output, format_no_diff_ou
 use git::{
     BaseRefSpec, ContentSource, GIT_DIFF_TIMEOUT_MS, MAX_DIFF_OUTPUT_BYTES, UntrackedScanResult,
     build_diff_pathspec_args, format_git_failure, git_has_head, git_merge_base, git_ok,
-    list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git, validate_git_base_ref,
+    list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git,
+    validate_base_and_staged_spec,
 };
 use odb::{BlobFetchRequest, batch_load_git_blobs, batch_load_worktree_files};
 use rayon::prelude::*;
@@ -154,32 +155,7 @@ fn validate_base_and_staged(
     base: Option<&str>,
     staged: bool,
 ) -> Result<Option<BaseRefSpec>, ToolOutput> {
-    let base_spec = match base {
-        None => None,
-        Some(raw) if raw.trim().is_empty() => None,
-        Some(raw) => match validate_git_base_ref(raw) {
-            Ok(spec) => Some(spec),
-            Err(e) => return Err(ToolOutput::err(e)),
-        },
-    };
-
-    if staged {
-        match base_spec {
-            Some(BaseRefSpec::ThreeDotWorktree { .. }) => {
-                return Err(ToolOutput::err(
-                    "Error: 'base' with '...WORKTREE' cannot be combined with 'staged: true'.",
-                ));
-            }
-            Some(BaseRefSpec::TwoDot { .. } | BaseRefSpec::ThreeDot { .. }) => {
-                return Err(ToolOutput::err(
-                    "Error: 'base' cannot be a commit range ('..' / '...') when 'staged' is true.",
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    Ok(base_spec)
+    validate_base_and_staged_spec(base, staged).map_err(ToolOutput::err)
 }
 
 pub fn parse_diff_impact_from_json(args: &Value) -> Result<DiffImpactRequest, ToolOutput> {

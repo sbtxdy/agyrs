@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub(super) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
-pub(super) const MAX_CALLER_SCAN_FILES: usize = 10_000;
+pub(crate) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CALLER_SCAN_FILES: usize = 10_000;
 pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 24;
 const MAX_SNIPPET_CHARS: usize = 120;
 
@@ -139,7 +139,7 @@ pub(super) fn has_ident_boundary_before(prefix: &str) -> bool {
     !prefix.chars().next_back().is_some_and(is_ident_char)
 }
 
-pub(super) fn is_valid_ident_chars(bare_name: &str) -> bool {
+pub(crate) fn is_valid_ident_chars(bare_name: &str) -> bool {
     !bare_name.is_empty()
         && !bare_name.chars().next().is_some_and(|c| c.is_ascii_digit())
         && bare_name.chars().all(is_ident_char)
@@ -322,6 +322,26 @@ pub(crate) fn scan_callers(
     source: CallerSource<'_>,
     deadline: Instant,
 ) -> (Vec<CallerReport>, bool /* scan_truncated */) {
+    scan_callers_with_filter(
+        repo_root,
+        targets,
+        max_callers_per_symbol,
+        ast_analyzer,
+        source,
+        deadline,
+        None,
+    )
+}
+
+pub(crate) fn scan_callers_with_filter(
+    repo_root: &Path,
+    targets: &[CallerTarget],
+    max_callers_per_symbol: usize,
+    ast_analyzer: &dyn AstAnalyzer,
+    source: CallerSource<'_>,
+    deadline: Instant,
+    file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> (Vec<CallerReport>, bool /* scan_truncated */) {
     if targets.is_empty() {
         return (Vec::new(), false);
     }
@@ -414,15 +434,18 @@ pub(crate) fn scan_callers(
                         && is_code_file_for_callers(&f.abs_path);
                     let is_manifest = has_source_paths && is_resolver_manifest_path(&f.abs_path);
                     if is_caller_code {
+                        if has_source_paths {
+                            known_files.insert(f.rel_posix.clone());
+                        }
+                        if file_filter.is_some_and(|pred| !pred(&f.rel_posix)) {
+                            continue;
+                        }
                         if eligible_indices.len() >= MAX_CALLER_SCAN_FILES {
                             truncated = true;
                             if !has_source_paths {
                                 break;
                             }
                             continue;
-                        }
-                        if has_source_paths {
-                            known_files.insert(f.rel_posix.clone());
                         }
                         eligible_indices.push(idx);
                     } else if is_manifest {
@@ -524,6 +547,7 @@ pub(crate) fn scan_callers(
                 .filter(|wf| {
                     ast_analyzer.is_supported_path(&wf.abs_path)
                         && is_code_file_for_callers(&wf.abs_path)
+                        && file_filter.is_none_or(|pred| pred(&wf.rel_path))
                 })
                 .map(|wf| CallerScanFile {
                     rel_path: wf.rel_path,

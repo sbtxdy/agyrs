@@ -10,6 +10,9 @@ mod diff_impact_ext;
 mod diff_impact_fixes;
 mod diff_impact_new;
 mod diff_parse_props;
+mod pack;
+mod refs;
+mod repo_map;
 
 use agyrs_core::git::NON_INTERACTIVE_GIT_ENV;
 use std::path::{Path, PathBuf};
@@ -37,6 +40,10 @@ impl TempDirGuard {
     }
 
     pub(super) fn write(&self, rel: &str, content: &str) {
+        self.write_bytes(rel, content.as_bytes());
+    }
+
+    pub(super) fn write_bytes(&self, rel: &str, content: &[u8]) {
         let abs = self.path.join(rel);
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent).expect("create parent dirs");

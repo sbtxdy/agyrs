@@ -6,7 +6,8 @@
 
 use super::format::render_dep_graph;
 use super::graph::{
-    BuiltDependencyGraph, DepGraphView, ResolvedFileEdges, resolve_imports_to_edges,
+    BuiltDependencyGraph, DepGraphView, FullDepGraphSnapshot, ResolvedFileEdges,
+    resolve_imports_to_edges,
 };
 use super::resolve::ImportResolver;
 use super::{
@@ -319,6 +320,12 @@ fn extract_dirty_tasks(
     }
 }
 
+pub(super) enum CachedGraphSink<'a> {
+    Render,
+    Reverse(&'a mut HashSet<String>),
+    FullSnapshot(&'a mut Option<FullDepGraphSnapshot>),
+}
+
 /// Attempts to serve `dep_graph` via `WorkspaceEngine`'s incremental graph cache.
 /// Returns `None` if any edge condition requires falling back to a direct disk walk
 /// (e.g. symlinked repo, truncated catalog, explicit focus path outside default catalog,
@@ -328,14 +335,14 @@ pub(super) fn try_execute_dep_graph_cached(
     ast_analyzer: &dyn AstAnalyzer,
     engine: &WorkspaceEngine,
 ) -> Option<ToolOutput> {
-    execute_cached(opts, ast_analyzer, engine, None)
+    execute_cached(opts, ast_analyzer, engine, CachedGraphSink::Render)
 }
 
 pub(super) fn execute_cached(
     opts: &DepGraphOpts,
     ast_analyzer: &dyn AstAnalyzer,
     engine: &WorkspaceEngine,
-    reverse: Option<&mut HashSet<String>>,
+    sink: CachedGraphSink<'_>,
 ) -> Option<ToolOutput> {
     let repo: Arc<RepoHandle> = engine.get_or_create_repo(&opts.root);
     if canonicalize_best_effort(&opts.root) != repo.root() {
@@ -350,50 +357,55 @@ pub(super) fn execute_cached(
 
     // Step 1: Resolve & validate focus paths strictly against disk + live catalog, falling
     // back to a direct disk walk when an explicit hidden/ignored directory has source files.
-    let mut found_outside_catalog = false;
-    let (focus_files, focus_truncated) = match resolve_focus_paths(
-        opts,
-        ast_analyzer,
-        &mut found_outside_catalog,
-        if reverse.is_some() {
+    let (focus_files, focus_truncated) = if matches!(sink, CachedGraphSink::FullSnapshot(_)) {
+        (Vec::new(), false)
+    } else {
+        let mut found_outside_catalog = false;
+        let focus_cap = if matches!(sink, CachedGraphSink::Reverse(_)) {
             MAX_SCAN_FILES
         } else {
             super::MAX_FOCUS_FILES
-        },
-        |_, rel, _| state.path_to_idx.contains_key(rel),
-        |outside_catalog, dir_rel, canon| {
-            let matches: Vec<String> = state
-                .files
-                .iter()
-                .filter(|f| {
-                    is_posix_path_in_dir(&f.rel_posix, dir_rel)
-                        && is_dep_graph_source_path(&f.abs_path, ast_analyzer)
-                })
-                .map(|f| f.rel_posix.clone())
-                .collect();
-            if matches.is_empty() && !dir_rel.is_empty() {
-                let dir_walk = walk_repo_files(canon, &opts.root, 1, opts.deadline, |p, _| {
-                    is_dep_graph_source_path(p, ast_analyzer)
-                });
-                if !dir_walk.files.is_empty() || dir_walk.truncated {
-                    *outside_catalog = true;
-                    return (
-                        dir_walk.files.into_iter().map(|wf| wf.rel_path).collect(),
-                        dir_walk.truncated,
-                    );
+        };
+        match resolve_focus_paths(
+            opts,
+            ast_analyzer,
+            &mut found_outside_catalog,
+            focus_cap,
+            |_, rel, _| state.path_to_idx.contains_key(rel),
+            |outside_catalog, dir_rel, canon| {
+                let matches: Vec<String> = state
+                    .files
+                    .iter()
+                    .filter(|f| {
+                        is_posix_path_in_dir(&f.rel_posix, dir_rel)
+                            && is_dep_graph_source_path(&f.abs_path, ast_analyzer)
+                    })
+                    .map(|f| f.rel_posix.clone())
+                    .collect();
+                if matches.is_empty() && !dir_rel.is_empty() {
+                    let dir_walk = walk_repo_files(canon, &opts.root, 1, opts.deadline, |p, _| {
+                        is_dep_graph_source_path(p, ast_analyzer)
+                    });
+                    if !dir_walk.files.is_empty() || dir_walk.truncated {
+                        *outside_catalog = true;
+                        return (
+                            dir_walk.files.into_iter().map(|wf| wf.rel_path).collect(),
+                            dir_walk.truncated,
+                        );
+                    }
                 }
+                (matches, false)
+            },
+        ) {
+            FocusResolveOutcome::Ready { files, truncated } => {
+                if found_outside_catalog {
+                    return None;
+                }
+                (files, truncated)
             }
-            (matches, false)
-        },
-    ) {
-        FocusResolveOutcome::Ready { files, truncated } => {
-            if found_outside_catalog {
-                return None;
-            }
-            (files, truncated)
+            FocusResolveOutcome::Done(out) => return Some(out),
+            FocusResolveOutcome::Fallback => return None,
         }
-        FocusResolveOutcome::Done(out) => return Some(out),
-        FocusResolveOutcome::Fallback => return None,
     };
 
     // Capture generation snapshot and drop `state` BEFORE acquiring `cache_ext.inner` so
@@ -471,7 +483,7 @@ pub(super) fn execute_cached(
         focus_files,
     );
     if !extra_configs_stale
-        && reverse.is_none()
+        && matches!(sink, CachedGraphSink::Render)
         && cache.rendered_generation == snap_content_gen
         && cache.catalog_generation == snap_catalog_gen
         && cache.manifest_generation == snap_manifest_gen
@@ -902,9 +914,24 @@ pub(super) fn execute_cached(
     };
     scan_truncated |= cache.supported_truncated;
 
-    if let Some(reached) = reverse {
-        super::graph::bfs_collect(&focus_files, &cache.reverse_edges, opts.depth, reached);
-        return Some(ToolOutput::ok(""));
+    match sink {
+        CachedGraphSink::Reverse(reached) => {
+            super::graph::bfs_collect(&focus_files, &cache.reverse_edges, opts.depth, reached);
+            return Some(ToolOutput::ok(""));
+        }
+        CachedGraphSink::FullSnapshot(slot) => {
+            let mut all_files: Vec<String> = cache.files.keys().cloned().collect();
+            all_files.sort_unstable();
+            *slot = Some(FullDepGraphSnapshot {
+                forward_edges: cache.forward_edges.clone(),
+                reverse_edges: cache.reverse_edges.clone(),
+                all_files,
+                scanned_files: cache.supported_count,
+                scan_truncated,
+            });
+            return Some(ToolOutput::ok(""));
+        }
+        CachedGraphSink::Render => {}
     }
 
     let view = DepGraphView {

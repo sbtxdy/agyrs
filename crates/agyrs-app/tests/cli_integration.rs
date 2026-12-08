@@ -2771,6 +2771,12 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
         "\n",
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"dep_graph","arguments":{"paths":["."]}}}"#,
         "\n",
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"symbol_refs","arguments":{"symbol":"ok"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"repo_map","arguments":{}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"pack_context","arguments":{"paths":["."]}}}"#,
+        "\n",
     );
     let out = run_bin(
         &[
@@ -2796,6 +2802,9 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
         (7, "agyrs file-locks <PATH> --json"),
         (8, "agyrs diff-impact"),
         (9, "agyrs dep-graph"),
+        (10, "agyrs refs"),
+        (11, "agyrs repo-map"),
+        (12, "agyrs pack"),
     ] {
         let reply = replies
             .iter()
@@ -2974,4 +2983,78 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
             "missing successful {tool} audit entry: {audit_text}"
         );
     }
+}
+
+#[test]
+fn cli_refs_repo_map_and_pack_work_end_to_end() {
+    let ws = TempDirGuard::new("cli-refs-repomap-pack");
+    let root = ws.path();
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::write(
+        root.join("package.json"),
+        "{\n  \"name\": \"e2e-cli-pack\",\n  \"private\": true\n}\n",
+    )
+    .expect("write package.json");
+    std::fs::write(
+        root.join("src/hub.ts"),
+        "export function computeScore(val: number): number {\n  const internalScale = 10;\n  return val * internalScale;\n}\n",
+    )
+    .expect("write hub.ts");
+    std::fs::write(
+        root.join("src/entry.ts"),
+        "import { computeScore } from './hub';\nexport function runEntry(): number {\n  return computeScore(3);\n}\n",
+    )
+    .expect("write entry.ts");
+
+    let refs = run_bin(
+        &["refs", "computeScore", "--def-file", "src/hub.ts"],
+        Some(root),
+        None,
+    );
+    assert_eq!(refs.status.code(), Some(0), "stderr: {}", stderr_str(&refs));
+    let refs_out = stdout_str(&refs);
+    assert!(refs_out.contains("Confirmed Importers"), "{refs_out}");
+    assert!(refs_out.contains("src/entry.ts:3"), "{refs_out}");
+
+    let rmap = run_bin(
+        &["repo-map", "--focus", "src/entry.ts", "--max-files", "10"],
+        Some(root),
+        None,
+    );
+    assert_eq!(rmap.status.code(), Some(0), "stderr: {}", stderr_str(&rmap));
+    let rmap_out = stdout_str(&rmap);
+    assert!(rmap_out.contains("## src/entry.ts [seed"), "{rmap_out}");
+    assert!(rmap_out.contains("## src/hub.ts"), "{rmap_out}");
+
+    let out_file = root.join("context-pack.md");
+    let pack = run_bin(
+        &[
+            "pack",
+            "src/entry.ts",
+            "--from-deps",
+            "--compress",
+            "deps",
+            "--out",
+            &out_file.to_string_lossy(),
+        ],
+        Some(root),
+        None,
+    );
+    assert_eq!(pack.status.code(), Some(0), "stderr: {}", stderr_str(&pack));
+    let pack_stdout = stdout_str(&pack);
+    assert!(
+        pack_stdout.contains("Wrote packed context to"),
+        "{pack_stdout}"
+    );
+    let packed = std::fs::read_to_string(&out_file).expect("read packed output file");
+    assert!(packed.contains("Pack Context: 2/2 files"), "{packed}");
+    assert!(packed.contains("## src/entry.ts [seed,"), "{packed}");
+    assert!(
+        packed.contains("## src/hub.ts [dep hop:1, skeleton"),
+        "{packed}"
+    );
+    assert!(
+        !packed.contains("internalScale"),
+        "deps compression must skeletonize dependency:\n{packed}"
+    );
 }

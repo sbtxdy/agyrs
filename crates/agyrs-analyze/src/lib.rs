@@ -3,6 +3,9 @@
 mod affected_tests;
 mod dep_graph;
 mod diff_impact;
+mod pack;
+mod refs;
+mod repo_map;
 mod workspace_io;
 
 #[cfg(test)]
@@ -19,6 +22,20 @@ pub use diff_impact::{
     DEFAULT_CALLERS_PER_SYMBOL, DiffImpactRequest, EXAMPLE_DIFF_IMPACT, MAX_CALLERS_PER_SYMBOL,
     MAX_DIFF_IMPACT_PATHS, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json, run_diff_impact,
     run_diff_impact_request,
+};
+pub use pack::{
+    DEFAULT_PACK_FILES, EXAMPLE_PACK_CONTEXT, MAX_PACK_FILES, MAX_PACK_GLOBS, MAX_PACK_PATHS,
+    MIN_PACK_FILES, PackCompressMode, PackRequest, parse_pack_compress_mode, parse_pack_from_json,
+    run_pack_context, run_pack_context_request,
+};
+pub use refs::{
+    DEFAULT_REFS_RESULTS, EXAMPLE_SYMBOL_REFS, MAX_REFS_PATHS, MAX_REFS_RESULTS, MIN_REFS_RESULTS,
+    SymbolRefsRequest, parse_symbol_refs_from_json, run_symbol_refs, run_symbol_refs_request,
+};
+pub use repo_map::{
+    DEFAULT_REPO_MAP_FILES, EXAMPLE_REPO_MAP, MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS,
+    MIN_REPO_MAP_FILES, RepoMapMode, RepoMapRequest, parse_repo_map_from_json, parse_repo_map_mode,
+    run_repo_map, run_repo_map_request,
 };
 
 /// Query explicit paths without Git, or reuse diff analysis to select the changed paths.
