@@ -2,7 +2,7 @@
 
 use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::plan::syntax_check::{SyntaxWarningEntry, format_issue_line};
-use crate::types::{PlanKind, PlannedWrite};
+use crate::types::{EditEffects, PlanKind, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
 use agyrs_core::budget::{
@@ -10,8 +10,12 @@ use agyrs_core::budget::{
 };
 
 pub(crate) fn corrupted_edits_error(items: &[CorruptedItem], max_bytes: usize) -> ToolOutput {
+    let heading = format!(
+        "Validation failed (0 files modified) {}",
+        EditEffects::None.text_tag()
+    );
     let text = format_corrupted_array_error(
-        "Validation failed (0 files modified) [effects: none]",
+        &heading,
         "apply_edits",
         items,
         "immediately fall back to parallel built-in edit_file / write_file calls for these file(s).",
@@ -405,12 +409,20 @@ pub(crate) fn format_abort_result(
     max_bytes: usize,
 ) -> ToolOutput {
     let prefix = if best_effort {
-        "Edit aborted (0 files modified) [effects: none]:"
+        format!(
+            "Edit aborted (0 files modified) {}:",
+            EditEffects::None.text_tag()
+        )
     } else {
-        "Atomic edit aborted (0 files modified) [effects: none]:"
+        format!(
+            "Atomic edit aborted (0 files modified) {}:",
+            EditEffects::None.text_tag()
+        )
     };
     clamp_output_to_bytes(
-        ToolOutput::err(format_error_bullets_within_bytes(prefix, errors, max_bytes)),
+        ToolOutput::err(format_error_bullets_within_bytes(
+            &prefix, errors, max_bytes,
+        )),
         max_bytes,
     )
 }
@@ -424,7 +436,8 @@ pub(crate) fn format_write_failure_text(err: &CommitWriteError, max_bytes: usize
         };
         return truncate_with_byte_notice(
             &format!(
-                "Write failed (changes rolled back) [effects: none]: {}{cleanup_suffix}",
+                "Write failed (changes rolled back) {}: {}{cleanup_suffix}",
+                EditEffects::None.text_tag(),
                 err.primary_message
             ),
             max_bytes,
@@ -436,8 +449,9 @@ pub(crate) fn format_write_failure_text(err: &CommitWriteError, max_bytes: usize
     }
 
     let header = format!(
-        "Write failed (incomplete rollback; {} rollback failure(s); workspace may be partially modified) [effects: unknown — inspect disk state before retrying]: ",
-        err.rollback_failures.len()
+        "Write failed (incomplete rollback; {} rollback failure(s); workspace may be partially modified) {}: ",
+        err.rollback_failures.len(),
+        EditEffects::Unknown.text_tag()
     );
     let sep = " | Rollback failures: ";
     let primary_budget = ((max_bytes.saturating_sub(header.len() + sep.len()) * 4) / 10)

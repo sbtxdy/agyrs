@@ -36,7 +36,7 @@ use crate::render::{
     SuccessFormatParams, format_success_without_verify, render_cleanup_warnings_budgeted,
     render_syntax_warnings_budgeted,
 };
-use crate::types::with_edit_state;
+use crate::types::{EditEffects, VerifyStatus, with_edit_state};
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::Value;
@@ -109,8 +109,8 @@ pub async fn run_apply_edits_with_services(
         Err(err_output) => {
             return with_edit_state(
                 clamp_output_to_bytes(err_output, config.inline_max_bytes),
-                "none",
-                "not_run",
+                EditEffects::None,
+                VerifyStatus::NotRun,
             );
         }
     };
@@ -183,8 +183,8 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
         Err(err_output) => {
             return with_edit_state(
                 clamp_output_to_bytes(err_output, config.inline_max_bytes),
-                "none",
-                "not_run",
+                EditEffects::None,
+                VerifyStatus::NotRun,
             );
         }
     };
@@ -223,9 +223,12 @@ async fn run_apply_edits_request_inner(
             .is_some_and(|spec| spec.shell.is_some())
     {
         return with_edit_state(
-            ToolOutput::err("verify_shell requires a host interpreter service [effects: none]"),
-            "none",
-            "skipped",
+            ToolOutput::err(format!(
+                "verify_shell requires a host interpreter service {}",
+                EditEffects::None.text_tag()
+            )),
+            EditEffects::None,
+            VerifyStatus::Skipped,
         );
     }
     let conflicts = lock_diagnostics::LockConflicts::default();
@@ -247,11 +250,11 @@ async fn run_apply_edits_request_inner(
     {
         with_edit_state(
             out,
-            "none",
+            EditEffects::None,
             if requested_verify {
-                "skipped"
+                VerifyStatus::Skipped
             } else {
-                "not_run"
+                VerifyStatus::NotRun
             },
         )
     } else {
@@ -341,10 +344,14 @@ async fn run_transaction(
     };
 
     if !syntax_errors.is_empty() {
+        let strict_heading = format!(
+            "Syntax check failed (strict) {}:",
+            EditEffects::None.text_tag()
+        );
         if !batch.best_effort {
             return clamp_output_to_bytes(
                 ToolOutput::err(format_error_bullets_within_bytes(
-                    "Syntax check failed (strict) [effects: none]:",
+                    &strict_heading,
                     &syntax_errors,
                     max_bytes,
                 )),
@@ -356,7 +363,7 @@ async fn run_transaction(
             if !had_phase1_errors {
                 return clamp_output_to_bytes(
                     ToolOutput::err(format_error_bullets_within_bytes(
-                        "Syntax check failed (strict) [effects: none]:",
+                        &strict_heading,
                         &errors,
                         max_bytes,
                     )),
@@ -377,9 +384,9 @@ async fn run_transaction(
             batch.verify.is_some() && batch.rollback_on_verify_fail && errors.is_empty();
         let best_effort = batch.best_effort;
         let verify_status = if batch.verify.is_some() {
-            "skipped"
+            VerifyStatus::Skipped
         } else {
-            "not_run"
+            VerifyStatus::NotRun
         };
         let writable_roots = batch.writable_roots.clone();
         let canon_base = batch.canon_base.clone();
@@ -422,9 +429,9 @@ async fn run_transaction(
                     with_edit_state(
                         output,
                         if commit_err.rollback_failures.is_empty() {
-                            "none"
+                            EditEffects::None
                         } else {
-                            "unknown"
+                            EditEffects::Unknown
                         },
                         verify_status,
                     )
@@ -453,18 +460,16 @@ async fn run_transaction(
             Err(join_err) => {
                 let msg = format!("Failed to join edit commit task: {join_err}");
                 let out = clamp_output_to_bytes(
-                    ToolOutput::err(format!(
-                        "{msg} [effects: unknown — inspect disk state before retrying]"
-                    )),
+                    ToolOutput::err(format!("{msg} {}", EditEffects::Unknown.text_tag())),
                     max_bytes,
                 );
                 return with_edit_state(
                     out,
-                    "unknown",
+                    EditEffects::Unknown,
                     if batch.verify.is_some() {
-                        "skipped"
+                        VerifyStatus::Skipped
                     } else {
-                        "not_run"
+                        VerifyStatus::NotRun
                     },
                 );
             }
@@ -562,14 +567,14 @@ async fn run_transaction(
             partial_text.push_str(&cleanup_section);
         }
         let effects = if batch.dry_run || written_count == 0 {
-            "none"
+            EditEffects::None
         } else {
-            "partial"
+            EditEffects::Partial
         };
         let verify_status = if batch.verify.is_some() {
-            "skipped"
+            VerifyStatus::Skipped
         } else {
-            "not_run"
+            VerifyStatus::NotRun
         };
         let mut out = with_edit_state(
             clamp_output_to_bytes(ToolOutput::err(partial_text), max_bytes),
@@ -684,14 +689,14 @@ async fn run_transaction(
     with_edit_state(
         out,
         if batch.dry_run || written_count == 0 {
-            "none"
+            EditEffects::None
         } else {
-            "applied"
+            EditEffects::Applied
         },
         if batch.verify.is_some() {
-            "skipped"
+            VerifyStatus::Skipped
         } else {
-            "not_run"
+            VerifyStatus::NotRun
         },
     )
 }

@@ -4,18 +4,69 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::SystemTime;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditEffects {
+    None,
+    Applied,
+    Partial,
+    Unknown,
+}
+
+impl EditEffects {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Applied => "applied",
+            Self::Partial => "partial",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) const fn text_tag(self) -> &'static str {
+        match self {
+            Self::None => "[effects: none]",
+            Self::Applied => "[effects: applied — edits committed; do NOT re-apply, fix forward]",
+            Self::Partial => "[effects: partial]",
+            Self::Unknown => "[effects: unknown — inspect disk state before retrying]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyStatus {
+    NotRun,
+    Skipped,
+    Running,
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+impl VerifyStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Skipped => "skipped",
+            Self::Running => "running",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
 /// Add stable machine-readable edit state alongside the human-readable receipt.
 /// Preserve other fields such as a retained verification log or lock-owner details.
 pub(crate) fn with_edit_state(
     mut output: ToolOutput,
-    effects: &str,
-    verify_status: &str,
+    effects: EditEffects,
+    verify_status: VerifyStatus,
 ) -> ToolOutput {
     let data = output
         .structured_content
         .get_or_insert_with(|| serde_json::json!({}));
-    data["effects"] = effects.into();
-    data["verify_status"] = verify_status.into();
+    data["effects"] = effects.as_str().into();
+    data["verify_status"] = verify_status.as_str().into();
     output
 }
 

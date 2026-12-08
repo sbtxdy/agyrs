@@ -91,7 +91,14 @@ pub fn check_verify_permission(
     verify_or_cwd_present: bool,
 ) -> Option<agyrs_core::ToolOutput> {
     (!command_execution_allowed && !dry_run && verify_or_cwd_present).then(|| {
-        crate::types::with_edit_state(agyrs_core::ToolOutput::err("[effects: none] Command execution is disabled for this tool selection. Remove verify and verify_cwd or enable exec, exec_batch, or job_start."), "none", "skipped")
+        crate::types::with_edit_state(
+            agyrs_core::ToolOutput::err(format!(
+                "{} Command execution is disabled for this tool selection. Remove verify and verify_cwd or enable exec, exec_batch, or job_start.",
+                crate::types::EditEffects::None.text_tag()
+            )),
+            crate::types::EditEffects::None,
+            crate::types::VerifyStatus::Skipped,
+        )
     })
 }
 

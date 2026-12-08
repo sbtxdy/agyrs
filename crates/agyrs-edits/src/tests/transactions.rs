@@ -730,3 +730,156 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
         "actual rollback must evict rolled-back f0.rs entry from ast_cache"
     );
 }
+
+#[test]
+fn rollback_reports_non_empty_created_dir_and_preserves_bystander_file() {
+    use crate::render::format::format_write_failure_text;
+
+    let dir = TestDir::new("rollback-nonempty-dir");
+    let nested_dir = dir.path().join("nested");
+    let new_path = nested_dir.join("new.txt");
+    let bystander_path = nested_dir.join("bystander.txt");
+    let fail_path = dir.path().join("zzz_fail.txt");
+
+    // Put both files in `create` mode so `nested/new.txt` commits first in `create_order`
+    // and genuinely creates `nested/` before `zzz_fail.txt` fails.
+    let args = json!({
+        "edits": [
+            { "path": "nested/new.txt", "create": "brand-new\n" },
+            { "path": "zzz_fail.txt", "create": "will-fail\n" }
+        ]
+    });
+    let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+    assert!(errors.is_empty(), "plan errors: {errors:?}");
+
+    // Place a bystander file into the newly created directory right before the second create fails.
+    let err = commit_planned_writes_with_hook(&plans, |target| {
+        if target
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == "zzz_fail.txt")
+        {
+            assert!(
+                nested_dir.is_dir() && new_path.is_file(),
+                "nested/new.txt must have committed before zzz_fail.txt hook runs"
+            );
+            fs::write(&bystander_path, "keep-me\n").expect("write bystander");
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected disk write failure",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .expect_err("expected injected failure");
+
+    assert!(
+        !new_path.exists() && !fail_path.exists(),
+        "created file should still be removed during rollback"
+    );
+    assert!(nested_dir.is_dir(), "non-empty created dir must remain");
+    assert_eq!(
+        fs::read_to_string(&bystander_path).expect("read bystander"),
+        "keep-me\n"
+    );
+    assert!(
+        err.rollback_failures
+            .iter()
+            .any(|f| f.path.contains("nested") && !f.reason.trim().is_empty()),
+        "expected rollback failure naming nested dir and OS reason, got: {:?}",
+        err.rollback_failures
+    );
+    let rendered = format_write_failure_text(&err, 8_192);
+    assert!(
+        rendered.contains("[effects: unknown") && rendered.contains("nested"),
+        "rendered failure must expose unknown effects and residual dir: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn rollback_on_verify_fail_reports_unknown_when_created_dir_has_bystander_file() {
+    let dir = TestDir::new("verify-rollback-nonempty-dir");
+    let created_dir = dir.path().join("created_dir");
+    let bystander = created_dir.join("bystander.txt");
+    let verify_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+        "echo keep-me> created_dir\\bystander.txt & exit /b 1"
+    } else {
+        "printf 'keep-me\\n' > created_dir/bystander.txt && exit 1"
+    };
+
+    let out = run_apply_edits(
+        json!({
+            "edits": [{ "path": "created_dir/new.txt", "create": "hello\n" }],
+            "verify": verify_cmd,
+            "rollback_on_verify_fail": true
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+
+    assert!(
+        out.is_error,
+        "incomplete verify rollback must error: {}",
+        out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&bystander)
+            .expect("bystander file must stay intact")
+            .trim(),
+        "keep-me"
+    );
+    let state = out.structured_content.as_ref().expect("structured state");
+    assert_eq!(state["effects"], "unknown");
+    assert_eq!(state["verify_status"], "failed");
+    assert!(
+        out.text.contains("[effects: unknown") && out.text.contains("created_dir"),
+        "output must report unknown effects and created_dir: {}",
+        out.text
+    );
+
+    // Companion check: clean rollback_on_verify_fail reports effects="none";
+    // rollback_on_verify_fail=false keeps edits and reports effects="applied".
+    let clean_dir = TestDir::new("verify-rollback-clean-state");
+    let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+        "exit /b 1"
+    } else {
+        "exit 1"
+    };
+    let clean_rb = run_apply_edits(
+        json!({
+            "edits": [{ "path": "clean_dir/new.txt", "create": "hello\n" }],
+            "verify": fail_cmd,
+            "rollback_on_verify_fail": true
+        }),
+        clean_dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(clean_rb.is_error);
+    assert!(!clean_dir.path().join("clean_dir").exists());
+    assert_eq!(
+        clean_rb.structured_content.as_ref().expect("state")["effects"],
+        "none"
+    );
+
+    let keep_dir = TestDir::new("verify-keep-state");
+    let kept = run_apply_edits(
+        json!({
+            "edits": [{ "path": "keep_dir/new.txt", "create": "hello\n" }],
+            "verify": fail_cmd,
+            "rollback_on_verify_fail": false
+        }),
+        keep_dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!kept.is_error);
+    assert!(keep_dir.path().join("keep_dir/new.txt").is_file());
+    assert_eq!(
+        kept.structured_content.as_ref().expect("state")["effects"],
+        "applied"
+    );
+}

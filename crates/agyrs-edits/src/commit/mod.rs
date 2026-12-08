@@ -7,6 +7,7 @@ pub(crate) mod identity;
 pub(crate) mod rollback;
 pub(crate) mod transaction;
 
+use crate::types::EditEffects;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -37,8 +38,9 @@ impl fmt::Display for CommitWriteError {
                 .join("; ");
             write!(
                 f,
-                "Write failed (incomplete rollback; {} rollback failure(s); workspace may be partially modified) [effects: unknown — inspect disk state before retrying]: {} | Rollback failures: {details}",
+                "Write failed (incomplete rollback; {} rollback failure(s); workspace may be partially modified) {}: {} | Rollback failures: {details}",
                 self.rollback_failures.len(),
+                EditEffects::Unknown.text_tag(),
                 self.primary_message
             )?;
         }

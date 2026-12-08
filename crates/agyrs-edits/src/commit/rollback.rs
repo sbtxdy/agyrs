@@ -59,10 +59,11 @@ fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
 
 fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Result<()> {
     match step {
-        CommittedStep::DirCreated { path } => {
-            let _ = fs::remove_dir(path);
-            Ok(())
-        }
+        CommittedStep::DirCreated { path } => match fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
         CommittedStep::Deleted {
             plan_idx,
             backup_path,

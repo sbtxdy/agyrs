@@ -14,7 +14,7 @@ use crate::render::format::{
     SummaryOmitReason, compact_summary_lines_to_bytes, format_applied_summary_compact,
 };
 use crate::render::{render_cleanup_warnings_budgeted, render_syntax_warnings_budgeted};
-use crate::types::{PlannedWrite, VerifySpec};
+use crate::types::{EditEffects, PlannedWrite, VerifySpec, VerifyStatus, with_edit_state};
 use crate::{VerifyRequest, VerifyResult, VerifyRunner};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
@@ -57,8 +57,9 @@ fn format_incomplete_verify_rollback_header(
     max_bytes: usize,
 ) -> String {
     let prefix = format!(
-        "Verify failed — incomplete rollback ({} rollback failure(s)) [effects: unknown — inspect disk state before retrying]: ",
-        rollback_failures.len()
+        "Verify failed — incomplete rollback ({} rollback failure(s)) {}: ",
+        rollback_failures.len(),
+        EditEffects::Unknown.text_tag()
     );
     let details = rollback_failures
         .iter()
@@ -120,21 +121,27 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
     };
     if let Some(job_id) = result.job_id.take() {
         let effects = if ctx.no_op_count == ctx.plans.len() {
-            "none"
+            EditEffects::None
         } else {
-            "applied"
+            EditEffects::Applied
         };
         // Text-only hosts must keep the handoff handle even if the wire budget clips the receipt.
-        let notice =
-            format!("Verify running; job_id {job_id}; use job_wait [effects: {effects}].\n");
+        let notice = format!(
+            "Verify running; job_id {job_id}; use job_wait [effects: {}].\n",
+            effects.as_str()
+        );
         let text = format!(
             "{notice}{}",
             truncate_with_byte_notice(ctx.applied_full, ctx.max_bytes.saturating_sub(notice.len()))
         );
-        let mut output = clamp_output_to_bytes(ToolOutput::ok(text), ctx.max_bytes);
-        output.structured_content = Some(
-            serde_json::json!({"effects": effects, "verify_status": "running", "job_id": job_id}),
+        let mut output = with_edit_state(
+            clamp_output_to_bytes(ToolOutput::ok(text), ctx.max_bytes),
+            effects,
+            VerifyStatus::Running,
         );
+        if let Some(obj) = output.structured_content.as_mut() {
+            obj["job_id"] = serde_json::json!(job_id);
+        }
         return InlineVerifyOutcome {
             output,
             rolled_back: false,
@@ -143,22 +150,28 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
     let passed = result.executed.passed;
     let failed = !passed;
     let verify_status = if result.executed.output.timed_out {
-        "timed_out"
+        VerifyStatus::TimedOut
     } else if passed {
-        "passed"
+        VerifyStatus::Passed
     } else {
-        "failed"
+        VerifyStatus::Failed
     };
     let changed_files = ctx.plans.len().saturating_sub(ctx.no_op_count);
     let verify_prefix = if failed && !ctx.rollback_on_verify_fail && changed_files == 0 {
         format!(
-            "\n\nVerify [{} in {}ms] `{}` [effects: none]:\n",
-            result.executed.status, result.executed.duration_ms, result.executed.display_cmd
+            "\n\nVerify [{} in {}ms] `{}` {}:\n",
+            result.executed.status,
+            result.executed.duration_ms,
+            result.executed.display_cmd,
+            EditEffects::None.text_tag()
         )
     } else if failed && !ctx.rollback_on_verify_fail {
         format!(
-            "\n\nVerify [{} in {}ms] `{}` [effects: applied — edits committed; do NOT re-apply, fix forward]:\n",
-            result.executed.status, result.executed.duration_ms, result.executed.display_cmd
+            "\n\nVerify [{} in {}ms] `{}` {}:\n",
+            result.executed.status,
+            result.executed.duration_ms,
+            result.executed.display_cmd,
+            EditEffects::Applied.text_tag()
         )
     } else {
         format!(
@@ -223,7 +236,8 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         let written_count = ctx.plans.len().saturating_sub(ctx.no_op_count);
         let rollback_header = if rollback_failures.is_empty() {
             format!(
-                "Verify failed — rolled back {written_count} file(s) to pre-edit state. [effects: none]"
+                "Verify failed — rolled back {written_count} file(s) to pre-edit state. {}",
+                EditEffects::None.text_tag()
             )
         } else {
             format_incomplete_verify_rollback_header(
@@ -251,12 +265,12 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
             },
         );
         return InlineVerifyOutcome {
-            output: crate::types::with_edit_state(
+            output: with_edit_state(
                 output,
                 if rollback_failures.is_empty() {
-                    "none"
+                    EditEffects::None
                 } else {
-                    "unknown"
+                    EditEffects::Unknown
                 },
                 verify_status,
             ),
@@ -271,12 +285,12 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         |executed, budget| render_forward_result(&ctx, executed, &verify_prefix, budget),
     );
     InlineVerifyOutcome {
-        output: crate::types::with_edit_state(
+        output: with_edit_state(
             output,
             if changed_files == 0 {
-                "none"
+                EditEffects::None
             } else {
-                "applied"
+                EditEffects::Applied
             },
             verify_status,
         ),
