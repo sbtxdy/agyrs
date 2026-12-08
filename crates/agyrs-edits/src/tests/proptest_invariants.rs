@@ -5,7 +5,7 @@ use crate::parse::patch_parse::parse_patch;
 use crate::plan::diagnostics::compute_line_starts;
 use crate::plan::eol_splice::apply_spans_lossless_bytes;
 use crate::plan::hunk_plan::plan_hunks_for_content;
-use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome};
+use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome, match_trailing_ws_fallback};
 use crate::plan::regex_match::match_regex_hunk;
 use crate::plan::reindent::{
     FileIndentStyle, detect_file_indent_step, get_leading_whitespace, reindent_replacement,
@@ -425,6 +425,103 @@ proptest! {
                 prop_assert!(sp.start >= prev_end);
                 prop_assert!(content.is_char_boundary(sp.start));
                 prop_assert!(content.is_char_boundary(sp.end));
+                prev_end = sp.end;
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_ws_fallback_never_splits_mid_line_or_identifier_when_target_ends_with_ws(
+        lines in prop::collection::vec(
+            (
+                prop::collection::vec(
+                    prop::sample::select(&['a', 'b', 'c', '_', '0', ' ', ';', '中'][..]),
+                    1..12,
+                )
+                .prop_map(|v| v.into_iter().collect::<String>()),
+                0usize..4,
+            ),
+            1..8,
+        ),
+        trailing_nl in any::<bool>(),
+        target_word in prop::collection::vec(
+            prop::sample::select(&['a', 'b', 'c', '_', '0', ' '][..]),
+            0..5,
+        )
+        .prop_map(|v| {
+            let mut s = String::from("a");
+            for ch in v {
+                s.push(ch);
+            }
+            s
+        }),
+        use_tab in any::<bool>(),
+        replace_all in any::<bool>(),
+    ) {
+        let mut content = String::new();
+        for (i, (body, spaces)) in lines.iter().enumerate() {
+            if i > 0 {
+                content.push('\n');
+            }
+            content.push_str(body);
+            for _ in 0..*spaces {
+                content.push(if use_tab { '\t' } else { ' ' });
+            }
+        }
+        if trailing_nl {
+            content.push('\n');
+        }
+        let target = format!("{target_word}{}", if use_tab { "\t" } else { " " });
+        let trimmed_target = target.trim_end_matches([' ', '\t']);
+
+        let line_starts = compute_line_starts(&content);
+        let hunk = EditHunk {
+            target: target.clone(),
+            replacement: "REPLACED".to_string(),
+            replace_all,
+            ..Default::default()
+        };
+        let ctx = HunkMatchContext {
+            normalized_content: &content,
+            line_starts: &line_starts,
+            window_start: 0,
+            window_end: content.len(),
+            norm_target: &target,
+            norm_replacement: "REPLACED",
+            hunk: &hunk,
+            idx: 0,
+            display_path: "prop.txt",
+            has_range: false,
+            range_note: "",
+        };
+
+        if let Some((spans, _)) = match_trailing_ws_fallback(&ctx) {
+            let starts_word = trimmed_target
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            let mut prev_end = 0usize;
+            for sp in spans {
+                prop_assert!(sp.start < sp.end);
+                prop_assert!(sp.end <= content.len());
+                prop_assert!(sp.start >= prev_end);
+                prop_assert!(content.is_char_boundary(sp.start));
+                prop_assert!(content.is_char_boundary(sp.end));
+                prop_assert!(
+                    sp.end == content.len() || content.as_bytes()[sp.end] == b'\n',
+                    "trailing-ws match must end at line end/EOF: content={:?}, span={:?}",
+                    content,
+                    &content[sp.start..sp.end]
+                );
+                if starts_word && sp.start > 0 {
+                    let prev = content.as_bytes()[sp.start - 1];
+                    prop_assert!(
+                        !(prev.is_ascii_alphanumeric() || prev == b'_'),
+                        "word-start trailing-ws match split identifier: content={:?}, span={:?}",
+                        content,
+                        &content[sp.start..sp.end]
+                    );
+                }
                 prev_end = sp.end;
             }
         }

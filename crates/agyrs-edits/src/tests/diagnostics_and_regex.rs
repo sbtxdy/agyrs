@@ -719,3 +719,104 @@ async fn out_of_range_whitespace_mismatch_shows_nearby_lines_around_actual_hit()
         out.text
     );
 }
+
+#[tokio::test]
+async fn trailing_ws_fallback_rejects_mid_line_identifier_prefix_match() {
+    let dir = TestDir::new("tw-word-boundary");
+
+    // 1. Mid-line identifier prefix (`timeout_ms`) must NEVER match `target: "out "`.
+    let mid_file = dir.path().join("mid.rs");
+    fs::write(&mid_file, "let timeout_ms = 5000;\n").expect("seed mid.rs");
+    let mid_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "mid.rs",
+                "hunks": [{ "target": "out ", "replacement": "err " }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        mid_out.is_error,
+        "mid-line identifier hit must be rejected: {}",
+        mid_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&mid_file).expect("unchanged mid"),
+        "let timeout_ms = 5000;\n"
+    );
+
+    // 2. Identifier suffix (`foo_out\n`) must ALSO be rejected for word-initial `target: "out "`.
+    let suffix_file = dir.path().join("suffix.rs");
+    fs::write(&suffix_file, "let foo_out\n").expect("seed suffix.rs");
+    let suffix_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "suffix.rs",
+                "hunks": [{ "target": "out ", "replacement": "err" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        suffix_out.is_error,
+        "identifier suffix hit must be rejected: {}",
+        suffix_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&suffix_file).expect("unchanged suffix"),
+        "let foo_out\n"
+    );
+
+    // 3. Multiline target ending in trailing spaces on an empty trailing line must not match non-empty next line.
+    let multi_file = dir.path().join("multi.rs");
+    fs::write(&multi_file, "foo\nbar\n").expect("seed multi.rs");
+    let multi_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "multi.rs",
+                "hunks": [{ "target": "foo\n  ", "replacement": "baz\n" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        multi_out.is_error,
+        "trailing empty-line ws must not match non-empty line: {}",
+        multi_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&multi_file).expect("unchanged multi"),
+        "foo\nbar\n"
+    );
+
+    // 4. Genuine line-end trailing-ws match still succeeds even when a mid-line identifier substring precedes it.
+    let valid_file = dir.path().join("valid.rs");
+    fs::write(&valid_file, "let timeout_ms = 5000;\nlet out\n").expect("seed valid.rs");
+    let valid_out = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": "valid.rs",
+                "hunks": [{ "target": "out ", "replacement": "err" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !valid_out.is_error,
+        "valid line-end trailing-ws match failed: {}",
+        valid_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&valid_file).expect("updated valid"),
+        "let timeout_ms = 5000;\nlet err\n"
+    );
+}
