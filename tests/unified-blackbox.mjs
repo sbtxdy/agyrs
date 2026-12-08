@@ -751,10 +751,13 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
   const fakeHost = mkdtempSync(join(tmpdir(), 'agyrs-fake-host-'))
   const ws = mkdtempSync(join(tmpdir(), 'agyrs-iso-ws-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-iso-state-'))
-  t.after(() => {
-    rmSync(fakeHost, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
-    rmSync(ws, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
-    rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+  const client = new NativeStdioMcpClient({ name: 'iso-verify', version: '1' })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(fakeHost, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(ws, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
   })
   const sentinelAudit = join(fakeHost, 'agyrs-shell', 'audit.jsonl')
   const sentinelIpc = join(fakeHost, 'ipc', 'session-999999.json')
@@ -778,8 +781,6 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
   assert.equal(isolatedEnv.AGYRS_IPC_ENDPOINT, undefined)
   assert.equal(isolatedEnv.AGYRS_IPC_TOKEN, undefined)
 
-  const client = new NativeStdioMcpClient({ name: 'iso-verify', version: '1' })
-  t.after(async () => { await client.close() })
   await client.connect({
     command: executable,
     args: ['mcp', '--workspace', ws],
