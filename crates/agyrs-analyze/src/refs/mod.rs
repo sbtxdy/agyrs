@@ -521,7 +521,7 @@ fn infer_ctor_target(
             defs.first()
                 .and_then(|d| detect_file_lang(Path::new(&d.rel_path)))
         })
-        .or_else(|| match (query.sep, query.bare.as_str()) {
+        .or(match (query.sep, query.bare.as_str()) {
             (Some(SymbolSep::ColonColon), "new") => Some(FileLang::Rust),
             (Some(SymbolSep::Dot), "constructor") => Some(FileLang::TypeScript),
             (Some(SymbolSep::Dot), "__init__") => Some(FileLang::Python),

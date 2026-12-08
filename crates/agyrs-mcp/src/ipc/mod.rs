@@ -69,6 +69,7 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "affected_tests",
     "symbol_refs",
     "repo_map",
+    "pack_context",
     "read_slices",
     "checkpoint",
 ];

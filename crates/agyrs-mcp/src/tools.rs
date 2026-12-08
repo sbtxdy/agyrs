@@ -1,7 +1,8 @@
 use crate::edit_services::EditServices;
 use crate::protocol::{RegisteredTool, ToolCallOverrides, extract_abs_targets_for_tool};
 use agyrs_analyze::{
-    run_affected_tests_json, run_dep_graph, run_diff_impact, run_repo_map, run_symbol_refs,
+    run_affected_tests_json, run_dep_graph, run_diff_impact, run_pack_context, run_repo_map,
+    run_symbol_refs,
 };
 use agyrs_core::limits::{
     DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS, DEFAULT_VERIFY_MAX_CHARS,
@@ -139,6 +140,7 @@ async fn dispatch_tool(
         "affected_tests" => run_affected_tests_json(args, &cwd, cfg, ctx.analyzer).await,
         "symbol_refs" => run_symbol_refs(args, &cwd, cfg, ctx.analyzer).await,
         "repo_map" => run_repo_map(args, &cwd, cfg, ctx.analyzer).await,
+        "pack_context" => run_pack_context(args, &cwd, cfg, ctx.analyzer).await,
         other => ToolOutput::err(format!("Unknown tool: {other}")),
     }
 }
@@ -205,6 +207,11 @@ pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
         name: "repo_map",
         cli_subcommand: "repo-map",
         extract_absolute_targets: |a| extract_abs_targets_for_tool("repo_map", a),
+    },
+    IpcCodeToolSpec {
+        name: "pack_context",
+        cli_subcommand: "pack",
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("pack_context", a),
     },
 ];
 

@@ -85,17 +85,13 @@ pub(crate) fn rank_files_pagerank(
     if focus_mode {
         let seed_mass = FOCUS_TELEPORT_WEIGHT / (valid_seed_indices.len() as f64);
         let uni_mass = UNIFORM_TELEPORT_WEIGHT / n_f64;
-        for val in &mut teleport {
-            *val = uni_mass;
-        }
+        teleport.fill(uni_mass);
         for &s_idx in &valid_seed_indices {
             teleport[s_idx] += seed_mass;
         }
     } else {
         let uni_mass = 1.0 / n_f64;
-        for val in &mut teleport {
-            *val = uni_mass;
-        }
+        teleport.fill(uni_mass);
     }
 
     let mut rank = teleport.clone();

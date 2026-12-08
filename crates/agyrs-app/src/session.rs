@@ -383,6 +383,9 @@ impl McpHandler for UnifiedSession {
                     "repo_map" | "repo-map" => {
                         "MCP error -32602: Tool 'repo_map' not found; moved to CLI: run 'agyrs repo-map'.".to_string()
                     }
+                    "pack_context" | "pack" => {
+                        "MCP error -32602: Tool 'pack_context' not found; moved to CLI: run 'agyrs pack <PATHS...>'.".to_string()
+                    }
                     _ => format!("MCP error -32602: Tool {name} not found"),
                 };
                 return json!({"isError": true, "content":[{"type":"text", "text": msg}]});

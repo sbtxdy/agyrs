@@ -16,6 +16,7 @@ mod diff_impact;
 mod help;
 mod options;
 mod outline;
+mod pack;
 mod read;
 mod refs;
 mod repo_map;
@@ -40,6 +41,7 @@ pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &[
     "dep-graph",
     "refs",
     "repo-map",
+    "pack",
 ];
 
 pub fn is_cli_subcommand(arg: &str) -> bool {
@@ -124,6 +126,7 @@ pub async fn run_cli_subcommand(
         "dep-graph" => unwrap_outcome(dep_graph::run_dep_graph_cli(args, stdin_override).await),
         "refs" => unwrap_outcome(refs::run_refs_cli(args, stdin_override).await),
         "repo-map" => unwrap_outcome(repo_map::run_repo_map_cli(args, stdin_override).await),
+        "pack" => unwrap_outcome(pack::run_pack_cli(args, stdin_override).await),
         other => CliOutcome::usage_err(format!(
             "Error: unknown subcommand '{other}'. Run `agyrs --help` for usage."
         )),

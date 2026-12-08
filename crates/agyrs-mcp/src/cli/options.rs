@@ -273,7 +273,15 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--maxChars" | "--max_chars"
             if matches!(
                 subcmd,
-                "search" | "outline" | "read" | "verify" | "diff-impact" | "dep-graph"
+                "search"
+                    | "outline"
+                    | "read"
+                    | "verify"
+                    | "diff-impact"
+                    | "dep-graph"
+                    | "refs"
+                    | "repo-map"
+                    | "pack"
             ) =>
         {
             Some("Hint: MCP field 'max_chars' maps to CLI flag '--max-chars'.")
@@ -303,9 +311,16 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--slices" if subcmd == "read" => Some(
             "Hint: pass slice locators as positional arguments or via --json-stdin / --json-file <FILE>.",
         ),
-        "--paths" if matches!(subcmd, "outline" | "diff-impact" | "dep-graph") => Some(
-            "Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.",
-        ),
+        "--paths"
+            if matches!(
+                subcmd,
+                "outline" | "diff-impact" | "dep-graph" | "refs" | "repo-map" | "pack"
+            ) =>
+        {
+            Some(
+                "Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.",
+            )
+        }
         "--paths" if subcmd == "checkpoint" => Some(
             "Hint: use repeatable '--path <FILE>' (or pass JSON via --json-stdin / --json-file <FILE>).",
         ),
@@ -344,8 +359,8 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--excludeStrings" | "--exclude_strings" if subcmd == "search" => {
             Some("Hint: use '--no-strings' (or '--code-only').")
         }
-        "--exportedOnly" | "--exported_only" if subcmd == "outline" => {
-            Some("Hint: use '-e' / '--exported'.")
+        "--exportedOnly" | "--exported_only" if matches!(subcmd, "outline" | "repo-map") => {
+            Some("Hint: use '-e' / '--exported' (or '--exported-only' for `repo-map`).")
         }
         "--dryRun" | "--dry_run" if matches!(subcmd, "apply" | "checkpoint") => {
             Some("Hint: use '--dry-run'.")

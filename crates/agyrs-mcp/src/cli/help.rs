@@ -29,6 +29,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
            agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
            agyrs repo-map [OPTIONS] [PATHS...]                      PageRank-ranked repository AST skeleton map\n\
+           agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats\n\
            agyrs exec [OPTIONS] [--] <COMMAND...>                   Execute command in Git Bash / pwsh / python / wsl\n\
            agyrs doctor | wsl-doctor | port-listeners | file-locks  Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
@@ -362,6 +363,37 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --exported-only[=bool]   Prefer exported symbols only (default: true)\n\
                --all-symbols            Include non-exported symbols (--exported-only=false)\n\
                --exclude-tests          Skip conventional test files\n\
+               --cwd <DIR>              Repository root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               -h, --help               Show this help",
+        ),
+        "pack" => Some(
+            "Usage: agyrs pack [OPTIONS] [PATHS...]\n\
+                    agyrs pack --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Packs target modules, globs, git-diff files, and static dependencies into a token-estimated context bundle.\n\
+             \n\
+             Options:\n\
+               -p, --path <PATH>        Target file or directory seed (repeatable)\n\
+               --include <GLOB>         Include glob filter (repeatable, e.g. \"*.rs\")\n\
+               --exclude <GLOB>         Exclude glob filter (repeatable)\n\
+               --diff                   Seed from git working tree/HEAD changes\n\
+               --base <REF>             Seed from git diff against <REF> (implies --diff)\n\
+               --staged                 Seed from staged git changes (implies --diff)\n\
+               --from-deps[=<N>]        Expand static dependency closure by N hops (1..=5, default: 1)\n\
+               --deps                   Alias for --from-deps 1\n\
+               --include-rdeps          Also expand reverse dependents in --from-deps\n\
+               --compress <MODE>        none (default) | deps (skeletonize deps) | skeleton (skeletonize all)\n\
+               --line-numbers[=bool]    Prefix packed lines with numbers (default: true)\n\
+               --no-line-numbers        Omit line numbers\n\
+               --exclude-tests          Skip conventional test files\n\
+               --max-files <N>          Max files to include (1..=200, default: 60)\n\
+               -o, --out <FILE>         Write packed output to file (raises default budget to 512 KiB)\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
