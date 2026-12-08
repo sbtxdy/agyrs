@@ -375,14 +375,38 @@ async function s3QuickOutlineMultiLangAndHugeFile(client) {
   }
 }
 
+function assertAllExpectedFilesMatchBytes(rootDir, expectedMap) {
+  for (const [rel, expectedBuf] of expectedMap) {
+    const actualBuf = fs.readFileSync(path.join(rootDir, rel));
+    if (!actualBuf.equals(expectedBuf)) {
+      const expLines = expectedBuf.toString("utf8").split("\n");
+      const actLines = actualBuf.toString("utf8").split("\n");
+      const maxLen = Math.max(expLines.length, actLines.length);
+      let diffLine = maxLen;
+      for (let i = 0; i < maxLen; i++) {
+        if (expLines[i] !== actLines[i]) {
+          diffLine = i + 1;
+          break;
+        }
+      }
+      assert.fail(
+        `S4 byte mismatch in ${rel} (expected ${expectedBuf.length}B, got ${actualBuf.length}B; first diff at line ${diffLine}: expected ${JSON.stringify(expLines[diffLine - 1])}, got ${JSON.stringify(actLines[diffLine - 1])})`,
+      );
+    }
+  }
+}
+
 async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
   const dir = makeTmpDir("edits");
   try {
     const edits50 = [];
+    const expected50 = new Map();
     for (let i = 0; i < 50; i++) {
       const rel = `batch/f_${String(i).padStart(2, "0")}.ts`;
       const lines = Array.from({ length: 5 }, (_, k) => `export const v_${i}_${k} = ${k};`).join("\n") + "\n";
+      const expectedLines = Array.from({ length: 5 }, (_, k) => `export const v_${i}_${k} = ${k + 100};`).join("\n") + "\n";
       writeFile(dir, rel, lines);
+      expected50.set(rel, Buffer.from(expectedLines, "utf8"));
       edits50.push({
         path: rel,
         hunks: Array.from({ length: 5 }, (_, k) => ({
@@ -396,7 +420,7 @@ async function s4ApplyEditsAtomicUtf16SyntaxAndRollback(client) {
     const bulk = await client.callTool("apply_edits", { cwd: dir, edits: edits50 });
     const atomic50Files250HunksMs = +(performance.now() - t0).toFixed(1);
     assert.equal(bulk.isError, false, bulk.text);
-    assert.ok(fs.readFileSync(path.join(dir, "batch/f_49.ts"), "utf8").includes("v_49_4 = 104;"));
+    assertAllExpectedFilesMatchBytes(dir, expected50);
 
     // UTF-16LE BOM + CRLF round-trip fidelity
     const u16Path = path.join(dir, "utf16.txt");
