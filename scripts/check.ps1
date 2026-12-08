@@ -11,31 +11,172 @@ param(
 
     [switch]$SkipWslTests,
 
-    [switch]$StrictTools
+    [switch]$StrictTools,
+
+    [switch]$RequireCargoDeny,
+
+    [switch]$Compact
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Push-Location $RepoRoot
 
-function Invoke-Step {
-    param([string]$Label, [scriptblock]$Action)
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host "==> $Label" -ForegroundColor Cyan
-    & $Action
-    if ($LASTEXITCODE -ne 0) {
-        [Console]::Error.WriteLine("ERROR: Step failed ($Label) with exit code $LASTEXITCODE")
-        exit $LASTEXITCODE
+$TotalWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$StepIndex = 0
+$DegradedSteps = [System.Collections.Generic.List[string]]::new()
+$SkippedNotes = [System.Collections.Generic.List[string]]::new()
+$LogDir = $null
+
+function Get-ToolVersion([string]$Exe, [string[]]$ToolArgs) {
+    try {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $raw = @(& $Exe @ToolArgs 2>&1)
+        $exitCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if (($null -eq $exitCode -or $exitCode -eq 0) -and $raw.Count -gt 0) {
+            $first = ([string]$raw[0]).Trim()
+            if ($first) { return $first }
+        }
+    } catch {
+        # Best-effort version probe only.
     }
-    $sw.Stop()
-    Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
+    return "unknown"
 }
 
 function Has-Command([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
-$DegradedSteps = [System.Collections.Generic.List[string]]::new()
+function Ensure-LogDir {
+    if ($null -eq $script:LogDir) {
+        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        $script:LogDir = Join-Path ([System.IO.Path]::GetTempPath()) "agyrs-check-$stamp-$PID"
+        New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
+    }
+    return $script:LogDir
+}
+
+function Format-FirstRootCause([string]$LogFile) {
+    if (-not (Test-Path -LiteralPath $LogFile)) {
+        return @("(no log output captured)")
+    }
+    $lines = @(Get-Content -LiteralPath $LogFile | ForEach-Object { $_ -replace '\x1b\[[0-9;]*[A-Za-z]', '' })
+    if ($lines.Count -eq 0) {
+        return @("(empty output)")
+    }
+    $pattern = '(?i)(^error(\[[^\]]+\])?:|^FAIL\b|FAILED|AssertionError|not ok |panicked at|^ERROR:|agyrs hygiene check FAILED|ParseError)'
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match $pattern) {
+            $start = [Math]::Max(0, $i - 1)
+            $end = [Math]::Min($lines.Count - 1, $i + 12)
+            return @($lines[$start..$end])
+        }
+    }
+    $tailStart = [Math]::Max(0, $lines.Count - 15)
+    return @($lines[$tailStart..($lines.Count - 1)])
+}
+
+function Inspect-StepSummary([string]$Label, [string]$LogFile) {
+    if (-not (Test-Path -LiteralPath $LogFile)) { return }
+    $raw = Get-Content -LiteralPath $LogFile -Raw
+    if (-not $raw) { return }
+    foreach ($m in [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests run:\s+(\d+)\s+passed,\s+(\d+)\s+skipped')) {
+        $run = [int]$m.Groups[1].Value
+        $skipped = [int]$m.Groups[3].Value
+        if ($run -eq 0) {
+            [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 tests.")
+            exit 4
+        }
+        if ($skipped -gt 0) {
+            $SkippedNotes.Add("${Label}: $skipped skipped")
+        }
+    }
+    if ($raw -match '(?m)^# tests (\d+)' -and [int]$Matches[1] -eq 0) {
+        [Console]::Error.WriteLine("ERROR: Step '$Label' reported '# tests 0'.")
+        exit 4
+    }
+    if ($raw -match '(?m)^# skipped (\d+)' -and [int]$Matches[1] -gt 0) {
+        $SkippedNotes.Add("${Label}: $($Matches[1]) skipped")
+    }
+}
+
+function Test-PowerShellSyntax {
+    $psFiles = Get-ChildItem -LiteralPath (Join-Path $RepoRoot "scripts") -Filter "*.ps1" -File
+    $parseFailures = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in $psFiles) {
+        $tokens = $null
+        $errors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+        foreach ($err in $errors) {
+            $ext = $err.Extent
+            $parseFailures.Add("$($file.Name):$($ext.StartLineNumber):$($ext.StartColumnNumber): $($err.Message)")
+        }
+    }
+    if ($parseFailures.Count -gt 0) {
+        foreach ($msg in $parseFailures) {
+            [Console]::Error.WriteLine("ParseError: $msg")
+        }
+        $global:LASTEXITCODE = 1
+        return
+    }
+    Write-Host "PowerShell AST syntax OK ($($psFiles.Count) script(s))."
+    $global:LASTEXITCODE = 0
+}
+
+function Invoke-Step {
+    param(
+        [string]$Label,
+        [scriptblock]$Action,
+        [string]$RerunHint = ""
+    )
+    $script:StepIndex += 1
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $global:LASTEXITCODE = 0
+
+    if ($Compact) {
+        $dir = Ensure-LogDir
+        $slug = ($Label.ToLowerInvariant() -replace '[^a-z0-9]+', '-').Trim('-')
+        $logFile = Join-Path $dir ("{0:D2}-{1}.log" -f $script:StepIndex, $slug)
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            & $Action *>&1 | Out-File -FilePath $logFile -Encoding utf8
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        $sw.Stop()
+        if ($exitCode -ne 0) {
+            $secs = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+            [Console]::Error.WriteLine("FAIL check.ps1 $Level at step `"$Label`" (exit $exitCode, ${secs}s)")
+            if ($RerunHint) {
+                [Console]::Error.WriteLine("Rerun: $RerunHint")
+            }
+            [Console]::Error.WriteLine("Log: $logFile")
+            [Console]::Error.WriteLine("First root cause:")
+            foreach ($line in (Format-FirstRootCause $logFile)) {
+                [Console]::Error.WriteLine("  $line")
+            }
+            exit $exitCode
+        }
+        Inspect-StepSummary -Label $Label -LogFile $logFile
+        return
+    }
+
+    Write-Host "==> $Label" -ForegroundColor Cyan
+    & $Action
+    if ($LASTEXITCODE -ne 0) {
+        [Console]::Error.WriteLine("ERROR: Step failed ($Label) with exit code $LASTEXITCODE")
+        if ($RerunHint) {
+            [Console]::Error.WriteLine("Rerun: $RerunHint")
+        }
+        exit $LASTEXITCODE
+    }
+    $sw.Stop()
+    Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
+}
 
 function Record-Degraded {
     param(
@@ -43,8 +184,10 @@ function Record-Degraded {
         [string]$Reason,
         [string]$InstallHint
     )
-    Write-Host "==> $Label" -ForegroundColor Yellow
-    Write-Host "    DEGRADED (skipped): $Reason. Install: $InstallHint" -ForegroundColor Yellow
+    if (-not $Compact) {
+        Write-Host "==> $Label" -ForegroundColor Yellow
+        Write-Host "    DEGRADED (skipped): $Reason. Install: $InstallHint" -ForegroundColor Yellow
+    }
     $DegradedSteps.Add("$Label ($Reason)")
 }
 
@@ -65,45 +208,53 @@ function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
     }
 }
 
+$RustcVer = Get-ToolVersion "rustc" @("--version")
+$NodeVer = Get-ToolVersion "node" @("--version")
+if (-not $Compact) {
+    Write-Host "Toolchain: $RustcVer | node $NodeVer" -ForegroundColor DarkGray
+}
+
 try {
     switch ($Level) {
         "hygiene" {
-            Invoke-Step "Repository hygiene & boundary guard" { node scripts/check-hygiene.mjs }
+            Invoke-Step "Repository hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
+            Invoke-Step "PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
+            Invoke-Step "Offline hygiene gate self-tests" { node --test tests/hygiene-gates.mjs } "node --test tests/hygiene-gates.mjs"
         }
         "l1" {
             if (-not $Crate) {
                 [Console]::Error.WriteLine("Usage: pwsh -File scripts/check.ps1 l1 <crate-name> (e.g. agyrs-search)")
                 exit 2
             }
-            Invoke-Step "L1 cargo check -p $Crate" { cargo check -p $Crate }
-            Invoke-Step "L1 fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly }
+            Invoke-Step "L1 cargo check -p $Crate" { cargo check -p $Crate } "cargo check -p $Crate"
+            Invoke-Step "L1 fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly } "cargo nextest run -p $Crate --lib"
         }
         "l2" {
             if (-not $Crate) {
                 [Console]::Error.WriteLine("Usage: pwsh -File scripts/check.ps1 l2 <crate-name> (e.g. agyrs-search)")
                 exit 2
             }
-            Invoke-Step "L2 clippy ($Crate)" { cargo clippy -p $Crate --all-targets -- -D warnings }
-            Invoke-Step "L2 all tests ($Crate)" { Run-CrateTests $Crate }
-            Invoke-Step "L2 rustfmt check ($Crate)" { cargo fmt -p $Crate -- --check }
-            Invoke-Step "L2 hygiene guard" { node scripts/check-hygiene.mjs }
+            Invoke-Step "L2 clippy ($Crate)" { cargo clippy -p $Crate --all-targets -- -D warnings } "cargo clippy -p $Crate --all-targets -- -D warnings"
+            Invoke-Step "L2 all tests ($Crate)" { Run-CrateTests $Crate } "cargo nextest run -p $Crate"
+            Invoke-Step "L2 rustfmt check ($Crate)" { cargo fmt -p $Crate -- --check } "cargo fmt -p $Crate -- --check"
+            Invoke-Step "L2 hygiene guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
+            Invoke-Step "L2 PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
         }
         "l3" {
-            Invoke-Step "L3 hygiene & boundary guard" { node scripts/check-hygiene.mjs }
-            Invoke-Step "L3 workspace rustfmt check" { cargo fmt --all -- --check }
-            Invoke-Step "L3 workspace clippy" { cargo clippy --workspace --all-targets -- -D warnings }
-            Invoke-Step "L3 agyrs-shell architecture & contract guards" {
-                cargo test -p agyrs-shell --test architecture --test contract_snapshot
-            }
-            Invoke-Step "L3 full workspace tests" {
+            Invoke-Step "L3 hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
+            Invoke-Step "L3 PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
+            Invoke-Step "L3 offline hygiene gate self-tests" { node --test tests/hygiene-gates.mjs } "node --test tests/hygiene-gates.mjs"
+            Invoke-Step "L3 workspace rustfmt check" { cargo fmt --all -- --check } "cargo fmt --all -- --check"
+            Invoke-Step "L3 workspace clippy (--locked)" { cargo clippy --locked --workspace --all-targets -- -D warnings } "cargo clippy --locked --workspace --all-targets -- -D warnings"
+            Invoke-Step "L3 full workspace tests (--locked, incl. architecture & contract_snapshot)" {
                 if (Has-Command "cargo-nextest") {
-                    cargo nextest run --workspace --status-level fail
+                    cargo nextest run --locked --workspace --status-level fail
                 } else {
-                    cargo test --workspace
+                    cargo test --locked --workspace
                 }
-            }
+            } "cargo test --locked --workspace"
             if (Has-Command "cargo-machete") {
-                Invoke-Step "L3 unused dependency check (cargo-machete)" { cargo machete }
+                Invoke-Step "L3 unused dependency check (cargo-machete)" { cargo machete } "cargo machete"
             } else {
                 Record-Degraded `
                     -Label "L3 unused dependency check (cargo-machete)" `
@@ -111,7 +262,10 @@ try {
                     -InstallHint "cargo install cargo-machete --locked"
             }
             if (Has-Command "cargo-deny") {
-                Invoke-Step "L3 dependency policy & advisory check (cargo-deny)" { cargo deny check }
+                Invoke-Step "L3 dependency policy & advisory check (cargo-deny)" { cargo deny check } "cargo deny check"
+            } elseif ($RequireCargoDeny) {
+                [Console]::Error.WriteLine("ERROR: -RequireCargoDeny set and cargo-deny was not found in PATH.")
+                exit 2
             } else {
                 Record-Degraded `
                     -Label "L3 dependency policy & advisory check (cargo-deny)" `
@@ -119,11 +273,11 @@ try {
                     -InstallHint "cargo install cargo-deny --locked"
             }
             if ($WithE2e) {
-                Invoke-Step "L3 release build" { cargo build --release }
-                Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe" }
-                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs }
-                Invoke-Step "L3 unified E2E and host event validation" { node --test tests/unified-blackbox.mjs tests/antigravity-host.mjs }
-                Invoke-Step "L3 Windows shell engine black-box E2E (17 cases)" {
+                Invoke-Step "L3 release build (--locked -p agyrs-app)" { cargo build --locked --release -p agyrs-app } "cargo build --locked --release -p agyrs-app"
+                Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe" } 'node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"'
+                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs } "node tests/run-blackbox-stress.mjs"
+                Invoke-Step "L3 unified E2E and host event validation" { node --test tests/unified-blackbox.mjs tests/antigravity-host.mjs } "node --test tests/unified-blackbox.mjs tests/antigravity-host.mjs"
+                Invoke-Step "L3 Windows shell engine black-box E2E" {
                     $prevShellBin = $env:AGYRS_SHELL_BIN
                     $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
                     try {
@@ -136,19 +290,35 @@ try {
                         if ($null -eq $prevShellBin) { Remove-Item Env:AGYRS_SHELL_BIN -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_BIN = $prevShellBin }
                         if ($null -eq $prevSkipWsl) { Remove-Item Env:AGYRS_SHELL_SKIP_WSL_TESTS -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_SKIP_WSL_TESTS = $prevSkipWsl }
                     }
-                }
+                } "node --test tests/shell-blackbox/run.mjs"
             }
             if ($DegradedSteps.Count -gt 0) {
-                Write-Host ""
-                Write-Host "SUMMARY: L3 completed with DEGRADED gate(s) ($($DegradedSteps.Count) skipped):" -ForegroundColor Yellow
-                foreach ($item in $DegradedSteps) {
-                    Write-Host "  - $item" -ForegroundColor Yellow
+                if (-not $Compact) {
+                    Write-Host ""
+                    Write-Host "SUMMARY: L3 completed with DEGRADED gate(s) ($($DegradedSteps.Count) skipped):" -ForegroundColor Yellow
+                    foreach ($item in $DegradedSteps) {
+                        Write-Host "  - $item" -ForegroundColor Yellow
+                    }
                 }
                 if ($StrictTools) {
                     [Console]::Error.WriteLine("ERROR: -StrictTools set and $($DegradedSteps.Count) L3 gate(s) were degraded.")
                     exit 2
                 }
             }
+        }
+    }
+
+    $TotalWatch.Stop()
+    if ($Compact) {
+        $modeTag = if ($WithE2e) { "$Level+e2e" } else { $Level }
+        if ($Crate) { $modeTag = "$modeTag($Crate)" }
+        $totalSecs = [Math]::Round($TotalWatch.Elapsed.TotalSeconds, 2)
+        Write-Host "PASS check.ps1 $modeTag ($StepIndex steps, ${totalSecs}s) | $RustcVer | node $NodeVer | degraded=$($DegradedSteps.Count) | logs=$LogDir"
+        if ($DegradedSteps.Count -gt 0) {
+            Write-Host "  DEGRADED: $($DegradedSteps -join '; ')"
+        }
+        if ($SkippedNotes.Count -gt 0) {
+            Write-Host "  SKIPPED: $($SkippedNotes -join '; ')"
         }
     }
 } finally {

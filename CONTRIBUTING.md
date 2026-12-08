@@ -12,17 +12,17 @@ Thank you for your interest in contributing to `agyrs`!
 
 ## Architecture & Verification Guards
 
-Before making structural changes, read [`AGENTS.md`](AGENTS.md) and [`specs/NON_GOALS.md`](specs/NON_GOALS.md). Hard structural boundaries (dependency isolation, `unsafe_code = "forbid"`, zero production `#[allow(...)]`, `FreeConsole`/`AttachConsole` isolation, 7-tier `agyrs-shell` DAG, file size caps, UTF-8/LF, version lockstep, and Schema budgets) are enforced automatically by `node scripts/check-hygiene.mjs`, `cargo test -p agyrs-shell --test architecture --test contract_snapshot`, and `node scripts/prefix-budget.mjs`.
+Before making structural changes, read [`AGENTS.md`](AGENTS.md) and [`specs/NON_GOALS.md`](specs/NON_GOALS.md). Structural boundaries, dependency/lint lockstep, contract tests, and Turn-0 budgets are enforced automatically by `scripts/check.ps1` (shared between local checks and CI).
 
 ## Verification Checklist
 
-Run the full L3 gate (hygiene, formatting, Clippy, workspace/contract tests, release build, Turn-0 prefix budget, and E2E black-box suites) before opening a pull request:
+Run the full L3 + E2E gate before opening a pull request (append `-Compact` for a single-line summary with per-step logs):
 
 ```powershell
 pwsh -File scripts/check.ps1 l3 -WithE2e
 ```
 
-For fast crate-scoped iteration during development, use `l1 <crate>` (`cargo check` + unit tests) or `l2 <crate>` (Clippy + all crate tests + `rustfmt` + hygiene), e.g. `pwsh -File scripts/check.ps1 l2 agyrs-edits`.
+For fast crate-scoped iteration during development, use `l1 <crate>` or `l2 <crate>`, e.g. `pwsh -File scripts/check.ps1 l2 agyrs-edits`.
 
 ## License
 

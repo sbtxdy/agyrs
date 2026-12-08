@@ -36,51 +36,16 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify Cargo.toml and plugin/plugin.json version alignment
-        shell: bash
-        run: |
-          CARGO_VER="$(awk '/^\[workspace\.package\]/{in_sec=1;next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}' Cargo.toml)"
-          PLUGIN_NAME="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugin/plugin.json","utf8")).name)')"
-          PLUGIN_VER="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("plugin/plugin.json","utf8")).version)')"
-          echo "Cargo.toml version:  ${CARGO_VER}"
-          echo "plugin.json name:    ${PLUGIN_NAME}"
-          echo "plugin.json version: ${PLUGIN_VER}"
-          test "${PLUGIN_NAME}" = "agyrs" && test -n "${CARGO_VER}" && test "${CARGO_VER}" = "${PLUGIN_VER}"
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
 
-      - name: Run hygiene guard (docs, links, boundaries, cycles)
-        run: node scripts/check-hygiene.mjs
-
-      - name: Check rustfmt
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run workspace tests
+      - name: Run unified L3 + E2E verification gate
+        shell: pwsh
         env:
           GIT_AUTHOR_NAME: CI Test
           GIT_AUTHOR_EMAIL: ci@example.com
           GIT_COMMITTER_NAME: CI Test
           GIT_COMMITTER_EMAIL: ci@example.com
-        run: cargo test --workspace
-
-      - name: Build release binaries
-        run: cargo build --release
-
-      - name: Run Turn-0 prefix determinism and budget gate
-        run: node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"
-
-      - name: Run code engine E2E black-box suite (S1-S12)
-        env:
-          GIT_AUTHOR_NAME: CI Test
-          GIT_AUTHOR_EMAIL: ci@example.com
-          GIT_COMMITTER_NAME: CI Test
-          GIT_COMMITTER_EMAIL: ci@example.com
-        run: node tests/run-blackbox-stress.mjs
-
-      - name: Run Windows shell engine E2E black-box suite
-        shell: bash
-        env:
-          AGYRS_SHELL_BIN: "./target/release/agyrs.exe"
-          AGYRS_SHELL_SKIP_WSL_TESTS: "1"
-        run: node --test tests/shell-blackbox/run.mjs && node --test tests/unified-blackbox.mjs
+        run: pwsh -File scripts/check.ps1 l3 -WithE2e -SkipWslTests -RequireCargoDeny
