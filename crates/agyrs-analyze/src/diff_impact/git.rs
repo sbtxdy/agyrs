@@ -346,7 +346,7 @@ pub(crate) struct UntrackedScanResult {
     pub incomplete_reason: Option<String>,
 }
 
-fn parse_nul_path_records(
+pub(crate) fn parse_nul_path_records(
     out: &agyrs_core::process::ExecOutput,
     cmd_label: &str,
     item_kind: &str,
