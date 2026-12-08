@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,8 +12,78 @@ import {
   findProdExpectViolations,
   loadCargoMetadataDeps,
 } from "../scripts/check-hygiene.mjs";
+import { buildRegistrationEnv } from "../scripts/child-env.mjs";
+import { buildIsolatedEnv } from "./sandbox-env.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("the hygiene CLI runs through a directory junction", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-hygiene-link-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const link = path.join(dir, "repo");
+  fs.symlinkSync(REPO_ROOT, link, "junction");
+  const stdout = execFileSync(process.execPath, [path.join(link, "scripts", "check-hygiene.mjs")], {
+    cwd: link, encoding: "utf8",
+  });
+  assert.match(stdout, /^agyrs hygiene check PASSED \(crates=[1-9]\d*,/m);
+});
+
+test("required Node steps reject skipped-only or missing summaries and report partial skips", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-check-step-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "scripts"));
+  fs.mkdirSync(path.join(dir, "tests"));
+  const runner = path.join(dir, "scripts", "check.ps1");
+  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "check.ps1"), runner);
+  fs.writeFileSync(path.join(dir, "scripts", "check-hygiene.mjs"), 'console.log("fixture hygiene")');
+  const suite = path.join(dir, "tests", "hygiene-gates.mjs");
+  fs.writeFileSync(suite, 'import test from "node:test";\ntest.skip("optional", () => {});\n');
+
+  const env = { ...process.env, TEMP: dir, TMP: dir, TMPDIR: dir };
+  delete env.NODE_TEST_CONTEXT; // Start an independent test runner inside check.ps1.
+  function check(args, expectedStatus, message) {
+    const run = spawnSync("pwsh", ["-NoProfile", ...args], { cwd: dir, env, encoding: "utf8" });
+    if (run.error) throw run.error;
+    const output = run.stdout + run.stderr;
+    assert.equal(run.status, expectedStatus, output);
+    assert.match(output, message);
+  }
+  for (const mode of [[], ["-Compact"]]) {
+    check(["-File", runner, "hygiene", ...mode], 4, /passed 0 Node tests/);
+  }
+  fs.appendFileSync(suite, 'test("required", () => {});\n');
+  check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: Offline hygiene gate self-tests: 1 skipped/);
+
+  // Simulate a successful native command which writes no reporter output.
+  check(["-Command", "function node { $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 hygiene -Compact; exit $LASTEXITCODE"],
+    4, /missing the Node TAP pass count/);
+});
+
+test("Windows child processes see isolated IPC and state settings regardless of inherited casing", {
+  skip: process.platform !== "win32",
+}, t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-child-env-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const host = {
+    SystemRoot: process.env.SystemRoot, Agyrs_Ipc_Endpoint: "host", agyrs_ipc_token: "host",
+    LocalAppData: "host", xdg_state_home: "host", Agyrs_Ipc_Dir: "host",
+  };
+  function readChildEnv(env, keys) {
+    const script = "console.log(JSON.stringify(process.argv.slice(1).map(k => process.env[k])))";
+    return JSON.parse(execFileSync(process.execPath, ["-e", script, ...keys], { env, encoding: "utf8" }));
+  }
+  const credentials = ["AGYRS_IPC_ENDPOINT", "AGYRS_IPC_TOKEN"];
+  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, {}, host),
+    [...credentials, "LOCALAPPDATA", "XDG_STATE_HOME", "AGYRS_IPC_DIR"]),
+    [null, null, dir, dir, path.join(dir, "ipc")]);
+  const explicit = { agyrs_ipc_endpoint: "test-endpoint", AGYRS_IPC_TOKEN: "test-token", localappdata: null };
+  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, explicit, host), [...credentials, "LOCALAPPDATA"]),
+    ["test-endpoint", "test-token", null]);
+
+  const server = { AGYRS_IPC_ENDPOINT: "configured", Agyrs_Ipc_Token: "configured", agyrs_session_ipc: "1", agyrs_hot_reload: "1" };
+  assert.deepEqual(readChildEnv(buildRegistrationEnv(server, host), [...credentials, "AGYRS_SESSION_IPC", "AGYRS_HOT_RELOAD"]),
+    [null, null, "0", "0"]);
+});
 
 function withMiniWorkspace(editsDepsSection, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-hygiene-meta-"));

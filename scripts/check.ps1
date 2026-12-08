@@ -79,9 +79,22 @@ function Format-FirstRootCause([string]$LogFile) {
     return @($lines[$tailStart..($lines.Count - 1)])
 }
 
-function Inspect-StepSummary([string]$Label, [string]$LogFile) {
-    if (-not (Test-Path -LiteralPath $LogFile)) { return }
-    $raw = Get-Content -LiteralPath $LogFile -Raw
+function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary) {
+    $raw = if (Test-Path -LiteralPath $LogFile) { Get-Content -LiteralPath $LogFile -Raw }
+    if ($RequireNodeSummary) {
+        if (-not $raw -or $raw -notmatch '(?m)^# pass (\d+)\r?$') {
+            [Console]::Error.WriteLine("ERROR: Step '$Label' is missing the Node TAP pass count. Log: $LogFile")
+            exit 4
+        }
+        if ([int]$Matches[1] -eq 0) {
+            [Console]::Error.WriteLine("ERROR: Step '$Label' passed 0 Node tests. Log: $LogFile")
+            exit 4
+        }
+        if ($raw -match '(?m)^# skipped (\d+)\r?$' -and [int]$Matches[1] -gt 0) {
+            $SkippedNotes.Add("${Label}: $($Matches[1]) skipped")
+        }
+        return
+    }
     if (-not $raw) { return }
     $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests run:\s+(\d+)\s+passed,\s+(\d+)\s+skipped')
     foreach ($m in $nextestMatches) {
@@ -113,13 +126,6 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile) {
             }
         }
     }
-    if ($raw -match '(?m)^# tests (\d+)' -and [int]$Matches[1] -eq 0) {
-        [Console]::Error.WriteLine("ERROR: Step '$Label' reported '# tests 0'.")
-        exit 4
-    }
-    if ($raw -match '(?m)^# skipped (\d+)' -and [int]$Matches[1] -gt 0) {
-        $SkippedNotes.Add("${Label}: $($Matches[1]) skipped")
-    }
 }
 
 function Test-PowerShellSyntax {
@@ -149,7 +155,8 @@ function Invoke-Step {
     param(
         [string]$Label,
         [scriptblock]$Action,
-        [string]$RerunHint = ""
+        [string]$RerunHint = "",
+        [switch]$RequireNodeSummary
     )
     $script:StepIndex += 1
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -198,10 +205,14 @@ function Invoke-Step {
         exit $exitCode
     }
 
-    Inspect-StepSummary -Label $Label -LogFile $logFile
+    Inspect-StepSummary -Label $Label -LogFile $logFile -RequireNodeSummary:$RequireNodeSummary
     if (-not $Compact) {
         Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
     }
+}
+
+function Invoke-NodeTestStep([string]$Label, [string]$TestFile) {
+    Invoke-Step $Label { node --test --test-reporter=tap $TestFile } "node --test --test-reporter=tap $TestFile" -RequireNodeSummary
 }
 
 function Record-Degraded {
@@ -245,7 +256,7 @@ try {
         "hygiene" {
             Invoke-Step "Repository hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
             Invoke-Step "PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
-            Invoke-Step "Offline hygiene gate self-tests" { node --test tests/hygiene-gates.mjs } "node --test tests/hygiene-gates.mjs"
+            Invoke-NodeTestStep "Offline hygiene gate self-tests" "tests/hygiene-gates.mjs"
         }
         "l1" {
             if (-not $Crate) {
@@ -269,7 +280,7 @@ try {
         "l3" {
             Invoke-Step "L3 hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
             Invoke-Step "L3 PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
-            Invoke-Step "L3 offline hygiene gate self-tests" { node --test tests/hygiene-gates.mjs } "node --test tests/hygiene-gates.mjs"
+            Invoke-NodeTestStep "L3 offline hygiene gate self-tests" "tests/hygiene-gates.mjs"
             Invoke-Step "L3 workspace rustfmt check" { cargo fmt --all -- --check } "cargo fmt --all -- --check"
             Invoke-Step "L3 workspace clippy (--locked)" { cargo clippy --locked --workspace --all-targets -- -D warnings } "cargo clippy --locked --workspace --all-targets -- -D warnings"
             Invoke-Step "L3 full workspace tests (--locked, incl. architecture & contract_snapshot)" {
@@ -302,21 +313,20 @@ try {
                 Invoke-Step "L3 release build (--locked -p agyrs-app)" { cargo build --locked --release -p agyrs-app } "cargo build --locked --release -p agyrs-app"
                 Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe" } 'node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"'
                 Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs } "node tests/run-blackbox-stress.mjs"
-                Invoke-Step "L3 unified E2E and host event validation" { node --test tests/unified-blackbox.mjs tests/antigravity-host.mjs } "node --test tests/unified-blackbox.mjs tests/antigravity-host.mjs"
-                Invoke-Step "L3 Windows shell engine black-box E2E" {
-                    $prevShellBin = $env:AGYRS_SHELL_BIN
-                    $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
-                    try {
-                        $env:AGYRS_SHELL_BIN = "./target/release/agyrs.exe"
-                        if ($SkipWslTests) {
-                            $env:AGYRS_SHELL_SKIP_WSL_TESTS = "1"
-                        }
-                        node --test tests/shell-blackbox/run.mjs
-                    } finally {
-                        if ($null -eq $prevShellBin) { Remove-Item Env:AGYRS_SHELL_BIN -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_BIN = $prevShellBin }
-                        if ($null -eq $prevSkipWsl) { Remove-Item Env:AGYRS_SHELL_SKIP_WSL_TESTS -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_SKIP_WSL_TESTS = $prevSkipWsl }
+                Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
+                Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
+                $prevShellBin = $env:AGYRS_SHELL_BIN
+                $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
+                try {
+                    $env:AGYRS_SHELL_BIN = "./target/release/agyrs.exe"
+                    if ($SkipWslTests) {
+                        $env:AGYRS_SHELL_SKIP_WSL_TESTS = "1"
                     }
-                } "node --test tests/shell-blackbox/run.mjs"
+                    Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs"
+                } finally {
+                    if ($null -eq $prevShellBin) { Remove-Item Env:AGYRS_SHELL_BIN -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_BIN = $prevShellBin }
+                    if ($null -eq $prevSkipWsl) { Remove-Item Env:AGYRS_SHELL_SKIP_WSL_TESTS -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_SKIP_WSL_TESTS = $prevSkipWsl }
+                }
             }
             if ($DegradedSteps.Count -gt 0) {
                 if (-not $Compact) {

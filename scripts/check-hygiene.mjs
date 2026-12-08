@@ -1882,8 +1882,7 @@ function checkTestSandboxIsolation() {
       "LOCALAPPDATA",
       "XDG_STATE_HOME",
       "AGYRS_IPC_DIR",
-      "delete env.AGYRS_IPC_ENDPOINT",
-      "delete env.AGYRS_IPC_TOKEN",
+      "clearDirectIpc",
     ]) {
       if (!helperText.includes(token)) {
         addError(
@@ -2027,6 +2026,8 @@ function runCli() {
   );
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const entryPath = process.argv[1];
+if (entryPath && fs.existsSync(entryPath) &&
+    fs.realpathSync.native(entryPath) === fs.realpathSync.native(fileURLToPath(import.meta.url))) {
   runCli();
 }

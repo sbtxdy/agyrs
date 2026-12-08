@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { clearDirectIpc, withWindowsEnvOverrides } from "../scripts/child-env.mjs";
 
 /**
  * Builds an isolated child environment rooted under `stateDir` and strips inherited
@@ -11,21 +12,10 @@ export function buildIsolatedEnv(stateDir, overrides = {}, baseEnv = process.env
   fs.mkdirSync(stateDir, { recursive: true });
   fs.mkdirSync(ipcDir, { recursive: true });
 
-  const env = {
-    ...baseEnv,
+  return withWindowsEnvOverrides(baseEnv, {
     LOCALAPPDATA: stateDir,
     XDG_STATE_HOME: stateDir,
     AGYRS_IPC_DIR: ipcDir,
-  };
-  delete env.AGYRS_IPC_ENDPOINT;
-  delete env.AGYRS_IPC_TOKEN;
-
-  for (const [key, val] of Object.entries(overrides)) {
-    if (val === undefined || val === null) {
-      delete env[key];
-    } else {
-      env[key] = val;
-    }
-  }
-  return env;
+    ...clearDirectIpc,
+  }, overrides);
 }

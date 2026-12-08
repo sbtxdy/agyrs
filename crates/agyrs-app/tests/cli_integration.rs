@@ -2838,7 +2838,9 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
 #[test]
 fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
     let fake_host = TempDirGuard::new("fake-host");
-    let fake_audit = fake_host.path().join("agyrs-shell/audit.jsonl");
+    let fake_audit = fake_host
+        .path()
+        .join("localappdata/agyrs-shell/audit.jsonl");
     let fake_ipc = fake_host.path().join("ipc/session-999999.json");
     std::fs::create_dir_all(fake_audit.parent().expect("audit parent")).expect("mkdir audit");
     std::fs::create_dir_all(fake_ipc.parent().expect("ipc parent")).expect("mkdir ipc");
@@ -2848,15 +2850,11 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
     std::fs::write(&fake_ipc, sentinel_ipc).expect("write sentinel ipc");
 
     let sandbox = TempDirGuard::new("isolated-state");
-    let mut probe = Command::new("agyrs");
-    probe
-        .env("LOCALAPPDATA", fake_host.path())
-        .env("XDG_STATE_HOME", fake_host.path())
-        .env("AGYRS_IPC_DIR", fake_host.path().join("ipc"))
-        .env("AGYRS_IPC_ENDPOINT", r"\\.\pipe\poisoned-endpoint")
+    let mut cmd = sandboxed_bin_cmd(fake_host.path());
+    cmd.env("AGYRS_IPC_ENDPOINT", r"\\.\pipe\poisoned-endpoint")
         .env("AGYRS_IPC_TOKEN", "poisoned-token");
-    configure_sandbox_env(&mut probe, sandbox.path());
-    let envs: std::collections::HashMap<_, _> = probe
+    configure_sandbox_env(&mut cmd, sandbox.path());
+    let envs: std::collections::HashMap<_, _> = cmd
         .get_envs()
         .map(|(k, v)| {
             (
@@ -2896,8 +2894,9 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"apply_edits","arguments":{"edits":[{"path":"subject.txt","target":"before","replacement":"after"}],"verify":"echo inline-verify-ok"}}}"#,
         "\n"
     );
-    let mut child = sandboxed_bin_cmd(sandbox.path())
-        .args(["mcp", "--workspace", &ws.path().to_string_lossy()])
+    let mut child = cmd
+        .env("AGYRS_HOT_RELOAD", "0") // The spawned PID must own the IPC registration.
+        .args(["mcp", "--ipc", "--workspace", &ws.path().to_string_lossy()])
         .current_dir(ws.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2915,6 +2914,9 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
         std::io::BufRead::read_line(&mut reader, &mut line).expect("read mcp line");
         replies.push(serde_json::from_str::<Value>(&line).expect("valid json"));
     }
+    let discovery = format!("session-{}.json", child.id());
+    assert!(sandbox.path().join("ipc").join(&discovery).is_file());
+    assert!(!fake_host.path().join("ipc").join(&discovery).exists());
     drop(stdin);
     let status = child.wait().expect("wait sandboxed mcp");
     assert_eq!(status.code(), Some(0));
@@ -2937,6 +2939,14 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
     );
 
     assert_eq!(
+        edit_reply["result"]["structuredContent"]["verify_status"], "passed",
+        "{edit_reply}"
+    );
+    assert_eq!(
+        std::fs::read(ws.path().join("subject.txt")).unwrap(),
+        b"after\n"
+    );
+    assert_eq!(
         std::fs::read(&fake_audit).expect("read fake audit"),
         sentinel_audit,
         "fake host audit.jsonl must remain untouched"
@@ -2948,8 +2958,20 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
     );
     let sandbox_audit = sandbox.path().join("localappdata/agyrs-shell/audit.jsonl");
     let audit_text = std::fs::read_to_string(&sandbox_audit).expect("sandbox audit.jsonl created");
-    assert!(
-        audit_text.contains("sandbox-exec"),
-        "expected audit entry in sandbox: {audit_text}"
-    );
+    let records: Vec<Value> = audit_text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid audit record"))
+        .collect();
+    for (tool, command) in [
+        ("exec", "echo sandbox-exec"),
+        ("apply_edits.verify", "echo inline-verify-ok"),
+    ] {
+        assert!(
+            records.iter().any(|r| r["tool"] == tool
+                && r["command"] == command
+                && r["phase"] == "finish"
+                && r["exit_code"] == 0),
+            "missing successful {tool} audit entry: {audit_text}"
+        );
+    }
 }

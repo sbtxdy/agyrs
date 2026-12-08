@@ -794,10 +794,17 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
     verify: 'node -e "process.exit(0)"',
   })
   assert.equal(Boolean(editRes.isError), false, text(editRes))
+  assert.equal(editRes.structuredContent?.verify_status, 'passed', text(editRes))
+  await client.close()
+  assert.equal(client.proc.exitCode, 0, 'MCP must shut down cleanly before checking audit files')
 
+  assert.equal(readFileSync(join(ws, 'subject.txt'), 'utf8'), edited)
   assert.ok(readFileSync(sentinelAudit).equals(auditSentinelBytes), 'simulated host audit.jsonl was modified')
   assert.ok(readFileSync(sentinelIpc).equals(ipcSentinelBytes), 'simulated host IPC file was modified')
   const sandboxAudit = join(state, 'agyrs-shell', 'audit.jsonl')
-  const lines = readFileSync(sandboxAudit, 'utf8').trim().split(/\r?\n/)
-  assert.ok(lines.some(l => l.includes('isolated-exec')), `missing isolated exec audit entry: ${lines.join('\n')}`)
+  const records = readFileSync(sandboxAudit, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
+  for (const [tool, command] of [['exec', 'echo isolated-exec'], ['apply_edits.verify', 'node -e "process.exit(0)"']]) {
+    assert.ok(records.some(row => row.tool === tool && row.command === command &&
+      row.phase === 'finish' && row.exit_code === 0), `missing successful ${tool} audit entry: ${JSON.stringify(records)}`)
+  }
 })
