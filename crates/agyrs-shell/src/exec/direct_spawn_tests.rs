@@ -304,7 +304,7 @@ async fn direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv() {
     });
     if let Ok(pwsh) = detect_pwsh(
         false,
-        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(10),
         CancellationToken::new(),
     )
     .await
@@ -349,39 +349,41 @@ async fn direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv() {
 
     if let Ok(bash) = detect_bash(
         false,
-        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(10),
         CancellationToken::new(),
     )
     .await
     {
-        let cmd = r#"cmd /c echo "a@b""#;
-        let native = std::process::Command::new(&bash.path)
-            .args(["-c", cmd])
-            .output()
-            .expect("native bash");
-        assert!(native.status.success(), "native bash failed for {cmd}");
-        let expected = String::from_utf8_lossy(&native.stdout).trim().to_string();
+        for cmd in [r#"cmd /c echo "a@b""#, r#"cmd /c 'echo "hello world"'"#] {
+            let native = std::process::Command::new(&bash.path)
+                .env("MSYS_NO_PATHCONV", "1")
+                .args(["-c", cmd])
+                .output()
+                .expect("native bash");
+            assert!(native.status.success(), "native bash failed for {cmd}");
+            let expected = String::from_utf8_lossy(&native.stdout).trim().to_string();
 
-        let res = svc
-            .execute(
-                ExecuteRequest {
-                    command: cmd.to_string(),
-                    shell: Runtime::Bash,
-                    cwd: Some(dir.to_string_lossy().into_owned()),
-                    ..ExecuteRequest::default()
-                },
-                CancellationToken::new(),
-                None,
-                None,
-            )
-            .await
-            .expect("execute bash");
-        assert_eq!(res["exit_code"], 0, "svc bash failed for {cmd}: {res}");
-        assert_eq!(
-            res["stdout"].as_str().unwrap_or("").trim(),
-            expected,
-            "bash differential mismatch for {cmd}"
-        );
+            let res = svc
+                .execute(
+                    ExecuteRequest {
+                        command: cmd.to_string(),
+                        shell: Runtime::Bash,
+                        cwd: Some(dir.to_string_lossy().into_owned()),
+                        ..ExecuteRequest::default()
+                    },
+                    CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("execute bash");
+            assert_eq!(res["exit_code"], 0, "svc bash failed for {cmd}: {res}");
+            assert_eq!(
+                res["stdout"].as_str().unwrap_or("").trim(),
+                expected,
+                "bash differential mismatch for {cmd}"
+            );
+        }
     } else {
         let _ = crate::shared::require_env_test(
             "direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv: Git Bash unavailable",
