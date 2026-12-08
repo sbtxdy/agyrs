@@ -126,6 +126,10 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
             }
         }
     }
+    $skipTagMatches = [regex]::Matches($raw, '(?m)^\[SKIP\]\s+')
+    if ($skipTagMatches.Count -gt 0) {
+        $SkippedNotes.Add("${Label}: $($skipTagMatches.Count) env-skipped ([SKIP])")
+    }
 }
 
 function Test-PowerShellSyntax {
@@ -284,10 +288,23 @@ try {
             Invoke-Step "L3 workspace rustfmt check" { cargo fmt --all -- --check } "cargo fmt --all -- --check"
             Invoke-Step "L3 workspace clippy (--locked)" { cargo clippy --locked --workspace --all-targets -- -D warnings } "cargo clippy --locked --workspace --all-targets -- -D warnings"
             Invoke-Step "L3 full workspace tests (--locked, incl. architecture & contract_snapshot)" {
-                if (Has-Command "cargo-nextest") {
-                    cargo nextest run --locked --workspace --status-level fail
-                } else {
-                    cargo test --locked --workspace
+                $hadReqEnv = Test-Path Env:AGYRS_REQUIRE_ENV_TESTS
+                $prevReqEnv = $env:AGYRS_REQUIRE_ENV_TESTS
+                try {
+                    if ([string]::IsNullOrWhiteSpace($env:AGYRS_REQUIRE_ENV_TESTS)) {
+                        $env:AGYRS_REQUIRE_ENV_TESTS = "1"
+                    }
+                    if (Has-Command "cargo-nextest") {
+                        cargo nextest run --locked --workspace --status-level fail
+                    } else {
+                        cargo test --locked --workspace
+                    }
+                } finally {
+                    if (-not $hadReqEnv) {
+                        Remove-Item Env:AGYRS_REQUIRE_ENV_TESTS -ErrorAction SilentlyContinue
+                    } else {
+                        $env:AGYRS_REQUIRE_ENV_TESTS = $prevReqEnv
+                    }
                 }
             } "cargo test --locked --workspace"
             if (Has-Command "cargo-machete") {
