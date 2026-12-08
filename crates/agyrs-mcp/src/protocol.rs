@@ -208,6 +208,22 @@ pub(crate) fn extract_abs_targets_for_tool(
             }
             (!out.is_empty()).then_some(out)
         }
+        "repo_map" => {
+            let mut out = Vec::new();
+            if let Some(paths_val) = args.get("paths")
+                && !paths_val.is_null()
+                && !matches!(paths_val, Value::Array(a) if a.is_empty())
+            {
+                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
+            }
+            if let Some(focus_val) = args.get("focus")
+                && !focus_val.is_null()
+                && !matches!(focus_val, Value::Array(a) if a.is_empty())
+            {
+                out.extend(extract_abs_targets_from_raw(Some(focus_val))?);
+            }
+            (!out.is_empty()).then_some(out)
+        }
         _ => None,
     }
 }

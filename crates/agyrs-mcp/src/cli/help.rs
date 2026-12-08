@@ -28,6 +28,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
            agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
+           agyrs repo-map [OPTIONS] [PATHS...]                      PageRank-ranked repository AST skeleton map\n\
            agyrs exec [OPTIONS] [--] <COMMAND...>                   Execute command in Git Bash / pwsh / python / wsl\n\
            agyrs doctor | wsl-doctor | port-listeners | file-locks  Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
@@ -340,6 +341,32 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read JSON payload ({symbol,...}) from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               -h, --help               Show this help",
+        ),
+        "repo-map" => Some(
+            "Usage: agyrs repo-map [OPTIONS] [PATHS...]\n\
+                    agyrs repo-map --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Builds a Personalized PageRank-ranked repository AST skeleton map.\n\
+             \n\
+             Options:\n\
+               -p, --path <PATH>        Scope output files to path/directory (repeatable; ranks full graph)\n\
+               --focus <PATH>           Seed Personalized PageRank from file or directory (repeatable)\n\
+               --diff                   Seed Personalized PageRank from git working tree/HEAD changes\n\
+               --base <REF>             Seed from git diff against <REF> (implies --diff)\n\
+               --staged                 Seed from staged git changes (implies --diff)\n\
+               -m, --mode <MODE>        auto (default) | signatures | names\n\
+               --max-files <N>          Max files to render (1..=100, default: 30)\n\
+               --exported-only[=bool]   Prefer exported symbols only (default: true)\n\
+               --all-symbols            Include non-exported symbols (--exported-only=false)\n\
+               --exclude-tests          Skip conventional test files\n\
+               --cwd <DIR>              Repository root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",

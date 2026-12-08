@@ -21,7 +21,8 @@ use agyrs_core::paths::{
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use format::render_dep_graph;
-use graph::{FullDepGraphSnapshot, build_dependency_graph};
+pub(crate) use graph::FullDepGraphSnapshot;
+use graph::build_dependency_graph;
 use resolve::ImportResolver;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
