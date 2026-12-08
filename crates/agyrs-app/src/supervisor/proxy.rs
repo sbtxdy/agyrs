@@ -125,11 +125,44 @@ pub(super) struct ProxyCtx<W> {
     pub(super) teardown_tasks: JoinSet<()>,
     pub(super) last_active_jobs: Option<u64>,
     pub(super) last_has_checkpoints: bool,
+    pub(super) last_workspace_roots: Vec<String>,
+    pub(super) last_active_roots: Vec<String>,
     pub(super) last_drift_check: Instant,
     pub(super) crash_times: VecDeque<Instant>,
 }
 
 impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
+    pub(super) fn cached_restore_roots(&self) -> Option<(Vec<String>, Vec<String>)> {
+        if self.last_workspace_roots.is_empty() && self.last_active_roots.is_empty() {
+            None
+        } else {
+            Some((
+                self.last_workspace_roots.clone(),
+                self.last_active_roots.clone(),
+            ))
+        }
+    }
+
+    pub(super) fn record_drain_status(&mut self, val: &Value) -> (u64, u64, u64, bool) {
+        if let Some(ws) = extract_root_list(val.get("workspace_roots")) {
+            self.last_workspace_roots = ws;
+        }
+        if let Some(active) = extract_root_list(val.get("active_roots")) {
+            self.last_active_roots = active;
+        }
+        (
+            val.get("active_jobs").and_then(Value::as_u64).unwrap_or(0),
+            val.get("running_foreground")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            val.get("in_flight_requests")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            val.get("has_checkpoints")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        )
+    }
     pub(super) fn host_wire_format(&self) -> WireFormat {
         self.host_format.unwrap_or(WireFormat::Ndjson)
     }
@@ -265,4 +298,19 @@ pub(super) fn reply_reload_waiters(
     for waiter in waiters {
         let _ = waiter.send(outcome.clone());
     }
+}
+
+fn extract_root_list(val: Option<&Value>) -> Option<Vec<String>> {
+    let arr = val?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+            && !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(s))
+        {
+            out.push(s.to_string());
+        }
+    }
+    Some(out)
 }

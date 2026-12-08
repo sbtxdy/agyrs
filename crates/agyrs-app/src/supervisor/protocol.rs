@@ -19,6 +19,7 @@ pub async fn handshake_and_probe_worker(
     spawner: Arc<dyn WorkerSpawner>,
     init: Option<BootstrapInit>,
     initialized_sent: bool,
+    restore_roots: Option<(Vec<String>, Vec<String>)>,
 ) -> Result<SwappedWorker, String> {
     let mut worker = spawner
         .spawn_worker()
@@ -38,6 +39,7 @@ pub async fn handshake_and_probe_worker(
                     .await
                     .map_err(|e| format!("worker ping write failed: {e}"))?;
                 let _ = read_worker_rpc_reply(&mut worker.stdout, "__agyrs_sup_ping").await?;
+                send_restore_roots(&mut worker.stdin, &mut worker.stdout, restore_roots).await?;
                 Ok(None)
             }
             Some(init) => {
@@ -69,6 +71,8 @@ pub async fn handshake_and_probe_worker(
                         .await
                         .map_err(|e| format!("worker initialized notification failed: {e}"))?;
                 }
+
+                send_restore_roots(&mut worker.stdin, &mut worker.stdout, restore_roots).await?;
 
                 let tools_req = json!({
                     "jsonrpc": "2.0",
@@ -105,10 +109,50 @@ pub async fn handshake_and_probe_worker(
     }
 }
 
+async fn send_restore_roots<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin>(
+    stdin: &mut W,
+    stdout: &mut R,
+    restore_roots: Option<(Vec<String>, Vec<String>)>,
+) -> Result<(), String> {
+    let Some((workspace_roots, active_roots)) = restore_roots else {
+        return Ok(());
+    };
+    if workspace_roots.is_empty() && active_roots.is_empty() {
+        return Ok(());
+    }
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": "__agyrs_sup_restore_roots",
+        "method": "agyrs/restoreRoots",
+        "params": {
+            "workspace_roots": workspace_roots,
+            "active_roots": active_roots,
+        },
+    });
+    write_framed(stdin, WireFormat::Ndjson, req.to_string())
+        .await
+        .map_err(|e| format!("worker agyrs/restoreRoots write failed: {e}"))?;
+    match read_worker_rpc_raw(stdout, "__agyrs_sup_restore_roots").await? {
+        Ok(_) => Ok(()),
+        Err(err) if err.get("code").and_then(Value::as_i64) == Some(-32601) => Ok(()),
+        Err(err) => Err(format!("replacement worker restoreRoots error: {err}")),
+    }
+}
+
 async fn read_worker_rpc_reply<R: AsyncBufRead + Unpin>(
     stdout: &mut R,
     expected_id: &str,
 ) -> Result<Value, String> {
+    match read_worker_rpc_raw(stdout, expected_id).await? {
+        Ok(result) => Ok(result),
+        Err(err) => Err(format!("replacement worker handshake error: {err}")),
+    }
+}
+
+async fn read_worker_rpc_raw<R: AsyncBufRead + Unpin>(
+    stdout: &mut R,
+    expected_id: &str,
+) -> Result<Result<Value, Value>, String> {
     let mut buf = Vec::with_capacity(4096);
     loop {
         buf.clear();
@@ -136,9 +180,9 @@ async fn read_worker_rpc_reply<R: AsyncBufRead + Unpin>(
                     continue;
                 }
                 if let Some(err) = obj.get("error") {
-                    return Err(format!("replacement worker handshake error: {err}"));
+                    return Ok(Err(err.clone()));
                 }
-                return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
+                return Ok(Ok(obj.get("result").cloned().unwrap_or(Value::Null)));
             }
         }
     }
@@ -176,6 +220,7 @@ pub struct HostDispatchPlan {
     pub immediate_to_active: Vec<String>,
     pub cancellations: Vec<(Option<RequestIdKey>, String)>,
     pub forward_or_queue: Option<QueuedHostFrame>,
+    pub roots_list_changed: bool,
 }
 
 pub fn compute_tools_digest(tools: Option<&Value>) -> Option<[u8; 32]> {
@@ -222,6 +267,25 @@ pub async fn write_framed<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+#[derive(Default)]
+struct HostItemAccum {
+    req_keys: Vec<RequestIdKey>,
+    init_keys: Vec<RequestIdKey>,
+    tools_list_keys: Vec<RequestIdKey>,
+    roots_list_changed: bool,
+}
+
+impl HostItemAccum {
+    fn into_queued_frame(self, raw_json: String) -> QueuedHostFrame {
+        QueuedHostFrame {
+            raw_json,
+            req_keys: self.req_keys,
+            init_keys: self.init_keys,
+            tools_list_keys: self.tools_list_keys,
+        }
+    }
+}
+
 pub fn inspect_host_frame(
     raw_bytes: &[u8],
     is_first: bool,
@@ -249,6 +313,7 @@ pub fn inspect_host_frame(
                 init_keys: Vec::new(),
                 tools_list_keys: Vec::new(),
             }),
+            roots_list_changed: false,
         });
     };
 
@@ -256,6 +321,7 @@ pub fn inspect_host_frame(
         immediate_to_active: Vec::new(),
         cancellations: Vec::new(),
         forward_or_queue: None,
+        roots_list_changed: false,
     };
 
     match parsed {
@@ -270,9 +336,7 @@ pub fn inspect_host_frame(
                 return Some(plan);
             }
             let mut queue_items = Vec::with_capacity(items.len());
-            let mut req_keys = Vec::new();
-            let mut init_keys = Vec::new();
-            let mut tools_list_keys = Vec::new();
+            let mut accum = HostItemAccum::default();
             let mut rewrote = false;
 
             for item in items {
@@ -281,9 +345,7 @@ pub fn inspect_host_frame(
                     bootstrap,
                     outbound_worker_reqs,
                     active_gen,
-                    &mut req_keys,
-                    &mut init_keys,
-                    &mut tools_list_keys,
+                    &mut accum,
                 ) {
                     HostItemAction::ImmediateWorker(val) => {
                         rewrote = true;
@@ -299,33 +361,27 @@ pub fn inspect_host_frame(
                     HostItemAction::Queue(val) => queue_items.push(val),
                 }
             }
+            plan.roots_list_changed = accum.roots_list_changed;
             if !queue_items.is_empty() {
                 let raw_json = if rewrote {
                     Value::Array(queue_items).to_string()
                 } else {
                     raw_str
                 };
-                plan.forward_or_queue = Some(QueuedHostFrame {
-                    raw_json,
-                    req_keys,
-                    init_keys,
-                    tools_list_keys,
-                });
+                plan.forward_or_queue = Some(accum.into_queued_frame(raw_json));
             }
         }
         single => {
-            let mut req_keys = Vec::new();
-            let mut init_keys = Vec::new();
-            let mut tools_list_keys = Vec::new();
-            match classify_host_item(
+            let mut accum = HostItemAccum::default();
+            let res = classify_host_item(
                 single,
                 bootstrap,
                 outbound_worker_reqs,
                 active_gen,
-                &mut req_keys,
-                &mut init_keys,
-                &mut tools_list_keys,
-            ) {
+                &mut accum,
+            );
+            plan.roots_list_changed = accum.roots_list_changed;
+            match res {
                 HostItemAction::ImmediateWorker(val) => {
                     plan.immediate_to_active.push(val.to_string());
                 }
@@ -334,12 +390,7 @@ pub fn inspect_host_frame(
                 }
                 HostItemAction::DropStale => {}
                 HostItemAction::Queue(_) => {
-                    plan.forward_or_queue = Some(QueuedHostFrame {
-                        raw_json: raw_str,
-                        req_keys,
-                        init_keys,
-                        tools_list_keys,
-                    });
+                    plan.forward_or_queue = Some(accum.into_queued_frame(raw_str));
                 }
             }
         }
@@ -360,9 +411,7 @@ fn classify_host_item(
     bootstrap: &mut BootstrapState,
     outbound_worker_reqs: &mut HashMap<String, (u64, Value)>,
     active_gen: u64,
-    req_keys: &mut Vec<RequestIdKey>,
-    init_keys: &mut Vec<RequestIdKey>,
-    tools_list_keys: &mut Vec<RequestIdKey>,
+    accum: &mut HostItemAccum,
 ) -> HostItemAction {
     let Some(obj) = val.as_object_mut() else {
         return HostItemAction::Queue(val);
@@ -397,21 +446,21 @@ fn classify_host_item(
                         params: obj.get("params").cloned(),
                     });
                     bootstrap.initialized_sent = false;
-                    init_keys.push(key.clone());
+                    accum.init_keys.push(key.clone());
                 }
                 "server/discover" => {
                     bootstrap.init_request = Some(BootstrapInit {
                         era: ProtocolEra::Modern2026,
                         params: obj.get("params").cloned(),
                     });
-                    init_keys.push(key.clone());
+                    accum.init_keys.push(key.clone());
                 }
                 "tools/list" => {
-                    tools_list_keys.push(key.clone());
+                    accum.tools_list_keys.push(key.clone());
                 }
                 _ => {}
             }
-            req_keys.push(key);
+            accum.req_keys.push(key);
         }
         return HostItemAction::Queue(val);
     }
@@ -427,6 +476,10 @@ fn classify_host_item(
                 .and_then(|p| p.get("requestId"))
                 .and_then(RequestIdKey::from_value);
             HostItemAction::Cancel(cancel_key, val)
+        }
+        "notifications/roots/list_changed" => {
+            accum.roots_list_changed = true;
+            HostItemAction::Queue(val)
         }
         _ => HostItemAction::Queue(val),
     }

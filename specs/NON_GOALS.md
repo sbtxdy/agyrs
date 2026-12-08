@@ -5,20 +5,20 @@
 ## 1. 代码引擎（Code Engine）
 
 - **进程与缓存**：一次性 CLI 不暗起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 短连）；热切换仅在显式 `--hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作薄 stdio 代理且不持 `<plugin_dir>` 目录监听句柄；索引与 AST 仅驻留内存，绝不写仓库缓存。
-- **`batch_search`**：Git 查询严格只读。仅大小写改名后，常驻搜索须与新会话返回相同的磁盘路径拼写。
-- **`quick_outline`**: 纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `dep_graph`）；不做整文件倾倒；不把 `method` 并入 `fn|func|function|def` 同义词。
-- **`apply_edits`**: 会话撤回检查点仅存于用户私有临时区，绝不写工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换。`expected_rev` 过期时，自动套用要求旧上下文在当前全文唯一。新建文本保留显式 UTF-8 BOM，覆写可解码文本沿用磁盘编码与 BOM 状态。提交成功且 `rollback_on_verify_fail == false` 时，即使 `verify` 失败仍须返回 `is_error == false` 与 `[effects: applied — ...]`。
-- **CLI-only `diff-impact` / `dep-graph` / `verify`**（`diff-impact` 与 `dep-graph` 经 `--ipc` 复用常驻分析缓存）：调用方必须与差异右端来自同一版本（提交、暂存区或工作区），读取受限时标出结果不完整；`affected-tests` 为薄二进制入口推荐所属包的测试，所有目标合计零用例时仅验证编译。不做 LSP/编译器级调用图；不隐藏焦点与深度内的真实双向循环；校验失败时 `stderr` 附于 `stdout` 后，不按时间戳交错合并。
+- **`batch_search`**：Git 查询严格只读（`branch`/`tag` 仅放行精确只读白名单并强制 `core.editor=false`）；冷扫描读取文本与句柄 `FileFingerprint` 原子绑定防缓存投毒；Windows 暖索引对大小写不一致子路径先对齐索引拼写，与新会话返回相同磁盘路径拼写。
+- **`quick_outline`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `dep_graph`）；不做整文件倾倒；不把 `method` 并入 `fn|func|function|def` 同义词。超深数千层嵌套 Rust `use` 等极端病态 AST 不改写手写状态机。
+- **`apply_edits`**：会话撤回检查点仅存于用户私有临时区，绝不写工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换；`expected_rev` 过期时自动套用要求旧上下文唯一；新建保留显式 UTF-8 BOM，覆写沿用磁盘编码。独占落盘硬链接回退失败不删既有目标；部分回滚失败及非 `--no-ipc` CLI 本地写盘须通知常驻 IPC 失效缓存；检查点不在持全局会话锁期间等待文件锁；`verify` 失败且 `rollback_on_verify_fail == false` 仍返回 `is_error == false`。并发外进程独占锁下 `verify` 内联回滚的细粒度锁归因属系统边界。
+- **CLI-only `diff-impact` / `dep-graph` / `verify`**（经 `--ipc` 复用常驻分析缓存）：调用方与差异右端来自同一版本；`diff-impact` 未跟踪列表用 `-z` 并透传截断或失败状态；`dep-graph` 跟踪含非 `tsconfig*` 命名 `extends`/`references` 配置指纹；`affected-tests` 合计零用例仅验证编译；不做 LSP 级调用图，校验失败时 `stderr` 附于 `stdout` 后。
 
 ## 2. Windows 终端与诊断引擎（`agyrs-shell` / `agyrs-win32`）
 
-- **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本（`cmd //c` 等仅告警）；WSL 辅助脚本编译期内嵌，不回退外部脚本；UNC/网络路径探测结果永不写入本地运行时缓存；追加注册表 `Path` 严禁重排宿主已有 `PATH`，宿主已设非空 `LANG`/`LC_ALL` 时不得覆盖；WSL 会话守卫在关闭与 `Drop` 时确定性取消并排空。
-- **作业、分页与诊断**：不提供跨会话持久化作业或幂等存储；不主动杀自然退出的后台子进程，不为淘汰后代启常驻后台轮询线程（仅惰性清理）；随机偏移分页严禁 O(N) 从第 `0` 字节重扫大日志。文本就绪等待超时须返回可直接传给下一次 `job_wait` 的字节偏移，保留跨输出块的匹配机会。4 项诊断仅通过 CLI 提供、严格只读且命令行必须脱敏；不宣称文件系统沙箱或审批拦截。
+- **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；WSL 辅助脚本编译期内嵌；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`（Bash 模式排除 `.com`，PowerShell 模式对齐 `Get-Verb` 与默认内置别名）；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`；WSL 守卫在关闭与 `Drop` 时确定性取消并排空。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
+- **作业、分页与诊断**：不提供跨会话持久化作业；不主动杀自然退出的后台子进程，不为淘汰后代启常驻轮询线程；DAG `$FILE_*` 临时目录随 `HandedOff` 下游作业保活至终结。随机偏移分页严禁 O(N) 重扫，UTF-16LE 窗口按偶字节边界对齐读取；等待超时返回可续传偏移；4 项诊断严格只读且脱敏，不宣称沙箱拦截。
 
 ## 3. 插件同步与热重启边界（`plugin` / `scripts`）
 
-- **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换，绝不暴力强杀在服宿主；`--hot-reload` 在存在未完成前台调用或运行中后台/淘汰后代作业时延迟切换；不静默覆盖用户已定制的 `hooks.json` 与本地修改的 `rules/AGENTS.md`。
-- **热重启检查点**：检查点只属于当前 worker，不跨重启保存。
+- **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换；`--hot-reload` 继承并预置客户端 `roots/list` 与 `active_roots`（新 worker 就绪即可跨兄弟根操作），关闭宽限期覆盖 IPC 取消回滚（6s）与串联排空链路（40s），存在未完成前沿调用或运行中作业时延迟切换；不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
+- **热重启检查点与暂缓项**：检查点仅属当前 worker；Supervisor 独立写通道重构与冷建库异步取消暂缓（前者已靠串联宽限期与排空对齐兜底，后者实测毫秒级且设 30s 硬上限）。
 - **`#10c` 故意不兜底的窄竞态与 OS 边界**：
   - 游离孙进程继承 stdout/stderr 管道导致阻塞 `ReadFile` 线程在有限退出排空硬上限后仍存活。
   - 多工作区并发下全局检查点预算底线的跨工作区标签淘汰。

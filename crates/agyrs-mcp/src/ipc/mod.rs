@@ -9,6 +9,7 @@
 //!   `<= 50 ms` CLI connect+handshake budget with silent fallback to local execution.
 
 pub mod client;
+mod connection;
 pub mod server;
 
 pub use client::try_forward_tool;

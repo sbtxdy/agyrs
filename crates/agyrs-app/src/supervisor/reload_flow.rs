@@ -165,11 +165,12 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         let spawner = Arc::clone(&self.spawner);
         let init = self.bootstrap.init_request.clone();
         let initialized_sent = self.bootstrap.initialized_sent;
+        let restore_roots = self.cached_restore_roots();
         let old_worker_pid = self.active.pid;
         let had_checkpoints = self.last_has_checkpoints;
         self.state = ProxyState::Swapping;
         let task = tokio::spawn(async move {
-            handshake_and_probe_worker(spawner, init, initialized_sent).await
+            handshake_and_probe_worker(spawner, init, initialized_sent, restore_roots).await
         });
         self.swap_in_flight = Some(SwapInFlight {
             started_at,
@@ -198,18 +199,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         };
 
         let (active_jobs, running_foreground, worker_in_flight, has_checkpoints) = match outcome {
-            Ok(val) => (
-                val.get("active_jobs").and_then(Value::as_u64).unwrap_or(0),
-                val.get("running_foreground")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                val.get("in_flight_requests")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                val.get("has_checkpoints")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            ),
+            Ok(val) => self.record_drain_status(&val),
             Err(err) if err.get("code").and_then(Value::as_i64) == Some(-32601) => (0, 0, 0, false),
             Err(err) => {
                 reply_reload_waiters(
@@ -589,6 +579,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                 Arc::clone(&self.spawner),
                 self.bootstrap.init_request.clone(),
                 self.bootstrap.initialized_sent,
+                self.cached_restore_roots(),
             )
             .await
             {

@@ -23,6 +23,8 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const SHUTDOWN_CLEANUP_TIMEOUT_SECS: u64 = 15;
+
 struct UnifiedSession {
     registry: Registry,
     tools_json_cache: OnceLock<(String, String)>,
@@ -33,6 +35,7 @@ struct UnifiedSession {
     plugin_root: Option<PathBuf>,
     worker_mode: bool,
     ipc_in_flight: OnceLock<Arc<AtomicUsize>>,
+    ipc_server_roots_sync: OnceLock<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
 }
 
 impl UnifiedSession {
@@ -103,11 +106,16 @@ impl UnifiedSession {
             worker_mode,
             tools_json_cache: OnceLock::new(),
             ipc_in_flight: OnceLock::new(),
+            ipc_server_roots_sync: OnceLock::new(),
         }
     }
 
     fn attach_ipc_in_flight(&self, counter: Arc<AtomicUsize>) {
         let _ = self.ipc_in_flight.set(counter);
+    }
+
+    fn attach_ipc_server_roots_sync(&self, sync: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>) {
+        let _ = self.ipc_server_roots_sync.set(sync);
     }
 
     fn tools_json_pair(&self) -> &(String, String) {
@@ -268,15 +276,43 @@ impl McpHandler for UnifiedSession {
             .ipc_in_flight
             .get()
             .map_or(0, |counter| counter.load(Ordering::Acquire));
+        let workspace_roots = dedup_root_strings(self.roots_rx.borrow().iter());
+        let active_rx = self.code.subscribe_active_roots();
+        let active_snapshot = active_rx.borrow().clone();
+        let tracked_roots = self.code.tracked_workspace_roots();
+        let active_roots = dedup_root_strings(active_snapshot.iter().chain(tracked_roots.iter()));
         Some(json!({
             "active_jobs": self.shell.execution().jobs().active_total(),
             "running_foreground": shell_fg + verify_pending + ipc_in_flight,
             "running_ipc": ipc_in_flight,
             "running_inline_verify": verify_in_flight,
             "has_checkpoints": agyrs_edits::has_active_checkpoints(),
+            "workspace_roots": workspace_roots,
+            "active_roots": active_roots,
             "pid": std::process::id(),
             "build_git_sha": agyrs_mcp::build_git_sha(),
         }))
+    }
+
+    fn restore_worker_roots(
+        &self,
+        workspace_roots: Vec<PathBuf>,
+        active_roots: Vec<PathBuf>,
+    ) -> bool {
+        if !self.worker_mode {
+            return false;
+        }
+        if self.workspace.is_none() && !workspace_roots.is_empty() {
+            self.shell.workspace().seed_published_roots(workspace_roots);
+            let published = self.roots_rx.borrow().clone();
+            if let Some(sync) = self.ipc_server_roots_sync.get() {
+                sync(published);
+            }
+        }
+        if !active_roots.is_empty() {
+            self.code.seed_active_roots(&active_roots);
+        }
+        true
     }
 
     fn list_prompts(&self) -> Value {
@@ -439,6 +475,7 @@ where
         {
             Ok(handle) => {
                 session.attach_ipc_in_flight(handle.in_flight_counter());
+                session.attach_ipc_server_roots_sync(handle.server_roots_sync_hook());
                 Some(handle)
             }
             Err(err) => {
@@ -486,16 +523,31 @@ where
             handle.shutdown().await;
         }
     }
-    const SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
-    if tokio::time::timeout(SHUTDOWN_CLEANUP_TIMEOUT, cleanup)
+    if tokio::time::timeout(Duration::from_secs(SHUTDOWN_CLEANUP_TIMEOUT_SECS), cleanup)
         .await
         .is_err()
     {
-        eprintln!("Warning: timed out waiting for agyrs session cleanup after 15s.");
+        eprintln!(
+            "Warning: timed out waiting for agyrs session cleanup after {SHUTDOWN_CLEANUP_TIMEOUT_SECS}s."
+        );
     }
     agyrs_edits::close_checkpoint_session();
     signal_task.abort();
     result
+}
+
+fn dedup_root_strings<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        let s = path.to_string_lossy();
+        if s.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&s)) {
+            out.push(s.into_owned());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1100,5 +1152,95 @@ mod tests {
         assert!(!shell.code.has_ipc_tool("diff_impact"));
         assert!(!shell.code.has_ipc_tool("dep_graph"));
         shell.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn drain_status_and_restore_worker_roots_preserve_workspace_and_active_roots() {
+        use agyrs_core::paths::canonicalize_best_effort;
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-session-restore-roots-{}",
+            std::process::id()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        let missing = base.join("missing-dir");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&repo_a).expect("mkdir repo_a");
+        std::fs::create_dir_all(&repo_b).expect("mkdir repo_b");
+
+        let (plain, _) = test_session_with_worker(Profile::All, false);
+        assert!(
+            !plain.restore_worker_roots(vec![repo_a.clone()], vec![repo_b.clone()]),
+            "non-worker session must reject restore_worker_roots"
+        );
+        plain.shell.close().await;
+
+        let (peer, _driver) = create_peer();
+        let registry = Registry::select(Profile::All, None, None, false).expect("valid profile");
+        let worker_no_ws = UnifiedSession::new(peer, registry, None, true);
+        assert!(worker_no_ws.restore_worker_roots(
+            vec![repo_a.clone(), repo_b.clone()],
+            vec![repo_b.clone(), missing.clone(), repo_b.clone()],
+        ));
+
+        let canon_a = canonicalize_best_effort(&repo_a)
+            .to_string_lossy()
+            .into_owned();
+        let canon_b = canonicalize_best_effort(&repo_b)
+            .to_string_lossy()
+            .into_owned();
+        let normalize_list = |vals: &Value| -> Vec<String> {
+            vals.as_array()
+                .expect("array")
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| {
+                    canonicalize_best_effort(std::path::Path::new(s))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        };
+
+        let status = worker_no_ws.drain_status().expect("worker drain_status");
+        let ws_roots = normalize_list(&status["workspace_roots"]);
+        assert_eq!(ws_roots, vec![canon_a.clone(), canon_b.clone()]);
+        let active_roots = normalize_list(&status["active_roots"]);
+        assert!(
+            active_roots
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&canon_b)),
+            "expected seeded repo_b in active_roots: {active_roots:?}"
+        );
+        assert!(
+            !active_roots
+                .iter()
+                .any(|r| r.to_ascii_lowercase().contains("missing-dir")),
+            "non-existent path must not be seeded: {active_roots:?}"
+        );
+        worker_no_ws.shell.close().await;
+
+        let (peer2, _driver2) = create_peer();
+        let registry2 = Registry::select(Profile::All, None, None, false).expect("valid profile");
+        let worker_locked = UnifiedSession::new(peer2, registry2, Some(repo_a.clone()), true);
+        let initial_locked_roots: Vec<PathBuf> = worker_locked.roots_rx.borrow().clone();
+        assert!(worker_locked.restore_worker_roots(vec![repo_b.clone()], vec![repo_b.clone()]));
+        assert_eq!(
+            *worker_locked.roots_rx.borrow(),
+            initial_locked_roots,
+            "explicit --workspace must keep workspace roots locked"
+        );
+        let locked_status = worker_locked.drain_status().expect("locked drain_status");
+        let locked_active = normalize_list(&locked_status["active_roots"]);
+        assert!(
+            locked_active
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&canon_b)),
+            "active_roots must still be seeded when --workspace is set: {locked_active:?}"
+        );
+        worker_locked.shell.close().await;
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,0 +1,352 @@
+//! Per-connection IPC request authentication, bounded framing, cancellation, and dispatch.
+
+use super::{
+    FrameReadError, IPC_PROTOCOL_VERSION, IPC_SERVER_READ_TIMEOUT_SECS, MAX_IPC_FRAME_BYTES,
+    constant_time_eq, is_forwardable_tool, read_bounded_ndjson_line_buf, write_ndjson_value,
+};
+use crate::protocol::{CodeTools, IpcDispatchRejection, ToolCallOverrides};
+use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::sync::watch;
+use tokio::time::{Duration, timeout};
+use tokio_util::sync::CancellationToken;
+
+const MAX_IPC_CALL_MAX_BYTES: usize = 1_048_576;
+const MAX_IPC_CALL_TIMEOUT_SECS: u64 = 600;
+
+pub(super) fn fallback_error(msg: &str) -> Value {
+    json!({
+        "v": IPC_PROTOCOL_VERSION,
+        "ok": false,
+        "fallback": true,
+        "error": msg,
+    })
+}
+
+fn unavailable_tool(name: &str) -> Value {
+    if name == "apply_edits" {
+        protocol_error("apply_edits is disabled on this host. [effects: none]")
+    } else {
+        fallback_error(&format!("Tool '{name}' is disabled on host server"))
+    }
+}
+
+fn protocol_error(msg: &str) -> Value {
+    json!({
+        "v": IPC_PROTOCOL_VERSION,
+        "ok": false,
+        "fallback": false,
+        "error": msg,
+    })
+}
+
+fn validate_version_and_token(obj: &Map<String, Value>, expected_token: &str) -> Result<(), Value> {
+    let version = obj.get("v").and_then(Value::as_u64).unwrap_or(0);
+    if version != u64::from(IPC_PROTOCOL_VERSION) {
+        return Err(fallback_error("IPC protocol version mismatch"));
+    }
+    let Some(token) = obj.get("token").and_then(Value::as_str) else {
+        return Err(fallback_error("IPC authentication failed: missing token"));
+    };
+    if !constant_time_eq(token, expected_token) {
+        return Err(fallback_error("IPC authentication failed: invalid token"));
+    }
+    Ok(())
+}
+
+async fn read_frame_with_timeout<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Value>, Value> {
+    let read_res = timeout(
+        Duration::from_secs(IPC_SERVER_READ_TIMEOUT_SECS),
+        read_bounded_ndjson_line_buf(reader, MAX_IPC_FRAME_BYTES),
+    )
+    .await;
+
+    let line = match read_res {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return Ok(None),
+        Ok(Err(FrameReadError::TooLarge)) => {
+            return Err(protocol_error("IPC frame exceeds 4 MiB limit"));
+        }
+        Ok(Err(FrameReadError::InvalidUtf8)) => {
+            return Err(protocol_error("IPC frame is not valid UTF-8"));
+        }
+        Ok(Err(FrameReadError::Io)) => return Ok(None),
+        Err(_) => return Err(fallback_error("IPC request read timed out")),
+    };
+
+    serde_json::from_str::<Value>(&line)
+        .map(Some)
+        .map_err(|_| protocol_error("IPC frame is not valid JSON"))
+}
+
+async fn read_frame_or_shutdown<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    shutdown: &CancellationToken,
+) -> Result<Option<Value>, Value> {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(None),
+        res = read_frame_with_timeout(reader) => res,
+    }
+}
+
+async fn dispatch_call_frame(
+    obj: &Map<String, Value>,
+    server: &CodeTools,
+    roots_rx: &watch::Receiver<Vec<PathBuf>>,
+    authenticated: bool,
+    expected_token: &str,
+    cancel: CancellationToken,
+) -> Value {
+    if !authenticated && let Err(err_val) = validate_version_and_token(obj, expected_token) {
+        return err_val;
+    }
+
+    let Some(tool_name) = obj.get("tool").and_then(Value::as_str) else {
+        return protocol_error("IPC call missing string field 'tool'");
+    };
+    if !is_forwardable_tool(tool_name) {
+        return fallback_error(&format!("Tool '{tool_name}' is not eligible for IPC"));
+    }
+    if !server.has_ipc_tool(tool_name) {
+        return unavailable_tool(tool_name);
+    }
+
+    let args = match obj.get("arguments") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => return protocol_error("IPC call requires object field 'arguments'"),
+    };
+    let cwd = obj
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let max_bytes = obj
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(MIN_INLINE_MAX_BYTES, MAX_IPC_CALL_MAX_BYTES));
+    let timeout_secs = obj
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, MAX_IPC_CALL_TIMEOUT_SECS));
+    let client_workspace_roots = if matches!(tool_name, "apply_edits" | "checkpoint") {
+        roots_rx.borrow().clone()
+    } else {
+        Vec::new()
+    };
+
+    match server
+        .call_ipc(
+            tool_name,
+            args,
+            cwd,
+            ToolCallOverrides {
+                inline_max_bytes: max_bytes,
+                call_timeout_secs: timeout_secs,
+                entered_at: Some(std::time::Instant::now()),
+                client_workspace_roots,
+                cancel: Some(cancel),
+            },
+        )
+        .await
+    {
+        Ok(out) => {
+            let mut reply = json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "ok": true,
+                "is_error": out.is_error,
+                "text": out.text,
+            });
+            if let Some(data) = out.structured_content {
+                reply["structuredContent"] = data;
+            }
+            reply
+        }
+        Err(IpcDispatchRejection::ToolNotEnabled) => unavailable_tool(tool_name),
+    }
+}
+
+async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
+    let Some(cwd) = frame
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+    else {
+        return protocol_error("Expected absolute cwd");
+    };
+    let Some(raw) = frame
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|p| !p.is_empty())
+    else {
+        return protocol_error("Expected non-empty paths array");
+    };
+    let paths = match super::extract_validated_invalidate_paths(cwd, raw) {
+        Ok(paths) => paths,
+        Err(err) => return protocol_error(err),
+    };
+    match tokio::task::spawn_blocking(move || {
+        agyrs_core::workspace::WorkspaceEngine::global().invalidate_paths(&paths);
+    })
+    .await
+    {
+        Ok(()) => json!({"v":IPC_PROTOCOL_VERSION,"ok":true}),
+        Err(_) => protocol_error("Cache refresh failed"),
+    }
+}
+
+async fn run_dispatch_with_cancel<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    obj: &Map<String, Value>,
+    server: &CodeTools,
+    roots_rx: &watch::Receiver<Vec<PathBuf>>,
+    authenticated: bool,
+    expected_token: &str,
+    shutdown: &CancellationToken,
+) -> Value {
+    let cancel = shutdown.child_token();
+    let dispatch = dispatch_call_frame(
+        obj,
+        server,
+        roots_rx,
+        authenticated,
+        expected_token,
+        cancel.clone(),
+    );
+    tokio::pin!(dispatch);
+
+    let mut probe = [0u8; 1];
+    let mut watch_disconnect = true;
+    loop {
+        tokio::select! {
+            biased;
+            resp = &mut dispatch => return resp,
+            read_res = reader.read(&mut probe), if watch_disconnect => {
+                match read_res {
+                    Ok(0) | Err(_) => {
+                        cancel.cancel();
+                        watch_disconnect = false;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Handles a single IPC client connection.
+/// Supports both:
+/// 1. Two-phase handshake (`{"v":1,"op":"hello","token":...,"tool":...}` -> ack -> `{"v":1,"op":"call",...}`),
+///    used by CLI clients so connect+auth+availability check fits inside the 50 ms budget without
+///    risking non-idempotent replay of `apply_edits`.
+/// 2. Single-frame direct call (`{"v":1,"token":...,"tool":...,"arguments":...,"cwd":...}`),
+///    for simple direct protocol callers and tests.
+pub(crate) async fn handle_ipc_connection<S>(
+    stream: S,
+    server: Arc<CodeTools>,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
+    token: Arc<str>,
+    shutdown: CancellationToken,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
+    let first_val = match read_frame_or_shutdown(&mut reader, &shutdown).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return,
+        Err(err_val) => {
+            let _ = write_ndjson_value(&mut write_half, &err_val).await;
+            return;
+        }
+    };
+
+    let Some(first_obj) = first_val.as_object() else {
+        let _ =
+            write_ndjson_value(&mut write_half, &protocol_error("IPC frame must be object")).await;
+        return;
+    };
+
+    let op = first_obj.get("op").and_then(Value::as_str);
+    if op == Some(super::INVALIDATE_PATHS_OP) {
+        let response = match validate_version_and_token(first_obj, &token) {
+            Err(err) => err,
+            Ok(()) => invalidate_paths_frame(first_obj).await,
+        };
+        let _ = write_ndjson_value(&mut write_half, &response).await;
+        return;
+    }
+    if op == Some("hello") {
+        if let Err(err_val) = validate_version_and_token(first_obj, &token) {
+            let _ = write_ndjson_value(&mut write_half, &err_val).await;
+            return;
+        }
+        // Legacy v1 clients retry locally after *any* unsuccessful hello. A policy denial for a
+        // write must reach the call response, where those clients honor fallback=false.
+        if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)
+            && tool_name != "apply_edits"
+            && (!is_forwardable_tool(tool_name) || !server.has_ipc_tool(tool_name))
+        {
+            let _ = write_ndjson_value(&mut write_half, &unavailable_tool(tool_name)).await;
+            return;
+        }
+        if write_ndjson_value(
+            &mut write_half,
+            &json!({
+                "v": IPC_PROTOCOL_VERSION, "ok": true,
+                "can_apply": server.has_tool("apply_edits"),
+                "can_verify": server.command_execution_allowed(),
+            }),
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+
+        let call_val = match read_frame_or_shutdown(&mut reader, &shutdown).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(err_val) => {
+                let _ = write_ndjson_value(&mut write_half, &err_val).await;
+                return;
+            }
+        };
+        let Some(call_obj) = call_val.as_object() else {
+            let _ = write_ndjson_value(&mut write_half, &protocol_error("IPC call must be object"))
+                .await;
+            return;
+        };
+        let resp = run_dispatch_with_cancel(
+            &mut reader,
+            call_obj,
+            &server,
+            &roots_rx,
+            true,
+            &token,
+            &shutdown,
+        )
+        .await;
+        let _ = write_ndjson_value(&mut write_half, &resp).await;
+        return;
+    }
+
+    let resp = run_dispatch_with_cancel(
+        &mut reader,
+        first_obj,
+        &server,
+        &roots_rx,
+        false,
+        &token,
+        &shutdown,
+    )
+    .await;
+    let _ = write_ndjson_value(&mut write_half, &resp).await;
+}

@@ -1,32 +1,37 @@
 //! Local IPC listener (Windows Named Pipe) attached to a resident `McpServer` or `UnifiedSession` via `CodeTools`.
 
+use super::connection::fallback_error;
+pub(crate) use super::connection::handle_ipc_connection;
+#[cfg(test)]
+use super::read_bounded_ndjson_line_buf;
 use super::{
-    FrameReadError, IPC_PROTOCOL_VERSION, IPC_SERVER_READ_TIMEOUT_SECS, MAX_CONCURRENT_IPC_CONNS,
-    MAX_IPC_FRAME_BYTES, SessionDiscoveryRecord, constant_time_eq, ensure_private_dir,
-    generate_session_token, is_forwardable_tool, now_unix_ms, read_bounded_ndjson_line_buf,
-    resolve_ipc_runtime_dir, write_discovery_file_atomic, write_ndjson_value,
+    IPC_PROTOCOL_VERSION, MAX_CONCURRENT_IPC_CONNS, SessionDiscoveryRecord, ensure_private_dir,
+    generate_session_token, now_unix_ms, resolve_ipc_runtime_dir, write_discovery_file_atomic,
+    write_ndjson_value,
 };
+use crate::protocol::CodeTools;
 #[cfg(test)]
 use crate::protocol::McpServer;
-use crate::protocol::{CodeTools, IpcDispatchRejection, ToolCallOverrides};
-use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
 use parking_lot::Mutex;
+#[cfg(test)]
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+#[cfg(test)]
+use tokio::io::BufReader;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
-const MAX_IPC_CALL_MAX_BYTES: usize = 1_048_576;
-const MAX_IPC_CALL_TIMEOUT_SECS: u64 = 600;
 pub const IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 15;
+pub const IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS: u64 = 2;
+pub const IPC_SHUTDOWN_CANCEL_GRACE_SECS: u64 = 6;
 
 /// Options for configuring an IPC server instance (supports isolated directories in tests).
 #[derive(Debug, Clone, Default)]
@@ -96,6 +101,13 @@ impl IpcServerHandle {
         self.roots_sync.sync_session_roots(roots);
     }
 
+    /// Returns a cloneable callback that immediately syncs server-published workspace roots
+    /// (`roots/list`) into `session-<pid>.json`.
+    pub fn server_roots_sync_hook(&self) -> Arc<dyn Fn(Vec<PathBuf>) + Send + Sync> {
+        let roots_sync = Arc::clone(&self.roots_sync);
+        Arc::new(move |roots| roots_sync.sync_server_roots(roots))
+    }
+
     /// Returns the number of active IPC connections/calls currently being handled.
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
@@ -128,24 +140,39 @@ impl IpcServerHandle {
 
     /// Graceful worker-swap shutdown: stop discovery and new IPC accepts immediately, allow any
     /// already-accepted IPC calls (such as calls that arrived during supervisor `Swapping`) to
-    /// finish up to the drain cap without cancelling them, then cancel any stragglers.
+    /// finish up to the drain cap without cancelling them, then cancel any stragglers and wait
+    /// long enough for mutating rollback grace (`MUTATING_ROLLBACK_GRACE`, 5s) to finish.
     pub async fn drain_then_shutdown(mut self) {
+        self.drain_then_shutdown_with_timeouts(
+            Duration::from_secs(IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS),
+            Duration::from_secs(IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS),
+            Duration::from_secs(IPC_SHUTDOWN_CANCEL_GRACE_SECS),
+        )
+        .await;
+    }
+
+    async fn drain_then_shutdown_with_timeouts(
+        &mut self,
+        accept_stop_timeout: Duration,
+        drain_timeout: Duration,
+        cancel_grace: Duration,
+    ) {
         self.server.attach_ipc_roots_sync(None);
         self.roots_sync.mark_closed();
         self.cleanup_files();
         self.accept_cancel.cancel();
         if let Some(task) = self.task.take() {
-            let _ = timeout(Duration::from_secs(2), task).await;
+            let _ = timeout(accept_stop_timeout, task).await;
         }
         let drained = timeout(
-            Duration::from_secs(IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS),
+            drain_timeout,
             self.sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
         )
         .await;
         self.shutdown_token.cancel();
         if drained.is_err() {
             let _ = timeout(
-                Duration::from_secs(2),
+                cancel_grace,
                 self.sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
             )
             .await;
@@ -708,340 +735,6 @@ async fn run_accept_loop(mut source: IpcAcceptSource, mut ctx: AcceptLoopContext
     }
 }
 
-fn fallback_error(msg: &str) -> Value {
-    json!({
-        "v": IPC_PROTOCOL_VERSION,
-        "ok": false,
-        "fallback": true,
-        "error": msg,
-    })
-}
-
-fn unavailable_tool(name: &str) -> Value {
-    if name == "apply_edits" {
-        protocol_error("apply_edits is disabled on this host. [effects: none]")
-    } else {
-        fallback_error(&format!("Tool '{name}' is disabled on host server"))
-    }
-}
-
-fn protocol_error(msg: &str) -> Value {
-    json!({
-        "v": IPC_PROTOCOL_VERSION,
-        "ok": false,
-        "fallback": false,
-        "error": msg,
-    })
-}
-
-fn validate_version_and_token(obj: &Map<String, Value>, expected_token: &str) -> Result<(), Value> {
-    let version = obj.get("v").and_then(Value::as_u64).unwrap_or(0);
-    if version != u64::from(IPC_PROTOCOL_VERSION) {
-        return Err(fallback_error("IPC protocol version mismatch"));
-    }
-    let Some(token) = obj.get("token").and_then(Value::as_str) else {
-        return Err(fallback_error("IPC authentication failed: missing token"));
-    };
-    if !constant_time_eq(token, expected_token) {
-        return Err(fallback_error("IPC authentication failed: invalid token"));
-    }
-    Ok(())
-}
-
-async fn read_frame_with_timeout<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-) -> Result<Option<Value>, Value> {
-    let read_res = timeout(
-        Duration::from_secs(IPC_SERVER_READ_TIMEOUT_SECS),
-        read_bounded_ndjson_line_buf(reader, MAX_IPC_FRAME_BYTES),
-    )
-    .await;
-
-    let line = match read_res {
-        Ok(Ok(Some(line))) => line,
-        Ok(Ok(None)) => return Ok(None),
-        Ok(Err(FrameReadError::TooLarge)) => {
-            return Err(protocol_error("IPC frame exceeds 4 MiB limit"));
-        }
-        Ok(Err(FrameReadError::InvalidUtf8)) => {
-            return Err(protocol_error("IPC frame is not valid UTF-8"));
-        }
-        Ok(Err(FrameReadError::Io)) => return Ok(None),
-        Err(_) => return Err(fallback_error("IPC request read timed out")),
-    };
-
-    serde_json::from_str::<Value>(&line)
-        .map(Some)
-        .map_err(|_| protocol_error("IPC frame is not valid JSON"))
-}
-
-async fn read_frame_or_shutdown<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    shutdown: &CancellationToken,
-) -> Result<Option<Value>, Value> {
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => Ok(None),
-        res = read_frame_with_timeout(reader) => res,
-    }
-}
-
-async fn dispatch_call_frame(
-    obj: &Map<String, Value>,
-    server: &CodeTools,
-    roots_rx: &watch::Receiver<Vec<PathBuf>>,
-    authenticated: bool,
-    expected_token: &str,
-    cancel: CancellationToken,
-) -> Value {
-    if !authenticated && let Err(err_val) = validate_version_and_token(obj, expected_token) {
-        return err_val;
-    }
-
-    let Some(tool_name) = obj.get("tool").and_then(Value::as_str) else {
-        return protocol_error("IPC call missing string field 'tool'");
-    };
-    if !is_forwardable_tool(tool_name) {
-        return fallback_error(&format!("Tool '{tool_name}' is not eligible for IPC"));
-    }
-    if !server.has_ipc_tool(tool_name) {
-        return unavailable_tool(tool_name);
-    }
-
-    let args = match obj.get("arguments") {
-        Some(Value::Object(map)) => map.clone(),
-        _ => return protocol_error("IPC call requires object field 'arguments'"),
-    };
-    let cwd = obj
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let max_bytes = obj
-        .get("max_bytes")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(MIN_INLINE_MAX_BYTES, MAX_IPC_CALL_MAX_BYTES));
-    let timeout_secs = obj
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .map(|n| n.clamp(1, MAX_IPC_CALL_TIMEOUT_SECS));
-    let client_workspace_roots = if matches!(tool_name, "apply_edits" | "checkpoint") {
-        roots_rx.borrow().clone()
-    } else {
-        Vec::new()
-    };
-
-    match server
-        .call_ipc(
-            tool_name,
-            args,
-            cwd,
-            ToolCallOverrides {
-                inline_max_bytes: max_bytes,
-                call_timeout_secs: timeout_secs,
-                entered_at: Some(std::time::Instant::now()),
-                client_workspace_roots,
-                cancel: Some(cancel),
-            },
-        )
-        .await
-    {
-        Ok(out) => {
-            let mut reply = json!({
-                "v": IPC_PROTOCOL_VERSION,
-                "ok": true,
-                "is_error": out.is_error,
-                "text": out.text,
-            });
-            if let Some(data) = out.structured_content {
-                reply["structuredContent"] = data;
-            }
-            reply
-        }
-        Err(IpcDispatchRejection::ToolNotEnabled) => unavailable_tool(tool_name),
-    }
-}
-
-async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
-    let Some(cwd) = frame
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(Path::new)
-        .filter(|p| p.is_absolute())
-    else {
-        return protocol_error("Expected absolute cwd");
-    };
-    let Some(raw) = frame
-        .get("paths")
-        .and_then(Value::as_array)
-        .filter(|p| !p.is_empty())
-    else {
-        return protocol_error("Expected non-empty paths array");
-    };
-    let paths = match super::extract_validated_invalidate_paths(cwd, raw) {
-        Ok(paths) => paths,
-        Err(err) => return protocol_error(err),
-    };
-    match tokio::task::spawn_blocking(move || {
-        agyrs_core::workspace::WorkspaceEngine::global().invalidate_paths(&paths);
-    })
-    .await
-    {
-        Ok(()) => json!({"v":IPC_PROTOCOL_VERSION,"ok":true}),
-        Err(_) => protocol_error("Cache refresh failed"),
-    }
-}
-
-async fn run_dispatch_with_cancel<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    obj: &Map<String, Value>,
-    server: &CodeTools,
-    roots_rx: &watch::Receiver<Vec<PathBuf>>,
-    authenticated: bool,
-    expected_token: &str,
-    shutdown: &CancellationToken,
-) -> Value {
-    let cancel = shutdown.child_token();
-    let dispatch = dispatch_call_frame(
-        obj,
-        server,
-        roots_rx,
-        authenticated,
-        expected_token,
-        cancel.clone(),
-    );
-    tokio::pin!(dispatch);
-
-    let mut probe = [0u8; 1];
-    let mut watch_disconnect = true;
-    loop {
-        tokio::select! {
-            biased;
-            resp = &mut dispatch => return resp,
-            read_res = reader.read(&mut probe), if watch_disconnect => {
-                match read_res {
-                    Ok(0) | Err(_) => {
-                        cancel.cancel();
-                        watch_disconnect = false;
-                    }
-                    Ok(_) => {}
-                }
-            }
-        }
-    }
-}
-
-/// Handles a single IPC client connection.
-/// Supports both:
-/// 1. Two-phase handshake (`{"v":1,"op":"hello","token":...,"tool":...}` -> ack -> `{"v":1,"op":"call",...}`),
-///    used by CLI clients so connect+auth+availability check fits inside the 50 ms budget without
-///    risking non-idempotent replay of `apply_edits`.
-/// 2. Single-frame direct call (`{"v":1,"token":...,"tool":...,"arguments":...,"cwd":...}`),
-///    for simple direct protocol callers and tests.
-pub(crate) async fn handle_ipc_connection<S>(
-    stream: S,
-    server: Arc<CodeTools>,
-    roots_rx: watch::Receiver<Vec<PathBuf>>,
-    token: Arc<str>,
-    shutdown: CancellationToken,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-
-    let first_val = match read_frame_or_shutdown(&mut reader, &shutdown).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return,
-        Err(err_val) => {
-            let _ = write_ndjson_value(&mut write_half, &err_val).await;
-            return;
-        }
-    };
-
-    let Some(first_obj) = first_val.as_object() else {
-        let _ =
-            write_ndjson_value(&mut write_half, &protocol_error("IPC frame must be object")).await;
-        return;
-    };
-
-    let op = first_obj.get("op").and_then(Value::as_str);
-    if op == Some(super::INVALIDATE_PATHS_OP) {
-        let response = match validate_version_and_token(first_obj, &token) {
-            Err(err) => err,
-            Ok(()) => invalidate_paths_frame(first_obj).await,
-        };
-        let _ = write_ndjson_value(&mut write_half, &response).await;
-        return;
-    }
-    if op == Some("hello") {
-        if let Err(err_val) = validate_version_and_token(first_obj, &token) {
-            let _ = write_ndjson_value(&mut write_half, &err_val).await;
-            return;
-        }
-        // Legacy v1 clients retry locally after *any* unsuccessful hello. A policy denial for a
-        // write must reach the call response, where those clients honor fallback=false.
-        if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)
-            && tool_name != "apply_edits"
-            && (!is_forwardable_tool(tool_name) || !server.has_ipc_tool(tool_name))
-        {
-            let _ = write_ndjson_value(&mut write_half, &unavailable_tool(tool_name)).await;
-            return;
-        }
-        if write_ndjson_value(
-            &mut write_half,
-            &json!({
-                "v": IPC_PROTOCOL_VERSION, "ok": true,
-                "can_apply": server.has_tool("apply_edits"),
-                "can_verify": server.command_execution_allowed(),
-            }),
-        )
-        .await
-        .is_err()
-        {
-            return;
-        }
-
-        let call_val = match read_frame_or_shutdown(&mut reader, &shutdown).await {
-            Ok(Some(v)) => v,
-            Ok(None) => return,
-            Err(err_val) => {
-                let _ = write_ndjson_value(&mut write_half, &err_val).await;
-                return;
-            }
-        };
-        let Some(call_obj) = call_val.as_object() else {
-            let _ = write_ndjson_value(&mut write_half, &protocol_error("IPC call must be object"))
-                .await;
-            return;
-        };
-        let resp = run_dispatch_with_cancel(
-            &mut reader,
-            call_obj,
-            &server,
-            &roots_rx,
-            true,
-            &token,
-            &shutdown,
-        )
-        .await;
-        let _ = write_ndjson_value(&mut write_half, &resp).await;
-        return;
-    }
-
-    let resp = run_dispatch_with_cancel(
-        &mut reader,
-        first_obj,
-        &server,
-        &roots_rx,
-        false,
-        &token,
-        &shutdown,
-    )
-    .await;
-    let _ = write_ndjson_value(&mut write_half, &resp).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,6 +1242,98 @@ mod tests {
             .await
             .expect("drain_then_shutdown returned")
             .expect("shutdown join");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ipc_server_drain_then_shutdown_waits_cancel_grace_for_rollback() {
+        use crate::protocol::RegisteredTool;
+        use agyrs_core::ToolOutput;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs_ipc_cancel_grace_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("ws");
+        let ipc_dir = base.join("ipc");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&ipc_dir).unwrap();
+
+        let started = Arc::new(Notify::new());
+        let rollback_done = Arc::new(AtomicBool::new(false));
+        let started_tool = Arc::clone(&started);
+        let rollback_done_tool = Arc::clone(&rollback_done);
+        let tool = RegisteredTool {
+            name: "apply_edits".to_string(),
+            definition: json!({ "name": "apply_edits", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(move |_args, _root, overrides| {
+                let started_tool = Arc::clone(&started_tool);
+                let rollback_done_tool = Arc::clone(&rollback_done_tool);
+                Box::pin(async move {
+                    let cancel = overrides.cancel.expect("cancel token");
+                    started_tool.notify_one();
+                    cancel.cancelled().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    rollback_done_tool.store(true, Ordering::Release);
+                    ToolOutput::err("rolled back")
+                })
+            }),
+        };
+
+        let tools = Arc::new(CodeTools::new(vec![tool], true));
+        let (_roots_tx, roots_rx) = watch::channel(vec![root.clone()]);
+        let mut handle = start_ipc_server_for_tools(
+            tools,
+            roots_rx,
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![root.clone()]),
+                plugin_root: None,
+                process_creation_100ns: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let call_dir = ipc_dir.clone();
+        let call_root = root.clone();
+        let client_task = tokio::spawn(async move {
+            let args = Map::new();
+            try_forward_tool_in_dir("apply_edits", &args, &call_root, 9_800, 30, Some(&call_dir))
+                .await
+        });
+
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("ipc call entered handler");
+
+        const _: () = assert!(
+            IPC_SHUTDOWN_CANCEL_GRACE_SECS >= 6,
+            "cancel grace must cover MUTATING_ROLLBACK_GRACE (5s)"
+        );
+        handle
+            .drain_then_shutdown_with_timeouts(
+                Duration::from_millis(50),
+                Duration::from_millis(20),
+                Duration::from_secs(IPC_SHUTDOWN_CANCEL_GRACE_SECS),
+            )
+            .await;
+
+        assert!(
+            rollback_done.load(Ordering::Acquire),
+            "drain_then_shutdown must wait for post-cancel rollback grace before returning"
+        );
+        let out = timeout(Duration::from_secs(2), client_task)
+            .await
+            .expect("ipc client completed")
+            .expect("client task join")
+            .expect("ipc call response");
+        assert!(out.is_error);
+        assert_eq!(out.text, "rolled back");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

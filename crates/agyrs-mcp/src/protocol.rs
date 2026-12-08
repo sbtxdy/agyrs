@@ -329,7 +329,7 @@ impl CodeTools {
         self.active_roots_tx.subscribe()
     }
 
-    pub(crate) fn tracked_workspace_roots(&self) -> Vec<PathBuf> {
+    pub fn tracked_workspace_roots(&self) -> Vec<PathBuf> {
         if self.track_workspace_engine {
             WorkspaceEngine::global().tracked_roots()
         } else {
@@ -393,6 +393,47 @@ impl CodeTools {
         let snapshot = roots.clone();
         drop(roots);
         self.active_roots_tx.send_replace(snapshot);
+    }
+
+    /// Seeds active workspace roots (e.g. restored across a hot-reload worker swap),
+    /// validating existing directories, deduplicating case-insensitively on Windows,
+    /// updating the `active_roots` watch channel, and immediately triggering `ipc_roots_sync`.
+    pub fn seed_active_roots(&self, roots: &[PathBuf]) {
+        let mut valid = Vec::with_capacity(roots.len());
+        for path in roots {
+            if !path.is_dir() {
+                continue;
+            }
+            let canon = canonicalize_best_effort(path);
+            if canon.is_dir() {
+                valid.push(canon);
+            }
+        }
+        if valid.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let mut guard = self.active_roots.lock();
+            let mut changed = false;
+            for canon in valid {
+                if guard
+                    .iter()
+                    .any(|existing| canonical_paths_eq(existing, &canon))
+                {
+                    continue;
+                }
+                if guard.len() >= MAX_ACTIVE_ROOTS {
+                    guard.remove(0);
+                }
+                guard.push(canon);
+                changed = true;
+            }
+            changed.then(|| guard.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            self.active_roots_tx.send_replace(snapshot);
+        }
+        self.sync_ipc_roots();
     }
 
     async fn run_with_budget(
@@ -1755,5 +1796,36 @@ mod tests {
             child2.is_cancelled(),
             "cancelling parent token must propagate to RequestWorkGuard child"
         );
+    }
+
+    #[test]
+    fn seed_active_roots_validates_dedups_and_triggers_ipc_sync() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-seed-active-roots-{}", std::process::id()));
+        let dir_a = base.join("repo-a");
+        let dir_b = base.join("repo-b");
+        let missing = base.join("does-not-exist");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
+
+        let tools = CodeTools::new(Vec::new(), true);
+        let synced: Arc<SyncMutex<Vec<Vec<PathBuf>>>> = Arc::new(SyncMutex::new(Vec::new()));
+        let synced_hook = Arc::clone(&synced);
+        tools.attach_ipc_roots_sync(Some(Arc::new(move |active, _tracked| {
+            synced_hook.lock().push(active.to_vec());
+        })));
+
+        let rx = tools.subscribe_active_roots();
+        tools.seed_active_roots(&[dir_a.clone(), missing, dir_a.clone(), dir_b.clone()]);
+
+        let expected_a = canonicalize_best_effort(&dir_a);
+        let expected_b = canonicalize_best_effort(&dir_b);
+        assert_eq!(*rx.borrow(), vec![expected_a.clone(), expected_b.clone()]);
+        let sync_log = synced.lock().clone();
+        assert_eq!(sync_log.len(), 1);
+        assert_eq!(sync_log[0], vec![expected_a, expected_b]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

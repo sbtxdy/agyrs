@@ -2094,3 +2094,443 @@ async fn reload_control_propagates_and_respects_custom_timeout_ms() {
         .expect("server task 2 finished")
         .expect("server join 2");
 }
+
+#[derive(Clone)]
+struct ReplayWorkerConfig {
+    drain_ws: Option<Vec<&'static str>>,
+    drain_active: Option<Vec<&'static str>>,
+    restore_not_found: bool,
+    crash_on_call: bool,
+}
+
+type SeenRpcCalls = Arc<Mutex<Vec<(String, Option<Value>)>>>;
+
+fn make_replay_worker(cfg: ReplayWorkerConfig, seen: SeenRpcCalls) -> ScriptFn {
+    Arc::new(move |pid, read_half, mut write_half| {
+        let cfg = cfg.clone();
+        let seen = Arc::clone(&seen);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = val
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                seen.lock()
+                    .push((method.clone(), val.get("params").cloned()));
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+                if cfg.crash_on_call && method == "tools/call" {
+                    break;
+                }
+                let frame = match method.as_str() {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": { "tools": { "listChanged": false } },
+                            "serverInfo": { "name": "agyrs", "version": "3.0.0" }
+                        }
+                    }),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": [{"name": "a"}] }
+                    }),
+                    "agyrs/drainStatus" => {
+                        let mut result = serde_json::Map::new();
+                        result.insert("active_jobs".into(), json!(0));
+                        result.insert("running_foreground".into(), json!(0));
+                        result.insert("has_checkpoints".into(), json!(false));
+                        result.insert("pid".into(), json!(pid));
+                        if let Some(ref ws) = cfg.drain_ws {
+                            result.insert("workspace_roots".into(), json!(ws));
+                        }
+                        if let Some(ref active) = cfg.drain_active {
+                            result.insert("active_roots".into(), json!(active));
+                        }
+                        json!({ "jsonrpc": "2.0", "id": id, "result": Value::Object(result) })
+                    }
+                    "agyrs/restoreRoots" => {
+                        if cfg.restore_not_found {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "Method not found" }
+                            })
+                        } else {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } })
+                        }
+                    }
+                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": { "pid": pid } }),
+                };
+                let _ = write_framed(&mut write_half, WireFormat::Ndjson, frame.to_string()).await;
+            }
+        })
+    })
+}
+
+#[tokio::test]
+async fn drain_status_caches_roots_and_replays_restore_roots_on_reload_and_crash() {
+    let w1_seen = Arc::new(Mutex::new(Vec::new()));
+    let w2_seen = Arc::new(Mutex::new(Vec::new()));
+    let w3_seen = Arc::new(Mutex::new(Vec::new()));
+    let w4_seen = Arc::new(Mutex::new(Vec::new()));
+    let w5_seen = Arc::new(Mutex::new(Vec::new()));
+
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            910,
+            Some("s1".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec!["d:/ws-a", "d:/ws-b"]),
+                    drain_active: Some(vec!["d:/ws-a"]),
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                Arc::clone(&w1_seen),
+            ),
+        )),
+        Ok((
+            920,
+            Some("s2".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec!["d:/ws-a", "d:/ws-b"]),
+                    drain_active: Some(vec!["d:/ws-a"]),
+                    restore_not_found: false,
+                    crash_on_call: true,
+                },
+                Arc::clone(&w2_seen),
+            ),
+        )),
+        Ok((
+            930,
+            Some("s3".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec!["d:/ws-b"]),
+                    drain_active: Some(vec![]),
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                Arc::clone(&w3_seen),
+            ),
+        )),
+        Ok((
+            940,
+            Some("s4".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: None,
+                    drain_active: None,
+                    restore_not_found: true,
+                    crash_on_call: false,
+                },
+                Arc::clone(&w4_seen),
+            ),
+        )),
+        Ok((
+            950,
+            Some("s5".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec!["d:/ws-b"]),
+                    drain_active: Some(vec![]),
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                Arc::clone(&w5_seen),
+            ),
+        )),
+    ]));
+    let mut host = ProxyHost::start(spawner).await;
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"roots": {}}}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    )
+    .await
+    .unwrap();
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+
+    // 1. Hot-reload W1 -> W2: W2 receives agyrs/restoreRoots between initialized and tools/list.
+    let (tx1, rx1) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx1,
+        }))
+        .await
+        .unwrap();
+    let out1 = timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap();
+    assert!(out1.ok);
+    assert_eq!(out1.new_worker_pid, Some(920));
+
+    let w2_log = w2_seen.lock().clone();
+    let w2_methods: Vec<&str> = w2_log.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        w2_methods,
+        vec![
+            "initialize",
+            "notifications/initialized",
+            "agyrs/restoreRoots",
+            "tools/list",
+        ]
+    );
+    assert_eq!(
+        w2_log[2].1,
+        Some(json!({
+            "workspace_roots": ["d:/ws-a", "d:/ws-b"],
+            "active_roots": ["d:/ws-a"],
+        }))
+    );
+
+    // 2. W2 crashes on tools/call -> crash recovery respawns W3 and replays cached roots.
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let crash_err = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    assert_eq!(crash_err["id"], 10);
+    assert_eq!(crash_err["error"]["code"], -32603);
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 11, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
+        930
+    );
+    let w3_log = w3_seen.lock().clone();
+    let w3_methods: Vec<&str> = w3_log.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        &w3_methods[..4],
+        &[
+            "initialize",
+            "notifications/initialized",
+            "agyrs/restoreRoots",
+            "tools/list",
+        ]
+    );
+    assert_eq!(
+        w3_log[2].1,
+        Some(json!({
+            "workspace_roots": ["d:/ws-a", "d:/ws-b"],
+            "active_roots": ["d:/ws-a"],
+        }))
+    );
+
+    // 3. Reload W3 -> W4: W3 updates cached roots to [ws-b], active=[]; W4 returns -32601 and succeeds.
+    let (tx2, rx2) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx2,
+        }))
+        .await
+        .unwrap();
+    let out2 = timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap();
+    assert!(out2.ok, "W4 returning -32601 on restoreRoots must succeed");
+    assert_eq!(out2.new_worker_pid, Some(940));
+    assert_eq!(
+        w4_seen.lock()[2].1,
+        Some(json!({
+            "workspace_roots": ["d:/ws-b"],
+            "active_roots": [],
+        }))
+    );
+
+    // 4. Reload W4 -> W5: W4 omits root keys from drainStatus -> supervisor retains W3's latest roots.
+    let (tx3, rx3) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx3,
+        }))
+        .await
+        .unwrap();
+    let out3 = timeout(Duration::from_secs(3), rx3).await.unwrap().unwrap();
+    assert!(out3.ok);
+    assert_eq!(out3.new_worker_pid, Some(950));
+    assert_eq!(
+        w5_seen.lock()[2].1,
+        Some(json!({
+            "workspace_roots": ["d:/ws-b"],
+            "active_roots": [],
+        }))
+    );
+
+    host.close().await;
+}
+
+#[tokio::test]
+async fn roots_list_changed_invalidates_cached_roots_before_crash_recovery() {
+    let w1_seen = Arc::new(Mutex::new(Vec::new()));
+    let w2_seen = Arc::new(Mutex::new(Vec::new()));
+    let w3_seen = Arc::new(Mutex::new(Vec::new()));
+
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            960,
+            Some("s1".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec!["d:/ws-old"]),
+                    drain_active: Some(vec!["d:/ws-old"]),
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                Arc::clone(&w1_seen),
+            ),
+        )),
+        Ok((
+            970,
+            Some("s2".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: None,
+                    drain_active: None,
+                    restore_not_found: false,
+                    crash_on_call: true,
+                },
+                Arc::clone(&w2_seen),
+            ),
+        )),
+        Ok((
+            980,
+            Some("s3".into()),
+            make_replay_worker(
+                ReplayWorkerConfig {
+                    drain_ws: None,
+                    drain_active: None,
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                Arc::clone(&w3_seen),
+            ),
+        )),
+    ]));
+    let mut host = ProxyHost::start(spawner).await;
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"roots": {}}}}).to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    )
+    .await
+    .unwrap();
+
+    // Hot-reload W1 -> W2 so supervisor caches ["d:/ws-old"].
+    let (tx1, rx1) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx1,
+        }))
+        .await
+        .unwrap();
+    let out1 = timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap();
+    assert!(out1.ok);
+    assert_eq!(out1.new_worker_pid, Some(970));
+
+    // Host notifies roots changed, then W2 crashes before another reload occurs.
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}).to_string(),
+    )
+    .await
+    .unwrap();
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "a"}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let crash_err = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    assert_eq!(crash_err["id"], 10);
+    assert_eq!(crash_err["error"]["code"], -32603);
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 11, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
+        980
+    );
+
+    let w3_methods: Vec<String> = w3_seen.lock().iter().map(|(m, _)| m.clone()).collect();
+    assert!(
+        !w3_methods.iter().any(|m| m == "agyrs/restoreRoots"),
+        "stale cached roots must not be replayed after notifications/roots/list_changed: {w3_methods:?}"
+    );
+    assert_eq!(
+        &w3_methods[..3],
+        &["initialize", "notifications/initialized", "tools/list"]
+    );
+
+    host.close().await;
+}

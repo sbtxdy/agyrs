@@ -33,6 +33,11 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             return Ok(());
         };
 
+        if plan.roots_list_changed {
+            self.last_workspace_roots.clear();
+            self.last_active_roots.clear();
+        }
+
         let mut worker_dead = false;
         for raw in plan.immediate_to_active {
             if !matches!(self.state, ProxyState::Swapping)

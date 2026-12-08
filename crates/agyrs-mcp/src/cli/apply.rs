@@ -4,7 +4,7 @@ use super::help::subcommand_help_text;
 use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, extract_json_positive_usize,
     parse_inline_bool_flag, resolve_cli_cwd, split_flag, take_enum_flag, take_int_flag, take_value,
-    try_forward_cli_ipc, unknown_option_error,
+    try_forward_cli_ipc_in_dir, unknown_option_error,
 };
 use crate::edit_services::EditServices;
 use agyrs_core::ToolRuntimeConfig;
@@ -371,7 +371,7 @@ pub(super) async fn run_apply_cli_with_services(
     stdin_override: Option<&str>,
     services: &EditServices,
 ) -> Result<CliOutcome, CliOutcome> {
-    run_apply_cli_with_services_and_ipc_dir(args, stdin_override, services, None).await
+    run_apply_cli_with_services_and_ipc_dir(args, stdin_override, services, None, true).await
 }
 
 async fn run_apply_cli_with_services_and_ipc_dir(
@@ -379,6 +379,7 @@ async fn run_apply_cli_with_services_and_ipc_dir(
     stdin_override: Option<&str>,
     services: &EditServices,
     ipc_runtime_dir: Option<&std::path::Path>,
+    respect_env_dir_policy: bool,
 ) -> Result<CliOutcome, CliOutcome> {
     let entered_at = Instant::now();
     let mut prepared = match prepare_apply_cli(
@@ -392,21 +393,24 @@ async fn run_apply_cli_with_services_and_ipc_dir(
         PrepareApplyOutcome::Ready(p) => *p,
     };
 
-    let env_writable_raw = std::env::var_os(agyrs_edits::ENV_WRITABLE_DIRS);
+    let env_writable_raw = respect_env_dir_policy
+        .then(|| std::env::var_os(agyrs_edits::ENV_WRITABLE_DIRS))
+        .flatten();
     let has_env_writable_dirs = env_writable_raw.as_ref().is_some_and(|v| !v.is_empty());
-    let has_env_ro_dirs =
-        std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
+    let has_env_ro_dirs = respect_env_dir_policy
+        && std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
     let bypassed_ipc_for_dir_policy = !prepared.read_only_dirs.is_empty()
         || !prepared.writable_dirs.is_empty()
         || has_env_ro_dirs
         || has_env_writable_dirs;
     if !bypassed_ipc_for_dir_policy
-        && let Some(out) = try_forward_cli_ipc(
+        && let Some(out) = try_forward_cli_ipc_in_dir(
             "apply_edits",
             &mut prepared.ipc_payload,
             &prepared.base_cwd,
             &prepared.runtime_cfg,
             prepared.no_ipc,
+            ipc_runtime_dir,
         )
         .await
     {
@@ -414,7 +418,7 @@ async fn run_apply_cli_with_services_and_ipc_dir(
     }
 
     let dry_run = prepared.request.dry_run;
-    let mutated_groups = if !prepared.no_ipc && bypassed_ipc_for_dir_policy && !dry_run {
+    let mutated_groups = if !prepared.no_ipc && !dry_run {
         let mut notify_writable_dirs = prepared.writable_dirs.clone();
         if let Some(raw) = env_writable_raw.as_deref() {
             notify_writable_dirs
@@ -702,6 +706,7 @@ mod tests {
             Some(r#"{"edits":[{"path":"a.txt","hunks":[{"target":"alpha","replacement":"alpha2"}]}]}"#),
             &services,
             Some(&ipc_dir),
+            true,
         )
         .await
         .expect("dry run ok");
@@ -714,6 +719,7 @@ mod tests {
             Some(r#"{"edits":[{"path":"ro/locked.txt","hunks":[{"target":"locked","replacement":"nope"}]}]}"#),
             &services,
             Some(&ipc_dir),
+            true,
         )
         .await
         .expect("fail outcome");
@@ -744,6 +750,7 @@ mod tests {
             ),
             &services,
             Some(&ipc_dir),
+            true,
         )
         .await
         .expect("apply ok");
@@ -775,6 +782,7 @@ mod tests {
             ),
             &services,
             Some(&ipc_dir),
+            true,
         )
         .await
         .expect("partial outcome");
@@ -791,6 +799,207 @@ mod tests {
         );
 
         handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn local_apply_fallback_without_dir_policy_notifies_cache() {
+        use crate::ipc::{
+            IPC_PROTOCOL_VERSION, SessionDiscoveryRecord, extract_validated_invalidate_paths,
+            now_unix_ms, read_bounded_ndjson_line_buf, write_discovery_file_atomic,
+            write_ndjson_value,
+        };
+        use agyrs_core::paths::canonicalize_best_effort;
+        use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+        use parking_lot::Mutex;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::BufReader;
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use tokio_util::sync::CancellationToken;
+
+        let base =
+            std::env::temp_dir().join(format!("agyrs-apply-fallback-unit-{}", std::process::id()));
+        let ws = base.join("ws");
+        let ipc_dir = base.join("rt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+
+        let file_a = ws.join("a.txt");
+        fs::write(&file_a, "alpha\n").expect("write a");
+        let canon_a = canonicalize_best_effort(&file_a);
+        let fp_a = FileFingerprint::from_path(&canon_a).expect("stat a");
+        let ast_cache = WorkspaceEngine::global().ast_cache();
+        ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("cached"), Arc::new(vec![]));
+
+        let pipe_name = format!(r"\\.\pipe\agyrs-apply-fallback-test-{}", std::process::id());
+        let first_pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .expect("create first test pipe");
+        let rec = SessionDiscoveryRecord {
+            version: IPC_PROTOCOL_VERSION,
+            pid: std::process::id(),
+            endpoint: pipe_name.clone(),
+            token: "0123456789abcdef0123456789abcdef".to_string(),
+            roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            created_at_ms: now_unix_ms(),
+            process_creation_100ns: None,
+        };
+        write_discovery_file_atomic(
+            &ipc_dir.join(format!("session-{}.json", std::process::id())),
+            &rec,
+        )
+        .expect("write discovery record");
+
+        let hello_count = Arc::new(AtomicUsize::new(0));
+        let invalidated_paths: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let hello_c = Arc::clone(&hello_count);
+        let inv_c = Arc::clone(&invalidated_paths);
+        let pipe_name_bg = pipe_name.clone();
+        let server_task = tokio::spawn(async move {
+            let mut current = Some(first_pipe);
+            while let Some(pipe) = current.take() {
+                let connected = tokio::select! {
+                    () = server_cancel.cancelled() => break,
+                    res = pipe.connect() => res.is_ok(),
+                };
+                current = ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&pipe_name_bg)
+                    .ok();
+                if !connected {
+                    continue;
+                }
+                let hello_conn = Arc::clone(&hello_c);
+                let inv_conn = Arc::clone(&inv_c);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(pipe);
+                    let mut reader = BufReader::new(read_half);
+                    let Ok(Some(line)) = read_bounded_ndjson_line_buf(&mut reader, 65_536).await
+                    else {
+                        return;
+                    };
+                    let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                        return;
+                    };
+                    match frame.get("op").and_then(Value::as_str) {
+                        Some("hello") => {
+                            hello_conn.fetch_add(1, Ordering::SeqCst);
+                            let _ = write_ndjson_value(
+                                &mut write_half,
+                                &json!({
+                                    "v": IPC_PROTOCOL_VERSION,
+                                    "ok": false,
+                                    "fallback": true,
+                                    "error": "simulated fallback"
+                                }),
+                            )
+                            .await;
+                        }
+                        Some("InvalidatePaths") => {
+                            if let (Some(cwd_s), Some(raw)) = (
+                                frame.get("cwd").and_then(Value::as_str),
+                                frame.get("paths").and_then(Value::as_array),
+                            ) && let Ok(paths) =
+                                extract_validated_invalidate_paths(std::path::Path::new(cwd_s), raw)
+                            {
+                                WorkspaceEngine::global().invalidate_paths(&paths);
+                                inv_conn.lock().push(paths);
+                            }
+                            let _ = write_ndjson_value(
+                                &mut write_half,
+                                &json!({"v": IPC_PROTOCOL_VERSION, "ok": true}),
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let cwd_str = ws.to_string_lossy().into_owned();
+        let services = EditServices::default();
+
+        // 1. `--no-ipc` skips both forwarding and invalidation.
+        let no_ipc_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&["--cwd", &cwd_str, "--no-ipc"]),
+            Some(r#"{"edits":[{"path":"a.txt","hunks":[{"target":"alpha","replacement":"alpha_no_ipc"}]}]}"#),
+            &services,
+            Some(&ipc_dir),
+            false,
+        )
+        .await
+        .expect("no-ipc apply ok");
+        assert_eq!(no_ipc_res.exit_code, 0, "stderr: {}", no_ipc_res.stderr);
+        assert_eq!(hello_count.load(Ordering::SeqCst), 0);
+        assert!(invalidated_paths.lock().is_empty());
+        assert!(ast_cache.get_outline_canonical(&canon_a, fp_a).is_some());
+
+        let fp_after_no_ipc = FileFingerprint::from_path(&canon_a).expect("stat a2");
+        ast_cache.put_outline_canonical(
+            &canon_a,
+            fp_after_no_ipc,
+            Arc::from("cached v2"),
+            Arc::new(vec![]),
+        );
+
+        // 2. `--dry-run` without dir policy tries IPC hello, falls back locally, and skips invalidation.
+        let dry_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&["--cwd", &cwd_str, "--dry-run"]),
+            Some(r#"{"edits":[{"path":"a.txt","hunks":[{"target":"alpha_no_ipc","replacement":"alpha_dry"}]}]}"#),
+            &services,
+            Some(&ipc_dir),
+            false,
+        )
+        .await
+        .expect("dry-run apply ok");
+        assert_eq!(dry_res.exit_code, 0, "stderr: {}", dry_res.stderr);
+        assert_eq!(hello_count.load(Ordering::SeqCst), 1);
+        assert!(invalidated_paths.lock().is_empty());
+        assert!(
+            ast_cache
+                .get_outline_canonical(&canon_a, fp_after_no_ipc)
+                .is_some()
+        );
+
+        // 3. Normal write without dir policy falls back locally and sends InvalidatePaths to IPC.
+        let fallback_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&["--cwd", &cwd_str]),
+            Some(r#"{"edits":[{"path":"a.txt","hunks":[{"target":"alpha_no_ipc","replacement":"alpha_fallback"}]}]}"#),
+            &services,
+            Some(&ipc_dir),
+            false,
+        )
+        .await
+        .expect("fallback apply ok");
+        assert_eq!(fallback_res.exit_code, 0, "stderr: {}", fallback_res.stderr);
+        assert_eq!(hello_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            fs::read_to_string(&file_a).expect("read a"),
+            "alpha_fallback\n"
+        );
+        assert_eq!(
+            invalidated_paths.lock().len(),
+            1,
+            "local fallback write without dir policy must notify resident IPC cache"
+        );
+        assert!(
+            ast_cache
+                .get_outline_canonical(&canon_a, fp_after_no_ipc)
+                .is_none(),
+            "resident IPC cache must be invalidated after local fallback write"
+        );
+
+        cancel.cancel();
+        let _ = server_task.await;
         let _ = fs::remove_dir_all(&base);
     }
 

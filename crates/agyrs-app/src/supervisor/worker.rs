@@ -13,8 +13,14 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+const SERIAL_SHUTDOWN_DRAIN_SECS: u64 =
+    agyrs_mcp::ipc::server::IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS
+        + agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS
+        + agyrs_mcp::ipc::server::IPC_SHUTDOWN_CANCEL_GRACE_SECS
+        + crate::session::SHUTDOWN_CLEANUP_TIMEOUT_SECS;
+
 pub(crate) const WORKER_SHUTDOWN_GRACE: Duration =
-    Duration::from_secs(agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS + 5);
+    Duration::from_secs(SERIAL_SHUTDOWN_DRAIN_SECS + 2);
 
 pub enum WorkerFrame {
     Message(Vec<u8>),
@@ -249,10 +255,20 @@ mod tests {
 
     #[test]
     fn worker_shutdown_grace_exceeds_ipc_drain_timeout() {
+        let serial_drain_budget = Duration::from_secs(
+            agyrs_mcp::ipc::server::IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS
+                + agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS
+                + agyrs_mcp::ipc::server::IPC_SHUTDOWN_CANCEL_GRACE_SECS
+                + crate::session::SHUTDOWN_CLEANUP_TIMEOUT_SECS,
+        );
+        assert_eq!(WORKER_SHUTDOWN_GRACE, Duration::from_secs(40));
         assert!(
-            WORKER_SHUTDOWN_GRACE
-                > Duration::from_secs(agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS),
-            "WORKER_SHUTDOWN_GRACE ({WORKER_SHUTDOWN_GRACE:?}) must exceed IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS"
+            WORKER_SHUTDOWN_GRACE > serial_drain_budget,
+            "WORKER_SHUTDOWN_GRACE ({WORKER_SHUTDOWN_GRACE:?}) must exceed serial drain+cleanup budget ({serial_drain_budget:?})"
+        );
+        const _: () = assert!(
+            agyrs_mcp::ipc::server::IPC_SHUTDOWN_CANCEL_GRACE_SECS > 5,
+            "IPC cancel grace must cover MUTATING_ROLLBACK_GRACE (5s)"
         );
     }
 }

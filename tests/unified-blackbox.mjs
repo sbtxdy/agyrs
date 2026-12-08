@@ -5,12 +5,12 @@ import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { createInterface } from 'node:readline'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
 
@@ -745,6 +745,110 @@ test('EOF on --hot-reload stdio reaps supervisor, active worker, and live job su
   client.proc.stdin.end()
   await until(() => !pidAlive(workerPid) && pids.every(pid => !pidAlive(pid)), 4000, 'worker or job subtree survived supervisor EOF')
   await client.exitPromise
+})
+
+test('mcp --hot-reload --ipc preserves client roots/list across reload without prior tool call on new worker', options, async t => {
+  const pluginDir = mkdtempSync(join(tmpdir(), 'agyrs-hr-roots-plugin-'))
+  const binDir = join(pluginDir, 'bin')
+  const clientCwd = mkdtempSync(join(tmpdir(), 'agyrs-hr-roots-cwd-'))
+  const repoA = mkdtempSync(join(tmpdir(), 'agyrs-hr-roots-repoA-'))
+  const repoB = mkdtempSync(join(tmpdir(), 'agyrs-hr-roots-repoB-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-hr-roots-state-'))
+  mkdirSync(binDir, { recursive: true })
+  const pluginExe = join(binDir, 'agyrs.exe')
+  copyFileSync(executable, pluginExe)
+  writeFileSync(join(repoA, 'a.txt'), 'a-v1\n')
+  writeFileSync(join(repoB, 'b.txt'), 'b-v1\n')
+
+  const client = new NativeStdioMcpClient(
+    { name: 'hot-reload-roots-e2e', version: '1' },
+    { capabilities: { roots: { listChanged: true } } },
+  )
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(pluginDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(clientCwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(repoA, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(repoB, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+
+  let rootsListCalls = 0
+  client.setRequestHandler('roots/list', async () => {
+    rootsListCalls += 1
+    return {
+      roots: [
+        { uri: pathToFileURL(repoA).href, name: 'repoA' },
+        { uri: pathToFileURL(repoB).href, name: 'repoB' },
+      ],
+    }
+  })
+
+  await client.connect({
+    command: pluginExe,
+    args: ['mcp', '--hot-reload', '--ipc'],
+    cwd: clientCwd,
+    env: buildIsolatedEnv(state, {
+      AGYRS_MAX_INLINE_BYTES: '9800',
+      AGYRS_SHELL_STRUCTURED_CONTENT: '1',
+      AGYRS_SHELL_COMPACT_DEFAULT: '0',
+    }),
+  })
+
+  const initialSearch = await call(client, 'batch_search', {
+    queries: [{ type: 'text', pattern: 'a-v1' }],
+  })
+  assert.equal(Boolean(initialSearch.isError), false, text(initialSearch))
+  assert.ok(text(initialSearch).includes('a-v1'), text(initialSearch))
+  assert.ok(rootsListCalls >= 1, 'W1 must resolve client roots/list')
+
+  const st1 = runReloadCli(state, ['--plugin-dir', pluginDir, '--status'])
+  assert.equal(st1.status, 0)
+  const oldWorkerPid = st1.json.results[0].worker_pid
+  assert.ok(oldWorkerPid > 0 && pidAlive(oldWorkerPid))
+
+  const rootsListBeforeReload = rootsListCalls
+  const reloaded = runReloadCli(state, ['--plugin-dir', pluginDir, '--force'])
+  assert.equal(reloaded.status, 0, JSON.stringify(reloaded.json))
+  assert.equal(reloaded.json.ok, true)
+  assert.equal(reloaded.json.status, 'reloaded')
+  const newWorkerPid = reloaded.json.new_worker_pid
+  assert.ok(newWorkerPid > 0 && newWorkerPid !== oldWorkerPid)
+
+  await until(() => !pidAlive(oldWorkerPid), 5000, 'old worker W1 survived reload')
+
+  const sessionPath = join(state, 'ipc', `session-${newWorkerPid}.json`)
+  assert.ok(existsSync(sessionPath), `missing W2 session discovery file: ${sessionPath}`)
+  const sessionRec = JSON.parse(readFileSync(sessionPath, 'utf8'))
+  const normPath = p => realpathSync.native(p).toLowerCase()
+  const advertisedRoots = (sessionRec.roots || []).map(normPath)
+  assert.ok(advertisedRoots.includes(normPath(repoA)), `W2 session roots missing repoA: ${JSON.stringify(sessionRec)}`)
+  assert.ok(advertisedRoots.includes(normPath(repoB)), `W2 session roots missing repoB: ${JSON.stringify(sessionRec)}`)
+
+  const applyRes = spawnSync(executable, ['apply', '--cwd', repoA, '--json-stdin'], {
+    cwd: repoA,
+    input: JSON.stringify({
+      edits: [
+        { path: 'a.txt', target: 'a-v1', replacement: 'a-v2' },
+        { path: join(repoB, 'b.txt'), target: 'b-v1', replacement: 'b-v2' },
+      ],
+    }),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+    env: buildIsolatedEnv(state, {
+      AGYRS_READ_ONLY_DIRS: null,
+      AGYRS_WRITABLE_DIRS: null,
+      AGYRS_ALLOW_OUTSIDE_CWD: null,
+      AGYRS_NO_IPC: null,
+    }),
+  })
+  assert.equal(applyRes.error, undefined)
+  assert.equal(applyRes.status, 0, `cross-sibling CLI apply after reload failed: ${applyRes.stdout}\n${applyRes.stderr}`)
+  assert.equal(readFileSync(join(repoA, 'a.txt'), 'utf8'), 'a-v2\n')
+  assert.equal(readFileSync(join(repoB, 'b.txt'), 'utf8'), 'b-v2\n')
+  assert.equal(rootsListCalls, rootsListBeforeReload, 'W2 should reuse restored roots without re-querying roots/list')
 })
 
 test('sandbox env helper redirects audit logs and ignores inherited IPC overrides', options, async t => {

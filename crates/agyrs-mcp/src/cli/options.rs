@@ -545,17 +545,31 @@ pub(crate) async fn try_forward_cli_ipc(
     cfg: &ToolRuntimeConfig,
     no_ipc: bool,
 ) -> Option<CliOutcome> {
+    try_forward_cli_ipc_in_dir(tool, payload, base_cwd, cfg, no_ipc, None).await
+}
+
+pub(crate) async fn try_forward_cli_ipc_in_dir(
+    tool: &str,
+    payload: &mut Map<String, Value>,
+    base_cwd: &Path,
+    cfg: &ToolRuntimeConfig,
+    no_ipc: bool,
+    runtime_dir_override: Option<&Path>,
+) -> Option<CliOutcome> {
+    if no_ipc || crate::ipc::ipc_disabled_by_env() || !crate::ipc::is_forwardable_tool(tool) {
+        return None;
+    }
     payload.insert(
         "cwd".to_string(),
         Value::String(base_cwd.to_string_lossy().into_owned()),
     );
-    crate::ipc::try_forward_tool(
+    crate::ipc::client::try_forward_tool_in_dir(
         tool,
         payload,
         base_cwd,
         cfg.inline_max_bytes,
         cfg.call_timeout_secs,
-        no_ipc,
+        runtime_dir_override,
     )
     .await
     .map(CliOutcome::from_tool_output)
