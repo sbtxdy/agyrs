@@ -837,4 +837,323 @@ mod tests {
             true
         ));
     }
+
+    #[test]
+    fn cas_phase2_catches_concurrent_create_symlink_change_vacate_propagation_and_rename_boundary()
+    {
+        use super::{
+            LockBoundaryPolicy, describe_cas_mismatch, verify_path_absent,
+            verify_plans_boundaries_under_lock, verify_plans_unchanged_on_disk,
+        };
+        use crate::commit::fs_ops::anchor_workspace_boundary;
+        use crate::lock_diagnostics::LockConflicts;
+        use crate::tests::TestDir;
+        use std::fs;
+        use std::io;
+
+        let dir = TestDir::new("cas-mutation-gaps");
+        let root = dir.path();
+
+        // 1. `verify_path_absent` + `Write(existed=false)` + `Rename(dest_existed=false)` collision.
+        let existing_file = root.join("already.txt");
+        fs::write(&existing_file, "present\n").expect("seed existing");
+        let absent_file = root.join("never.txt");
+        assert!(verify_path_absent(&absent_file).expect("absent ok"));
+        assert!(!verify_path_absent(&existing_file).expect("existing false"));
+        assert!(
+            verify_path_absent(&existing_file.join("child")).expect("under regular file is absent")
+        );
+        assert!(verify_path_absent(std::path::Path::new("bad\0path")).is_err());
+
+        let conflicts = LockConflicts::default();
+        assert!(
+            describe_cas_mismatch(
+                Err(io::Error::new(io::ErrorKind::NotFound, "gone")),
+                &existing_file,
+                "already.txt",
+                &conflicts,
+            )
+            .expect("error msg")
+            .contains("changed on disk")
+        );
+        assert!(
+            describe_cas_mismatch(
+                Err(io::Error::from_raw_os_error(32)),
+                &existing_file,
+                "already.txt",
+                &conflicts,
+            )
+            .expect("lock msg")
+            .contains("CAS could not re-read the file")
+        );
+
+        let mut create_race = PlannedWrite::new(
+            PlanKind::Write,
+            existing_file.clone(),
+            "already.txt".to_string(),
+        );
+        create_race.existed = false;
+        let create_res = verify_plans_unchanged_on_disk(vec![create_race], &conflicts);
+        assert_eq!(create_res.stale_count, 1);
+
+        let ren_src = root.join("ren_src.txt");
+        fs::write(&ren_src, "src").expect("seed ren_src");
+        let mut rename_dest_race =
+            PlannedWrite::new(PlanKind::Rename, ren_src.clone(), "ren_src.txt".to_string());
+        rename_dest_race.original_bytes = Some(b"src".to_vec());
+        rename_dest_race.rename_target_path = Some(existing_file.clone());
+        rename_dest_race.rename_rel_path = Some("already.txt".to_string());
+        rename_dest_race.dest_existed = false;
+        let ren_dest_res = verify_plans_unchanged_on_disk(vec![rename_dest_race], &conflicts);
+        assert_eq!(ren_dest_res.stale_count, 1);
+
+        let mut delete_absent = PlannedWrite::new(
+            PlanKind::Delete,
+            absent_file.clone(),
+            "never.txt".to_string(),
+        );
+        delete_absent.existed = false;
+        assert_eq!(
+            verify_plans_unchanged_on_disk(vec![delete_absent], &conflicts).stale_count,
+            0
+        );
+
+        // 2. `verify_symlink_unchanged`: plan expecting symlink must fail when disk entry is regular file.
+        let mut link_expectation = PlannedWrite::new(
+            PlanKind::Write,
+            existing_file.clone(),
+            "already.txt".to_string(),
+        );
+        link_expectation.original_symlink_target = Some(PathBuf::from("other_target"));
+        let link_res = verify_plans_unchanged_on_disk(vec![link_expectation], &conflicts);
+        assert_eq!(link_res.stale_count, 1);
+
+        // 3. `plan_vacator_failed` + `has_failed_vacated_ancestor` propagation (CAS and TOCTOU).
+        let vac_dir = root.join("vac_target");
+        fs::create_dir_all(&vac_dir).expect("mkdir vac_dir");
+        let vac_old = vac_dir.join("old.txt");
+        fs::write(&vac_old, "old-disk").expect("seed vac_old");
+
+        let mut vac_delete = PlannedWrite::new(
+            PlanKind::Delete,
+            vac_old.clone(),
+            "vac_target/old.txt".to_string(),
+        );
+        vac_delete.original_bytes = Some(b"stale-expectation".to_vec());
+        let mut vacated_recreate = PlannedWrite::new(
+            PlanKind::Write,
+            vac_old.clone(),
+            "vac_target/old.txt".to_string(),
+        );
+        vacated_recreate.existed = false;
+        vacated_recreate.dest_was_vacated_in_batch = true;
+        let mut child_under_vac = PlannedWrite::new(
+            PlanKind::Write,
+            vac_old.join("child.txt"),
+            "vac_target/old.txt/child.txt".to_string(),
+        );
+        child_under_vac.existed = false;
+
+        let cas_prop = verify_plans_unchanged_on_disk(
+            vec![
+                vac_delete.clone(),
+                vacated_recreate.clone(),
+                child_under_vac.clone(),
+            ],
+            &conflicts,
+        );
+        assert_eq!(cas_prop.stale_count, 3);
+        assert!(cas_prop.fresh_plans.is_empty());
+
+        // Control: when vacator matches disk, neither dependent is falsely marked stale.
+        vac_delete.original_bytes = Some(b"old-disk".to_vec());
+        let cas_ok = verify_plans_unchanged_on_disk(
+            vec![
+                vac_delete.clone(),
+                vacated_recreate.clone(),
+                child_under_vac.clone(),
+            ],
+            &conflicts,
+        );
+        assert_eq!(cas_ok.stale_count, 0, "errors={:?}", cas_ok.errors);
+        assert_eq!(cas_ok.fresh_plans.len(), 3);
+
+        // Rename vacator propagates to rename-into-vacated destination; case-only rename does NOT vacate.
+        let mut vac_rename = PlannedWrite::new(
+            PlanKind::Rename,
+            vac_old.clone(),
+            "vac_target/old.txt".to_string(),
+        );
+        vac_rename.original_bytes = Some(b"stale".to_vec());
+        vac_rename.rename_target_path = Some(root.join("vac_moved.txt"));
+        vac_rename.rename_rel_path = Some("vac_moved.txt".to_string());
+        let mut ren_into_vac =
+            PlannedWrite::new(PlanKind::Rename, ren_src.clone(), "ren_src.txt".to_string());
+        ren_into_vac.original_bytes = Some(b"src".to_vec());
+        ren_into_vac.rename_target_path = Some(vac_old.clone());
+        ren_into_vac.rename_rel_path = Some("vac_target/old.txt".to_string());
+        ren_into_vac.dest_was_vacated_in_batch = true;
+        let ren_prop = verify_plans_unchanged_on_disk(vec![vac_rename, ren_into_vac], &conflicts);
+        assert_eq!(ren_prop.stale_count, 2);
+
+        let mut case_only_fail = PlannedWrite::new(
+            PlanKind::Rename,
+            vac_old.clone(),
+            "vac_target/old.txt".to_string(),
+        );
+        case_only_fail.is_case_only_rename = true;
+        case_only_fail.original_bytes = Some(b"stale".to_vec());
+        case_only_fail.rename_target_path = Some(vac_dir.join("OLD.txt"));
+        let mut innocent_child = PlannedWrite::new(
+            PlanKind::Write,
+            vac_old.join("sibling.txt"),
+            "vac_target/old.txt/sibling.txt".to_string(),
+        );
+        innocent_child.existed = false;
+        let case_prop =
+            verify_plans_unchanged_on_disk(vec![case_only_fail, innocent_child], &conflicts);
+        assert_eq!(case_prop.stale_count, 1);
+        assert_eq!(case_prop.fresh_plans.len(), 1);
+
+        // 4. `check_single_plan_boundary_under_lock` for Rename dest + TOCTOU vacate propagation.
+        let (norm_root, canon_root) = anchor_workspace_boundary(root);
+        let ro_sub = root.join("ro_dir");
+        fs::create_dir_all(&ro_sub).expect("mkdir ro_dir");
+        let ro_target = ro_sub.join("locked.txt");
+        fs::write(&ro_target, "ro").expect("seed ro");
+        let (_, canon_ro) = anchor_workspace_boundary(&ro_sub);
+
+        let outside_dir = TestDir::new("cas-outside");
+        let mut rename_escape =
+            PlannedWrite::new(PlanKind::Rename, ren_src.clone(), "ren_src.txt".to_string());
+        rename_escape.rename_target_path = Some(outside_dir.path().join("escaped.txt"));
+        rename_escape.rename_rel_path = Some("../escaped.txt".to_string());
+        let ren_esc_res = verify_plans_boundaries_under_lock(
+            vec![rename_escape],
+            &LockBoundaryPolicy {
+                writable_roots: Some(&[(norm_root.clone(), canon_root.clone())]),
+                read_only_dirs: &[],
+            },
+        );
+        assert_eq!(ren_esc_res.stale_count, 1);
+
+        let mut rename_into_ro =
+            PlannedWrite::new(PlanKind::Rename, ren_src.clone(), "ren_src.txt".to_string());
+        rename_into_ro.rename_target_path = Some(ro_sub.join("into_ro.txt"));
+        rename_into_ro.rename_rel_path = Some("ro_dir/into_ro.txt".to_string());
+        let ren_ro_res = verify_plans_boundaries_under_lock(
+            vec![rename_into_ro],
+            &LockBoundaryPolicy {
+                writable_roots: Some(&[(norm_root.clone(), canon_root.clone())]),
+                read_only_dirs: &[(ro_sub.clone(), canon_ro.clone())],
+            },
+        );
+        assert_eq!(ren_ro_res.stale_count, 1);
+
+        let toctou_vac_del = PlannedWrite::new(
+            PlanKind::Delete,
+            ro_target.clone(),
+            "ro_dir/locked.txt".to_string(),
+        );
+        let mut toctou_vac_recreate = PlannedWrite::new(
+            PlanKind::Write,
+            ro_target.clone(),
+            "ro_dir/locked.txt".to_string(),
+        );
+        toctou_vac_recreate.existed = false;
+        toctou_vac_recreate.dest_was_vacated_in_batch = true;
+        let toctou_prop = verify_plans_boundaries_under_lock(
+            vec![toctou_vac_del, toctou_vac_recreate],
+            &LockBoundaryPolicy {
+                writable_roots: Some(&[(norm_root, canon_root)]),
+                read_only_dirs: &[(ro_sub, canon_ro)],
+            },
+        );
+        assert_eq!(toctou_prop.stale_count, 2);
+
+        // 5. Hardlink check on Rename (source non-case-only, case-only with hunks, dest overwrite, and allowed pure case-only).
+        use crate::commit::fs_ops::{
+            FileIdentity, PlatformFsBackend, register_platform_fs_backend,
+        };
+        use parking_lot::Mutex;
+        use std::path::Path;
+
+        static SIMULATED_HARDLINKS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        struct TestHardlinkBackend;
+        impl PlatformFsBackend for TestHardlinkBackend {
+            fn atomic_replace(&self, src: &Path, dst: &Path) -> io::Result<()> {
+                fs::rename(src, dst)
+            }
+            fn file_identity(
+                &self,
+                path: &Path,
+                _follow_symlinks: bool,
+            ) -> io::Result<FileIdentity> {
+                if SIMULATED_HARDLINKS.lock().iter().any(|p| p == path) {
+                    Ok(FileIdentity {
+                        device_id: 1,
+                        file_id: 77,
+                        n_links: 2,
+                    })
+                } else {
+                    Err(io::Error::new(io::ErrorKind::Unsupported, "test"))
+                }
+            }
+        }
+        register_platform_fs_backend(TestHardlinkBackend);
+
+        let hl_src = root.join("hl_src.txt");
+        let hl_alias = root.join("hl_alias.txt");
+        fs::write(&hl_src, "hardlink-body").expect("seed hl_src");
+        fs::hard_link(&hl_src, &hl_alias).expect("hard_link src");
+        let hl_dst = root.join("hl_dst.txt");
+        let hl_dst_alias = root.join("hl_dst_alias.txt");
+        fs::write(&hl_dst, "dst-body").expect("seed hl_dst");
+        fs::hard_link(&hl_dst, &hl_dst_alias).expect("hard_link dst");
+        {
+            let mut guard = SIMULATED_HARDLINKS.lock();
+            guard.push(hl_src.clone());
+            guard.push(hl_dst.clone());
+        }
+
+        let mut hl_ren =
+            PlannedWrite::new(PlanKind::Rename, hl_src.clone(), "hl_src.txt".to_string());
+        hl_ren.original_bytes = Some(b"hardlink-body".to_vec());
+        hl_ren.rename_target_path = Some(root.join("hl_moved.txt"));
+        hl_ren.rename_rel_path = Some("hl_moved.txt".to_string());
+        assert_eq!(
+            verify_plans_unchanged_on_disk(vec![hl_ren], &conflicts).stale_count,
+            1
+        );
+
+        let mut hl_case_only_plain =
+            PlannedWrite::new(PlanKind::Rename, hl_src.clone(), "hl_src.txt".to_string());
+        hl_case_only_plain.is_case_only_rename = true;
+        hl_case_only_plain.original_bytes = Some(b"hardlink-body".to_vec());
+        hl_case_only_plain.rename_target_path = Some(root.join("HL_SRC.txt"));
+        assert_eq!(
+            verify_plans_unchanged_on_disk(vec![hl_case_only_plain.clone()], &conflicts)
+                .stale_count,
+            0
+        );
+
+        hl_case_only_plain.hunk_count = 1;
+        assert_eq!(
+            verify_plans_unchanged_on_disk(vec![hl_case_only_plain], &conflicts).stale_count,
+            1
+        );
+
+        let mut hl_ren_over_dst =
+            PlannedWrite::new(PlanKind::Rename, ren_src, "ren_src.txt".to_string());
+        hl_ren_over_dst.original_bytes = Some(b"src".to_vec());
+        hl_ren_over_dst.rename_target_path = Some(hl_dst);
+        hl_ren_over_dst.rename_rel_path = Some("hl_dst.txt".to_string());
+        hl_ren_over_dst.dest_existed = true;
+        hl_ren_over_dst.dest_original_bytes = Some(b"dst-body".to_vec());
+        assert_eq!(
+            verify_plans_unchanged_on_disk(vec![hl_ren_over_dst], &conflicts).stale_count,
+            1
+        );
+        SIMULATED_HARDLINKS.lock().clear();
+    }
 }

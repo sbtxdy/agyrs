@@ -7,7 +7,7 @@ pub mod git;
 pub mod glob;
 pub mod glob_filter;
 pub mod indexed;
-mod literal_counts;
+pub(crate) mod literal_counts;
 pub mod matcher;
 pub mod stats;
 pub mod walk;

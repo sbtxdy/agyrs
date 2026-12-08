@@ -57,6 +57,13 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   // Simulate a successful native command which writes no reporter output.
   check(["-Command", "function node { $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 hygiene -Compact; exit $LASTEXITCODE"],
     4, /missing the Node TAP pass count/);
+
+  // Non-Node step [SKIP] lines must surface in SKIPPED notes rather than passing silently.
+  fs.writeFileSync(
+    path.join(dir, "scripts", "check-hygiene.mjs"),
+    'console.log("[SKIP] env_dependent_test: missing host tool\\nfixture hygiene");'
+  );
+  check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: .*Repository hygiene & boundary guard: 1 env-skipped \(\[SKIP\]\)/);
 });
 
 test("Windows child processes see isolated IPC and state settings regardless of inherited casing", {

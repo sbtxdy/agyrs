@@ -9,14 +9,14 @@ use aho_corasick::AhoCorasick;
 // Small source files did not amortize grouped matching against the existing grep path.
 pub(super) const MIN_FUSED_COUNT_BYTES: usize = 128 * 1024;
 
-pub(super) struct LiteralCounts {
+pub(crate) struct LiteralCounts {
     matcher: AhoCorasick,
     query_slots: Vec<usize>,
     eligible: u32,
 }
 
 impl LiteralCounts {
-    pub(super) fn build<'a>(queries: impl Iterator<Item = &'a SearchQuery>) -> Option<Self> {
+    pub(crate) fn build<'a>(queries: impl Iterator<Item = &'a SearchQuery>) -> Option<Self> {
         let (query_slots, patterns): (Vec<_>, Vec<_>) = queries
             .enumerate()
             .filter(|(_, q)| {
@@ -46,7 +46,7 @@ impl LiteralCounts {
     }
 
     /// Return the mask handled here. A late NUL needs grep-searcher's binary semantics.
-    pub(super) fn scan(
+    pub(crate) fn scan(
         &self,
         target: &TargetFile,
         content: &str,

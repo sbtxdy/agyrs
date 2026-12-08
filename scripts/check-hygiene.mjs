@@ -705,6 +705,15 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#62", name: "ipc_server_drain_then_shutdown_waits_cancel_grace_for_rollback" },
   { id: "#63", name: "checkpoint_lock_wait_does_not_block_has_active_checkpoints" },
   { id: "#64", name: "best_effort_strict_syntax_drops_descendant_create_of_failed_rename" },
+  { id: "#65", name: "trailing_ws_fallback_rejects_mid_line_identifier_prefix_match" },
+  { id: "#66", name: "direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv" },
+  { id: "#67", name: "redacts_mixed_case_powershell_env_assignments" },
+  { id: "#68", name: "quick_outline_binds_ast_cache_entry_to_handle_fingerprint_without_toctou_poisoning" },
+  { id: "#69", name: "edit_scope_supports_ts_ambient_go_const_var_python_assignment_and_ruby_singleton" },
+  { id: "#70", name: "lowercase_windows_drive_write_through_updates_incrementally_without_full_rescan" },
+  { id: "#71", name: "dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_created" },
+  { id: "#72", name: "closed_during_handoff_waits_for_job_settlement_and_discards_without_ghost_records" },
+  { id: "#73", name: "cas_phase2_catches_concurrent_create_symlink_change_vacate_propagation_and_rename_boundary" },
 ];
 
 function checkRequiredRegressionTests() {

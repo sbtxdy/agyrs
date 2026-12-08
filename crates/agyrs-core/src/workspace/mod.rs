@@ -284,10 +284,10 @@ impl WorkspaceEngine {
                 .filter_map(|(root, handle)| {
                     let mut hits: Vec<PathBuf> = Vec::new();
                     for (lex, canon) in lex_paths.iter().zip(canon_paths.iter()) {
-                        if repo::path_is_under_dir(lex, root) {
-                            hits.push(lex.clone());
-                        } else if repo::path_is_under_dir(canon, root) {
+                        if repo::path_is_under_dir(canon, root) {
                             hits.push(canon.clone());
+                        } else if repo::path_is_under_dir(lex, root) {
+                            hits.push(lex.clone());
                         }
                     }
                     if hits.is_empty() {
@@ -1908,5 +1908,94 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&staging_parent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lowercase_windows_drive_write_through_updates_incrementally_without_full_rescan() {
+        fn with_lowercase_drive(p: &Path) -> PathBuf {
+            let s = p.to_string_lossy();
+            let mut chars = s.chars();
+            if let (Some(d), Some(':')) = (chars.next(), chars.next())
+                && d.is_ascii_alphabetic()
+            {
+                let rest: String = chars.collect();
+                return PathBuf::from(format!("{}:{rest}", d.to_ascii_lowercase()));
+            }
+            p.to_path_buf()
+        }
+
+        let root = make_local_test_dir("drive-case-wt");
+        let canon_root = canonicalize_best_effort(&root);
+        let src_dir = canon_root.join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        let file_a = src_dir.join("a.rs");
+        fs::write(&file_a, "pub fn initial_v1() -> u32 { 1 }\n").expect("write v1");
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&canon_root);
+        repo.full_catalog_sync(true, true);
+        assert_eq!(repo.full_sync_count(), 1);
+
+        // 1. `engine.notify_paths_mutated` with lowercase drive letter (`d:\...`) must stay incremental.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&file_a, "pub fn updated_via_engine_v2() -> u32 { 2 }\n").expect("write v2");
+        let lower_a = with_lowercase_drive(&file_a);
+        engine.notify_paths_mutated(std::slice::from_ref(&lower_a));
+        repo.sync_if_needed(true);
+        assert_eq!(
+            repo.full_sync_count(),
+            1,
+            "lowercase drive letter in notify_paths_mutated must not trigger full rescan"
+        );
+        {
+            let st = repo.read_state();
+            let idx = st.path_to_idx["src/a.rs"];
+            assert!(
+                st.files[idx]
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("updated_via_engine_v2"))
+            );
+        }
+
+        // 2. Direct pre-normalized lowercase drive path in `dirty.rs` must also stay incremental.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&file_a, "pub fn updated_via_dirty_v3() -> u32 { 3 }\n").expect("write v3");
+        repo.apply_write_through_pre_normalized(vec![lower_a]);
+        repo.sync_if_needed(true);
+        assert_eq!(
+            repo.full_sync_count(),
+            1,
+            "lowercase drive letter in dirty.rs must not trigger full rescan"
+        );
+        {
+            let st = repo.read_state();
+            let idx = st.path_to_idx["src/a.rs"];
+            assert!(
+                st.files[idx]
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("updated_via_dirty_v3"))
+            );
+        }
+
+        // 3. Real in-repo case-only rename (`src/a.rs` -> `src/A.rs`) must still trigger full rescan.
+        let file_upper = src_dir.join("A.rs");
+        fs::rename(&file_a, &file_upper).expect("case rename");
+        engine.notify_paths_mutated(&[file_upper]);
+        repo.sync_if_needed(true);
+        assert_eq!(
+            repo.full_sync_count(),
+            2,
+            "real in-repo case-only rename must trigger full rescan"
+        );
+        {
+            let st = repo.read_state();
+            assert!(!st.path_to_idx.contains_key("src/a.rs"));
+            assert!(st.path_to_idx.contains_key("src/A.rs"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

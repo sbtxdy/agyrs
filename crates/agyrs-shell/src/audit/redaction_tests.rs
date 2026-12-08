@@ -462,3 +462,33 @@ fn redacts_escaped_quotes_outer_quoted_assignments_and_unspaced_separators() {
         "mysql -e \"SELECT `col`\" && MY_SECRET=[REDACTED]"
     );
 }
+
+#[test]
+fn redacts_mixed_case_powershell_env_assignments() {
+    let cases = [
+        "$Env:API_KEY='my-secret-key'",
+        "$eNv:DB_PASSWORD=\"hunter2-pass\"",
+        "$ENV:CUSTOM_TOKEN=abc123token",
+        "$env:AUTH_SECRET = 'xyz-secret'",
+        "Write-Output ok; $Env:GITHUB_TOKEN='ghp_secretvalue'",
+    ];
+    for cmd in cases {
+        let out = redact_command(cmd, "pwsh");
+        assert!(
+            out.contains("[REDACTED]"),
+            "expected [REDACTED] for pwsh assignment: {cmd} -> {out}"
+        );
+        for leaked in [
+            "my-secret-key",
+            "hunter2-pass",
+            "abc123token",
+            "xyz-secret",
+            "ghp_secretvalue",
+        ] {
+            assert!(
+                !out.contains(leaked),
+                "secret {leaked} leaked in redacted output: {cmd} -> {out}"
+            );
+        }
+    }
+}

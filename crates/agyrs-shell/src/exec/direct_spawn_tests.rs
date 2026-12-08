@@ -239,4 +239,157 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn bash_msys_path_hazard_blocks_at_and_plus_prefix_slash_args(
+        prefix in prop::sample::select(&["@", "+"][..]),
+        seg in "[a-zA-Z0-9_-]{1,10}",
+        rest in "[a-zA-Z0-9_./-]{0,12}",
+    ) {
+        let dir = std::env::temp_dir().join(format!("agyrs-direct-prop-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("git.exe"), b"MZ-test").expect("write fake git.exe");
+        let env_pathconv = vec![("PATH".to_string(), dir.to_string_lossy().into_owned())];
+        let arg = format!("{prefix}/{seg}/{rest}");
+        let cmd = format!("git status {arg}");
+        prop_assert!(
+            try_prepare_direct_spawn(&make_request(Runtime::Bash, &cmd, env_pathconv)).is_none(),
+            "Bash pathconv hazard was not blocked for arg: {arg}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv() {
+    use crate::env::{detect_bash, detect_pwsh};
+    use crate::jobs::AuditTarget;
+    use crate::session::{
+        ExecuteRequest, ExecutionService, ExecutionServiceConfig, StaticWorkspaceProvider,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let dir = std::env::temp_dir().join(format!("agyrs-direct-cmd-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("cmd.exe"), b"MZ-test").expect("write fake cmd.exe");
+    fs::write(dir.join("git.exe"), b"MZ-test").expect("write fake git.exe");
+
+    let env_no_pc = vec![
+        ("PATH".to_string(), dir.to_string_lossy().into_owned()),
+        ("MSYS_NO_PATHCONV".to_string(), "1".to_string()),
+    ];
+    for runtime in [Runtime::Bash, Runtime::Pwsh] {
+        for cmd in ["cmd /c echo hi", "CMD.EXE /c echo hi", "Cmd /c dir"] {
+            assert!(
+                try_prepare_direct_spawn(&make_request(runtime, cmd, env_no_pc.clone())).is_none(),
+                "{runtime:?} must not direct-spawn cmd.exe: {cmd}"
+            );
+        }
+    }
+
+    let env_pc = vec![("PATH".to_string(), dir.to_string_lossy().into_owned())];
+    for hazard in ["git @/tmp/args.rsp", "git +/c/foo/bar", "git foo+/bar"] {
+        assert!(
+            try_prepare_direct_spawn(&make_request(Runtime::Bash, hazard, env_pc.clone()))
+                .is_none(),
+            "Bash must flag @/ and +/ MSYS pathconv hazard: {hazard}"
+        );
+    }
+
+    // Real-host differential check: compare ExecutionService output against native pwsh/bash.
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        workspace: std::sync::Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        ..ExecutionServiceConfig::default()
+    });
+    if let Ok(pwsh) = detect_pwsh(
+        false,
+        std::time::Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await
+    {
+        for cmd in [
+            r#"cmd /c 'if exist "C:\Windows" echo YES'"#,
+            r#"cmd /c 'echo "hello world"'"#,
+        ] {
+            let native = std::process::Command::new(&pwsh)
+                .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+                .output()
+                .expect("native pwsh");
+            assert!(native.status.success(), "native pwsh failed for {cmd}");
+            let expected = String::from_utf8_lossy(&native.stdout).trim().to_string();
+
+            let res = svc
+                .execute(
+                    ExecuteRequest {
+                        command: cmd.to_string(),
+                        shell: Runtime::Pwsh,
+                        cwd: Some(dir.to_string_lossy().into_owned()),
+                        ..ExecuteRequest::default()
+                    },
+                    CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("execute pwsh");
+            assert_eq!(res["exit_code"], 0, "svc pwsh failed for {cmd}: {res}");
+            assert_eq!(
+                res["stdout"].as_str().unwrap_or("").trim(),
+                expected,
+                "pwsh differential mismatch for {cmd}"
+            );
+        }
+    } else {
+        let _ = crate::shared::require_env_test(
+            "direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv: pwsh unavailable",
+        );
+    }
+
+    if let Ok(bash) = detect_bash(
+        false,
+        std::time::Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await
+    {
+        for cmd in [r#"cmd /c echo "a@b""#, r#"cmd /c 'echo "hello world"'"#] {
+            let native = std::process::Command::new(&bash.path)
+                .env("MSYS_NO_PATHCONV", "1")
+                .args(["-c", cmd])
+                .output()
+                .expect("native bash");
+            assert!(native.status.success(), "native bash failed for {cmd}");
+            let expected = String::from_utf8_lossy(&native.stdout).trim().to_string();
+
+            let res = svc
+                .execute(
+                    ExecuteRequest {
+                        command: cmd.to_string(),
+                        shell: Runtime::Bash,
+                        cwd: Some(dir.to_string_lossy().into_owned()),
+                        ..ExecuteRequest::default()
+                    },
+                    CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("execute bash");
+            assert_eq!(res["exit_code"], 0, "svc bash failed for {cmd}: {res}");
+            assert_eq!(
+                res["stdout"].as_str().unwrap_or("").trim(),
+                expected,
+                "bash differential mismatch for {cmd}"
+            );
+        }
+    } else {
+        let _ = crate::shared::require_env_test(
+            "direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv: Git Bash unavailable",
+        );
+    }
+
+    svc.close().await;
+    let _ = fs::remove_dir_all(&dir);
 }

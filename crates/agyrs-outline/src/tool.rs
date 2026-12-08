@@ -1,7 +1,8 @@
 //! `quick_outline` domain request, parallel Rayon extraction, and budget packing.
 
 use agyrs_core::encoding::{
-    BoundedTextRead, RequestedEncoding, normalize_crlf_cow, read_text_file_bounded_auto_gb,
+    BoundedTextReadWithMeta, RequestedEncoding, normalize_crlf_cow,
+    read_text_file_bounded_auto_gb_with_meta,
 };
 use agyrs_core::lang::detect_file_lang;
 use agyrs_core::paths::{extract_common_base_dir, validate_existing_dir};
@@ -106,6 +107,36 @@ fn load_single_target(target: OutlineTarget, opts: &OutlineExecutionOpts) -> Loa
     }
 }
 
+#[cfg(test)]
+pub(crate) fn load_file_for_toctou_test(
+    base_cwd: &Path,
+    abs_path: PathBuf,
+    rel_display: String,
+    pre_fp: Option<FileFingerprint>,
+    engine: &'static WorkspaceEngine,
+) -> Option<(Arc<str>, Arc<Vec<OutlineSymbol>>)> {
+    let opts = OutlineExecutionOpts {
+        base_cwd: base_cwd.to_path_buf(),
+        paths: vec![rel_display.clone()],
+        encoding: RequestedEncoding::Auto,
+        exported_only: None,
+        mode: None,
+        precedence_note: None,
+        raw_filter: None,
+        filter_matcher: None,
+        raw_kinds: None,
+        kind_filter: None,
+        max_chars: 16 * 1024,
+        max_bytes: 64 * 1024,
+        workspace_engine: Some(engine),
+        dir_file_cap_override: None,
+    };
+    match load_file_target(abs_path, rel_display, false, pre_fp, None, None, &opts) {
+        LoadedTarget::Parsed(p) => Some((p.normalized, p.symbols)),
+        LoadedTarget::Static { .. } => None,
+    }
+}
+
 fn load_file_target(
     abs_path: PathBuf,
     rel_display: String,
@@ -188,14 +219,14 @@ fn load_file_target(
         }
         (source_arc, symbols)
     } else {
-        let decoded = match read_text_file_bounded_auto_gb(
+        let (decoded, handle_fp) = match read_text_file_bounded_auto_gb_with_meta(
             &abs_path,
             MAX_OUTLINE_FILE_BYTES,
             opts.encoding,
             false,
         ) {
-            Ok(BoundedTextRead::Ok(d)) => d,
-            Ok(BoundedTextRead::TooLarge(len)) => {
+            Ok(BoundedTextReadWithMeta::Ok(d, meta)) => (d, FileFingerprint::from_metadata(&meta)),
+            Ok(BoundedTextReadWithMeta::TooLarge(len)) => {
                 return LoadedTarget::Static {
                     text: format!(
                         "## Outline: {rel_display}\n(file exceeds 10 MiB outline limit ({:.1} MiB); use read_file with StartLine/EndLine directly)",
@@ -204,7 +235,7 @@ fn load_file_target(
                     failed: false,
                 };
             }
-            Ok(BoundedTextRead::NotRegularFile) => {
+            Ok(BoundedTextReadWithMeta::NotRegularFile) => {
                 return LoadedTarget::Static {
                     text: format!(
                         "## Outline: {rel_display}\nERROR: Path is not a regular file: {}",
@@ -258,20 +289,21 @@ fn load_file_target(
 
         let symbols = Arc::new(analyzer.extract_symbols_from_str(&abs_path, &normalized_str));
         let source_arc: Arc<str> = Arc::from(normalized_str);
-        if let Some(fp) = cached_fp
+        if opts.encoding == RequestedEncoding::Auto
             && let Some(engine) = opts.workspace_engine
+            && FileFingerprint::from_path(&abs_path) == Some(handle_fp)
         {
             if let Some(ref canon) = pre_canon {
                 engine.ast_cache().put_outline_canonical(
                     canon,
-                    fp,
+                    handle_fp,
                     Arc::clone(&source_arc),
                     Arc::clone(&symbols),
                 );
             } else {
                 engine.ast_cache().put_outline(
                     &abs_path,
-                    fp,
+                    handle_fp,
                     Arc::clone(&source_arc),
                     Arc::clone(&symbols),
                 );

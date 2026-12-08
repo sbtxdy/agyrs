@@ -140,6 +140,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "parking_lot 0.13.0",
+ "proptest",
  "rayon",
  "regex",
  "regex-syntax",
@@ -188,6 +189,7 @@ name = "agyrs-verify"
 version = "4.0.0"
 dependencies = [
  "agyrs-core",
+ "proptest",
  "regex",
  "tokio",
 ]

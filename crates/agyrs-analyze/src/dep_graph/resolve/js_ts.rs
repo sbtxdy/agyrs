@@ -3,7 +3,8 @@
 use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, WildcardPattern, clean_specifier};
 use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
 use agyrs_core::paths::{
-    canonicalize_best_effort, join_posix, normalize_rel_posix, parent_posix, rel_posix_under,
+    canonicalize_best_effort, join_posix, normalize_lexical, normalize_rel_posix, parent_posix,
+    rel_posix_under,
 };
 use agyrs_core::workspace::FileFingerprint;
 use serde_json::Value;
@@ -44,8 +45,14 @@ impl TsConfigPaths {
     pub(super) fn is_stale(&self) -> bool {
         self.watched_configs
             .iter()
-            .any(|(path, fp)| FileFingerprint::from_path(path) != *fp)
+            .any(|(path, fp)| regular_file_fingerprint(path) != *fp)
     }
+}
+
+fn regular_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file()
+        .then(|| FileFingerprint::from_metadata(&meta))
 }
 
 fn push_unique_base_url(vec: &mut Vec<(String, String)>, config_dir: String, base_url: String) {
@@ -319,7 +326,59 @@ struct TsConfigLoadState<'a> {
     active_stack: HashSet<PathBuf>,
     parsed_cache: HashMap<PathBuf, Option<Arc<Value>>>,
     watched_configs: Vec<(PathBuf, Option<FileFingerprint>)>,
+    watched_seen: HashSet<PathBuf>,
     remaining_visits: usize,
+}
+
+impl TsConfigLoadState<'_> {
+    fn record_watched_config(&mut self, path: PathBuf, fp: Option<FileFingerprint>) {
+        if self.watched_configs.len() >= MAX_TSCONFIG_VISITS * 4 {
+            return;
+        }
+        if self.watched_seen.insert(path.clone()) {
+            self.watched_configs.push((path, fp));
+        }
+    }
+}
+
+fn is_local_tsconfig_spec(raw_ref: &str) -> bool {
+    let trimmed = raw_ref.trim();
+    trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+}
+
+fn record_missing_local_tsconfig_candidates(
+    state: &mut TsConfigLoadState<'_>,
+    base_dir: &Path,
+    raw_ref: &str,
+    allow_bare_relative: bool,
+) {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() || (!allow_bare_relative && !is_local_tsconfig_spec(trimmed)) {
+        return;
+    }
+    let cand = canonicalize_best_effort(&normalize_lexical(&base_dir.join(trimmed)));
+    // Do not watch an existing directory under a `None` fingerprint: only watch missing files
+    // (if `cand` is a directory, `nested` tracks its future `tsconfig.json`).
+    if !cand.is_dir() {
+        state.record_watched_config(cand.clone(), None);
+    }
+    if !trimmed.ends_with(".json") {
+        let with_ext = canonicalize_best_effort(&normalize_lexical(
+            &base_dir.join(format!("{trimmed}.json")),
+        ));
+        if !with_ext.is_dir() {
+            state.record_watched_config(with_ext, None);
+        }
+        let nested = canonicalize_best_effort(&normalize_lexical(&cand.join("tsconfig.json")));
+        if !nested.is_dir() {
+            state.record_watched_config(nested, None);
+        }
+    }
 }
 
 fn strip_config_dir_var(s: &str) -> Option<&str> {
@@ -432,8 +491,8 @@ fn load_tsconfig_body(
     let val = if let Some(cached) = state.parsed_cache.get(canon_cfg) {
         cached.clone()?
     } else {
-        let fp = FileFingerprint::from_path(canon_cfg);
-        state.watched_configs.push((canon_cfg.to_path_buf(), fp));
+        let fp = regular_file_fingerprint(canon_cfg);
+        state.record_watched_config(canon_cfg.to_path_buf(), fp);
         let parsed = read_bounded_text(canon_cfg, MAX_CONFIG_BYTES)
             .and_then(|raw| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
             .map(Arc::new);
@@ -464,14 +523,17 @@ fn load_tsconfig_body(
             _ => Vec::new(),
         };
         for spec in extends_specs {
-            if let Some(ext_path) = resolve_local_tsconfig_path(cfg_parent, spec)
-                && let Some(mut loaded) =
+            if let Some(ext_path) = resolve_local_tsconfig_path(cfg_parent, spec) {
+                if let Some(mut loaded) =
                     load_tsconfig_recursive(state, &ext_path, Some(target_config_dir), depth + 1)
-            {
-                if parent.effective_base_url.is_none() {
-                    parent.effective_base_url = loaded.effective_base_url.take();
+                {
+                    if parent.effective_base_url.is_none() {
+                        parent.effective_base_url = loaded.effective_base_url.take();
+                    }
+                    parent.merge_entries(loaded, Some(&own_config_dir));
                 }
-                parent.merge_entries(loaded, Some(&own_config_dir));
+            } else {
+                record_missing_local_tsconfig_candidates(state, cfg_parent, spec, false);
             }
         }
     }
@@ -524,11 +586,14 @@ fn load_tsconfig_body(
         && let Some(refs_arr) = val.get("references").and_then(Value::as_array)
     {
         for ref_item in refs_arr {
-            if let Some(ref_path_str) = ref_item.get("path").and_then(Value::as_str)
-                && let Some(ref_path) = resolve_local_tsconfig_path(cfg_parent, ref_path_str)
-                && let Some(loaded) = load_concrete_tsconfig(state, &ref_path, depth + 1)
-            {
-                out.merge_entries(loaded, None);
+            if let Some(ref_path_str) = ref_item.get("path").and_then(Value::as_str) {
+                if let Some(ref_path) = resolve_local_tsconfig_path(cfg_parent, ref_path_str) {
+                    if let Some(loaded) = load_concrete_tsconfig(state, &ref_path, depth + 1) {
+                        out.merge_entries(loaded, None);
+                    }
+                } else {
+                    record_missing_local_tsconfig_candidates(state, cfg_parent, ref_path_str, true);
+                }
             }
         }
     }
@@ -547,6 +612,7 @@ pub(super) fn load_tsconfig_paths(
         active_stack: HashSet::new(),
         parsed_cache: HashMap::new(),
         watched_configs: Vec::new(),
+        watched_seen: HashSet::new(),
         remaining_visits: MAX_TSCONFIG_VISITS,
     };
 

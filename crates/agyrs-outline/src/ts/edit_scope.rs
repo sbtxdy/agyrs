@@ -77,16 +77,36 @@ fn c_declarator_name_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     }
 }
 
-fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    if let Some(name) = node.child_by_field_name("name") {
-        return Some(name);
+fn single_go_spec_name<'tree>(spec: Node<'tree>) -> Option<Node<'tree>> {
+    let mut nc = spec.walk();
+    let mut names = spec
+        .children_by_field_name("name", &mut nc)
+        .filter(|n| n.kind() == "identifier");
+    let name = names.next()?;
+    if names.next().is_some() {
+        return None;
     }
+    Some(name)
+}
+
+fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     match node.kind() {
         "export_statement" => {
             let inner = node
                 .child_by_field_name("declaration")
                 .or_else(|| node.child_by_field_name("value"))?;
             declaration_name(unwrap_parens_node(inner))
+        }
+        "ambient_declaration" => {
+            let mut c = node.walk();
+            let mut inner = node
+                .named_children(&mut c)
+                .filter(|ch| !matches!(ch.kind(), "comment" | "decorator"));
+            let decl = inner.next()?;
+            if inner.next().is_some() {
+                return None;
+            }
+            declaration_name(decl)
         }
         "decorated_definition" => declaration_name(node.child_by_field_name("definition")?),
         // In `const a = 1, b = 2` the full line belongs to multiple bindings.
@@ -108,6 +128,46 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
             }
             declaration_name(spec)
         }
+        // Go `const X = 1` / `var Y = 2` / single-spec `const ( X = 1 )`.
+        "const_spec" | "var_spec" => single_go_spec_name(node),
+        "const_declaration" | "var_declaration" => {
+            let (spec_kind, list_kind) = if node.kind() == "const_declaration" {
+                ("const_spec", "const_spec_list")
+            } else {
+                ("var_spec", "var_spec_list")
+            };
+            let mut single_spec: Option<Node<'tree>> = None;
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                if ch.kind() == spec_kind {
+                    if single_spec.is_some() {
+                        return None;
+                    }
+                    single_spec = Some(ch);
+                } else if ch.kind() == list_kind {
+                    let mut lc = ch.walk();
+                    for spec in ch.named_children(&mut lc) {
+                        if spec.kind() == spec_kind {
+                            if single_spec.is_some() {
+                                return None;
+                            }
+                            single_spec = Some(spec);
+                        }
+                    }
+                }
+            }
+            single_go_spec_name(single_spec?)
+        }
+        // Python module-level single-identifier assignment `NAME = ...` / `NAME: T = ...`.
+        "assignment" => node
+            .child_by_field_name("left")
+            .filter(|n| n.kind() == "identifier"),
+        "expression_statement" if node.named_child_count() == 1 => {
+            let inner = node.named_child(0)?;
+            (inner.kind() == "assignment")
+                .then(|| declaration_name(inner))
+                .flatten()
+        }
         // C++ `template <...> ...`: unwrap the single templated declaration.
         "template_declaration" => {
             let mut c = node.walk();
@@ -123,9 +183,11 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
             }
             declaration_name(decl)
         }
-        "function_definition" | "type_definition" => {
-            c_declarator_name_node(node.child_by_field_name("declarator")?)
-        }
+        "function_definition" => node
+            .child_by_field_name("declarator")
+            .and_then(c_declarator_name_node)
+            .or_else(|| node.child_by_field_name("name")),
+        "type_definition" => c_declarator_name_node(node.child_by_field_name("declarator")?),
         "declaration" | "field_declaration" => {
             if let Some(decl) = node.child_by_field_name("declarator") {
                 c_declarator_name_node(decl)
@@ -133,7 +195,7 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
                 declaration_name(node.child_by_field_name("type")?)
             }
         }
-        _ => None,
+        _ => node.child_by_field_name("name"),
     }
 }
 
@@ -187,6 +249,45 @@ fn declaration_matches_symbol(
     if lang == FileLang::Go && declaration.kind() == "method_declaration" {
         return go_method_matches_symbol(declaration, source, symbol_name);
     }
+    if matches!(
+        lang,
+        FileLang::TypeScript | FileLang::Tsx | FileLang::JavaScript
+    ) && declaration.kind() == "export_statement"
+        && symbol_name == "default"
+        && declaration_name(declaration).is_none()
+    {
+        let mut c = declaration.walk();
+        if declaration
+            .children(&mut c)
+            .any(|ch| ch.kind() == "default")
+        {
+            return true;
+        }
+    }
+    if lang == FileLang::Ruby {
+        if declaration.kind() == "singleton_class" {
+            return declaration
+                .child_by_field_name("value")
+                .and_then(|v| node_clean_text(v, source))
+                .is_some_and(|v| format!("<< {v}") == symbol_name);
+        }
+        if declaration.kind() == "singleton_method" {
+            let Some(name_str) = declaration
+                .child_by_field_name("name")
+                .and_then(|n| source.get(n.byte_range()))
+            else {
+                return false;
+            };
+            let clean_m = clean_name(name_str, 80);
+            if name_str == symbol_name || clean_m == symbol_name {
+                return true;
+            }
+            return declaration
+                .child_by_field_name("object")
+                .and_then(|o| node_clean_text(o, source))
+                .is_some_and(|obj| format!("{obj}.{clean_m}") == symbol_name);
+        }
+    }
     declaration_name(declaration)
         .and_then(|n| source.get(n.byte_range()))
         .is_some_and(|raw| raw == symbol_name || clean_name(raw, 80) == symbol_name)
@@ -220,8 +321,10 @@ fn ts_node_end_matches_range(node: Node<'_>, source: &str, range: &Range<usize>)
             node.kind(),
             "public_field_definition"
                 | "field_definition"
+                | "method_definition"
                 | "method_signature"
                 | "abstract_method_signature"
+                | "export_statement"
         ) && source.get(node.end_byte()..range.end) == Some(";"))
 }
 
@@ -282,6 +385,7 @@ pub(crate) fn owns_complete_lines(
     start: usize,
     end: usize,
 ) -> bool {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let mut owners = Vec::new();
     find_symbols_on_range(symbols, start, end, &mut owners);
     let [symbol] = owners.as_slice() else {

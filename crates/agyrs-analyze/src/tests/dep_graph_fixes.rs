@@ -797,3 +797,129 @@ async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_
         reverse_check.text
     );
 }
+
+#[tokio::test]
+async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_created() {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let dir = TempDirGuard::new("dep-graph-missing-extends-created");
+    std::fs::create_dir_all(dir.path().join("empty_dir")).expect("mkdir empty_dir");
+    dir.write(
+        "tsconfig.json",
+        r#"{
+  "extends": "./base.config.json",
+  "references": [
+    { "path": "./empty_dir" },
+    { "path": "ref.config.json" }
+  ]
+}
+"#,
+    );
+    dir.write("src/util.ts", "export const util = 1;\n");
+    dir.write("sub/ref_target.ts", "export const refVal = 2;\n");
+    dir.write(
+        "src/app.ts",
+        "import { util } from '@alias/util';\nimport { refVal } from '@ref/ref_target';\nexport const sum = util + refVal;\n",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    let first = run_dep_graph(
+        json!({
+            "paths": ["src/app.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!first.is_error, "unexpected error: {}", first.text);
+    assert!(
+        !first.text.contains("src/util.ts") && !first.text.contains("sub/ref_target.ts"),
+        "initially missing configs should leave aliases unresolved:\n{}",
+        first.text
+    );
+
+    let repo = engine.get_or_create_repo(dir.path());
+    let (cat_gen, man_gen) = {
+        let st = repo.read_state();
+        (st.catalog_generation, st.manifest_generation)
+    };
+    let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    assert!(
+        cache_ext
+            .cached_resolver_if_fresh(cat_gen, man_gen)
+            .is_some(),
+        "existing directory reference without tsconfig.json must not cause cache thrashing"
+    );
+
+    // Create the previously missing extended non-`tsconfig*` file without touching `tsconfig.json`.
+    dir.write(
+        "base.config.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@alias/*": ["src/*"]
+    }
+  }
+}
+"#,
+    );
+    let second = run_dep_graph(
+        json!({
+            "paths": ["src/app.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!second.is_error, "unexpected error: {}", second.text);
+    assert!(
+        second.text.contains("src/util.ts"),
+        "creating initially missing extends non-tsconfig must invalidate cache:\n{}",
+        second.text
+    );
+
+    // Now create the previously missing referenced config file without touching `tsconfig.json`.
+    dir.write(
+        "ref.config.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@ref/*": ["sub/*"]
+    }
+  }
+}
+"#,
+    );
+    let third = run_dep_graph(
+        json!({
+            "paths": ["src/app.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(!third.is_error, "unexpected error: {}", third.text);
+    assert!(
+        third.text.contains("src/util.ts") && third.text.contains("sub/ref_target.ts"),
+        "creating initially missing references non-tsconfig must invalidate cache:\n{}",
+        third.text
+    );
+}

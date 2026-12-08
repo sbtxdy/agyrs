@@ -165,6 +165,14 @@ impl TrailingWsMap {
         };
         (orig_start, orig_end)
     }
+
+    fn ends_at_line_end(&self, norm_end_excl: usize) -> bool {
+        norm_end_excl == self.norm.len() || self.norm.as_bytes().get(norm_end_excl) == Some(&b'\n')
+    }
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn strip_trailing_ws_text(text: &str) -> String {
@@ -184,17 +192,56 @@ pub(crate) fn match_trailing_ws_fallback(
         return None;
     }
 
+    // When trailing whitespace was stripped from the final line of `norm_target`,
+    // only accept hits whose stripped end aligns with a line end / EOF (and whose
+    // single-line identifier start does not split an identifier mid-word).
+    let target_trimmed_end = ctx.norm_target.ends_with([' ', '\t']);
+    let single_line_word_start = target_trimmed_end
+        && !tw_target.contains('\n')
+        && tw_target
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| is_ascii_word_byte(b));
+    let is_valid_hit = |hit: usize| -> bool {
+        if !target_trimmed_end {
+            return true;
+        }
+        if !tw_mapped.ends_at_line_end(hit + tw_target.len()) {
+            return false;
+        }
+        if single_line_word_start
+            && hit > 0
+            && is_ascii_word_byte(tw_mapped.norm.as_bytes()[hit - 1])
+        {
+            return false;
+        }
+        true
+    };
+    let next_char_step = |pos: usize| -> usize {
+        tw_mapped.norm[pos..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8)
+    };
+    let find_next_valid = |mut pos: usize| -> Option<usize> {
+        while pos + tw_target.len() <= tw_mapped.norm.len() {
+            let rel_hit = tw_mapped.norm[pos..].find(&tw_target)?;
+            let hit = pos + rel_hit;
+            if is_valid_hit(hit) {
+                return Some(hit);
+            }
+            pos = hit + next_char_step(hit);
+        }
+        None
+    };
+
     let collect_all =
         ctx.hunk.replace_all || (ctx.hunk.start_line.is_some() && ctx.hunk.end_line.is_none());
     let mut tw_spans: Vec<(usize, usize)> = Vec::new();
     let mut tw_norm_hits: Vec<usize> = Vec::new();
     if !collect_all {
-        let hit = tw_mapped.norm.find(&tw_target)?;
-        let step = tw_mapped.norm[hit..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
-        if tw_mapped.norm[hit + step..].contains(&tw_target) {
+        let hit = find_next_valid(0)?;
+        if find_next_valid(hit + next_char_step(hit)).is_some() {
             return None;
         }
         let (s, e) = tw_mapped.map_span(hit, hit + tw_target.len());
@@ -202,11 +249,7 @@ pub(crate) fn match_trailing_ws_fallback(
         tw_norm_hits.push(hit);
     } else {
         let mut tw_pos = 0usize;
-        while tw_pos + tw_target.len() <= tw_mapped.norm.len() {
-            let Some(rel_hit) = tw_mapped.norm[tw_pos..].find(&tw_target) else {
-                break;
-            };
-            let hit = tw_pos + rel_hit;
+        while let Some(hit) = find_next_valid(tw_pos) {
             let (s, e) = tw_mapped.map_span(hit, hit + tw_target.len());
             tw_spans.push((ctx.window_start + s, ctx.window_start + e));
             tw_norm_hits.push(hit);
@@ -216,11 +259,7 @@ pub(crate) fn match_trailing_ws_fallback(
 
     if !ctx.hunk.replace_all && tw_spans.len() == 1 && collect_all {
         let first_hit = tw_norm_hits[0];
-        let step = tw_mapped.norm[first_hit..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
-        if tw_mapped.norm[first_hit + step..].contains(&tw_target) {
+        if find_next_valid(first_hit + next_char_step(first_hit)).is_some() {
             return None;
         }
     }
@@ -248,19 +287,11 @@ pub(crate) fn match_trailing_ws_fallback(
         if let Some((chosen_idx, note)) = disambiguate_by_start_line_only(ctx.hunk, &match_lines) {
             let chosen_hit = tw_norm_hits[chosen_idx];
             let chosen_line = match_lines[chosen_idx];
-            let step = tw_mapped.norm[chosen_hit..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
-            let overlap_start = chosen_hit + step;
-            let has_same_line_overlap = overlap_start + tw_target.len() <= tw_mapped.norm.len()
-                && tw_mapped.norm[overlap_start..]
-                    .find(&tw_target)
-                    .is_some_and(|rel| {
-                        let (orig_s, _) = tw_mapped
-                            .map_span(overlap_start + rel, overlap_start + rel + tw_target.len());
-                        offset_to_line(ctx.line_starts, ctx.window_start + orig_s) == chosen_line
-                    });
+            let overlap_start = chosen_hit + next_char_step(chosen_hit);
+            let has_same_line_overlap = find_next_valid(overlap_start).is_some_and(|next_hit| {
+                let (orig_s, _) = tw_mapped.map_span(next_hit, next_hit + tw_target.len());
+                offset_to_line(ctx.line_starts, ctx.window_start + orig_s) == chosen_line
+            });
             if has_same_line_overlap {
                 return None;
             }

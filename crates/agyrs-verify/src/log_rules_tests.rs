@@ -379,3 +379,127 @@ fn compacts_3_5_mib_ansi_fail_log_accurately() {
     assert!(rendered.contains("error[E0308]"));
     assert!(rendered.contains("src/lib.rs:42:5"));
 }
+
+use proptest::prelude::*;
+
+fn verify_prop_cfg() -> ProptestConfig {
+    ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+fn verify_line_fragment_strategy() -> impl Strategy<Value = String> {
+    prop::sample::select(
+        &[
+            "error",
+            "ERROR",
+            "FAIL",
+            "FAILED",
+            "warn",
+            "warning",
+            "panic",
+            "panicked",
+            "exception",
+            "traceback",
+            "assert",
+            "syntax",
+            "type",
+            "refused",
+            "zod",
+            "valid",
+            "cannot",
+            "not found",
+            "unexpected",
+            "killed",
+            "sigsegv",
+            "oom",
+            "out of memory",
+            "timeout",
+            "timed out",
+            "denied",
+            "permission",
+            "mismatch",
+            "actual",
+            "expected",
+            "thread",
+            "TS2304",
+            "E0308",
+            "E   ",
+            "Compilation",
+            ":0 ",
+            "(1)",
+            "\"",
+            "<<<",
+            "===",
+            "exit status 1",
+            "0 errors",
+            "no warnings",
+            "   Compiling",
+            "foo",
+            "bar_123",
+            " ",
+            ": ",
+            "/",
+        ][..],
+    )
+    .prop_map(str::to_string)
+}
+
+fn verify_stream_token_strategy() -> impl Strategy<Value = String> {
+    prop::sample::select(
+        &[
+            "\n",
+            "\r\n",
+            "\r",
+            "\x1b[31m",
+            "\x1b[32m",
+            "\x1b[0m",
+            "\x1b[2K",
+            "\x1b[K",
+            "\x1b]0;title\x07",
+            "   Compiling crate-0001 v0.1.0 (padding padding)\n",
+            "ok\tpkg\t0.1s\n",
+            "error: boom\n",
+            "  --> src/lib.rs:1:1\n",
+            "   \t  ",
+            "hello 中文 😀",
+            "line_part",
+        ][..],
+    )
+    .prop_map(str::to_string)
+}
+
+proptest! {
+    #![proptest_config(verify_prop_cfg())]
+
+    #[test]
+    fn ascii_might_have_fold_blocker_never_false_negatives(
+        parts in prop::collection::vec(verify_line_fragment_strategy(), 1..8),
+    ) {
+        let line = parts.concat();
+        let trimmed = line.trim();
+        if trimmed.is_ascii()
+            && (is_root_cause_header_line(trimmed) || has_fold_danger_token(trimmed))
+        {
+            prop_assert!(
+                ascii_might_have_fold_blocker(trimmed.as_bytes()),
+                "ascii prefilter false negative on line={:?}",
+                trimmed
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_and_fold_failure_lines_matches_reference_across_random_streams(
+        out_parts in prop::collection::vec(verify_stream_token_strategy(), 0..24),
+        err_parts in prop::collection::vec(verify_stream_token_strategy(), 0..24),
+    ) {
+        let stdout = out_parts.concat();
+        let stderr = err_parts.concat();
+        let got = normalize_and_fold_failure_lines(&stdout, &stderr);
+        let expected = reference_fail_lines(&stdout, &stderr);
+        prop_assert_eq!(got, expected);
+    }
+}

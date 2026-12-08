@@ -1241,3 +1241,234 @@ void Box<T>::reset() {}
         "must reject C++ template_declaration sharing its start line with prior code"
     );
 }
+
+#[test]
+fn quick_outline_binds_ast_cache_entry_to_handle_fingerprint_without_toctou_poisoning() {
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+    use std::sync::OnceLock;
+
+    static TEST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = TEST_ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let ws = TempWorkspace::new("outline-toctou");
+    ws.write("a.rs", "pub fn old_fn() -> u32 { 1 }\n");
+    let abs_a = ws.dir.join("a.rs");
+    let old_fp = FileFingerprint::from_path(&abs_a).expect("stat old a.rs");
+
+    // Overwrite `a.rs` with new content & different length so `new_fp != old_fp` without
+    // updating `pre_fp`, simulating the TOCTOU window between metadata read and file open.
+    ws.write(
+        "a.rs",
+        "pub fn new_fn_much_longer_after_race() -> u32 { 42 }\n",
+    );
+    let new_fp = FileFingerprint::from_path(&abs_a).expect("stat new a.rs");
+    assert_ne!(old_fp, new_fp);
+
+    let (loaded_src, loaded_syms) = crate::tool::load_file_for_toctou_test(
+        &ws.dir,
+        abs_a.clone(),
+        "a.rs".to_string(),
+        Some(old_fp),
+        engine,
+    )
+    .expect("load_file_for_toctou_test succeeds");
+    assert!(loaded_src.contains("new_fn_much_longer_after_race"));
+    assert!(
+        loaded_syms
+            .iter()
+            .any(|s| s.name == "new_fn_much_longer_after_race")
+    );
+
+    assert!(
+        engine.ast_cache().get_outline(&abs_a, old_fp).is_none(),
+        "stale pre-read fingerprint must NEVER be poisoned with newer file contents"
+    );
+    let cached = engine
+        .ast_cache()
+        .get_outline(&abs_a, new_fp)
+        .expect("entry must be cached under the file handle's true fingerprint");
+    assert!(cached.source_text.contains("new_fn_much_longer_after_race"));
+
+    // End-to-end `run_quick_outline` populates the cache under the file's actual fingerprint.
+    ws.write("b.rs", "pub fn clean_b() -> u32 { 7 }\n");
+    let abs_b = ws.dir.join("b.rs");
+    let fp_b = FileFingerprint::from_path(&abs_b).expect("stat b.rs");
+    let cfg = OutlineRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let out = block_on(run_quick_outline(
+        json!({ "paths": ["b.rs"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("clean_b"));
+    assert!(engine.ast_cache().get_outline(&abs_b, fp_b).is_some());
+}
+
+#[test]
+fn edit_scope_supports_ts_ambient_go_const_var_python_assignment_and_ruby_singleton() {
+    use crate::ts::edit_scope::owns_complete_lines;
+
+    let analyzer = TreeSitterAstAnalyzer;
+
+    // 1. TypeScript ambient declarations, trailing `;` on method_definition, anonymous default export, and UTF-8 BOM.
+    let ts_src = "\u{FEFF}\
+declare function ping(x: string): void;
+declare class Client {
+    send(): void;
+}
+export declare const API_VERSION: string;
+class Runner {
+    run() {};
+}
+export default function() {
+    return 1;
+}
+";
+    let ts_syms = extract("ambient.ts", ts_src);
+    for (sym, start, end) in [
+        ("ping", 1, 1),
+        ("Client", 2, 4),
+        ("API_VERSION", 5, 5),
+        ("run", 7, 7),
+        ("default", 9, 11),
+    ] {
+        assert!(
+            owns_complete_lines(Path::new("ambient.ts"), ts_src, &ts_syms, start, end),
+            "expected TS owns_complete_lines for {sym} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym, &ts_syms, Path::new("ambient.ts"), ts_src)
+            .unwrap_or_else(|e| panic!("TS resolve_symbol_range failed for {sym}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+
+    let ts_anon_arrow = "export default () => 42;\n";
+    let arrow_syms = extract("arrow_default.ts", ts_anon_arrow);
+    assert_eq!(
+        analyzer
+            .resolve_symbol_range(
+                "default",
+                &arrow_syms,
+                Path::new("arrow_default.ts"),
+                ts_anon_arrow
+            )
+            .expect("anonymous default arrow"),
+        (1, 1)
+    );
+
+    let ts_shared = "declare function a(): void; declare function b(): void;\n";
+    let ts_shared_syms = extract("bad_ambient.ts", ts_shared);
+    assert!(
+        !owns_complete_lines(
+            Path::new("bad_ambient.ts"),
+            ts_shared,
+            &ts_shared_syms,
+            1,
+            1
+        ),
+        "must reject shared-line TS ambient declarations"
+    );
+
+    // 2. Go single const / single-item const(...) / var declarations, rejecting multi-name specs.
+    let go_src = "\
+package cfg
+
+const DefaultPort = 8080
+
+const (
+    SingleGrouped = \"ok\"
+)
+
+var GlobalTimeout = 30
+
+const ( InlineGrouped = \"x\"; )
+";
+    let syntax = analyzer.check_syntax(Path::new("cfg.go"), go_src);
+    assert!(
+        syntax.issues.is_empty(),
+        "go syntax issues: {:?}",
+        syntax.issues
+    );
+    let go_syms = extract("cfg.go", go_src);
+    for (sym, start, end) in [
+        ("DefaultPort", 3, 3),
+        ("SingleGrouped", 6, 6),
+        ("GlobalTimeout", 9, 9),
+        ("InlineGrouped", 11, 11),
+    ] {
+        assert!(
+            owns_complete_lines(Path::new("cfg.go"), go_src, &go_syms, start, end),
+            "expected Go owns_complete_lines for {sym} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym, &go_syms, Path::new("cfg.go"), go_src)
+            .unwrap_or_else(|e| panic!("Go resolve_symbol_range failed for {sym}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+
+    let go_multi = "package cfg\nconst A, _ = 1, 2\n";
+    let go_multi_syms = extract("bad_multi.go", go_multi);
+    assert!(
+        !owns_complete_lines(Path::new("bad_multi.go"), go_multi, &go_multi_syms, 2, 2),
+        "must reject multi-identifier Go const_spec sharing a line"
+    );
+
+    // 3. Python module-level single-identifier constant / annotated var assignments & functions,
+    // plus PHP and Bash `function_definition` nodes (which use `name`, not C/C++ `declarator`).
+    let py_src = "\
+API_URL = \"https://example.com\"
+MAX_RETRIES: int = 3
+def py_fn(x):
+    return x
+";
+    let py_syms = extract("settings.py", py_src);
+    for (sym, start, end) in [("API_URL", 1, 1), ("MAX_RETRIES", 2, 2), ("py_fn", 3, 4)] {
+        assert!(
+            owns_complete_lines(Path::new("settings.py"), py_src, &py_syms, start, end),
+            "expected Python owns_complete_lines for {sym} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym, &py_syms, Path::new("settings.py"), py_src)
+            .unwrap_or_else(|e| panic!("Python resolve_symbol_range failed for {sym}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+
+    let php_src = "<?php\nfunction php_fn() {\n  return 1;\n}\n";
+    let php_syms = extract("funcs.php", php_src);
+    assert_eq!(
+        analyzer.resolve_symbol_range("php_fn", &php_syms, Path::new("funcs.php"), php_src),
+        Ok((2, 4))
+    );
+
+    let bash_src = "bash_fn() {\n  echo ok\n}\n";
+    let bash_syms = extract("funcs.sh", bash_src);
+    assert_eq!(
+        analyzer.resolve_symbol_range("bash_fn", &bash_syms, Path::new("funcs.sh"), bash_src),
+        Ok((1, 3))
+    );
+
+    // 4. Ruby singleton_class and singleton_method.
+    let rb_src = "\
+class Builder
+  class << self
+    def build
+      1
+    end
+  end
+  def self.create
+    2
+  end
+end
+";
+    let rb_syms = extract("builder.rb", rb_src);
+    for (sym, start, end) in [("<< self", 2, 6), ("self.create", 7, 9)] {
+        assert!(
+            owns_complete_lines(Path::new("builder.rb"), rb_src, &rb_syms, start, end),
+            "expected Ruby owns_complete_lines for {sym} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym, &rb_syms, Path::new("builder.rb"), rb_src)
+            .unwrap_or_else(|e| panic!("Ruby resolve_symbol_range failed for {sym}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+}

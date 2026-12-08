@@ -48,7 +48,7 @@ pub(super) fn read_and_decode_for_index(
         return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
     }
     let raw = match read_file_bytes_bounded(abs_path, MAX_INDEXED_FILE_BYTES) {
-        Ok(BoundedBytesRead::Ok(buf)) => buf,
+        Ok(BoundedBytesRead::Ok(buf, _)) => buf,
         Ok(BoundedBytesRead::TooLarge(_)) => {
             return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
         }
