@@ -982,3 +982,162 @@ export class Vault {
         sig_out.text
     );
 }
+
+#[tokio::test]
+async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_failure() {
+    use crate::diff_impact::format::{
+        DiffImpactRenderInput, format_diff_impact_output, format_no_diff_output,
+    };
+    use crate::diff_impact::git::{
+        MAX_UNTRACKED_OUTPUT_BYTES, list_untracked_files, parse_untracked_ls_files_output,
+    };
+    use agyrs_core::process::ExecOutput;
+
+    // 1) Truncation marker stripping: drop the seam record and both partial neighbors, keep valid paths.
+    let truncated_out = ExecOutput {
+        exit_code: Some(0),
+        stdout: "src/ok_head.rs\0src/cut_head_part\n...[truncated 4096 bytes]...\ncut_tail_part.rs\0dir with spaces/ok_tail.rs\0".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+        error: None,
+    };
+    let parsed_trunc = parse_untracked_ls_files_output(&truncated_out, MAX_UNTRACKED_OUTPUT_BYTES);
+    assert_eq!(
+        parsed_trunc.files,
+        vec![
+            "src/ok_head.rs".to_string(),
+            "dir with spaces/ok_tail.rs".to_string(),
+        ]
+    );
+    assert!(
+        parsed_trunc
+            .incomplete_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("truncated")),
+        "expected incomplete_reason on truncation seam: {:?}",
+        parsed_trunc.incomplete_reason
+    );
+    assert!(
+        !parsed_trunc
+            .files
+            .iter()
+            .any(|f| f.contains("truncated") || f.contains("cut_")),
+        "marker or partial seam fragments must never survive: {:?}",
+        parsed_trunc.files
+    );
+
+    // 2) Trailing unterminated fragment (missing final NUL) or output > cap sets incomplete_reason.
+    let unterminated = ExecOutput {
+        exit_code: Some(0),
+        stdout: "src/complete.rs\0src/partial_without_nul".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+        error: None,
+    };
+    let parsed_unterm = parse_untracked_ls_files_output(&unterminated, MAX_UNTRACKED_OUTPUT_BYTES);
+    assert_eq!(parsed_unterm.files, vec!["src/complete.rs".to_string()]);
+    assert!(parsed_unterm.incomplete_reason.is_some());
+
+    let over_cap = ExecOutput {
+        exit_code: Some(0),
+        stdout: "a.rs\0b.rs\0".to_string(),
+        stderr: String::new(),
+        timed_out: false,
+        error: None,
+    };
+    let parsed_over = parse_untracked_ls_files_output(&over_cap, 4);
+    assert_eq!(
+        parsed_over.files,
+        vec!["a.rs".to_string(), "b.rs".to_string()]
+    );
+    assert!(parsed_over.incomplete_reason.is_some());
+
+    // 3) Timeout and spawn/non-zero failures set incomplete_reason and return empty files.
+    let timed_out = ExecOutput {
+        exit_code: None,
+        stdout: "src/ignored.rs\0".to_string(),
+        stderr: String::new(),
+        timed_out: true,
+        error: None,
+    };
+    let parsed_timeout = parse_untracked_ls_files_output(&timed_out, MAX_UNTRACKED_OUTPUT_BYTES);
+    assert!(parsed_timeout.files.is_empty());
+    assert!(
+        parsed_timeout
+            .incomplete_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("timed out")),
+        "{:?}",
+        parsed_timeout.incomplete_reason
+    );
+
+    let failed = ExecOutput {
+        exit_code: Some(128),
+        stdout: String::new(),
+        stderr: "fatal: not a git repository".to_string(),
+        timed_out: false,
+        error: None,
+    };
+    let parsed_failed = parse_untracked_ls_files_output(&failed, MAX_UNTRACKED_OUTPUT_BYTES);
+    assert!(parsed_failed.files.is_empty());
+    assert!(
+        parsed_failed
+            .incomplete_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("not a git repository")),
+        "{:?}",
+        parsed_failed.incomplete_reason
+    );
+
+    // 4) Real git invocation in a non-git directory surfaces incomplete_reason instead of silent empty.
+    let non_git = TempDirGuard::new("untracked-non-git");
+    non_git.write("hello.txt", "world\n");
+    let live_res =
+        list_untracked_files(non_git.path(), &[], Instant::now() + Duration::from_secs(5)).await;
+    assert!(live_res.files.is_empty());
+    assert!(
+        live_res.incomplete_reason.is_some(),
+        "non-git directory must report incomplete_reason"
+    );
+
+    // 5) Real git invocation with spaced/non-ASCII untracked filenames preserves exact -z paths.
+    let git_dir = TempDirGuard::new("untracked-z-paths");
+    run_git_sync(git_dir.path(), &["init"]);
+    git_dir.write("a.txt", "init\n");
+    run_git_sync(git_dir.path(), &["add", "a.txt"]);
+    run_git_sync(git_dir.path(), &["commit", "-m", "init"]);
+    git_dir.write("dir with space/中文文件.rs", "pub fn ok() {}\n");
+    let z_res =
+        list_untracked_files(git_dir.path(), &[], Instant::now() + Duration::from_secs(5)).await;
+    assert_eq!(z_res.incomplete_reason, None);
+    assert_eq!(z_res.files, vec!["dir with space/中文文件.rs".to_string()]);
+
+    // 6) Both diff_impact renderers surface `[warning: ...]` when untracked_incomplete_reason is present.
+    let reason = parsed_timeout
+        .incomplete_reason
+        .as_deref()
+        .expect("timeout reason");
+    let no_diff = format_no_diff_output(&parsed_trunc.files, Some(reason));
+    assert!(
+        no_diff.contains("[warning: git ls-files timed out]"),
+        "{no_diff}"
+    );
+    let with_diff = format_diff_impact_output(&DiffImpactRenderInput {
+        scope_label: "HEAD..WORKTREE",
+        summaries: &[],
+        caller_reports: &[],
+        with_callers: false,
+        caller_scan_truncated: false,
+        skipped_caller_symbols: &[],
+        noise_skipped_symbols: &[],
+        diff_truncated: false,
+        untracked_files: &parsed_trunc.files,
+        untracked_incomplete_reason: Some(reason),
+        max_chars: 4_000,
+        max_bytes: 4_000,
+    });
+    assert!(
+        with_diff.contains("[warning: git ls-files timed out]"),
+        "{with_diff}"
+    );
+}

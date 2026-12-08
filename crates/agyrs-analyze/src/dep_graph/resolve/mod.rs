@@ -85,6 +85,10 @@ impl ImportResolver {
         self.known_files.contains(rel)
     }
 
+    pub(crate) fn extra_config_files_stale(&self) -> bool {
+        self.ts_config.as_ref().is_some_and(TsConfigPaths::is_stale)
+    }
+
     fn lookup_known(&self, candidate: &str) -> Option<String> {
         let cleaned = candidate.trim_start_matches('/');
         if self.known_files.contains(cleaned) {

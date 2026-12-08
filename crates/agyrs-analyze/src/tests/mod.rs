@@ -9,6 +9,7 @@ mod diff_impact;
 mod diff_impact_ext;
 mod diff_impact_fixes;
 mod diff_impact_new;
+mod diff_parse_props;
 
 use agyrs_core::git::NON_INTERACTIVE_GIT_ENV;
 use std::path::{Path, PathBuf};

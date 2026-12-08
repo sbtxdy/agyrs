@@ -16,6 +16,7 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 pub(super) const MAX_DIFF_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_UNTRACKED_OUTPUT_BYTES: usize = 64 * 1024;
 pub(super) const MAX_AST_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const GIT_SHOW_TIMEOUT_MS: u64 = 10_000;
 pub(super) const GIT_DIFF_TIMEOUT_MS: u64 = 20_000;
@@ -307,15 +308,70 @@ pub(super) async fn git_merge_base(
     Ok(sha.to_string())
 }
 
-pub(super) async fn list_untracked_files(
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UntrackedScanResult {
+    pub files: Vec<String>,
+    pub incomplete_reason: Option<String>,
+}
+
+pub(crate) fn parse_untracked_ls_files_output(
+    out: &agyrs_core::process::ExecOutput,
+    max_bytes: usize,
+) -> UntrackedScanResult {
+    if !git_ok(out) {
+        return UntrackedScanResult {
+            files: Vec::new(),
+            incomplete_reason: Some(format_git_failure_body("git ls-files", out)),
+        };
+    }
+
+    let mut truncated = out.stdout.len() > max_bytes || out.stdout.contains("...[truncated ");
+    let complete_prefix = if out.stdout.is_empty() {
+        ""
+    } else if let Some(last_nul) = out.stdout.rfind('\0') {
+        if last_nul + 1 < out.stdout.len() {
+            truncated = true;
+        }
+        &out.stdout[..=last_nul]
+    } else {
+        truncated = true;
+        ""
+    };
+
+    let mut files = Vec::new();
+    // Bounded process capture inserts `\n...[truncated N bytes]...\n` between head and tail,
+    // which can slice through a path on either side of the seam. Drop the entire seam record.
+    for record in complete_prefix.split_terminator('\0') {
+        if record.contains("...[truncated ") {
+            truncated = true;
+            continue;
+        }
+        if !record.is_empty() {
+            files.push(record.to_string());
+        }
+    }
+
+    let incomplete_reason = truncated.then(|| {
+        format!(
+            "git ls-files output truncated at {max_bytes} bytes; some untracked files may be omitted"
+        )
+    });
+    UntrackedScanResult {
+        files,
+        incomplete_reason,
+    }
+}
+
+pub(crate) async fn list_untracked_files(
     repo_root: &Path,
     repo_paths: &[String],
     deadline: Instant,
-) -> Vec<String> {
+) -> UntrackedScanResult {
     let mut args = vec![
         "ls-files".to_string(),
         "--others".to_string(),
         "--exclude-standard".to_string(),
+        "-z".to_string(),
     ];
     if !repo_paths.is_empty() {
         args.push("--".to_string());
@@ -325,17 +381,10 @@ pub(super) async fn list_untracked_files(
         repo_root,
         &args,
         remaining_timeout_ms(deadline, 3_000),
-        64 * 1024,
+        MAX_UNTRACKED_OUTPUT_BYTES,
     )
     .await;
-    if !git_ok(&out) {
-        return Vec::new();
-    }
-    out.stdout
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect()
+    parse_untracked_ls_files_output(&out, MAX_UNTRACKED_OUTPUT_BYTES)
 }
 
 #[cfg(test)]

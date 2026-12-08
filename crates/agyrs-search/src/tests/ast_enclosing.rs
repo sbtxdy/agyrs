@@ -404,3 +404,191 @@ async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_r
     assert!(sections[2].contains("integration.rs") && !sections[2].contains("[rev:"));
     assert!(!sections[3].contains("integration.rs") && sections[3].contains("module.rs"));
 }
+
+#[tokio::test]
+async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_never_poisons_new_fp()
+{
+    use crate::ast::AstCaches;
+    use crate::decode::decode_bytes_for_search;
+    use crate::scan::engine::{RawReadResult, read_file_bytes_bounded};
+    use agyrs_core::AstBundleRequest;
+    use agyrs_core::encoding::RequestedEncoding;
+    use agyrs_core::paths::canonicalize_best_effort;
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MutatingColdAnalyzer {
+        inner: MockAstAnalyzer,
+        target_abs: PathBuf,
+        mutated: AtomicBool,
+        new_src: &'static str,
+    }
+
+    impl AstAnalyzer for MutatingColdAnalyzer {
+        fn is_supported_path(&self, path: &Path) -> bool {
+            if path == self.target_abs
+                && self
+                    .mutated
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                std::fs::write(&self.target_abs, self.new_src).expect("overwrite target mid-scan");
+            }
+            self.inner.is_supported_path(path)
+        }
+
+        fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<agyrs_core::OutlineSymbol> {
+            self.inner.extract_symbols(path, lines)
+        }
+
+        fn extract_noise_spans(&self, path: &Path, source: &str) -> Vec<agyrs_core::NoiseSpan> {
+            self.inner.extract_noise_spans(path, source)
+        }
+    }
+
+    static DIRECT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let direct_engine = DIRECT_ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    // Part A: Direct read_file_bytes_bounded + seed_arc_and_fingerprint binding invariant.
+    let ws_direct = TempWorkspace::new("toctou-direct-seed");
+    let direct_abs = ws_direct.write_file("src/direct.rs", "fn old_direct() {}\n");
+    let canon_direct = canonicalize_best_effort(&direct_abs);
+    let (raw_bytes, read_fp) =
+        match read_file_bytes_bounded(&canon_direct, "src/direct.rs", 1024 * 1024) {
+            RawReadResult::Bytes(b, fp) => (b, fp),
+            _ => panic!("expected RawReadResult::Bytes"),
+        };
+    let old_text = decode_bytes_for_search(&raw_bytes, "src/direct.rs", RequestedEncoding::Auto)
+        .expect("decode old bytes")
+        .expect("non-binary");
+    let old_arc: Arc<str> = Arc::from(old_text.as_ref());
+
+    // Overwrite on disk with a different length BEFORE seeding/extracting AST.
+    let new_direct_src = "fn brand_new_direct_with_different_len() { let x = 42; }\n";
+    ws_direct.write_file("src/direct.rs", new_direct_src);
+    let new_direct_fp = FileFingerprint::from_path(&canon_direct).expect("new direct fingerprint");
+    assert_ne!(read_fp, new_direct_fp);
+
+    let caches = AstCaches::with_workspace_engine(Some(direct_engine));
+    let mock_analyzer = MockAstAnalyzer::new();
+    caches.seed_arc_and_fingerprint(&canon_direct, RequestedEncoding::Auto, read_fp, old_arc);
+    let syms = caches
+        .entry(&canon_direct, RequestedEncoding::Auto)
+        .symbols(&canon_direct, RequestedEncoding::Auto, &mock_analyzer)
+        .expect("extracted symbols for old_fp");
+    assert!(
+        !syms.is_empty(),
+        "expected extracted symbols for old_fp: {syms:?}"
+    );
+    let req = AstBundleRequest {
+        symbols: true,
+        noise_spans: false,
+        imports: false,
+    };
+    assert!(
+        direct_engine
+            .ast_cache()
+            .get_cached_bundle(&canon_direct, new_direct_fp, req)
+            .is_none(),
+        "new fingerprint must never be poisoned by old content"
+    );
+    let direct_old_cached = direct_engine
+        .ast_cache()
+        .get_cached_bundle(&canon_direct, read_fp, req)
+        .expect("old_fp entry should be cached");
+    assert!(
+        direct_old_cached
+            .symbols
+            .as_deref()
+            .is_some_and(|s| s.iter().any(|sym| sym.name == "old_direct")),
+        "old_fp should retain old_direct"
+    );
+
+    // Part B: Full cold/fallback `run_batch_search` (`include_ignored: true`) with mid-scan overwrite.
+    static BATCH_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = BATCH_ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let ws = TempWorkspace::new("toctou-cold-batch");
+    let old_src = "fn old_fn() {\n    let target_needle = 1;\n}\n";
+    let new_src =
+        "fn updated_fn_after_read() {\n    let target_needle = 999999;\n    let extra = 2;\n}\n";
+    let target_abs = ws.write_file("src/target.rs", old_src);
+    let canon_target = canonicalize_best_effort(&target_abs);
+    let old_fp = FileFingerprint::from_path(&canon_target).expect("old fingerprint");
+
+    let hook = Arc::new(MutatingColdAnalyzer {
+        inner: MockAstAnalyzer::new(),
+        target_abs: canon_target.clone(),
+        mutated: AtomicBool::new(false),
+        new_src,
+    });
+    let out = run_batch_search(
+        json!({
+            "queries": [{
+                "type": "text",
+                "pattern": "target_needle",
+                "include_ignored": true,
+                "enclosing": true
+            }]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        hook.clone(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        hook.mutated.load(Ordering::SeqCst),
+        "test hook did not fire during cold/fallback scan"
+    );
+    assert!(
+        out.text.contains("old_fn"),
+        "cold scan should pair old content with old_fn:\n{}",
+        out.text
+    );
+
+    let new_fp = FileFingerprint::from_path(&canon_target).expect("new fingerprint");
+    assert_ne!(old_fp, new_fp);
+    assert!(
+        engine
+            .ast_cache()
+            .get_cached_bundle(&canon_target, new_fp, req)
+            .is_none(),
+        "cold/fallback scan must not poison new_fp in FileAstCache with old_fn"
+    );
+    let old_cached = engine
+        .ast_cache()
+        .get_cached_bundle(&canon_target, old_fp, req)
+        .expect("old_fp entry should be cached");
+    assert!(
+        old_cached
+            .symbols
+            .as_deref()
+            .is_some_and(|s| s.iter().any(|sym| sym.name == "old_fn")),
+        "old_fp should retain old_fn"
+    );
+
+    // Subsequent search must observe the updated file and updated enclosing symbol.
+    let follow_up = run_batch_search(
+        json!({
+            "queries": [{
+                "type": "text",
+                "pattern": "target_needle",
+                "include_ignored": true,
+                "enclosing": true
+            }]
+        }),
+        &ws.root,
+        SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        Arc::new(MockAstAnalyzer::new()),
+    )
+    .await;
+    assert!(!follow_up.is_error, "{}", follow_up.text);
+    assert!(
+        follow_up.text.contains("updated_fn_after_read") && !follow_up.text.contains("old_fn"),
+        "follow-up search must see updated_fn_after_read:\n{}",
+        follow_up.text
+    );
+}

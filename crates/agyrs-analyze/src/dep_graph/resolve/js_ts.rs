@@ -5,6 +5,7 @@ use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
 use agyrs_core::paths::{
     canonicalize_best_effort, join_posix, normalize_rel_posix, parent_posix, rel_posix_under,
 };
+use agyrs_core::workspace::FileFingerprint;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,15 @@ struct TsPathRule {
 pub(super) struct TsConfigPaths {
     explicit_base_urls: Vec<(String, String)>,
     rules: Vec<TsPathRule>,
+    watched_configs: Vec<(PathBuf, Option<FileFingerprint>)>,
+}
+
+impl TsConfigPaths {
+    pub(super) fn is_stale(&self) -> bool {
+        self.watched_configs
+            .iter()
+            .any(|(path, fp)| FileFingerprint::from_path(path) != *fp)
+    }
 }
 
 fn push_unique_base_url(vec: &mut Vec<(String, String)>, config_dir: String, base_url: String) {
@@ -308,6 +318,7 @@ struct TsConfigLoadState<'a> {
     visited_concrete: HashSet<PathBuf>,
     active_stack: HashSet<PathBuf>,
     parsed_cache: HashMap<PathBuf, Option<Arc<Value>>>,
+    watched_configs: Vec<(PathBuf, Option<FileFingerprint>)>,
     remaining_visits: usize,
 }
 
@@ -421,6 +432,8 @@ fn load_tsconfig_body(
     let val = if let Some(cached) = state.parsed_cache.get(canon_cfg) {
         cached.clone()?
     } else {
+        let fp = FileFingerprint::from_path(canon_cfg);
+        state.watched_configs.push((canon_cfg.to_path_buf(), fp));
         let parsed = read_bounded_text(canon_cfg, MAX_CONFIG_BYTES)
             .and_then(|raw| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
             .map(Arc::new);
@@ -533,6 +546,7 @@ pub(super) fn load_tsconfig_paths(
         visited_concrete: HashSet::new(),
         active_stack: HashSet::new(),
         parsed_cache: HashMap::new(),
+        watched_configs: Vec::new(),
         remaining_visits: MAX_TSCONFIG_VISITS,
     };
 
@@ -589,12 +603,16 @@ pub(super) fn load_tsconfig_paths(
         .explicit_base_urls
         .sort_by_key(|(cfg_dir, _)| std::cmp::Reverse(cfg_dir.len()));
 
-    if merged.explicit_base_urls.is_empty() && merged.rules.is_empty() {
+    if merged.explicit_base_urls.is_empty()
+        && merged.rules.is_empty()
+        && state.watched_configs.is_empty()
+    {
         return None;
     }
 
     Some(TsConfigPaths {
         explicit_base_urls: merged.explicit_base_urls,
         rules: merged.rules,
+        watched_configs: state.watched_configs,
     })
 }

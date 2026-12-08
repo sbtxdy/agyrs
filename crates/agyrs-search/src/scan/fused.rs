@@ -8,7 +8,7 @@ use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
     QueryAccumulator, RawReadResult, SCAN_BATCH_SIZE, ScanContext, TextSearchParams,
     finalize_text_or_regex_section, read_file_bytes_bounded, run_text_or_regex_search,
-    scan_decoded_content, with_pooled_searcher,
+    scan_decoded_content, scan_decoded_content_with_seed, with_pooled_searcher,
 };
 use super::glob_filter::{
     ParsedGlobFilter, build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
@@ -490,12 +490,12 @@ pub(crate) fn run_fused_text_group(
                     return out;
                 }
 
-                let raw_bytes = match read_file_bytes_bounded(
+                let (raw_bytes, fp) = match read_file_bytes_bounded(
                     &target.abs,
                     &target.rel,
                     DIR_SEARCH_MAX_FILE_BYTES,
                 ) {
-                    RawReadResult::Bytes(b) => b,
+                    RawReadResult::Bytes(b, fp) => (b, fp),
                     RawReadResult::NoMatch => return out,
                     RawReadResult::Oversized(rel) => {
                         push_for_masks(&mut out, want_active, want_probe, || {
@@ -551,13 +551,34 @@ pub(crate) fn run_fused_text_group(
                     } else {
                         0
                     };
+                let mut src_arc: Option<Arc<str>> = None;
                 for_each_bit(want_active & !counted, |q| {
                     let ctx = &scan_ctxs[q];
-                    let outcome = with_pooled_searcher(
-                        ctx.query.context_lines,
-                        ctx.query.output_mode,
-                        |searcher| scan_decoded_content(target, &content, ctx, searcher),
-                    );
+                    let outcome = if !ctx.probe_files_only
+                        && (ctx.ast_filter.is_some() || ctx.query.enclosing)
+                        && ctx.ast_analyzer.is_supported_path(&target.abs)
+                    {
+                        let arc = src_arc.get_or_insert_with(|| Arc::from(content.as_ref()));
+                        with_pooled_searcher(
+                            ctx.query.context_lines,
+                            ctx.query.output_mode,
+                            |searcher| {
+                                scan_decoded_content_with_seed(
+                                    target,
+                                    &content,
+                                    Some((fp, arc)),
+                                    ctx,
+                                    searcher,
+                                )
+                            },
+                        )
+                    } else {
+                        with_pooled_searcher(
+                            ctx.query.context_lines,
+                            ctx.query.output_mode,
+                            |searcher| scan_decoded_content(target, &content, ctx, searcher),
+                        )
+                    };
                     if !matches!(outcome, FileScanOutcome::NoMatch) {
                         out.push((q, false, outcome));
                     }

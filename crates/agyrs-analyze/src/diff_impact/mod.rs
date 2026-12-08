@@ -27,7 +27,7 @@ use callers::{CallerSource, collect_caller_targets, scan_callers};
 use diff_parse::{FileDiffStatus, LineRange, ParsedFileDiff, parse_unified_diff};
 use format::{DiffImpactRenderInput, format_diff_impact_output, format_no_diff_output};
 use git::{
-    BaseRefSpec, ContentSource, GIT_DIFF_TIMEOUT_MS, MAX_DIFF_OUTPUT_BYTES,
+    BaseRefSpec, ContentSource, GIT_DIFF_TIMEOUT_MS, MAX_DIFF_OUTPUT_BYTES, UntrackedScanResult,
     build_diff_pathspec_args, format_git_failure, git_has_head, git_merge_base, git_ok,
     list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git, validate_git_base_ref,
 };
@@ -542,13 +542,15 @@ pub(crate) async fn run_diff_analysis(
         if check_untracked {
             list_untracked_files(&repo_root, &repo_paths, deadline).await
         } else {
-            Vec::new()
+            UntrackedScanResult::default()
         }
     };
-    let (diff_out, untracked_files) = tokio::join!(diff_fut, untracked_fut);
+    let (diff_out, untracked) = tokio::join!(diff_fut, untracked_fut);
     if !git_ok(&diff_out) {
         return ToolOutput::err(format_git_failure("git diff", &diff_out));
     }
+    let untracked_incomplete_reason = untracked.incomplete_reason;
+    let untracked_files = untracked.files;
 
     let diff_truncated = diff_out.stdout.len() > MAX_DIFF_OUTPUT_BYTES;
     let diff_text = slice_utf8_bytes(&diff_out.stdout, MAX_DIFF_OUTPUT_BYTES);
@@ -568,10 +570,15 @@ pub(crate) async fn run_diff_analysis(
                 let hint =
                     unborn_staged_hint_if_needed(&repo_root, &scope_label, &repo_paths, deadline)
                         .await;
-                let msg =
+                let mut msg =
                     format!("No git diff changes detected; no affected tests to suggest.{hint}");
+                if let Some(ref reason) = untracked_incomplete_reason {
+                    msg.push_str(&format!("\n[warning: {reason}]"));
+                }
                 let budgeted = enforce_char_and_byte_budget(&msg, budget.chars, budget.bytes);
-                if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
+                if untracked_incomplete_reason.is_none()
+                    && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
+                {
                     engine.put_diff_cache(key, budgeted.clone());
                 }
                 return ToolOutput::ok(budgeted);
@@ -585,7 +592,7 @@ pub(crate) async fn run_diff_analysis(
             } else {
                 crate::workspace_io::DualBudget::new(budget.chars / 3, budget.bytes / 3)
             };
-            let Some(text) = spawn_rayon(move || {
+            let Some(mut text) = spawn_rayon(move || {
                 crate::affected_tests::suggest(
                     &root,
                     paths,
@@ -600,7 +607,13 @@ pub(crate) async fn run_diff_analysis(
                 return ToolOutput::err("Test discovery worker failed.");
             };
             if checks_only {
-                if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
+                if let Some(ref reason) = untracked_incomplete_reason {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("[warning: {reason}]"));
+                    text = enforce_char_and_byte_budget(&text, budget.chars, budget.bytes);
+                } else if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
                     engine.put_diff_cache(key, text.clone());
                 }
                 return ToolOutput::ok(text);
@@ -824,12 +837,16 @@ pub(crate) async fn run_diff_analysis(
     }
 
     if pairs.is_empty() {
-        let mut msg = format_no_diff_output(&remaining_untracked);
+        let mut msg =
+            format_no_diff_output(&remaining_untracked, untracked_incomplete_reason.as_deref());
         let hint =
             unborn_staged_hint_if_needed(&repo_root, &scope_label, &repo_paths, deadline).await;
         msg.push_str(hint);
         let budgeted = append_checks(enforce_char_and_byte_budget(&msg, max_chars, max_bytes));
-        if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
+        if !diff_truncated
+            && untracked_incomplete_reason.is_none()
+            && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
+        {
             engine.put_diff_cache(key, budgeted.clone());
         }
         return ToolOutput::ok(budgeted);
@@ -884,6 +901,7 @@ pub(crate) async fn run_diff_analysis(
                 (Vec::new(), false, Vec::new(), Vec::new())
             };
 
+        let untracked_incomplete = untracked_incomplete_reason.is_some();
         let rendered = format_diff_impact_output(&DiffImpactRenderInput {
             scope_label: &scope_label,
             summaries: &summaries,
@@ -894,10 +912,14 @@ pub(crate) async fn run_diff_analysis(
             noise_skipped_symbols: &noise_skipped_symbols,
             diff_truncated,
             untracked_files: &remaining_untracked,
+            untracked_incomplete_reason: untracked_incomplete_reason.as_deref(),
             max_chars,
             max_bytes,
         });
-        (rendered, caller_scan_truncated || diff_truncated)
+        (
+            rendered,
+            caller_scan_truncated || diff_truncated || untracked_incomplete,
+        )
     })
     .await;
 

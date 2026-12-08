@@ -669,3 +669,131 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
         ctrl_cwd.text
     );
 }
+
+#[tokio::test]
+async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_non_tsconfig_changes()
+ {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let dir = TempDirGuard::new("dep-graph-extends-base-json");
+    dir.write(
+        "tsconfig.json",
+        r#"{
+  "extends": "./tsconfig/base.json"
+}
+"#,
+    );
+    dir.write(
+        "tsconfig/base.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": "..",
+    "paths": {
+      "@app/*": ["src/v1/*"]
+    }
+  }
+}
+"#,
+    );
+    dir.write("src/v1/target.ts", "export const ver = 1;\n");
+    dir.write("src/v2_updated/target.ts", "export const ver = 2;\n");
+    dir.write(
+        "src/entry.ts",
+        "import { ver } from '@app/target';\nexport const out = ver;\n",
+    );
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    let first = run_dep_graph(
+        json!({
+            "paths": ["src/entry.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!first.is_error, "unexpected error: {}", first.text);
+    assert!(
+        first.text.contains("src/v1/target.ts") && !first.text.contains("src/v2_updated/target.ts"),
+        "initial query must resolve @app/target via tsconfig/base.json to v1:\n{}",
+        first.text
+    );
+
+    let repo = engine.get_or_create_repo(dir.path());
+    let (cat_gen, man_gen) = {
+        let st = repo.read_state();
+        (st.catalog_generation, st.manifest_generation)
+    };
+    let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    assert!(
+        cache_ext
+            .cached_resolver_if_fresh(cat_gen, man_gen)
+            .is_some(),
+        "resolver should be fresh before editing extended tsconfig/base.json"
+    );
+
+    // Edit the extended non-`tsconfig*` file without touching `tsconfig.json` or any `.ts` file.
+    dir.write(
+        "tsconfig/base.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": "..",
+    "paths": {
+      "@app/*": ["src/v2_updated/*"]
+    }
+  }
+}
+"#,
+    );
+    assert!(
+        cache_ext
+            .cached_resolver_if_fresh(cat_gen, man_gen)
+            .is_none(),
+        "cached_resolver_if_fresh must detect stale non-tsconfig extended config"
+    );
+
+    let second = run_dep_graph(
+        json!({
+            "paths": ["src/entry.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!second.is_error, "unexpected error: {}", second.text);
+    assert!(
+        second.text.contains("src/v2_updated/target.ts")
+            && !second.text.contains("src/v1/target.ts"),
+        "second query must invalidate rendered_cache/resolver and resolve to v2_updated:\n{}",
+        second.text
+    );
+
+    // Verify `direction: "both"` / reverse edges were also rebuilt with the updated resolver.
+    let reverse_check = run_dep_graph(
+        json!({
+            "paths": ["src/v2_updated/target.ts"],
+            "direction": "rdeps"
+        }),
+        dir.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(
+        !reverse_check.is_error && reverse_check.text.contains("src/entry.ts"),
+        "expected reverse edge from src/entry.ts to v2_updated/target.ts:\n{}",
+        reverse_check.text
+    );
+}

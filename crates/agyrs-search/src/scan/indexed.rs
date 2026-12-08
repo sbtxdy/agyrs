@@ -245,6 +245,33 @@ pub(crate) fn is_indexed_subdir_tracked(state: &RepoState, sub_prefix: &str) -> 
             .is_ok()
 }
 
+/// On Windows, aligns a non-empty `sub_prefix` to the exact directory casing stored in
+/// `state.dirs` (sorted by `cmp_dfs_posix`), returning `None` if no directory matches.
+pub(crate) fn align_indexed_sub_prefix(state: &RepoState, sub_prefix: &str) -> Option<String> {
+    if sub_prefix.is_empty() {
+        return Some(String::new());
+    }
+    if is_indexed_subdir_tracked(state, sub_prefix) {
+        return Some(sub_prefix.to_string());
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    if let Some(found) = state
+        .dirs
+        .iter()
+        .find(|d| d.rel_posix.eq_ignore_ascii_case(sub_prefix))
+    {
+        return Some(found.rel_posix.clone());
+    }
+    let lower = sub_prefix.to_lowercase();
+    state
+        .dirs
+        .iter()
+        .find(|d| d.rel_posix.to_lowercase() == lower)
+        .map(|d| d.rel_posix.clone())
+}
+
 /// Strips `sub_prefix` from a repo-relative POSIX path, returning `None` if outside `search_root`.
 #[inline]
 pub(crate) fn strip_sub_prefix<'a>(rel_posix: &'a str, sub_prefix: &str) -> Option<&'a str> {
@@ -324,6 +351,12 @@ pub(crate) fn try_run_indexed_glob(
         false,
     )?;
     let state = repo.read_state();
+    let sub_prefix =
+        if cfg!(windows) && !sub_prefix.is_empty() && state.initialized && !state.has_symlinks {
+            align_indexed_sub_prefix(&state, &sub_prefix).unwrap_or(sub_prefix)
+        } else {
+            sub_prefix
+        };
     if !state.initialized
         || state.has_symlinks
         || state.catalog_truncated
@@ -517,6 +550,12 @@ pub(crate) fn try_run_indexed_text_or_regex(
         true,
     )?;
     let state = repo.read_state();
+    let sub_prefix =
+        if cfg!(windows) && !sub_prefix.is_empty() && state.initialized && !state.has_symlinks {
+            align_indexed_sub_prefix(&state, &sub_prefix).unwrap_or(sub_prefix)
+        } else {
+            sub_prefix
+        };
     if !state.initialized
         || state.has_symlinks
         || state.catalog_truncated

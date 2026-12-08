@@ -11,8 +11,14 @@ use std::fmt::Write as _;
 
 const COMPACT_CALLERS_PER_SYMBOL: usize = 3;
 
-pub(super) fn format_no_diff_output(untracked_files: &[String]) -> String {
+pub(crate) fn format_no_diff_output(
+    untracked_files: &[String],
+    untracked_incomplete_reason: Option<&str>,
+) -> String {
     let mut msg = "No git diff changes detected.".to_string();
+    if let Some(reason) = untracked_incomplete_reason {
+        let _ = write!(msg, "\n[warning: {reason}]");
+    }
     if !untracked_files.is_empty() {
         let _ = write!(
             msg,
@@ -461,6 +467,7 @@ pub(crate) struct DiffImpactRenderInput<'a> {
     pub noise_skipped_symbols: &'a [String],
     pub diff_truncated: bool,
     pub untracked_files: &'a [String],
+    pub untracked_incomplete_reason: Option<&'a str>,
     pub max_chars: usize,
     pub max_bytes: usize,
 }
@@ -490,6 +497,9 @@ pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> St
         header.push_str(
             "\n[warning: git diff output truncated at 4 MiB; some changed files may be omitted]",
         );
+    }
+    if let Some(reason) = input.untracked_incomplete_reason {
+        let _ = write!(header, "\n[warning: {reason}]");
     }
     if !input.untracked_files.is_empty() {
         let _ = write!(

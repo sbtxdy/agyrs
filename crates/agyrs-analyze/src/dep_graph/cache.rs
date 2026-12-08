@@ -195,18 +195,27 @@ impl CachedRepoDepGraph {
         }
     }
 
-    /// Returns the cached `ImportResolver` when catalog & manifest generations still match,
-    /// allowing `diff_impact` caller resolution to avoid rebuilding manifests from disk.
+    /// Returns the cached `ImportResolver` when catalog & manifest generations still match
+    /// and none of the watched non-default config targets (e.g. `tsconfig.json` `extends`/
+    /// `references`) changed on disk.
     pub(crate) fn cached_resolver_if_fresh(
         &self,
         catalog_gen: u64,
         manifest_gen: u64,
     ) -> Option<Arc<ImportResolver>> {
-        let guard = self.inner.lock();
-        if guard.catalog_generation == catalog_gen && guard.manifest_generation == manifest_gen {
-            guard.resolver.as_ref().map(Arc::clone)
-        } else {
+        let resolver = {
+            let guard = self.inner.lock();
+            if guard.catalog_generation == catalog_gen && guard.manifest_generation == manifest_gen
+            {
+                guard.resolver.as_ref().map(Arc::clone)
+            } else {
+                None
+            }
+        }?;
+        if resolver.extra_config_files_stale() {
             None
+        } else {
+            Some(resolver)
         }
     }
 }
@@ -397,6 +406,21 @@ pub(super) fn execute_cached(
 
     let focus_set: HashSet<String> = focus_files.iter().cloned().collect();
     let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    let initial_resolver = {
+        let cache = cache_ext.inner.lock();
+        if cache.catalog_generation > snap_catalog_gen
+            || cache.manifest_generation > snap_manifest_gen
+            || cache.synced_content_generation > snap_content_gen
+            || cache.rendered_generation > snap_content_gen
+        {
+            return None;
+        }
+        cache.resolver.as_ref().map(Arc::clone)
+    };
+    let initial_extra_stale = initial_resolver
+        .as_ref()
+        .is_some_and(|r| r.extra_config_files_stale());
+
     let mut cache = cache_ext.inner.lock();
 
     if cache.catalog_generation > snap_catalog_gen
@@ -406,6 +430,32 @@ pub(super) fn execute_cached(
     {
         return None;
     }
+
+    let extra_configs_stale = match (&initial_resolver, &cache.resolver) {
+        (Some(prev), Some(curr)) if Arc::ptr_eq(prev, curr) => initial_extra_stale,
+        (_, Some(curr)) => {
+            let curr_arc = Arc::clone(curr);
+            drop(cache);
+            let stale = curr_arc.extra_config_files_stale();
+            cache = cache_ext.inner.lock();
+            if cache.catalog_generation > snap_catalog_gen
+                || cache.manifest_generation > snap_manifest_gen
+                || cache.synced_content_generation > snap_content_gen
+                || cache.rendered_generation > snap_content_gen
+            {
+                return None;
+            }
+            if !cache
+                .resolver
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &curr_arc))
+            {
+                return None;
+            }
+            stale
+        }
+        (_, None) => false,
+    };
 
     // Fast path: if nothing in the repository changed since the last identical query, return
     // the verified rendered output directly (skipping Tarjan SCC and string formatting).
@@ -420,7 +470,8 @@ pub(super) fn execute_cached(
         focus_truncated,
         focus_files,
     );
-    if reverse.is_none()
+    if !extra_configs_stale
+        && reverse.is_none()
         && cache.rendered_generation == snap_content_gen
         && cache.catalog_generation == snap_catalog_gen
         && cache.manifest_generation == snap_manifest_gen
@@ -436,7 +487,8 @@ pub(super) fn execute_cached(
     // All disk manifest loads and parallel edge re-resolution happen outside BOTH locks; generations
     // and edges are committed atomically together so concurrent readers never observe half-updated
     // edges paired with advanced generations.
-    let need_resolver_rebuild = cache.resolver.is_none()
+    let need_resolver_rebuild = extra_configs_stale
+        || cache.resolver.is_none()
         || cache.catalog_generation != snap_catalog_gen
         || cache.manifest_generation != snap_manifest_gen;
 
@@ -446,8 +498,9 @@ pub(super) fn execute_cached(
         {
             return None;
         }
-        let manifest_changed =
-            cache.resolver.is_none() || cache.manifest_generation != snap_manifest_gen;
+        let manifest_changed = extra_configs_stale
+            || cache.resolver.is_none()
+            || cache.manifest_generation != snap_manifest_gen;
         let prev_resolver = cache.resolver.clone();
         drop(cache);
 
@@ -464,7 +517,7 @@ pub(super) fn execute_cached(
             state.files.iter().map(|f| f.rel_posix.clone()).collect()
         };
 
-        let new_resolver = if !manifest_changed && let Some(prev) = prev_resolver {
+        let new_resolver = if !manifest_changed && let Some(prev) = prev_resolver.as_ref() {
             Arc::new(prev.with_updated_known_files(known_files))
         } else {
             Arc::new(ImportResolver::build(&opts.root, known_files))
@@ -473,9 +526,17 @@ pub(super) fn execute_cached(
         // Snapshot existing cached imports under lock WITHOUT advancing generations yet.
         let reresolve_items: Option<Vec<(String, Arc<Vec<ImportedModule>>)>> = {
             let guard = cache_ext.inner.lock();
+            let same_stale_resolver = extra_configs_stale
+                && prev_resolver.as_ref().is_some_and(|prev| {
+                    guard
+                        .resolver
+                        .as_ref()
+                        .is_some_and(|curr| Arc::ptr_eq(curr, prev))
+                });
             if guard.catalog_generation == snap_catalog_gen
                 && guard.manifest_generation == snap_manifest_gen
                 && guard.resolver.is_some()
+                && !same_stale_resolver
             {
                 None
             } else if guard.catalog_generation > snap_catalog_gen
@@ -519,9 +580,17 @@ pub(super) fn execute_cached(
             };
 
             let mut guard = cache_ext.inner.lock();
+            let same_stale_resolver = extra_configs_stale
+                && prev_resolver.as_ref().is_some_and(|prev| {
+                    guard
+                        .resolver
+                        .as_ref()
+                        .is_some_and(|curr| Arc::ptr_eq(curr, prev))
+                });
             if guard.catalog_generation == snap_catalog_gen
                 && guard.manifest_generation == snap_manifest_gen
                 && guard.resolver.is_some()
+                && !same_stale_resolver
             {
                 guard
             } else if guard.catalog_generation > snap_catalog_gen

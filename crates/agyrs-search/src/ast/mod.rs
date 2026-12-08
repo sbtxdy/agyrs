@@ -93,11 +93,24 @@ impl AstFileEntry {
                 if !analyzer.is_supported_path(abs_path) {
                     return None;
                 }
-                let raw_bytes = std::fs::read(abs_path).ok()?;
-                decode_bytes_for_search(&raw_bytes, &abs_path.display().to_string(), encoding)
-                    .ok()
-                    .flatten()
-                    .map(|cow| Arc::from(cow.as_ref()))
+                let mut file = std::fs::File::open(abs_path).ok()?;
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let fp = FileFingerprint::from_metadata(&meta);
+                let cap = usize::try_from(meta.len())
+                    .unwrap_or(0)
+                    .min(16 * 1024 * 1024);
+                let mut raw_bytes = Vec::with_capacity(cap.saturating_add(1));
+                std::io::Read::read_to_end(&mut file, &mut raw_bytes).ok()?;
+                let decoded =
+                    decode_bytes_for_search(&raw_bytes, &abs_path.display().to_string(), encoding)
+                        .ok()
+                        .flatten()
+                        .map(|cow| Arc::from(cow.as_ref()))?;
+                let _ = self.fingerprint.set(Some(fp));
+                Some(decoded)
             })
             .as_deref()
     }
@@ -122,31 +135,42 @@ impl AstFileEntry {
             return;
         }
         // Fast path: hit persistent `FileAstCache` BEFORE loading or CRLF-normalizing source text.
+        // Only probe `FileFingerprint::from_path` without seeding `self.fingerprint` unless the
+        // cache fully satisfies the request, so fallback disk reads bind `(fp, bytes)` from one handle.
         if self.use_persistent_ast_cache(encoding)
             && let Some(engine) = self.workspace_engine
-            && let Some(fp) = self.resolve_fingerprint(abs_path)
-            && let Some(cached) = engine.ast_cache().get_cached_bundle(
-                abs_path,
-                fp,
-                AstBundleRequest {
-                    symbols: need_symbols,
-                    noise_spans: need_noise,
-                    imports: false,
-                },
-            )
         {
-            if need_noise && let Some(spans) = cached.noise_spans {
-                let _ = self.noise.set(spans);
-                need_noise = false;
-            }
-            if need_symbols && let Some(syms) = cached.symbols.as_deref() {
-                let _ = self
-                    .symbols
-                    .set(Some(Arc::new(flatten_outline_symbols(syms))));
-                need_symbols = false;
-            }
-            if !need_noise && !need_symbols {
-                return;
+            let probe_fp = self
+                .fingerprint
+                .get()
+                .copied()
+                .flatten()
+                .or_else(|| FileFingerprint::from_path(abs_path));
+            if let Some(fp) = probe_fp
+                && let Some(cached) = engine.ast_cache().get_cached_bundle(
+                    abs_path,
+                    fp,
+                    AstBundleRequest {
+                        symbols: need_symbols,
+                        noise_spans: need_noise,
+                        imports: false,
+                    },
+                )
+            {
+                if need_noise && let Some(spans) = cached.noise_spans {
+                    let _ = self.noise.set(spans);
+                    need_noise = false;
+                }
+                if need_symbols && let Some(syms) = cached.symbols.as_deref() {
+                    let _ = self
+                        .symbols
+                        .set(Some(Arc::new(flatten_outline_symbols(syms))));
+                    need_symbols = false;
+                }
+                if !need_noise && !need_symbols {
+                    let _ = self.fingerprint.set(Some(fp));
+                    return;
+                }
             }
         }
 

@@ -7,7 +7,7 @@ use crate::{
     BatchSearchRequest, SearchQuery, SearchQueryType, SearchRuntimeConfig, run_batch_search,
     run_batch_search_request,
 };
-use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::workspace::{IndexedDecodeKind, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, NoopAstAnalyzer};
 use serde_json::json;
 use std::path::Path;
@@ -1683,5 +1683,104 @@ async fn filtered_cold_batch_loads_only_its_subtrees_and_types_then_extends_cove
     assert_eq!(
         state.files[state.path_to_idx["src/c.md"]].decode_kind,
         IndexedDecodeKind::Unloaded
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_hot_index_aligns_mismatched_sub_prefix_casing_and_keeps_search_scopes_consistent()
+{
+    let ws = TempWorkspace::new("win-case-subprefix");
+    ws.write_file(
+        "crates/core/lib.rs",
+        "pub fn win_case_sentinel() -> usize {\n    42\n}\n",
+    );
+    ws.write_file("other/unrelated.rs", "pub fn untouched() {}\n");
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let repo = engine.get_or_create_repo(&ws.root);
+    // Warm catalog-only state first so `existing_no_symlinks` is true and `state.dirs` holds
+    // the exact indexed casing `crates/core` before any content is loaded.
+    repo.sync_if_needed(false);
+    assert!(
+        !repo.read_state().content_loaded,
+        "catalog-only prewarm must leave content unloaded"
+    );
+
+    // 1) Text query passing mismatched casing `"Crates/Core"` must still hit hot index and
+    // record exact `"crates/core"` into `search_scopes`.
+    let out_text = run_batch_search(
+        json!({
+            "queries": [{
+                "type": "text",
+                "path": "Crates/Core",
+                "pattern": "win_case_sentinel",
+                "file_type": "rs"
+            }]
+        }),
+        &ws.root,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    assert!(!out_text.is_error, "{}", out_text.text);
+    assert!(
+        out_text.text.contains("win_case_sentinel") && out_text.text.contains("lib.rs"),
+        "expected match in Crates/Core:\n{}",
+        out_text.text
+    );
+
+    let gen_after_first = {
+        let state = repo.read_state();
+        assert!(
+            state.covers_search_content("crates/core", Some("rs")),
+            "search_scopes must record exact indexed casing `crates/core`"
+        );
+        assert!(
+            !state.covers_search_content("Crates/Core", Some("rs")),
+            "search_scopes must NOT store unaligned `Crates/Core`"
+        );
+        assert!(
+            state.files[state.path_to_idx["crates/core/lib.rs"]]
+                .text
+                .is_some(),
+            "crates/core/lib.rs must be loaded into hot index"
+        );
+        assert_eq!(
+            state.files[state.path_to_idx["other/unrelated.rs"]].decode_kind,
+            IndexedDecodeKind::Unloaded,
+            "unrelated subdir must remain unloaded under scoped warm load"
+        );
+        state.content_generation
+    };
+
+    // 2) Glob and repeat text queries with different casing `"Crates/CORE"` must hit the same
+    // warmed hot index without reloading content.
+    let out_glob_and_repeat = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "path": "Crates/CORE", "pattern": "*.rs" },
+                { "type": "text", "path": "CRATES/core", "pattern": "win_case_sentinel", "file_type": "rs" }
+            ]
+        }),
+        &ws.root,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    assert!(
+        !out_glob_and_repeat.is_error,
+        "{}",
+        out_glob_and_repeat.text
+    );
+    let sections = split_sections(&out_glob_and_repeat.text, 2);
+    assert!(sections[0].contains("lib.rs"), "{}", sections[0]);
+    assert!(sections[1].contains("win_case_sentinel"), "{}", sections[1]);
+    assert_eq!(
+        repo.read_state().content_generation,
+        gen_after_first,
+        "repeat mismatched-case queries must reuse hot index without content reload"
     );
 }

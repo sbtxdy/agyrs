@@ -916,3 +916,328 @@ fn js_ts_parenthesized_default_exports_preserve_function_and_class_symbols() {
         );
     }
 }
+
+#[test]
+fn edit_scope_accepts_ts_js_decorated_declarations_and_rejects_shared_lines() {
+    use crate::ts::edit_scope::owns_complete_lines;
+
+    let ts_src = "\
+@Controller('users')
+export class UsersController {
+  @Get(':id')
+  // comment between decorators
+  @UseGuards(Auth)
+  findOne(id: string) {
+    return id;
+  }
+
+  @Bind()
+  onClick = () => 1;
+}
+
+@Sealed
+class InternalBox {
+  @Memo
+  compute() {
+    return 2;
+  }
+}
+";
+    let ts_syms = extract("ctrl.ts", ts_src);
+    let analyzer = TreeSitterAstAnalyzer;
+    for (sym_name, start, end) in [
+        ("UsersController", 1, 12),
+        ("UsersController::findOne", 3, 8),
+        ("UsersController::onClick", 10, 11),
+        ("InternalBox", 14, 20),
+        ("InternalBox::compute", 16, 19),
+    ] {
+        assert!(
+            owns_complete_lines(Path::new("ctrl.ts"), ts_src, &ts_syms, start, end),
+            "expected TS owns_complete_lines for {sym_name} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym_name, &ts_syms, Path::new("ctrl.ts"), ts_src)
+            .unwrap_or_else(|e| panic!("resolve_symbol_range failed for {sym_name}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+
+    for ext in ["tsx", "js", "jsx"] {
+        let filename = format!("widget.{ext}");
+        let src = "\
+@Track()
+class Widget {
+  @Memo()
+  render() {
+    return 1;
+  }
+}
+";
+        let syms = extract(&filename, src);
+        assert!(
+            owns_complete_lines(Path::new(&filename), src, &syms, 1, 7),
+            "{ext}: decorated class should own lines 1..=7"
+        );
+        assert!(
+            owns_complete_lines(Path::new(&filename), src, &syms, 3, 6),
+            "{ext}: decorated method should own lines 3..=6"
+        );
+    }
+
+    // Shared-line & syntax-error anti-regression cases.
+    let shared_start = "\
+class BadStart {
+  const_prefix = 0; @Dec()
+  run() {
+    return 1;
+  }
+}
+";
+    let syms_start = extract("bad_start.ts", shared_start);
+    assert!(
+        !owns_complete_lines(Path::new("bad_start.ts"), shared_start, &syms_start, 2, 5),
+        "must reject decorator sharing line with preceding code"
+    );
+
+    let shared_end = "\
+class BadEnd {
+  @Dec()
+  run() {
+    return 1;
+  } other = 2;
+}
+";
+    let syms_end = extract("bad_end.ts", shared_end);
+    assert!(
+        !owns_complete_lines(Path::new("bad_end.ts"), shared_end, &syms_end, 2, 5),
+        "must reject decorated method sharing closing line with trailing code"
+    );
+
+    let two_on_one_line = "\
+class BadTwo {
+  @Dec() run() { return 1; } extra() { return 2; }
+}
+";
+    let syms_two = extract("bad_two.ts", two_on_one_line);
+    assert!(
+        !owns_complete_lines(Path::new("bad_two.ts"), two_on_one_line, &syms_two, 2, 2),
+        "must reject multiple declarations on one line"
+    );
+
+    let syntax_err = "\
+class BadSyntax {
+  @Dec(
+  run() { return 1; }
+}
+";
+    let syms_err = extract("bad_err.ts", syntax_err);
+    assert!(
+        !owns_complete_lines(Path::new("bad_err.ts"), syntax_err, &syms_err, 2, 3),
+        "must reject decorated declaration with syntax errors"
+    );
+}
+
+#[test]
+fn edit_scope_accepts_go_type_and_method_declarations_and_rejects_shared_lines() {
+    use crate::ts::edit_scope::owns_complete_lines;
+
+    let go_src = "\
+package svc
+
+type Config struct {
+	Host string
+	Port int
+}
+
+type Handler interface {
+	Handle(id string) error
+}
+
+type Alias = string
+
+func (c *Config) Load() string {
+	return c.Host
+}
+
+func (c Config) Snapshot() int {
+	return c.Port
+}
+";
+    let syms = extract("svc.go", go_src);
+    let analyzer = TreeSitterAstAnalyzer;
+    for (sym_name, start, end) in [
+        ("Config", 3, 6),
+        ("Handler", 8, 10),
+        ("Alias", 12, 12),
+        ("(c *Config) Load", 14, 16),
+        ("(c Config) Snapshot", 18, 20),
+    ] {
+        assert!(
+            owns_complete_lines(Path::new("svc.go"), go_src, &syms, start, end),
+            "expected Go owns_complete_lines for {sym_name} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym_name, &syms, Path::new("svc.go"), go_src)
+            .unwrap_or_else(|e| panic!("resolve_symbol_range failed for {sym_name}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+
+    // Shared-line & grouped-type anti-regression cases.
+    let shared_type = "package svc\ntype Bad struct{}; var stray = 1\n";
+    let syms_shared_type = extract("bad_type.go", shared_type);
+    assert!(
+        !owns_complete_lines(
+            Path::new("bad_type.go"),
+            shared_type,
+            &syms_shared_type,
+            2,
+            2
+        ),
+        "must reject Go type_declaration sharing a line with another statement"
+    );
+
+    let shared_method = "package svc\ntype S struct{}\nfunc (s *S) Bad() {} func extra() {}\n";
+    let syms_shared_method = extract("bad_method.go", shared_method);
+    assert!(
+        !owns_complete_lines(
+            Path::new("bad_method.go"),
+            shared_method,
+            &syms_shared_method,
+            3,
+            3,
+        ),
+        "must reject Go method_declaration sharing a line with another function"
+    );
+
+    let grouped_shared = "package svc\ntype ( A int; B string )\n";
+    let syms_grouped = extract("grouped.go", grouped_shared);
+    assert!(
+        !owns_complete_lines(Path::new("grouped.go"), grouped_shared, &syms_grouped, 2, 2),
+        "must reject Go grouped type block sharing a line across multiple specs"
+    );
+}
+
+#[test]
+fn edit_scope_accepts_rust_impl_items_and_rejects_shared_lines() {
+    use crate::ts::edit_scope::owns_complete_lines;
+
+    let rs_src = "\
+pub struct Widget<T>(T);
+
+impl<T> Widget<T> {
+    pub fn inner(&self) -> &T {
+        &self.0
+    }
+}
+
+#[allow(dead_code)]
+impl std::fmt::Debug for Widget<i32> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, \"Widget({})\", self.0)
+    }
+}
+";
+    let syms = extract("widget.rs", rs_src);
+    let analyzer = TreeSitterAstAnalyzer;
+    for (sym_name, start, end) in [
+        ("Widget<T>", 3, 7),
+        ("std::fmt::Debug for Widget<i32>", 9, 14),
+    ] {
+        assert!(
+            owns_complete_lines(Path::new("widget.rs"), rs_src, &syms, start, end),
+            "expected Rust impl owns_complete_lines for {sym_name} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym_name, &syms, Path::new("widget.rs"), rs_src)
+            .unwrap_or_else(|e| panic!("resolve_symbol_range failed for {sym_name}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+
+    let shared_impl = "struct S;\nimpl S {} fn other() {}\n";
+    let syms_shared = extract("bad_impl.rs", shared_impl);
+    assert!(
+        !owns_complete_lines(Path::new("bad_impl.rs"), shared_impl, &syms_shared, 2, 2),
+        "must reject Rust impl sharing a line with another item"
+    );
+
+    let shared_attr_impl = "struct S;\nfn before() {} #[allow(dead_code)]\nimpl S {}\n";
+    let syms_attr = extract("bad_attr_impl.rs", shared_attr_impl);
+    assert!(
+        !owns_complete_lines(
+            Path::new("bad_attr_impl.rs"),
+            shared_attr_impl,
+            &syms_attr,
+            2,
+            3,
+        ),
+        "must reject attributed Rust impl when attribute shares line with prior item"
+    );
+}
+
+#[test]
+fn edit_scope_accepts_cpp_template_declarations_and_rejects_shared_lines() {
+    use crate::ts::edit_scope::owns_complete_lines;
+
+    let cpp_src = "\
+template <typename T>
+class Box {
+public:
+  T val;
+  void reset();
+};
+
+template <typename T>
+T add(T a, T b) {
+  return a + b;
+}
+
+template <typename T>
+T* make_ptr() {
+  return nullptr;
+}
+
+template <typename T>
+using Ptr = T*;
+
+template <typename T>
+void Box<T>::reset() {}
+";
+    let syms = extract("box.hpp", cpp_src);
+    let analyzer = TreeSitterAstAnalyzer;
+    for (sym_name, start, end) in [
+        ("Box", 1, 6),
+        ("add", 8, 11),
+        ("make_ptr", 13, 16),
+        ("Ptr", 18, 19),
+        ("Box<T>::reset", 21, 22),
+    ] {
+        assert!(
+            owns_complete_lines(Path::new("box.hpp"), cpp_src, &syms, start, end),
+            "expected C++ template owns_complete_lines for {sym_name} ({start}..={end})"
+        );
+        let resolved = analyzer
+            .resolve_symbol_range(sym_name, &syms, Path::new("box.hpp"), cpp_src)
+            .unwrap_or_else(|e| panic!("resolve_symbol_range failed for {sym_name}: {e}"));
+        assert_eq!(resolved, (start, end));
+    }
+
+    let shared_cpp = "template <typename T> T bad(T x) { return x; } int stray = 0;\n";
+    let syms_shared = extract("bad_tpl.hpp", shared_cpp);
+    assert!(
+        !owns_complete_lines(Path::new("bad_tpl.hpp"), shared_cpp, &syms_shared, 1, 1),
+        "must reject C++ template_declaration sharing a line with another declaration"
+    );
+
+    let shared_start_cpp = "int lead = 0; template <typename T>\nvoid ok() {}\n";
+    let syms_start = extract("bad_start.hpp", shared_start_cpp);
+    assert!(
+        !owns_complete_lines(
+            Path::new("bad_start.hpp"),
+            shared_start_cpp,
+            &syms_start,
+            1,
+            2
+        ),
+        "must reject C++ template_declaration sharing its start line with prior code"
+    );
+}

@@ -258,6 +258,7 @@ fn format_diff_impact_emits_4mib_truncation_warning() {
         noise_skipped_symbols: &[],
         diff_truncated: true,
         untracked_files: &[],
+        untracked_incomplete_reason: None,
         max_chars: 4_000,
         max_bytes: 4_000,
     });
@@ -642,6 +643,7 @@ fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_bud
         noise_skipped_symbols: &[],
         diff_truncated: false,
         untracked_files: &[],
+        untracked_incomplete_reason: None,
         max_chars: 480,
         max_bytes: 480,
     });
@@ -693,6 +695,7 @@ fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_bud
         noise_skipped_symbols: &[],
         diff_truncated: false,
         untracked_files: &[],
+        untracked_incomplete_reason: None,
         max_chars: 520,
         max_bytes: 520,
     });

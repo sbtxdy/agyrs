@@ -52,7 +52,7 @@ fn is_valid_nonzero_oid_hex(hex: &str) -> bool {
         && hex.bytes().any(|b| b != b'0')
 }
 
-fn unquote_git_path(raw: &str) -> String {
+pub(crate) fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return trimmed.to_string();
@@ -107,7 +107,7 @@ fn strip_ab_prefix(raw: &str, prefix: &str) -> String {
         .to_string()
 }
 
-fn parse_diff_git_header(line: &str) -> Option<(String, String)> {
+pub(crate) fn parse_diff_git_header(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("diff --git ")?;
     // Handle quoted paths: diff --git "a/..." "b/..." or "a/..." b/...
     if rest.starts_with('"') {
@@ -226,13 +226,13 @@ pub(crate) fn parse_unified_diff(diff_text: &str) -> Vec<ParsedFileDiff> {
                 if old_count > 0 && old_start > 0 {
                     file.old_ranges.push(LineRange {
                         start: old_start,
-                        end: old_start + old_count - 1,
+                        end: old_start.saturating_add(old_count - 1),
                     });
                 }
                 if new_count > 0 && new_start > 0 {
                     file.new_ranges.push(LineRange {
                         start: new_start,
-                        end: new_start + new_count - 1,
+                        end: new_start.saturating_add(new_count - 1),
                     });
                 }
             }
