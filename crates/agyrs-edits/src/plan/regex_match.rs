@@ -391,8 +391,12 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
             .map(|sp| format_match_line_range(ctx.line_starts, sp.start, sp.end - sp.start, ""))
             .collect::<Vec<_>>()
             .join(", ");
-        let snippets =
-            format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
+        let snippets = format_ambiguous_match_snippets(
+            ctx.display_path,
+            ctx.normalized_content,
+            ctx.line_starts,
+            &match_lines,
+        );
         return SingleHunkOutcome::Error(format!(
             "{} hunk #{}: regex matched {} times (lines: {lines}). Provide start_line/end_line, narrow the pattern, or set replace_all: true.{snippets}",
             ctx.display_path,

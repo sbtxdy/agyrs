@@ -79,6 +79,50 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
 }
 
 #[test]
+fn item_options_override_fields_and_validate_the_combination_before_launch() {
+    let make_request = |item_options| {
+        serde_json::from_value::<BatchRequest>(serde_json::json!({
+            "options": {"strip_ansi": true, "max_output_bytes": 400},
+            "commands": [
+                {"command": "echo first"},
+                {"command": "echo second", "options": item_options}
+            ]
+        }))
+        .unwrap()
+    };
+    let request = make_request(serde_json::json!({
+        "max_output_bytes": 180, "strip_ansi": false, "filter_regex": "second"
+    }));
+    let items = prepare_batch_items(&request).unwrap();
+    assert_eq!(items[0].request.options.max_output_bytes, Some(400));
+    assert_eq!(items[1].request.options.max_output_bytes, Some(180));
+    assert_eq!(items[1].request.options.strip_ansi, Some(false));
+    assert!(items[1].filter.is_some());
+    let mut invalid = make_request(serde_json::json!({"filter_regex": "second"}));
+    invalid.options =
+        Some(serde_json::from_value(serde_json::json!({"verify_compact": true})).unwrap());
+    assert!(
+        prepare_batch_items(&invalid)
+            .unwrap_err()
+            .contains("commands[1]")
+    );
+}
+
+#[test]
+fn failure_summary_preserves_the_error_before_followup_advice() {
+    let row = summarize_failure(&json!({
+        "stderr": "\x1b[31mfatal: detected dubious ownership in repository\x1b[0m\r\n\nTo trust this directory, run:\n  git config ...",
+        "hint": "See the full log",
+        "stderr_tail": "See followup text",
+    }));
+    assert_eq!(
+        row["diagnostic"],
+        "fatal: detected dubious ownership in repository"
+    );
+    let unclassified = summarize_failure(&json!({"stderr": "task output\nlast detail\n"}));
+    assert_eq!(unclassified["diagnostic"], "last detail");
+}
+#[test]
 fn maximal_failure_summaries_fit_inside_compact_screen_budgets() {
     use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
 
@@ -154,7 +198,14 @@ fn strip_passing_body_omits_read_hint_when_untruncated_and_keeps_when_truncated(
         "log_id": "log-1",
         "read_hint": "log_read {\"log_id\":\"log-1\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}",
     });
-    let stripped_short = strip_passing_body(0, Some("pass-a"), &short_pass);
+    let stripped_short = strip_passing_body(
+        BatchItemIdentity {
+            index: 0,
+            id: None,
+            name: Some("pass-a"),
+        },
+        &short_pass,
+    );
     assert_eq!(stripped_short["log_id"], json!("log-1"));
     assert!(stripped_short.get("read_hint").is_none());
     assert!(stripped_short.get("stdout").is_none());
@@ -168,7 +219,14 @@ fn strip_passing_body_omits_read_hint_when_untruncated_and_keeps_when_truncated(
         "log_id": "log-2",
         "read_hint": "log_read {\"log_id\":\"log-2\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":1536}}",
     });
-    let stripped_trunc = strip_passing_body(1, Some("pass-b"), &trunc_pass);
+    let stripped_trunc = strip_passing_body(
+        BatchItemIdentity {
+            index: 1,
+            id: None,
+            name: Some("pass-b"),
+        },
+        &trunc_pass,
+    );
     assert_eq!(stripped_trunc["log_id"], json!("log-2"));
     assert_eq!(stripped_trunc["read_hint"], trunc_pass["read_hint"]);
 }

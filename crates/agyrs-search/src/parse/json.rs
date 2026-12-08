@@ -164,6 +164,8 @@ pub const QUERY_KEYS: &[&str] = &[
     "enclosing",
     "enclosing_role",
     "exclude_comments",
+    "exclude_tests",
+    "definition_body",
     "exclude_strings",
 ];
 
@@ -266,6 +268,8 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         word_boundary: parse_opt_bool(raw, "word_boundary", false)?,
         enclosing: parse_opt_bool(raw, "enclosing", false)?,
         enclosing_role,
+        definition_body: parse_opt_bool(raw, "definition_body", false)?,
+        exclude_tests: parse_opt_bool(raw, "exclude_tests", false)?,
         exclude_comments: parse_opt_bool(raw, "exclude_comments", false)?,
         exclude_strings: parse_opt_bool(raw, "exclude_strings", false)?,
         kind,

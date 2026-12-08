@@ -7,6 +7,53 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn exclude_tests_checks_the_same_path_for_external_directory_file_and_nested_cwd() {
+    let ws = TempWorkspace::new("test-path-bases");
+    let external = TempWorkspace::new("external-test-paths");
+    let test_file = external.write_file("tests/fixtures.rs", "fn sentinel() {}\n");
+    let tests_dir = test_file.parent().unwrap();
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    engine
+        .get_or_create_repo(&external.root)
+        .sync_if_needed(true);
+    for (cwd, path) in [
+        (ws.root.as_path(), tests_dir),
+        (ws.root.as_path(), test_file.as_path()),
+        (tests_dir, std::path::Path::new(".")),
+        (tests_dir, std::path::Path::new("fixtures.rs")),
+    ] {
+        for cfg in [
+            SearchRuntimeConfig::default(),
+            SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        ] {
+            let output = run_batch_search(
+                json!({"queries": [
+                    {"type":"text","path":path,"pattern":"sentinel","exclude_tests":true},
+                    {"type":"text","path":path,"pattern":"sentinel"},
+                    {"type":"glob","path":path,"pattern":"*.rs","exclude_tests":true},
+                    {"type":"glob","path":path,"pattern":"*.rs"}
+                ]}),
+                cwd,
+                cfg,
+                Arc::new(NoopAstAnalyzer),
+            )
+            .await;
+            assert!(!output.is_error, "{}", output.text);
+            let bodies: Vec<_> = output
+                .text
+                .split("## Query ")
+                .skip(1)
+                .map(|part| part.split_once('\n').unwrap().1)
+                .collect();
+            assert!(!bodies[0].contains("fn sentinel"), "{}", output.text);
+            assert!(bodies[1].contains("fn sentinel"), "{}", output.text);
+            assert!(!bodies[2].contains("fixtures.rs"), "{}", output.text);
+            assert!(bodies[3].contains("fixtures.rs"), "{}", output.text);
+        }
+    }
+}
+
+#[tokio::test]
 async fn enclosing_uses_outline_provider_and_caches_per_file() {
     let ws = TempWorkspace::new("enclosing");
     ws.write_file(
@@ -290,6 +337,7 @@ fn ast_filter_preserves_matches_when_supported_source_is_unreadable() {
         match_end: Some(12),
         extra_match_spans: Vec::new(),
         annotation: None,
+        definition: None,
     }];
 
     let analyzer = MockAstAnalyzer::new();
@@ -303,4 +351,56 @@ fn ast_filter_preserves_matches_when_supported_source_is_unreadable() {
         "unreadable AST source must not drop matches"
     );
     assert_eq!(f_refs, 0);
+}
+
+#[tokio::test]
+async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_routes() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let ws = TempWorkspace::new("definition-body");
+    let source = format!(
+        "fn short() {{\r\n    // 中文\r\n}}\r\nfn long() {{\r\n{}\r\n}}\r\n",
+        "// ignored as body\r\n".repeat(16)
+    );
+    ws.write_file("src/module.rs", &source);
+    ws.write_file("tests/integration.rs", "fn short() {\n}\n");
+    let rev = agyrs_core::rev::content_rev(&source.replace("\r\n", "\n"));
+    let cases = json!([
+        {"type":"text","pattern":"short","definition_body":true,"exclude_tests":true},
+        {"type":"regex","pattern":"long","path":"src/module.rs","definition_body":true},
+        {"type":"text","pattern":"short","exclude_tests":false},
+        {"type":"glob","pattern":"*.rs","exclude_tests":true}
+    ]);
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
+    let cold = run_batch_search(
+        json!({"queries":cases}),
+        &ws.root,
+        SearchRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(
+        json!({"queries":cases}),
+        &ws.root,
+        SearchRuntimeConfig::default()
+            .with_workspace_engine(Some(ENGINE.get_or_init(WorkspaceEngine::new_default))),
+        analyzer,
+    )
+    .await;
+    assert_eq!(cold.text, hot.text);
+    assert!(!hot.is_error, "{}", hot.text);
+    let sections: Vec<_> = hot.text.split("## Query ").skip(1).collect();
+    assert!(
+        sections[0].contains(&format!("[rev:{rev}]\nfn short() {{\n    // 中文\n}}")),
+        "{}",
+        sections[0]
+    );
+    assert!(!sections[0].contains("integration.rs"));
+    assert!(
+        sections[1].contains("read_slices {") && sections[1].contains("\"path\":\"src/module.rs\"")
+    );
+    assert!(!sections[1].contains("ignored as body"));
+    assert!(sections[2].contains("integration.rs") && !sections[2].contains("[rev:"));
+    assert!(!sections[3].contains("integration.rs") && sections[3].contains("module.rs"));
 }

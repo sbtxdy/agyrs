@@ -2,7 +2,10 @@
 //! persistent per-session systemd guard daemon (single console-less `wsl.exe`) or the standalone
 //! per-job guard service fallback.
 
-use crate::env::{WslContext, build_wsl_launcher_env, invalidate_wsl_probe_cache, windows_root};
+use crate::env::{
+    WslContext, build_wsl_launcher_env, invalidate_wsl_probe_cache, merge_wsl_extra_env,
+    windows_root,
+};
 use crate::exec::bash_process::reject_nul_byte;
 use crate::exec::wsl_process::{
     ControlInit, GUARD_SCRIPT, LAUNCH_GATE, WslScopeControl, WslSpawnOptions, WslSpawnedProcess,
@@ -92,6 +95,8 @@ pub fn spawn_wsl_process(
     let unit_name = format!("agyrs-shell-{}", Uuid::new_v4().simple());
     let scope_unit = format!("{unit_name}.scope");
     let launcher_env = build_wsl_launcher_env().vars;
+    let mut cmd_launcher_env = launcher_env.clone();
+    merge_wsl_extra_env(&mut cmd_launcher_env, &opts.extra_env);
     let host_cwd = windows_root();
     let command_bytes = command.as_bytes().to_vec();
     let user_stdin_bytes = stdin.map(|s| s.as_bytes().to_vec());
@@ -122,7 +127,7 @@ pub fn spawn_wsl_process(
             executable: executable.to_path_buf(),
             args: cmd_args,
             cwd: host_cwd,
-            env: launcher_env.clone(),
+            env: cmd_launcher_env,
             has_stdin: true,
             merge_stderr: opts.merge_stderr,
             use_job: true,
@@ -216,7 +221,7 @@ pub fn spawn_wsl_process(
         executable: executable.to_path_buf(),
         args: cmd_args,
         cwd: host_cwd,
-        env: launcher_env.clone(),
+        env: cmd_launcher_env,
         has_stdin: true,
         merge_stderr: opts.merge_stderr,
         use_job: true,

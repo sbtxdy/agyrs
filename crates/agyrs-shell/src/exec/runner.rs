@@ -1,8 +1,9 @@
 //! Unified subprocess launch primitive (`launch`) and foreground budget/handoff orchestrator
 //! (`run_with_foreground_budget`), independent of MCP protocol transport.
 
-use crate::env::WslContext;
+use crate::env::{WslContext, invalidate_direct_exec_path, merge_extra_env_case_insensitive};
 use crate::exec::bash_process::prepare_bash_spawn;
+use crate::exec::direct_spawn::try_prepare_direct_spawn;
 use crate::exec::failure_hint::describe_spawn_failure;
 use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
 use crate::exec::native_process::{prepare_pwsh_spawn, prepare_python_spawn};
@@ -36,6 +37,7 @@ pub struct LaunchRequest {
     pub cwd: PathBuf,
     pub wsl_context: Option<WslContext>,
     pub env: Vec<(String, String)>,
+    pub extra_env: Vec<(String, String)>,
     pub stdin: Option<String>,
     pub login: bool,
     pub options: ExecOptions,
@@ -135,6 +137,7 @@ pub(crate) async fn launch_with_interpreter(
             merge_stderr,
             session_id: req.session_id,
             session_close: req.session_close.clone(),
+            extra_env: std::mem::take(&mut req.extra_env),
         };
         let wsl_res = tokio::task::spawn_blocking(move || {
             spawn_wsl_process(
@@ -160,6 +163,12 @@ pub(crate) async fn launch_with_interpreter(
             Some(wsl_spawned.control),
         )
     } else {
+        if !req.extra_env.is_empty() {
+            merge_extra_env_case_insensitive(&mut req.env, &req.extra_env);
+        }
+        let direct_spec = (!cmd_fallback)
+            .then(|| try_prepare_direct_spawn(&req))
+            .flatten();
         let has_stdin = req.stdin.is_some();
         let env = std::mem::take(&mut req.env);
         let runtime = req.runtime;
@@ -169,6 +178,12 @@ pub(crate) async fn launch_with_interpreter(
         let login = req.login;
         let stdin_owned = req.stdin.take();
         let spawn_res = tokio::task::spawn_blocking(move || {
+            if let Some(direct) = direct_spec {
+                match spawn_process(&direct) {
+                    Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
+                    Err(_) => invalidate_direct_exec_path(&direct.executable),
+                }
+            }
             if cmd_fallback {
                 let spec = SpawnSpec {
                     executable: exe,

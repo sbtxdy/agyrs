@@ -8,6 +8,8 @@ use std::pin::Pin;
 use std::time::Instant;
 
 pub struct VerifyRequest<'a> {
+    pub shell: Option<crate::VerifyShell>,
+    pub foreground_wait_ms: Option<u64>,
     pub command: &'a str,
     pub cwd: &'a Path,
     /// Includes time already spent planning and committing the edit, and any executor queue.
@@ -21,6 +23,7 @@ pub trait VerifyLogHandle: Send {
 }
 
 pub struct VerifyResult {
+    pub job_id: Option<String>,
     pub executed: ExecutedVerify,
     pub log_id: Option<String>,
     pub pending_log: Option<Box<dyn VerifyLogHandle>>,
@@ -88,7 +91,7 @@ pub fn check_verify_permission(
     verify_or_cwd_present: bool,
 ) -> Option<agyrs_core::ToolOutput> {
     (!command_execution_allowed && !dry_run && verify_or_cwd_present).then(|| {
-        agyrs_core::ToolOutput::err("[effects: none] Command execution is disabled for this tool selection. Remove verify and verify_cwd or enable exec, exec_batch, or job_start.")
+        crate::types::with_edit_state(agyrs_core::ToolOutput::err("[effects: none] Command execution is disabled for this tool selection. Remove verify and verify_cwd or enable exec, exec_batch, or job_start."), "none", "skipped")
     })
 }
 
@@ -126,6 +129,7 @@ impl VerifyRunner for LocalVerifyRunner {
             };
             VerifyResult {
                 executed,
+                job_id: None,
                 log_id: None,
                 pending_log: None,
                 capture_truncated: false,

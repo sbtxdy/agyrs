@@ -136,7 +136,7 @@ fn inspect_rename_source(
     item: &MergedEditEntry,
     effective_src_path: PathBuf,
     is_pure_case_only: bool,
-    strict_rev: bool,
+    options: super::planner::HunkOptions<'_>,
     conflicts: &LockConflicts,
 ) -> Result<MoveSourceState, Vec<String>> {
     let src_lst = match fs::symlink_metadata(&effective_src_path) {
@@ -221,7 +221,7 @@ fn inspect_rename_source(
             item.rel_path
         )]);
     }
-    let planned = read_and_plan_text_hunks(&effective_src_path, item, true, strict_rev, conflicts)?;
+    let planned = read_and_plan_text_hunks(&effective_src_path, item, true, options, conflicts)?;
     Ok(MoveSourceState {
         effective_src_path,
         original_bytes: Some(planned.raw_bytes),
@@ -243,11 +243,7 @@ fn build_rename_plan(
     is_case_only_rename: bool,
     dest_info: RenameDestInfo,
 ) -> PlannedWrite {
-    let mut plan = PlannedWrite::new(
-        PlanKind::Rename,
-        source.effective_src_path,
-        item.rel_path.clone(),
-    );
+    let mut plan = item.new_plan(PlanKind::Rename, source.effective_src_path);
     plan.rename_target_path = Some(effective_dest_path);
     plan.rename_rel_path = item.rename_rel_path.clone();
     plan.is_case_only_rename = is_case_only_rename;
@@ -273,7 +269,7 @@ fn plan_same_key_rename(
     item: &MergedEditEntry,
     plans: &mut Vec<PlannedWrite>,
     errors: &mut Vec<String>,
-    strict_rev: bool,
+    options: super::planner::HunkOptions<'_>,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
 ) {
@@ -316,7 +312,7 @@ fn plan_same_key_rename(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(&dst_base);
-        match inspect_rename_source(item, src_path, item.hunks.is_empty(), strict_rev, conflicts) {
+        match inspect_rename_source(item, src_path, item.hunks.is_empty(), options, conflicts) {
             Ok(source) => plans.push(build_rename_plan(
                 item,
                 source,
@@ -331,7 +327,7 @@ fn plan_same_key_rename(
 
     if item.hunks.is_empty() {
         if item.expected_rev.is_some() {
-            match inspect_rename_source(item, src_path.clone(), true, strict_rev, conflicts) {
+            match inspect_rename_source(item, src_path.clone(), true, options, conflicts) {
                 Ok(source) => {
                     let mut plan =
                         build_rename_plan(item, source, src_path, false, RenameDestInfo::default());
@@ -371,7 +367,7 @@ fn plan_same_key_rename(
                 return;
             }
         }
-        let mut plan = PlannedWrite::new(PlanKind::Rename, src_path.clone(), item.rel_path.clone());
+        let mut plan = item.new_plan(PlanKind::Rename, src_path.clone());
         plan.rename_target_path = Some(src_path);
         plan.rename_rel_path = item.rename_rel_path.clone();
         plan.is_no_op = true;
@@ -380,12 +376,8 @@ fn plan_same_key_rename(
     }
 
     let real_path = canonicalize_target_path(&src_path);
-    match read_and_plan_text_hunks(&real_path, item, true, strict_rev, conflicts) {
-        Ok(planned) => plans.push(build_write_plan_from_hunks(
-            real_path,
-            item.rel_path.clone(),
-            planned,
-        )),
+    match read_and_plan_text_hunks(&real_path, item, true, options, conflicts) {
+        Ok(planned) => plans.push(build_write_plan_from_hunks(real_path, item, planned)),
         Err(errs) => errors.extend(errs),
     }
 }
@@ -432,7 +424,7 @@ pub(crate) fn plan_rename_batch(
     plans: &mut Vec<PlannedWrite>,
     confirmed_vacated_keys: &mut HashSet<String>,
     errors: &mut Vec<String>,
-    strict_rev: bool,
+    options: super::planner::HunkOptions<'_>,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
 ) {
@@ -452,7 +444,7 @@ pub(crate) fn plan_rename_batch(
         let src_key = normalize_path_key(&actual_src_path);
         let dst_key = normalize_path_key(&effective_dest_path);
         if src_key == dst_key {
-            plan_same_key_rename(item, plans, errors, strict_rev, conflicts, dir_cache);
+            plan_same_key_rename(item, plans, errors, options, conflicts, dir_cache);
             continue;
         }
         idx_by_src_key.insert(src_key.clone(), move_states.len());
@@ -471,7 +463,7 @@ pub(crate) fn plan_rename_batch(
 
     for state in &mut move_states {
         let actual_src = std::mem::take(&mut state.actual_src_path);
-        match inspect_rename_source(state.item, actual_src, false, strict_rev, conflicts) {
+        match inspect_rename_source(state.item, actual_src, false, options, conflicts) {
             Ok(source) => state.source = Some(source),
             Err(errs) => {
                 state.status = MoveStatus::Failed;

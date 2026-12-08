@@ -1,5 +1,7 @@
 use super::{TempDirGuard, run_git_sync};
-use crate::{DiffImpactRequest, run_affected_tests, run_diff_impact_request};
+use crate::{
+    DiffImpactRequest, run_affected_tests, run_affected_tests_request, run_diff_impact_request,
+};
 use agyrs_core::ToolRuntimeConfig;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use std::sync::Arc;
@@ -194,6 +196,67 @@ async fn finds_js_directory_tests_and_cargo_contracts_without_project_specific_n
         }
         assert!(!out.text.contains("./tests/client.mjs"), "{}", out.text);
         assert!(!out.text.contains("cd ./crates/app"), "{}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn thin_binary_recommendation_runs_package_tests_and_explains_zero_cases() {
+    let ws = TempDirGuard::new("affected-thin-bin");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname=\"thin\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    );
+    ws.write("src/main.rs", "fn main() {}\n");
+    for cases in [false, true] {
+        if cases {
+            ws.write("src/lib.rs", "#[test]\nfn library_case() {}\n");
+            ws.write("tests/cli.rs", "#[test]\nfn cli_case() {}\n");
+        }
+        let suggestion = run_affected_tests(
+            vec!["src/main.rs".into()],
+            None,
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(!suggestion.is_error, "{}", suggestion.text);
+        let args = suggestion
+            .text
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("- [pkg-scope] cargo ")?
+                    .split_once(" — ")
+                    .map(|(command, _)| command)
+            })
+            .expect("Cargo package command");
+        let result = std::process::Command::new(env!("CARGO"))
+            .args(args.split_ascii_whitespace())
+            .env("CARGO_TARGET_DIR", ws.path().join("target"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .current_dir(ws.path())
+            .output()
+            .expect("run suggested Cargo command");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8_lossy(&result.stdout);
+        if cases {
+            assert!(
+                output.contains("test library_case ... ok")
+                    && output.contains("test cli_case ... ok"),
+                "{args}: {output}"
+            );
+        } else {
+            assert!(output.contains("running 0 tests"), "{output}");
+            assert!(
+                suggestion.text.contains("compilation only"),
+                "{}",
+                suggestion.text
+            );
+        }
     }
 }
 
@@ -808,5 +871,153 @@ async fn js_ts_detects_bun_tsx_and_node_native_ts_runners() {
         !out_node.text.contains("ok.test.tsx") && !out_node.text.contains("old.test.ts"),
         "tsx and node20 ts without runner must stay excluded:\n{}",
         out_node.text
+    );
+}
+
+#[tokio::test]
+async fn unborn_head_guides_to_staged_and_affected_tests_staged_finds_new_tests() {
+    let ws = TempDirGuard::new("unborn-head");
+    run_git_sync(ws.path(), &["init", "-q"]);
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname=\"unborn-lib\"\nversion=\"0.1.0\"\n",
+    );
+    ws.write("src/lib.rs", "pub fn calc() -> i32 { 1 }\n");
+    ws.write(
+        "tests/calc_it.rs",
+        "#[test]\nfn it_works() { assert_eq!(unborn_lib::calc(), 1); }\n",
+    );
+    run_git_sync(ws.path(), &["add", "."]);
+
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. `--base HEAD` on unborn repo returns an actionable `--staged` error.
+    let err_head = run_diff_impact_request(
+        DiffImpactRequest {
+            base: Some("HEAD".to_string()),
+            ..DiffImpactRequest::default()
+        },
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(
+        err_head.is_error,
+        "expected error for --base HEAD on unborn"
+    );
+    assert!(err_head.text.contains("--staged"), "{}", err_head.text);
+
+    // 2. Default unstaged diff-impact with staged files on unborn HEAD appends the `--staged` hint.
+    let hint_diff = run_diff_impact_request(
+        DiffImpactRequest::default(),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!hint_diff.is_error, "{}", hint_diff.text);
+    assert!(
+        hint_diff.text.contains("re-run with --staged"),
+        "{}",
+        hint_diff.text
+    );
+
+    // 3. `affected-tests --staged` discovers the staged tests without HEAD.
+    let staged_tests = run_affected_tests_request(
+        Vec::new(),
+        None,
+        true,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!staged_tests.is_error, "{}", staged_tests.text);
+    assert!(
+        staged_tests
+            .text
+            .contains("cargo test -p unborn-lib --test calc_it"),
+        "{}",
+        staged_tests.text
+    );
+}
+
+#[tokio::test]
+async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::path::Path;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAnalyzer {
+        inner: TreeSitterAstAnalyzer,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl agyrs_core::AstAnalyzer for CountingAnalyzer {
+        fn is_supported_path(&self, path: &Path) -> bool {
+            self.inner.is_supported_path(path)
+        }
+
+        fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<agyrs_core::OutlineSymbol> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.extract_symbols(path, lines)
+        }
+
+        fn analyze_bundle(
+            &self,
+            path: &Path,
+            text: &str,
+            req: agyrs_core::AstBundleRequest,
+        ) -> agyrs_core::AstBundle {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.analyze_bundle(path, text, req)
+        }
+    }
+
+    let ws = TempDirGuard::new("checks-only-cache");
+    ws.write(
+        "package.json",
+        r#"{"name":"app","devDependencies":{"vitest":"2.0.0"}}"#,
+    );
+    ws.write("src/a.ts", "export const a = 1;\n");
+    ws.write("test/a.test.ts", "import { a } from '../src/a';\n");
+    run_git_sync(ws.path(), &["init", "-q"]);
+    run_git_sync(ws.path(), &["add", "."]);
+    run_git_sync(ws.path(), &["commit", "-qm", "init"]);
+    ws.write("src/a.ts", "export const a = 2;\n");
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let repo = engine.get_or_create_repo(ws.path());
+    repo.sync_if_needed(true);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let analyzer = Arc::new(CountingAnalyzer {
+        inner: TreeSitterAstAnalyzer,
+        calls: Arc::clone(&calls),
+    });
+    let cfg = ToolRuntimeConfig {
+        workspace_engine: Some(engine),
+        ..Default::default()
+    };
+
+    let first =
+        run_affected_tests_request(Vec::new(), None, false, ws.path(), cfg, analyzer.clone()).await;
+    assert!(!first.is_error, "{}", first.text);
+    assert!(
+        first.text.contains("vitest run ./test/a.test.ts"),
+        "{}",
+        first.text
+    );
+    let after_first = calls.load(Ordering::Relaxed);
+
+    let second =
+        run_affected_tests_request(Vec::new(), None, false, ws.path(), cfg, analyzer).await;
+    assert_eq!(second.text, first.text);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        after_first,
+        "warm second checks_only run must not re-parse files"
     );
 }

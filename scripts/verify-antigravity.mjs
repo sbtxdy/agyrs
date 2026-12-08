@@ -1,0 +1,182 @@
+// Opt-in check of the installed Antigravity host against a real agyrs checkout.
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual, parseArgs } from 'node:util'
+
+const server = 'agyrs_agyrs'
+const script = fileURLToPath(import.meta.url)
+const pluginDir = join(homedir(), '.gemini', 'config', 'plugins', 'agyrs')
+const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', server)
+const search = { type: 'text', pattern: 'normalize_event_path', file_type: 'rs', max_results: 100 }
+const slices = [
+  { path: 'crates/agyrs-app/src/main.rs', symbol: 'main' },
+  { path: 'crates/agyrs-search/src/scan/matcher.rs', symbol: 'compile_matcher' },
+]
+
+function run(command, args, options) {
+  const child = spawnSync(command, args, {
+    encoding: 'utf8', windowsHide: true, maxBuffer: 8 * 1024 * 1024, timeout: 120_000, ...options,
+  })
+  if (child.error) throw child.error
+  if (child.status !== 0) {
+    throw new Error(`${command} exited with ${child.status ?? child.signal}: ${child.stderr.trim().slice(0, 400)}`)
+  }
+  return child.stdout
+}
+
+// Read structured host events, never the model's paraphrase of the tool reply.
+export function verifyHostEvents(events, workspace, expected) {
+  const last = events.at(-1)
+  if (last?.event !== 'result' || last.result?.status !== 'SUCCESS' || last.result?.denied_actions?.length) {
+    throw new Error('Host result missing, unsuccessful, or contains denied_actions')
+  }
+  const completed = new Set()
+  for (const { step_update: step } of events) {
+    if (step?.step_type !== 'tool') continue
+    const info = step.tool_info ?? {}
+    if (step.state === 'ERROR' || info.error) throw new Error(`Host tool failed: ${step.tool_name}`)
+    if (step.state !== 'DONE') continue
+    const params = info.parameters ?? {}
+    let name = step.tool_name
+    let args = params
+    if (name === 'read_file' && typeof params.Path === 'string' && isAbsolute(params.Path) &&
+        Object.keys(expected).some(tool => relative(join(definitionsDir, tool + '.json'), params.Path) === '')) {
+      continue // Only schema files for tools required by this scenario are allowed.
+    }
+    if (name === 'call_mcp_tool') {
+      if (params.ServerName !== server) throw new Error(`Unexpected MCP server: ${params.ServerName}`)
+      name = params.ToolName
+      args = params.Arguments
+    } else if (name?.startsWith('mcp_agyrs_agyrs_')) {
+      name = name.slice('mcp_agyrs_agyrs_'.length)
+    } else {
+      throw new Error(`Unexpected host tool: ${name}`)
+    }
+    if (!Object.hasOwn(expected, name)) throw new Error(`Unexpected agyrs tool: ${name}`)
+    if (completed.has(name)) throw new Error(`Duplicate call to ${name}`)
+    const { cwd, ...inputs } = args ?? {}
+    if (typeof cwd !== 'string' || !isAbsolute(cwd) || relative(workspace, cwd) !== '' ||
+        !isDeepStrictEqual(inputs, expected[name].inputs)) {
+      throw new Error(`Wrong workspace or arguments in ${name}`)
+    }
+    if (expected[name].validate) expected[name].validate(info.output)
+    else if (info.output !== expected[name].output) throw new Error(`Host output differs from the direct CLI for ${name}`)
+    completed.add(name)
+  }
+  for (const name of Object.keys(expected)) {
+    if (!completed.has(name)) throw new Error(`Missing completed host call: ${name}`)
+  }
+}
+
+function workflowRequests() {
+  const path = 'crates/agyrs-core/src/workspace/content_scope.rs'
+  const symbol = 'RepoState::covers_request'
+  return {
+    batch_search: {
+      inputs: { queries: [{ type: 'text', pattern: 'covers_request', path, enclosing_role: 'def',
+        definition_body: true, exclude_tests: true }] },
+      cli: 'search',
+    },
+    read_slices: {
+      inputs: { max_chars: 2400, slices: [
+        { path: 'crates/agyrs-core/src/workspace/repo.rs', symbol: 'RepoHandle::sync_content' },
+        { path, symbols: [symbol], kind: 'fn' },
+      ] }, cli: 'read',
+    },
+    apply_edits: {
+      inputs: { dry_run: true, edits: [{ path, symbol, target: 'self.content_loaded',
+        replacement: '(self.content_loaded)' }] }, cli: 'apply',
+    },
+    exec_batch: {
+      inputs: { commands: [
+        { command: 'echo batch-first', options: { verify_compact: 'on_fail' } },
+        { command: 'echo batch-second', options: { verify_compact: false } },
+      ] },
+      validate(output) {
+        const batch = JSON.parse(output)
+        if (!batch.ok || batch.succeeded !== 2 || batch.results?.[0]?.stdout?.trim() !== 'batch-first' ||
+            batch.results?.[1]?.stdout?.trim() !== 'batch-second') {
+          throw new Error('Expected both per-command execution options and both successful stdout previews')
+        }
+      },
+    },
+  }
+}
+
+function verifyWorkflowOutputs(requests) {
+  const searchRev = requests.batch_search.output.match(/\[rev:([0-9a-f]{12})\]/)?.[1]
+  if (!searchRev || !requests.batch_search.output.includes('self.content_loaded')) {
+    throw new Error('Definition search did not return the body and its revision')
+  }
+  if (!requests.read_slices.output.includes(searchRev) ||
+      !requests.read_slices.output.includes('self.content_loaded') ||
+      !requests.read_slices.output.includes('[resume slice: ')) {
+    throw new Error('Budgeted multi-symbol read must include the short body and continuation')
+  }
+  if (!requests.apply_edits.output.includes(searchRev) ||
+      !requests.apply_edits.output.includes('0 files modified')) {
+    throw new Error('Symbol-scoped edit preview did not report its source revision')
+  }
+}
+function main(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true,
+    options: { help: { type: 'boolean' }, oracle: { type: 'string' }, workflows: { type: 'boolean' } },
+  })
+  if (values.help) {
+    console.log('Usage: node scripts/verify-antigravity.mjs [agyrs-workspace] [--oracle output-oracle.json | --workflows]')
+    return
+  }
+  if (positionals.length > 1) throw new Error('Expected one agyrs source workspace')
+  const workspace = resolve(positionals[0] ?? join(dirname(script), '..'))
+  const config = JSON.parse(readFileSync(join(pluginDir, 'mcp_config.json'), 'utf8')).mcpServers.agyrs
+  const golden = values.oracle ? JSON.parse(readFileSync(values.oracle, 'utf8')) : null
+  if (values.workflows && values.oracle) throw new Error('--oracle applies to the baseline scenario')
+  const requests = values.workflows ? workflowRequests() : {
+    batch_search: { inputs: { queries: [search] }, cli: 'search', key: 'search' },
+    read_slices: { inputs: { slices }, cli: 'read', key: 'read_merged' },
+  }
+  for (const req of Object.values(requests)) {
+    if (req.validate) continue
+    const input = JSON.stringify({ cwd: workspace, ...req.inputs })
+    const stdout = run(config.command, [req.cli, '--json-stdin', '--no-ipc'], {
+      cwd: workspace, env: { ...process.env, ...config.env }, input,
+    })
+    // The CLI appends one final newline when printing the MCP text result.
+    req.output = stdout.replace(/\r?\n$/, '')
+    if (golden && createHash('sha256').update(req.output).digest('hex') !== golden[req.key]) {
+      throw new Error(`Direct ${req.cli} output differs from frozen oracle ${req.key}`)
+    }
+  }
+  if (values.workflows) {
+    verifyWorkflowOutputs(requests)
+  } else if (!/^  \d+: /m.test(requests.batch_search.output) ||
+      slices.some(s => !requests.read_slices.output.includes('== ' + s.path + ' [rev:'))) {
+    throw new Error('The chosen workspace must contain the real agyrs search and symbol fixtures')
+  }
+  const calls = Object.entries(requests)
+    .map(([name, req]) => server + '/' + name + ' ' + JSON.stringify({ cwd: workspace, ...req.inputs }))
+  const prompt = 'Perform each listed local MCP call exactly once with the supplied arguments. Keep dry_run enabled if provided. ' +
+    'Load required lazy schemas if needed. Report the completed tool names.\n' +
+    calls.join('\n')
+  const settings = { permissions: { allow: Object.keys(requests).map(name => 'mcp(' + server + '/' + name + ')') } }
+  const start = performance.now()
+  const stdout = run('agy', [
+    '--print', prompt, '--settings', JSON.stringify(settings), '--output-format', 'stream-json', '--print-timeout', '100s',
+  ], { cwd: workspace })
+  verifyHostEvents(stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)), workspace, requests)
+  console.log('Verified ' + Object.keys(requests).join(', ') + ' through agy (' + Math.round(performance.now() - start) + ' ms)')
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === script) {
+  try {
+    main(process.argv.slice(2))
+  } catch (error) {
+    console.error(error.message)
+    process.exitCode = 1
+  }
+}

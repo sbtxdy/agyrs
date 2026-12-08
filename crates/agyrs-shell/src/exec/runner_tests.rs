@@ -27,6 +27,7 @@ async fn launch_reports_enoent_and_invalidates_missing_executable() {
         command: "echo hi".to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: Vec::new(),
         stdin: None,
         login: false,
@@ -67,6 +68,7 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         command: long_cmd,
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: child_env.vars.clone(),
         stdin: None,
         login: false,
@@ -93,6 +95,7 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         command: "exit 7".to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: child_env.vars.clone(),
         stdin: Some(one_mib),
         login: false,
@@ -116,6 +119,7 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         command: "sleep 30 & wait".to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: child_env.vars.clone(),
         stdin: None,
         login: false,
@@ -173,6 +177,7 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         command: "sleep 30".to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: child_env.vars,
         stdin: None,
         login: false,
@@ -226,6 +231,7 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
                 .to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: env.clone(),
         stdin: Some("one\ntwo\n".to_string()),
         login: false,
@@ -254,6 +260,7 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
         command: "end { Write-Output 'body-ok' }\nclean { throw 'clean-boom' }".to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: env.clone(),
         stdin: None,
         login: false,
@@ -280,6 +287,7 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
             .to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env,
         stdin: Some("raw-bytes-payload\n".to_string()),
         login: false,
@@ -317,6 +325,7 @@ async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately
         command: "sleep 30".to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: env.clone(),
         stdin: None,
         login: false,
@@ -367,6 +376,7 @@ async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately
         command: "sleep 30".to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env,
         stdin: None,
         login: false,
@@ -426,6 +436,7 @@ async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
         command: script,
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env,
         stdin: Some("hello-py\n".to_string()),
         login: false,
@@ -446,4 +457,87 @@ async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
         out.contains("len=7200|in=hello-py|zh=你好"),
         "unexpected python stdout: {out:?}"
     );
+}
+
+#[tokio::test]
+async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears() {
+    crate::env::clear_direct_exec_cache();
+    let dir = std::env::temp_dir().join(format!("agyrs-direct-run-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let sys32 = crate::env::system32_dir();
+    let where_exe = sys32.join("where.exe");
+    let copied_name = "agyrs_direct_probe.exe";
+    let copied_exe = dir.join(copied_name);
+    std::fs::copy(&where_exe, &copied_exe).expect("copy where.exe");
+
+    let mut env = build_child_env(None, None, true).vars;
+    for (k, v) in &mut env {
+        if k.eq_ignore_ascii_case("PATH") {
+            *v = format!("{};{v}", dir.display());
+        }
+    }
+
+    // Verify PYTHONIOENCODING=utf-8 is populated by build_child_env.
+    assert!(
+        env.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("PYTHONIOENCODING") && v == "utf-8")
+    );
+
+    // 1. Direct spawn succeeds with placeholder interpreter executable (proving Bash was skipped).
+    let handle = launch(LaunchRequest {
+        runtime: Runtime::Bash,
+        executable: PathBuf::from(r"C:\nonexistent\bash.exe"),
+        command: format!("{copied_name} where.exe"),
+        cwd: std::env::temp_dir(),
+        wsl_context: None,
+        extra_env: Vec::new(),
+        env: env.clone(),
+        stdin: None,
+        login: false,
+        options: ExecOptions::default(),
+        reachable_exits: ReachableExits::all_mcp(),
+        session_id: None,
+        session_close: None,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+    })
+    .await
+    .expect("direct spawn should succeed without launching bash");
+    let snap = handle.wait_settled().await;
+    assert_eq!(snap.exit_code, 0);
+    let out = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
+    assert!(
+        out.to_ascii_lowercase().contains("where.exe"),
+        "out={out:?}"
+    );
+
+    // 2. If the cached exe disappears, direct spawn invalidates cache and falls back to real Bash.
+    std::fs::remove_file(&copied_exe).expect("remove copied exe");
+    if let Ok(det) = detect_bash(false, Duration::from_secs(5), CancellationToken::new()).await {
+        let fallback = launch(LaunchRequest {
+            runtime: Runtime::Bash,
+            executable: det.path,
+            command: format!("{copied_name} --missing"),
+            cwd: std::env::temp_dir(),
+            wsl_context: None,
+            extra_env: Vec::new(),
+            env,
+            stdin: None,
+            login: false,
+            options: ExecOptions::default(),
+            reachable_exits: ReachableExits::all_mcp(),
+            session_id: None,
+            session_close: None,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+        })
+        .await
+        .expect("fallback to bash must succeed when direct spawn misses");
+        let fb_snap = fallback.wait_settled().await;
+        assert_ne!(fb_snap.exit_code, 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

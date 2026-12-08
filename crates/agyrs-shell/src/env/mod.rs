@@ -2,6 +2,7 @@
 
 mod child_env;
 mod detect;
+mod path_cache;
 mod path_stat;
 mod registry_path;
 mod windows_tools;
@@ -9,7 +10,7 @@ mod wsl;
 
 pub use child_env::{
     BuiltEnv, COMMAND_SCRIPT_ENV, COMMAND_SOURCE_ENV, WSL_FORWARDED_ENV, build_child_env,
-    build_child_env_from,
+    build_child_env_from, merge_extra_env_case_insensitive, merge_wsl_extra_env,
 };
 pub use detect::{
     BashCandidate, BashDetection, DetectError, GIT_FOR_WINDOWS_URL, MSYS_SUBDIRS,
@@ -17,6 +18,10 @@ pub use detect::{
     find_in_path, has_windowsapps_on_path, inspect_windowsapps_python_alias,
     invalidate_runtime_by_path, invalidate_runtime_path, is_git_bin_bash_wrapper,
     is_windowsapps_dir, is_wsl_bash_path,
+};
+pub use path_cache::{
+    DirectResolveMode, clear_direct_exec_cache, invalidate_direct_exec_path,
+    resolve_direct_executable,
 };
 pub use path_stat::{PathKindInfo, StatError, filesystem_root, is_network_path, shared_stat_info};
 pub use registry_path::{

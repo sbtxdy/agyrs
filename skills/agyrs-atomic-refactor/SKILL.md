@@ -11,6 +11,7 @@ description: Atomic multi-file edits and compact TDD verification via agyrs (app
 - Multi-root sibling roots are auto-authorized; for other external dirs, configure `AGYRS_WRITABLE_DIRS` or repeatable `--writable-dir <DIR>` (applies to edits and `verify_cwd`; `--read-only-dir` / `AGYRS_READ_ONLY_DIRS` take precedence).
 - Single-file edits without rename/delete, CAS `expected_rev`, strict syntax gate, or inline `verify` stay on built-in `edit_file` (`Edits[]`).
 - Read target regions via `read_slices` / `agyrs read` and copy each file's `rev` into `expected_rev` (re-based automatically on unique hunks unless `strict_rev: true` / `--strict-rev` is set). For single-hunk edits, use flat shorthand `{ path, target, replacement, ... }` (mutually exclusive with `hunks`/`create`/`delete`/`patch`); for unified diffs pass `{ path, expected_rev, patch }`. Prefer `start_line`/`end_line` bounds over `regex`/`replace_all`. Remember `end_target` replaces a **whole-line** range and `insert: "before"|"after"` inserts **whole lines**.
+- For a literal edit in a named function, include `symbol` on the hunk. Scope requires a declaration with provable whole boundary lines. If its boundaries overlap other code, use a unique literal anchor. A standard unified diff checks its declared counts. Use an explicit `@@ @@` hunk to omit counts and supply unique source context. A dry run reports the source revision and exported signature changes.
 
 ### 2. Dry-Run Diff & Syntax Gate (Mandatory for High-Risk Batches)
 - For **`>=3` files**, **renames/deletes**, or **structural refactors**, preview first:
@@ -22,6 +23,7 @@ description: Atomic multi-file edits and compact TDD verification via agyrs (app
 - Before a multi-step refactor, mark the current MCP/IPC session if you need to inspect or selectively roll back its edits. See `agyrs help checkpoint` for the journal budget.
 - Commit coupled files in **one** transaction (`best_effort: false` default; set `best_effort: true` only for `>=3` independent files).
 - With command execution enabled, attach one short, deterministic `verify`. Set `rollback_on_verify_fail: true` when a failed check should restore the files. Follow the returned `log_id` if output is clipped. Run longer checks separately.
+- Select `verify_shell` (`bash`, `pwsh`, or `python`) for inline checks. When `job_wait` is available and rollback is disabled, `verify_foreground_wait_ms` can return a `job_id` before the hard `verify_timeout_ms`. Continue that job to obtain its verification result.
 - With `-SkipShell`, `--profile code`, or a tool selection that disables command execution, omit `verify` and `verify_cwd` from `apply_edits`. After the edit commits, run the relevant check in the host shell.
 
 ### 4. Compact Red-Green Loop & Caller Self-Check

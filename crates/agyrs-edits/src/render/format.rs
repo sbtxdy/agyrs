@@ -254,15 +254,70 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
     }
 }
 
+pub(crate) fn add_partial_paths(
+    out: &mut ToolOutput,
+    entries: &[crate::types::MergedEditEntry],
+    plans: &[PlannedWrite],
+    dry_run: bool,
+    max_bytes: usize,
+) {
+    let data = out.structured_content.as_mut().expect("edit state");
+    let applied: Vec<_> = plans
+        .iter()
+        .filter(|p| !dry_run && !p.is_no_op)
+        .map(|p| (&p.rel_path, &p.request_indices))
+        .collect();
+    let failed: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            !plans
+                .iter()
+                .any(|p| p.request_indices == entry.request_indices)
+        })
+        .map(|entry| (&entry.rel_path, &entry.request_indices))
+        .collect();
+    // Even if file names exceed the wire budget, every request can be
+    // identified by its zero-based position in the original edits array.
+    let mut path_budget = max_bytes / 3;
+    for (key, index_key, paths) in [
+        ("failed_paths", "failed_edit_indices", failed),
+        ("applied_paths", "applied_edit_indices", applied),
+    ] {
+        let indices: Vec<_> = paths
+            .iter()
+            .flat_map(|(_, indices)| indices.iter())
+            .copied()
+            .collect();
+        data[index_key] = serde_json::json!(indices);
+        let mut kept = Vec::new();
+        for (path, _) in &paths {
+            let size =
+                serde_json::to_string(path).map_or(usize::MAX, |s| s.len().saturating_add(1));
+            if size > path_budget {
+                break;
+            }
+            path_budget -= size;
+            kept.push(path);
+        }
+        if kept.len() < paths.len() {
+            data[format!("{key}_omitted")] = (paths.len() - kept.len()).into();
+        }
+        data[key] = serde_json::json!(kept);
+    }
+}
+
 fn committed_revision(plan: &PlannedWrite) -> Option<String> {
     if plan.kind == PlanKind::Delete
         || (plan.kind == PlanKind::Rename && plan.original_bytes.is_none())
     {
         return None;
     }
+    revision_from_bytes(&plan.new_bytes, &plan.rel_path)
+}
+
+fn revision_from_bytes(bytes: &[u8], path: &str) -> Option<String> {
     // Hash the actual encoded result. For ordinary UTF-8 files this borrows
     // the output directly and allocates only when normalizing CRLF.
-    let bytes = &plan.new_bytes;
     if !bytes.contains(&0)
         && let Ok(text) = std::str::from_utf8(bytes)
     {
@@ -273,7 +328,7 @@ fn committed_revision(plan: &PlannedWrite) -> Option<String> {
     }
     let decoded = agyrs_core::encoding::decode_text_buffer_with_gb_fallback(
         bytes,
-        &plan.rel_path,
+        path,
         agyrs_core::encoding::RequestedEncoding::Auto,
         true,
     )
@@ -284,7 +339,13 @@ fn committed_revision(plan: &PlannedWrite) -> Option<String> {
 }
 
 fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
-    let rev = if dry_run { None } else { committed_revision(p) };
+    let rev = if dry_run {
+        p.original_bytes
+            .as_deref()
+            .and_then(|bytes| revision_from_bytes(bytes, &p.rel_path))
+    } else {
+        committed_revision(p)
+    };
     let revision_suffix = rev.map(|s| format!(" [rev:{s}]")).unwrap_or_default();
     let notes_suffix: String = p
         .match_notes
@@ -301,7 +362,10 @@ fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
     let matches = p.hunk_count;
     let plural = if matches == 1 { "" } else { "es" };
     match p.kind {
-        PlanKind::Delete => format!("- {}: deleted, lines {delta:+}", p.rel_path),
+        PlanKind::Delete => format!(
+            "- {}: deleted, lines {delta:+}{revision_suffix}",
+            p.rel_path
+        ),
         PlanKind::Rename => {
             let dest = p.rename_rel_path.as_deref().unwrap_or(&p.rel_path);
             let hunk_part = if matches > 0 {

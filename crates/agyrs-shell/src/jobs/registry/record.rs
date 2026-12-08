@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::watch;
 
 /// Execution ownership mode of a registered job.
@@ -108,7 +108,7 @@ pub struct JobRecord {
     pub spawn_error: Option<(ErrorCode, String)>,
     pub retained_descendants: AtomicBool,
     pub evicted_control: AtomicBool,
-    pub default_verify_compact: AtomicBool,
+    default_verify_compact: AtomicU8,
     state: Mutex<JobMutableState>,
     finished_tx: watch::Sender<bool>,
     finished_rx: watch::Receiver<bool>,
@@ -157,7 +157,7 @@ impl JobRecord {
             spawn_error: reg.spawn_error,
             retained_descendants: AtomicBool::new(false),
             evicted_control: AtomicBool::new(false),
-            default_verify_compact: AtomicBool::new(false),
+            default_verify_compact: AtomicU8::new(0),
             state: Mutex::new(JobMutableState {
                 status: JobStatus::Running,
                 exit_code: None,
@@ -234,13 +234,18 @@ impl JobRecord {
     pub fn clear_retained_descendants(&self) {
         self.retained_descendants.store(false, Ordering::Release);
     }
-    pub fn set_default_verify_compact(&self, enabled: bool) {
+    pub fn set_default_verify_compact(&self, policy: crate::exec::VerifyCompact) {
         self.default_verify_compact
-            .store(enabled, Ordering::Release);
+            .store(policy as u8, Ordering::Release);
     }
 
-    pub fn default_verify_compact(&self) -> bool {
-        self.default_verify_compact.load(Ordering::Acquire)
+    pub fn default_verify_compact(&self) -> crate::exec::VerifyCompact {
+        use crate::exec::VerifyCompact;
+        match self.default_verify_compact.load(Ordering::Acquire) {
+            n if n == VerifyCompact::Always as u8 => VerifyCompact::Always,
+            n if n == VerifyCompact::OnFail as u8 => VerifyCompact::OnFail,
+            _ => VerifyCompact::Off,
+        }
     }
 
     pub fn state_snapshot(&self) -> JobStateSnapshot {

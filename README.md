@@ -92,6 +92,9 @@ Full templates (including `"--hot-reload"` and default budget env vars) live in 
 node scripts/verify-install.mjs --check-source
 ```
 
+- To verify real host tool calls, run `node scripts/verify-antigravity.mjs` from an authenticated `agy` installation. It checks a Rust search and two symbols against the local CLI, including returned text and file revisions. Pass an agyrs source checkout as the first argument to replay on fixed data. For a frozen baseline add `--oracle output-oracle.json`.
+- Use `--workflows` to compare definition bodies and revisions, budgeted symbol reads and symbol-scoped edit previews through the installed `agy` host against the same CLI build.
+
 </details>
 
 ## Benchmarks
@@ -148,7 +151,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 | `agyrs diff-impact` | AST Git diff summary & caller blast radius | CLI-only (reuses warm `--ipc` caches), pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |
 | `agyrs dep-graph` | Static module dependency graph & cycle detection | CLI-only (reuses warm `--ipc` caches), incremental graph cache, JS/TS workspaces + `tsconfig.json` `references`/`extends`, Rust/Py/Go/C/C++/Vue/Svelte, focus-scoped Tarjan SCC |
 | `agyrs verify` | Noise-compacted build/test runner | Controlled `CI=1 NO_COLOR=1` capture, verbatim short passes, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts |
-| `session-start` / `agyrs snapshot` | Fast workspace briefing (`SessionStart` hook) | `gix-odb` recent commits + concurrent `git status` (`Modified`/`Untracked`) + manifests & top-level tree + rule-cap warning |
+| `session-start` / `agyrs snapshot` | Fast workspace briefing (`SessionStart` hook) | Concurrent `git log` and `git status` (`Modified`/`Untracked`) + manifests & top-level tree + rule-cap warning |
 
 ### Windows Shell & Diagnostics Engine (`mcpServers.agyrs`)
 

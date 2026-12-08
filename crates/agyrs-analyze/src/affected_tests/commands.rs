@@ -209,14 +209,13 @@ impl<'a> Packages<'a> {
         } else if local.starts_with("tests") {
             format!("cargo test -p {pkg} --tests")
         } else if local == Path::new("src/main.rs") || local.starts_with("src/bin") {
-            format!("cargo test -p {pkg} --bins")
+            // A binary's behavior can be tested in the binary, library, or integration targets.
+            format!("cargo test -p {pkg}")
         } else if dir
             .join(info.lib_path.as_deref().unwrap_or("src/lib.rs"))
             .is_file()
         {
             format!("cargo test -p {pkg} --lib")
-        } else if dir.join("src/main.rs").is_file() || dir.join("src/bin").is_dir() {
-            format!("cargo test -p {pkg} --bins")
         } else {
             format!("cargo test -p {pkg}")
         };

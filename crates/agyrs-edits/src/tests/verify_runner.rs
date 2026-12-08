@@ -32,6 +32,7 @@ impl VerifyRunner for FixtureRunner {
             };
             VerifyResult {
                 executed: prepare_executed_verify(request.command, output, 17, request.max_bytes),
+                job_id: None,
                 log_id: Some("fixture-log".to_owned()),
                 pending_log: None,
                 capture_truncated: self.capture_truncated,
@@ -262,6 +263,7 @@ async fn pending_log_is_retained_only_when_exposed_to_caller() {
                 };
                 VerifyResult {
                     executed: prepare_executed_verify(request.command, exec, 5, request.max_bytes),
+                    job_id: None,
                     log_id: None,
                     pending_log: Some(Box::new(TrackingLog { retained, dropped })),
                     capture_truncated: false,
@@ -331,6 +333,7 @@ async fn call_timeout_secs_bounds_inline_verify_deadline() {
                         1,
                         request.max_bytes,
                     ),
+                    job_id: None,
                     log_id: None,
                     pending_log: None,
                     capture_truncated: false,
@@ -478,6 +481,7 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
                         5,
                         request.max_bytes,
                     ),
+                    job_id: None,
                     log_id: Some("rb-log".into()),
                     pending_log: None,
                     capture_truncated: false,

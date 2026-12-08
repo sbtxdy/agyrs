@@ -45,6 +45,7 @@ define_error_codes! {
     CwdRequired => "CWD_REQUIRED",
     SpawnFailed => "SPAWN_FAILED",
     BatchFailFast => "BATCH_FAIL_FAST",
+    BatchDepFailed => "BATCH_DEP_FAILED",
     BatchDeadline => "BATCH_DEADLINE",
     ExecFailed => "EXEC_FAILED",
     ExecQueueTimeout => "EXEC_QUEUE_TIMEOUT",

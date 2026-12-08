@@ -117,7 +117,9 @@ pub struct ReadOptions {
     #[serde(default)]
     pub encoding: Option<StreamEncoding>,
     #[serde(default)]
-    pub verify_compact: Option<bool>,
+    pub verify_compact: Option<crate::exec::VerifyCompact>,
+    #[serde(default)]
+    pub digest: Option<bool>,
 }
 
 impl ReadOptions {

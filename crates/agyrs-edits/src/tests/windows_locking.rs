@@ -304,6 +304,10 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
     )
     .await;
     assert!(atomic_abort.is_error);
+    assert_eq!(
+        atomic_abort.structured_content.as_ref().unwrap()["effects"],
+        "none"
+    );
     assert!(
         atomic_abort
             .text
@@ -365,6 +369,9 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
         rolled_back.text
     );
     assert!(!rolled_back.text.contains("[effects: applied"));
+    let data = rolled_back.structured_content.as_ref().unwrap();
+    assert_eq!(data["effects"], "none");
+    assert_eq!(data["verify_status"], "failed");
     assert_eq!(fs::read_to_string(&file).expect("read"), "alpha = 1\n");
 
     // 4. Inline verify failure with rollback_on_verify_fail = false keeps is_error == false
@@ -385,6 +392,9 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
         "committed edit with failed inline verify must keep is_error == false: {}",
         fix_forward.text
     );
+    let data = fix_forward.structured_content.as_ref().unwrap();
+    assert_eq!(data["effects"], "applied");
+    assert_eq!(data["verify_status"], "failed");
     let first_line = fix_forward.text.lines().next().unwrap_or("");
     assert!(
         first_line.contains("[VERIFY FAIL") && first_line.contains("— fix before proceeding]"),

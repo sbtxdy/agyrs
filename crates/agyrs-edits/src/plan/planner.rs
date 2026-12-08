@@ -50,11 +50,63 @@ pub(crate) struct PlannedTextHunks {
     pub(crate) new_normalized: String,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HunkOptions<'a> {
+    pub(crate) strict_rev: bool,
+    pub(crate) analyzer: Option<&'a dyn agyrs_core::AstAnalyzer>,
+}
+
+fn scoped_hunks<'a>(
+    path: &Path,
+    source: &str,
+    item: &'a MergedEditEntry,
+    options: HunkOptions<'_>,
+) -> Result<std::borrow::Cow<'a, [crate::EditHunk]>, Vec<String>> {
+    if item.hunks.iter().all(|h| h.symbol.is_none()) {
+        return Ok(std::borrow::Cow::Borrowed(&item.hunks));
+    }
+    let rev_error = |msg: String| {
+        vec![format!(
+            "{}: {msg} [rev:{}]",
+            item.rel_path,
+            agyrs_core::rev::content_rev(source)
+        )]
+    };
+    let analyzer = options
+        .analyzer
+        .filter(|a| a.is_supported_path(path))
+        .ok_or_else(|| rev_error("symbol scope is unsupported for this file".into()))?;
+    let symbols = analyzer.extract_symbols_from_str(path, source);
+    let mut ranges = std::collections::HashMap::new();
+    let mut hunks = item.hunks.clone();
+    for h in &mut hunks {
+        if let Some(name) = h.symbol.as_deref() {
+            if h.start_line.is_some() || h.end_line.is_some() {
+                return Err(rev_error(
+                    "'symbol' cannot be combined with line filters".into(),
+                ));
+            }
+            let (start, end) = if let Some(range) = ranges.get(name) {
+                *range
+            } else {
+                let range = analyzer
+                    .resolve_symbol_range(name, &symbols, path, source)
+                    .map_err(rev_error)?;
+                ranges.insert(name.to_owned(), range);
+                range
+            };
+            h.start_line = Some(start);
+            h.end_line = Some(end);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(hunks))
+}
+
 pub(crate) fn read_and_plan_text_hunks(
     src_path: &Path,
     item: &MergedEditEntry,
     is_rename: bool,
-    strict_rev: bool,
+    options: HunkOptions<'_>,
     conflicts: &LockConflicts,
 ) -> Result<PlannedTextHunks, Vec<String>> {
     let (raw_bytes, meta) =
@@ -105,7 +157,9 @@ pub(crate) fn read_and_plan_text_hunks(
         let actual = agyrs_core::rev::content_rev(&normalized_original);
         (actual != expected).then_some((expected, actual))
     });
-    if strict_rev && let Some((expected, actual)) = stale {
+    if options.strict_rev
+        && let Some((expected, actual)) = stale
+    {
         let (target_cow, near) =
             item.hunks
                 .first()
@@ -113,7 +167,7 @@ pub(crate) fn read_and_plan_text_hunks(
                     let near = first
                         .patch_anchor
                         .as_ref()
-                        .map(|anchor| anchor.old_start)
+                        .and_then(|anchor| anchor.old_start)
                         .or(first.start_line);
                     let target = if first.regex {
                         std::borrow::Cow::Borrowed("")
@@ -129,18 +183,28 @@ pub(crate) fn read_and_plan_text_hunks(
             item.rel_path
         )]);
     }
+    let hunks = scoped_hunks(src_path, &normalized_original, item, options)?;
     let mut planned = plan_hunks_for_content(
         &normalized_original,
-        &item.hunks,
+        &hunks,
         &item.rel_path,
         stale.as_ref().map(|(_, rev)| rev.as_str()),
     );
-    if let Some((old, current)) = stale {
+    if let Some((old, current)) = &stale {
         planned
             .match_notes
             .push(format!("rebased: {old} -> {current}"));
     }
     if !planned.errors.is_empty() {
+        if stale.is_none() {
+            let rev = agyrs_core::rev::content_rev(&normalized_original);
+            for err in &mut planned.errors {
+                err.insert_str(
+                    err.find('\n').unwrap_or(err.len()),
+                    &format!(" [rev:{rev}]"),
+                );
+            }
+        }
         return Err(planned.errors);
     }
 
@@ -186,10 +250,10 @@ pub(crate) fn read_and_plan_text_hunks(
 
 pub(crate) fn build_write_plan_from_hunks(
     write_target_path: PathBuf,
-    rel_path: String,
+    item: &MergedEditEntry,
     planned: PlannedTextHunks,
 ) -> PlannedWrite {
-    let mut plan = PlannedWrite::new(PlanKind::Write, write_target_path, rel_path);
+    let mut plan = item.new_plan(PlanKind::Write, write_target_path);
     plan.original_bytes = Some(planned.raw_bytes);
     plan.original_meta = Some(planned.meta);
     plan.new_bytes = planned.new_bytes;
@@ -285,7 +349,7 @@ pub(crate) fn plan_delete_entry(
             }
         };
         confirmed_vacated_keys.insert(normalize_path_key(&actual_path));
-        let mut plan = PlannedWrite::new(PlanKind::Delete, actual_path, item.rel_path.clone());
+        let mut plan = item.new_plan(PlanKind::Delete, actual_path);
         plan.original_symlink_target = Some(link_target);
         plans.push(plan);
         return;
@@ -317,7 +381,7 @@ pub(crate) fn plan_delete_entry(
     let old_lines = orig_text.as_deref().map_or(0, count_lines) as isize;
     confirmed_vacated_keys.insert(normalize_path_key(&actual_path));
 
-    let mut plan = PlannedWrite::new(PlanKind::Delete, actual_path, item.rel_path.clone());
+    let mut plan = item.new_plan(PlanKind::Delete, actual_path);
     plan.original_bytes = Some(orig_buf);
     plan.original_meta = Some(cas_meta_from_fs(&read_meta));
     plan.line_delta = -old_lines;
@@ -494,10 +558,11 @@ pub(crate) fn plan_create_entry(
                 }
             }
         }
+        None if !info.exists => create_text.as_bytes().to_vec(),
         None => encode_text_buffer(create_body, DetectedEncoding::Utf8, false),
     };
 
-    let mut plan = PlannedWrite::new(PlanKind::Write, write_target_path, item.rel_path.clone());
+    let mut plan = item.new_plan(PlanKind::Write, write_target_path);
     plan.existed = info.exists;
     plan.original_bytes = info.original_bytes;
     plan.original_meta = info.original_meta;
@@ -515,7 +580,7 @@ pub(crate) fn plan_create_entry(
 
 pub(crate) fn plan_batch_entries(
     all_entries: &[MergedEditEntry],
-    strict_rev: bool,
+    options: HunkOptions<'_>,
     conflicts: &LockConflicts,
 ) -> (Vec<PlannedWrite>, Vec<String>) {
     let mut plans = Vec::new();
@@ -553,20 +618,14 @@ pub(crate) fn plan_batch_entries(
             &mut plans,
             &mut confirmed_vacated_keys,
             &mut errors,
-            strict_rev,
+            options,
             conflicts,
             &dir_cache,
         );
     }
     let plan_hunk = |item: &&MergedEditEntry| {
-        read_and_plan_text_hunks(&item.write_target_path, item, false, strict_rev, conflicts).map(
-            |planned| {
-                build_write_plan_from_hunks(
-                    item.write_target_path.clone(),
-                    item.rel_path.clone(),
-                    planned,
-                )
-            },
+        read_and_plan_text_hunks(&item.write_target_path, item, false, options, conflicts).map(
+            |planned| build_write_plan_from_hunks(item.write_target_path.clone(), item, planned),
         )
     };
     let planned_hunks: Vec<Result<PlannedWrite, Vec<String>>> = if hunks.len() >= 2 {

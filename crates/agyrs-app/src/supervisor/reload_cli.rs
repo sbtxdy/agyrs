@@ -8,11 +8,11 @@ use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::detect_plugin_root_from_exe;
 use agyrs_mcp::ipc::{
-    IPC_PROTOCOL_VERSION, MAX_DISCOVERY_FILE_BYTES, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES,
-    STALE_DISCOVERY_GRACE_MS, is_safe_discovery_dir, now_unix_ms, read_bounded_ndjson_line_buf,
-    resolve_ipc_runtime_dir, write_ndjson_value,
+    IPC_PROTOCOL_VERSION, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES,
+    collect_discovery_files_newest_first, now_unix_ms, read_bounded_ndjson_line_buf,
+    reclaim_stale_discovery_file_if_unchanged, resolve_ipc_runtime_dir, write_ndjson_value,
 };
-use agyrs_win32::win32::{is_pid_alive, process_start_ms};
+use agyrs_win32::win32::{is_owned_pid_alive, is_same_process_alive, process_start_ms};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -96,38 +96,50 @@ fn collect_supervisor_records(
     let Some(dir) = resolve_ipc_runtime_dir() else {
         return Vec::new();
     };
-    if !is_safe_discovery_dir(&dir) {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
+    collect_supervisor_records_in_dir(
+        &dir,
+        target_dir,
+        now_unix_ms(),
+        is_owned_process_record_alive,
+    )
+}
+
+fn collect_supervisor_records_in_dir<F>(
+    dir: &Path,
+    target_dir: Option<&Path>,
+    now_ms: u64,
+    is_alive: F,
+) -> Vec<(PathBuf, SupervisorDiscoveryRecord)>
+where
+    F: Fn(u32, u64, Option<u64>) -> bool,
+{
+    let files = collect_discovery_files_newest_first(dir, &[SUPERVISOR_DISCOVERY_PREFIX]);
     let mut matched = Vec::new();
-    let mut scanned = 0usize;
-    for entry in entries.flatten().take(512) {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.starts_with(SUPERVISOR_DISCOVERY_PREFIX) || !name.ends_with(".json") {
-            continue;
-        }
-        scanned += 1;
-        if scanned > MAX_DISCOVERY_SCAN_FILES {
-            break;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_DISCOVERY_FILE_BYTES {
-            continue;
-        }
+    let mut live_scanned = 0usize;
+    let self_pid = std::process::id();
+    for path in files {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
         let Some(rec) = SupervisorDiscoveryRecord::from_json_str(&raw) else {
             continue;
         };
+        if rec.pid != self_pid
+            && !is_alive(rec.pid, rec.created_at_ms, rec.process_creation_100ns)
+            && reclaim_stale_discovery_file_if_unchanged(
+                &path,
+                &rec.token,
+                rec.created_at_ms,
+                &rec.endpoint,
+                now_ms,
+            )
+        {
+            continue;
+        }
+        live_scanned += 1;
+        if live_scanned > MAX_DISCOVERY_SCAN_FILES {
+            break;
+        }
         if let Some(dir_filter) = target_dir
             && !matches_target_dir(&rec, dir_filter)
         {
@@ -138,28 +150,59 @@ fn collect_supervisor_records(
     matched
 }
 
-fn reclaim_if_dead(path: &Path, rec: &SupervisorDiscoveryRecord) -> bool {
+pub(super) fn is_owned_process_record_alive_with<FOwned, FSame, FStart>(
+    pid: u32,
+    created_at_ms: u64,
+    creation_100ns: Option<u64>,
+    owned_alive: FOwned,
+    same_alive: FSame,
+    start_ms_fn: FStart,
+) -> bool
+where
+    FOwned: FnOnce(u32) -> bool,
+    FSame: FnOnce(u32, u64) -> bool,
+    FStart: FnOnce(u32) -> Option<u64>,
+{
     const PID_REUSE_CLOCK_SKEW_MS: u64 = 2_000;
-    let pid_reused = process_start_ms(rec.pid).is_some_and(|start_ms| {
-        start_ms > rec.created_at_ms.saturating_add(PID_REUSE_CLOCK_SKEW_MS)
-    });
-    if !pid_reused && is_pid_alive(rec.pid) {
+    if let Some(expected) = creation_100ns.filter(|&v| v != 0) {
+        return same_alive(pid, expected);
+    }
+    if !owned_alive(pid) {
         return false;
     }
-    if now_unix_ms().saturating_sub(rec.created_at_ms) < STALE_DISCOVERY_GRACE_MS {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(path) else {
+    if created_at_ms == 0 {
         return true;
-    };
-    if let Some(current) = SupervisorDiscoveryRecord::from_json_str(&raw)
-        && current.token == rec.token
-        && current.created_at_ms == rec.created_at_ms
-        && current.endpoint == rec.endpoint
-    {
-        let _ = fs::remove_file(path);
     }
-    true
+    !start_ms_fn(pid)
+        .is_some_and(|start_ms| start_ms > created_at_ms.saturating_add(PID_REUSE_CLOCK_SKEW_MS))
+}
+
+pub(crate) fn is_owned_process_record_alive(
+    pid: u32,
+    created_at_ms: u64,
+    creation_100ns: Option<u64>,
+) -> bool {
+    is_owned_process_record_alive_with(
+        pid,
+        created_at_ms,
+        creation_100ns,
+        is_owned_pid_alive,
+        is_same_process_alive,
+        process_start_ms,
+    )
+}
+
+fn reclaim_if_dead(path: &Path, rec: &SupervisorDiscoveryRecord) -> bool {
+    if is_owned_process_record_alive(rec.pid, rec.created_at_ms, rec.process_creation_100ns) {
+        return false;
+    }
+    reclaim_stale_discovery_file_if_unchanged(
+        path,
+        &rec.token,
+        rec.created_at_ms,
+        &rec.endpoint,
+        now_unix_ms(),
+    )
 }
 
 async fn connect_pipe(endpoint: &str, deadline: Instant) -> Result<NamedPipeClient, ErrorKind> {
@@ -394,5 +437,145 @@ pub(super) fn format_human_line(r: &Value, status_only: bool) -> String {
                 .unwrap_or("unknown reload error");
             format!("Reload failed for supervisor pid={pid}: {err}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::control::SupervisorDiscoveryRecord;
+    use super::{collect_supervisor_records_in_dir, is_owned_process_record_alive_with};
+    use agyrs_mcp::ipc::{IPC_PROTOCOL_VERSION, now_unix_ms};
+    use std::fs;
+
+    #[test]
+    fn legacy_record_reclaimed_when_owned_pid_returns_false_on_elevated_reuse() {
+        assert!(!is_owned_process_record_alive_with(
+            10348,
+            10_000,
+            None,
+            |_| false,
+            |_, _| unreachable!("legacy path uses owned_alive"),
+            |_| None,
+        ));
+    }
+
+    #[test]
+    fn legacy_record_detects_same_user_pid_reuse_via_start_ms() {
+        assert!(!is_owned_process_record_alive_with(
+            42,
+            10_000,
+            None,
+            |_| true,
+            |_, _| unreachable!("legacy path"),
+            |_| Some(12_500),
+        ));
+        assert!(is_owned_process_record_alive_with(
+            42,
+            10_000,
+            None,
+            |_| true,
+            |_, _| unreachable!("legacy path"),
+            |_| Some(11_000),
+        ));
+        assert!(is_owned_process_record_alive_with(
+            42,
+            0,
+            None,
+            |_| true,
+            |_, _| unreachable!("legacy path"),
+            |_| Some(1_700_000_000_000),
+        ));
+        assert!(!is_owned_process_record_alive_with(
+            42,
+            0,
+            None,
+            |_| false,
+            |_, _| unreachable!("legacy path"),
+            |_| None,
+        ));
+    }
+
+    #[test]
+    fn creation_100ns_record_uses_exact_process_identity() {
+        assert!(is_owned_process_record_alive_with(
+            42,
+            10_000,
+            Some(999_111),
+            |_| unreachable!("creation_100ns skips owned_alive"),
+            |pid, ts| pid == 42 && ts == 999_111,
+            |_| unreachable!("creation_100ns skips start_ms"),
+        ));
+        assert!(!is_owned_process_record_alive_with(
+            42,
+            10_000,
+            Some(999_111),
+            |_| unreachable!("creation_100ns skips owned_alive"),
+            |_, _| false,
+            |_| unreachable!("creation_100ns skips start_ms"),
+        ));
+    }
+
+    #[test]
+    fn collect_supervisor_records_reclaims_dead_and_finds_live_beyond_64() {
+        let base = std::env::temp_dir().join(format!(
+            "ag-sup-scan-{}-{}",
+            std::process::id(),
+            now_unix_ms() % 100_000
+        ));
+        let target = base.join("plugin");
+        let stale_other = base.join("other-plugin");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&stale_other).unwrap();
+        let now = now_unix_ms();
+
+        for i in 0..75u32 {
+            let pid = 20_000 + i;
+            let rec = SupervisorDiscoveryRecord {
+                version: IPC_PROTOCOL_VERSION,
+                pid,
+                endpoint: format!(r"\\.\pipe\agyrs-sup-dead-{pid}"),
+                token: format!("{pid:032x}"),
+                exe_path: stale_other.join("agyrs.exe").to_string_lossy().into_owned(),
+                plugin_root: Some(stale_other.to_string_lossy().into_owned()),
+                worker_pid: pid + 1,
+                worker_sha256: None,
+                created_at_ms: now.saturating_sub(60_000),
+                process_creation_100ns: None,
+            };
+            fs::write(
+                base.join(format!("supervisor-{pid}.json")),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let live_pid = 99_991u32;
+        let live_rec = SupervisorDiscoveryRecord {
+            version: IPC_PROTOCOL_VERSION,
+            pid: live_pid,
+            endpoint: format!(r"\\.\pipe\agyrs-sup-live-{live_pid}"),
+            token: format!("{live_pid:032x}"),
+            exe_path: target.join("agyrs.exe").to_string_lossy().into_owned(),
+            plugin_root: Some(target.to_string_lossy().into_owned()),
+            worker_pid: live_pid + 1,
+            worker_sha256: None,
+            created_at_ms: now.saturating_sub(10_000),
+            process_creation_100ns: Some(123456),
+        };
+        fs::write(
+            base.join(format!("supervisor-{live_pid}.json")),
+            serde_json::to_vec(&live_rec).unwrap(),
+        )
+        .unwrap();
+
+        let found = collect_supervisor_records_in_dir(&base, Some(&target), now, |pid, _, _| {
+            pid == live_pid
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.pid, live_pid);
+        assert!(!base.join("supervisor-20000.json").exists());
+        assert!(base.join(format!("supervisor-{live_pid}.json")).exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

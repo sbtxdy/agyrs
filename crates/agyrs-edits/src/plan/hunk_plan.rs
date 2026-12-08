@@ -315,8 +315,12 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
             .map(|&o| format_match_line_range(ctx.line_starts, o, ctx.norm_target.len(), ""))
             .collect::<Vec<_>>()
             .join(", ");
-        let snippets =
-            format_ambiguous_match_snippets(ctx.normalized_content, ctx.line_starts, &match_lines);
+        let snippets = format_ambiguous_match_snippets(
+            ctx.display_path,
+            ctx.normalized_content,
+            ctx.line_starts,
+            &match_lines,
+        );
         return SingleHunkOutcome::Error(format!(
             "{} hunk #{}: target matched {} times (lines: {lines}). Provide start_line/end_line, more surrounding context, or set replace_all: true.{snippets}",
             ctx.display_path,
@@ -345,7 +349,7 @@ fn resolve_single_hunk(ctx: &HunkMatchContext<'_>, stale: bool) -> SingleHunkOut
         return match_anchored_range_hunk(ctx, raw_end_target);
     }
     let outcome = if stale || ctx.hunk.patch_anchor.is_some() {
-        crate::plan::strict_match::match_exact(ctx)
+        crate::plan::strict_match::match_exact(ctx, stale)
     } else if ctx.hunk.regex {
         match_regex_hunk(ctx)
     } else {
@@ -609,7 +613,7 @@ pub(crate) fn plan_hunks_for_content(
                     let near = hunk
                         .patch_anchor
                         .as_ref()
-                        .map(|anchor| anchor.old_start)
+                        .and_then(|anchor| anchor.old_start)
                         .or(hunk.start_line);
                     let snippet = crate::plan::closest_region::revision_context(
                         normalized_content,
@@ -624,7 +628,10 @@ pub(crate) fn plan_hunks_for_content(
                     err = format!("{err} [rev:{rev}]{mismatch_hints}\n{snippet}");
                 } else {
                     if hunk.patch_anchor.is_some() && err.contains("exact target text not found") {
-                        let near = hunk.patch_anchor.as_ref().map(|anchor| anchor.old_start);
+                        let near = hunk
+                            .patch_anchor
+                            .as_ref()
+                            .and_then(|anchor| anchor.old_start);
                         let mismatch_hints = build_exact_not_found_hints(&ctx);
                         let snippet = crate::plan::closest_region::revision_context(
                             normalized_content,

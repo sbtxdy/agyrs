@@ -536,6 +536,7 @@ pub struct WslSpawnOptions {
     pub merge_stderr: bool,
     pub session_id: Option<u64>,
     pub session_close: Option<CancellationToken>,
+    pub extra_env: Vec<(String, String)>,
 }
 
 pub(super) struct ControlInit {

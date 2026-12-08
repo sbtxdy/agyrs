@@ -356,7 +356,9 @@ pub(crate) fn try_run_indexed_glob(
         let display_rel = rel_prefix
             .as_deref()
             .map(|prefix| format!("{prefix}/{rel_from_search}"));
-        (is_dir || type_matcher.matches(rel_from_search))
+        (is_dir
+            || (type_matcher.matches(rel_from_search)
+                && query.includes_test_path(search_root, rel_from_search)))
             && pattern_filter.matches_paths(rel_from_search, display_rel.as_deref(), is_dir)
             && extra_glob_filter.as_ref().is_none_or(|extra| {
                 extra.matches_paths(rel_from_search, display_rel.as_deref(), is_dir)
@@ -518,7 +520,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
     if !state.initialized
         || state.has_symlinks
         || state.catalog_truncated
-        || !state.content_loaded
+        || !state.covers_search_content(&sub_prefix, query.file_type.as_deref())
         || state.content_partial
         || has_blind_spot_scope_mismatch(&state, &sub_prefix, query, &[glob_filter.as_ref()])
         || !is_indexed_subdir_tracked(&state, &sub_prefix)
@@ -538,6 +540,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 &type_matcher,
                 glob_filter.as_ref(),
                 rel_prefix_non_empty,
+                search_root,
                 rel_sub,
                 false,
             )
@@ -815,7 +818,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         } else {
             let state_guard = repo.read_state();
             if state_guard.catalog_generation != expected_generation
-                || !state_guard.content_loaded
+                || !state_guard.covers_search_content(&sub_prefix, query.file_type.as_deref())
                 || state_guard.content_partial
                 || state_guard.has_symlinks
                 || state_guard.catalog_truncated
@@ -882,7 +885,8 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 } else {
                     let state_guard = repo.read_state();
                     if state_guard.catalog_generation != expected_generation
-                        || !state_guard.content_loaded
+                        || !state_guard
+                            .covers_search_content(&sub_prefix, query.file_type.as_deref())
                         || state_guard.content_partial
                         || state_guard.has_symlinks
                         || state_guard.catalog_truncated

@@ -67,16 +67,38 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
         if header.starts_with("--- ") || header.starts_with("diff --git ") {
             return Err(MULTI_FILE.into());
         }
-        let (start, old_len, new_len) =
-            hunk_header(header).ok_or("patch expected @@ -old[,len] +new[,len] @@ header")?;
-        if old_len == 0 {
+        let bounds = if header == "@@ @@" {
+            None
+        } else {
+            Some(
+                hunk_header(header)
+                    .ok_or("patch expected @@ -old[,len] +new[,len] @@ or @@ @@ header")?,
+            )
+        };
+        if matches!(bounds, Some((_, 0, _))) {
             return Err("patch needs context or a deleted line to anchor each hunk".into());
         }
         let (mut old, mut new) = (String::new(), String::new());
         let (mut old_count, mut new_count) = (0, 0);
         let mut changes = Vec::new();
         let mut change_start = None;
-        while old_count < old_len || new_count < new_len {
+        loop {
+            if let Some((_, old_len, new_len)) = bounds {
+                if old_count == old_len && new_count == new_len {
+                    break;
+                }
+            } else {
+                // A count-free body terminates only at a hunk or file section boundary.
+                let Some(&next) = lines.peek() else { break };
+                if next.starts_with("@@") || next.starts_with("diff --git ") {
+                    break;
+                }
+                if next.starts_with("--- ")
+                    && lines.clone().nth(1).is_some_and(|s| s.starts_with("+++ "))
+                {
+                    return Err(MULTI_FILE.into());
+                }
+            }
             let line = lines
                 .next()
                 .ok_or("patch ended before declared hunk line counts")?;
@@ -96,11 +118,23 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
             }
             let at_eof = lines.next_if(|s| *s == NO_NEWLINE).is_some();
             for (include, buf, count, limit, eof) in [
-                (use_old, &mut old, &mut old_count, old_len, &mut old_eof),
-                (use_new, &mut new, &mut new_count, new_len, &mut new_eof),
+                (
+                    use_old,
+                    &mut old,
+                    &mut old_count,
+                    bounds.map(|(_, len, _)| len),
+                    &mut old_eof,
+                ),
+                (
+                    use_new,
+                    &mut new,
+                    &mut new_count,
+                    bounds.map(|(_, _, len)| len),
+                    &mut new_eof,
+                ),
             ] {
                 if include {
-                    if *eof || *count == limit {
+                    if *eof || Some(*count) == limit {
                         return Err("patch hunk exceeds its declared count or EOF marker".into());
                     }
                     *count += 1;
@@ -120,7 +154,7 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
         }
         hunks.push(EditHunk {
             patch_anchor: Some(PatchAnchor {
-                old_start: start,
+                old_start: bounds.map(|(start, _, _)| start),
                 changes,
             }),
             target: old,

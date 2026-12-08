@@ -29,13 +29,95 @@ pub async fn run_affected_tests(
     config: agyrs_core::ToolRuntimeConfig,
     analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
 ) -> agyrs_core::ToolOutput {
-    if paths.is_empty() || base.is_some() {
+    run_affected_tests_request(paths, base, false, cwd, config, analyzer).await
+}
+
+/// Query explicit paths without Git, or reuse diff analysis (including `staged`) to select changed paths.
+pub async fn run_affected_tests_request(
+    paths: Vec<String>,
+    base: Option<String>,
+    staged: bool,
+    cwd: &std::path::Path,
+    config: agyrs_core::ToolRuntimeConfig,
+    analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
+) -> agyrs_core::ToolOutput {
+    run_affected_tests_inner(paths, base, staged, None, cwd, config, analyzer).await
+}
+
+/// JSON-dispatched entrypoint for `affected_tests` (used by resident IPC forwarding).
+pub async fn run_affected_tests_json(
+    args: serde_json::Value,
+    cwd: &std::path::Path,
+    config: agyrs_core::ToolRuntimeConfig,
+    analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
+) -> agyrs_core::ToolOutput {
+    let empty = serde_json::Map::new();
+    let obj = match &args {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => &empty,
+        _ => {
+            return agyrs_core::ToolOutput::err(
+                "Error: 'affected_tests' arguments must be a JSON object.",
+            );
+        }
+    };
+    const KEYS: &[&str] = &["cwd", "paths", "base", "staged", "max_chars"];
+    if let Err(err_out) = workspace_io::reject_unknown_keys(obj, KEYS, "affected_tests") {
+        return err_out;
+    }
+    let staged = match agyrs_core::args::parse_strict_optional_bool(obj.get("staged"), "staged") {
+        Ok(v) => v.unwrap_or(false),
+        Err(msg) => return agyrs_core::ToolOutput::err(msg),
+    };
+    let max_chars =
+        match agyrs_core::args::parse_strict_optional_usize(obj.get("max_chars"), "max_chars") {
+            Ok(v) => v,
+            Err(msg) => return agyrs_core::ToolOutput::err(msg),
+        };
+    let base = match obj.get("base") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => (!s.trim().is_empty()).then(|| s.clone()),
+        Some(_) => {
+            return agyrs_core::ToolOutput::err("Error: 'base' must be a git ref or range string.");
+        }
+    };
+    let paths = match obj.get("paths") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(raw) => {
+            let opts = agyrs_core::args::PathListOptions {
+                tool_name: "affected_tests",
+                example_json: r#"{"paths":["src/lib.rs"]}"#,
+                fallback_advice: "supply file paths or a valid git diff scope.",
+                max_items: MAX_DIFF_IMPACT_PATHS,
+                item_label: "path string",
+            };
+            match agyrs_core::args::parse_path_list(raw, &opts) {
+                Ok(v) => v,
+                Err(msg) => return agyrs_core::ToolOutput::err(msg),
+            }
+        }
+    };
+    run_affected_tests_inner(paths, base, staged, max_chars, cwd, config, analyzer).await
+}
+
+async fn run_affected_tests_inner(
+    paths: Vec<String>,
+    base: Option<String>,
+    staged: bool,
+    max_chars: Option<usize>,
+    cwd: &std::path::Path,
+    config: agyrs_core::ToolRuntimeConfig,
+    analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
+) -> agyrs_core::ToolOutput {
+    if paths.is_empty() || base.is_some() || staged {
         return diff_impact::run_diff_analysis(
             DiffImpactRequest {
                 paths,
                 base,
+                staged,
                 with_tests: true,
                 with_callers: false,
+                max_chars,
                 ..DiffImpactRequest::default()
             },
             cwd,
@@ -45,5 +127,13 @@ pub async fn run_affected_tests(
         )
         .await;
     }
-    affected_tests::for_paths(paths, MAX_DIFF_IMPACT_PATHS, cwd, config, analyzer).await
+    affected_tests::for_paths(
+        paths,
+        MAX_DIFF_IMPACT_PATHS,
+        max_chars,
+        cwd,
+        config,
+        analyzer,
+    )
+    .await
 }

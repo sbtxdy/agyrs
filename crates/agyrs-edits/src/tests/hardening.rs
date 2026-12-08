@@ -100,6 +100,33 @@ async fn gb18030_hunk_edit_preserves_encoding_and_crlf_and_rejects_unmappable_at
 }
 
 #[tokio::test]
+async fn create_honors_explicit_utf8_bom_and_overwrite_preserves_disk_bom() {
+    let dir = TestDir::new("create-bom");
+    let body = "Write-Output '中文'\r\n";
+    for (file, bom) in [("bom.ps1", "\u{feff}"), ("plain.ps1", "")] {
+        let path = dir.path().join(file);
+        for (overwrite, prefix, suffix) in [
+            (false, bom, ""),
+            (
+                true,
+                if bom.is_empty() { "\u{feff}" } else { "" },
+                "# changed\r\n",
+            ),
+        ] {
+            let request = json!({"edits": [{
+                "path": file, "create": format!("{prefix}{body}{suffix}"), "overwrite": overwrite
+            }]});
+            let out = run_apply_edits(request, dir.path(), default_cfg()).await;
+            assert!(!out.is_error, "{}", out.text);
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                format!("{bom}{body}{suffix}").as_bytes()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn gb18030_create_overwrite_preserves_encoding_while_corrupt_bytes_allow_utf8_recovery() {
     let dir = TestDir::new("gb18030-overwrite");
     let gb_file = dir.path().join("cfg.ini");

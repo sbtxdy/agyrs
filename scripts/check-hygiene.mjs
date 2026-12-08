@@ -560,6 +560,9 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#39", name: "js_test_titles_are_changed_symbols_without_callers" },
   { id: "#40", name: "finds_js_directory_tests_and_cargo_contracts_without_project_specific_names" },
   { id: "#41", name: "snapshot_honors_workspace_ignore_files_in_precedence_order" },
+  { id: "#42", name: "stale_patch_requires_unique_context_across_section_moves" },
+  { id: "#43", name: "thin_binary_recommendation_runs_package_tests_and_explains_zero_cases" },
+  { id: "#44", name: "create_honors_explicit_utf8_bom_and_overwrite_preserves_disk_bom" },
 ];
 
 function checkRequiredRegressionTests() {

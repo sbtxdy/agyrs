@@ -40,6 +40,13 @@ impl Obj {
         self
     }
 
+    fn verify_compact(self, desc: &str) -> Self {
+        self.p(
+            "verify_compact",
+            json!({"enum": [true, false, "on_fail"], "description": desc}),
+        )
+    }
+
     fn bool(self, name: &str, desc: &str) -> Self {
         let val = if desc.is_empty() {
             json!({ "type": "boolean" })
@@ -197,12 +204,31 @@ fn exec_options_schema() -> Value {
             "Head bytes.",
         )
         .bool("merge_stderr", DESC_MERGE_STDERR)
+        .verify_compact("Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).")
         .bool(
-            "verify_compact",
-            "Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).",
+            "digest",
+            "Structure digest for JSON/CSV/text (keeps log_id; excludes verify_compact/filter_regex/tail_*).",
         )
         .enm("encoding", &["auto", "utf-16le", "gb18030"], DESC_OUTPUT_ENC)
         .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
+}
+
+fn exec_options_schema_compact() -> Value {
+    let mut schema = exec_options_schema();
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "description".to_string(),
+            json!("Item overrides (same fields as top-level options)."),
+        );
+        if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+            for val in props.values_mut() {
+                if let Some(prop_obj) = val.as_object_mut() {
+                    prop_obj.remove("description");
+                }
+            }
+        }
+    }
+    schema
 }
 
 fn job_start_options_schema() -> Value {
@@ -246,9 +272,12 @@ fn log_options_schema() -> Value {
             MAX_MATCHES_CAP as u64,
             "Max matches (default 100).",
         )
-        .bool(
-            "verify_compact",
+        .verify_compact(
             "Compact build/test logs + first-error context (excludes filter_regex/tail_*).",
+        )
+        .bool(
+            "digest",
+            "Structure digest for JSON/CSV/text (excludes verify_compact/filter_regex/tail_*/offsets).",
         )
         .build_desc("Byte page, tail, or RE2 filter.")
 }
@@ -314,6 +343,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 
     let batch_item = Obj::new()
+        .str_len("id", 1, 32, "Node ID ($OUT_<id>/$FILE_<id>).")
         .str_len("name", 1, 64, "Label.")
         .nonempty("command", "Source.")
         .p(
@@ -324,12 +354,31 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .enm("shell", &RUNTIME_NAMES, "Item shell override.")
         .timeout("Item lifetime ms.")
         .bool("login", "Item bash login.")
+        .p("options", exec_options_schema_compact())
+        .p(
+            "after",
+            prop_arr(
+                1,
+                MAX_BATCH_COMMANDS - 1,
+                json!({ "type": "string", "minLength": 1, "maxLength": 32 }),
+                "Wait for succeeded IDs.",
+            ),
+        )
+        .p(
+            "after_any",
+            prop_arr(
+                1,
+                MAX_BATCH_COMMANDS - 1,
+                json!({ "type": "string", "minLength": 1, "maxLength": 32 }),
+                "Wait for settled IDs.",
+            ),
+        )
         .build_req(&["command"]);
     let batch_commands = json!({
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_BATCH_COMMANDS,
-        "description": "Independent commands; item fields override top-level defaults.",
+        "description": "Commands (optional DAG via id/after/after_any); item fields override defaults.",
         "items": batch_item,
     });
 
@@ -353,7 +402,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-16 commands (default concurrency 8). For sequential gates set concurrency=1 and fail_fast=true. Failures set ok=false and populate failure_summary.",
+            "Run 1-16 commands (default concurrency 8; optional DAG via id/after/after_any passing $OUT_<id>/$FILE_<id>). Failures set ok=false and populate failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
@@ -425,10 +474,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     "include_output",
                     "Include output (default !ready; auto-tail on fail/timeout).",
                 )
-                .bool(
-                    "verify_compact",
-                    "Compact exited build/test logs + first-error context.",
-                )
+                .verify_compact("Compact exited build/test logs + first-error context.")
                 .build_req(&["job_id"]),
         ),
         tool_entry(
@@ -536,6 +582,16 @@ pub(crate) fn reject_v3_legacy_keys(val: &Value) -> Result<(), String> {
                 check_obj(obj)?;
             }
         }
+        if let Some(commands) = root.get("commands").and_then(Value::as_array) {
+            for item in commands {
+                if let Some(obj) = item.as_object() {
+                    check_obj(obj)?;
+                    if let Some(opts) = obj.get("options").and_then(Value::as_object) {
+                        check_obj(opts)?;
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -560,5 +616,34 @@ mod tests {
             job_wait["inputSchema"]["properties"]["include_output"]["description"],
             json!("Include output (default !ready; auto-tail on fail/timeout).")
         );
+    }
+
+    #[test]
+    fn exec_batch_item_options_omits_nested_descriptions_while_preserving_constraints() {
+        let exec_def = tool_definition_by_name("exec").expect("exec must exist");
+        let batch_def = tool_definition_by_name("exec_batch").expect("exec_batch must exist");
+
+        let full_props = exec_def["inputSchema"]["properties"]["options"]["properties"]
+            .as_object()
+            .expect("exec options properties");
+        let top_batch_props = batch_def["inputSchema"]["properties"]["options"]["properties"]
+            .as_object()
+            .expect("exec_batch top-level options properties");
+        assert_eq!(top_batch_props, full_props);
+
+        let item_opts =
+            &batch_def["inputSchema"]["properties"]["commands"]["items"]["properties"]["options"];
+        assert_eq!(item_opts["additionalProperties"], json!(false));
+        let compact_props = item_opts["properties"]
+            .as_object()
+            .expect("commands[].options properties");
+        assert_eq!(compact_props.len(), full_props.len());
+        for (key, full_val) in full_props {
+            let compact_val = compact_props.get(key).expect("same option key");
+            let mut stripped = full_val.clone();
+            stripped.as_object_mut().unwrap().remove("description");
+            assert_eq!(compact_val, &stripped, "mismatch for key {key}");
+            assert!(compact_val.get("description").is_none());
+        }
     }
 }

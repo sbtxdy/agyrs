@@ -1,6 +1,6 @@
 use super::request::Selector;
 use crate::render::filter::{
-    FlatSymbol, SymbolFilter, filter_and_flatten_symbols, is_bare_top_level_symbol,
+    FlatSymbol, KindFilter, SymbolFilter, filter_and_flatten_symbols, is_bare_top_level_symbol,
 };
 use agyrs_core::OutlineSymbol;
 use std::fmt::Write;
@@ -8,6 +8,7 @@ use std::fmt::Write;
 #[derive(Clone)]
 pub(super) struct SliceMember {
     order: usize,
+    is_symbol: bool,
     start: usize,
     end: usize,
     anchor: usize,
@@ -54,6 +55,9 @@ pub(super) struct Window {
 }
 
 impl Window {
+    pub(super) fn has_symbol(&self) -> bool {
+        self.members.iter().any(|m| m.is_symbol)
+    }
     pub(super) fn orders(&self) -> Vec<usize> {
         self.members.iter().map(|m| m.order).collect()
     }
@@ -139,13 +143,16 @@ fn ambiguous_symbol(name: &str, flat: &[FlatSymbol], byte_cap: usize) -> String 
 fn resolve_symbol_selector(
     name: &str,
     context: usize,
+    kind: Option<&str>,
     symbols: &[OutlineSymbol],
     rust_source: Option<&str>,
     byte_cap: usize,
 ) -> Result<ResolvedRange, String> {
     let names = [name.to_owned()];
     let (_, filter) = SymbolFilter::compile_request(None, Some(names.as_slice()))?;
-    let flat = filter_and_flatten_symbols(symbols, false, filter.as_ref(), None);
+    let kind = kind.map(|s| [s.to_owned()]);
+    let kinds = KindFilter::compile(kind.as_ref().map(|k| k.as_slice()))?;
+    let flat = filter_and_flatten_symbols(symbols, false, filter.as_ref(), kinds.as_ref());
     let mut hits = flat.iter().filter(|s| s.is_match);
     let sym = hits
         .next()
@@ -153,7 +160,7 @@ fn resolve_symbol_selector(
     if hits.next().is_some() {
         let candidates = if let Some(source) = rust_source {
             let rich = crate::ts::extract::rust_symbols_with_conditions(source);
-            filter_and_flatten_symbols(&rich, false, filter.as_ref(), None)
+            filter_and_flatten_symbols(&rich, false, filter.as_ref(), kinds.as_ref())
         } else {
             flat
         };
@@ -166,6 +173,16 @@ fn resolve_symbol_selector(
         hit: None,
         label: name.to_owned(),
     })
+}
+
+pub(crate) fn resolve_edit_symbol(
+    name: &str,
+    symbols: &[OutlineSymbol],
+    rust_source: Option<&str>,
+    byte_cap: usize,
+) -> Result<(usize, usize), String> {
+    resolve_symbol_selector(name, 0, None, symbols, rust_source, byte_cap)
+        .map(|range| (range.start, range.end))
 }
 
 pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<Window> {
@@ -236,9 +253,18 @@ pub(super) fn merge_selectors(
                 hit: Some(*line),
                 label: format!("around L{line}"),
             }),
-            Selector::Symbol { name, context } => {
-                resolve_symbol_selector(name, *context, symbols, rust_source, byte_cap)
-            }
+            Selector::Symbol {
+                name,
+                kind,
+                context,
+            } => resolve_symbol_selector(
+                name,
+                *context,
+                kind.as_deref(),
+                symbols,
+                rust_source,
+                byte_cap,
+            ),
         };
         let range = match resolved {
             Ok(range) => range,
@@ -249,6 +275,7 @@ pub(super) fn merge_selectors(
         };
         members.push(SliceMember {
             order: *index,
+            is_symbol: matches!(selector, Selector::Symbol { .. }),
             start: range.start,
             end: range.end,
             anchor: range.anchor,

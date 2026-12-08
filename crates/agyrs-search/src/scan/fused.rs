@@ -328,6 +328,7 @@ pub(crate) fn run_fused_text_group(
                 &item.type_matcher,
                 item.glob_filter.as_ref(),
                 display_prefix,
+                &group_key.search_root,
                 raw_rel,
                 false,
             ) {

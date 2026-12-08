@@ -20,7 +20,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
-           agyrs affected-tests [--base REF] [PATHS...]             Suggest narrowly scoped tests\n\
+           agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
            agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
@@ -153,7 +153,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "affected-tests" => Some(
-            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [--max-bytes N] [--timeout SEC] [PATHS...]\nExplicit paths work without Git. With --base, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
+            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [--staged] [--max-bytes N] [--timeout SEC] [--no-ipc] [PATHS...]\nExplicit paths work without Git. With --base or --staged, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
         ),
         "read" => Some(
             "Usage: agyrs read [OPTIONS] <SLICES...>\n\
@@ -173,6 +173,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Options:\n\
                --cwd <DIR>              Workspace root (default: current dir)\n\
+               --kind <KIND>            Filter positional symbol slices by kind\n\
                -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
                --max-chars <N>          Character budget within max-bytes\n\
@@ -213,6 +214,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -w, --word               Whole ASCII identifier matching (text and regex)\n\
                --enclosing              Annotate AST enclosing symbols and def/ref counts\n\
                --role <ROLE>            Filter AST enclosing role: all (default) | def | ref\n\
+               --definition-body        Include short definitions and their edit revision\n\
+               --exclude-tests          Skip conventional test files (inline tests remain)\n\
                --no-comments            Exclude matches inside AST comments\n\
                --no-strings             Exclude matches inside AST string literals\n\
                --code-only              Shorthand for --no-comments --no-strings\n\
@@ -250,6 +253,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --strict-rev             Fail on stale expected_rev instead of auto-rebasing unique hunks\n\
                --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
                --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd / writable dirs)\n\
+               --verify-shell <SHELL>   Verify using bash, pwsh, or python\n\
+               --verify-foreground-wait-ms <MS> Return job_id after this wait with resident job_wait and rollback off\n\
                --verify-timeout-ms <MS> Inline verify timeout in ms (1000..=150000, default: 60000)\n\
                --max-verify-chars <N>   Max chars reserved for verify output\n\
                --read-only-dir <DIR>    Forbid edits under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\

@@ -606,10 +606,20 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
         None
     };
 
-    if !status_ok && !log_ok && !(status_res.timed_out && fallback_branch.is_some()) {
+    let ownership_refused = !status_ok
+        && status_res.stderr.lines().any(|line| {
+            line.starts_with("fatal: detected dubious ownership in repository")
+                || line
+                    .trim_start()
+                    .starts_with("git config --global --add safe.directory ")
+        });
+    if !status_ok
+        && !log_ok
+        && !((status_res.timed_out || ownership_refused) && fallback_branch.is_some())
+    {
         return None;
     }
-    if is_nested && !status_ok && head_confirmed_missing {
+    if is_nested && !status_ok && head_confirmed_missing && !ownership_refused {
         return None;
     }
 
@@ -701,7 +711,9 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
 
     let mut parts = vec![header_line];
     if !status_ok {
-        parts.push(if status_res.timed_out {
+        parts.push(if ownership_refused {
+            "Working tree: unknown (Git refused dubious ownership; review the repository owner and Git safe.directory setting)".to_string()
+        } else if status_res.timed_out {
             "Working tree: unknown (git status timed out)".to_string()
         } else {
             "Working tree: unknown (git status failed)".to_string()

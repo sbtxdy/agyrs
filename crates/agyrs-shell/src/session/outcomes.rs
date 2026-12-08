@@ -68,6 +68,8 @@ pub struct ExecOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -294,6 +296,8 @@ pub struct BatchSuccessLogRow {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BatchNotStartedItem {
     pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub status: &'static str,

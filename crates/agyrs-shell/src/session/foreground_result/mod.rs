@@ -246,6 +246,7 @@ pub(crate) fn assemble_completed_result(
     let mut clipped_starts: (Option<u64>, Option<u64>) = (None, None);
     let mut overlap = PreviewOverlap::default();
     let mut used_verify_compact = false;
+    let mut used_digest = false;
 
     if !one_shot && ctx.omit_passing_output() && !failed {
         let head_budget = preview_budget.clamp(1, OUTPUT_CAP_BYTES) as u64;
@@ -260,10 +261,21 @@ pub(crate) fn assemble_completed_result(
                 spill_errors.set(stream, err);
             }
         }
-    } else if options.verify_compact == Some(true)
+    } else if options
+        .verify_compact
+        .unwrap_or_default()
+        .applies(failed || snapshot.killed_by.is_some())
         && apply_verify_compact(handle, snapshot, ctx, &mut outcome)
     {
         used_verify_compact = true;
+        unread_streams = captured_streams(handle);
+        any_truncated |= unread_streams
+            .iter()
+            .any(|&s| stream_channel(handle, s).total_bytes() > 0);
+    } else if options.digest == Some(true)
+        && crate::session::verify_compact::apply_output_digest(handle, ctx, &mut outcome)
+    {
+        used_digest = true;
         unread_streams = captured_streams(handle);
         any_truncated |= unread_streams
             .iter()
@@ -381,6 +393,7 @@ pub(crate) fn assemble_completed_result(
         let use_head_offsets = !line_selection
             && !omit_passing
             && !used_verify_compact
+            && !used_digest
             && options.tail_bytes.is_none();
 
         if !unread_streams.is_empty() {
@@ -439,6 +452,8 @@ pub(crate) fn assemble_completed_result(
                         &mut outcome,
                         budget,
                     );
+                } else if used_digest {
+                    crate::session::verify_compact::shrink_digest_to_budget(&mut outcome, budget);
                 } else {
                     shrink_non_head_outcome_to_budget(&mut outcome, ctx, budget);
                 }
@@ -625,7 +640,7 @@ pub(crate) fn assemble_handoff_result(
         kill_failed,
         reachable_exits,
         silence_diag,
-        verify_compact: req.options.verify_compact == Some(true),
+        verify_compact: req.options.verify_compact == Some(crate::exec::VerifyCompact::Always),
     }));
     if !line_selection
         && req.compact != Some(false)
@@ -699,6 +714,7 @@ mod tests {
                     command,
                     cwd: dir,
                     wsl_context: None,
+                    extra_env: Vec::new(),
                     env: Vec::new(),
                     stdin: None,
                     login: false,
@@ -942,6 +958,7 @@ mod tests {
                     command: "sleep 30".to_string(),
                     cwd: dir,
                     wsl_context: None,
+                    extra_env: Vec::new(),
                     env: Vec::new(),
                     stdin: None,
                     login: false,

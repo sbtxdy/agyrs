@@ -35,6 +35,9 @@ pub fn run(args: Vec<String>) -> ! {
         }
         run_code_entry(args);
     }
+    agyrs_mcp::ipc::register_owned_process_alive(
+        supervisor::reload_cli::is_owned_process_record_alive,
+    );
     if matches!(first, Some("session-start" | "hook-post-tool")) {
         run_code_entry(args);
     }
@@ -182,6 +185,7 @@ pub fn run(args: Vec<String>) -> ! {
     match sub.as_str() {
         "diff_impact" => sub = "diff-impact".to_owned(),
         "dep_graph" => sub = "dep-graph".to_owned(),
+        "affected_tests" => sub = "affected-tests".to_owned(),
         _ => {}
     }
     if !is_cli_subcommand(&sub) {

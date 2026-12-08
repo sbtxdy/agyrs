@@ -19,8 +19,8 @@ const options = { timeout: 45_000 }
 const original = 'original\n'
 const edited = 'edited\n'
 
-async function connect(testContext, extraArgs = []) {
-  const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-test-'))
+async function connect(testContext, extraArgs = [], workspaceParent = tmpdir()) {
+  const dir = mkdtempSync(join(workspaceParent, 'agyrs-unified-test-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-unified-state-'))
   writeFileSync(join(dir, 'subject.txt'), original)
   const client = new NativeStdioMcpClient({ name: 'unified-cross-engine', version: '1' })
@@ -139,6 +139,167 @@ test('a checkpoint restores selected bytes and refuses a later manual edit', opt
   await checked('checkpoint', { ...rollback, force:true })
   assert.equal(readFileSync(file,'utf8'), original)
   assert.equal(readFileSync(join(dir,'other.txt'),'utf8'), 'keep\n')
+})
+
+test('resident search follows file name casing through edits and checkpoint rollback', options, async t => {
+  // The system temp directory uses a fresh catalog walk on each access. Exercise the watcher here.
+  const { client, dir, state } = await connect(t, [], join(root, 'target'))
+  mkdirSync(join(dir, '.git'))
+  const names = ['widget.ts', 'Widget.ts', 'WIDGET.ts']
+  const queries = [
+    ...names.map(pattern => ({ type: 'glob', pattern, case_sensitive: true })),
+    { type: 'text', pattern: 'widget-content-' },
+  ]
+  async function checked(session, name, args) {
+    const result = await call(session, name, { cwd: dir, ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    return text(result)
+  }
+  async function compareWithFreshSession(name, content) {
+    const warm = await checked(client, 'batch_search', { queries })
+    const fresh = new NativeStdioMcpClient({ name: 'cold-search', version: '1' })
+    try {
+      await fresh.connect({
+        command: executable, args: ['mcp', '--workspace', dir], cwd: dir,
+        env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+      })
+      assert.equal(warm, await checked(fresh, 'batch_search', { queries }))
+    } finally {
+      await fresh.close()
+    }
+    if (name) {
+      assert.ok(warm.includes(`\n${name}\n  1: ${content}`), warm)
+    }
+  }
+  await compareWithFreshSession()
+  await checked(client, 'apply_edits', { edits: [{ path: names[0], create: 'widget-content-0\n' }] })
+  await compareWithFreshSession(names[0], 'widget-content-0')
+  await checked(client, 'checkpoint', { action: 'mark', label: 'before-case-renames' })
+  for (let i = 1; i < names.length; i++) {
+    const before = `widget-content-${i - 1}`
+    const after = `widget-content-${i}`
+    await checked(client, 'apply_edits', { edits: [{ path: names[i - 1], rename_to: names[i] }] })
+    await compareWithFreshSession(names[i], before)
+    await checked(client, 'apply_edits', { edits: [{ path: names[i], target: before, replacement: after }] })
+    await compareWithFreshSession(names[i], after)
+  }
+  await checked(client, 'checkpoint', { action: 'rollback', target: 'before-case-renames' })
+  await compareWithFreshSession(names[0], 'widget-content-0')
+})
+
+test('read then edit preserves mixed line endings and a newer manual edit', options, async t => {
+  const { client, dir, state } = await connect(t)
+  const path = '双语.txt'
+  const file = join(dir, path)
+  const encoded = body => Buffer.from('\uFEFF' + body, 'utf16le')
+  const initial = '备注\r\n名称=旧\r\n保留中文\n值=旧\r\n尾行'
+  writeFileSync(file, encoded(initial))
+
+  const cliRead = spawnSync(executable, ['read', '--no-ipc', path], {
+    cwd: dir, encoding: 'utf8', timeout: 5000, windowsHide: true,
+    env: { ...process.env, LOCALAPPDATA: state, XDG_STATE_HOME: state },
+  })
+  assert.equal(cliRead.status, 0, cliRead.stderr)
+  const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path }] })
+  assert.equal(Boolean(read.isError), false, text(read))
+  assert.ok(cliRead.stdout.includes('保留中文'), cliRead.stdout)
+  assert.ok(text(read).includes('保留中文'), text(read))
+  const rev = createHash('sha256').update(initial.replaceAll('\r\n', '\n')).digest('hex').slice(0, 12)
+  assert.ok(cliRead.stdout.includes('rev:' + rev), cliRead.stdout)
+  assert.ok(text(read).includes('rev:' + rev), text(read))
+
+  const manual = initial.replace('备注', '手工备注')
+  const target = '名称=旧\n保留中文\n值=旧'
+  const replacement = '名称=新\n保留中文\n值=新'
+  const request = { cwd: dir, edits: [{ path, expected_rev: rev, target, replacement }] }
+  const ambiguous = encoded(manual + '\n' + target)
+  writeFileSync(file, ambiguous)
+  const conflict = await call(client, 'apply_edits', request)
+  assert.equal(conflict.isError, true, text(conflict))
+  assert.match(text(conflict), /ambiguous/)
+  assert.deepEqual(readFileSync(file), ambiguous)
+
+  writeFileSync(file, encoded(manual))
+  const applied = await call(client, 'apply_edits', request)
+  assert.equal(Boolean(applied.isError), false, text(applied))
+  assert.deepEqual(readFileSync(file), encoded('手工备注\r\n名称=新\r\n保留中文\n值=新\r\n尾行'))
+})
+
+test('foreground handoff pages both Chinese output streams through the final error', options, async t => {
+  const { client, dir } = await connect(t)
+  const stdout = '标准输出😀\n'.repeat(19)
+  const stderr = '警告🌱\n'.repeat(11) + '最后一条错误\n'
+  writeFileSync(join(dir, 'produce.mjs'), [
+    "import { appendFileSync, existsSync } from 'node:fs'",
+    "import { setTimeout as delay } from 'node:timers/promises'",
+    "appendFileSync('launches.txt', 'once\\n')",
+    "while (!existsSync('continue')) await delay(10)",
+    'process.stdout.write(' + JSON.stringify(stdout) + ')',
+    'process.stderr.write(' + JSON.stringify(stderr) + ')',
+    'process.exitCode = 23',
+  ].join('\n'))
+
+  const started = await shell(client, 'exec', {
+    cwd: dir, command: 'node produce.mjs', foreground_wait_ms: 50, timeout_ms: 10000,
+  })
+  assert.ok(started.still_running && started.job_id, JSON.stringify(started))
+  writeFileSync(join(dir, 'continue'), '')
+  const finished = await shell(client, 'job_wait', { job_id: started.job_id, wait_ms: 5000 })
+  assert.equal(finished.exit_code, 23)
+  for (const [stream, expected] of [['stdout', stdout], ['stderr', stderr]]) {
+    const cursorKey = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
+    const nextKey = stream === 'stdout' ? 'next_offset' : 'next_stderr_offset'
+    const bytes = Buffer.from(expected)
+    let cursor = 0
+    while (cursor < bytes.length) {
+      const page = await shell(client, 'log_read', {
+        job_id: started.job_id, stream, [cursorKey]: cursor,
+        options: { tail_bytes: 13, strip_ansi: false },
+      })
+      assert.equal(page.exit_code, 23)
+      assert.equal(page[stream + '_bytes'], bytes.length)
+      assert.equal(page[stream + '_offset'], cursor)
+      const next = page[nextKey]
+      assert.ok(next > cursor && next <= bytes.length, JSON.stringify(page))
+      assert.deepEqual(Buffer.from(page[stream]), bytes.subarray(cursor, next))
+      cursor = next
+    }
+  }
+  assert.equal(readFileSync(join(dir, 'launches.txt'), 'utf8'), 'once\n')
+})
+
+test('job_wait returns reusable offsets for every split of a readiness marker', options, async t => {
+  const { client, dir } = await connect(t)
+  const marker = 'READY'
+  for (const stream of ['stdout', 'stderr']) {
+    const cursor = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
+    for (let split = 1; split < marker.length; split++) {
+      const gate = `continue-${stream}-${split}`
+      const prefix = 'service ' + marker.slice(0, split)
+      const command = [
+        'import pathlib, sys, time',
+        `print('${prefix}', file=sys.${stream}, end='', flush=True)`,
+        `while not pathlib.Path('${gate}').exists(): time.sleep(0.01)`,
+        `print('${marker.slice(split)}', file=sys.${stream}, flush=True)`,
+      ].join('\n')
+      const started = await shell(client, 'job_start', {
+        cwd: dir, shell: 'python', command, timeout_ms: 10000,
+        ready: { text: prefix, stream, line_end: false, wait_ms: 5000 },
+      })
+      assert.equal(started.wait_reason, 'matched')
+      const request = { job_id: started.job_id, ready: { text: marker, stream, line_end: false } }
+      const timeout = await call(client, 'job_wait', { ...request, wait_ms: 10, include_output: split % 2 === 0 })
+      assert.equal(Boolean(timeout.isError), false, text(timeout))
+      const partial = JSON.parse(text(timeout))
+      assert.equal(partial[cursor], timeout.structuredContent[cursor])
+      assert.equal(partial.wait_reason, 'timeout')
+      assert.ok(Number.isInteger(partial[cursor]) && partial[cursor] <= 'service '.length, JSON.stringify(partial))
+      writeFileSync(join(dir, gate), '')
+      const resumed = await shell(client, 'job_wait', { ...request, [cursor]: partial[cursor], wait_ms: 5000 })
+      assert.equal(resumed.wait_reason, 'matched')
+      assert.equal(resumed.match.text, marker)
+    }
+  }
 })
 
 test('inline rollback guards manual edits when apply runs outside the journal', options, t => {
@@ -263,6 +424,24 @@ test('a failed edit verification exposes all original bytes, one launch and the 
   assert.ok(records.some(row => row.audit_id === launches[0].audit_id && row.phase === 'finish' && row.exit_code === 23))
 })
 
+test('a clipped multi-file edit receipt preserves the verification job in both MCP outputs', options, async t => {
+  const { client, dir } = await connect(t)
+  const edits = Array.from({ length: 90 }, (_, i) => ({
+    path: i + '-' + 'long-name-'.repeat(12) + '.txt', create: 'ok\n',
+  }))
+  const result = await call(client, 'apply_edits', {
+    cwd: dir, edits, verify_shell: 'bash', verify: 'sleep 0.4 && echo verified',
+    verify_foreground_wait_ms: 5, verify_timeout_ms: 10000,
+  })
+  assert.equal(Boolean(result.isError), false, text(result))
+  const { effects, verify_status, job_id } = result.structuredContent
+  assert.equal(effects, 'applied')
+  assert.equal(verify_status, 'running')
+  assert.match(job_id, /^job-/)
+  assert.ok(text(result).split('\n')[0].includes(job_id), 'text-only host must see the handle on the first line')
+  const settled = await shell(client, 'job_wait', { job_id, wait_ms: 5000, verify_compact: false })
+  assert.equal(settled.exit_code, 0)
+})
 for (const reason of ['timeout', 'cancel']) {
   for (const rollback of [true, false]) {
     test(reason + ' kills the verification subtree and respects rollbackOnVerifyFail=' + rollback, options, async t => {

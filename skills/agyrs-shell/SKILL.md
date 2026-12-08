@@ -37,6 +37,8 @@ Check the current session's `tools/list` before using any MCP route in this guid
 
 ## Batches & Background Jobs
 
+Each `commands[]` item can override individual `options` fields. Unspecified fields inherit the batch defaults. Use `verify_compact: "on_fail"` for ordinary previews on success and compact diagnostics on failure.
+
 | Need | Tool & key parameters |
 | :--- | :--- |
 | Batch independent checks | Use `exec_batch`. For sequential gates set `concurrency: 1` and `fail_fast: true`. Inspect each item's result and continue handed-off jobs by ID. |

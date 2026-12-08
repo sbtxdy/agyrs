@@ -34,6 +34,7 @@ pub struct IpcServerOptions {
     pub runtime_dir: Option<PathBuf>,
     pub initial_roots: Option<Vec<PathBuf>>,
     pub plugin_root: Option<PathBuf>,
+    pub process_creation_100ns: Option<u64>,
 }
 
 /// Active IPC listener handle. Call `shutdown().await` before `std::process::exit` to stop
@@ -463,6 +464,15 @@ pub async fn start_ipc_server_for_tools(
     let pid = std::process::id();
     let discovery_path = runtime_dir.join(format!("session-{pid}.json"));
     let created_at_ms = now_unix_ms();
+    if let Some(is_alive) = super::owned_process_alive_hook() {
+        let _ = super::sweep_stale_discovery_files_with(
+            &runtime_dir,
+            &["session-", "supervisor-"],
+            pid,
+            created_at_ms,
+            is_alive,
+        );
+    }
     let active_roots_rx = server.subscribe_active_roots();
     let explicit_initial_roots = options
         .initial_roots
@@ -514,6 +524,7 @@ pub async fn start_ipc_server_for_tools(
         token: token.clone(),
         roots: initial_roots,
         created_at_ms,
+        process_creation_100ns: options.process_creation_100ns,
     };
     write_discovery_file_atomic(&discovery_path, &base_record)?;
 
@@ -1067,6 +1078,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: None,
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -1382,6 +1394,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![root.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await
@@ -1481,6 +1494,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![root.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await

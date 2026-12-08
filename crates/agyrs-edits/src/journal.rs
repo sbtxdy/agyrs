@@ -21,6 +21,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use storage::sweep_orphan_tx_dirs;
+
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 fn with_session<T>(
@@ -445,12 +447,13 @@ impl Recorded {
             if pending {
                 s.pending.insert(id);
             }
-            Ok(id)
+            let prev = s.resolve(root, "last")?;
+            Ok((id, prev))
         }) {
-            Ok(id) => Self {
+            Ok((id, prev)) => Self {
                 id: Some(id),
                 pending,
-                suffix: format!(" [tx: t{id:03}]"),
+                suffix: format!(" [tx: t{id:03}] [prev: t{prev:03}]"),
             },
             Err(err) => Self {
                 id: None,

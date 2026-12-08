@@ -11,7 +11,8 @@ use crate::jobs::registry::{JobRecord, OutputSnapshot, wait_for_job_event_since}
 use crate::jobs::service::StreamSelection;
 use crate::output::{OutputChannel, compile_log_pattern, legacy_fallback_encoding};
 use encoding_rs::Encoding;
-use error_abort::{AbortEngine, AbortHit, AbortQuery, error_abort_regex};
+pub(crate) use error_abort::error_abort_regex;
+use error_abort::{AbortEngine, AbortHit, AbortQuery};
 use regex::{Regex, RegexBuilder};
 use scanner::{LiteralStreamState, PageCfg, RegexLineState, utf16_len};
 use serde::{Deserialize, Serialize};
@@ -100,7 +101,7 @@ pub struct TextWaitOutcome {
     pub matched: Option<TextMatch>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub long_lines_skipped: usize,
-    #[serde(skip)]
+    #[serde(flatten)]
     pub search_resume: Option<SearchResume>,
 }
 

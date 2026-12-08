@@ -42,6 +42,8 @@ async fn prepare_apply_cli(
     let mut rollback_on_verify_fail: Option<bool> = None;
     let mut strict_rev: Option<bool> = None;
     let mut verify_cmd: Option<String> = None;
+    let mut verify_shell = None;
+    let mut verify_foreground_wait_ms = None;
     let mut verify_cwd: Option<String> = None;
     let mut verify_timeout_ms: Option<u64> = None;
     let mut max_verify_chars: Option<usize> = None;
@@ -101,6 +103,17 @@ async fn prepare_apply_cli(
                 }
                 verify_cwd = Some(raw);
             }
+            "--verify-shell" => verify_shell = Some(take_value(args, &mut i, inline_val, flag)?),
+            "--verify-foreground-wait-ms" => {
+                verify_foreground_wait_ms = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    flag,
+                    1,
+                    MAX_VERIFY_TIMEOUT_MS,
+                )?)
+            }
             "--verify-timeout-ms" => {
                 verify_timeout_ms = Some(take_int_flag(
                     args,
@@ -157,6 +170,12 @@ async fn prepare_apply_cli(
             "Error: `apply` JSON input must be an object ({edits:[...],...}) or bare edits array.",
         )
         .await?;
+    if let Some(shell) = verify_shell {
+        ipc_payload.insert("verify_shell".into(), json!(shell));
+    }
+    if let Some(ms) = verify_foreground_wait_ms {
+        ipc_payload.insert("verify_foreground_wait_ms".into(), json!(ms));
+    }
     let verify_present = verify_cmd.is_some()
         || verify_cwd.is_some()
         || ["verify", "verify_cwd"]
@@ -416,11 +435,11 @@ async fn run_apply_cli_with_services_and_ipc_dir(
             entered_at,
         )
         .await;
-    let may_have_mutated_disk = !dry_run
-        && (!out.is_error
-            || out.text.starts_with("Partial edit applied (")
-            || out.text.contains("incomplete rollback")
-            || out.text.contains("[effects: applied"));
+    let effects = out
+        .structured_content
+        .as_ref()
+        .and_then(|v| v["effects"].as_str());
+    let may_have_mutated_disk = !dry_run && effects != Some("none");
     if may_have_mutated_disk {
         for (target_cwd, paths) in mutated_groups {
             if let Some(dir) = ipc_runtime_dir {
@@ -645,6 +664,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![ws.clone(), extra.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             },
         )
         .await

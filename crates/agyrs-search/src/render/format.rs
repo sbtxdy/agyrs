@@ -149,6 +149,13 @@ fn line_prefix(line: &SearchLine) -> String {
 }
 
 pub fn format_annotated_line(line: &SearchLine, max_line_chars: usize) -> String {
+    if let Some(definition) = line.definition.as_ref() {
+        return format!(
+            "{}{}",
+            line_prefix(line),
+            definition.body.as_ref().unwrap_or(&definition.locator)
+        );
+    }
     format!(
         "{}{}",
         line_prefix(line),
@@ -268,6 +275,12 @@ pub fn fit_shrunk_match_line(
     max_line_chars: usize,
 ) -> Option<String> {
     let prefix = line_prefix(line);
+    if let Some(definition) = line.definition.as_ref() {
+        let compact = format!("{prefix}{}", definition.locator);
+        if compact.len() <= max_bytes && compact.chars().count() <= max_chars {
+            return Some(compact);
+        }
+    }
     let avail_chars = max_chars.saturating_sub(prefix.chars().count());
     let avail_bytes = max_bytes.saturating_sub(prefix.len());
     if avail_chars < 24 || avail_bytes < 24 {

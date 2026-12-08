@@ -119,7 +119,7 @@ struct JobWaitArgs {
     wait_for_output: bool,
     include_output: Option<bool>,
     #[serde(default)]
-    verify_compact: Option<bool>,
+    verify_compact: Option<crate::exec::VerifyCompact>,
 }
 
 #[derive(Debug, Deserialize)]

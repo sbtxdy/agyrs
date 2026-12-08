@@ -113,14 +113,24 @@ pub fn capture_channel_for_compact(ch: &OutputChannel) -> String {
     capture_channel_for_compact_with_encoding(ch, None)
 }
 
-fn capture_channel_for_compact_with_encoding(
+pub fn capture_channel_for_compact_with_encoding(
     ch: &OutputChannel,
     encoding_override: Option<StreamEncoding>,
 ) -> String {
     if ch.total_bytes() == 0 {
         return String::new();
     }
-    let mut head = ch.memory_head();
+    let total = ch.total_bytes();
+    // A retained spill can contain the first diagnostic between the in-memory head and tail.
+    // Keep the same bounded capture as standalone verification, reserving room for the tail.
+    let cap = crate::shared::limits::MAX_INLINE_VERIFY_STREAM_BYTES;
+    let limit = if total > cap as u64 {
+        cap - MAX_COMPACT_TAIL_BYTES
+    } else {
+        cap
+    };
+    let mut head = Vec::new();
+    crate::output::RawReader::new(ch).read_into(0, limit, &mut head);
     let enc = encoding_override.unwrap_or_else(|| ch.encoding());
     if ch.total_bytes() <= head.len() as u64 {
         return decode_bytes(&head, enc, true);
@@ -338,5 +348,27 @@ impl TailSelectionSnapshot {
             clipped_line_start,
             ..self.base.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_capture_tests {
+    use super::*;
+    use crate::output::ChannelConfig;
+
+    #[test]
+    fn bounded_spill_capture_retains_middle_diagnostic() {
+        let ch = OutputChannel::with_config(ChannelConfig::default());
+        ch.push(&vec![b'x'; 600 * 1024]);
+        ch.push(b"\nerror: middle diagnostic\n");
+        ch.push(&vec![b'x'; 128 * 1024]);
+        ch.finish();
+        let text = capture_channel_for_compact(&ch);
+        assert!(
+            text.contains("error: middle diagnostic"),
+            "middle lost in capture"
+        );
+        assert!(!text.contains("...[truncated"));
+        ch.remove_spill_file();
     }
 }

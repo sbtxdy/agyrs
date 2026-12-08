@@ -83,6 +83,7 @@ pub(crate) fn format_match_line_range(
 /// Formats compact single-line previews for ambiguous multi-match errors so callers can
 /// disambiguate with `start_line`/`end_line` or extra context without an extra file read.
 pub(crate) fn format_ambiguous_match_snippets(
+    path: &str,
     normalized_content: &str,
     line_starts: &[usize],
     match_lines: &[usize],
@@ -93,6 +94,7 @@ pub(crate) fn format_ambiguous_match_snippets(
     let mut out = String::new();
     let mut shown = 0usize;
     let mut last_line = 0usize;
+    let mut slices = Vec::new();
     for &line_num in match_lines {
         if line_num == 0 || line_num > line_starts.len() || line_num == last_line {
             continue;
@@ -101,6 +103,7 @@ pub(crate) fn format_ambiguous_match_snippets(
             break;
         }
         last_line = line_num;
+        slices.push(serde_json::json!({"path": path, "line": line_num, "radius": 2}));
         let idx = line_num - 1;
         let start = line_starts[idx];
         let full_end = if idx + 1 < line_starts.len() {
@@ -141,6 +144,12 @@ pub(crate) fn format_ambiguous_match_snippets(
         out.push_str(&format!(
             "\n  ... (+{} more match lines)",
             distinct_total - shown
+        ));
+    }
+    if !slices.is_empty() {
+        out.push_str(&format!(
+            "\n  read_slices {}",
+            serde_json::json!({"slices": slices})
         ));
     }
     out

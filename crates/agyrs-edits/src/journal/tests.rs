@@ -898,13 +898,13 @@ async fn exclusive_latest_target_returns_actionable_baseline_hint() {
         "{rb1}"
     );
 
-    let tx2 = extract_tx(
-        &apply(
-            root,
-            json!([{"path": "a.txt", "target": "v1", "replacement": "v2"}]),
-        )
-        .await,
-    );
+    let second = apply(
+        root,
+        json!([{"path":"a.txt","target":"v1","replacement":"v2"}]),
+    )
+    .await;
+    assert!(second.contains(&format!("[prev: {tx1}]")), "{second}");
+    let tx2 = extract_tx(&second);
     let diff2 = checkpoint(root, json!({"action": "diff", "target": tx2})).await;
     assert!(
         diff2.contains(&format!("No changes since {tx2}."))

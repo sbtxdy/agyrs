@@ -365,6 +365,9 @@ pub async fn serve(
     ipc: bool,
     worker_mode: bool,
 ) -> io::Result<()> {
+    drop(tokio::task::spawn_blocking(
+        agyrs_edits::sweep_orphan_tx_dirs,
+    ));
     serve_io(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
@@ -400,6 +403,10 @@ where
     {
         if options.plugin_root.is_none() {
             options.plugin_root = session.plugin_root.clone();
+        }
+        if options.process_creation_100ns.is_none() {
+            options.process_creation_100ns =
+                agyrs_win32::win32::process_creation_time_100ns(std::process::id());
         }
         match start_ipc_server_for_tools(
             Arc::clone(&session.code),
@@ -822,6 +829,8 @@ mod tests {
         let verify_task = tokio::spawn(async move {
             exec.execute_inline_verify(
                 InlineVerifyRequest {
+                    runtime: None,
+                    foreground_wait_ms: None,
                     command: "sleep 10".to_string(),
                     cwd: std::env::temp_dir(),
                     deadline: Instant::now() + Duration::from_secs(15),
@@ -921,6 +930,7 @@ mod tests {
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
+                process_creation_100ns: None,
             }),
             true,
         ));

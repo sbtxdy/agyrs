@@ -36,6 +36,7 @@ fn enforces_non_interactive_overrides_defaults_and_omissions() {
     assert_eq!(built.get("PAGER"), Some("cat"));
     assert_eq!(built.get("NO_COLOR"), Some("1"));
     assert_eq!(built.get("PYTHONUTF8"), Some("1"));
+    assert_eq!(built.get("PYTHONIOENCODING"), Some("utf-8"));
     assert_eq!(built.get("PYTHONUNBUFFERED"), Some("1"));
     assert_eq!(built.get("POWERSHELL_UPDATECHECK"), Some("Off"));
     assert_eq!(built.get("MSYS2_PATH_TYPE"), Some("inherit"));
@@ -66,6 +67,11 @@ fn enforces_non_interactive_overrides_defaults_and_omissions() {
     // Path conversion off by default
     assert!(!built.path_conversion);
     assert_eq!(built.get("MSYS_NO_PATHCONV"), Some("1"));
+
+    // Explicit host PYTHONIOENCODING is preserved
+    let host_py_enc = vec![pair("PYTHONIOENCODING", "gb18030")];
+    let kept_py_enc = build_child_env_from(&host_py_enc, None, None, false);
+    assert_eq!(kept_py_enc.get("PYTHONIOENCODING"), Some("gb18030"));
 }
 
 #[test]

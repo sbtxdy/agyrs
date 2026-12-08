@@ -5,10 +5,12 @@
 use crate::exec::{ExecOptions, Heartbeat, Runtime};
 use crate::output::strip_ansi;
 use crate::session::admission::elapsed_ms_since;
+use crate::session::batch_dag::{DagOutcome, DagScheduler, validate_dag_graph};
 use crate::session::batch_fit::fit_batch_to_compact_screen;
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::{
     BatchFailureRow, BatchHandoffRow, BatchNotStartedItem, BatchNotStartedRow, BatchOutcome,
+    ExecOutcome,
 };
 use crate::session::service::{
     BatchItemExecOpts, ExecuteRequest, ExecutionService, validate_execute_request_with_cache,
@@ -39,6 +41,8 @@ const FAILURE_DIAG_JSON_BYTES: usize = 128;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchCommandItem {
+    #[serde(default)]
+    pub id: Option<String>,
     pub name: Option<String>,
     pub command: String,
     pub stdin: Option<String>,
@@ -46,6 +50,11 @@ pub struct BatchCommandItem {
     pub shell: Option<Runtime>,
     pub timeout_ms: Option<u64>,
     pub login: Option<bool>,
+    pub options: Option<ExecOptions>,
+    #[serde(default)]
+    pub after: Option<Vec<String>>,
+    #[serde(default)]
+    pub after_any: Option<Vec<String>>,
 }
 
 /// Request payload for `exec_batch`.
@@ -64,13 +73,17 @@ pub struct BatchRequest {
     pub options: Option<ExecOptions>,
 }
 
-/// Pre-validated, field-merged batch command ready for parallel dispatch.
+/// Pre-validated, field-merged batch command ready for parallel or DAG dispatch.
 #[derive(Debug, Clone)]
 pub struct PreparedBatchItem {
     pub index: usize,
+    pub id: Option<String>,
     pub name: Option<String>,
     pub request: ExecuteRequest,
     pub filter: Option<Regex>,
+    pub(crate) after: Vec<usize>,
+    pub(crate) after_any: Vec<usize>,
+    pub(crate) has_dependents: bool,
 }
 
 /// Validate batch-level settings and every command item BEFORE dispatching the first item.
@@ -108,6 +121,7 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
     if let Some(ref shared_opts) = req.options {
         shared_opts.validate_bounds_only()?;
     }
+    let dag = validate_dag_graph(&req.commands)?;
 
     let mut filter_cache: HashMap<(String, bool), Regex> = HashMap::new();
     let mut prepared = Vec::with_capacity(req.commands.len());
@@ -129,7 +143,10 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
             login: item.login.or(req.login).unwrap_or(false),
             timeout_ms: item.timeout_ms.or(req.timeout_ms),
             foreground_wait_ms: None,
-            options: req.options.clone().unwrap_or_default(),
+            options: item.options.as_ref().map_or_else(
+                || req.options.clone().unwrap_or_default(),
+                |options| options.with_defaults(req.options.as_ref()),
+            ),
             run_in_background: false,
             ready: None,
             compact: None,
@@ -139,9 +156,13 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
             .map_err(|msg| format!("commands[{index}]: {msg}"))?;
         prepared.push(PreparedBatchItem {
             index,
+            id: item.id.clone(),
             name: item.name.clone(),
             request: effective,
             filter: validated.filter,
+            after: dag.after[index].clone(),
+            after_any: dag.after_any[index].clone(),
+            has_dependents: dag.has_dependents[index],
         });
     }
 
@@ -172,6 +193,7 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
     let index = result.get("index").and_then(Value::as_u64);
     let name = result
         .get("name")
+        .or_else(|| result.get("id"))
         .and_then(Value::as_str)
         .map(|raw| clip_json_utf8_bytes(raw, FAILURE_NAME_JSON_BYTES).0);
     let (error_code, exit_code) = match result.get("error_code").and_then(Value::as_str) {
@@ -182,10 +204,12 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         .get("log_id")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let mut diagnostic = None;
+    let mut fallback = None;
+    let mut cause = None;
     for field in [
         "hint",
         "verify_summary",
+        "digest",
         "stderr_tail",
         "stderr",
         "stdout_tail",
@@ -198,15 +222,22 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         if cleaned.is_empty() {
             continue;
         }
-        let line = match cleaned.rfind(['\n', '\r']) {
-            Some(pos) => cleaned[pos + 1..].trim_start(),
-            None => cleaned.trim_start(),
-        };
-        let (u16_clipped, _) = clip_utf16(line, FAILURE_DIAG_UTF16);
-        let (u8_clipped, _) = clip_json_utf8_bytes(&u16_clipped, FAILURE_DIAG_JSON_BYTES);
-        diagnostic = Some(u8_clipped);
-        break;
+        let mut lines = cleaned.split(['\n', '\r']).map(str::trim_start);
+        if let Some(line) = lines
+            .clone()
+            .find(|line| crate::jobs::error_abort_regex().is_match(line))
+        {
+            cause = Some(line.to_owned());
+            break;
+        }
+        if fallback.is_none() {
+            fallback = lines.next_back().map(str::to_owned);
+        }
     }
+    let diagnostic = cause.or(fallback).map(|line| {
+        let (clipped, _) = clip_utf16(&line, FAILURE_DIAG_UTF16);
+        clip_json_utf8_bytes(&clipped, FAILURE_DIAG_JSON_BYTES).0
+    });
     BatchFailureRow {
         index,
         name,
@@ -222,15 +253,24 @@ pub(crate) fn summarize_failure(result: &Value) -> Value {
     serde_json::to_value(summarize_failure_row(result)).expect("BatchFailureRow serialization")
 }
 
-fn tag_result(index: usize, name: Option<&str>, result: Value) -> Value {
+struct BatchItemIdentity<'a> {
+    index: usize,
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+}
+
+fn tag_result(ident: BatchItemIdentity<'_>, result: Value) -> Value {
     let mut out = Map::new();
-    out.insert("index".to_string(), json!(index));
-    if let Some(n) = name {
+    out.insert("index".to_string(), json!(ident.index));
+    if let Some(id) = ident.id {
+        out.insert("id".to_string(), json!(id));
+    }
+    if let Some(n) = ident.name {
         out.insert("name".to_string(), json!(n));
     }
     if let Value::Object(map) = result {
         for (k, v) in map {
-            if k != "index" && k != "name" {
+            if k != "index" && k != "id" && k != "name" {
                 out.insert(k, v);
             }
         }
@@ -238,10 +278,13 @@ fn tag_result(index: usize, name: Option<&str>, result: Value) -> Value {
     Value::Object(out)
 }
 
-fn strip_passing_body(index: usize, name: Option<&str>, result: &Value) -> Value {
+fn strip_passing_body(ident: BatchItemIdentity<'_>, result: &Value) -> Value {
     let mut out = Map::new();
-    out.insert("index".to_string(), json!(index));
-    if let Some(n) = name {
+    out.insert("index".to_string(), json!(ident.index));
+    if let Some(id) = ident.id {
+        out.insert("id".to_string(), json!(id));
+    }
+    if let Some(n) = ident.name {
         out.insert("name".to_string(), json!(n));
     }
     out.insert("exit_code".to_string(), json!(0));
@@ -287,99 +330,172 @@ struct BatchWorkerShared {
     allow_roots: bool,
 }
 
+fn compute_skip_reason(
+    shared: &BatchWorkerShared,
+    dep_skip: Option<(ErrorCode, &'static str)>,
+) -> Option<(ErrorCode, &'static str)> {
+    if shared.shutdown.is_cancelled() {
+        Some((
+            ErrorCode::ServerClosed,
+            "The server session ended before this item was dispatched.",
+        ))
+    } else if shared.cancel.is_cancelled() {
+        Some((
+            ErrorCode::ExecCancelled,
+            "This item was not dispatched. It can be retried individually.",
+        ))
+    } else if let Some(reason) = dep_skip {
+        Some(reason)
+    } else if shared
+        .batch_deadline
+        .saturating_duration_since(Instant::now())
+        <= Duration::from_millis(QUEUE_FLOOR_MS)
+    {
+        Some((
+            ErrorCode::BatchDeadline,
+            "This item was not dispatched. It can be retried individually.",
+        ))
+    } else if shared.fail_fast && shared.failed.load(Ordering::Acquire) {
+        Some((
+            ErrorCode::BatchFailFast,
+            "An earlier item failed before this item was dispatched.",
+        ))
+    } else {
+        None
+    }
+}
+
+async fn dispatch_or_skip_item(
+    shared: &BatchWorkerShared,
+    idx: usize,
+    dep_skip: Option<(ErrorCode, &'static str)>,
+    scheduler: Option<&DagScheduler>,
+) -> (DagOutcome, Option<String>) {
+    let item = &shared.items[idx];
+    let ident = BatchItemIdentity {
+        index: idx,
+        id: item.id.as_deref(),
+        name: item.name.as_deref(),
+    };
+
+    if let Some((error_code, hint)) = compute_skip_reason(shared, dep_skip) {
+        let v = BatchNotStartedItem {
+            index: idx,
+            id: ident.id.map(str::to_string),
+            name: ident.name.map(str::to_string),
+            status: "not_started",
+            error_code,
+            hint,
+        }
+        .into_value();
+        shared.results.lock()[idx] = Some(BatchSlot {
+            value: v,
+            clean_success: false,
+        });
+        return (DagOutcome::NotStarted, None);
+    }
+
+    let extra_env = match scheduler {
+        Some(s) => match s.build_dep_env(idx) {
+            Ok(env) => env,
+            Err(err_msg) => {
+                let err_val = tag_result(
+                    ident,
+                    ExecOutcome::failure(ErrorCode::ExecFailed, err_msg).into_value(),
+                );
+                shared.failed.store(true, Ordering::Release);
+                shared.results.lock()[idx] = Some(BatchSlot {
+                    value: err_val,
+                    clean_success: false,
+                });
+                return (DagOutcome::Failed, None);
+            }
+        },
+        None => Vec::new(),
+    };
+    let res = shared
+        .svc
+        .execute_batch_item(
+            &item.request,
+            BatchItemExecOpts {
+                filter: item.filter.clone(),
+                batch_deadline: shared.batch_deadline,
+                omit_passing_output: shared.omit_passing_output,
+                compact_screen_budget: shared.compact_screen_budget,
+                allow_roots: shared.allow_roots,
+                extra_env,
+                capture_dag_stdout: item.has_dependents,
+            },
+            shared.cancel.clone(),
+        )
+        .await;
+
+    let tagged = if shared.omit_passing_output && res.clean_success {
+        strip_passing_body(ident, &res.payload)
+    } else {
+        tag_result(ident, res.payload)
+    };
+
+    let dag_outcome = if tagged.get("job_id").is_some_and(|v| !v.is_null()) {
+        DagOutcome::HandedOff
+    } else if res.clean_success {
+        DagOutcome::Succeeded
+    } else if tagged.get("status").and_then(Value::as_str) == Some("not_started") {
+        DagOutcome::NotStarted
+    } else {
+        DagOutcome::Failed
+    };
+
+    if is_batch_failure(&tagged, res.clean_success) {
+        shared.failed.store(true, Ordering::Release);
+    }
+    if let Some(retainer) = res.deferred_log {
+        shared.deferred.lock().insert(idx, retainer);
+    }
+    shared.results.lock()[idx] = Some(BatchSlot {
+        value: tagged,
+        clean_success: res.clean_success,
+    });
+    (dag_outcome, res.dag_stdout)
+}
+
 async fn run_batch_worker(shared: Arc<BatchWorkerShared>) {
     loop {
         let idx = shared.cursor.fetch_add(1, Ordering::AcqRel);
         if idx >= shared.items.len() {
             break;
         }
-        let item = &shared.items[idx];
-        let name = item.name.as_deref();
+        let _ = dispatch_or_skip_item(&shared, idx, None, None).await;
+    }
+}
 
-        let skip = if shared.fail_fast && shared.failed.load(Ordering::Acquire) {
-            Some((
-                ErrorCode::BatchFailFast,
-                "An earlier item failed before this item was dispatched.",
-            ))
-        } else if shared.shutdown.is_cancelled() {
-            Some((
-                ErrorCode::ServerClosed,
-                "The server session ended before this item was dispatched.",
-            ))
-        } else if shared.cancel.is_cancelled() {
-            Some((
-                ErrorCode::ExecCancelled,
-                "This item was not dispatched. It can be retried individually.",
-            ))
-        } else if shared
-            .batch_deadline
-            .saturating_duration_since(Instant::now())
-            <= Duration::from_millis(QUEUE_FLOOR_MS)
-        {
-            Some((
-                ErrorCode::BatchDeadline,
-                "This item was not dispatched. It can be retried individually.",
-            ))
-        } else {
-            None
-        };
-        if let Some((error_code, hint)) = skip {
-            let v = BatchNotStartedItem {
-                index: idx,
-                name: name.map(str::to_string),
-                status: "not_started",
-                error_code,
-                hint,
-            }
-            .into_value();
-            shared.results.lock()[idx] = Some(BatchSlot {
-                value: v,
-                clean_success: false,
-            });
-            continue;
-        }
-
-        let (raw_res, clean_success, maybe_deferred) = shared
-            .svc
-            .execute_batch_item(
-                &item.request,
-                BatchItemExecOpts {
-                    filter: item.filter.clone(),
-                    batch_deadline: shared.batch_deadline,
-                    omit_passing_output: shared.omit_passing_output,
-                    compact_screen_budget: shared.compact_screen_budget,
-                    allow_roots: shared.allow_roots,
-                },
-                shared.cancel.clone(),
-            )
-            .await;
-
-        let tagged = if shared.omit_passing_output && clean_success {
-            strip_passing_body(idx, name, &raw_res)
-        } else {
-            tag_result(idx, name, raw_res)
-        };
-
-        if is_batch_failure(&tagged, clean_success) {
-            shared.failed.store(true, Ordering::Release);
-        }
-        if let Some(retainer) = maybe_deferred {
-            shared.deferred.lock().insert(idx, retainer);
-        }
-        shared.results.lock()[idx] = Some(BatchSlot {
-            value: tagged,
-            clean_success,
-        });
+async fn run_dag_worker(shared: Arc<BatchWorkerShared>, scheduler: Arc<DagScheduler>) {
+    while let Some((idx, dep_skip)) = scheduler.pop_ready().await {
+        let (outcome, dag_stdout) =
+            dispatch_or_skip_item(&shared, idx, dep_skip, Some(&scheduler)).await;
+        scheduler.finish_node(idx, outcome, dag_stdout);
     }
 }
 
 /// Spawn `worker_count` independent Tokio worker tasks so batch items run across cores in parallel.
 async fn run_workers_parallel(worker_count: usize, shared: Arc<BatchWorkerShared>) {
+    let has_dag = shared
+        .items
+        .iter()
+        .any(|it| it.id.is_some() || !it.after.is_empty() || !it.after_any.is_empty());
     let mut join_set = JoinSet::new();
-    for _ in 0..worker_count {
-        join_set.spawn(run_batch_worker(Arc::clone(&shared)));
+    if has_dag {
+        let scheduler = Arc::new(DagScheduler::from_prepared(Arc::clone(&shared.items)));
+        for _ in 0..worker_count {
+            join_set.spawn(run_dag_worker(Arc::clone(&shared), Arc::clone(&scheduler)));
+        }
+        while join_set.join_next().await.is_some() {}
+    } else {
+        for _ in 0..worker_count {
+            join_set.spawn(run_batch_worker(Arc::clone(&shared)));
+        }
+        while join_set.join_next().await.is_some() {}
     }
-    while join_set.join_next().await.is_some() {}
 }
 
 /// Per-call runtime controls for [`run_batch_with_ctx`].

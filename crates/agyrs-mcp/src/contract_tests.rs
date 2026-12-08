@@ -273,6 +273,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("enclosing", "--enclosing"),
             ("enclosing_role", "--role"),
             ("exclude_comments", "--no-comments"),
+            ("exclude_tests", "--exclude-tests"),
+            ("definition_body", "--definition-body"),
             ("exclude_strings", "--no-strings"),
         ],
     );
@@ -294,6 +296,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("verify", "--verify"),
             ("verify_cwd", "--verify-cwd"),
             ("verify_timeout_ms", "--verify-timeout-ms"),
+            ("verify_shell", "--verify-shell"),
+            ("verify_foreground_wait_ms", "--verify-foreground-wait-ms"),
             ("max_verify_chars", "--max-verify-chars"),
         ],
     );
@@ -365,6 +369,7 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
         ("quick_outline", json!({ "paths": [file_a, file_b] })),
         ("diff_impact", json!({ "paths": [file_a, file_b] })),
         ("dep_graph", json!({ "paths": [file_a, file_b] })),
+        ("affected_tests", json!({ "paths": [file_a, file_b] })),
     ];
 
     for (name, payload) in cases {
@@ -723,7 +728,7 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
         );
     }
     let affected_help = subcommand_help_text("affected-tests").expect("affected-tests help");
-    for token in ["--cwd", "--max-bytes", "--timeout"] {
+    for token in ["--cwd", "--staged", "--max-bytes", "--timeout", "--no-ipc"] {
         assert!(
             affected_help.contains(token),
             "affected-tests help missing '{token}': {affected_help}"

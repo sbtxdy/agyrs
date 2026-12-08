@@ -17,7 +17,9 @@ description: Read-only codebase recon via agyrs (snapshot, batch_search, quick_o
 
 ### 3. AST-Guided Navigation
 - **Files `<=800` lines**: Read in full in parallel via `read_file`.
+- To edit a short definition, search with `definition_body: true` in content mode. Use the returned body and `rev`, or follow its `read_slices` locator. `exclude_tests: true` skips conventionally named test files and directories. Inline Rust test modules in production files remain searchable.
 - **Unfamiliar dirs & large files (`>800` lines)**: Pass dirs to `quick_outline` / `agyrs outline <dir>` for a compact `names` surface map (up to 200 files; pass `kinds` or `view: "standard"` to narrow). For large files, pass `exported_only` + `signatures`, or narrow via `filter` / exact `symbols[]` (`-s`). Read exact bodies + edit `rev` hashes with `read_slices` / `agyrs read src/lib.rs:20-40 src/api.rs::Client::send`.
+- `read_slices` accepts `symbols: ["Client::send", "Client::close"]` on one path. Add `kind` to disambiguate names. Multiple windows share the response budget. For a clipped symbol, pass the JSON object in `[resume slice: ...]` as the next `slices` entry. For a compact line-only hint, use the same path and the returned line range without the original symbol selector.
 - **Symbol tracing**: Use `batch_search` / `agyrs search -w --enclosing <symbol>` with `enclosing_role: "def"|"ref"` and `exclude_comments`/`exclude_strings` (`--code-only`).
 - **Architecture & active diffs**: Run CLI `agyrs dep-graph --direction deps <path>` (parses only the forward subgraph; detects focus-scoped cycles) and `agyrs diff-impact --base main...WORKTREE` (covers merge-base through worktree with `[SIG CHANGED]` and callers); both reuse the resident `--ipc` workspace index automatically.
 

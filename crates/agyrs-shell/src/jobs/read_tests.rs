@@ -1045,7 +1045,7 @@ fn verify_compact_rejects_conflicting_read_options() {
         ReadJobRequest {
             log_id: Some(log.log_id.clone()),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 filter_regex: Some("ERR".to_string()),
                 ..ReadOptions::default()
             },
@@ -1055,7 +1055,7 @@ fn verify_compact_rejects_conflicting_read_options() {
             log_id: Some(log.log_id.clone()),
             offset_bytes: Some(0),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -1064,7 +1064,7 @@ fn verify_compact_rejects_conflicting_read_options() {
             log_id: Some(log.log_id.clone()),
             include_output: Some(false),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -1106,7 +1106,7 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
             log_id: Some(log.log_id.clone()),
             compact: Some(true),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -1135,7 +1135,7 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
             log_id: Some(log.log_id.clone()),
             compact: Some(true),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -1219,7 +1219,7 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
                 wait_ms: Some(5_000),
                 compact: Some(true),
                 options: ReadOptions {
-                    verify_compact: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
                     ..ReadOptions::default()
                 },
                 ..ReadJobRequest::default()
@@ -1631,7 +1631,7 @@ async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_outpu
             wait_ms: Some(100),
             compact: Some(true),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -1817,7 +1817,7 @@ async fn verify_compact_falls_back_to_raw_preview_when_compactor_returns_none() 
             log_id: Some(log.log_id.clone()),
             compact: Some(true),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -1848,7 +1848,7 @@ async fn verify_compact_falls_back_to_raw_preview_when_compactor_returns_none() 
             log_id: Some(paged_log.log_id.clone()),
             compact: Some(true),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 ..ReadOptions::default()
             },
             ..ReadJobRequest::default()
@@ -2158,7 +2158,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             log_id: Some(u16_log.log_id.clone()),
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 encoding: Some(StreamEncoding::Utf16Le),
                 ..ReadOptions::default()
             },
@@ -2249,7 +2249,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
             log_id: Some(gb_log.log_id.clone()),
             stream: Some(StreamSelection::Stdout),
             options: ReadOptions {
-                verify_compact: Some(true),
+                verify_compact: Some(crate::exec::VerifyCompact::Always),
                 encoding: Some(StreamEncoding::Gb18030),
                 ..ReadOptions::default()
             },
@@ -2459,4 +2459,82 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
     );
 
     reg.kill_all_jobs().await;
+}
+
+#[tokio::test]
+async fn log_read_digest_renders_json_skeleton_with_read_hint_and_rejects_conflicts() {
+    let reg = test_registry();
+    let mut rows = Vec::new();
+    for i in 0..40 {
+        rows.push(serde_json::json!({ "id": i, "name": format!("item-{i}"), "active": true }));
+    }
+    let raw = serde_json::to_string_pretty(&serde_json::json!({ "items": rows })).unwrap();
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(raw.as_bytes());
+    ch.finish();
+    let log = reg.register_log(finished_log(
+        "aud-digest",
+        ch,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
+
+    // Mutual-exclusion check
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(log.log_id.clone()),
+                offset_bytes: Some(0),
+                options: ReadOptions {
+                    digest: Some(true),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_read(
+            &ReadJobRequest {
+                log_id: Some(log.log_id.clone()),
+                options: ReadOptions {
+                    digest: Some(true),
+                    verify_compact: Some(crate::exec::VerifyCompact::Always),
+                    ..ReadOptions::default()
+                },
+                ..ReadJobRequest::default()
+            },
+            &reg,
+        )
+        .is_err()
+    );
+
+    let res = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            options: ReadOptions {
+                digest: Some(true),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let digest = res["digest"].as_str().expect("must emit digest");
+    assert!(digest.contains("[digest: json |"), "digest={digest}");
+    assert!(digest.contains("40 items"), "digest={digest}");
+    assert!(res.get("stdout").is_none());
+    let rh = res["read_hint"].as_str().expect("must emit read_hint");
+    assert!(rh.contains("\"offset_bytes\":0"), "rh={rh}");
+    assert!(
+        compact_wire_len(&res, false) <= COMPACT_SCREEN_BYTES,
+        "digest log_read must fit compact screen budget"
+    );
 }

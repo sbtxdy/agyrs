@@ -311,7 +311,10 @@ pub(crate) fn run_glob_query(
         let display_rel = rel_prefix
             .as_deref()
             .map(|prefix| format!("{prefix}/{rel_posix}"));
-        (is_dir || type_matcher.matches(rel_posix))
+        (is_dir
+            || (type_matcher.matches(rel_posix)
+                && query
+                    .includes_test_path(search_root, if is_file_target { "" } else { rel_posix })))
             && pattern_filter.matches_paths(rel_posix, display_rel.as_deref(), is_dir)
             && extra_glob_filter
                 .as_ref()

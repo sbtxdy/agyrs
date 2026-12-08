@@ -3,6 +3,38 @@
 
 use std::path::Path;
 
+pub fn named_js_test(stem: &str) -> Option<&str> {
+    stem.strip_suffix(".test")
+        .or_else(|| stem.strip_suffix(".spec"))
+}
+
+pub fn test_base(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    match path.extension()?.to_str()? {
+        "rs" => stem
+            .strip_suffix("_tests")
+            .or_else(|| stem.strip_suffix("_test"))
+            .or_else(|| {
+                path.components()
+                    .any(|c| c.as_os_str() == "tests")
+                    .then_some(stem)
+            }),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            named_js_test(stem).or_else(|| {
+                path.parent()?
+                    .components()
+                    .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "__tests__")
+                    .then_some(stem)
+            })
+        }
+        "py" => stem
+            .strip_prefix("test_")
+            .or_else(|| stem.strip_suffix("_test")),
+        "go" => stem.strip_suffix("_test"),
+        _ => None,
+    }
+}
+
 /// Recognized file languages across `agyrs-outline`, `agyrs-search`, and `agyrs-analyze`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileLang {

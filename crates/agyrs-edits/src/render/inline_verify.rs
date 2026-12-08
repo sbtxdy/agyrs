@@ -86,6 +86,11 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         Ok(verify_cwd) => {
             ctx.runner
                 .run(VerifyRequest {
+                    shell: ctx.spec.shell,
+                    foreground_wait_ms: ctx
+                        .spec
+                        .foreground_wait_ms
+                        .filter(|_| !ctx.rollback_on_verify_fail),
                     command: &ctx.spec.command,
                     cwd: &verify_cwd,
                     deadline: ctx.deadline,
@@ -107,14 +112,50 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
                 0,
                 ctx.max_bytes,
             ),
+            job_id: None,
             log_id: None,
             pending_log: None,
             capture_truncated: false,
         },
     };
+    if let Some(job_id) = result.job_id.take() {
+        let effects = if ctx.no_op_count == ctx.plans.len() {
+            "none"
+        } else {
+            "applied"
+        };
+        // Text-only hosts must keep the handoff handle even if the wire budget clips the receipt.
+        let notice =
+            format!("Verify running; job_id {job_id}; use job_wait [effects: {effects}].\n");
+        let text = format!(
+            "{notice}{}",
+            truncate_with_byte_notice(ctx.applied_full, ctx.max_bytes.saturating_sub(notice.len()))
+        );
+        let mut output = clamp_output_to_bytes(ToolOutput::ok(text), ctx.max_bytes);
+        output.structured_content = Some(
+            serde_json::json!({"effects": effects, "verify_status": "running", "job_id": job_id}),
+        );
+        return InlineVerifyOutcome {
+            output,
+            rolled_back: false,
+        };
+    }
     let passed = result.executed.passed;
     let failed = !passed;
-    let verify_prefix = if failed && !ctx.rollback_on_verify_fail {
+    let verify_status = if result.executed.output.timed_out {
+        "timed_out"
+    } else if passed {
+        "passed"
+    } else {
+        "failed"
+    };
+    let changed_files = ctx.plans.len().saturating_sub(ctx.no_op_count);
+    let verify_prefix = if failed && !ctx.rollback_on_verify_fail && changed_files == 0 {
+        format!(
+            "\n\nVerify [{} in {}ms] `{}` [effects: none]:\n",
+            result.executed.status, result.executed.duration_ms, result.executed.display_cmd
+        )
+    } else if failed && !ctx.rollback_on_verify_fail {
         format!(
             "\n\nVerify [{} in {}ms] `{}` [effects: applied — edits committed; do NOT re-apply, fix forward]:\n",
             result.executed.status, result.executed.duration_ms, result.executed.display_cmd
@@ -210,7 +251,15 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
             },
         );
         return InlineVerifyOutcome {
-            output,
+            output: crate::types::with_edit_state(
+                output,
+                if rollback_failures.is_empty() {
+                    "none"
+                } else {
+                    "unknown"
+                },
+                verify_status,
+            ),
             rolled_back: did_rollback,
         };
     }
@@ -222,7 +271,15 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         |executed, budget| render_forward_result(&ctx, executed, &verify_prefix, budget),
     );
     InlineVerifyOutcome {
-        output,
+        output: crate::types::with_edit_state(
+            output,
+            if changed_files == 0 {
+                "none"
+            } else {
+                "applied"
+            },
+            verify_status,
+        ),
         rolled_back: false,
     }
 }
