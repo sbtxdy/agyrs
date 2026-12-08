@@ -1,6 +1,8 @@
 //! WSL 2 distribution discovery, environment probing and `WSLENV` forwarding.
 
-use super::child_env::{BuiltEnv, WSL_FORWARDED_ENV, build_child_env_from, hash_env_pairs};
+use super::child_env::{
+    BuiltEnv, WSL_FORWARDED_ENV, build_child_env_from, hash_env_pairs, set_env_case_insensitive,
+};
 use super::windows_tools::{windows_root, wsl_executable};
 use super::{FlightOps, FlightTable, coalesce_in_flight};
 use crate::shared::WSL_PROBE_PY;
@@ -245,11 +247,6 @@ fn build_wsl_launcher_env_from(host_vars: &[(String, String)]) -> BuiltEnv {
     set_env_case_insensitive(&mut built.vars, "WSL_UTF8", "1");
     set_env_case_insensitive(&mut built.vars, "WSLENV", &build_wsl_env_forwarding());
     built
-}
-
-fn set_env_case_insensitive(vars: &mut Vec<(String, String)>, key: &str, value: &str) {
-    vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-    vars.push((key.to_string(), value.to_string()));
 }
 
 /// Decode `wsl.exe` stdout/stderr bytes, tolerating UTF-16LE (with or without BOM), NUL bytes and CRLF.
@@ -769,6 +766,28 @@ mod tests {
         assert_eq!(env.get("CI"), None);
         assert!(!wslenv.contains("HOST_SECRET"));
         assert!(!wslenv.contains("PATH/"));
+
+        let mut merged = env.vars;
+        super::super::child_env::merge_wsl_extra_env(
+            &mut merged,
+            &[
+                ("OUT_step1".to_string(), "hello".to_string()),
+                ("FILE_step2".to_string(), r"C:\Temp\step2.out".to_string()),
+            ],
+        );
+        let merged_wslenv = merged
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("WSLENV"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(merged_wslenv.split(':').any(|e| e == "OUT_step1/u"));
+        assert!(merged_wslenv.split(':').any(|e| e == "FILE_step2/p"));
+        assert!(merged.iter().any(|(k, v)| k == "OUT_step1" && v == "hello"));
+        assert!(
+            merged
+                .iter()
+                .any(|(k, v)| k == "FILE_step2" && v == r"C:\Temp\step2.out")
+        );
     }
 
     #[tokio::test]

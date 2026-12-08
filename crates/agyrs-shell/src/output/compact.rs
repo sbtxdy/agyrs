@@ -113,7 +113,7 @@ pub fn capture_channel_for_compact(ch: &OutputChannel) -> String {
     capture_channel_for_compact_with_encoding(ch, None)
 }
 
-pub(super) fn capture_channel_for_compact_with_encoding(
+pub fn capture_channel_for_compact_with_encoding(
     ch: &OutputChannel,
     encoding_override: Option<StreamEncoding>,
 ) -> String {

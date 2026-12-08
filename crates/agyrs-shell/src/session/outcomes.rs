@@ -297,6 +297,8 @@ pub struct BatchSuccessLogRow {
 pub(crate) struct BatchNotStartedItem {
     pub index: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub status: &'static str,
     pub error_code: ErrorCode,

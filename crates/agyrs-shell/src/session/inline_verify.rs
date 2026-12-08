@@ -313,6 +313,7 @@ impl ExecutionService {
             command: req.command.clone(),
             cwd: req.cwd,
             wsl_context: None,
+            extra_env: Vec::new(),
             env,
             stdin: None,
             login: false,

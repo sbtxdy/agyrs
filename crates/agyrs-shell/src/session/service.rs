@@ -138,6 +138,16 @@ pub(crate) struct BatchItemExecOpts {
     pub(crate) omit_passing_output: bool,
     pub(crate) compact_screen_budget: Option<usize>,
     pub(crate) allow_roots: bool,
+    pub(crate) extra_env: Vec<(String, String)>,
+    pub(crate) capture_dag_stdout: bool,
+}
+
+/// Internal result bundle returned by foreground/batch-item execution paths.
+pub(crate) struct BatchItemExecResult {
+    pub(crate) payload: Value,
+    pub(crate) clean_success: bool,
+    pub(crate) deferred_log: Option<DeferredScreenLog>,
+    pub(crate) dag_stdout: Option<String>,
 }
 /// Shared per-call transport inputs threaded across foreground and background execution stages.
 pub(super) struct CallCtx<'a> {
@@ -370,7 +380,7 @@ impl ExecutionService {
             compact_screen_budget,
             allow_roots,
         };
-        let (val, _, _) = self
+        let BatchItemExecResult { payload: val, .. } = self
             .execute_internal(
                 &req,
                 validated.ready_pattern,
@@ -428,7 +438,7 @@ impl ExecutionService {
         req: &ExecuteRequest,
         opts: BatchItemExecOpts,
         cancel: CancellationToken,
-    ) -> (Value, bool, Option<DeferredScreenLog>) {
+    ) -> BatchItemExecResult {
         let call = CallCtx {
             cancel,
             heartbeat: None,
@@ -446,6 +456,8 @@ impl ExecutionService {
                 compact_screen_budget: opts.compact_screen_budget,
                 defer_screen_log: opts.compact_screen_budget.is_some(),
                 reachable_exits: self.effective_exits(false),
+                extra_env: opts.extra_env,
+                capture_dag_stdout: opts.capture_dag_stdout,
                 ..ForegroundRunOpts::default()
             },
         )
@@ -458,7 +470,7 @@ impl ExecutionService {
         ready_pattern: Option<Regex>,
         call: CallCtx<'_>,
         fg_opts: ForegroundRunOpts,
-    ) -> (Value, bool, Option<DeferredScreenLog>) {
+    ) -> BatchItemExecResult {
         let run_in_background = req.effective_background();
         let admit_req = AdmissionRequest {
             command: req.command.clone(),
@@ -483,7 +495,14 @@ impl ExecutionService {
         .await
         {
             AdmissionOutcome::Admitted(a) => a,
-            AdmissionOutcome::Rejected(val) => return (val, false, None),
+            AdmissionOutcome::Rejected(val) => {
+                return BatchItemExecResult {
+                    payload: val,
+                    clean_success: false,
+                    deferred_log: None,
+                    dag_stdout: None,
+                };
+            }
         };
 
         if self.shutdown.is_cancelled() {
@@ -491,30 +510,36 @@ impl ExecutionService {
                 &admitted.audit_id,
                 "The server session ended before launch.",
             );
-            return (
-                self.record_post_admit_failure(&admitted, req, out, "session-closed"),
-                false,
-                None,
-            );
+            return BatchItemExecResult {
+                payload: self.record_post_admit_failure(&admitted, req, out, "session-closed"),
+                clean_success: false,
+                deferred_log: None,
+                dag_stdout: None,
+            };
         }
 
-        let (mut result, clean_success, deferred) = if run_in_background {
+        let mut res = if run_in_background {
             let v = Box::pin(self.run_background(req, &admitted, ready_pattern, call)).await;
-            (v, false, None)
+            BatchItemExecResult {
+                payload: v,
+                clean_success: false,
+                deferred_log: None,
+                dag_stdout: None,
+            }
         } else {
             Box::pin(self.run_foreground(req, &admitted, call, fg_opts)).await
         };
 
         // Attach WSL distro and Linux cwd metadata uniformly across foreground/background outcomes.
         if let Some(ref wsl) = admitted.wsl_context
-            && let Some(obj) = result.as_object_mut()
+            && let Some(obj) = res.payload.as_object_mut()
         {
             obj.insert("shell".to_string(), json!("wsl"));
             obj.insert("distro".to_string(), json!(wsl.distro));
             obj.insert("cwd".to_string(), json!(wsl.linux_cwd));
         }
 
-        (result, clean_success, deferred)
+        res
     }
 
     pub(super) fn capacity_failure(&self, audit_id: &str, background: bool) -> Option<ExecOutcome> {
@@ -572,6 +597,7 @@ impl ExecutionService {
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
         one_shot: bool,
+        extra_env: Vec<(String, String)>,
     ) -> LaunchRequest {
         LaunchRequest {
             runtime: admitted.runtime,
@@ -580,6 +606,7 @@ impl ExecutionService {
             cwd: admitted.cwd.clone(),
             wsl_context: admitted.wsl_context.clone(),
             env: admitted.env.clone(),
+            extra_env,
             stdin: req.stdin.clone(),
             login: req.login,
             options: req.options.clone(),

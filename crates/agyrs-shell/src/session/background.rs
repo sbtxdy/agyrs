@@ -31,7 +31,7 @@ impl ExecutionService {
         }
 
         ensure_server_job_attached();
-        let launch_req = self.build_launch_request(req, admitted, false);
+        let launch_req = self.build_launch_request(req, admitted, false, Vec::new());
         let handle = match launch(launch_req).await {
             Ok(h) => h,
             Err(err) => {

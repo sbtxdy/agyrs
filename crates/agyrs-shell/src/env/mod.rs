@@ -10,7 +10,7 @@ mod wsl;
 
 pub use child_env::{
     BuiltEnv, COMMAND_SCRIPT_ENV, COMMAND_SOURCE_ENV, WSL_FORWARDED_ENV, build_child_env,
-    build_child_env_from,
+    build_child_env_from, merge_extra_env_case_insensitive, merge_wsl_extra_env,
 };
 pub use detect::{
     BashCandidate, BashDetection, DetectError, GIT_FOR_WINDOWS_URL, MSYS_SUBDIRS,

@@ -493,6 +493,7 @@ pub(super) async fn run_bash_probe(
             command: build_bash_probe_command(which_cmd.as_deref(), parallel_git.is_none()),
             cwd: req.cwd_path.to_path_buf(),
             wsl_context: None,
+            extra_env: Vec::new(),
             env: req.env_vars,
             stdin: None,
             login: false,

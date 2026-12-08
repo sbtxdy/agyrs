@@ -13,6 +13,7 @@ fn make_request(runtime: Runtime, command: &str, env: Vec<(String, String)>) -> 
         command: command.to_string(),
         cwd: std::env::temp_dir(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env,
         stdin: None,
         login: false,

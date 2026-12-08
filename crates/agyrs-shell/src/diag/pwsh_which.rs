@@ -162,6 +162,7 @@ pub(super) async fn diagnose_pwsh_command(
         command: source,
         cwd: cwd_path.to_path_buf(),
         wsl_context: None,
+        extra_env: Vec::new(),
         env: child_env.vars,
         stdin: Some(which.to_string()),
         login: false,

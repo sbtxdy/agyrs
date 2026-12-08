@@ -1,7 +1,7 @@
 //! Unified subprocess launch primitive (`launch`) and foreground budget/handoff orchestrator
 //! (`run_with_foreground_budget`), independent of MCP protocol transport.
 
-use crate::env::{WslContext, invalidate_direct_exec_path};
+use crate::env::{WslContext, invalidate_direct_exec_path, merge_extra_env_case_insensitive};
 use crate::exec::bash_process::prepare_bash_spawn;
 use crate::exec::direct_spawn::try_prepare_direct_spawn;
 use crate::exec::failure_hint::describe_spawn_failure;
@@ -37,6 +37,7 @@ pub struct LaunchRequest {
     pub cwd: PathBuf,
     pub wsl_context: Option<WslContext>,
     pub env: Vec<(String, String)>,
+    pub extra_env: Vec<(String, String)>,
     pub stdin: Option<String>,
     pub login: bool,
     pub options: ExecOptions,
@@ -136,6 +137,7 @@ pub(crate) async fn launch_with_interpreter(
             merge_stderr,
             session_id: req.session_id,
             session_close: req.session_close.clone(),
+            extra_env: std::mem::take(&mut req.extra_env),
         };
         let wsl_res = tokio::task::spawn_blocking(move || {
             spawn_wsl_process(
@@ -161,6 +163,9 @@ pub(crate) async fn launch_with_interpreter(
             Some(wsl_spawned.control),
         )
     } else {
+        if !req.extra_env.is_empty() {
+            merge_extra_env_case_insensitive(&mut req.env, &req.extra_env);
+        }
         let direct_spec = (!cmd_fallback)
             .then(|| try_prepare_direct_spawn(&req))
             .flatten();

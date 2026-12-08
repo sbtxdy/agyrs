@@ -342,6 +342,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 
     let batch_item = Obj::new()
+        .str_len("id", 1, 32, "Node ID ($OUT_<id>/$FILE_<id>).")
         .str_len("name", 1, 64, "Label.")
         .nonempty("command", "Source.")
         .p(
@@ -353,12 +354,30 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .timeout("Item lifetime ms.")
         .bool("login", "Item bash login.")
         .p("options", exec_options_schema_compact())
+        .p(
+            "after",
+            prop_arr(
+                1,
+                MAX_BATCH_COMMANDS - 1,
+                json!({ "type": "string", "minLength": 1, "maxLength": 32 }),
+                "Wait for succeeded IDs.",
+            ),
+        )
+        .p(
+            "after_any",
+            prop_arr(
+                1,
+                MAX_BATCH_COMMANDS - 1,
+                json!({ "type": "string", "minLength": 1, "maxLength": 32 }),
+                "Wait for settled IDs.",
+            ),
+        )
         .build_req(&["command"]);
     let batch_commands = json!({
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_BATCH_COMMANDS,
-        "description": "Independent commands; item fields override top-level defaults.",
+        "description": "Commands (optional DAG via id/after/after_any); item fields override defaults.",
         "items": batch_item,
     });
 
@@ -382,7 +401,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-16 commands (default concurrency 8). For sequential gates set concurrency=1 and fail_fast=true. Failures set ok=false and populate failure_summary.",
+            "Run 1-16 commands (default concurrency 8; optional DAG via id/after/after_any passing $OUT_<id>/$FILE_<id>). Failures set ok=false and populate failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)

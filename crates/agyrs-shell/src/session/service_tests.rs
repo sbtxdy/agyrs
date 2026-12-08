@@ -2113,3 +2113,226 @@ async fn real_git_bash_exec_digest_renders_csv_skeleton_and_retains_log_id() {
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_git_bash_and_pwsh_exec_batch_dag_diamond_file_spill_and_failure_gates() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("gitbash-session-dag-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = test_service(dir.clone());
+
+    // 1. Diamond DAG (`a -> b, c -> d`) with `omit_passing_output: true` still passes `$OUT_*`.
+    let diamond = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("a".to_string()),
+                        command: "printf 'root-val\\n'".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("b".to_string()),
+                        command: "printf 'B:%s' \"$OUT_a\"".to_string(),
+                        after: Some(vec!["a".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("c".to_string()),
+                        command: "printf 'C:%s' \"$OUT_a\"".to_string(),
+                        after: Some(vec!["a".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("d".to_string()),
+                        command: "printf '%s|%s|%s' \"${OUT_a:-UNSET}\" \"$OUT_b\" \"$OUT_c\""
+                            .to_string(),
+                        after: Some(vec!["b".to_string(), "c".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                omit_passing_output: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(diamond["ok"], true, "{diamond}");
+    assert_eq!(diamond["succeeded"], 4);
+    assert_eq!(diamond["results"][0]["id"], "a");
+    assert_eq!(diamond["results"][3]["id"], "d");
+    // Verify via a non-omitted sibling or read log that d saw all upstream values:
+    let d_log_id = diamond["results"][3]["log_id"]
+        .as_str()
+        .expect("omitted d must retain log_id")
+        .to_string();
+    let d_log = svc.jobs().get_log(&d_log_id).expect("d log present");
+    let d_stdout = crate::output::capture_channel_for_compact(&d_log.stdout);
+    assert_eq!(d_stdout, "UNSET|B:root-val|C:root-val");
+
+    // 2. Large upstream output (> 16 KiB) passes `$FILE_<id>` (and omits `$OUT_<id>`), then temp dir drops.
+    let big_dag = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("gen".to_string()),
+                        command: "i=0; while [ $i -lt 1800 ]; do printf '0123456789'; i=$((i+1)); done".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("bash_read".to_string()),
+                        command: "printf '%s|%s' \"${OUT_gen:-UNSET}\" \"$(wc -c < \"$FILE_gen\" | tr -d ' ')\"; printf '%s' \"$FILE_gen\" > spill_path.txt".to_string(),
+                        after: Some(vec!["gen".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("pwsh_read".to_string()),
+                        shell: Some(crate::exec::Runtime::Pwsh),
+                        command: "\"$($env:OUT_gen -eq $null)|$( (Get-Item $env:FILE_gen).Length )\"".to_string(),
+                        after: Some(vec!["gen".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_dag["ok"], true, "{big_dag}");
+    assert_eq!(big_dag["results"][1]["stdout"], "UNSET|18000");
+    let pwsh_out = big_dag["results"][2]["stdout"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+    assert_eq!(pwsh_out, "True|18000", "{big_dag}");
+    let spilled_file = std::fs::read_to_string(dir.join("spill_path.txt")).unwrap();
+    assert!(
+        !std::path::Path::new(spilled_file.trim()).exists(),
+        "DAG spill file must be cleaned up when exec_batch returns: {spilled_file}"
+    );
+
+    // 3. Failure propagation (`a` fails -> `b` & `c` skipped BATCH_DEP_FAILED; `d` after_any runs with OUT_a).
+    let fail_prop = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("a".to_string()),
+                        command: "printf 'partial-out'; echo boom >&2; exit 4".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("b".to_string()),
+                        command: "echo should-skip-b".to_string(),
+                        after: Some(vec!["a".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("c".to_string()),
+                        command: "echo should-skip-c".to_string(),
+                        after: Some(vec!["b".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("d".to_string()),
+                        command: "printf 'SAW:%s' \"$OUT_a\"".to_string(),
+                        after_any: Some(vec!["a".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                fail_fast: Some(false),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_prop["ok"], false, "{fail_prop}");
+    assert_eq!(fail_prop["failed"], 1);
+    assert_eq!(fail_prop["not_started"], 2);
+    assert_eq!(fail_prop["succeeded"], 1);
+    assert_eq!(fail_prop["results"][1]["error_code"], "BATCH_DEP_FAILED");
+    assert_eq!(fail_prop["results"][2]["error_code"], "BATCH_DEP_FAILED");
+    assert_eq!(fail_prop["results"][3]["exit_code"], 0);
+    assert_eq!(fail_prop["results"][3]["stdout"], "SAW:partial-out");
+
+    // 4. `fail_fast: true` skips even `after_any` downstream with `BATCH_FAIL_FAST`.
+    let fail_fast_dag = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("a".to_string()),
+                        command: "exit 3".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("d".to_string()),
+                        command: "echo should-not-run".to_string(),
+                        after_any: Some(vec!["a".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                fail_fast: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_fast_dag["results"][1]["status"], "not_started");
+    assert_eq!(fail_fast_dag["results"][1]["error_code"], "BATCH_FAIL_FAST");
+
+    // 5. Upstream handoff causes both `after` and `after_any` dependents to settle as `BATCH_DEP_FAILED`.
+    let handoff_dag = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("slow".to_string()),
+                        command: "sleep 10".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("dep_ok".to_string()),
+                        command: "echo never".to_string(),
+                        after: Some(vec!["slow".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("dep_any".to_string()),
+                        command: "echo never-any".to_string(),
+                        after_any: Some(vec!["slow".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                foreground_wait_ms: Some(1_200),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(handoff_dag["handed_off"], 1, "{handoff_dag}");
+    assert_eq!(handoff_dag["not_started"], 2, "{handoff_dag}");
+    assert_eq!(handoff_dag["results"][1]["error_code"], "BATCH_DEP_FAILED");
+    assert_eq!(handoff_dag["results"][2]["error_code"], "BATCH_DEP_FAILED");
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

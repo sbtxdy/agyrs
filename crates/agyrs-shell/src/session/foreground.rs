@@ -10,12 +10,13 @@ use crate::jobs::JobMode;
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::foreground_queue::AcquiredForegroundSlot;
 use crate::session::foreground_result::{
-    CompletedResultContext, DeferredScreenLog, assemble_completed_result, assemble_handoff_result,
+    CompletedResultContext, assemble_completed_result, assemble_handoff_result,
 };
 use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoPermit;
 use crate::session::service::{
-    CallCtx, ExecutionService, base_exec_audit, build_job_registration, ensure_server_job_attached,
+    BatchItemExecResult, CallCtx, ExecutionService, base_exec_audit, build_job_registration,
+    ensure_server_job_attached,
 };
 use crate::session::validate::ExecuteRequest;
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, FOREGROUND_MS, KILL_GRACE_MS};
@@ -166,6 +167,8 @@ pub(super) struct ForegroundRunOpts {
     pub(super) defer_screen_log: bool,
     pub(super) one_shot: bool,
     pub(super) reachable_exits: ReachableExits,
+    pub(super) extra_env: Vec<(String, String)>,
+    pub(super) capture_dag_stdout: bool,
 }
 
 struct ActiveForeground {
@@ -183,8 +186,8 @@ impl ExecutionService {
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
         call: CallCtx<'_>,
-        fg_opts: ForegroundRunOpts,
-    ) -> (Value, bool, Option<DeferredScreenLog>) {
+        mut fg_opts: ForegroundRunOpts,
+    ) -> BatchItemExecResult {
         let slot = match self
             .acquire_foreground_slot(
                 req,
@@ -197,15 +200,30 @@ impl ExecutionService {
             .await
         {
             Ok(slot) => slot,
-            Err(rejection) => return (rejection, false, None),
+            Err(rejection) => {
+                return BatchItemExecResult {
+                    payload: rejection,
+                    clean_success: false,
+                    deferred_log: None,
+                    dag_stdout: None,
+                };
+            }
         };
 
+        let extra_env = std::mem::take(&mut fg_opts.extra_env);
         let active = match self
-            .launch_foreground_process(req, admitted, slot, fg_opts.one_shot)
+            .launch_foreground_process(req, admitted, slot, fg_opts.one_shot, extra_env)
             .await
         {
             Ok(active) => active,
-            Err(rejection) => return (rejection, false, None),
+            Err(rejection) => {
+                return BatchItemExecResult {
+                    payload: rejection,
+                    clean_success: false,
+                    deferred_log: None,
+                    dag_stdout: None,
+                };
+            }
         };
 
         let outcome = self
@@ -252,9 +270,10 @@ impl ExecutionService {
         admitted: &AdmittedLaunch,
         slot: AcquiredForegroundSlot,
         one_shot: bool,
+        extra_env: Vec<(String, String)>,
     ) -> Result<ActiveForeground, Value> {
         ensure_server_job_attached();
-        let launch_req = self.build_launch_request(req, admitted, one_shot);
+        let launch_req = self.build_launch_request(req, admitted, one_shot, extra_env);
         let handle = match launch(launch_req).await {
             Ok(h) => h,
             Err(err) => {
@@ -336,7 +355,7 @@ impl ExecutionService {
         active: ActiveForeground,
         snapshot: ExitSnapshot,
         fg_opts: &ForegroundRunOpts,
-    ) -> (Value, bool, Option<DeferredScreenLog>) {
+    ) -> BatchItemExecResult {
         let ActiveForeground {
             permit,
             handle,
@@ -353,6 +372,20 @@ impl ExecutionService {
             .finish_in_flight(handle_key, retain_descendant, &self.shutdown);
         drop(permit);
 
+        let dag_stdout = if fg_opts.capture_dag_stdout {
+            let raw = crate::output::capture_channel_for_compact_with_encoding(
+                handle.stdout(),
+                req.options.encoding,
+            );
+            Some(if req.options.effective_strip_ansi() {
+                crate::output::strip_ansi(&raw)
+            } else {
+                raw
+            })
+        } else {
+            None
+        };
+
         let assembly = assemble_completed_result(
             &handle,
             &snapshot,
@@ -368,11 +401,12 @@ impl ExecutionService {
             },
         );
         self.emit_foreground_finish_audit(admitted, req, &handle, &snapshot, &assembly.payload);
-        (
-            assembly.payload,
-            assembly.clean_success,
-            assembly.deferred_log,
-        )
+        BatchItemExecResult {
+            payload: assembly.payload,
+            clean_success: assembly.clean_success,
+            deferred_log: assembly.deferred_log,
+            dag_stdout,
+        }
     }
 
     async fn settle_foreground_handoff(
@@ -383,7 +417,7 @@ impl ExecutionService {
         fg_opts: &ForegroundRunOpts,
         timed_out: bool,
         kill_failed: bool,
-    ) -> (Value, bool, Option<DeferredScreenLog>) {
+    ) -> BatchItemExecResult {
         let ActiveForeground {
             permit,
             handle,
@@ -423,11 +457,12 @@ impl ExecutionService {
                 &admitted.audit_id,
                 "The session closed while handing off the command. The process tree was stopped.",
             );
-            return (
-                self.record_post_admit_failure(admitted, req, out, "session-closed"),
-                false,
-                None,
-            );
+            return BatchItemExecResult {
+                payload: self.record_post_admit_failure(admitted, req, out, "session-closed"),
+                clean_success: false,
+                deferred_log: None,
+                dag_stdout: None,
+            };
         }
 
         let mut ho_rec = base_exec_audit(admitted, req, "handoff");
@@ -457,7 +492,12 @@ impl ExecutionService {
             cancelled,
             kill_failed,
         );
-        (payload, false, None)
+        BatchItemExecResult {
+            payload,
+            clean_success: false,
+            deferred_log: None,
+            dag_stdout: None,
+        }
     }
 
     async fn settle_aborted_handoff(
@@ -466,7 +506,7 @@ impl ExecutionService {
         admitted: &AdmittedLaunch,
         active: ActiveForeground,
         fg_opts: &ForegroundRunOpts,
-    ) -> (Value, bool, Option<DeferredScreenLog>) {
+    ) -> BatchItemExecResult {
         let ActiveForeground {
             permit,
             handle,
@@ -507,7 +547,12 @@ impl ExecutionService {
                 },
             );
             self.emit_foreground_finish_audit(admitted, req, &handle, &snap, &assembly.payload);
-            return (assembly.payload, assembly.clean_success, None);
+            return BatchItemExecResult {
+                payload: assembly.payload,
+                clean_success: assembly.clean_success,
+                deferred_log: None,
+                dag_stdout: None,
+            };
         }
 
         let mut out = if self.shutdown.is_cancelled() {
@@ -535,7 +580,12 @@ impl ExecutionService {
         sf_rec.error_code = out.error_code.map(|c| c.as_str().to_string());
         spawn_session_audit(&self.audit_target, sf_rec);
 
-        (out.into_value(), false, None)
+        BatchItemExecResult {
+            payload: out.into_value(),
+            clean_success: false,
+            deferred_log: None,
+            dag_stdout: None,
+        }
     }
 
     fn emit_foreground_finish_audit(
@@ -597,6 +647,7 @@ mod tests {
             command: "sleep 15".to_string(),
             cwd: cwd.to_path_buf(),
             wsl_context: None,
+            extra_env: Vec::new(),
             env: Vec::new(),
             stdin: None,
             login: false,
@@ -735,7 +786,12 @@ mod tests {
         };
         let fg_opts = ForegroundRunOpts::default();
 
-        let (payload, clean_success, deferred) = svc
+        let BatchItemExecResult {
+            payload,
+            clean_success,
+            deferred_log: deferred,
+            ..
+        } = svc
             .settle_foreground_handoff(&req, &admitted, active, &fg_opts, true, false)
             .await;
 

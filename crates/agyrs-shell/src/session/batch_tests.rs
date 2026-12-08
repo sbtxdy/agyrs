@@ -198,7 +198,14 @@ fn strip_passing_body_omits_read_hint_when_untruncated_and_keeps_when_truncated(
         "log_id": "log-1",
         "read_hint": "log_read {\"log_id\":\"log-1\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}",
     });
-    let stripped_short = strip_passing_body(0, Some("pass-a"), &short_pass);
+    let stripped_short = strip_passing_body(
+        BatchItemIdentity {
+            index: 0,
+            id: None,
+            name: Some("pass-a"),
+        },
+        &short_pass,
+    );
     assert_eq!(stripped_short["log_id"], json!("log-1"));
     assert!(stripped_short.get("read_hint").is_none());
     assert!(stripped_short.get("stdout").is_none());
@@ -212,7 +219,14 @@ fn strip_passing_body_omits_read_hint_when_untruncated_and_keeps_when_truncated(
         "log_id": "log-2",
         "read_hint": "log_read {\"log_id\":\"log-2\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":1536}}",
     });
-    let stripped_trunc = strip_passing_body(1, Some("pass-b"), &trunc_pass);
+    let stripped_trunc = strip_passing_body(
+        BatchItemIdentity {
+            index: 1,
+            id: None,
+            name: Some("pass-b"),
+        },
+        &trunc_pass,
+    );
     assert_eq!(stripped_trunc["log_id"], json!("log-2"));
     assert_eq!(stripped_trunc["read_hint"], trunc_pass["read_hint"]);
 }

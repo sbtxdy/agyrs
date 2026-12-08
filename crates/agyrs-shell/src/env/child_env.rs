@@ -477,6 +477,52 @@ fn rebuild_path(
     Some(final_dirs.join(";"))
 }
 
+pub(super) fn set_env_case_insensitive(vars: &mut Vec<(String, String)>, key: &str, value: &str) {
+    vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+    vars.push((key.to_string(), value.to_string()));
+}
+
+/// Merge per-command extra environment variables case-insensitively, preserving the
+/// incoming key casing (`OUT_<id>`, `FILE_<id>`).
+pub fn merge_extra_env_case_insensitive(
+    vars: &mut Vec<(String, String)>,
+    extra_env: &[(String, String)],
+) {
+    for (key, value) in extra_env {
+        set_env_case_insensitive(vars, key, value);
+    }
+}
+
+/// Merge per-command extra environment variables into a WSL launcher environment and append them
+/// to `WSLENV` (`FILE_*` gets `/p` for path translation; all other keys get `/u` UTF-8 forwarding).
+pub fn merge_wsl_extra_env(vars: &mut Vec<(String, String)>, extra_env: &[(String, String)]) {
+    if extra_env.is_empty() {
+        return;
+    }
+    merge_extra_env_case_insensitive(vars, extra_env);
+    let mut entries: Vec<String> = vars
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("WSLENV"))
+        .map(|(_, v)| {
+            v.split(':')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for (key, _) in extra_env {
+        let flag = if key.starts_with("FILE_") { "p" } else { "u" };
+        entries.retain(|entry| {
+            !entry
+                .split('/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(key))
+        });
+        entries.push(format!("{key}/{flag}"));
+    }
+    set_env_case_insensitive(vars, "WSLENV", &entries.join(":"));
+}
+
 #[cfg(test)]
 #[path = "child_env_tests.rs"]
 mod tests;
