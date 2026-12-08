@@ -429,6 +429,21 @@ fn find_enclosing_workspace_roots(canon_cwd: &Path) -> Vec<PathBuf> {
 }
 
 fn is_sensitive_source_path(path: &Path) -> bool {
+    let has_sensitive_dir = path.components().any(|comp| {
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        let Some(seg) = part.to_str() else {
+            return false;
+        };
+        matches!(
+            seg.to_ascii_lowercase().as_str(),
+            ".git" | ".ssh" | ".aws" | ".gnupg" | ".docker" | ".kube"
+        )
+    });
+    if has_sensitive_dir {
+        return true;
+    }
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -1814,6 +1829,13 @@ mod tests {
         fs::create_dir_all(work.path().join("certs")).expect("mkdir certs");
         fs::create_dir_all(work.path().join("tls")).expect("mkdir tls");
         fs::create_dir_all(work.path().join("keys")).expect("mkdir keys");
+        fs::create_dir_all(work.path().join(".git")).expect("mkdir .git");
+        fs::create_dir_all(work.path().join(".aws")).expect("mkdir .aws");
+        fs::create_dir_all(work.path().join(".ssh")).expect("mkdir .ssh");
+        fs::create_dir_all(work.path().join(".kube")).expect("mkdir .kube");
+        fs::create_dir_all(work.path().join(".docker")).expect("mkdir .docker");
+        fs::create_dir_all(work.path().join(".gnupg")).expect("mkdir .gnupg");
+        fs::create_dir_all(work.path().join(".github")).expect("mkdir .github");
         fs::create_dir_all(work.path().join("src")).expect("mkdir src");
 
         fs::write(work.path().join(".env"), "API_TOKEN=super-secret-env\n").expect("write .env");
@@ -1843,6 +1865,41 @@ mod tests {
         )
         .expect("write id_ed25519");
         fs::write(
+            work.path().join(".git").join("config"),
+            "url = https://oauth2:secret-git-token@example.com/repo.git\n",
+        )
+        .expect("write .git/config");
+        fs::write(
+            work.path().join(".aws").join("credentials"),
+            "aws_secret_access_key = super-secret-aws\n",
+        )
+        .expect("write .aws/credentials");
+        fs::write(
+            work.path().join(".ssh").join("config"),
+            "IdentityFile ~/.ssh/secret-ssh-cfg\n",
+        )
+        .expect("write .ssh/config");
+        fs::write(
+            work.path().join(".kube").join("config"),
+            "token: super-secret-kube\n",
+        )
+        .expect("write .kube/config");
+        fs::write(
+            work.path().join(".docker").join("config.json"),
+            "{\"auth\":\"super-secret-docker\"}\n",
+        )
+        .expect("write .docker/config.json");
+        fs::write(
+            work.path().join(".gnupg").join("secring.gpg"),
+            "super-secret-gnupg\n",
+        )
+        .expect("write .gnupg/secring.gpg");
+        fs::write(
+            work.path().join(".github").join("ci.yml"),
+            "name: ci\non: push\n",
+        )
+        .expect("write .github/ci.yml");
+        fs::write(
             work.path().join("src").join("app.rs"),
             "fn run() {\n    broken_call();\n}\n",
         )
@@ -1858,6 +1915,12 @@ mod tests {
             "error: cert failure\n --> tls/ca.pem:1:1\n",
             "error: npmrc failure\n --> .npmrc:1:1\n",
             "error: ssh key failure\n --> keys/id_ed25519:1:1\n",
+            "error: git config\n --> .git/config:1:1\n",
+            "error: aws creds\n --> .aws/credentials:1:1\n",
+            "error: ssh config\n --> .ssh/config:1:1\n",
+            "error: kube config\n --> .kube/config:1:1\n",
+            "error: docker config\n --> .docker/config.json:1:1\n",
+            "error: gnupg secring\n --> .gnupg/secring.gpg:1:1\n",
         ));
 
         #[cfg(windows)]
@@ -1871,6 +1934,7 @@ mod tests {
         if symlink_res.is_ok() {
             log.push_str("error: symlink failure\n --> safe.txt:1:1\n");
         }
+        log.push_str("error: ci yaml\n --> .github/ci.yml:2:1\n");
         log.push_str("error[E0425]: cannot find function `broken_call`\n --> src/app.rs:2:5\n");
 
         let contexts = extract_top_error_contexts(&log, work.path(), 5, 9800);
@@ -1879,6 +1943,10 @@ mod tests {
             joined.contains("Source context (src/app.rs:2):"),
             "normal source file must still hydrate:\n{joined}"
         );
+        assert!(
+            joined.contains("Source context (.github/ci.yml:2):"),
+            "non-sensitive dot-prefixed dir like .github must still hydrate:\n{joined}"
+        );
         for leaked in [
             "super-secret-env",
             "super-secret-local",
@@ -1886,6 +1954,12 @@ mod tests {
             "super-secret-pem",
             "_authToken=secret",
             "OPENSSH_PRIVATE_KEY",
+            "secret-git-token",
+            "super-secret-aws",
+            "secret-ssh-cfg",
+            "super-secret-kube",
+            "super-secret-docker",
+            "super-secret-gnupg",
         ] {
             assert!(
                 !joined.contains(leaked),

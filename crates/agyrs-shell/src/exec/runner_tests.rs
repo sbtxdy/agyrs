@@ -606,3 +606,60 @@ async fn run_with_foreground_budget_abortable_kills_process_tree_without_handoff
     }
     assert!(handle.is_exited());
 }
+
+#[tokio::test]
+async fn run_with_foreground_budget_abortable_prefers_cancel_handoff_over_abort_when_both_set() {
+    let cancel_probe = CancellationToken::new();
+    let Ok(det) = detect_bash(false, Duration::from_secs(5), cancel_probe).await else {
+        let _ = crate::shared::require_env_test(
+            "run_with_foreground_budget_abortable_prefers_cancel_handoff_over_abort_when_both_set: Git Bash unavailable",
+        );
+        return;
+    };
+    let env = build_child_env(Some(&det), None, true).vars;
+    let handle = launch(LaunchRequest {
+        runtime: Runtime::Bash,
+        executable: det.path,
+        command: "sleep 30".to_string(),
+        cwd: std::env::temp_dir(),
+        wsl_context: None,
+        extra_env: Vec::new(),
+        env,
+        stdin: None,
+        login: false,
+        options: ExecOptions::default(),
+        reachable_exits: ReachableExits::all_mcp(),
+        session_id: None,
+        session_close: None,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+    })
+    .await
+    .expect("bash launch for cancel vs abort precedence test");
+
+    let cancel = CancellationToken::new();
+    let abort = CancellationToken::new();
+    cancel.cancel();
+    abort.cancel();
+
+    let outcome = run_with_foreground_budget_abortable(
+        &handle,
+        Some(Duration::from_secs(10)),
+        false,
+        cancel,
+        CancellationToken::new(),
+        None,
+        Some(abort),
+    )
+    .await;
+
+    assert_eq!(
+        outcome,
+        ForegroundOutcome::HandedOff {
+            timed_out: false,
+            kill_failed: false,
+        }
+    );
+    let _ = handle.stop(KillReason::Kill, 0).await;
+}

@@ -567,6 +567,12 @@ fn harden_shortlog_args(rest: &[String]) -> Vec<String> {
     out
 }
 
+fn has_leading_guard_flag(args: &[String], flag: &str) -> bool {
+    args.iter()
+        .take_while(|a| matches!(a.as_str(), "--no-ext-diff" | "--no-textconv"))
+        .any(|a| a == flag)
+}
+
 pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
     let subcmd = validated_args.first().map(String::as_str).unwrap_or("");
     let rest = if validated_args.len() > 1 {
@@ -588,17 +594,17 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
         "shortlog" => harden_shortlog_args(rest),
         "diff" | "show" | "log" | "diff-tree" | "rev-list" => {
             let mut v = rest.to_vec();
-            if !v.iter().any(|a| a == "--no-textconv") {
+            if !has_leading_guard_flag(&v, "--no-textconv") {
                 v.insert(0, "--no-textconv".to_string());
             }
-            if !v.iter().any(|a| a == "--no-ext-diff") {
+            if !has_leading_guard_flag(&v, "--no-ext-diff") {
                 v.insert(0, "--no-ext-diff".to_string());
             }
             v
         }
         "grep" => {
             let mut v = rest.to_vec();
-            if !v.iter().any(|a| a == "--no-textconv") {
+            if !has_leading_guard_flag(&v, "--no-textconv") {
                 v.insert(0, "--no-textconv".to_string());
             }
             v
@@ -606,10 +612,10 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
         "stash" => {
             let mut v = rest.to_vec();
             if v.first().map(String::as_str) == Some("show") {
-                if !v.iter().any(|a| a == "--no-textconv") {
+                if !has_leading_guard_flag(&v[1..], "--no-textconv") {
                     v.insert(1, "--no-textconv".to_string());
                 }
-                if !v.iter().any(|a| a == "--no-ext-diff") {
+                if !has_leading_guard_flag(&v[1..], "--no-ext-diff") {
                     v.insert(1, "--no-ext-diff".to_string());
                 }
             }
@@ -913,5 +919,52 @@ mod tests {
         ]);
         assert!(!cat_file_exec.iter().any(|a| a == "--no-textconv"));
         assert!(!cat_file_exec.iter().any(|a| a == "--no-ext-diff"));
+
+        // Guard flags must still be injected when matching tokens appear after `--` or as operands.
+        for (input, sub, expected_after) in [
+            (
+                vec!["diff", "HEAD", "--", "--no-ext-diff"],
+                "diff",
+                vec!["--no-ext-diff", "--no-textconv"],
+            ),
+            (
+                vec!["diff", "-S", "--no-ext-diff", "HEAD"],
+                "diff",
+                vec!["--no-ext-diff", "--no-textconv"],
+            ),
+            (
+                vec!["rev-list", "-p", "HEAD", "--", "--no-ext-diff"],
+                "rev-list",
+                vec!["--no-ext-diff", "--no-textconv"],
+            ),
+            (
+                vec!["grep", "-e", "--no-textconv", "src/"],
+                "grep",
+                vec!["--no-textconv"],
+            ),
+        ] {
+            let owned: Vec<String> = input.into_iter().map(str::to_string).collect();
+            let hardened = harden_git_exec_args(&owned);
+            let idx = hardened.iter().position(|a| a == sub).expect(sub);
+            for (offset, exp) in expected_after.iter().enumerate() {
+                assert_eq!(
+                    hardened.get(idx + 1 + offset).map(String::as_str),
+                    Some(*exp),
+                    "input={owned:?} hardened={hardened:?}"
+                );
+            }
+        }
+        let stash_smuggled = harden_git_exec_args(&[
+            "stash".to_string(),
+            "show".to_string(),
+            "--".to_string(),
+            "--no-ext-diff".to_string(),
+        ]);
+        let sh_idx = stash_smuggled
+            .iter()
+            .position(|a| a == "show")
+            .expect("stash show");
+        assert_eq!(stash_smuggled[sh_idx + 1], "--no-ext-diff");
+        assert_eq!(stash_smuggled[sh_idx + 2], "--no-textconv");
     }
 }

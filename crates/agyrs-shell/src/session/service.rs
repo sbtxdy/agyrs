@@ -487,10 +487,11 @@ impl ExecutionService {
         fg_opts: ForegroundRunOpts,
     ) -> BatchItemExecResult {
         let run_in_background = req.effective_background();
-        if fg_opts
-            .abort
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+        if !call.cancel.is_cancelled()
+            && fg_opts
+                .abort
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
         {
             return fail_fast_not_started_result();
         }
@@ -515,7 +516,7 @@ impl ExecutionService {
                     Some(tok) => tok.cancelled().await,
                     None => std::future::pending::<()>().await,
                 }
-            }, if abort_tok.is_some() => return fail_fast_not_started_result(),
+            }, if abort_tok.is_some() && !call.cancel.is_cancelled() => return fail_fast_not_started_result(),
             res = Box::pin(admit_execution(
                 &admit_req,
                 self.workspace.as_ref(),

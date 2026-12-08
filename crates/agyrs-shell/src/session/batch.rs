@@ -443,10 +443,16 @@ async fn dispatch_or_skip_item(
     };
 
     if !is_not_started {
+        let cancel_or_shutdown = shared.cancel.is_cancelled()
+            || shared.shutdown.is_cancelled()
+            || matches!(
+                tagged.get("error_code").and_then(Value::as_str),
+                Some(c) if c == ErrorCode::ExecCancelled.as_str()
+                    || c == ErrorCode::ServerClosed.as_str()
+            );
         let aborted_by_fail_fast = shared.fail_fast
             && shared.fail_fast_abort.is_cancelled()
-            && !shared.cancel.is_cancelled()
-            && !shared.shutdown.is_cancelled()
+            && !cancel_or_shutdown
             && tagged.get("killed_by").and_then(Value::as_str) == Some("kill")
             && !res.clean_success;
         if aborted_by_fail_fast {
@@ -457,7 +463,7 @@ async fn dispatch_or_skip_item(
                     json!("Aborted in flight because an earlier item failed (fail_fast)."),
                 );
             }
-        } else if is_batch_failure(&tagged, res.clean_success) {
+        } else if !cancel_or_shutdown && is_batch_failure(&tagged, res.clean_success) {
             shared.failed.store(true, Ordering::Release);
             if shared.fail_fast {
                 shared.fail_fast_abort.cancel();

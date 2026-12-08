@@ -2443,5 +2443,85 @@ async fn real_git_bash_exec_batch_fail_fast_aborts_in_flight_and_keeps_outer_can
     );
 
     svc.close().await;
+
+    // Case C: queue-contention P1 regression — one sibling running, one blocked in
+    // `acquire_foreground_slot` when outer cancel fires. The queued item settles with
+    // `EXEC_CANCELLED`, which must NOT fire `fail_fast_abort` to kill the running sibling.
+    let q_jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    }));
+    let svc_queue = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs: q_jobs,
+        semaphore: Arc::new(FifoSemaphore::new(1)),
+        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        one_shot: false,
+        reachable_exits: None,
+        output_compactor: None,
+    });
+
+    let q_cancel = CancellationToken::new();
+    let q_trigger = q_cancel.clone();
+    let svc_q_ref = &svc_queue;
+    let q_cancel_fut = async move {
+        for _ in 0..100 {
+            if svc_q_ref.in_flight_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        q_trigger.cancel();
+    };
+    let q_batch_fut = svc_queue.execute_batch(
+        BatchRequest {
+            commands: vec![
+                BatchCommandItem {
+                    command: "sleep 4".to_string(),
+                    ..BatchCommandItem::default()
+                },
+                BatchCommandItem {
+                    command: "sleep 4".to_string(),
+                    ..BatchCommandItem::default()
+                },
+            ],
+            concurrency: Some(2),
+            fail_fast: Some(true),
+            foreground_wait_ms: Some(15_000),
+            ..BatchRequest::default()
+        },
+        q_cancel,
+        None,
+        None,
+    );
+
+    let (queued_cancel, ()) = tokio::join!(q_batch_fut, q_cancel_fut);
+    let queued_cancel = queued_cancel.unwrap();
+    assert_eq!(queued_cancel["handed_off"], 1, "{queued_cancel}");
+    let q_results = queued_cancel["results"].as_array().unwrap();
+    assert!(
+        q_results
+            .iter()
+            .any(|r| r.get("job_id").and_then(|v| v.as_str()).is_some()),
+        "running sibling must hand off to a background job: {queued_cancel}"
+    );
+    assert!(
+        q_results
+            .iter()
+            .any(|r| r.get("error_code").and_then(|v| v.as_str()) == Some("EXEC_CANCELLED")),
+        "queued sibling must settle as EXEC_CANCELLED: {queued_cancel}"
+    );
+    assert!(
+        q_results
+            .iter()
+            .all(|r| r.get("error_code").and_then(|v| v.as_str()) != Some("BATCH_FAIL_FAST")),
+        "outer cancel on queued sibling must not trigger BATCH_FAIL_FAST: {queued_cancel}"
+    );
+
+    svc_queue.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

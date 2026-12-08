@@ -209,7 +209,9 @@ impl ExecutionService {
         mut fg_opts: ForegroundRunOpts,
     ) -> BatchItemExecResult {
         let abort = fg_opts.abort.clone();
-        if abort.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if !call.cancel.is_cancelled()
+            && abort.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
             return fail_fast_not_started_result();
         }
         let slot_outcome = tokio::select! {
@@ -219,7 +221,7 @@ impl ExecutionService {
                     Some(tok) => tok.cancelled().await,
                     None => std::future::pending::<()>().await,
                 }
-            }, if abort.is_some() => return fail_fast_not_started_result(),
+            }, if abort.is_some() && !call.cancel.is_cancelled() => return fail_fast_not_started_result(),
             res = self.acquire_foreground_slot(
                 req,
                 admitted,
@@ -241,7 +243,9 @@ impl ExecutionService {
             }
         };
 
-        if abort.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if !call.cancel.is_cancelled()
+            && abort.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
             drop(slot.permit);
             return fail_fast_not_started_result();
         }

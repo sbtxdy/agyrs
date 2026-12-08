@@ -327,7 +327,9 @@ pub async fn run_with_foreground_budget_abortable(
         return handle_stop(handle, KillReason::Shutdown).await;
     }
 
-    if abort.as_ref().is_some_and(CancellationToken::is_cancelled) {
+    if abort.as_ref().is_some_and(CancellationToken::is_cancelled)
+        && !(budget.is_some() && cancel.is_cancelled())
+    {
         return handle_stop(handle, KillReason::Kill).await;
     }
 
@@ -370,13 +372,14 @@ pub async fn run_with_foreground_budget_abortable(
                     break WakeReason::KillFailed;
                 }
             }
+            () = cancel.cancelled(), if budget.is_some() => break WakeReason::Cancelled,
             () = async {
                 match abort.as_ref() {
                     Some(tok) => tok.cancelled().await,
                     None => std::future::pending::<()>().await,
                 }
             }, if abort.is_some() => break WakeReason::Aborted,
-            () = cancel.cancelled() => break WakeReason::Cancelled,
+            () = cancel.cancelled(), if budget.is_none() => break WakeReason::Cancelled,
             () = &mut budget_sleep => break WakeReason::BudgetExpired,
             _ = heartbeat_interval.tick(), if heartbeat.is_some() => {
                 if let Some(hb) = heartbeat {
