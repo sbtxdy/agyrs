@@ -60,6 +60,7 @@ enum LookupSignal {
 struct CachedEntry {
     outcome: WorkspaceOutcome,
     cached_at: Instant,
+    ttl_override: Option<Duration>,
 }
 
 struct InFlightLookup {
@@ -213,6 +214,41 @@ impl McpWorkspaceResolver {
 
     pub fn subscribe_roots(&self) -> watch::Receiver<Vec<PathBuf>> {
         self.inner.published_roots.subscribe()
+    }
+
+    /// Pre-populate published roots and warm the workspace cache using `self.inner.ttl` when no
+    /// explicit `--workspace` is pinned, avoiding a cold-start `roots/list` round-trip.
+    pub fn seed_published_roots(&self, roots: Vec<PathBuf>) {
+        if self.inner.explicit_workspace.is_some() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut valid_roots = Vec::new();
+        for root in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            if seen.insert(root_dedup_key(&root)) {
+                valid_roots.push(root);
+            }
+        }
+        if valid_roots.is_empty() {
+            return;
+        }
+        let outcome = self
+            .inner
+            .select_workspace_outcome(Some(valid_roots[0].clone()), "");
+        let mut st = self.inner.state.lock();
+        if st.closed {
+            return;
+        }
+        st.warned_fallback = None;
+        self.inner.published_roots.send_replace(valid_roots);
+        st.cached = Some(CachedEntry {
+            outcome,
+            cached_at: Instant::now(),
+            ttl_override: Some(self.inner.ttl),
+        });
     }
 
     /// Configured shared deadline for `roots/list` and root directory verification.
@@ -376,7 +412,10 @@ impl McpWorkspaceResolver {
                     return Err(WorkspaceError::Closed);
                 }
                 if let Some(ref entry) = st.cached
-                    && entry.cached_at.elapsed() < self.cache_ttl_for(&entry.outcome)
+                    && entry.cached_at.elapsed()
+                        < entry
+                            .ttl_override
+                            .unwrap_or_else(|| self.cache_ttl_for(&entry.outcome))
                 {
                     return Ok((entry.outcome.clone(), false));
                 }
@@ -534,12 +573,21 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
             st.cached = Some(CachedEntry {
                 outcome: outcome.clone(),
                 cached_at: Instant::now(),
+                ttl_override: None,
             });
             LookupSignal::Completed(outcome)
         }
     };
 
     let _ = lookup.done_tx.send(signal);
+}
+
+fn root_dedup_key(path: &Path) -> String {
+    let mut normalized = path.to_string_lossy().replace('/', "\\");
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
 }
 
 fn select_workspace_with(
@@ -1027,5 +1075,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_root);
         let _ = std::fs::remove_dir_all(&dir_def);
         let _ = std::fs::remove_dir_all(&dir_exp);
+    }
+
+    #[tokio::test]
+    async fn seed_published_roots_warms_cache_dedups_respects_explicit_and_refreshes_after_ttl() {
+        let root_a = std::env::temp_dir().join(format!("gbm-ws-seed-a-{}", uuid::Uuid::new_v4()));
+        let root_b = std::env::temp_dir().join(format!("gbm-ws-seed-b-{}", uuid::Uuid::new_v4()));
+        let root_exp =
+            std::env::temp_dir().join(format!("gbm-ws-seed-exp-{}", uuid::Uuid::new_v4()));
+        let missing =
+            std::env::temp_dir().join(format!("gbm-ws-seed-missing-{}", uuid::Uuid::new_v4()));
+        let file_entry =
+            std::env::temp_dir().join(format!("gbm-ws-seed-file-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(&root_exp).unwrap();
+        std::fs::write(&file_entry, b"not-a-dir").unwrap();
+
+        let uri_b = format!("file:///{}", root_b.to_string_lossy().replace('\\', "/"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let fetcher: RootsFetcher = Arc::new(move |_timeout, _cancel| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            let uri = uri_b.clone();
+            Box::pin(async move { Ok(vec![uri]) })
+        });
+
+        let resolver = McpWorkspaceResolver::with_ttls(
+            Arc::clone(&fetcher),
+            true,
+            Duration::from_millis(45),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+        );
+        resolver.set_roots_capabilities(true, true);
+        let rx = resolver.subscribe_roots();
+
+        // 1. Explicit workspace makes seed_published_roots a no-op.
+        let exp_resolver = McpWorkspaceResolver::with_ttls_and_workspace(
+            Arc::clone(&fetcher),
+            true,
+            Duration::from_millis(45),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            Some(root_exp.clone()),
+        );
+        let exp_rx = exp_resolver.subscribe_roots();
+        exp_resolver.seed_published_roots(vec![root_a.clone()]);
+        assert_eq!(*exp_rx.borrow(), vec![root_exp.clone()]);
+
+        // 2. Non-existent paths and regular files alone are a no-op.
+        resolver.seed_published_roots(vec![missing.clone(), file_entry.clone()]);
+        assert!(rx.borrow().is_empty());
+
+        // 3. Valid roots filter invalid items, deduplicate case/slash variants, publish, and warm cache.
+        let dup_a = PathBuf::from(format!(
+            "{}/",
+            root_a.to_string_lossy().replace('\\', "/").to_uppercase()
+        ));
+        resolver.seed_published_roots(vec![
+            missing,
+            file_entry.clone(),
+            root_a.clone(),
+            dup_a,
+            root_b.clone(),
+        ]);
+        assert_eq!(*rx.borrow(), vec![root_a.clone(), root_b.clone()]);
+
+        let warm = resolver
+            .resolve_default(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warm.path, root_a);
+        assert!(warm.fallback_reason.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 4. Even with listChanged=true, seeded cache uses normal `ttl` (45ms) and refreshes via fetcher after expiry.
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let refreshed = resolver
+            .resolve_default(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refreshed.path, root_b);
+        assert!(refreshed.freshly_verified);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_file(&file_entry);
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+        let _ = std::fs::remove_dir_all(&root_exp);
     }
 }

@@ -412,3 +412,301 @@ async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn real_git_bash_dag_spill_file_persists_through_downstream_handoff_and_cleans_up_on_exit() {
+    use crate::env::detect_bash;
+    use crate::jobs::{AuditTarget, JobRegistry, RegistryLimits};
+    use crate::session::{ExecutionServiceConfig, FifoSemaphore, StaticWorkspaceProvider};
+
+    if detect_bash(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test(
+            "real_git_bash_dag_spill_file_persists_through_downstream_handoff_and_cleans_up_on_exit: Git Bash unavailable",
+        );
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("agyrs-dag-handoff-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path_file = dir.join("spill_file_path.txt");
+    let marker_file = dir.join("downstream_len.txt");
+    let path_posix = path_file.to_string_lossy().replace('\\', "/");
+    let marker_posix = marker_file.to_string_lossy().replace('\\', "/");
+
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs: Arc::new(JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        })),
+        semaphore: Arc::new(FifoSemaphore::new(4)),
+        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        ..ExecutionServiceConfig::default()
+    });
+
+    let downstream_cmd = format!(
+        "printf '%s' \"$FILE_gen\" > '{path_posix}'; sleep 3; len=$(wc -c < \"$FILE_gen\" | tr -d ' '); printf '%s' \"$len\" > '{marker_posix}'; printf 'LEN=%s\\n' \"$len\""
+    );
+    let batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("gen".to_string()),
+                        command: "head -c 4500 /dev/zero | tr '\\0' D".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("reader".to_string()),
+                        command: downstream_cmd,
+                        after: Some(vec!["gen".to_string()]),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                shell: Some(Runtime::Bash),
+                concurrency: Some(2),
+                foreground_wait_ms: Some(1_200),
+                timeout_ms: Some(20_000),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("execute_batch must succeed");
+
+    assert_eq!(batch["succeeded"], 1, "batch={batch}");
+    assert_eq!(batch["handed_off"], 1, "batch={batch}");
+    assert_eq!(batch["not_started"], 0, "batch={batch}");
+
+    let job_id = batch["handoff_summary"][0]["job_id"]
+        .as_str()
+        .expect("handed off downstream job_id");
+    let job = svc
+        .jobs()
+        .get_job(job_id)
+        .expect("handed off downstream job must be registered");
+
+    for _ in 0..100 {
+        if path_file.exists() || !job.is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let spill_path_raw = std::fs::read_to_string(&path_file)
+        .expect("downstream handed-off job must record FILE_gen path");
+    let spill_file = std::path::PathBuf::from(spill_path_raw.trim());
+    let spill_dir = spill_file
+        .parent()
+        .expect("spill file must reside inside DagTempDir")
+        .to_path_buf();
+    assert!(
+        spill_file.is_file(),
+        "FILE_gen must remain alive after exec_batch returns while downstream job runs: {}",
+        spill_file.display()
+    );
+    assert_eq!(
+        std::fs::read(&spill_file)
+            .expect("FILE_gen must stay readable after exec_batch returns")
+            .len(),
+        4_500
+    );
+
+    job.wait_finished().await;
+    assert_eq!(job.state_snapshot().exit_code, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&marker_file)
+            .expect("downstream must finish reading FILE_gen")
+            .trim(),
+        "4500"
+    );
+    assert!(
+        !spill_dir.exists(),
+        "DagTempDir must be cleaned up automatically after handed-off downstream job finishes: {}",
+        spill_dir.display()
+    );
+
+    svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail_previews() {
+    use crate::env::system_tool;
+    use crate::exec::{ProcessHandle, ProcessHandleArgs};
+    use crate::jobs::{AuditTarget, JobRegistry, RegistryLimits};
+    use crate::session::admission::AdmittedLaunch;
+    use crate::session::foreground::ForegroundRunOpts;
+    use crate::session::foreground_result::{CompletedResultContext, assemble_completed_result};
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    use crate::shared::present::compact_wire_len;
+    use crate::shared::tools::ReachableExits;
+    use crate::win32::{SpawnSpec, spawn_process};
+
+    let dir = std::env::temp_dir().join(format!("agyrs-med-batch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut handles = Vec::with_capacity(3);
+    let mut snaps = Vec::with_capacity(3);
+    for i in 0..3 {
+        let fname = format!("med_{i}.txt");
+        let head_marker = format!("HEAD_MARKER_{i}:");
+        let tail_marker = format!(":TAIL_MARKER_{i}\n");
+        let filler_len = 3_500usize - head_marker.len() - tail_marker.len();
+        let body = format!("{head_marker}{}{tail_marker}", "M".repeat(filler_len));
+        std::fs::write(dir.join(&fname), body.as_bytes()).expect("write medium payload");
+
+        let spawned = spawn_process(&SpawnSpec {
+            executable: system_tool(&["cmd.exe"]),
+            args: vec![
+                "/d".to_string(),
+                "/c".to_string(),
+                "type".to_string(),
+                fname,
+            ],
+            cwd: dir.clone(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        })
+        .expect("spawn cmd type");
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Bash,
+            cwd: dir.clone(),
+            merge_stderr: false,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+            wsl: None,
+        })
+        .expect("ProcessHandle::from_spawned");
+        let snap = handle.wait_settled().await;
+        assert_eq!(snap.exit_code, 0);
+        handles.push(handle);
+        snaps.push(snap);
+    }
+
+    let admitted = AdmittedLaunch {
+        runtime: Runtime::Bash,
+        executable: system_tool(&["cmd.exe"]),
+        cwd: dir.clone(),
+        cwd_display: dir.to_string_lossy().into_owned(),
+        cwd_verified: true,
+        wsl_context: None,
+        env: Vec::new(),
+        path_conversion: false,
+        known_python_dir: None,
+        warnings: Vec::new(),
+        audit_id: "aud-med-batch".to_string(),
+        requested_timeout_ms: 5_000,
+        explicit_timeout: true,
+        foreground_budget_ms: 5_000,
+        call_start: Instant::now(),
+        batch_deadline: None,
+    };
+    let req = ExecuteRequest::default();
+
+    for budget in [DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES, COMPACT_SCREEN_BYTES] {
+        let reg = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+        let fg_opts = ForegroundRunOpts {
+            compact_screen_budget: Some(budget),
+            defer_screen_log: true,
+            reachable_exits: ReachableExits::all_mcp(),
+            ..ForegroundRunOpts::default()
+        };
+
+        let mut results = Vec::with_capacity(3);
+        let mut deferred_entries = Vec::with_capacity(3);
+        for i in 0..3 {
+            let assembly = assemble_completed_result(
+                &handles[i],
+                &snaps[i],
+                &CompletedResultContext {
+                    admitted: &admitted,
+                    req: &req,
+                    fg_opts: &fg_opts,
+                    queued_ms: 0,
+                    registry: &reg,
+                    shutdown_cancelled: false,
+                    allow_screen_retention: true,
+                    compactor: None,
+                },
+            );
+            assert!(assembly.clean_success);
+            let deferred = assembly
+                .deferred_log
+                .expect("medium passing output must produce DeferredScreenLog");
+            let refit_ctx = deferred
+                .refit_context()
+                .expect("medium output below single-screen budget must remain refittable");
+            assert!(!refit_ctx.was_fitted_for_screen);
+            results.push(tag_result(
+                BatchItemIdentity {
+                    index: i,
+                    id: None,
+                    name: Some(&format!("med-{i}")),
+                },
+                assembly.payload,
+            ));
+            deferred_entries.push((i, deferred));
+        }
+
+        let mut outcome = BatchOutcome {
+            ok: true,
+            total: 3,
+            succeeded: 3,
+            failed: 0,
+            handed_off: 0,
+            not_started: 0,
+            duration_ms: 10,
+            handoff_summary: Vec::new(),
+            not_started_summary: Vec::new(),
+            failure_summary: Vec::new(),
+            success_log_summary: Vec::new(),
+            results,
+        };
+        let fitted =
+            fit_batch_to_compact_screen(&mut outcome, &deferred_entries, &reg, false, budget);
+        let wire_len = compact_wire_len(&fitted, false);
+        assert!(
+            wire_len <= budget,
+            "fitted 3x3.5KB batch exceeded {budget} B budget: got {wire_len} B"
+        );
+        for i in 0..3 {
+            let item = &fitted["results"][i];
+            assert!(
+                item.get("output_omitted").is_none(),
+                "item {i} must keep refitted head+tail preview instead of output_omitted: {item}"
+            );
+            assert!(
+                item["stdout"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(&format!("HEAD_MARKER_{i}:"))),
+                "item {i} lost head preview: {item}"
+            );
+            assert!(
+                item["stdout_tail"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(&format!(":TAIL_MARKER_{i}"))),
+                "item {i} lost tail preview: {item}"
+            );
+            assert!(item["log_id"].as_str().is_some(), "item {i} lost log_id");
+            assert_eq!(item["truncated"], json!(true));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

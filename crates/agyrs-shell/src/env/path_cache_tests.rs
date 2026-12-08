@@ -25,8 +25,7 @@ fn caches_local_exe_and_honors_invalidate() {
     );
     assert_eq!(first.as_deref(), Some(exe.as_path()));
 
-    // Deleting the file hits the 30s positive cache until explicit invalidation.
-    fs::remove_file(&exe).expect("remove exe");
+    // Unchanged directory stays cached across repeated lookups; explicit invalidation drops it.
     let cached = resolve_direct_executable_in(
         &cache,
         "mytool",
@@ -35,16 +34,33 @@ fn caches_local_exe_and_honors_invalidate() {
         DirectResolveMode::Bash,
     );
     assert_eq!(cached.as_deref(), Some(exe.as_path()));
+    assert_eq!(cache.lock().entries.len(), 1);
 
     invalidate_direct_exec_path_in(&cache, &exe);
-    let after_invalidate = resolve_direct_executable_in(
+    assert!(
+        cache.lock().entries.is_empty(),
+        "explicit invalidation must evict cached path immediately"
+    );
+
+    // Re-populate cache, then delete the file: directory mtime change invalidates without 30s wait.
+    let repopulated = resolve_direct_executable_in(
         &cache,
         "mytool",
         &path_env,
         DEFAULT_PATHEXT,
         DirectResolveMode::Bash,
     );
-    assert_eq!(after_invalidate, None);
+    assert_eq!(repopulated.as_deref(), Some(exe.as_path()));
+    std::thread::sleep(Duration::from_millis(40));
+    fs::remove_file(&exe).expect("remove exe");
+    let after_delete = resolve_direct_executable_in(
+        &cache,
+        "mytool",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(after_delete, None);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -236,7 +252,6 @@ fn public_global_resolve_and_invalidate_work_on_unique_temp_dir() {
     );
     assert_eq!(first.as_deref(), Some(exe.as_path()));
 
-    fs::remove_file(&exe).expect("remove global fake exe");
     let cached = resolve_direct_executable(
         "globaltool",
         &path_env,
@@ -246,13 +261,194 @@ fn public_global_resolve_and_invalidate_work_on_unique_temp_dir() {
     assert_eq!(cached.as_deref(), Some(exe.as_path()));
 
     invalidate_direct_exec_path(&exe);
-    let after_invalidate = resolve_direct_executable(
+    assert!(
+        !DIRECT_PATH_CACHE
+            .lock()
+            .entries
+            .values()
+            .any(|e| e.resolved.as_deref() == Some(exe.as_path())),
+        "invalidate_direct_exec_path must evict global entry"
+    );
+
+    let repopulated = resolve_direct_executable(
         "globaltool",
         &path_env,
         DEFAULT_PATHEXT,
         DirectResolveMode::Bash,
     );
-    assert_eq!(after_invalidate, None);
+    assert_eq!(repopulated.as_deref(), Some(exe.as_path()));
+
+    std::thread::sleep(Duration::from_millis(40));
+    fs::remove_file(&exe).expect("remove global fake exe");
+    let after_delete = resolve_direct_executable(
+        "globaltool",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(after_delete, None);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bash_mode_skips_com_and_resolves_sibling_or_later_exe() {
+    let cache = Mutex::new(DirectPathCache::default());
+    let dir1 = make_temp_dir("com1");
+    let dir2 = make_temp_dir("com2");
+    let path_env = format!("{};{}", dir1.display(), dir2.display());
+
+    // 1. Only `.com` exists: Bash must NOT match `.com` (even with explicit `.com`), while Pwsh does.
+    let only_com = dir1.join("dosonly.com");
+    fs::write(&only_com, b"MZ-com").expect("write dosonly.com");
+    assert_eq!(
+        resolve_direct_executable_in(
+            &cache,
+            "dosonly",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_direct_executable_in(
+            &cache,
+            "dosonly.com",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_direct_executable_in(
+            &cache,
+            "dosonly",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Pwsh,
+        )
+        .as_deref(),
+        Some(only_com.as_path())
+    );
+
+    // 2. Same directory with both `.com` and `.exe`: Bash ignores `.com` and matches `.exe`.
+    let both_com = dir1.join("both.com");
+    let both_exe = dir1.join("both.exe");
+    fs::write(&both_com, b"MZ-com").expect("write both.com");
+    fs::write(&both_exe, b"MZ-exe").expect("write both.exe");
+    assert_eq!(
+        resolve_direct_executable_in(
+            &cache,
+            "both",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        )
+        .as_deref(),
+        Some(both_exe.as_path())
+    );
+
+    // 3. Earlier dir has `.com`, later dir has `.exe`: Bash ignores earlier `.com` and hits `.exe`.
+    fs::write(dir1.join("split.com"), b"MZ-com").expect("write split.com");
+    let split_exe = dir2.join("split.exe");
+    fs::write(&split_exe, b"MZ-exe").expect("write split.exe");
+    assert_eq!(
+        resolve_direct_executable_in(
+            &cache,
+            "split",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        )
+        .as_deref(),
+        Some(split_exe.as_path())
+    );
+
+    // 4. Extensionless POSIX script still blocks Bash direct spawn even if `.com` / `.exe` exist.
+    fs::write(dir1.join("posixcom"), b"#!/bin/sh\n").expect("write posixcom");
+    fs::write(dir1.join("posixcom.com"), b"MZ-com").expect("write posixcom.com");
+    fs::write(dir1.join("posixcom.exe"), b"MZ-exe").expect("write posixcom.exe");
+    assert_eq!(
+        resolve_direct_executable_in(
+            &cache,
+            "posixcom",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        ),
+        None
+    );
+
+    let _ = fs::remove_dir_all(&dir1);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn invalidates_30s_cache_immediately_when_earlier_path_dir_mtime_changes() {
+    let cache = Mutex::new(DirectPathCache::default());
+    let root = make_temp_dir("mtime-root");
+    let missing_dir = root.join("missing_first");
+    let empty_dir = root.join("empty_mid");
+    let bin_dir = root.join("bin_last");
+    fs::create_dir_all(&empty_dir).expect("mkdir empty_mid");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin_last");
+
+    let old_exe = bin_dir.join("shadowed.exe");
+    fs::write(&old_exe, b"MZ-old").expect("write old exe");
+    let path_env = format!(
+        "{};{};{}",
+        missing_dir.display(),
+        empty_dir.display(),
+        bin_dir.display()
+    );
+
+    let first = resolve_direct_executable_in(
+        &cache,
+        "shadowed",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(first.as_deref(), Some(old_exe.as_path()));
+
+    // Wait past Windows NTFS timestamp granularity, then add a new `.exe` to the earlier empty dir.
+    std::thread::sleep(Duration::from_millis(40));
+    let mid_exe = empty_dir.join("shadowed.exe");
+    fs::write(&mid_exe, b"MZ-mid").expect("write mid exe");
+
+    let second = resolve_direct_executable_in(
+        &cache,
+        "shadowed",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(
+        second.as_deref(),
+        Some(mid_exe.as_path()),
+        "earlier PATH directory mtime change must invalidate 30s cache immediately"
+    );
+
+    // Creating a previously non-existent earlier PATH directory with `.exe` must also invalidate.
+    std::thread::sleep(Duration::from_millis(40));
+    fs::create_dir_all(&missing_dir).expect("mkdir missing_first");
+    let first_exe = missing_dir.join("shadowed.exe");
+    fs::write(&first_exe, b"MZ-first").expect("write first exe");
+
+    let third = resolve_direct_executable_in(
+        &cache,
+        "shadowed",
+        &path_env,
+        DEFAULT_PATHEXT,
+        DirectResolveMode::Bash,
+    );
+    assert_eq!(
+        third.as_deref(),
+        Some(first_exe.as_path()),
+        "newly appearing earlier PATH directory must invalidate 30s cache immediately"
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

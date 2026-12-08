@@ -291,6 +291,9 @@ mod tests {
             .await
             .is_err()
         {
+            let _ = crate::shared::require_env_test(
+                "real_pwsh_which_probe_matrix_covers_application_cmdlet_alias_wildcard_and_missing: PowerShell 7 unavailable",
+            );
             return;
         }
         let cwd = std::env::temp_dir();

@@ -5,7 +5,9 @@
 use crate::exec::{ExecOptions, Heartbeat, Runtime};
 use crate::output::strip_ansi;
 use crate::session::admission::elapsed_ms_since;
-use crate::session::batch_dag::{DagOutcome, DagScheduler, validate_dag_graph};
+use crate::session::batch_dag::{
+    DagOutcome, DagScheduler, build_node_dep_env, settle_dag_node_outcome, validate_dag_graph,
+};
 use crate::session::batch_fit::fit_batch_to_compact_screen;
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::{
@@ -393,21 +395,19 @@ async fn dispatch_or_skip_item(
         return (DagOutcome::NotStarted, None);
     }
 
-    let extra_env = match scheduler {
-        Some(s) => match s.build_dep_env(idx) {
-            Ok(env) => env,
-            Err(err_msg) => {
-                let err_val = tag_result(
-                    ident,
-                    ExecOutcome::failure(ErrorCode::ExecFailed, err_msg).into_value(),
-                );
-                shared.failed.store(true, Ordering::Release);
-                store_slot(shared, idx, err_val, false);
-                return (DagOutcome::Failed, None);
-            }
-        },
-        None => Vec::new(),
+    let extra_env = match build_node_dep_env(scheduler, idx) {
+        Ok(env) => env,
+        Err(err_msg) => {
+            let err_val = tag_result(
+                ident,
+                ExecOutcome::failure(ErrorCode::ExecFailed, err_msg).into_value(),
+            );
+            shared.failed.store(true, Ordering::Release);
+            store_slot(shared, idx, err_val, false);
+            return (DagOutcome::Failed, None);
+        }
     };
+    let has_dep_env = !extra_env.is_empty();
     let res = shared
         .svc
         .execute_batch_item(
@@ -432,15 +432,14 @@ async fn dispatch_or_skip_item(
     } else {
         tag_result(ident, res.payload)
     };
-    let dag_outcome = if is_not_started {
-        DagOutcome::NotStarted
-    } else if tagged.get("job_id").is_some_and(|v| !v.is_null()) {
-        DagOutcome::HandedOff
-    } else if res.clean_success {
-        DagOutcome::Succeeded
-    } else {
-        DagOutcome::Failed
-    };
+    let dag_outcome = settle_dag_node_outcome(
+        scheduler,
+        shared.svc.jobs(),
+        has_dep_env,
+        is_not_started,
+        res.clean_success,
+        &tagged,
+    );
 
     if !is_not_started {
         let cancel_or_shutdown = shared.cancel.is_cancelled()
@@ -507,13 +506,12 @@ async fn run_workers_parallel(worker_count: usize, shared: Arc<BatchWorkerShared
         for _ in 0..worker_count {
             join_set.spawn(run_dag_worker(Arc::clone(&shared), Arc::clone(&scheduler)));
         }
-        while join_set.join_next().await.is_some() {}
     } else {
         for _ in 0..worker_count {
             join_set.spawn(run_batch_worker(Arc::clone(&shared)));
         }
-        while join_set.join_next().await.is_some() {}
     }
+    while join_set.join_next().await.is_some() {}
 }
 
 /// Per-call runtime controls for [`run_batch_with_ctx`].

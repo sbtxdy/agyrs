@@ -1126,9 +1126,9 @@ async fn real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
-    // 1. Four passing items each outputting ~1500 B (~6000 B total): batch compacts passing items
-    //    to `log_id` + `output_omitted: true` so the whole response stays <= 4096 B, while full
-    //    output stays readable via `log_read`.
+    // 1. Four passing items each outputting ~1500 B (~6000 B total): default compact mode shares
+    //    the remaining 4096 B wire budget with refitted head+tail previews + read_hint + log_id,
+    //    while `omit_passing_output: Some(true)` compacts to `output_omitted: true`.
     let mut pass_cmds = Vec::new();
     let mut expected_outputs = Vec::new();
     for i in 0..4 {
@@ -1149,7 +1149,7 @@ async fn real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within
     let pass_batch = svc
         .execute_batch(
             BatchRequest {
-                commands: pass_cmds,
+                commands: pass_cmds.clone(),
                 concurrency: Some(2),
                 ..BatchRequest::default()
             },
@@ -1173,10 +1173,52 @@ async fn real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within
     for (i, expected) in expected_outputs.iter().enumerate() {
         let item = &pass_batch["results"][i];
         assert_eq!(item["exit_code"], 0);
-        assert_eq!(item["output_omitted"], true);
+        assert!(
+            item.get("output_omitted").is_none(),
+            "default mode should refit 1500B passing item instead of omitting: {item}"
+        );
+        assert!(item["stdout"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(item["truncated"], true);
+        assert!(item["read_hint"].as_str().is_some());
+        let log_id = item["log_id"].as_str().expect("passing item keeps log_id");
+        let full = read_job(
+            &ReadJobRequest {
+                log_id: Some(log_id.to_string()),
+                ..ReadJobRequest::default()
+            },
+            svc.jobs(),
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(full["stdout"].as_str(), Some(expected.as_str()));
+    }
+
+    let omit_batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: pass_cmds,
+                concurrency: Some(2),
+                omit_passing_output: Some(true),
+                ..BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    assert_eq!(omit_batch["ok"], true);
+    assert_eq!(omit_batch["succeeded"], 4);
+    assert!(compact_wire_len(&omit_batch, false) <= COMPACT_SCREEN_BYTES);
+    for (i, expected) in expected_outputs.iter().enumerate() {
+        let item = &omit_batch["results"][i];
+        assert_eq!(item["exit_code"], 0);
         assert!(item.get("stdout").is_none());
         assert!(item.get("read_hint").is_none());
-        let log_id = item["log_id"].as_str().expect("passing item keeps log_id");
+        let log_id = item["log_id"].as_str().expect("omitted item keeps log_id");
         let full = read_job(
             &ReadJobRequest {
                 log_id: Some(log_id.to_string()),

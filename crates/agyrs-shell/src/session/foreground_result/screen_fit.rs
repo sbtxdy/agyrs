@@ -46,6 +46,7 @@ pub struct DeferredScreenLog {
     fit_screen_budget: Option<usize>,
     reachable_log_read: bool,
     can_refit_head_tail: bool,
+    was_fitted_for_screen: bool,
     preview_budget: usize,
     head_offsets: (Option<u64>, Option<u64>),
     clipped_starts: (Option<u64>, Option<u64>),
@@ -65,7 +66,8 @@ impl DeferredScreenLog {
             strip_ansi: ctx.req.options.effective_strip_ansi(),
             fit_screen_budget: ctx.compact_screen_budget(),
             reachable_log_read: ctx.fg_opts.reachable_exits.log_read,
-            can_refit_head_tail: spec.use_head_offsets && spec.was_fitted_for_screen,
+            can_refit_head_tail: spec.use_head_offsets,
+            was_fitted_for_screen: spec.was_fitted_for_screen,
             preview_budget: spec.preview_budget,
             head_offsets: (
                 deferred_head_offset(
@@ -94,6 +96,7 @@ impl DeferredScreenLog {
             strip_ansi: self.strip_ansi,
             fit_screen_budget: self.fit_screen_budget,
             reachable_log_read: self.reachable_log_read,
+            was_fitted_for_screen: self.was_fitted_for_screen,
             preview_budget: self.preview_budget,
         })
     }
@@ -142,6 +145,7 @@ pub(in crate::session) struct BatchRefitContext<'a> {
     pub(in crate::session) strip_ansi: bool,
     pub(in crate::session) fit_screen_budget: Option<usize>,
     pub(in crate::session) reachable_log_read: bool,
+    pub(in crate::session) was_fitted_for_screen: bool,
     pub(in crate::session) preview_budget: usize,
 }
 pub(super) fn build_retained_log_reg(

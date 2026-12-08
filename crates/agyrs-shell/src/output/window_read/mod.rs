@@ -466,7 +466,19 @@ fn read_retained_tail_raw_with_encoding(
     }
     let effective_cap = cap.clamp(1, OUTPUT_CAP_BYTES);
     // Request the whole retained ring/head so we have look-behind bytes for encoding and ANSI recovery.
-    let (base, raw_bytes) = channel.tail_raw_with_offset(usize::MAX);
+    let (mut base, raw_bytes) = channel.tail_raw_with_offset(usize::MAX);
+    let skip = if encoding == StreamEncoding::Utf16Le && base % 2 == 1 {
+        if raw_bytes.len() < 2 {
+            let mut page = RawWindowPage::empty(total);
+            page.tail_ansi_mode = Some(AnsiMode::Normal);
+            return page;
+        }
+        base += 1;
+        1usize
+    } else {
+        0usize
+    };
+    let raw_tail = &raw_bytes[skip..];
     let requested = total.saturating_sub(effective_cap as u64).max(base);
     let opts = WindowSliceOpts {
         tail: true,
@@ -476,9 +488,9 @@ fn read_retained_tail_raw_with_encoding(
     };
     let mut read_fn = |pos: u64, len: usize| -> Vec<u8> {
         let s = pos.saturating_sub(base) as usize;
-        let s = s.min(raw_bytes.len());
-        let e = s.saturating_add(len).min(raw_bytes.len());
-        raw_bytes[s..e].to_vec()
+        let s = s.min(raw_tail.len());
+        let e = s.saturating_add(len).min(raw_tail.len());
+        raw_tail[s..e].to_vec()
     };
     let mut page = dispatch_window_read(
         encoding,

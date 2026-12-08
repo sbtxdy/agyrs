@@ -132,7 +132,12 @@ fn try_single_item_refit(
 ) -> Option<Value> {
     let refittable: Vec<(usize, BatchRefitContext<'_>)> = deferred_entries
         .iter()
-        .filter_map(|(idx, retainer)| retainer.refit_context().map(|ctx| (*idx, ctx)))
+        .filter_map(|(idx, retainer)| {
+            retainer
+                .refit_context()
+                .filter(|ctx| ctx.was_fitted_for_screen)
+                .map(|ctx| (*idx, ctx))
+        })
         .collect();
     if refittable.len() != 1 {
         return None;

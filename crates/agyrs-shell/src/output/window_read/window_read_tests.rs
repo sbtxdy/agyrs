@@ -1,6 +1,7 @@
 use super::*;
 use crate::output::channel::ChannelConfig;
 use encoding_rs::GB18030;
+use proptest::prelude::*;
 
 #[test]
 fn aligns_utf8_explicit_offset_tail_skip_and_live_trailing_char() {
@@ -540,4 +541,182 @@ fn tail_and_nonzero_window_read_ignore_leading_binary_prefix_while_preserving_bi
         Some(StreamEncoding::Utf16Le),
     );
     assert_eq!(u16_decoded_tail.text, "line0\nline1 utf16\n");
+}
+
+#[test]
+fn utf16le_tail_ring_odd_base_and_odd_min_offset_decode_without_mojibake() {
+    // 1. Live UTF-16LE stream with odd total bytes (131 B = BOM + 64 'A' + 1st byte of next char)
+    //    overflowing an even 64-byte TailRing (`base = 67`, odd!): must align to 68 and emit clean 'A's.
+    let mut payload = vec![0xFFu8, 0xFE];
+    for unit in "A".repeat(64).encode_utf16() {
+        payload.extend_from_slice(&unit.to_le_bytes());
+    }
+    payload.push(0x42);
+    assert_eq!(payload.len(), 131);
+
+    let ch_live = OutputChannel::with_config(ChannelConfig {
+        encoding: StreamEncoding::Utf16Le,
+        strip_ansi: true,
+        memory_cap: 16,
+        tail_capacity: 64,
+        spill_cap: 0,
+        spill_dir: None,
+        raw_tap: None,
+    });
+    ch_live.push(&payload);
+    let tail_live = read_retained_tail_text(&ch_live, 64, true).expect("live odd-base tail");
+    assert_eq!(tail_live, "A".repeat(31));
+    assert!(!tail_live.contains('\u{FFFD}'));
+
+    // 2. Finished UTF-16LE stream with even total bytes (130 B) overflowing an odd 63-byte TailRing
+    //    (`base = 67`, odd!): skips leading half-unit byte and decodes clean Chinese UTF-16LE text.
+    let mut cjk_bytes = vec![0xFFu8, 0xFE];
+    for unit in "中文".repeat(32).encode_utf16() {
+        cjk_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    assert_eq!(cjk_bytes.len(), 130);
+    let ch_cjk = OutputChannel::with_config(ChannelConfig {
+        encoding: StreamEncoding::Utf16Le,
+        strip_ansi: true,
+        memory_cap: 16,
+        tail_capacity: 63,
+        spill_cap: 0,
+        spill_dir: None,
+        raw_tap: None,
+    });
+    ch_cjk.push(&cjk_bytes);
+    ch_cjk.finish();
+    let tail_cjk = read_retained_tail_text(&ch_cjk, 128, true).expect("finished odd-base tail");
+    assert_eq!(tail_cjk, format!("文{}", "中文".repeat(15)));
+    assert!(!tail_cjk.contains('\u{FFFD}'));
+
+    // 3. Tiny odd-base tail (< 2 retained bytes) yields empty page without U+FFFD replacement noise.
+    let ch_tiny = OutputChannel::with_config(ChannelConfig {
+        encoding: StreamEncoding::Utf16Le,
+        strip_ansi: true,
+        memory_cap: 4,
+        tail_capacity: 1,
+        spill_cap: 0,
+        spill_dir: None,
+        raw_tap: None,
+    });
+    ch_tiny.push(&payload[..10]);
+    ch_tiny.finish();
+    let tiny_page = read_retained_tail_raw(&ch_tiny, 64, encoding_rs::UTF_8);
+    assert!(tiny_page.text.is_empty());
+    assert!(!tiny_page.text.contains('\u{FFFD}'));
+
+    // 4. Direct `dispatch_window_read` with odd `min_offset` aligns to even byte boundary cleanly.
+    let mut abcd = Vec::new();
+    for unit in "ABCD".encode_utf16() {
+        abcd.extend_from_slice(&unit.to_le_bytes());
+    }
+    let opts = WindowSliceOpts {
+        tail: true,
+        is_final: true,
+        min_offset: 3,
+        fallback: encoding_rs::UTF_8,
+    };
+    let mut read_at = |pos: u64, len: usize| -> Vec<u8> {
+        let s = (pos as usize).min(abcd.len());
+        let e = s.saturating_add(len).min(abcd.len());
+        abcd[s..e].to_vec()
+    };
+    let page = dispatch_window_read(
+        StreamEncoding::Utf16Le,
+        &mut read_at,
+        3,
+        abcd.len() as u64,
+        64,
+        &opts,
+    );
+    assert_eq!(page.offset, 4);
+    assert_eq!(page.text, "CD");
+    assert!(!page.text.contains('\u{FFFD}'));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn dispatch_window_read_never_panics_and_preserves_bounds(
+        data in proptest::collection::vec(any::<u8>(), 0..=256),
+        enc_idx in 0u8..3,
+        requested in 0u64..=300,
+        min_offset in 0u64..=300,
+        cap in 1usize..=128,
+        tail in any::<bool>(),
+        is_final in any::<bool>(),
+    ) {
+        let encoding = match enc_idx {
+            0 => StreamEncoding::Auto,
+            1 => StreamEncoding::Utf16Le,
+            _ => StreamEncoding::Gb18030,
+        };
+        let total = data.len() as u64;
+        let opts = WindowSliceOpts {
+            tail,
+            is_final,
+            min_offset,
+            fallback: GB18030,
+        };
+        let mut read_at = |pos: u64, len: usize| -> Vec<u8> {
+            let start = (pos as usize).min(data.len());
+            let end = start.saturating_add(len).min(data.len());
+            data[start..end].to_vec()
+        };
+        let page = dispatch_window_read(encoding, &mut read_at, requested, total, cap, &opts);
+        prop_assert!(page.offset <= page.next_offset);
+        if requested < total && min_offset < total {
+            prop_assert!(page.next_offset <= total);
+            prop_assert!(page.offset >= min_offset);
+        }
+        if encoding == StreamEncoding::Utf16Le && page.offset < page.next_offset {
+            prop_assert_eq!(page.offset % 2, 0);
+        }
+    }
+
+    #[test]
+    fn utf16le_dispatch_with_odd_min_offset_on_valid_utf16_emits_no_replacement_char(
+        char_count in 1usize..=64,
+        min_offset in 0u64..=128,
+        requested in 0u64..=128,
+        cap in 1usize..=64,
+        tail in any::<bool>(),
+    ) {
+        let mut data = Vec::with_capacity(char_count * 2);
+        for i in 0..char_count {
+            let ch = if i % 2 == 0 { '中' } else { 'A' };
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                data.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        let total = data.len() as u64;
+        let opts = WindowSliceOpts {
+            tail,
+            is_final: true,
+            min_offset,
+            fallback: encoding_rs::UTF_8,
+        };
+        let mut read_at = |pos: u64, len: usize| -> Vec<u8> {
+            let start = (pos as usize).min(data.len());
+            let end = start.saturating_add(len).min(data.len());
+            data[start..end].to_vec()
+        };
+        let page = dispatch_window_read(
+            StreamEncoding::Utf16Le,
+            &mut read_at,
+            requested,
+            total,
+            cap,
+            &opts,
+        );
+        prop_assert!(!page.text.contains('\u{FFFD}'), "got U+FFFD in {:?}", page.text);
+        if page.offset < page.next_offset {
+            prop_assert_eq!(page.offset % 2, 0);
+            prop_assert!(page.offset >= min_offset);
+            prop_assert!(page.next_offset <= total);
+        }
+    }
 }

@@ -366,10 +366,9 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
     // 2. Foreign `127.0.0.1` listener (held by this test process) coexisting with job-owned `::1`
     //    listener on the exact same port: must NOT false-match 127.0.0.1 and must resolve via `::1`.
     let mut pair = None;
-    for _ in 0..10 {
-        let Ok(v4) = std::net::TcpListener::bind("127.0.0.1:0") else {
-            break;
-        };
+    for _ in 0..32 {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind 127.0.0.1 ephemeral port for dual-stack ownership test");
         let port = v4.local_addr().unwrap().port();
         if let Ok(v6_check) =
             std::net::TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port))
@@ -379,58 +378,58 @@ async fn verifies_ipv6_loopback_ownership_alone_and_alongside_foreign_ipv4_liste
             break;
         }
     }
-    if let Some((foreign_v4, shared_port)) = pair {
-        let script_dual = format!(
-            "$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::IPv6Loopback, {shared_port}); \
-             $l.Start(); Start-Sleep -Seconds 15; $l.Stop()"
-        );
-        let job_dual = register_spawned(
-            &reg,
-            SpawnSpec {
-                executable: ps_exe,
-                args: vec![
-                    "-NoProfile".to_string(),
-                    "-NonInteractive".to_string(),
-                    "-Command".to_string(),
-                    script_dual,
-                ],
-                cwd: std::env::temp_dir(),
-                env: Vec::new(),
-                has_stdin: false,
-                merge_stderr: true,
-                use_job: true,
-            },
-            Runtime::Pwsh,
-        );
+    let (foreign_v4, shared_port) =
+        pair.expect("must allocate a free port bindable on both 127.0.0.1 and [::1]");
+    let script_dual = format!(
+        "$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::IPv6Loopback, {shared_port}); \
+         $l.Start(); Start-Sleep -Seconds 15; $l.Stop()"
+    );
+    let job_dual = register_spawned(
+        &reg,
+        SpawnSpec {
+            executable: ps_exe,
+            args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                script_dual,
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: true,
+            use_job: true,
+        },
+        Runtime::Pwsh,
+    );
 
-        let out_dual = wait_for_port(
-            &job_dual,
-            &ReadyPortSpec {
-                port: shared_port,
-                abort_on_text: vec!["Exception".to_string()],
-                abort_on_error: false,
-                abort_stream: StreamSelection::Both,
-                case_insensitive: true,
-            },
-            &WaitOptions {
-                wait_ms: 8_000,
-                ..WaitOptions::default()
-            },
-            CancellationToken::new(),
-        )
-        .await;
-        assert_eq!(
-            out_dual.wait_reason, "listening",
-            "expected ::1 job listener to win despite foreign 127.0.0.1 listener: {out_dual:?}"
-        );
-        assert_eq!(out_dual.host.as_deref(), Some("::1"));
-        assert_eq!(out_dual.port, shared_port);
-        assert_eq!(out_dual.owned_by_job, Some(true));
-        assert!(out_dual.owner_pid.is_some());
-        assert_ne!(out_dual.owner_pid, Some(std::process::id()));
+    let out_dual = wait_for_port(
+        &job_dual,
+        &ReadyPortSpec {
+            port: shared_port,
+            abort_on_text: vec!["Exception".to_string()],
+            abort_on_error: false,
+            abort_stream: StreamSelection::Both,
+            case_insensitive: true,
+        },
+        &WaitOptions {
+            wait_ms: 8_000,
+            ..WaitOptions::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(
+        out_dual.wait_reason, "listening",
+        "expected ::1 job listener to win despite foreign 127.0.0.1 listener: {out_dual:?}"
+    );
+    assert_eq!(out_dual.host.as_deref(), Some("::1"));
+    assert_eq!(out_dual.port, shared_port);
+    assert_eq!(out_dual.owned_by_job, Some(true));
+    assert!(out_dual.owner_pid.is_some());
+    assert_ne!(out_dual.owner_pid, Some(std::process::id()));
 
-        drop(foreign_v4);
-    }
+    drop(foreign_v4);
 
     reg.kill_all_jobs().await;
 }

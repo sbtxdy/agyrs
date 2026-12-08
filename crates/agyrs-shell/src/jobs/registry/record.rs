@@ -7,6 +7,7 @@ use crate::shared::error_code::ErrorCode;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -110,6 +111,7 @@ pub struct JobRecord {
     pub evicted_control: AtomicBool,
     default_verify_compact: AtomicU8,
     state: Mutex<JobMutableState>,
+    runtime_guards: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
     finished_tx: watch::Sender<bool>,
     finished_rx: watch::Receiver<bool>,
 }
@@ -169,6 +171,7 @@ impl JobRecord {
                 duration_ms: None,
                 hint: None,
             }),
+            runtime_guards: Mutex::new(Vec::new()),
             finished_tx,
             finished_rx,
         }
@@ -300,6 +303,29 @@ impl JobRecord {
         st.duration_ms = Some(snapshot.duration_ms);
         st.hint = hint;
         true
+    }
+
+    /// Attach an RAII guard kept alive until this job reaches a terminal state.
+    /// If the job has already settled, `guard` is dropped outside any lock without storing it.
+    pub fn attach_runtime_guard(&self, guard: Arc<dyn Any + Send + Sync>) {
+        let rejected = {
+            let mut guards = self.runtime_guards.lock();
+            if self.is_running() {
+                guards.push(guard);
+                None
+            } else {
+                Some(guard)
+            }
+        };
+        drop(rejected);
+    }
+
+    pub(super) fn clear_runtime_guards(&self) {
+        let drained = {
+            let mut guards = self.runtime_guards.lock();
+            std::mem::take(&mut *guards)
+        };
+        drop(drained);
     }
 
     pub(super) fn notify_finished(&self) {

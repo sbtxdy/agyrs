@@ -330,6 +330,7 @@ pub(super) async fn observe_job_lifecycle(weak_inner: Weak<RegistryInner>, job: 
         // Registry already dropped: still mark the standalone record finished for any waiter.
         let status = status_from_snapshot(&snapshot);
         job.apply_finish(&snapshot, status, None, None);
+        job.clear_runtime_guards();
         job.notify_finished();
     }
 }
@@ -420,6 +421,7 @@ pub(super) fn finalize_job_record(
         actions
     };
 
+    job.clear_runtime_guards();
     job.notify_finished();
     execute_eviction_actions(actions);
 

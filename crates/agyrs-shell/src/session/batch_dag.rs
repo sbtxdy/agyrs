@@ -1,10 +1,12 @@
 //! Lightweight DAG validation, Kahn cycle detection, upstream stdout/file env passing
 //! (`$OUT_<id>` / `$FILE_<id>`), and concurrent worker scheduling for `exec_batch`.
 
+use crate::jobs::JobRegistry;
 use crate::session::batch::{BatchCommandItem, PreparedBatchItem};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_BATCH_COMMANDS;
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,10 +41,20 @@ pub(crate) enum DagOutcome {
     NotStarted,
 }
 
+/// RAII temporary spill directory guard deleted once all `Arc` holders drop.
+#[derive(Debug)]
+pub(crate) struct DagTempDirGuard(PathBuf);
+
+impl Drop for DagTempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// RAII temporary spill directory created lazily on first `FILE_<id>` spill and removed on drop.
 #[derive(Debug, Default)]
 pub(crate) struct DagTempDir {
-    dir: Option<PathBuf>,
+    guard: Option<Arc<DagTempDirGuard>>,
     files: HashMap<usize, PathBuf>,
 }
 
@@ -54,13 +66,13 @@ impl DagTempDir {
         raw_stdout: &str,
     ) -> std::io::Result<&Path> {
         if !self.files.contains_key(&node_idx) {
-            let dir = match self.dir {
-                Some(ref existing) => existing.clone(),
+            let dir = match self.guard {
+                Some(ref existing) => existing.0.clone(),
                 None => {
                     let created =
                         std::env::temp_dir().join(format!("agyrs-dag-{}", Uuid::new_v4().simple()));
                     std::fs::create_dir_all(&created)?;
-                    self.dir = Some(created.clone());
+                    self.guard = Some(Arc::new(DagTempDirGuard(created.clone())));
                     created
                 }
             };
@@ -71,17 +83,13 @@ impl DagTempDir {
         Ok(self.files[&node_idx].as_path())
     }
 
+    pub(crate) fn guard_handle(&self) -> Option<Arc<DagTempDirGuard>> {
+        self.guard.as_ref().map(Arc::clone)
+    }
+
     #[cfg(test)]
     pub(crate) fn dir_path(&self) -> Option<&Path> {
-        self.dir.as_deref()
-    }
-}
-
-impl Drop for DagTempDir {
-    fn drop(&mut self) {
-        if let Some(ref dir) = self.dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        self.guard.as_ref().map(|g| g.0.as_path())
     }
 }
 
@@ -406,6 +414,43 @@ impl DagScheduler {
             }
         }
         self.seq_tx.send_modify(|n| *n += 1);
+    }
+}
+
+pub(crate) fn build_node_dep_env(
+    scheduler: Option<&DagScheduler>,
+    idx: usize,
+) -> Result<Vec<(String, String)>, String> {
+    match scheduler {
+        Some(s) => s.build_dep_env(idx),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn settle_dag_node_outcome(
+    scheduler: Option<&DagScheduler>,
+    registry: &JobRegistry,
+    has_dep_env: bool,
+    is_not_started: bool,
+    clean_success: bool,
+    tagged: &Value,
+) -> DagOutcome {
+    if is_not_started {
+        return DagOutcome::NotStarted;
+    }
+    if let Some(job_id) = tagged.get("job_id").and_then(Value::as_str) {
+        if has_dep_env && let Some(sched) = scheduler {
+            let guard = sched.state.lock().spill.guard_handle();
+            if let (Some(guard), Some(job)) = (guard, registry.get_job(job_id)) {
+                job.attach_runtime_guard(guard);
+            }
+        }
+        return DagOutcome::HandedOff;
+    }
+    if clean_success {
+        DagOutcome::Succeeded
+    } else {
+        DagOutcome::Failed
     }
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::exec::inputs::ExecOptions;
 use crate::shared::tools::ReachableExits;
+use proptest::prelude::*;
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -154,4 +155,88 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pwsh_rejects_hyphenless_builtins_aliases_and_get_verb_cmdlets_even_with_matching_exe() {
+    let dir = std::env::temp_dir().join(format!("agyrs-direct-pwsh-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    for exe_name in [
+        "help.exe",
+        "mkdir.exe",
+        "pause.exe",
+        "prompt.exe",
+        "oss.exe",
+        "tabexpansion2.exe",
+        "gcb.exe",
+        "scb.exe",
+        "tnc.exe",
+        "configuration.exe",
+        "psconsolehostreadline.exe",
+        "safegetcommand.exe",
+        "convert-foo.exe",
+        "backup-item.exe",
+        "optimize-volume.exe",
+        "watch-dir.exe",
+    ] {
+        fs::write(dir.join(exe_name), b"MZ-test").expect("write fake exe");
+    }
+    let env = vec![("PATH".to_string(), dir.to_string_lossy().into_owned())];
+
+    for cmd in [
+        "help ls",
+        "mkdir foo",
+        "gcb",
+        "scb hello",
+        "tnc localhost",
+        "pause",
+        "prompt",
+        "oss",
+        "tabexpansion2",
+        "cd..",
+        r"cd\",
+        "cd~",
+        "configuration",
+        "psconsolehostreadline",
+        "safegetcommand",
+        "convert-foo",
+        "Convert-Foo -Bar baz",
+        "backup-item",
+        "optimize-volume",
+        "watch-dir",
+    ] {
+        assert!(
+            try_prepare_direct_spawn(&make_request(Runtime::Pwsh, cmd, env.clone())).is_none(),
+            "Pwsh unexpectedly direct-spawned builtin/alias/cmdlet: {cmd}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn parse_simple_command_never_panics_on_arbitrary_quotes_pipes_and_whitespace(
+        input in r#"[a-zA-Z0-9 '"|&;$`\\\t\r\n一中😀]{0,128}"#
+    ) {
+        for runtime in [Runtime::Bash, Runtime::Pwsh, Runtime::Python] {
+            let parsed = parse_simple_command(&input, runtime);
+            if runtime == Runtime::Python {
+                prop_assert!(parsed.is_none());
+                continue;
+            }
+            if let Some((cmd, args)) = parsed {
+                prop_assert!(!cmd.is_empty());
+                for tok in std::iter::once(&cmd).chain(args.iter()) {
+                    prop_assert!(
+                        !tok.chars().any(|c| c.is_control() && c != ' ' && c != '\t'),
+                        "parsed token contained unexpected control char: {:?}",
+                        tok
+                    );
+                }
+            }
+        }
+    }
 }

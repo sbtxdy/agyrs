@@ -46,10 +46,15 @@ where
     if requested >= total {
         return RawWindowPage::empty(requested);
     }
-    let base = requested
-        .saturating_sub((requested % 2) + 6)
-        .max(opts.min_offset);
-    let read_end = total.min(requested.saturating_add(cap as u64).saturating_add(6));
+    let min_offset = opts.min_offset.saturating_add(opts.min_offset % 2);
+    let effective_req = requested.max(min_offset);
+    if effective_req >= total {
+        return RawWindowPage::empty(effective_req);
+    }
+    let base = effective_req
+        .saturating_sub((effective_req % 2) + 6)
+        .max(min_offset);
+    let read_end = total.min(effective_req.saturating_add(cap as u64).saturating_add(6));
     let view = read_at(base, read_end.saturating_sub(base) as usize);
     let limit = if opts.is_final && base + view.len() as u64 == total {
         view.len()
@@ -79,7 +84,7 @@ where
         (pos + if pair { 4 } else { 2 }).min(limit)
     };
 
-    let seek = (requested - base) as usize;
+    let seek = (effective_req - base) as usize;
     let mut start = floor(seek);
     let mut end = limit;
     let signature = if base == 0 && starts_with_utf16_bom(&view) {
@@ -124,6 +129,10 @@ fn read_gb_window<F>(
 where
     F: FnMut(u64, usize) -> Vec<u8>,
 {
+    if requested >= total {
+        return RawWindowPage::empty(requested);
+    }
+    let requested = requested.max(opts.min_offset);
     if requested >= total {
         return RawWindowPage::empty(requested);
     }
@@ -507,6 +516,10 @@ fn read_auto_window<F>(
 where
     F: FnMut(u64, usize) -> Vec<u8>,
 {
+    if requested >= total {
+        return RawWindowPage::empty(requested);
+    }
+    let requested = requested.max(opts.min_offset);
     if requested >= total {
         return RawWindowPage::empty(requested);
     }

@@ -1,7 +1,8 @@
 //! Bounded local-volume `PATH`/`PATHEXT` cache for direct native executable launches.
 //!
-//! Strictly avoids caching UNC/network paths or relative `PATH` directories, and protects
-//! against `.cmd`/`.bat`/`.ps1` or extensionless POSIX-script shadowing before accepting `.exe`/`.com`.
+//! Strictly avoids caching UNC/network paths or relative `PATH` directories, protects against
+//! `.cmd`/`.bat`/`.ps1` or extensionless POSIX-script shadowing, isolates `.com` under Bash,
+//! and validates directory `mtime` on cache hits so newly shadowed executables take effect at once.
 
 use super::detect::{clean_configured_path, is_windowsapps_dir};
 use super::path_stat::is_network_path;
@@ -10,7 +11,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_ENV_SLOTS: usize = 4;
@@ -28,6 +29,7 @@ struct CacheEntry {
     resolved: Option<PathBuf>,
     expires_at: Instant,
     last_used: u64,
+    watched_dirs: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 #[derive(Debug, Default)]
@@ -77,7 +79,12 @@ impl DirectPathCache {
         let now = Instant::now();
         let key = (env_id, mode, key_lower.to_string());
         if let Some(entry) = self.entries.get_mut(&key) {
-            if now < entry.expires_at {
+            let valid = now < entry.expires_at
+                && entry
+                    .watched_dirs
+                    .iter()
+                    .all(|(dir, prev_mtime)| dir_mtime(dir) == *prev_mtime);
+            if valid {
                 entry.last_used = tick;
                 return Some(entry.resolved.clone());
             }
@@ -92,6 +99,7 @@ impl DirectPathCache {
         mode: DirectResolveMode,
         key_lower: String,
         resolved: Option<PathBuf>,
+        watched_dirs: Vec<(PathBuf, Option<SystemTime>)>,
     ) {
         self.tick = self.tick.wrapping_add(1);
         let now = Instant::now();
@@ -114,6 +122,7 @@ impl DirectPathCache {
                 resolved,
                 expires_at: now + CACHE_TTL,
                 last_used: self.tick,
+                watched_dirs,
             },
         );
     }
@@ -137,8 +146,15 @@ static DIRECT_PATH_CACHE: LazyLock<Mutex<DirectPathCache>> =
     LazyLock::new(|| Mutex::new(DirectPathCache::default()));
 
 enum LookupOutcome {
-    Cacheable(Option<PathBuf>),
+    Cacheable {
+        resolved: Option<PathBuf>,
+        watched_dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    },
     UncacheableSkip,
+}
+
+fn dir_mtime(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
 
 fn has_valid_ext(name: &str) -> Option<&str> {
@@ -147,8 +163,13 @@ fn has_valid_ext(name: &str) -> Option<&str> {
     (ext.len() > 1 && ext[1..].bytes().all(|b| b.is_ascii_alphanumeric())).then_some(ext)
 }
 
-fn is_native_exe_ext(ext: &str) -> bool {
-    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com")
+fn is_native_exe_ext(ext: &str, mode: DirectResolveMode) -> bool {
+    match mode {
+        DirectResolveMode::Bash => ext.eq_ignore_ascii_case(".exe"),
+        DirectResolveMode::Pwsh => {
+            ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com")
+        }
+    }
 }
 
 fn is_regular_nonempty_file(path: &Path, require_nonempty: bool) -> bool {
@@ -192,9 +213,12 @@ fn probe_local_path(
 ) -> LookupOutcome {
     let explicit_ext = has_valid_ext(name);
     if let Some(ext) = explicit_ext
-        && !is_native_exe_ext(ext)
+        && !is_native_exe_ext(ext, mode)
     {
-        return LookupOutcome::Cacheable(None);
+        return LookupOutcome::Cacheable {
+            resolved: None,
+            watched_dirs: Vec::new(),
+        };
     }
 
     let exts = if explicit_ext.is_some() {
@@ -202,6 +226,7 @@ fn probe_local_path(
     } else {
         parse_pathext(pathext)
     };
+    let mut watched_dirs: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
 
     for raw_dir in path_env.split(';') {
         let cleaned = clean_configured_path(raw_dir);
@@ -215,14 +240,20 @@ fn probe_local_path(
         if !dir.is_absolute() {
             return LookupOutcome::UncacheableSkip;
         }
+        if !watched_dirs.iter().any(|(d, _)| d == dir) {
+            watched_dirs.push((dir.to_path_buf(), dir_mtime(dir)));
+        }
 
         if explicit_ext.is_some() {
             let candidate = dir.join(name);
             if is_regular_nonempty_file(&candidate, false) {
-                if is_windowsapps_dir(dir) || !is_regular_nonempty_file(&candidate, true) {
-                    return LookupOutcome::Cacheable(None);
-                }
-                return LookupOutcome::Cacheable(Some(candidate));
+                let resolved = (!is_windowsapps_dir(dir)
+                    && is_regular_nonempty_file(&candidate, true))
+                .then_some(candidate);
+                return LookupOutcome::Cacheable {
+                    resolved,
+                    watched_dirs,
+                };
             }
             continue;
         }
@@ -230,31 +261,50 @@ fn probe_local_path(
         match mode {
             DirectResolveMode::Bash => {
                 if is_regular_nonempty_file(&dir.join(name), false) {
-                    return LookupOutcome::Cacheable(None);
+                    return LookupOutcome::Cacheable {
+                        resolved: None,
+                        watched_dirs,
+                    };
                 }
             }
             DirectResolveMode::Pwsh => {
                 if is_regular_nonempty_file(&dir.join(format!("{name}.ps1")), false) {
-                    return LookupOutcome::Cacheable(None);
+                    return LookupOutcome::Cacheable {
+                        resolved: None,
+                        watched_dirs,
+                    };
                 }
             }
         }
 
         for ext in &exts {
+            // Git Bash does not execute DOS `.com` binaries; ignore `.com` so sibling/later `.exe` wins.
+            if mode == DirectResolveMode::Bash && ext.eq_ignore_ascii_case(".com") {
+                continue;
+            }
             let candidate = dir.join(format!("{name}{ext}"));
             if is_regular_nonempty_file(&candidate, false) {
-                if is_native_exe_ext(ext) {
-                    if is_windowsapps_dir(dir) || !is_regular_nonempty_file(&candidate, true) {
-                        return LookupOutcome::Cacheable(None);
-                    }
-                    return LookupOutcome::Cacheable(Some(candidate));
+                if is_native_exe_ext(ext, mode) {
+                    let resolved = (!is_windowsapps_dir(dir)
+                        && is_regular_nonempty_file(&candidate, true))
+                    .then_some(candidate);
+                    return LookupOutcome::Cacheable {
+                        resolved,
+                        watched_dirs,
+                    };
                 }
-                return LookupOutcome::Cacheable(None);
+                return LookupOutcome::Cacheable {
+                    resolved: None,
+                    watched_dirs,
+                };
             }
         }
     }
 
-    LookupOutcome::Cacheable(None)
+    LookupOutcome::Cacheable {
+        resolved: None,
+        watched_dirs,
+    }
 }
 
 fn resolve_direct_executable_in(
@@ -279,10 +329,13 @@ fn resolve_direct_executable_in(
     }
 
     match probe_local_path(name, path_env, pathext, mode) {
-        LookupOutcome::Cacheable(resolved) => {
+        LookupOutcome::Cacheable {
+            resolved,
+            watched_dirs,
+        } => {
             let mut cache = cache_lock.lock();
             let env_id = cache.intern_env(path_env, pathext);
-            cache.insert(env_id, mode, key_lower, resolved.clone());
+            cache.insert(env_id, mode, key_lower, resolved.clone(), watched_dirs);
             resolved
         }
         LookupOutcome::UncacheableSkip => None,
