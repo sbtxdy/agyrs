@@ -43,26 +43,6 @@ struct SystemMessagePayload {
     system_message: String,
 }
 
-fn parse_env_bool(raw: Option<&str>) -> Option<bool> {
-    let val = raw?.trim();
-    if val.is_empty() {
-        return None;
-    }
-    if val.eq_ignore_ascii_case("1")
-        || val.eq_ignore_ascii_case("true")
-        || val.eq_ignore_ascii_case("yes")
-    {
-        return Some(true);
-    }
-    if val.eq_ignore_ascii_case("0")
-        || val.eq_ignore_ascii_case("false")
-        || val.eq_ignore_ascii_case("no")
-    {
-        return Some(false);
-    }
-    None
-}
-
 fn payload_is_subagent(payload: &Map<String, Value>) -> bool {
     for key in ["isSubagent", "is_subagent"] {
         if payload.get(key).and_then(Value::as_bool) == Some(true) {
@@ -96,7 +76,9 @@ fn resolve_snapshot_options(
     stable_env: Option<&str>,
     subagent_env: bool,
 ) -> SnapshotOptions {
-    let stable_prefix_only = match parse_env_bool(stable_env) {
+    let stable_prefix_only = match stable_env
+        .and_then(|v| agyrs_core::env_flags::parse_env_bool("AGYRS_STABLE_PREFIX_ONLY", v).ok())
+    {
         Some(explicit) => explicit,
         None => subagent_env || payload_is_subagent(payload),
     };
@@ -401,7 +383,11 @@ async fn run_session_start_with_env(
 /// Processes SessionStart hook stdin JSON and always returns valid fail-open Antigravity JSON (`{}` on failure).
 pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
     let stable_env = std::env::var("AGYRS_STABLE_PREFIX_ONLY").ok();
-    let subagent_env = parse_env_bool(std::env::var("AGY_SUBAGENT").ok().as_deref()) == Some(true);
+    let subagent_env = std::env::var("AGY_SUBAGENT")
+        .ok()
+        .as_deref()
+        .and_then(|v| agyrs_core::env_flags::parse_env_bool("AGY_SUBAGENT", v).ok())
+        == Some(true);
     run_session_start_with_env(raw_stdin, stable_env.as_deref(), subagent_env).await
 }
 
@@ -954,5 +940,16 @@ mod tests {
             multi_msg.contains("repo-b"),
             "Other workspaces should include sibling root: {multi_msg}"
         );
+    }
+
+    #[test]
+    fn resolve_snapshot_options_accepts_canonical_on_off_and_fails_open_on_invalid() {
+        let empty = Map::new();
+        assert!(resolve_snapshot_options(&empty, Some("on"), false).stable_prefix_only);
+        assert!(resolve_snapshot_options(&empty, Some(" ON "), false).stable_prefix_only);
+        assert!(!resolve_snapshot_options(&empty, Some("off"), true).stable_prefix_only);
+        assert!(!resolve_snapshot_options(&empty, Some("Off"), true).stable_prefix_only);
+        assert!(resolve_snapshot_options(&empty, Some("banana"), true).stable_prefix_only);
+        assert!(!resolve_snapshot_options(&empty, Some("   "), false).stable_prefix_only);
     }
 }

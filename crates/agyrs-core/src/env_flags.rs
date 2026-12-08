@@ -9,6 +9,7 @@ pub const SHELL_BOOL_ENV_VARS: &[&str] = &[
     "AGYRS_SHELL_STRIP_ANSI",
     "AGYRS_SHELL_PATHCONV",
     "AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER",
+    "AGYRS_SHELL_DIRECT_SPAWN",
 ];
 
 /// App / code-engine boolean environment switches validated at startup.

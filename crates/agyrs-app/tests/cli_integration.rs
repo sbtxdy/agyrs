@@ -2675,6 +2675,7 @@ fn fail_closed_bool_env_switches_and_yes_scrub_env() {
     let ws = TempDirGuard::new("bool-env-fail-closed");
     for (var, val) in [
         ("AGYRS_SHELL_SCRUB_ENV", "banana"),
+        ("AGYRS_SHELL_DIRECT_SPAWN", "banana"),
         ("AGYRS_HOT_RELOAD", "banana"),
         ("AGYRS_SHELL_REQUIRE_CWD", "maybe"),
         ("AGYRS_ALLOW_OUTSIDE_CWD", "nah"),

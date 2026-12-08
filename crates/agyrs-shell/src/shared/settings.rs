@@ -269,4 +269,24 @@ mod tests {
         }));
         assert!(!is_pathconv_enabled_from(|_| None));
     }
+
+    #[test]
+    fn shell_bool_env_vars_match_setting_descriptions() {
+        use std::collections::BTreeSet;
+
+        let documented_bools: BTreeSet<&str> = SETTING_DESCRIPTIONS
+            .iter()
+            .filter_map(|(name, desc)| {
+                (desc.starts_with("1 or true ") || desc.starts_with("0 or false ")).then_some(*name)
+            })
+            .collect();
+        let enforced_bools: BTreeSet<&str> = agyrs_core::env_flags::SHELL_BOOL_ENV_VARS
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            documented_bools, enforced_bools,
+            "boolean settings in SETTING_DESCRIPTIONS must stay in sync with SHELL_BOOL_ENV_VARS"
+        );
+    }
 }

@@ -4,6 +4,7 @@
  * Every failure prints: WHAT failed, WHERE it is, and HOW to fix it.
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -102,85 +103,196 @@ function parseWorkspaceVersion(cargoToml) {
   return vm ? vm[1] : null;
 }
 
-function isAnyDepSectionHeader(sec) {
-  return (
-    sec === "dependencies" ||
-    sec === "dev-dependencies" ||
-    sec === "build-dependencies" ||
-    /^target\.[^.]+\.(?:dev-|build-)?dependencies$/.test(sec) ||
-    /^target\.['"][^'"]+['"]\.(?:dev-|build-)?dependencies$/.test(sec)
+export function loadCargoMetadataDeps(rootDir = ROOT) {
+  const raw = execFileSync(
+    "cargo",
+    ["metadata", "--no-deps", "--format-version", "1", "--offline"],
+    {
+      cwd: rootDir,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    }
   );
+  const meta = JSON.parse(raw);
+  const byName = new Map();
+  for (const pkg of meta.packages ?? []) {
+    const prodDeps = new Set();
+    const allWorkspaceDeps = new Set();
+    for (const dep of pkg.dependencies ?? []) {
+      if (!dep || typeof dep.name !== "string") continue;
+      if (dep.kind === null || dep.kind === undefined) {
+        prodDeps.add(dep.name);
+      }
+      if (dep.name.startsWith("agyrs-")) {
+        allWorkspaceDeps.add(dep.name);
+      }
+    }
+    byName.set(pkg.name, {
+      prodDeps: [...prodDeps].sort(),
+      allWorkspaceDeps: [...allWorkspaceDeps].sort(),
+    });
+  }
+  return byName;
 }
 
-function parseAllWorkspaceDependencies(cargoToml) {
-  const deps = new Set();
-  const lines = splitFileLines(cargoToml);
-  let inDepSection = false;
-  let inSubtable = false;
-  for (const line of lines) {
-    const code = line.replace(/#.*$/, "").trim();
-    if (!code) continue;
-    const header = code.match(/^\[([^\]]+)\]$/);
-    if (header) {
-      const sec = header[1].trim();
-      const dotIdx = sec.lastIndexOf(".");
-      if (dotIdx > 0 && isAnyDepSectionHeader(sec.slice(0, dotIdx).trim())) {
-        inDepSection = true;
-        inSubtable = true;
-        const dep = sec
-          .slice(dotIdx + 1)
-          .trim()
-          .replace(/^['"]|['"]$/g, "");
-        if (dep.startsWith("agyrs-")) deps.add(dep);
-      } else {
-        inDepSection = isAnyDepSectionHeader(sec);
-        inSubtable = false;
-      }
+export function checkCrateDependencyBoundaries(members, cargoDepsByCrate) {
+  const noOutlineDeps = new Set(["agyrs-search", "agyrs-edits", "agyrs-analyze"]);
+  const issues = [];
+
+  for (const member of members) {
+    const crateName = path.basename(member);
+    const info = cargoDepsByCrate.get(crateName);
+    if (!info) {
+      issues.push({
+        rule: "CARGO_METADATA_MISSING",
+        location: `${member}/Cargo.toml (${crateName}) missing from cargo metadata`,
+        fix: "Ensure the crate name matches its directory and workspace Cargo.toml members list.",
+      });
       continue;
     }
-    if (!inDepSection) continue;
-    const eqIdx = code.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = code
-      .slice(0, eqIdx)
-      .trim()
-      .replace(/^['"]|['"]$/g, "");
-    const keyRoot = key.split(".")[0];
-    const rhs = code.slice(eqIdx + 1);
-    if (!inSubtable && keyRoot.startsWith("agyrs-")) {
-      deps.add(keyRoot);
+
+    const { prodDeps, allWorkspaceDeps } = info;
+    if (crateName === "agyrs-win32" && allWorkspaceDeps.length > 0) {
+      issues.push({
+        rule: "WIN32_INTERNAL_DEP",
+        location: `${member}/Cargo.toml depends on workspace crate(s): ${allWorkspaceDeps.join(", ")}`,
+        fix: "Keep agyrs-win32 completely free of workspace agyrs-* dependencies.",
+      });
     }
-    if (key === "package") {
-      const pm = rhs.trim().match(/^['"](agyrs-[a-zA-Z0-9_-]+)['"]/);
-      if (pm) deps.add(pm[1]);
+    if (crateName === "agyrs-shell") {
+      for (const dep of allWorkspaceDeps) {
+        if (dep !== "agyrs-win32" && dep !== "agyrs-core") {
+          issues.push({
+            rule: "SHELL_REVERSE_DEP",
+            location: `${member}/Cargo.toml depends on ${dep}`,
+            fix: "Keep agyrs-shell isolated from downstream code-engine crates and agyrs-app (only agyrs-win32 and agyrs-core are allowed).",
+          });
+        }
+      }
     }
-    for (const pm of rhs.matchAll(/\bpackage\s*=\s*['"](agyrs-[a-zA-Z0-9_-]+)['"]/g)) {
-      deps.add(pm[1]);
+    if (CODE_ENGINE_CRATE_SET.has(crateName)) {
+      for (const dep of allWorkspaceDeps) {
+        if (WINDOWS_ONLY_CRATES.has(dep)) {
+          issues.push({
+            rule: "CROSS_ENGINE_REVERSE_DEP",
+            location: `${member}/Cargo.toml reverse-depends on Windows-only crate ${dep}`,
+            fix: "Remove Windows-only dependencies from code-engine crates; wire Windows integrations in agyrs-app.",
+          });
+        }
+      }
+    } else if (!WINDOWS_ONLY_CRATES.has(crateName)) {
+      issues.push({
+        rule: "UNCLASSIFIED_WORKSPACE_CRATE",
+        location: `${member}/Cargo.toml is not registered in CODE_ENGINE_CRATES or WINDOWS_ONLY_CRATES`,
+        fix: "Classify the crate in scripts/check-hygiene.mjs so reverse-dependency boundaries stay enforced.",
+      });
+    }
+
+    if (crateName === "agyrs-core" && prodDeps.some((d) => d.startsWith("tree-sitter"))) {
+      issues.push({
+        rule: "CORE_NO_TREESITTER",
+        location: `${member}/Cargo.toml depends on tree-sitter`,
+        fix: "Remove tree-sitter from agyrs-core; keep C grammars quarantined to agyrs-outline.",
+      });
+    }
+    if (noOutlineDeps.has(crateName) && prodDeps.includes("agyrs-outline")) {
+      issues.push({
+        rule: "STAR_LAYER_VIOLATION",
+        location: `${member}/Cargo.toml directly depends on agyrs-outline`,
+        fix: "Consume AST exclusively via Arc<dyn agyrs_core::AstAnalyzer>.",
+      });
     }
   }
-  return [...deps].sort();
+
+  return issues;
 }
 
-function parseCrateDependenciesSection(cargoToml) {
-  const deps = [];
-  const lines = splitFileLines(cargoToml);
-  let inDepSection = false;
-  for (const line of lines) {
+export function findProdExpectViolations(rel, prodEntries) {
+  const violations = [];
+  const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
+  const re = /#(!?)\[expect\s*\(/g;
+  let match;
+  while ((match = re.exec(prodCodeJoined)) !== null) {
+    const isInner = match[1] === "!";
+    let depth = 1;
+    let idx = re.lastIndex;
+    while (idx < prodCodeJoined.length && depth > 0) {
+      const ch = prodCodeJoined[idx];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+      idx += 1;
+    }
+    const args = prodCodeJoined.slice(re.lastIndex, Math.max(re.lastIndex, idx - 1)).trim();
+    if (
+      rel === "crates/agyrs-edits/src/commit/fs_ops.rs" &&
+      !isInner &&
+      /^clippy::permissions_set_readonly_false(?:\s*,\s*reason\s*=[\s\S]*)?$/.test(args)
+    ) {
+      continue;
+    }
+    const entryIdx = prodCodeJoined.slice(0, match.index).split("\n").length - 1;
+    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: match[0] };
+    violations.push({
+      lineNo: entry.lineNo,
+      rawLine: entry.rawLine.trim(),
+    });
+  }
+  return violations;
+}
+
+function parseTomlKeyValues(tomlText, sectionName) {
+  const out = new Map();
+  let inSection = false;
+  for (const line of splitFileLines(tomlText)) {
     const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
     const header = trimmed.match(/^\[([^\]]+)\]$/);
     if (header) {
-      const sec = header[1].trim();
-      inDepSection =
-        sec === "dependencies" ||
-        /^target\.[^.]+\.dependencies$/.test(sec) ||
-        /^target\.['"][^'"]+['"]\.dependencies$/.test(sec);
+      inSection = header[1].trim() === sectionName;
       continue;
     }
-    if (!inDepSection || trimmed.startsWith("#")) continue;
-    const m = trimmed.match(/^([a-zA-Z0-9_-]+)\s*=/);
-    if (m) deps.push(m[1]);
+    if (!inSection) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const rawVal = trimmed.slice(eq + 1).replace(/\s+#.*$/, "").trim();
+    out.set(key, rawVal.replace(/\s+/g, " "));
   }
-  return deps;
+  return out;
+}
+
+export function checkWin32LintsLockstep(rootCargoText, win32CargoText) {
+  const issues = [];
+  const wsClippy = parseTomlKeyValues(rootCargoText, "workspace.lints.clippy");
+  const win32Clippy = parseTomlKeyValues(win32CargoText, "lints.clippy");
+  const win32Rust = parseTomlKeyValues(win32CargoText, "lints.rust");
+
+  if (wsClippy.size === 0) {
+    issues.push({
+      rule: "WIN32_LINTS_LOCKSTEP",
+      location: "Cargo.toml [workspace.lints.clippy] parsed empty",
+      fix: "Keep [workspace.lints.clippy] populated in root Cargo.toml.",
+    });
+  }
+  for (const [key, expectedVal] of wsClippy) {
+    const actualVal = win32Clippy.get(key);
+    if (actualVal !== expectedVal) {
+      issues.push({
+        rule: "WIN32_LINTS_LOCKSTEP",
+        location: `crates/agyrs-win32/Cargo.toml [lints.clippy] ${key}=${actualVal ?? "<missing>"} (workspace expects ${expectedVal})`,
+        fix: `Sync \`${key} = ${expectedVal}\` in crates/agyrs-win32/Cargo.toml [lints.clippy] with root Cargo.toml [workspace.lints.clippy].`,
+      });
+    }
+  }
+  if (win32Rust.get("unsafe_code") !== '"deny"') {
+    issues.push({
+      rule: "WIN32_LINTS_LOCKSTEP",
+      location: `crates/agyrs-win32/Cargo.toml [lints.rust] unsafe_code=${win32Rust.get("unsafe_code") ?? "<missing>"}`,
+      fix: 'Keep `unsafe_code = "deny"` in crates/agyrs-win32/Cargo.toml [lints.rust].',
+    });
+  }
+  return issues;
 }
 
 function isTestOnlyRs(filePath, srcDir) {
@@ -333,7 +445,7 @@ function stripRustCommentsAndStrings(src) {
  * `#[cfg(test)]`-annotated item (whether a top-level `use`, helper `fn`, or
  * trailing `mod tests { ... }`) without truncating production code that follows.
  */
-function extractProdEntries(rawText) {
+export function extractProdEntries(rawText) {
   const rawLines = splitFileLines(rawText);
   const codeLines = splitFileLines(stripRustCommentsAndStrings(rawText));
   const entries = [];
@@ -854,67 +966,21 @@ function checkMarkdownLinksAndSpecs() {
 // ---------------------------------------------------------------------------
 // 3. Crate dependency boundaries & Rust production code hygiene
 // ---------------------------------------------------------------------------
-function checkCratesAndRustHygiene(members) {
-  const noOutlineDeps = new Set(["agyrs-search", "agyrs-edits", "agyrs-analyze"]);
+function checkCratesAndRustHygiene(members, rootCargoText) {
+  const cargoDepsByCrate = loadCargoMetadataDeps(ROOT);
+  for (const issue of checkCrateDependencyBoundaries(members, cargoDepsByCrate)) {
+    addError(issue.rule, issue.location, issue.fix);
+  }
+  const win32CargoPath = path.join(ROOT, "crates", "agyrs-win32", "Cargo.toml");
+  if (fs.existsSync(win32CargoPath)) {
+    for (const issue of checkWin32LintsLockstep(rootCargoText, readUtf8(win32CargoPath))) {
+      addError(issue.rule, issue.location, issue.fix);
+    }
+  }
 
   for (const member of members) {
     const crateName = path.basename(member);
     const crateDir = path.join(ROOT, member);
-    const cargoText = readUtf8(path.join(crateDir, "Cargo.toml"));
-    const deps = parseCrateDependenciesSection(cargoText);
-    const allWorkspaceDeps = parseAllWorkspaceDependencies(cargoText);
-
-    if (crateName === "agyrs-win32" && allWorkspaceDeps.length > 0) {
-      addError(
-        "WIN32_INTERNAL_DEP",
-        `${member}/Cargo.toml depends on workspace crate(s): ${allWorkspaceDeps.join(", ")}`,
-        "Keep agyrs-win32 completely free of workspace agyrs-* dependencies."
-      );
-    }
-    if (crateName === "agyrs-shell") {
-      for (const dep of allWorkspaceDeps) {
-        if (dep !== "agyrs-win32" && dep !== "agyrs-core") {
-          addError(
-            "SHELL_REVERSE_DEP",
-            `${member}/Cargo.toml depends on ${dep}`,
-            "Keep agyrs-shell isolated from downstream code-engine crates and agyrs-app (only agyrs-win32 and agyrs-core are allowed)."
-          );
-        }
-      }
-    }
-    if (CODE_ENGINE_CRATE_SET.has(crateName)) {
-      for (const dep of allWorkspaceDeps) {
-        if (WINDOWS_ONLY_CRATES.has(dep)) {
-          addError(
-            "CROSS_ENGINE_REVERSE_DEP",
-            `${member}/Cargo.toml reverse-depends on Windows-only crate ${dep}`,
-            "Remove Windows-only dependencies from code-engine crates; wire Windows integrations in agyrs-app."
-          );
-        }
-      }
-    } else if (!WINDOWS_ONLY_CRATES.has(crateName)) {
-      addError(
-        "UNCLASSIFIED_WORKSPACE_CRATE",
-        `${member}/Cargo.toml is not registered in CODE_ENGINE_CRATES or WINDOWS_ONLY_CRATES`,
-        "Classify the crate in scripts/check-hygiene.mjs so reverse-dependency boundaries stay enforced."
-      );
-    }
-
-    if (crateName === "agyrs-core" && deps.some((d) => d.startsWith("tree-sitter"))) {
-      addError(
-        "CORE_NO_TREESITTER",
-        `${member}/Cargo.toml depends on tree-sitter`,
-        "Remove tree-sitter from agyrs-core; keep C grammars quarantined to agyrs-outline."
-      );
-    }
-    if (noOutlineDeps.has(crateName) && deps.includes("agyrs-outline")) {
-      addError(
-        "STAR_LAYER_VIOLATION",
-        `${member}/Cargo.toml directly depends on agyrs-outline`,
-        "Consume AST exclusively via Arc<dyn agyrs_core::AstAnalyzer>."
-      );
-    }
-
     const srcDir = path.join(crateDir, "src");
     if (!fs.existsSync(srcDir)) continue;
 
@@ -1007,6 +1073,14 @@ function checkCratesAndRustHygiene(members) {
           "PROD_ALLOW",
           `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
           "Remove #[allow(...)] in production code and fix the underlying lint/warning cleanly."
+        );
+      }
+
+      for (const violation of findProdExpectViolations(rel, prodEntries)) {
+        addError(
+          "PROD_EXPECT",
+          `${rel}:${violation.lineNo}: ${violation.rawLine}`,
+          "Remove unwhitelisted #[expect(...)] in production code and fix the underlying lint cleanly."
         );
       }
 
@@ -1772,25 +1846,129 @@ function checkUtf8NoBomAndLf() {
   }
 }
 
-const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
-const members = parseWorkspaceMembers(rootCargo);
-const rustSsot = loadRustSsot();
-checkDocsAndManifests(members);
-checkMarkdownLinksAndSpecs();
-checkCratesAndRustHygiene(members);
-checkWindowsScripts();
-checkUtf8NoBomAndLf();
-checkReachableExitsAndProvenance(rustSsot);
-checkDocDriftAndOrphans();
-
-if (errors.length > 0) {
-  console.error(`agyrs hygiene check FAILED (${errors.length} issue(s)):\n`);
-  for (const err of errors) {
-    console.error(err + "\n");
+function checkTestSandboxIsolation() {
+  const helperPath = path.join(ROOT, "tests", "sandbox-env.mjs");
+  if (!fs.existsSync(helperPath)) {
+    addError(
+      "TEST_SANDBOX_ISOLATION",
+      "tests/sandbox-env.mjs is missing",
+      "Keep shared buildIsolatedEnv helper in tests/sandbox-env.mjs to isolate black-box test processes."
+    );
+  } else {
+    const helperText = readUtf8(helperPath);
+    for (const token of [
+      "LOCALAPPDATA",
+      "XDG_STATE_HOME",
+      "AGYRS_IPC_DIR",
+      "delete env.AGYRS_IPC_ENDPOINT",
+      "delete env.AGYRS_IPC_TOKEN",
+    ]) {
+      if (!helperText.includes(token)) {
+        addError(
+          "TEST_SANDBOX_ISOLATION",
+          `tests/sandbox-env.mjs missing required isolation step: ${token}`,
+          "Redirect LOCALAPPDATA, XDG_STATE_HOME, AGYRS_IPC_DIR and strip AGYRS_IPC_ENDPOINT / AGYRS_IPC_TOKEN."
+        );
+      }
+    }
   }
-  process.exit(1);
+
+  for (const rel of [
+    "tests/run-blackbox-stress.mjs",
+    "tests/unified-blackbox.mjs",
+    "tests/shell-blackbox/run.mjs",
+    "tests/s11-plugin-sync.mjs",
+  ]) {
+    const full = path.join(ROOT, ...rel.split("/"));
+    if (!fs.existsSync(full)) continue;
+    const text = readUtf8(full);
+    if (!text.includes("sandbox-env.mjs") || !text.includes("buildIsolatedEnv(")) {
+      addError(
+        "TEST_SANDBOX_ISOLATION",
+        `${rel} does not route child processes through buildIsolatedEnv`,
+        "Import buildIsolatedEnv from sandbox-env.mjs and pass it to every agyrs subprocess."
+      );
+    }
+  }
+
+  const cliItPath = path.join(ROOT, "crates", "agyrs-app", "tests", "cli_integration.rs");
+  if (fs.existsSync(cliItPath)) {
+    const cliText = readUtf8(cliItPath);
+    const directSpawns = [...cliText.matchAll(/\bCommand::new\(BIN\)/g)].length;
+    if (directSpawns !== 1) {
+      addError(
+        "TEST_SANDBOX_ISOLATION",
+        `crates/agyrs-app/tests/cli_integration.rs has ${directSpawns} Command::new(BIN) calls (expected exactly 1 inside sandboxed_bin_cmd)`,
+        "Route every agyrs binary spawn in cli_integration.rs through sandboxed_bin_cmd() or run_bin_with_env()."
+      );
+    }
+    for (const token of [
+      'cmd.env("LOCALAPPDATA"',
+      '.env("XDG_STATE_HOME"',
+      '.env("AGYRS_IPC_DIR"',
+      '.env_remove("AGYRS_IPC_ENDPOINT")',
+      '.env_remove("AGYRS_IPC_TOKEN")',
+    ]) {
+      if (!cliText.includes(token)) {
+        addError(
+          "TEST_SANDBOX_ISOLATION",
+          `crates/agyrs-app/tests/cli_integration.rs missing sandbox env setup: ${token}`,
+          "Keep LOCALAPPDATA, XDG_STATE_HOME, AGYRS_IPC_DIR isolation and AGYRS_IPC_* stripping in configure_sandbox_env."
+        );
+      }
+    }
+  }
 }
 
-console.log(
-  `agyrs hygiene check PASSED (crates=${members.length}, active_baseline_exemptions=0).`
-);
+function checkJsSyntax() {
+  const mjsFiles = [
+    ...walkFiles(path.join(ROOT, "scripts"), (_, name) => name.endsWith(".mjs")),
+    ...walkFiles(path.join(ROOT, "tests"), (_, name) => name.endsWith(".mjs")),
+  ];
+  for (const file of mjsFiles) {
+    try {
+      execFileSync(process.execPath, ["--check", file], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const detail = String(err.stderr || err.message || err).trim().split(/\r?\n/)[0];
+      addError(
+        "JS_SYNTAX",
+        `${toPosix(file)}: ${detail}`,
+        "Fix the JavaScript syntax error so `node --check` passes."
+      );
+    }
+  }
+}
+
+function runCli() {
+  const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
+  const members = parseWorkspaceMembers(rootCargo);
+  const rustSsot = loadRustSsot();
+  checkDocsAndManifests(members);
+  checkMarkdownLinksAndSpecs();
+  checkCratesAndRustHygiene(members, rootCargo);
+  checkWindowsScripts();
+  checkTestSandboxIsolation();
+  checkJsSyntax();
+  checkUtf8NoBomAndLf();
+  checkReachableExitsAndProvenance(rustSsot);
+  checkDocDriftAndOrphans();
+
+  if (errors.length > 0) {
+    console.error(`agyrs hygiene check FAILED (${errors.length} issue(s)):\n`);
+    for (const err of errors) {
+      console.error(err + "\n");
+    }
+    process.exit(1);
+  }
+
+  console.log(
+    `agyrs hygiene check PASSED (crates=${members.length}, active_baseline_exemptions=0).`
+  );
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runCli();
+}
