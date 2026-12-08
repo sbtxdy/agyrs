@@ -27,6 +27,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
+           agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
            agyrs exec [OPTIONS] [--] <COMMAND...>                   Execute command in Git Bash / pwsh / python / wsl\n\
            agyrs doctor | wsl-doctor | port-listeners | file-locks  Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
@@ -317,6 +318,28 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read JSON payload ({paths,...} or string array) from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               -h, --help               Show this help",
+        ),
+        "refs" => Some(
+            "Usage: agyrs refs [OPTIONS] <SYMBOL> [PATHS...]\n\
+                    agyrs refs --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Finds zero-LSP AST definitions and import-ranked cross-file symbol references.\n\
+             \n\
+             Options:\n\
+               --def-file <FILE>        Explicit file defining the symbol (pins importer priority)\n\
+               -p, --path <PATH>        Restrict reported references to file or directory (repeatable)\n\
+               --exclude-tests          Skip conventional test files\n\
+               --no-imports             Hide import-only lines; show usages only\n\
+               --imports[=true|false]   Include import lines (default: true)\n\
+               --max-results <N>        Max hits to display (1..=200, default: 40)\n\
+               --cwd <DIR>              Repository root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload ({symbol,...}) from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",

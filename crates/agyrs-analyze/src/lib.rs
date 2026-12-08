@@ -3,6 +3,7 @@
 mod affected_tests;
 mod dep_graph;
 mod diff_impact;
+mod refs;
 mod workspace_io;
 
 #[cfg(test)]
@@ -19,6 +20,10 @@ pub use diff_impact::{
     DEFAULT_CALLERS_PER_SYMBOL, DiffImpactRequest, EXAMPLE_DIFF_IMPACT, MAX_CALLERS_PER_SYMBOL,
     MAX_DIFF_IMPACT_PATHS, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json, run_diff_impact,
     run_diff_impact_request,
+};
+pub use refs::{
+    DEFAULT_REFS_RESULTS, EXAMPLE_SYMBOL_REFS, MAX_REFS_PATHS, MAX_REFS_RESULTS, MIN_REFS_RESULTS,
+    SymbolRefsRequest, parse_symbol_refs_from_json, run_symbol_refs, run_symbol_refs_request,
 };
 
 /// Query explicit paths without Git, or reuse diff analysis to select the changed paths.

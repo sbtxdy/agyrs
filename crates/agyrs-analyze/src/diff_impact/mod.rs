@@ -1,7 +1,7 @@
 //! `diff_impact`: AST-level Git diff summary + signature-change blast radius analysis.
 
 pub(crate) mod callers;
-mod callers_ctor;
+pub(crate) mod callers_ctor;
 mod callers_git;
 pub(crate) mod diff_parse;
 pub(crate) mod format;

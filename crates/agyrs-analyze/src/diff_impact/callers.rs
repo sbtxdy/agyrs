@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub(super) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
-pub(super) const MAX_CALLER_SCAN_FILES: usize = 10_000;
+pub(crate) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CALLER_SCAN_FILES: usize = 10_000;
 pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 24;
 const MAX_SNIPPET_CHARS: usize = 120;
 
@@ -139,7 +139,7 @@ pub(super) fn has_ident_boundary_before(prefix: &str) -> bool {
     !prefix.chars().next_back().is_some_and(is_ident_char)
 }
 
-pub(super) fn is_valid_ident_chars(bare_name: &str) -> bool {
+pub(crate) fn is_valid_ident_chars(bare_name: &str) -> bool {
     !bare_name.is_empty()
         && !bare_name.chars().next().is_some_and(|c| c.is_ascii_digit())
         && bare_name.chars().all(is_ident_char)

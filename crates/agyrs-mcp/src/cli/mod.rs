@@ -17,6 +17,7 @@ mod help;
 mod options;
 mod outline;
 mod read;
+mod refs;
 mod search;
 mod snapshot;
 mod verify;
@@ -36,6 +37,7 @@ pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &[
     "affected-tests",
     "diff-impact",
     "dep-graph",
+    "refs",
 ];
 
 pub fn is_cli_subcommand(arg: &str) -> bool {
@@ -118,6 +120,7 @@ pub async fn run_cli_subcommand(
             unwrap_outcome(diff_impact::run_diff_impact_cli(args, stdin_override).await)
         }
         "dep-graph" => unwrap_outcome(dep_graph::run_dep_graph_cli(args, stdin_override).await),
+        "refs" => unwrap_outcome(refs::run_refs_cli(args, stdin_override).await),
         other => CliOutcome::usage_err(format!(
             "Error: unknown subcommand '{other}'. Run `agyrs --help` for usage."
         )),

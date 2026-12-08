@@ -79,7 +79,7 @@ fn extract_owner_type_name(qualified_name: &str, bare_name: &str) -> Option<Stri
     extract_type_ident(owner_raw)
 }
 
-pub(super) fn classify_constructor_target(
+pub(crate) fn classify_constructor_target(
     qualified_name: &str,
     bare_name: &str,
     lang: Option<FileLang>,

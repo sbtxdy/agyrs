@@ -192,6 +192,22 @@ pub(crate) fn extract_abs_targets_for_tool(
         "diff_impact" | "dep_graph" | "affected_tests" | "checkpoint" => {
             extract_abs_targets_from_raw(args.get("paths"))
         }
+        "symbol_refs" => {
+            let mut out = Vec::new();
+            let has_def = args.get("def_file").is_some_and(|v| {
+                !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
+            });
+            if has_def {
+                out.push(normalize_abs_target(args.get("def_file"))?);
+            }
+            if let Some(paths_val) = args.get("paths")
+                && !paths_val.is_null()
+                && !matches!(paths_val, Value::Array(a) if a.is_empty())
+            {
+                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
+            }
+            (!out.is_empty()).then_some(out)
+        }
         _ => None,
     }
 }

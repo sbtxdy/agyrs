@@ -1,0 +1,159 @@
+//! Budget-aware report rendering for `agyrs refs` (`symbol_refs`).
+
+use crate::diff_impact::callers::CallerHit;
+use crate::workspace_io::DualBudget;
+use agyrs_core::budget::enforce_char_and_byte_budget;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+const MAX_DISPLAY_DEFS: usize = 12;
+
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveredDef {
+    pub rel_path: String,
+    pub kind: String,
+    pub qualified_name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub sig_end_line: usize,
+    pub exported: bool,
+}
+
+pub(crate) struct RefsRenderInput<'a> {
+    pub display_name: &'a str,
+    pub defs: &'a [DiscoveredDef],
+    pub hits: &'a [CallerHit],
+    pub total_hits: usize,
+    pub include_imports: bool,
+    pub scan_truncated: bool,
+    pub results_capped: bool,
+    pub scope_note: Option<&'a str>,
+}
+
+fn format_def_line(def: &DiscoveredDef) -> String {
+    let span = if def.start_line == def.end_line {
+        format!("L{}", def.start_line)
+    } else {
+        format!("L{}-L{}", def.start_line, def.end_line)
+    };
+    let exp = if def.exported { " [exported]" } else { "" };
+    format!(
+        "- {}:{span} [{}] {}{exp}\n",
+        def.rel_path, def.kind, def.qualified_name
+    )
+}
+
+fn group_title(priority: u8) -> &'static str {
+    match priority {
+        0 => "Confirmed Importers",
+        1 => "Other Usages",
+        _ => "Import Lines",
+    }
+}
+
+fn group_bucket(priority: u8) -> u8 {
+    if priority >= 2 { 2 } else { priority }
+}
+
+pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget) -> String {
+    let file_count = input
+        .hits
+        .iter()
+        .map(|h| h.rel_path.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+
+    let mut flags = Vec::new();
+    if input.scan_truncated {
+        flags.push("incomplete scan".to_string());
+    }
+    if input.results_capped {
+        flags.push(format!("capped at {}", input.hits.len()));
+    }
+    if let Some(note) = input.scope_note {
+        flags.push(note.to_string());
+    }
+    let flags_suffix = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join("; "))
+    };
+
+    let mut header = format!(
+        "Symbol Refs: {} (zero-LSP static; {}/{} hits across {} files){flags_suffix}\n",
+        input.display_name,
+        input.hits.len(),
+        input.total_hits,
+        file_count
+    );
+
+    if input.defs.is_empty() {
+        header.push_str("Definitions (0): none discovered in scanned code files\n");
+    } else {
+        let _ = writeln!(header, "Definitions ({}):", input.defs.len());
+        for def in input.defs.iter().take(MAX_DISPLAY_DEFS) {
+            header.push_str(&format_def_line(def));
+        }
+        if input.defs.len() > MAX_DISPLAY_DEFS {
+            let _ = writeln!(
+                header,
+                "- ... (+{} more definitions)",
+                input.defs.len() - MAX_DISPLAY_DEFS
+            );
+        }
+    }
+
+    if input.hits.is_empty() {
+        let mut msg = header;
+        if input.include_imports {
+            msg.push_str("\nNo matching references found.");
+        } else {
+            msg.push_str("\nNo non-import references found (try omitting --no-imports).");
+        }
+        return enforce_char_and_byte_budget(&msg, budget.chars, budget.bytes);
+    }
+
+    let mut out = header;
+    let total_shown_candidates = input.hits.len();
+    let mut rendered_hits = 0usize;
+    let mut current_bucket: Option<u8> = None;
+
+    for hit in input.hits {
+        let bucket = group_bucket(hit.priority);
+        let mut chunk = String::new();
+        if current_bucket != Some(bucket) {
+            let group_count = input
+                .hits
+                .iter()
+                .filter(|h| group_bucket(h.priority) == bucket)
+                .count();
+            let _ = write!(chunk, "\n## {} ({group_count})\n", group_title(bucket));
+        }
+        let _ = writeln!(chunk, "- {}:{}  {}", hit.rel_path, hit.line, hit.snippet);
+
+        let rem = total_shown_candidates.saturating_sub(rendered_hits + 1);
+        let reserve = if rem > 0 {
+            format!("\n... (+{rem} more hits omitted; narrow --path or raise --max-chars)")
+        } else {
+            String::new()
+        };
+        if budget.fits_joined(&out, &chunk, &reserve) {
+            out.push_str(&chunk);
+            current_bucket = Some(bucket);
+            rendered_hits += 1;
+        } else {
+            break;
+        }
+    }
+
+    let omitted = total_shown_candidates.saturating_sub(rendered_hits);
+    if omitted > 0 {
+        let footer =
+            format!("\n... (+{omitted} more hits omitted; narrow --path or raise --max-chars)");
+        if budget.sub(&out).fits(&footer) {
+            out.push_str(&footer);
+        }
+    }
+
+    enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
+}

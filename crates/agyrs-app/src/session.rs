@@ -377,6 +377,9 @@ impl McpHandler for UnifiedSession {
                     "dep_graph" => {
                         "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both'.".to_string()
                     }
+                    "symbol_refs" | "refs" => {
+                        "MCP error -32602: Tool 'symbol_refs' not found; moved to CLI: run 'agyrs refs <SYMBOL>'.".to_string()
+                    }
                     _ => format!("MCP error -32602: Tool {name} not found"),
                 };
                 return json!({"isError": true, "content":[{"type":"text", "text": msg}]});

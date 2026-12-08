@@ -67,6 +67,7 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "diff_impact",
     "dep_graph",
     "affected_tests",
+    "symbol_refs",
     "read_slices",
     "checkpoint",
 ];
