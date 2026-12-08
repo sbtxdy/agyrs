@@ -800,6 +800,7 @@ async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_
 
 #[tokio::test]
 async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_created() {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
     use agyrs_core::workspace::WorkspaceEngine;
     use std::sync::OnceLock;
 
@@ -807,11 +808,15 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
 
     let dir = TempDirGuard::new("dep-graph-missing-extends-created");
+    std::fs::create_dir_all(dir.path().join("empty_dir")).expect("mkdir empty_dir");
     dir.write(
         "tsconfig.json",
         r#"{
   "extends": "./base.config.json",
-  "references": [{ "path": "./ref.config.json" }]
+  "references": [
+    { "path": "./empty_dir" },
+    { "path": "ref.config.json" }
+  ]
 }
 "#,
     );
@@ -841,6 +846,19 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
         !first.text.contains("src/util.ts") && !first.text.contains("sub/ref_target.ts"),
         "initially missing configs should leave aliases unresolved:\n{}",
         first.text
+    );
+
+    let repo = engine.get_or_create_repo(dir.path());
+    let (cat_gen, man_gen) = {
+        let st = repo.read_state();
+        (st.catalog_generation, st.manifest_generation)
+    };
+    let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    assert!(
+        cache_ext
+            .cached_resolver_if_fresh(cat_gen, man_gen)
+            .is_some(),
+        "existing directory reference without tsconfig.json must not cause cache thrashing"
     );
 
     // Create the previously missing extended non-`tsconfig*` file without touching `tsconfig.json`.

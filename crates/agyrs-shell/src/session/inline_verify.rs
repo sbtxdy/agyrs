@@ -8,7 +8,9 @@ use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
 use crate::session::admission::{build_exec_audit, spawn_session_audit};
 use crate::session::semaphore::AcquireError;
 use crate::session::service::{ExecutionService, ensure_server_job_attached, new_audit_id};
-use crate::shared::limits::MAX_INLINE_VERIFY_STREAM_BYTES;
+use crate::shared::limits::{
+    EXIT_DRAIN_HARD_CAP_MS, KILL_GRACE_MS, MAX_INLINE_VERIFY_STREAM_BYTES,
+};
 use crate::shared::tools::ReachableExits;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -399,7 +401,7 @@ impl ExecutionService {
                             let _ = handle.stop(KillReason::Shutdown, 0).await;
                             if job.is_running() {
                                 let _ = tokio::time::timeout(
-                                    Duration::from_millis(2_200),
+                                    Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
                                     job.wait_finished(),
                                 )
                                 .await;

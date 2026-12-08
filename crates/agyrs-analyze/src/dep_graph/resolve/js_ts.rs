@@ -45,8 +45,14 @@ impl TsConfigPaths {
     pub(super) fn is_stale(&self) -> bool {
         self.watched_configs
             .iter()
-            .any(|(path, fp)| FileFingerprint::from_path(path) != *fp)
+            .any(|(path, fp)| regular_file_fingerprint(path) != *fp)
     }
+}
+
+fn regular_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file()
+        .then(|| FileFingerprint::from_metadata(&meta))
 }
 
 fn push_unique_base_url(vec: &mut Vec<(String, String)>, config_dir: String, base_url: String) {
@@ -349,20 +355,29 @@ fn record_missing_local_tsconfig_candidates(
     state: &mut TsConfigLoadState<'_>,
     base_dir: &Path,
     raw_ref: &str,
+    allow_bare_relative: bool,
 ) {
     let trimmed = raw_ref.trim();
-    if trimmed.is_empty() || !is_local_tsconfig_spec(trimmed) {
+    if trimmed.is_empty() || (!allow_bare_relative && !is_local_tsconfig_spec(trimmed)) {
         return;
     }
     let cand = canonicalize_best_effort(&normalize_lexical(&base_dir.join(trimmed)));
-    state.record_watched_config(cand.clone(), None);
+    // Do not watch an existing directory under a `None` fingerprint: only watch missing files
+    // (if `cand` is a directory, `nested` tracks its future `tsconfig.json`).
+    if !cand.is_dir() {
+        state.record_watched_config(cand.clone(), None);
+    }
     if !trimmed.ends_with(".json") {
         let with_ext = canonicalize_best_effort(&normalize_lexical(
             &base_dir.join(format!("{trimmed}.json")),
         ));
-        state.record_watched_config(with_ext, None);
+        if !with_ext.is_dir() {
+            state.record_watched_config(with_ext, None);
+        }
         let nested = canonicalize_best_effort(&normalize_lexical(&cand.join("tsconfig.json")));
-        state.record_watched_config(nested, None);
+        if !nested.is_dir() {
+            state.record_watched_config(nested, None);
+        }
     }
 }
 
@@ -476,7 +491,7 @@ fn load_tsconfig_body(
     let val = if let Some(cached) = state.parsed_cache.get(canon_cfg) {
         cached.clone()?
     } else {
-        let fp = FileFingerprint::from_path(canon_cfg);
+        let fp = regular_file_fingerprint(canon_cfg);
         state.record_watched_config(canon_cfg.to_path_buf(), fp);
         let parsed = read_bounded_text(canon_cfg, MAX_CONFIG_BYTES)
             .and_then(|raw| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
@@ -518,7 +533,7 @@ fn load_tsconfig_body(
                     parent.merge_entries(loaded, Some(&own_config_dir));
                 }
             } else {
-                record_missing_local_tsconfig_candidates(state, cfg_parent, spec);
+                record_missing_local_tsconfig_candidates(state, cfg_parent, spec, false);
             }
         }
     }
@@ -577,7 +592,7 @@ fn load_tsconfig_body(
                         out.merge_entries(loaded, None);
                     }
                 } else {
-                    record_missing_local_tsconfig_candidates(state, cfg_parent, ref_path_str);
+                    record_missing_local_tsconfig_candidates(state, cfg_parent, ref_path_str, true);
                 }
             }
         }

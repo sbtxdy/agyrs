@@ -474,8 +474,11 @@ impl ExecutionService {
         if closed_during_handoff {
             let _ = handle.stop(KillReason::Shutdown, 0).await;
             if job.is_running() {
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(2_200), job.wait_finished()).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
+                    job.wait_finished(),
+                )
+                .await;
             }
             self.jobs.discard_job(&job.job_id);
             let out = ExecOutcome::server_closed(

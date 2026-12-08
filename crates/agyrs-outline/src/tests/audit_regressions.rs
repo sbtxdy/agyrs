@@ -1413,18 +1413,39 @@ const ( InlineGrouped = \"x\"; )
         "must reject multi-identifier Go const_spec sharing a line"
     );
 
-    // 3. Python module-level single-identifier constant / annotated var assignments.
+    // 3. Python module-level single-identifier constant / annotated var assignments & functions,
+    // plus PHP and Bash `function_definition` nodes (which use `name`, not C/C++ `declarator`).
     let py_src = "\
 API_URL = \"https://example.com\"
 MAX_RETRIES: int = 3
+def py_fn(x):
+    return x
 ";
     let py_syms = extract("settings.py", py_src);
-    for (sym, start, end) in [("API_URL", 1, 1), ("MAX_RETRIES", 2, 2)] {
+    for (sym, start, end) in [("API_URL", 1, 1), ("MAX_RETRIES", 2, 2), ("py_fn", 3, 4)] {
         assert!(
             owns_complete_lines(Path::new("settings.py"), py_src, &py_syms, start, end),
             "expected Python owns_complete_lines for {sym} ({start}..={end})"
         );
+        let resolved = analyzer
+            .resolve_symbol_range(sym, &py_syms, Path::new("settings.py"), py_src)
+            .unwrap_or_else(|e| panic!("Python resolve_symbol_range failed for {sym}: {e}"));
+        assert_eq!(resolved, (start, end));
     }
+
+    let php_src = "<?php\nfunction php_fn() {\n  return 1;\n}\n";
+    let php_syms = extract("funcs.php", php_src);
+    assert_eq!(
+        analyzer.resolve_symbol_range("php_fn", &php_syms, Path::new("funcs.php"), php_src),
+        Ok((2, 4))
+    );
+
+    let bash_src = "bash_fn() {\n  echo ok\n}\n";
+    let bash_syms = extract("funcs.sh", bash_src);
+    assert_eq!(
+        analyzer.resolve_symbol_range("bash_fn", &bash_syms, Path::new("funcs.sh"), bash_src),
+        Ok((1, 3))
+    );
 
     // 4. Ruby singleton_class and singleton_method.
     let rb_src = "\

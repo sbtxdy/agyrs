@@ -183,9 +183,11 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
             }
             declaration_name(decl)
         }
-        "function_definition" | "type_definition" => {
-            c_declarator_name_node(node.child_by_field_name("declarator")?)
-        }
+        "function_definition" => node
+            .child_by_field_name("declarator")
+            .and_then(c_declarator_name_node)
+            .or_else(|| node.child_by_field_name("name")),
+        "type_definition" => c_declarator_name_node(node.child_by_field_name("declarator")?),
         "declaration" | "field_declaration" => {
             if let Some(decl) = node.child_by_field_name("declarator") {
                 c_declarator_name_node(decl)
