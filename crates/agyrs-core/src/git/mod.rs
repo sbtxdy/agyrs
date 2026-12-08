@@ -284,6 +284,186 @@ fn validate_worktree_args(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_cat_file_args(rest: &[String]) -> Result<(), String> {
+    for arg in rest {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-')
+            && !matches!(
+                arg.as_str(),
+                "-t" | "-s"
+                    | "-p"
+                    | "-e"
+                    | "--allow-unknown-type"
+                    | "--use-mailmap"
+                    | "--no-use-mailmap"
+                    | "--mailmap"
+                    | "--no-mailmap"
+            )
+        {
+            return Err(format!(
+                "Flag '{arg}' is not allowed in read-only git cat-file query"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_grep_inline_numeric(tail: &str) -> bool {
+    if tail.is_empty() {
+        return false;
+    }
+    let digits = tail
+        .strip_suffix(['k', 'K', 'm', 'M', 'g', 'G'])
+        .unwrap_or(tail);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_grep_separate_numeric(val: &str) -> bool {
+    let body = val.strip_prefix(['+', '-']).unwrap_or(val);
+    is_grep_inline_numeric(body)
+}
+
+fn validate_grep_args(rest: &[String]) -> Result<(), String> {
+    let mut expect_pattern_value = false;
+    let mut expect_numeric_value = false;
+
+    for arg in rest {
+        if expect_pattern_value {
+            expect_pattern_value = false;
+            continue;
+        }
+        if expect_numeric_value {
+            if !is_grep_separate_numeric(arg) {
+                return Err(format!(
+                    "Invalid numeric value '{arg}' in read-only git grep query"
+                ));
+            }
+            expect_numeric_value = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            let (flag_name, eq_rhs) = match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg.as_str(), None),
+            };
+            if flag_name.starts_with("--op")
+                || flag_name.starts_with("--no-ind")
+                || flag_name.starts_with("--textc")
+                || flag_name.starts_with("--ext-")
+                || matches!(flag_name, "--file" | "--fil" | "--fi")
+            {
+                return Err(format!(
+                    "Flag '{arg}' is not allowed in read-only git grep query"
+                ));
+            }
+            if matches!(
+                flag_name,
+                "--context"
+                    | "--before-context"
+                    | "--after-context"
+                    | "--max-count"
+                    | "--max-depth"
+                    | "--threads"
+            ) {
+                if let Some(rhs) = eq_rhs {
+                    if !is_grep_separate_numeric(rhs) {
+                        return Err(format!(
+                            "Invalid numeric value '{rhs}' for '{flag_name}' in read-only git grep query"
+                        ));
+                    }
+                } else {
+                    expect_numeric_value = true;
+                }
+            } else if flag_name == "--regexp" && eq_rhs.is_none() {
+                expect_pattern_value = true;
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            if short.is_empty() {
+                return Err("Flag '-' is not allowed in read-only git grep query".to_string());
+            }
+            for (idx, ch) in short.char_indices() {
+                match ch {
+                    'v'
+                    | 'i'
+                    | 'w'
+                    | 'a'
+                    | 'I'
+                    | 'r'
+                    | 'E'
+                    | 'G'
+                    | 'F'
+                    | 'P'
+                    | 'n'
+                    | 'h'
+                    | 'H'
+                    | 'l'
+                    | 'L'
+                    | 'z'
+                    | 'o'
+                    | 'c'
+                    | 'p'
+                    | 'W'
+                    | 'q'
+                    | '0'..='9' => {}
+                    'e' => {
+                        let tail = &short[idx + ch.len_utf8()..];
+                        if tail.is_empty() {
+                            expect_pattern_value = true;
+                        }
+                        break;
+                    }
+                    'A' | 'B' | 'C' | 'm' => {
+                        let tail = &short[idx + ch.len_utf8()..];
+                        if tail.is_empty() {
+                            expect_numeric_value = true;
+                        } else if !is_grep_inline_numeric(tail) {
+                            return Err(format!(
+                                "Flag '{arg}' has invalid numeric tail '{tail}' in read-only git grep query"
+                            ));
+                        }
+                        break;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Flag '{arg}' is not allowed in read-only git grep query"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if expect_pattern_value || expect_numeric_value {
+        return Err("Missing operand value for flag in read-only git grep query".to_string());
+    }
+    Ok(())
+}
+
+fn validate_rev_list_args(rest: &[String]) -> Result<(), String> {
+    for arg in rest {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            let flag_name = arg.split('=').next().unwrap_or(arg.as_str());
+            if flag_name.starts_with("--std")
+                || flag_name.starts_with("--textc")
+                || flag_name.starts_with("--ext-d")
+            {
+                return Err(format!(
+                    "Flag '{arg}' is not allowed in read-only git rev-list query"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_readonly_git_args(pattern: &str) -> Result<Vec<String>, String> {
     let raw_tokens = tokenize_args(pattern.trim())?;
     let mut tokens: &[String] = if raw_tokens.first().map(String::as_str) == Some("git") {
@@ -321,6 +501,9 @@ pub fn validate_readonly_git_args(pattern: &str) -> Result<Vec<String>, String> 
         "remote" => validate_remote_args(rest)?,
         "stash" => validate_stash_args(rest)?,
         "worktree" => validate_worktree_args(rest)?,
+        "cat-file" => validate_cat_file_args(rest)?,
+        "grep" => validate_grep_args(rest)?,
+        "rev-list" => validate_rev_list_args(rest)?,
         _ => {}
     }
 
@@ -403,13 +586,20 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
             v
         }
         "shortlog" => harden_shortlog_args(rest),
-        "diff" | "show" | "log" | "diff-tree" => {
+        "diff" | "show" | "log" | "diff-tree" | "rev-list" => {
             let mut v = rest.to_vec();
             if !v.iter().any(|a| a == "--no-textconv") {
                 v.insert(0, "--no-textconv".to_string());
             }
             if !v.iter().any(|a| a == "--no-ext-diff") {
                 v.insert(0, "--no-ext-diff".to_string());
+            }
+            v
+        }
+        "grep" => {
+            let mut v = rest.to_vec();
+            if !v.iter().any(|a| a == "--no-textconv") {
+                v.insert(0, "--no-textconv".to_string());
             }
             v
         }
@@ -432,6 +622,10 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    if subcmd == "grep" {
+        out.push("-c".to_string());
+        out.push("grep.fallbackToNoIndex=false".to_string());
+    }
     if !subcmd.is_empty() {
         out.push(subcmd.to_string());
     }
@@ -626,5 +820,98 @@ mod tests {
                 "expected query to be rejected: {rejected}"
             );
         }
+    }
+
+    #[test]
+    fn hardens_cat_file_grep_and_rev_list_flags_and_exec_args() {
+        for allowed in [
+            "cat-file -p HEAD:Cargo.toml",
+            "cat-file -t HEAD",
+            "cat-file -s HEAD",
+            "cat-file -e HEAD",
+            "cat-file --use-mailmap --allow-unknown-type -p HEAD",
+            "grep -n foo",
+            "grep -cn foo",
+            "grep -e -pattern src/",
+            "grep --regexp=-pattern src/",
+            "grep -m 5 foo",
+            "grep -m5k foo",
+            "grep -C 3 --max-count=10 foo",
+            "grep -- '--open-files-in-pager' src/",
+            "rev-list --count HEAD",
+            "rev-list -n 10 main..HEAD",
+        ] {
+            assert!(
+                validate_readonly_git_args(allowed).is_ok(),
+                "expected read-only query to be allowed: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "cat-file --t HEAD",
+            "cat-file --textconv HEAD:a",
+            "cat-file --filters HEAD:a",
+            "cat-file --batch",
+            "cat-file --batch-check",
+            "cat-file --path=a -p HEAD:a",
+            "cat-file -pt HEAD:a",
+            "cat-file --buffer -p HEAD:a",
+            "grep -O foo",
+            "grep --open-files-in-pager foo",
+            "grep --op foo",
+            "grep --no-index foo",
+            "grep --no-ind foo",
+            "grep --textconv foo",
+            "grep --textc foo",
+            "grep -f secret.txt foo",
+            "grep --file=secret.txt foo",
+            "grep --fil secret.txt foo",
+            "grep -m0xf foo",
+            "grep -m -0xf foo",
+            "grep --max-count=0xf foo",
+            "grep --ext-grep foo",
+            "grep -x foo",
+            "grep - foo",
+            "grep -e",
+            "rev-list --stdin",
+            "rev-list --std",
+            "rev-list --textconv HEAD",
+            "rev-list --textc HEAD",
+            "rev-list --ext-diff HEAD",
+            "rev-list --ext-d HEAD",
+        ] {
+            assert!(
+                validate_readonly_git_args(rejected).is_err(),
+                "expected unsafe query to be rejected: {rejected}"
+            );
+        }
+
+        let grep_exec =
+            harden_git_exec_args(&["grep".to_string(), "-cn".to_string(), "foo".to_string()]);
+        let grep_idx = grep_exec.iter().position(|a| a == "grep").expect("grep");
+        assert!(grep_idx >= 2);
+        assert_eq!(grep_exec[grep_idx - 2], "-c");
+        assert_eq!(grep_exec[grep_idx - 1], "grep.fallbackToNoIndex=false");
+        assert_eq!(grep_exec[grep_idx + 1], "--no-textconv");
+
+        let rev_list_exec = harden_git_exec_args(&[
+            "rev-list".to_string(),
+            "--count".to_string(),
+            "HEAD".to_string(),
+        ]);
+        let rl_idx = rev_list_exec
+            .iter()
+            .position(|a| a == "rev-list")
+            .expect("rev-list");
+        assert_eq!(rev_list_exec[rl_idx + 1], "--no-ext-diff");
+        assert_eq!(rev_list_exec[rl_idx + 2], "--no-textconv");
+
+        let cat_file_exec = harden_git_exec_args(&[
+            "cat-file".to_string(),
+            "-p".to_string(),
+            "HEAD:Cargo.toml".to_string(),
+        ]);
+        assert!(!cat_file_exec.iter().any(|a| a == "--no-textconv"));
+        assert!(!cat_file_exec.iter().any(|a| a == "--no-ext-diff"));
     }
 }
