@@ -57,7 +57,7 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     ),
     (
         "AGYRS_SHELL_DIRECT_SPAWN",
-        "0 or false disables direct .exe fast path",
+        "0 or false disables direct .exe/.cmd/.bat fast path",
     ),
 ];
 

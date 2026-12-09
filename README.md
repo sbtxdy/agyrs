@@ -87,7 +87,7 @@ Full templates (including `"--hot-reload"` and default budget env vars) live in 
 ```
 
 - Optional `SessionStart` hook template: [`plugin/hooks.template.json`](plugin/hooks.template.json)
-- All installer flags (`-SkipShell`, `-SkipChecks`, `-ShellBashPath`, `-Verify`): [`plugin/README.md`](plugin/README.md)
+- All installer flags (`-SkipShell`, `-ToolLoading`, `-DryRun`, `-ShellBashPath`, `-Verify`): [`plugin/README.md`](plugin/README.md)
 - Standalone installed-bundle & source-drift verification (source repo checkouts; for prebuilt Release ZIPs without `Cargo.toml`, omit `--check-source` or run `pwsh -File scripts/sync-plugin.ps1 -Verify`):
 
 ```bash
@@ -144,10 +144,10 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `batch_search` / `agyrs search` | Parallel text, regex, glob & read-only Git search | In-process ripgrep, RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref` + comment/string exclusion), directory globs, auto UTF-8/GB18030 fallback |
+| `batch_search` / `agyrs search` | Parallel text, regex, glob & read-only Git search | In-process ripgrep, RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref` + comment/string exclusion), directory globs, auto UTF-8/GB18030 fallback, CLI `--fuzzy` path ranking |
 | `read_slices` / `agyrs read` | Page through a file by path, or read ranges, search hits and symbol bodies. Ambiguous names list candidate ranges | Returns line numbers and a content revision for guarded edits with `expected_rev` or a single-file unified `patch` |
 | `checkpoint` / `agyrs checkpoint` | Mark, inspect and restore resident session edits | Path-selective rollback, dry runs and conflict detection for manual changes |
-| `agyrs affected-tests` | Suggest tests for paths or a Git diff | Also available via `diff-impact --with-tests`; names the evidence for each suggestion |
+| `agyrs affected-tests` | Suggest tests for paths or a Git diff | CLI-only (reuses warm `--ipc` caches); also available via `diff-impact --with-tests`; names the evidence for each suggestion |
 | `quick_outline` / `agyrs outline` | Symbol outlines and API skeletons | Tree-sitter + lightweight formats, directory `names` maps, `filter` & exact `symbols[]`, `--signatures` |
 | `apply_edits` / `agyrs apply` | Atomic multi-file edits, renames, creates & deletes | Flat single-hunk shorthand or `hunks[]`, whole-line `end_target` & `insert`, regex `$1`/`\1`, `syntax_check`, `strict_rev`, `verify` (`verify_timeout_ms`) + `rollback_on_verify_fail`, post-edit `[api-impact]` hint |
 | `agyrs diff-impact` | AST Git diff summary & caller blast radius | CLI-only (reuses warm `--ipc` caches), pure-Rust `gix-odb` reads (`git cat-file --batch` fallback), `ref`/`a..b`/`a...b`/`main...WORKTREE`, untracked code files & constructor callers |

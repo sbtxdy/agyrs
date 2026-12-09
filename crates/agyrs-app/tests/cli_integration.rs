@@ -1944,7 +1944,7 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
     }
     std::fs::write(root.join("src/big_symbols.rs"), big_symbols).expect("write big_symbols.rs");
 
-    // Generate one complete symbol section between the 16 KiB default and the 20,000-byte override.
+    // Generate one complete symbol section well above the 9,800 B default (and 16 KiB) within the 20,000-byte override.
     let mut big_impact = String::from("pub fn seed_fn() -> i32 { 0 }\n");
     for i in 0..400 {
         big_impact.push_str(&format!(
@@ -2031,11 +2031,11 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
         let raised_len = raised_out.trim_end_matches(['\r', '\n']).len();
         assert!(
             raised_len > 16_384,
-            "{subcmd} JSON maxChars=20000 should exceed default 16384B cap (got {raised_len}B)"
+            "{subcmd} JSON max_chars=20000 should exceed 16384B (well above the 9800B default; got {raised_len}B)"
         );
         assert!(
             raised_len <= 20_000,
-            "{subcmd} JSON maxChars=20000 must stay within 20000B budget (got {raised_len}B)"
+            "{subcmd} JSON max_chars=20000 must stay within 20000B budget (got {raised_len}B)"
         );
 
         let capped = run_bin_with_env(

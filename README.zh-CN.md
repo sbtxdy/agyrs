@@ -87,7 +87,7 @@ pwsh -File scripts/sync-plugin.ps1
 ```
 
 - 可选 `SessionStart` 钩子模板：[`plugin/hooks.template.json`](plugin/hooks.template.json)
-- 同步脚本全部参数（`-SkipShell`、`-SkipChecks`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
+- 同步脚本全部参数（`-SkipShell`、`-ToolLoading`、`-DryRun`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
 - 本地独立对账已装插件与源码指纹（仅适用于源码仓库；预编译 Release ZIP 不含 `Cargo.toml`，请去掉 `--check-source` 运行 `node scripts/verify-install.mjs` 或 `pwsh -File scripts/sync-plugin.ps1 -Verify`）：
 
 ```bash
@@ -144,10 +144,10 @@ node scripts/verify-install.mjs --check-source
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
-| `batch_search` / `agyrs search` | 文本、正则、Glob 与只读 Git 并行检索 | 进程内 ripgrep、MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref` 与注释/字符串去噪）、目录 Glob、自动 UTF-8/GB18030 回退 |
+| `batch_search` / `agyrs search` | 文本、正则、Glob 与只读 Git 并行检索 | 进程内 ripgrep、MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref` 与注释/字符串去噪）、目录 Glob、自动 UTF-8/GB18030 回退、CLI `--fuzzy` 路径模糊排序 |
 | `read_slices` / `agyrs read` | 按路径分页读文件，也可指定行范围、命中行或符号名；同名候选附行范围 | 返回行号与内容版本；编辑时可传 `expected_rev` 或单文件统一补丁 `patch` |
 | `checkpoint` / `agyrs checkpoint` | 标记、查看或撤回当前会话的编辑 | `mark/list/diff/rollback`，支持按路径预演，手改文件默认报冲突 |
-| `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | `diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
+| `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）；`diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
 | `quick_outline` / `agyrs outline` | 符号大纲与 API 签名骨架 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures` |
 | `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`syntax_check`、`strict_rev`、`verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、改后 `[api-impact]` 轻预警 |
 | `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |

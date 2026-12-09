@@ -4,7 +4,7 @@
 
 ## 1. 代码引擎（Code Engine）
 
-- **进程与缓存**：一次性 CLI 不暗起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 短连）；热切换仅在显式 `--hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作薄 stdio 代理且不持 `<plugin_dir>` 目录监听句柄；索引与 AST 仅驻留内存，绝不写仓库缓存。
+- **进程与缓存**：一次性 CLI 不暗起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 短连，工具转发按 `debug`/`release` 构建配置隔离、`InvalidatePaths` 缓存失效跨配置互通）；热切换仅在显式 `--hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作薄 stdio 代理且不持 `<plugin_dir>` 目录监听句柄；索引与 AST 仅驻留内存，绝不写仓库缓存。
 - **`batch_search`**：Git 查询严格只读（`branch`/`tag` 仅放行精确只读白名单并强制 `core.editor=false`）；冷扫描读取文本与句柄 `FileFingerprint` 原子绑定防缓存投毒；Windows 暖索引对大小写不一致子路径先对齐索引拼写，与新会话返回相同磁盘路径拼写。
 - **`quick_outline`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `dep-graph`）；不做整文件倾倒；不把 `method` 并入 `fn|func|function|def` 同义词。超深数千层嵌套 Rust `use` 等极端病态 AST 不改写手写状态机。
 - **`apply_edits`**：会话撤回检查点仅存于用户私有临时区，绝不写工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换；`expected_rev` 过期时自动套用要求旧上下文唯一；新建保留显式 UTF-8 BOM，覆写沿用磁盘编码。独占落盘硬链接回退失败不删既有目标；部分回滚失败及非 `--no-ipc` CLI 本地写盘须通知常驻 IPC 失效缓存；检查点不在持全局会话锁期间等待文件锁；`verify` 失败且 `rollback_on_verify_fail == false` 仍返回 `is_error == false`。并发外进程独占锁下 `verify` 内联回滚的细粒度锁归因属系统边界。
@@ -15,7 +15,7 @@
 
 - **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`（Bash 模式排除 `.com`，PowerShell 模式对齐 `Get-Verb` 与默认内置别名）；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
 - **作业、分页与诊断**：不提供跨会话持久化作业；不主动杀自然退出的后台子进程，不为淘汰后代启常驻轮询线程；DAG `$FILE_*` 临时目录随 `HandedOff` 下游作业保活至终结。随机偏移分页严禁 O(N) 重扫，UTF-16LE 窗口按偶字节边界对齐读取；等待超时返回可续传偏移；3 项诊断严格只读且脱敏，不宣称沙箱拦截。
-- **`.cmd`/`.bat` 直启回退边界**：`Pwsh` 遇同名 `.ps1` 遮蔽即跳过直启；`Bash` 仅放行无 MSYS POSIX 路径风险的显式 `.cmd`/`.bat` 调用，永不为裸命令名自动补全 `.cmd`/`.bat`；参数含 `"`、`\r`、`\n`、`\0`、命令行超 `8,191` UTF-16 码元、或含 `%` 且显式设置 `CD` 环境变量时均静默回退真实 shell（`None`），缺失或无效 `COMSPEC` 亦干净回退。
+- **`.cmd`/`.bat` 直启回退边界**：`Pwsh` 遇同名 `.ps1` 遮蔽即跳过直启；`Bash` 仅放行无 MSYS POSIX 路径风险的显式 `.cmd`/`.bat` 调用，永不为裸命令名自动补全 `.cmd`/`.bat`；参数含 `"` 或非 `\t` 控制字符、批处理路径含控制/元字符或尾随 `\`、UNC 或 ≥248 UTF-16 码元 `cwd`、命令行超 `8,191` UTF-16 码元、或含 `%` 且显式设置 `CD` 环境变量时均静默回退真实 shell（`None`），缺失或无效 `COMSPEC` 亦干净回退。
 - **IOCP 与 Job 完成端口边界**：stdout/stderr 管道复用按需启停的共享 Win32 IOCP（64 KiB 单槽背压与 `CancelIoEx` 清理），到达 `EXIT_DRAIN_HARD_CAP_MS` 后释放 OS 句柄与缓冲而不杀自然退出的后台孙进程；若受限容器拒绝 `JobObjectAssociateCompletionPortInformation`，`ProcessHandle` 自动回退至 `WaitForSingleObject` 等待线程。
 
 ## 3. 插件同步与热重启边界（`plugin` / `scripts`）
