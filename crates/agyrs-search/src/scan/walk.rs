@@ -188,6 +188,22 @@ pub fn walk_files<F>(opts: &WalkOptions<'_>, file_filter: F) -> WalkResult
 where
     F: Fn(&str, bool) -> bool + Sync,
 {
+    walk_with_visitor(opts, file_filter, None)
+}
+
+/// Visit entries in stable walk order, retaining only what the caller needs.
+pub(super) fn visit_files(opts: &WalkOptions<'_>, mut visit: impl FnMut(String)) -> WalkResult {
+    walk_with_visitor(opts, |_, _| true, Some(&mut visit))
+}
+
+fn walk_with_visitor<F>(
+    opts: &WalkOptions<'_>,
+    file_filter: F,
+    mut visit: Option<&mut dyn FnMut(String)>,
+) -> WalkResult
+where
+    F: Fn(&str, bool) -> bool + Sync,
+{
     let mut result = WalkResult::default();
     if opts.budget.is_cancelled() {
         result.cancelled = true;
@@ -433,7 +449,8 @@ where
         true
     });
 
-    if opts.max_files < 256 {
+    if opts.max_files < 256 || visit.is_some() {
+        let mut accepted = 0;
         let mut seen_canon_files: HashSet<PathBuf> = HashSet::new();
         let mut seen_errors: HashSet<String> = HashSet::new();
 
@@ -449,43 +466,43 @@ where
                 break;
             }
             match entry_res {
-                Ok(entry) => match classify_walk_entry(&entry, opts.search_root, opts.kind) {
-                    None => continue,
-                    Some(WalkEntry::Dir(clean_rel)) => {
-                        if !file_filter(&clean_rel, true) {
-                            continue;
-                        }
-                        if result.files.len() >= opts.max_files {
-                            result.truncated = true;
-                            break;
-                        }
-                        result.files.push(format!("{clean_rel}/"));
-                    }
-                    Some(WalkEntry::File(rel_posix)) => {
-                        let canon_file = if entry.path_is_symlink() {
-                            match std::fs::canonicalize(entry.path()) {
-                                Ok(p) => strip_windows_verbatim(p),
-                                Err(_) => continue,
+                Ok(entry) => {
+                    let rel = match classify_walk_entry(&entry, opts.search_root, opts.kind) {
+                        None => continue,
+                        Some(WalkEntry::Dir(rel)) if file_filter(&rel, true) => format!("{rel}/"),
+                        Some(WalkEntry::Dir(_)) => continue,
+                        Some(WalkEntry::File(rel)) => {
+                            let canon_file = if entry.path_is_symlink() {
+                                match std::fs::canonicalize(entry.path()) {
+                                    Ok(p) => strip_windows_verbatim(p),
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                resolve_walk_canon_path(
+                                    entry.path(),
+                                    opts.search_root,
+                                    &canon_root,
+                                    &has_symlink_dirs,
+                                    &symlink_dirs,
+                                )
+                            };
+                            if !seen_canon_files.insert(canon_file) || !file_filter(&rel, false) {
+                                continue;
                             }
-                        } else {
-                            resolve_walk_canon_path(
-                                entry.path(),
-                                opts.search_root,
-                                &canon_root,
-                                &has_symlink_dirs,
-                                &symlink_dirs,
-                            )
-                        };
-                        if !seen_canon_files.insert(canon_file) || !file_filter(&rel_posix, false) {
-                            continue;
+                            rel
                         }
-                        if result.files.len() >= opts.max_files {
-                            result.truncated = true;
-                            break;
-                        }
-                        result.files.push(rel_posix);
+                    };
+                    if accepted >= opts.max_files {
+                        result.truncated = true;
+                        break;
                     }
-                },
+                    accepted += 1;
+                    if let Some(accept) = &mut visit {
+                        accept(rel);
+                    } else {
+                        result.files.push(rel);
+                    }
+                }
                 Err(err) => {
                     let mut classified = Vec::new();
                     collect_walk_errors(&err, opts.search_root, &mut classified);

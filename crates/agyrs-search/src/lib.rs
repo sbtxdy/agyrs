@@ -22,3 +22,4 @@ pub use crate::parse::{
 #[cfg(test)]
 pub(crate) use crate::runner::run_batch_search_request;
 pub use crate::runner::{TOP_LEVEL_KEYS, run_batch_search, run_batch_search_with_cancel};
+pub use crate::scan::fuzzy::FuzzyFileSearch;

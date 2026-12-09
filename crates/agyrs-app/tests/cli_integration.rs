@@ -471,6 +471,79 @@ fn search_single_flags_and_bom_json_stdin_batch() {
 }
 
 #[test]
+fn search_fuzzy_ranks_paths_and_respects_scope_and_ignores() {
+    let ws = TempDirGuard::new("fuzzy");
+    let root = ws.path();
+    for rel in [
+        "src/UserProfile.rs",
+        "src/user_profile.rs",
+        "src/makeup.rs",
+        "src/a/UP.rs",
+        "src/z/UP.rs",
+        "src/setup.rs",
+        "src/upper.rs",
+        "src/ignored/up",
+        "elsewhere/up",
+    ] {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, []).unwrap();
+    }
+    std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+    let search = |args: &[&str]| {
+        let out = run_bin(args, Some(root), None);
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        stdout_str(&out).trim().to_owned()
+    };
+    let query = ["search", "--fuzzy", "-p", "src", "up"];
+    let top = search(&query);
+    assert_eq!(top.lines().count(), 5);
+    assert_eq!(
+        top.lines().take(3).collect::<Vec<_>>(),
+        ["src/a/UP.rs", "src/upper.rs", "src/z/UP.rs"]
+    );
+    assert!(top.lines().any(|p| p == "src/UserProfile.rs"));
+    assert_eq!(top, search(&query));
+    assert_eq!(
+        search(&["search", "--fuzzy", "-p", "src", "up", "--max-chars", "12"]),
+        "src/a/UP.rs"
+    );
+    let tiny = run_bin(
+        &["search", "--fuzzy", "up", "--max-chars", "2"],
+        Some(root),
+        None,
+    );
+    assert!(!tiny.status.success());
+    assert!(tiny.stdout.is_empty());
+    assert!(stderr_str(&tiny).contains("--max-chars"));
+    assert_eq!(
+        search(&[
+            "search",
+            "--fuzzy",
+            "-p",
+            "src",
+            "--include-ignored",
+            "--max-results",
+            "1",
+            "up"
+        ]),
+        "src/ignored/up"
+    );
+    assert_eq!(
+        search(&["search", "--fuzzy", "profile", "src", "--max-results", "1"]),
+        "src/UserProfile.rs"
+    );
+    assert_eq!(
+        search(&["search", "--fuzzy", "src\\z", "up", "--max-results", "1"]),
+        "src/z/UP.rs"
+    );
+    assert_eq!(
+        search(&["search", "--fuzzy", "-p", "src", "--max-depth", "1", "z/up"]),
+        "(no files matched)"
+    );
+}
+
+#[test]
 fn apply_dry_run_commit_and_failure_rollback() {
     let ws = TempDirGuard::new("apply");
     let root = ws.path();

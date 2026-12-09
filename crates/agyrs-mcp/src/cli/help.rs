@@ -206,6 +206,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         ),
         "search" => Some(
             "Usage: agyrs search [OPTIONS] <PATTERN>\n\
+                    agyrs search --fuzzy [OPTIONS] <NAME_OR_PATH_TERMS...>\n\
                     agyrs search -t git [OPTIONS] [--] <GIT_SUBCOMMAND...>\n\
                     agyrs search --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
@@ -214,6 +215,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
              \n\
              Options:\n\
+               --fuzzy                  Rank file paths by basename, contiguous text and word initials (CLI only, top 5).\n\
+                                        Supports --path, --max-results, --max-depth and --include-ignored.\n\
                -t, --type <KIND>        text (default) | regex | glob | git\n\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\

@@ -115,7 +115,7 @@ node scripts/verify-install.mjs --check-source
 | **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **后台作业、三壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py + `job_*` + 3 项诊断 + 脱敏审计** |
 
-> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**、独有 `fuzzy` 工具以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 用多出约 `1.4 KB` 的常驻上下文，换来了内存级搜索/大纲速度（6×–31×）、真正的 AST 精度、原子容错安全网、架构级分析与完整 Windows 终端治理。
+> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**、`fuzzy` MCP 工具以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 用多出约 `1.4 KB` 的常驻上下文，换来了内存级搜索/大纲速度（6×–31×）、真正的 AST 精度、原子容错安全网、架构级分析与完整 Windows 终端治理。
 
 ## 双引擎混合架构
 
@@ -173,6 +173,7 @@ node scripts/verify-install.mjs --check-source
 agyrs snapshot .
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
 agyrs read crates/agyrs-core/src/lib.rs:1-40
+agyrs search --fuzzy budget pack -p crates
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
 agyrs checkpoint mark before-refactor
@@ -211,7 +212,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>装了 <code>agyrs</code> 后，还会用到内置 <code>read_file</code> / <code>edit_file</code> 吗？</b></summary>
 
-会。配套规则明确约定混合路由：单文件 `≤800` 行或已知行段直接走原生 `read_file`，普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令走原生 `run_command`；而多路检索、大文件大纲、跨文件原子重构、依赖查环、噪声构建压缩与后台终端托管则交给 `agyrs`。
+需要全文且已知文件不超过 800 行时，用 `read_file` 整读。已知行段用 `read_slices` 或 `read_file` 按范围读。长度未知时，先搜索符号或取大纲。普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令走原生 `run_command`；而多路检索、大文件大纲、跨文件原子重构、依赖查环、噪声构建压缩与后台终端托管则交给 `agyrs`。
 
 </details>
 

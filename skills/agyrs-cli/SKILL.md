@@ -19,6 +19,7 @@ agyrs read src/a.ts::Service::handle src/lib.rs:42~8 src/huge.rs:1500-3000
 # Search (single flags or 1-20 parallel JSON queries)
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates/agyrs-core
 agyrs search -m count --enclosing -w "resolve_tool_cwd" -p crates
+agyrs search --fuzzy budget pack -p crates/agyrs-outline
 agyrs search -t glob --kind directory --max-depth 2 "*"
 agyrs search -t glob -i --file-type ts "**/*,!tests/"
 agyrs search -t git -- log --oneline -n 10

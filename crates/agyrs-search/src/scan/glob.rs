@@ -38,8 +38,20 @@ fn glob_empty_message(pattern: &str, is_single_positive: bool, noun: &str) -> St
 }
 
 fn prepend_walk_incomplete_banner(body: String, walked: &WalkResult) -> String {
+    prepend_scan_banner(body, walked, false)
+}
+
+pub(super) fn prepend_scan_banner(
+    body: String,
+    walked: &WalkResult,
+    discovery_capped: bool,
+) -> String {
     let budget_exceeded = walked.timed_out || walked.dirs_truncated;
-    if !budget_exceeded && walked.unreachable_dirs == 0 && walked.skipped_errors == 0 {
+    if !budget_exceeded
+        && !discovery_capped
+        && walked.unreachable_dirs == 0
+        && walked.skipped_errors == 0
+    {
         return body;
     }
     let info = SkipNotesInfo {
@@ -49,7 +61,7 @@ fn prepend_walk_incomplete_banner(body: String, walked: &WalkResult) -> String {
         skipped_samples: walked.skipped_samples.clone(),
         ..SkipNotesInfo::default()
     };
-    match format_incomplete_scan_banner(budget_exceeded, false, &info) {
+    match format_incomplete_scan_banner(budget_exceeded, discovery_capped, &info) {
         Some(banner) => format!("{banner}\n{body}"),
         None => body,
     }
