@@ -1,8 +1,9 @@
-//! Bounded local-volume `PATH`/`PATHEXT` cache for direct native executable launches.
+//! Bounded local-volume `PATH`/`PATHEXT` cache for direct native and safe batch-shim launches.
 //!
-//! Strictly avoids caching UNC/network paths or relative `PATH` directories, protects against
-//! `.cmd`/`.bat`/`.ps1` or extensionless POSIX-script shadowing, isolates `.com` under Bash,
-//! and validates directory `mtime` on cache hits so newly shadowed executables take effect at once.
+//! Strictly avoids caching UNC/network paths or relative `PATH` directories, isolates `.com`
+//! and bare `.cmd`/`.bat` auto-append under Bash, protects against `.ps1` and extensionless
+//! POSIX-script shadowing, rejects `WindowsApps` and zero-byte stubs, and validates directory
+//! `mtime` on cache hits so newly shadowed executables take effect at once.
 
 use super::detect::{clean_configured_path, is_windowsapps_dir};
 use super::path_stat::is_network_path;
@@ -24,9 +25,24 @@ pub enum DirectResolveMode {
     Pwsh,
 }
 
+/// Target resolved by `PATH`/`PATHEXT` lookup for direct native or safe batch execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectTarget {
+    NativeExe(PathBuf),
+    BatchShim(PathBuf),
+}
+
+impl DirectTarget {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::NativeExe(p) | Self::BatchShim(p) => p,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
-    resolved: Option<PathBuf>,
+    resolved: Option<DirectTarget>,
     expires_at: Instant,
     last_used: u64,
     watched_dirs: Vec<(PathBuf, Option<SystemTime>)>,
@@ -73,7 +89,7 @@ impl DirectPathCache {
         env_id: u64,
         mode: DirectResolveMode,
         key_lower: &str,
-    ) -> Option<Option<PathBuf>> {
+    ) -> Option<Option<DirectTarget>> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let now = Instant::now();
@@ -98,7 +114,7 @@ impl DirectPathCache {
         env_id: u64,
         mode: DirectResolveMode,
         key_lower: String,
-        resolved: Option<PathBuf>,
+        resolved: Option<DirectTarget>,
         watched_dirs: Vec<(PathBuf, Option<SystemTime>)>,
     ) {
         self.tick = self.tick.wrapping_add(1);
@@ -129,10 +145,9 @@ impl DirectPathCache {
 
     fn invalidate_by_path(&mut self, target_lower: &str) {
         self.entries.retain(|_, entry| {
-            !entry
-                .resolved
-                .as_ref()
-                .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase() == target_lower)
+            !entry.resolved.as_ref().is_some_and(|target| {
+                target.path().to_string_lossy().to_ascii_lowercase() == target_lower
+            })
         });
     }
 }
@@ -142,7 +157,7 @@ static DIRECT_PATH_CACHE: LazyLock<Mutex<DirectPathCache>> =
 
 enum LookupOutcome {
     Cacheable {
-        resolved: Option<PathBuf>,
+        resolved: Option<DirectTarget>,
         watched_dirs: Vec<(PathBuf, Option<SystemTime>)>,
     },
     UncacheableSkip,
@@ -165,6 +180,40 @@ fn is_native_exe_ext(ext: &str, mode: DirectResolveMode) -> bool {
             ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com")
         }
     }
+}
+
+fn is_batch_ext(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case(".cmd") || ext.eq_ignore_ascii_case(".bat")
+}
+
+#[derive(Clone, Copy)]
+enum TargetKind {
+    NativeExe,
+    BatchShim,
+}
+
+fn classify_ext(ext: &str, mode: DirectResolveMode) -> Option<TargetKind> {
+    if is_native_exe_ext(ext, mode) {
+        Some(TargetKind::NativeExe)
+    } else if is_batch_ext(ext) {
+        Some(TargetKind::BatchShim)
+    } else {
+        None
+    }
+}
+
+fn resolve_nonempty_target(
+    dir: &Path,
+    candidate: PathBuf,
+    kind: TargetKind,
+) -> Option<DirectTarget> {
+    if is_windowsapps_dir(dir) || !is_regular_nonempty_file(&candidate, true) {
+        return None;
+    }
+    Some(match kind {
+        TargetKind::NativeExe => DirectTarget::NativeExe(candidate),
+        TargetKind::BatchShim => DirectTarget::BatchShim(candidate),
+    })
 }
 
 fn is_regular_nonempty_file(path: &Path, require_nonempty: bool) -> bool {
@@ -207,16 +256,20 @@ fn probe_local_path(
     mode: DirectResolveMode,
 ) -> LookupOutcome {
     let explicit_ext = has_valid_ext(name);
-    if let Some(ext) = explicit_ext
-        && !is_native_exe_ext(ext, mode)
-    {
-        return LookupOutcome::Cacheable {
-            resolved: None,
-            watched_dirs: Vec::new(),
-        };
-    }
+    let explicit_kind = match explicit_ext {
+        Some(ext) => match classify_ext(ext, mode) {
+            Some(kind) => Some(kind),
+            None => {
+                return LookupOutcome::Cacheable {
+                    resolved: None,
+                    watched_dirs: Vec::new(),
+                };
+            }
+        },
+        None => None,
+    };
 
-    let exts = if explicit_ext.is_some() {
+    let exts = if explicit_kind.is_some() {
         Vec::new()
     } else {
         parse_pathext(pathext)
@@ -239,14 +292,11 @@ fn probe_local_path(
             watched_dirs.push((dir.to_path_buf(), dir_mtime(dir)));
         }
 
-        if explicit_ext.is_some() {
+        if let Some(kind) = explicit_kind {
             let candidate = dir.join(name);
             if is_regular_nonempty_file(&candidate, false) {
-                let resolved = (!is_windowsapps_dir(dir)
-                    && is_regular_nonempty_file(&candidate, true))
-                .then_some(candidate);
                 return LookupOutcome::Cacheable {
-                    resolved,
+                    resolved: resolve_nonempty_target(dir, candidate, kind),
                     watched_dirs,
                 };
             }
@@ -279,17 +329,15 @@ fn probe_local_path(
             }
             let candidate = dir.join(format!("{name}{ext}"));
             if is_regular_nonempty_file(&candidate, false) {
-                if is_native_exe_ext(ext, mode) {
-                    let resolved = (!is_windowsapps_dir(dir)
-                        && is_regular_nonempty_file(&candidate, true))
-                    .then_some(candidate);
-                    return LookupOutcome::Cacheable {
-                        resolved,
-                        watched_dirs,
-                    };
-                }
+                let resolved = match mode {
+                    DirectResolveMode::Bash => is_native_exe_ext(ext, mode)
+                        .then(|| resolve_nonempty_target(dir, candidate, TargetKind::NativeExe))
+                        .flatten(),
+                    DirectResolveMode::Pwsh => classify_ext(ext, mode)
+                        .and_then(|kind| resolve_nonempty_target(dir, candidate, kind)),
+                };
                 return LookupOutcome::Cacheable {
-                    resolved: None,
+                    resolved,
                     watched_dirs,
                 };
             }
@@ -302,13 +350,13 @@ fn probe_local_path(
     }
 }
 
-fn resolve_direct_executable_in(
+fn resolve_direct_target_in(
     cache_lock: &Mutex<DirectPathCache>,
     name: &str,
     path_env: &str,
     pathext: &str,
     mode: DirectResolveMode,
-) -> Option<PathBuf> {
+) -> Option<DirectTarget> {
     if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || path_env.trim().is_empty() {
         return None;
     }
@@ -342,15 +390,16 @@ fn invalidate_direct_exec_path_in(cache_lock: &Mutex<DirectPathCache>, path: &Pa
     cache_lock.lock().invalidate_by_path(&target);
 }
 
-/// Resolve a bare native `.exe`/`.com` command along `path_env` + `pathext` using a bounded
-/// 256-entry local cache, returning `None` on UNC/relative paths, scripts, or shadowing matches.
-pub fn resolve_direct_executable(
+/// Resolve a bare or explicitly-typed native executable or safe `.cmd`/`.bat` shim along
+/// `path_env` + `pathext` using a bounded 256-entry local cache, returning `None` on UNC/relative
+/// paths, unsupported scripts, or shadowing matches.
+pub fn resolve_direct_target(
     name: &str,
     path_env: &str,
     pathext: &str,
     mode: DirectResolveMode,
-) -> Option<PathBuf> {
-    resolve_direct_executable_in(&DIRECT_PATH_CACHE, name, path_env, pathext, mode)
+) -> Option<DirectTarget> {
+    resolve_direct_target_in(&DIRECT_PATH_CACHE, name, path_env, pathext, mode)
 }
 
 /// Remove any cached direct-spawn entry resolving to `path` (case-insensitively on Windows).

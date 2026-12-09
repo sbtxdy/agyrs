@@ -1,399 +1,30 @@
 //! Conservative direct-spawn fast-path parser for trivial single-command Bash/Pwsh runs.
 //!
-//! Only launches native Windows `.exe`/`.com` executables directly via `CreateProcessW` when
-//! argv tokenization is unambiguously literal and no shell builtins, aliases, cmdlets,
-//! metacharacters, `login`, `BASH_ENV`, or MSYS2 POSIX path-conversion hazards are present.
+//! Launches native Windows `.exe`/`.com` executables directly via `CreateProcessW` and safe
+//! `.cmd`/`.bat` shims via `cmd.exe` batch quoting when argv tokenization is unambiguously
+//! literal and no shell builtins, aliases, cmdlets, metacharacters, `login`, `BASH_ENV`, `CD`
+//! variable hazards, or MSYS2 POSIX path-conversion hazards are present.
 
-use crate::env::{DirectResolveMode, resolve_direct_executable};
+use crate::env::{DirectResolveMode, DirectTarget, cmd_executable_from, resolve_direct_target};
 use crate::exec::bash_process::{MAX_DIRECT_COMMAND_BYTES, has_non_empty_env};
+use crate::exec::direct_keywords::{
+    BASH_BUILTINS_AND_KEYWORDS, PWSH_ALIASES_AND_KEYWORDS, PWSH_CMDLET_VERBS,
+};
 use crate::exec::runner::LaunchRequest;
 use crate::exec::runtimes::Runtime;
 use crate::shared::settings::{DEFAULT_PATHEXT, is_direct_spawn_enabled};
-use crate::win32::SpawnSpec;
+use crate::win32::{SpawnSpec, build_cmd_batch_command_line};
+use std::path::PathBuf;
 
-const BASH_BUILTINS_AND_KEYWORDS: &[&str] = &[
-    "echo",
-    "printf",
-    "pwd",
-    "cd",
-    "test",
-    "[",
-    "[[",
-    "true",
-    "false",
-    "kill",
-    "exec",
-    "eval",
-    "exit",
-    "export",
-    "unset",
-    "set",
-    "env",
-    "which",
-    "type",
-    "command",
-    "builtin",
-    "alias",
-    "unalias",
-    "source",
-    ".",
-    "read",
-    "shift",
-    "return",
-    "break",
-    "continue",
-    "trap",
-    "umask",
-    "ulimit",
-    "times",
-    "wait",
-    "jobs",
-    "fg",
-    "bg",
-    "hash",
-    "help",
-    "history",
-    "local",
-    "declare",
-    "typeset",
-    "readonly",
-    "let",
-    "shopt",
-    "enable",
-    "caller",
-    "compgen",
-    "complete",
-    "compopt",
-    "bind",
-    "dirs",
-    "pushd",
-    "popd",
-    "disown",
-    "fc",
-    "getopts",
-    "logout",
-    "mapfile",
-    "readarray",
-    "suspend",
-    "if",
-    "then",
-    "else",
-    "elif",
-    "fi",
-    "for",
-    "while",
-    "until",
-    "do",
-    "done",
-    "case",
-    "esac",
-    "select",
-    "function",
-    "time",
-    "coproc",
-    "in",
-];
-
-const PWSH_ALIASES_AND_KEYWORDS: &[&str] = &[
-    "?",
-    "%",
-    "ac",
-    "cat",
-    "cd",
-    "cd..",
-    "cd\\",
-    "cd~",
-    "chdir",
-    "clc",
-    "clear",
-    "clhy",
-    "cli",
-    "clp",
-    "cls",
-    "clv",
-    "cnsn",
-    "compare",
-    "configuration",
-    "copy",
-    "cp",
-    "cpi",
-    "cpp",
-    "curl",
-    "cvpa",
-    "dbp",
-    "del",
-    "diff",
-    "dir",
-    "dnsn",
-    "ebp",
-    "echo",
-    "epal",
-    "epcsv",
-    "erase",
-    "etsn",
-    "exsn",
-    "fc",
-    "fhx",
-    "fl",
-    "foreach",
-    "ft",
-    "fw",
-    "gal",
-    "gbp",
-    "gc",
-    "gcb",
-    "gci",
-    "gcm",
-    "gcs",
-    "gdr",
-    "gerr",
-    "ghy",
-    "gi",
-    "gin",
-    "gjb",
-    "gl",
-    "gm",
-    "gmo",
-    "gp",
-    "gps",
-    "gpv",
-    "group",
-    "gsn",
-    "gsv",
-    "gtz",
-    "gu",
-    "gv",
-    "h",
-    "help",
-    "history",
-    "icm",
-    "iex",
-    "ihy",
-    "ii",
-    "importsystemmodules",
-    "ipal",
-    "ipcsv",
-    "ipmo",
-    "irm",
-    "iwr",
-    "kill",
-    "ls",
-    "man",
-    "md",
-    "measure",
-    "mi",
-    "mkdir",
-    "mount",
-    "move",
-    "mp",
-    "mv",
-    "nal",
-    "ndr",
-    "ni",
-    "nmo",
-    "nsn",
-    "nv",
-    "ogv",
-    "oh",
-    "oss",
-    "pause",
-    "popd",
-    "prompt",
-    "ps",
-    "psconsolehostreadline",
-    "pushd",
-    "pwd",
-    "r",
-    "rbp",
-    "rcjb",
-    "rcsn",
-    "rd",
-    "rdr",
-    "ren",
-    "ri",
-    "rjb",
-    "rm",
-    "rmdir",
-    "rmo",
-    "rni",
-    "rnp",
-    "rp",
-    "rsn",
-    "rv",
-    "rvpa",
-    "safegetcommand",
-    "sajb",
-    "sal",
-    "saps",
-    "sasv",
-    "sbp",
-    "scb",
-    "select",
-    "set",
-    "shcm",
-    "si",
-    "sl",
-    "sleep",
-    "sls",
-    "sort",
-    "sp",
-    "spjb",
-    "spps",
-    "spsv",
-    "start",
-    "stz",
-    "sv",
-    "tabexpansion2",
-    "tee",
-    "tnc",
-    "type",
-    "wget",
-    "where",
-    "which",
-    "wjb",
-    "write",
-    // Keywords
-    "begin",
-    "break",
-    "catch",
-    "class",
-    "clean",
-    "continue",
-    "data",
-    "do",
-    "dynamicparam",
-    "else",
-    "elseif",
-    "end",
-    "enum",
-    "exit",
-    "filter",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "inlinescript",
-    "parallel",
-    "param",
-    "process",
-    "return",
-    "sequence",
-    "switch",
-    "throw",
-    "trap",
-    "try",
-    "until",
-    "using",
-    "while",
-    "workflow",
-];
-
-const PWSH_CMDLET_VERBS: &[&str] = &[
-    "add",
-    "approve",
-    "assert",
-    "backup",
-    "block",
-    "build",
-    "checkpoint",
-    "clear",
-    "close",
-    "compare",
-    "complete",
-    "compress",
-    "confirm",
-    "connect",
-    "convert",
-    "convertfrom",
-    "convertto",
-    "copy",
-    "debug",
-    "deny",
-    "deploy",
-    "disable",
-    "disconnect",
-    "dismount",
-    "edit",
-    "enable",
-    "enter",
-    "exit",
-    "expand",
-    "export",
-    "find",
-    "foreach",
-    "format",
-    "get",
-    "grant",
-    "group",
-    "hide",
-    "import",
-    "initialize",
-    "install",
-    "invoke",
-    "join",
-    "limit",
-    "lock",
-    "measure",
-    "merge",
-    "mount",
-    "move",
-    "new",
-    "open",
-    "optimize",
-    "out",
-    "ping",
-    "pop",
-    "protect",
-    "publish",
-    "push",
-    "read",
-    "receive",
-    "redo",
-    "register",
-    "remove",
-    "rename",
-    "repair",
-    "request",
-    "reset",
-    "resize",
-    "resolve",
-    "restart",
-    "restore",
-    "resume",
-    "revoke",
-    "save",
-    "search",
-    "select",
-    "send",
-    "set",
-    "show",
-    "skip",
-    "sort",
-    "split",
-    "start",
-    "step",
-    "stop",
-    "submit",
-    "suspend",
-    "switch",
-    "sync",
-    "tee",
-    "test",
-    "trace",
-    "unblock",
-    "undo",
-    "uninstall",
-    "unlock",
-    "unprotect",
-    "unpublish",
-    "unregister",
-    "update",
-    "use",
-    "wait",
-    "watch",
-    "where",
-    "write",
-];
+/// Direct-execution plan returned by [`try_prepare_direct_spawn`], bypassing `bash.exe`/`pwsh.exe`.
+#[derive(Debug, Clone)]
+pub(crate) enum DirectSpawnPlan {
+    Native(SpawnSpec),
+    Batch {
+        spec: SpawnSpec,
+        batch_path: PathBuf,
+    },
+}
 
 fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
     env.iter()
@@ -570,8 +201,62 @@ fn has_msys_path_hazard(arg: &str) -> bool {
         || (arg.starts_with('-') && arg.contains('/'))
 }
 
-/// Attempt to build a direct [`SpawnSpec`] bypassing `bash.exe`/`pwsh.exe` for trivial commands.
-pub(crate) fn try_prepare_direct_spawn(req: &LaunchRequest) -> Option<SpawnSpec> {
+fn env_or_process(env: &[(String, String)], key: &str) -> Option<String> {
+    if env.is_empty() {
+        std::env::var(key).ok()
+    } else {
+        env_value(env, key).map(str::to_string)
+    }
+}
+
+fn resolve_cmd_executable_for_batch(env: &[(String, String)]) -> Option<PathBuf> {
+    let comspec = if env.is_empty() {
+        std::env::var_os("COMSPEC")
+            .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
+    } else {
+        env_value(env, "COMSPEC")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    let cmd_exe = comspec.unwrap_or_else(|| cmd_executable_from(|k| env_or_process(env, k)));
+    cmd_exe.is_file().then_some(cmd_exe)
+}
+
+fn prepare_batch_shim_plan(
+    req: &LaunchRequest,
+    batch_path: PathBuf,
+    args: Vec<String>,
+) -> Option<DirectSpawnPlan> {
+    let has_cd_override = if req.env.is_empty() {
+        std::env::var_os("CD").is_some()
+    } else {
+        env_value(&req.env, "CD").is_some()
+    };
+    if args.iter().any(|a| a.contains('%')) && has_cd_override {
+        return None;
+    }
+
+    let cmd_exe = resolve_cmd_executable_for_batch(&req.env)?;
+    build_cmd_batch_command_line(&cmd_exe, &batch_path, &args).ok()?;
+
+    Some(DirectSpawnPlan::Batch {
+        spec: SpawnSpec {
+            executable: cmd_exe,
+            args,
+            cwd: req.cwd.clone(),
+            env: req.env.clone(),
+            has_stdin: req.stdin.is_some(),
+            merge_stderr: req.options.effective_merge_stderr(),
+            use_job: true,
+        },
+        batch_path,
+    })
+}
+
+/// Attempt to build a direct [`DirectSpawnPlan`] bypassing `bash.exe`/`pwsh.exe` for trivial commands.
+pub(crate) fn try_prepare_direct_spawn(req: &LaunchRequest) -> Option<DirectSpawnPlan> {
     if !is_direct_spawn_enabled()
         || !matches!(req.runtime, Runtime::Bash | Runtime::Pwsh)
         || req.login
@@ -622,23 +307,27 @@ pub(crate) fn try_prepare_direct_spawn(req: &LaunchRequest) -> Option<SpawnSpec>
         _ => return None,
     };
 
-    let executable = resolve_direct_executable(&cmd_name, path_env, pathext, mode)?;
-    if executable
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(is_non_msvc_direct_exe)
-    {
-        return None;
+    match resolve_direct_target(&cmd_name, path_env, pathext, mode)? {
+        DirectTarget::NativeExe(executable) => {
+            if executable
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_non_msvc_direct_exe)
+            {
+                return None;
+            }
+            Some(DirectSpawnPlan::Native(SpawnSpec {
+                executable,
+                args,
+                cwd: req.cwd.clone(),
+                env: req.env.clone(),
+                has_stdin: req.stdin.is_some(),
+                merge_stderr: req.options.effective_merge_stderr(),
+                use_job: true,
+            }))
+        }
+        DirectTarget::BatchShim(batch_path) => prepare_batch_shim_plan(req, batch_path, args),
     }
-    Some(SpawnSpec {
-        executable,
-        args,
-        cwd: req.cwd.clone(),
-        env: req.env.clone(),
-        has_stdin: req.stdin.is_some(),
-        merge_stderr: req.options.effective_merge_stderr(),
-        use_job: true,
-    })
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 mod attr_list;
+mod cmd_batch;
 mod codepage;
 mod console_break;
 mod file_locks;
@@ -19,6 +20,9 @@ mod reparse;
 mod spawn;
 mod tcp;
 
+pub use cmd_batch::{
+    MAX_CMD_EXE_CMDLINE_UTF16, MAX_WIN32_CMDLINE_UTF16, build_cmd_batch_command_line,
+};
 pub use codepage::{WindowsCodePages, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FileLockOwner, FileLocksInfo, query_file_locks};
@@ -32,8 +36,8 @@ pub use proc_info::{
 pub use registry::{RegistryPathSnapshot, read_long_paths_enabled, read_registry_paths};
 pub use reparse::read_link_or_app_exec_target;
 pub use spawn::{
-    SpawnSpec, SpawnedProcess, spawn_cmd_command, spawn_process, terminate_process_handle,
-    wait_process_handle,
+    SpawnSpec, SpawnedProcess, spawn_cmd_batch, spawn_cmd_command, spawn_process,
+    terminate_process_handle, wait_process_handle,
 };
 pub use tcp::{
     PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, lookup_port_owner,

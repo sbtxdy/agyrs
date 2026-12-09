@@ -17,14 +17,16 @@ pub use detect::{
     find_in_path, has_windowsapps_on_path, inspect_windowsapps_python_alias,
     invalidate_runtime_by_path, is_git_bin_bash_wrapper, is_windowsapps_dir, is_wsl_bash_path,
 };
-pub use path_cache::{DirectResolveMode, invalidate_direct_exec_path, resolve_direct_executable};
+pub use path_cache::{
+    DirectResolveMode, DirectTarget, invalidate_direct_exec_path, resolve_direct_target,
+};
 pub use path_stat::{PathKindInfo, StatError, filesystem_root, is_network_path, shared_stat_info};
 pub use registry_path::{
     append_path_entries, cached_registry_paths, collect_process_path_entries,
     effective_process_path, missing_registry_path_entries,
     missing_registry_path_entries_for_process,
 };
-pub use windows_tools::{system_tool, system32_dir, windows_root};
+pub use windows_tools::{cmd_executable_from, system_tool, system32_dir, windows_root};
 
 /// Single-quote a value for safe POSIX `sh` / Bash argv embedding (`'` -> `'\''`).
 pub fn bash_single_quote(s: &str) -> String {

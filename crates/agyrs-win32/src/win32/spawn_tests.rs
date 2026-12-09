@@ -360,3 +360,225 @@ fn spawn_process_concurrent_mixed_outcomes_do_not_leak_pipe_handles() {
     assert_eq!(child0_bytes, 0);
     let _ = child0_reader_thread.join();
 }
+
+#[test]
+fn spawn_process_enforces_win32_cmdline_utf16_limit() {
+    let temp = std::env::temp_dir();
+    let dummy_exe = temp.join(format!("agyrs-limit-{}.exe", uuid::Uuid::new_v4()));
+    let exe_display = dummy_exe.to_string_lossy();
+    let prefix_units = quote_win32_arg(&exe_display).encode_utf16().count() + 1;
+    let exact_arg_units = MAX_WIN32_CMDLINE_UTF16 - prefix_units;
+
+    let at_limit_spec = SpawnSpec {
+        executable: dummy_exe.clone(),
+        args: vec!["a".repeat(exact_arg_units)],
+        cwd: temp.clone(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: false,
+    };
+    let at_limit_err = spawn_process(&at_limit_spec).expect_err(
+        "nonexistent exe at 32767 units should pass preflight and fail in CreateProcessW",
+    );
+    assert_ne!(at_limit_err.kind(), io::ErrorKind::InvalidInput);
+
+    let over_limit_spec = SpawnSpec {
+        executable: dummy_exe,
+        args: vec!["a".repeat(exact_arg_units + 1)],
+        cwd: temp,
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: false,
+    };
+    let over_limit_err =
+        spawn_process(&over_limit_spec).expect_err("32768 UTF-16 code units must be rejected");
+    assert_eq!(over_limit_err.kind(), io::ErrorKind::InvalidInput);
+    assert!(over_limit_err.to_string().contains("32767"));
+}
+
+#[test]
+fn spawn_cmd_command_enforces_cmd_exe_cmdline_utf16_limit() {
+    let temp = std::env::temp_dir();
+    let dummy_cmd = temp.join(format!("agyrs-cmd-limit-{}.exe", uuid::Uuid::new_v4()));
+    let cmd_display = dummy_cmd.to_string_lossy();
+    let prefix_units = quote_win32_arg(&cmd_display).encode_utf16().count()
+        + " /D /S /C \"\"".encode_utf16().count();
+    let exact_cmd_units = MAX_CMD_EXE_CMDLINE_UTF16 - prefix_units;
+
+    let at_limit_spec = SpawnSpec {
+        executable: dummy_cmd.clone(),
+        args: Vec::new(),
+        cwd: temp.clone(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: false,
+    };
+    let at_limit_err = spawn_cmd_command(&at_limit_spec, &"a".repeat(exact_cmd_units)).expect_err(
+        "nonexistent cmd at 8191 units should pass preflight and fail in CreateProcessW",
+    );
+    assert_ne!(at_limit_err.kind(), io::ErrorKind::InvalidInput);
+
+    let over_dummy_err = spawn_cmd_command(&at_limit_spec, &"a".repeat(exact_cmd_units + 1))
+        .expect_err("8192 UTF-16 code units must be rejected");
+    assert_eq!(over_dummy_err.kind(), io::ErrorKind::InvalidInput);
+    assert!(over_dummy_err.to_string().contains("8191"));
+
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let cmd_exe = PathBuf::from(&root).join("System32").join("cmd.exe");
+    let real_spec = SpawnSpec {
+        executable: cmd_exe,
+        args: Vec::new(),
+        cwd: temp,
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: false,
+    };
+    let over_real_err = spawn_cmd_command(&real_spec, &format!("echo {}", "a".repeat(8_192)))
+        .expect_err("cmd.exe command exceeding 8191 units must be rejected");
+    assert_eq!(over_real_err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn spawn_cmd_batch_executes_shim_and_preserves_dangerous_args() {
+    use std::io::Read;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let cmd_exe = PathBuf::from(&root).join("System32").join("cmd.exe");
+    let ps_exe = PathBuf::from(&root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+
+    let temp_root = TempDirGuard(
+        std::env::temp_dir().join(format!("agyrs-batch-test-{}", uuid::Uuid::new_v4())),
+    );
+    let shim_dir = temp_root.0.join("shim dir;1,2=3");
+    std::fs::create_dir_all(&shim_dir).expect("create test shim dir");
+
+    let dump_ps1 = shim_dir.join("dump.ps1");
+    let ps1_body = concat!(
+        "for ($i = 0; $i -lt $args.Count; $i++) {\r\n",
+        "    $b = [Text.Encoding]::UTF8.GetBytes($args[$i])\r\n",
+        "    $h = if ($b.Length -eq 0) { \"\" } else { [BitConverter]::ToString($b).Replace(\"-\", \"\") }\r\n",
+        "    [Console]::Out.WriteLine(\"ARG[$i]=$h\")\r\n",
+        "}\r\n",
+    );
+    std::fs::write(&dump_ps1, ps1_body).expect("write dump.ps1");
+
+    let shim_cmd = shim_dir.join("run tool.cmd");
+    let shim_body = format!(
+        "@echo off\r\n\"{}\" -NoProfile -File \"%~dp0dump.ps1\" %*\r\n",
+        ps_exe.display()
+    );
+    std::fs::write(&shim_cmd, shim_body).expect("write run tool.cmd");
+
+    let test_args = vec![
+        "plain".to_string(),
+        String::new(),
+        "hello world".to_string(),
+        "tab\targ".to_string(),
+        r"C:\dir with space\".to_string(),
+        r"C:\plain_trailing\".to_string(),
+        r"C:\double_trailing\\".to_string(),
+        "100%".to_string(),
+        "%%".to_string(),
+        "%1".to_string(),
+        "%PATH%".to_string(),
+        "!PATH!".to_string(),
+        "a&echo PWNED".to_string(),
+        "a|b<c>d(e)f^g;h,i=j".to_string(),
+        r"trail_pct_slash%\".to_string(),
+        r"slash_pct\%".to_string(),
+        "中文🚀".to_string(),
+    ];
+
+    let spec = SpawnSpec {
+        executable: cmd_exe.clone(),
+        args: test_args.clone(),
+        cwd: temp_root.0.clone(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    };
+    let mut spawned = spawn_cmd_batch(&spec, &shim_cmd).expect("spawn_cmd_batch should succeed");
+    let mut out = String::new();
+    let mut err = String::new();
+    spawned
+        .stdout
+        .read_to_string(&mut out)
+        .expect("read batch stdout");
+    spawned
+        .stderr
+        .take()
+        .expect("merge_stderr=false creates stderr")
+        .read_to_string(&mut err)
+        .expect("read batch stderr");
+    let exit_code = wait_process_handle(&spawned.process_handle).expect("wait batch process");
+    assert_eq!(exit_code, 0, "stderr was: {err:?}");
+    assert!(err.is_empty(), "unexpected stderr: {err:?}");
+    assert!(
+        !out.contains("PWNED"),
+        "command injection occurred: {out:?}"
+    );
+
+    let expected_lines: Vec<String> = test_args
+        .iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            let hex: String = arg.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
+            format!("ARG[{idx}]={hex}")
+        })
+        .collect();
+    let actual_lines: Vec<&str> = out.lines().collect();
+    assert_eq!(actual_lines, expected_lines, "raw stdout was: {out:?}");
+
+    // Verify exit-code propagation & rejection on invalid arg/batch_path.
+    let exit_cmd = shim_dir.join("exit42.cmd");
+    std::fs::write(&exit_cmd, "@echo off\r\nexit /b 42\r\n").expect("write exit42.cmd");
+    let exit_spec = SpawnSpec {
+        executable: cmd_exe.clone(),
+        args: Vec::new(),
+        cwd: temp_root.0.clone(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: true,
+    };
+    let mut exit_spawned =
+        spawn_cmd_batch(&exit_spec, &exit_cmd).expect("spawn exit42.cmd should succeed");
+    let mut dummy_out = Vec::new();
+    let _ = exit_spawned.stdout.read_to_end(&mut dummy_out);
+    assert_eq!(
+        wait_process_handle(&exit_spawned.process_handle).expect("wait exit42"),
+        42
+    );
+
+    let bad_arg_spec = SpawnSpec {
+        executable: cmd_exe,
+        args: vec!["bad\"quote".to_string()],
+        cwd: temp_root.0.clone(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: false,
+    };
+    assert_eq!(
+        spawn_cmd_batch(&bad_arg_spec, &exit_cmd)
+            .expect_err("quote in batch arg must fail")
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+}

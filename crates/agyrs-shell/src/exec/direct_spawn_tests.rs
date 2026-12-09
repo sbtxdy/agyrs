@@ -24,6 +24,20 @@ fn make_request(runtime: Runtime, command: &str, env: Vec<(String, String)>) -> 
     }
 }
 
+fn expect_native(plan: Option<DirectSpawnPlan>) -> SpawnSpec {
+    match plan.expect("expected native DirectSpawnPlan") {
+        DirectSpawnPlan::Native(spec) => spec,
+        DirectSpawnPlan::Batch { .. } => panic!("expected Native plan, got Batch"),
+    }
+}
+
+fn expect_batch(plan: Option<DirectSpawnPlan>) -> (SpawnSpec, PathBuf) {
+    match plan.expect("expected batch DirectSpawnPlan") {
+        DirectSpawnPlan::Batch { spec, batch_path } => (spec, batch_path),
+        DirectSpawnPlan::Native(_) => panic!("expected Batch plan, got Native"),
+    }
+}
+
 #[test]
 fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
     let dir = std::env::temp_dir().join(format!("agyrs-direct-{}", Uuid::new_v4()));
@@ -38,12 +52,11 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
     ];
 
     // Simple literal Bash command succeeds.
-    let ok = try_prepare_direct_spawn(&make_request(
+    let ok = expect_native(try_prepare_direct_spawn(&make_request(
         Runtime::Bash,
         r#"git status -sb "dir with spaces" 'literal$var'"#,
         env.clone(),
-    ))
-    .expect("simple git command must direct spawn");
+    )));
     assert_eq!(ok.executable, fake_git);
     assert_eq!(
         ok.args,
@@ -51,12 +64,11 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
     );
 
     // Pwsh allows unquoted backslash arguments.
-    let ok_pwsh = try_prepare_direct_spawn(&make_request(
+    let ok_pwsh = expect_native(try_prepare_direct_spawn(&make_request(
         Runtime::Pwsh,
         r"git status D:\agyrs\README.md",
         env.clone(),
-    ))
-    .expect("pwsh literal path must direct spawn");
+    )));
     assert_eq!(ok_pwsh.args, vec!["status", r"D:\agyrs\README.md"]);
 
     // Rejects Bash builtins even when echo.exe exists on PATH.
@@ -113,12 +125,11 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
         );
     }
     // `--flag="a b"` keeps unquoted prefix + quoted suffix cleanly in Pwsh.
-    let pwsh_eq_quote = try_prepare_direct_spawn(&make_request(
+    let pwsh_eq_quote = expect_native(try_prepare_direct_spawn(&make_request(
         Runtime::Pwsh,
         "git --msg=\"a b\"",
         env.clone(),
-    ))
-    .expect("pwsh --flag=\"a b\" stays one token");
+    )));
     assert_eq!(pwsh_eq_quote.args, vec!["--msg=a b"]);
 
     // Rejects login or BASH_ENV.
@@ -221,12 +232,11 @@ fn direct_spawn_pwsh_preserves_single_dash_dot_arguments() {
 
     // Per specs/NON_GOALS.md, direct_spawn must never auto-rewrite user command text;
     // single-dash dotted flags/modules stay intact as single literal argv tokens.
-    let spec = try_prepare_direct_spawn(&make_request(
+    let spec = expect_native(try_prepare_direct_spawn(&make_request(
         Runtime::Pwsh,
         "mytool -Dfoo.bar=1 -I. -mhttp.server",
         env,
-    ))
-    .expect("pwsh single-dash dotted arguments must direct spawn");
+    )));
     assert_eq!(spec.executable, fake_tool);
     assert_eq!(spec.args, vec!["-Dfoo.bar=1", "-I.", "-mhttp.server"]);
 
@@ -445,4 +455,346 @@ async fn direct_spawn_excludes_cmd_exe_and_flags_msys_at_and_plus_pathconv() {
 
     svc.close().await;
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn accepts_safe_batch_shims_and_falls_back_on_hazards() {
+    let dir = std::env::temp_dir().join(format!("agyrs-direct-batch-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let shim_cmd = dir.join("shim.cmd");
+    let tool_bat = dir.join("tool.bat");
+    fs::write(&shim_cmd, b"@echo off\r\n").expect("write shim.cmd");
+    fs::write(&tool_bat, b"@echo off\r\n").expect("write tool.bat");
+
+    let mut base_env = vec![("PATH".to_string(), dir.to_string_lossy().into_owned())];
+    if let Ok(sr) = std::env::var("SystemRoot") {
+        base_env.push(("SystemRoot".to_string(), sr));
+    }
+    if let Ok(comspec) = std::env::var("COMSPEC") {
+        base_env.push(("COMSPEC".to_string(), comspec));
+    }
+
+    // Pwsh accepts bare `shim` and explicit `shim.cmd` with literal metacharacters & trailing `\`.
+    let (pwsh_bare_spec, pwsh_bare_batch) = expect_batch(try_prepare_direct_spawn(&make_request(
+        Runtime::Pwsh,
+        r"shim '&' '|' '%PATH%' '^' 'C:\dir with space\'",
+        base_env.clone(),
+    )));
+    assert_eq!(pwsh_bare_batch, shim_cmd);
+    assert!(
+        pwsh_bare_spec
+            .executable
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"))
+    );
+    assert_eq!(
+        pwsh_bare_spec.args,
+        vec!["&", "|", "%PATH%", "^", r"C:\dir with space\"]
+    );
+
+    let (_, pwsh_ext_batch) = expect_batch(try_prepare_direct_spawn(&make_request(
+        Runtime::Pwsh,
+        "shim.cmd ok",
+        base_env.clone(),
+    )));
+    assert_eq!(pwsh_ext_batch, shim_cmd);
+
+    // Bash accepts explicit `shim.cmd` and `tool.bat` without MSYS path hazard.
+    let (bash_cmd_spec, bash_cmd_batch) = expect_batch(try_prepare_direct_spawn(&make_request(
+        Runtime::Bash,
+        r"shim.cmd '&' '|' '%PATH%' '^' 'C:\dir with space\'",
+        base_env.clone(),
+    )));
+    assert_eq!(bash_cmd_batch, shim_cmd);
+    assert_eq!(
+        bash_cmd_spec.args,
+        vec!["&", "|", "%PATH%", "^", r"C:\dir with space\"]
+    );
+    let (_, bash_bat_batch) = expect_batch(try_prepare_direct_spawn(&make_request(
+        Runtime::Bash,
+        "tool.bat plain",
+        base_env.clone(),
+    )));
+    assert_eq!(bash_bat_batch, tool_bat);
+
+    // Bash rejects bare `shim` (no explicit .cmd/.bat ext).
+    assert!(
+        try_prepare_direct_spawn(&make_request(Runtime::Bash, "shim plain", base_env.clone()))
+            .is_none()
+    );
+
+    // Bash rejects MSYS path hazard `/tmp/x` on `shim.cmd` unless MSYS_NO_PATHCONV=1.
+    assert!(
+        try_prepare_direct_spawn(&make_request(
+            Runtime::Bash,
+            "shim.cmd /tmp/x",
+            base_env.clone(),
+        ))
+        .is_none()
+    );
+
+    // Double quotes inside arg -> silent fallback to None.
+    assert!(
+        try_prepare_direct_spawn(&make_request(
+            Runtime::Pwsh,
+            r#"shim 'say "hi"'"#,
+            base_env.clone(),
+        ))
+        .is_none()
+    );
+    assert!(
+        try_prepare_direct_spawn(&make_request(
+            Runtime::Bash,
+            r#"shim.cmd 'say "hi"'"#,
+            base_env.clone(),
+        ))
+        .is_none()
+    );
+
+    // Newlines -> silent fallback to None.
+    for cmd in ["shim\necho hi", "shim 'a\nb'", "shim.cmd 'a\rb'"] {
+        assert!(
+            try_prepare_direct_spawn(&make_request(Runtime::Pwsh, cmd, base_env.clone())).is_none(),
+            "unexpectedly direct-spawned newline: {cmd:?}"
+        );
+        assert!(
+            try_prepare_direct_spawn(&make_request(Runtime::Bash, cmd, base_env.clone())).is_none(),
+            "unexpectedly direct-spawned newline in bash: {cmd:?}"
+        );
+    }
+
+    // > 8,191 UTF-16 code units (both raw command length and expanded `%%cd:~,%` batch line) -> None.
+    let huge_raw = format!("shim {}", "a".repeat(8_200));
+    assert!(
+        try_prepare_direct_spawn(&make_request(Runtime::Pwsh, &huge_raw, base_env.clone()))
+            .is_none()
+    );
+    let expanded_over_8191 = format!("shim '{}'", "%".repeat(1_200));
+    assert!(
+        try_prepare_direct_spawn(&make_request(
+            Runtime::Pwsh,
+            &expanded_over_8191,
+            base_env.clone(),
+        ))
+        .is_none()
+    );
+    let expanded_over_8191_bash = format!("shim.cmd '{}'", "%".repeat(1_200));
+    assert!(
+        try_prepare_direct_spawn(&make_request(
+            Runtime::Bash,
+            &expanded_over_8191_bash,
+            base_env.clone(),
+        ))
+        .is_none()
+    );
+
+    // `CD` env override combined with `%` arg -> silent fallback; plain arg without `%` stays direct.
+    let mut cd_env = base_env.clone();
+    cd_env.push(("CD".to_string(), r"C:\override".to_string()));
+    assert!(
+        try_prepare_direct_spawn(&make_request(
+            Runtime::Pwsh,
+            "shim '%PATH%'",
+            cd_env.clone()
+        ))
+        .is_none()
+    );
+    assert!(
+        try_prepare_direct_spawn(&make_request(
+            Runtime::Bash,
+            "shim.cmd '%PATH%'",
+            cd_env.clone(),
+        ))
+        .is_none()
+    );
+    assert!(try_prepare_direct_spawn(&make_request(Runtime::Pwsh, "shim plain", cd_env)).is_some());
+
+    // Missing/non-existent COMSPEC falls back cleanly to None.
+    let mut bad_comspec_env = base_env;
+    bad_comspec_env.push(("COMSPEC".to_string(), r"C:\nonexistent\cmd.exe".to_string()));
+    assert!(
+        try_prepare_direct_spawn(&make_request(Runtime::Pwsh, "shim ok", bad_comspec_env))
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn real_host_batch_shim_executes_with_literal_metacharacters_and_spaces() {
+    use crate::env::{build_child_env, detect_bash, detect_pwsh};
+    use crate::exec::runner::launch;
+    use crate::jobs::AuditTarget;
+    use crate::session::{
+        ExecuteRequest, ExecutionService, ExecutionServiceConfig, StaticWorkspaceProvider,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let expected =
+        "CMD:&;|;%PATH%;^;C:\\dir with space\\\\\nARGV:&;|;%PATH%;^;C:\\dir with space\\";
+    let pwsh_cmd = r"shim '&' '|' '%PATH%' '^' 'C:\dir with space\'";
+    let bash_cmd = r"shim.cmd '&' '|' '%PATH%' '^' 'C:\dir with space\'";
+
+    if let Some(dir_os) = std::env::var_os("AGYRS_TEST_EXEC_SVC_SHIM_DIR") {
+        let dir = PathBuf::from(dir_os);
+        let svc = ExecutionService::with_config(ExecutionServiceConfig {
+            workspace: std::sync::Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+            audit_target: AuditTarget::Disabled,
+            ..ExecutionServiceConfig::default()
+        });
+
+        if detect_pwsh(
+            false,
+            std::time::Duration::from_secs(10),
+            CancellationToken::new(),
+        )
+        .await
+        .is_ok()
+        {
+            let res = svc
+                .execute(
+                    ExecuteRequest {
+                        command: pwsh_cmd.to_string(),
+                        shell: Runtime::Pwsh,
+                        cwd: Some(dir.to_string_lossy().into_owned()),
+                        ..ExecuteRequest::default()
+                    },
+                    CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("ExecutionService pwsh batch shim");
+            assert_eq!(res["exit_code"], 0, "pwsh failed: {res}");
+            let out = res["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n')
+                .to_string();
+            assert_eq!(out, expected, "pwsh stdout mismatch: {res}");
+        } else {
+            let _ = crate::shared::require_env_test(
+                "real_host_batch_shim_executes_with_literal_metacharacters_and_spaces: pwsh unavailable",
+            );
+        }
+
+        if detect_bash(
+            false,
+            std::time::Duration::from_secs(10),
+            CancellationToken::new(),
+        )
+        .await
+        .is_ok()
+        {
+            let res = svc
+                .execute(
+                    ExecuteRequest {
+                        command: bash_cmd.to_string(),
+                        shell: Runtime::Bash,
+                        cwd: Some(dir.to_string_lossy().into_owned()),
+                        ..ExecuteRequest::default()
+                    },
+                    CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("ExecutionService bash batch shim");
+            assert_eq!(res["exit_code"], 0, "bash failed: {res}");
+            let out = res["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .replace("\r\n", "\n")
+                .trim_end_matches('\n')
+                .to_string();
+            assert_eq!(out, expected, "bash stdout mismatch: {res}");
+        } else {
+            let _ = crate::shared::require_env_test(
+                "real_host_batch_shim_executes_with_literal_metacharacters_and_spaces: Git Bash unavailable",
+            );
+        }
+
+        svc.close().await;
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("agyrs-batch-e2e-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("dump.ps1"),
+        "[Console]::Out.WriteLine('ARGV:' + ($args -join ';'))\r\n",
+    )
+    .expect("write dump.ps1");
+    let shim_body = concat!(
+        "@echo off\r\n",
+        "setlocal DisableDelayedExpansion\r\n",
+        "set \"A1=%~1\"\r\n",
+        "set \"A2=%~2\"\r\n",
+        "set \"A3=%~3\"\r\n",
+        "set \"A4=%~4\"\r\n",
+        "set \"A5=%~5\"\r\n",
+        "setlocal EnableDelayedExpansion\r\n",
+        "echo(CMD:!A1!;!A2!;!A3!;!A4!;!A5!\r\n",
+        "endlocal\r\n",
+        "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -File \"%~dp0dump.ps1\" %*\r\n",
+    );
+    fs::write(dir.join("shim.cmd"), shim_body).expect("write shim.cmd");
+
+    // 1. Direct `launch` proof with bogus interpreter paths (proves bash.exe/pwsh.exe are bypassed).
+    let mut env = build_child_env(None, None, false).vars;
+    let mut saw_path = false;
+    for (k, v) in &mut env {
+        if k.eq_ignore_ascii_case("PATH") {
+            *v = format!("{};{v}", dir.display());
+            saw_path = true;
+        }
+    }
+    if !saw_path {
+        env.push(("PATH".to_string(), dir.to_string_lossy().into_owned()));
+    }
+
+    for (runtime, cmd) in [(Runtime::Pwsh, pwsh_cmd), (Runtime::Bash, bash_cmd)] {
+        let mut req = make_request(runtime, cmd, env.clone());
+        req.executable = PathBuf::from(r"C:\nonexistent\interpreter.exe");
+        req.cwd = dir.clone();
+        let handle = launch(req)
+            .await
+            .expect("direct batch launch must bypass interpreter");
+        let snap = handle.wait_settled().await;
+        assert_eq!(snap.exit_code, 0, "direct launch failed for {runtime:?}");
+        let raw_out = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
+        let out = raw_out
+            .replace("\r\n", "\n")
+            .trim_end_matches('\n')
+            .to_string();
+        assert_eq!(out, expected, "direct launch mismatch for {runtime:?}");
+    }
+
+    // 2. End-to-end real-host `ExecutionService` verification with temp dir prepended to child PATH.
+    let current_exe = std::env::current_exe().expect("current_exe");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let child_path = format!("{};{orig_path}", dir.display());
+    let test_name = format!(
+        "{}::real_host_batch_shim_executes_with_literal_metacharacters_and_spaces",
+        module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest)
+    );
+    let output = std::process::Command::new(current_exe)
+        .env("PATH", child_path)
+        .env("AGYRS_TEST_EXEC_SVC_SHIM_DIR", &dir)
+        .args(["--exact", &test_name, "--nocapture"])
+        .output()
+        .expect("spawn child test process for ExecutionService");
+
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "ExecutionService child test failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

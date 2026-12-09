@@ -30,17 +30,15 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::attr_list::with_proc_thread_attrs;
+use super::cmd_batch::{
+    MAX_CMD_EXE_CMDLINE_UTF16, MAX_WIN32_CMDLINE_UTF16, build_cmd_batch_command_line,
+    check_cmdline_utf16_limit, quote_win32_arg,
+};
 use super::handle::{
     OwnedHandle, ensure_no_interior_nul, ensure_os_str_no_interior_nul, last_os_error,
     os_str_to_wide_null, to_wide_null,
 };
 use super::job::CommandJob;
-
-/// Characters that require quoting at the Win32 `CreateProcessW` boundary so MSYS2 `build_argv`
-/// passes the exact literal string without whitespace splitting, glob expansion, or `@file` parsing.
-const QUOTE_TRIGGERS: &[char] = &[
-    ' ', '\t', '"', '\r', '\n', '\x0B', '\x0C', '\'', '@', '*', '?', '[', '{',
-];
 
 const SW_HIDE: u16 = 0;
 
@@ -85,33 +83,6 @@ pub struct SpawnedProcess {
     pub stdin: Option<File>,
     pub stdout: File,
     pub stderr: Option<File>,
-}
-
-/// Quotes a single Win32 argv element preserving exact literal text across both MSVC CRT and MSYS2 `build_argv`.
-fn quote_win32_arg(value: &str) -> String {
-    if !value.is_empty() && !value.chars().any(|c| QUOTE_TRIGGERS.contains(&c)) {
-        return value.to_string();
-    }
-    let mut result = String::with_capacity(value.len() + 2);
-    result.push('"');
-    let mut slashes: usize = 0;
-    for ch in value.chars() {
-        if ch == '\\' {
-            slashes += 1;
-            continue;
-        }
-        let repeat = if ch == '"' { 2 * slashes + 1 } else { slashes };
-        for _ in 0..repeat {
-            result.push('\\');
-        }
-        result.push(ch);
-        slashes = 0;
-    }
-    for _ in 0..(2 * slashes) {
-        result.push('\\');
-    }
-    result.push('"');
-    result
 }
 
 /// Resolves working directories >= 248 UTF-16 code units via `\\?\` extended prefix and `GetShortPathNameW`
@@ -370,6 +341,12 @@ impl Drop for TerminateOnFail<'_> {
     }
 }
 
+enum CmdLineMode<'a> {
+    Win32Args,
+    CmdCommand(&'a str),
+    PrebuiltCmdLine(&'a str),
+}
+
 /// Spawns a native Windows process according to `spec`.
 ///
 /// The child is launched inside its own hidden console (`SW_HIDE`, `CREATE_NEW_CONSOLE`,
@@ -378,26 +355,66 @@ impl Drop for TerminateOnFail<'_> {
 /// `PROC_THREAD_ATTRIBUTE_JOB_LIST` (falling back to `CREATE_SUSPENDED` + `AssignProcessToJobObject`
 /// + `ResumeThread` on attribute incompatibilities). Any intermediate failure terminates the child.
 pub fn spawn_process(spec: &SpawnSpec) -> io::Result<SpawnedProcess> {
-    spawn_process_inner(spec, false, None)
+    spawn_process_inner(spec, false, CmdLineMode::Win32Args)
 }
 
 /// Start the Windows command interpreter with a verbatim /D /S /C command, preserving its
 /// own quoting rules (cmd.exe does not use the C runtime argv parser).
 pub fn spawn_cmd_command(spec: &SpawnSpec, command: &str) -> io::Result<SpawnedProcess> {
     ensure_no_interior_nul(command, "command")?;
-    spawn_process_inner(spec, true, Some(command))
+    spawn_process_inner(spec, true, CmdLineMode::CmdCommand(command))
+}
+
+/// Spawns `cmd.exe /D /S /C` for a `.bat`/`.cmd` file using BatBadBut-hardened argument quoting
+/// inside a hidden exclusive console (`CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP`) so
+/// graceful `CTRL_BREAK_EVENT` signaling remains available.
+pub fn spawn_cmd_batch(spec: &SpawnSpec, batch_path: &Path) -> io::Result<SpawnedProcess> {
+    let cmdline = build_cmd_batch_command_line(&spec.executable, batch_path, &spec.args)?;
+    spawn_process_inner(spec, false, CmdLineMode::PrebuiltCmdLine(&cmdline))
 }
 
 fn spawn_process_inner(
     spec: &SpawnSpec,
     no_console: bool,
-    cmd_command: Option<&str>,
+    mode: CmdLineMode<'_>,
 ) -> io::Result<SpawnedProcess> {
     ensure_os_str_no_interior_nul(spec.executable.as_os_str(), "executable")?;
     ensure_os_str_no_interior_nul(spec.cwd.as_os_str(), "cwd")?;
     for arg in &spec.args {
         ensure_no_interior_nul(arg, "arg")?;
     }
+
+    let cmdline = match mode {
+        CmdLineMode::PrebuiltCmdLine(prebuilt) => {
+            check_cmdline_utf16_limit(
+                prebuilt,
+                MAX_CMD_EXE_CMDLINE_UTF16,
+                "cmd.exe batch command line",
+            )?;
+            prebuilt.to_string()
+        }
+        CmdLineMode::Win32Args | CmdLineMode::CmdCommand(_) => {
+            let exe_display = spec.executable.to_string_lossy();
+            let mut built = quote_win32_arg(&exe_display);
+            for arg in &spec.args {
+                built.push(' ');
+                built.push_str(&quote_win32_arg(arg));
+            }
+            if let CmdLineMode::CmdCommand(command) = mode {
+                built.push_str(" /D /S /C \"");
+                built.push_str(command);
+                built.push('"');
+                check_cmdline_utf16_limit(
+                    &built,
+                    MAX_CMD_EXE_CMDLINE_UTF16,
+                    "cmd.exe command line",
+                )?;
+            } else {
+                check_cmdline_utf16_limit(&built, MAX_WIN32_CMDLINE_UTF16, "Win32 command line")?;
+            }
+            built
+        }
+    };
 
     let env_block = if spec.env.is_empty() {
         None
@@ -406,17 +423,6 @@ fn spawn_process_inner(
     };
 
     let wide_app = os_str_to_wide_null(spec.executable.as_os_str());
-    let exe_display = spec.executable.to_string_lossy();
-    let mut cmdline = quote_win32_arg(&exe_display);
-    for arg in &spec.args {
-        cmdline.push(' ');
-        cmdline.push_str(&quote_win32_arg(arg));
-    }
-    if let Some(command) = cmd_command {
-        cmdline.push_str(" /D /S /C \"");
-        cmdline.push_str(command);
-        cmdline.push('"');
-    }
     let mut wide_cmdline = to_wide_null(&cmdline);
 
     let resolved_cwd = resolve_working_directory(&spec.cwd);

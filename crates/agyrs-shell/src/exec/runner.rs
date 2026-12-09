@@ -3,7 +3,7 @@
 
 use crate::env::{invalidate_direct_exec_path, merge_extra_env_case_insensitive};
 use crate::exec::bash_process::prepare_bash_spawn;
-use crate::exec::direct_spawn::try_prepare_direct_spawn;
+use crate::exec::direct_spawn::{DirectSpawnPlan, try_prepare_direct_spawn};
 use crate::exec::failure_hint::describe_spawn_failure;
 use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
 use crate::exec::native_process::{prepare_pwsh_spawn, prepare_python_spawn};
@@ -13,7 +13,7 @@ use crate::output::RawByteTap;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::HEARTBEAT_MS;
 use crate::shared::tools::ReachableExits;
-use crate::win32::{SpawnSpec, spawn_cmd_command, spawn_process};
+use crate::win32::{SpawnSpec, spawn_cmd_batch, spawn_cmd_command, spawn_process};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,9 +124,15 @@ pub(crate) async fn launch_with_interpreter(
     let stdin_owned = req.stdin.take();
     let spawn_res = tokio::task::spawn_blocking(move || {
         if let Some(direct) = direct_spec {
-            match spawn_process(&direct) {
+            let attempt = match direct {
+                DirectSpawnPlan::Native(spec) => spawn_process(&spec).map_err(|_| spec.executable),
+                DirectSpawnPlan::Batch { spec, batch_path } => {
+                    spawn_cmd_batch(&spec, &batch_path).map_err(|_| batch_path)
+                }
+            };
+            match attempt {
                 Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
-                Err(_) => invalidate_direct_exec_path(&direct.executable),
+                Err(failed_path) => invalidate_direct_exec_path(&failed_path),
             }
         }
         if cmd_fallback {
