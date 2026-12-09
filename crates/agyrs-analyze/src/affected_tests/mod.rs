@@ -137,18 +137,27 @@ fn skip_rust_comment_or_string(bytes: &[u8], i: usize) -> Option<usize> {
     }
     if bytes[i] == b'\'' {
         if i + 1 < n && bytes[i + 1] == b'\\' {
-            let mut k = i + 2;
+            if i + 2 >= n {
+                return Some(n);
+            }
+            let mut k = i + 3;
             while k < n && bytes[k] != b'\n' {
-                let ch = bytes[k];
-                k += 1;
-                if ch == b'\'' {
-                    break;
+                if bytes[k] == b'\'' {
+                    return Some(k + 1);
                 }
+                k += 1;
             }
             return Some(k);
         }
-        if i + 2 < n && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
-            return Some(i + 3);
+        if let Ok(rest) = std::str::from_utf8(&bytes[i + 1..])
+            && let Some(ch) = rest.chars().next()
+            && ch != '\n'
+            && ch != '\r'
+        {
+            let close = i + 1 + ch.len_utf8();
+            if close < n && bytes[close] == b'\'' {
+                return Some(close + 1);
+            }
         }
     }
     None

@@ -142,12 +142,16 @@ function coldMcpToolsList(binPath) {
 }
 
 function runSessionStart(binPath, payloadObj) {
+  const env = withWindowsEnvOverrides(process.env, {
+    AGYRS_STABLE_PREFIX_ONLY: null,
+    AGY_SUBAGENT: null,
+  });
   const res = spawnSync(binPath, ["session-start"], {
     cwd: ROOT,
     input: JSON.stringify(payloadObj),
     encoding: "utf8",
     timeout: 15_000,
-    env: { ...process.env },
+    env,
   });
   if (res.error) {
     throw new Error(`session-start spawn failed: ${res.error.message}`);

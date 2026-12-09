@@ -1041,6 +1041,8 @@ async fn rust_has_tests_recognizes_whitespace_and_macro_attrs_without_false_posi
         "#[cfg(test)]\nmod tests {}\n",
         "#[ cfg ( all ( test , not ( miri ) ) ) ]\nmod tests {}\n",
         "#[allow(dead_code)] #[test]\nfn t() {}\n",
+        r#"pub fn quotes() -> [char; 3] { ['\'','中','"'] } #[test] fn after_quotes() {}"#,
+        r#"fn mac() { my_macro!('\''|'"'); } #[test] fn after_mac() {}"#,
     ] {
         assert!(
             rust_source_has_tests(positive),
@@ -1050,6 +1052,8 @@ async fn rust_has_tests_recognizes_whitespace_and_macro_attrs_without_false_posi
 
     for negative in [
         "pub fn plain() -> i32 { 1 }\n",
+        r#"pub fn adjacent_quotes() -> [char; 3] { ['\'','中','"'] }"#,
+        r##"pub const LIFETIME_CHAR: &str = r#"#[test]"#; pub fn life<'a>(x: &'a str) -> (char, &'a str) { ('\'', x) }"##,
         "// #[test]\npub fn commented() {}\n",
         "/// Example: #[tokio::test]\npub fn doc_commented() {}\n",
         "/* #[rstest] #[cfg(test)] */\npub fn block_commented() {}\n",

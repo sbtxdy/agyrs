@@ -153,6 +153,15 @@ pub async fn build_workspace_snapshot_with_options(
     build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options).await
 }
 
+fn compute_static_cap(header_len: usize, max_bytes: usize) -> usize {
+    let suffix_len = "... [snapshot capped]".len();
+    let min_structured_cap = header_len.saturating_add(suffix_len).saturating_add(64);
+    let git_reserve = ((max_bytes as u128 * 28 / 100).min(760)) as usize;
+    max_bytes
+        .saturating_sub(git_reserve)
+        .max(max_bytes.min(min_structured_cap))
+}
+
 fn build_static_snapshot_prefix(
     header: &str,
     rule_warning: Option<&str>,
@@ -313,13 +322,7 @@ async fn build_workspace_snapshot_inner(
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     // Size the static prefix strictly from `max_bytes` alone (never inspecting `git_summary`) so
     // `full.starts_with(&stable)` always holds for any budget ceiling.
-    let suffix = "... [snapshot capped]";
-    let static_cap = if max_bytes > header.len().saturating_add(suffix.len()).saturating_add(64) {
-        let git_reserve = ((max_bytes as u128 * 28 / 100).min(760)) as usize;
-        max_bytes.saturating_sub(git_reserve)
-    } else {
-        max_bytes
-    };
+    let static_cap = compute_static_cap(header.len(), max_bytes);
 
     let mut snapshot = build_static_snapshot_prefix(
         &header,
@@ -1050,6 +1053,24 @@ mod tests {
                 stable.len(),
                 full.len()
             );
+        }
+
+        // Verify compute_static_cap stays monotonic and never truncates large headers unnecessarily.
+        for header_len in [60usize, 200, 620, 2850] {
+            let mut prev = 0usize;
+            for mb in 0..=4000usize {
+                let cap = compute_static_cap(header_len, mb);
+                assert!(cap <= mb, "header={header_len}, mb={mb}: cap={cap} > mb");
+                assert!(
+                    cap >= prev,
+                    "header={header_len}, mb={mb}: non-monotonic cap {cap} < {prev}"
+                );
+                assert!(
+                    cap >= header_len.min(mb),
+                    "header={header_len}, mb={mb}: cap={cap} truncated header"
+                );
+                prev = cap;
+            }
         }
     }
 
