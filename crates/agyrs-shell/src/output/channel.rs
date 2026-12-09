@@ -129,6 +129,13 @@ struct ChannelShared {
     raw_tap: Option<RawByteTap>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InMemoryPush {
+    Finished,
+    Appended,
+    NeedsSpill,
+}
+
 /// Thread-safe, cheaply cloneable live output channel for stdout or stderr.
 #[derive(Debug, Clone)]
 pub struct OutputChannel {
@@ -187,6 +194,59 @@ impl OutputChannel {
         self.shared.spill.lock()
     }
 
+    fn record_chunk_arrival(&self, inner: &mut ChannelInner, chunk: &[u8]) {
+        inner.last_output_at = Some(Instant::now());
+        inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+        if inner.first_ansi_offset.is_none()
+            && has_ansi_start_bytes(chunk, self.shared.encoding, inner.total_bytes)
+        {
+            inner.first_ansi_offset = Some(inner.total_bytes.saturating_sub(1));
+        }
+    }
+
+    fn try_append_in_memory_only(&self, chunk: &[u8]) -> InMemoryPush {
+        let mut inner = self.lock();
+        if inner.finished {
+            return InMemoryPush::Finished;
+        }
+        if !inner.head_truncated
+            && inner.memory.len().saturating_add(chunk.len()) <= self.shared.memory_cap
+        {
+            self.record_chunk_arrival(&mut inner, chunk);
+            inner.memory.extend_from_slice(chunk);
+            inner.total_bytes = inner.total_bytes.saturating_add(chunk.len() as u64);
+            self.shared
+                .total_bytes
+                .store(inner.total_bytes, Ordering::Release);
+            drop(inner);
+            return InMemoryPush::Appended;
+        }
+        InMemoryPush::NeedsSpill
+    }
+
+    /// Attempt to append `chunk` strictly into the in-memory head without touching disk spill
+    /// or blocking on `spill` / `raw_tap` callbacks.
+    ///
+    /// Returns `true` if the chunk was accepted (or empty / already finished), or `false` when
+    /// caller must offload to `push()` on a blocking worker (spill transition, already spilled,
+    /// or `raw_tap` configured).
+    pub fn try_push_in_memory(&self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        if self.shared.raw_tap.is_some() {
+            return false;
+        }
+        match self.try_append_in_memory_only(chunk) {
+            InMemoryPush::Finished => true,
+            InMemoryPush::Appended => {
+                self.shared.notify.notify_waiters();
+                true
+            }
+            InMemoryPush::NeedsSpill => false,
+        }
+    }
+
     /// Push raw bytes from the child process pipe.
     /// Empty chunks do not advance `last_output_at` or the global arrival sequence.
     pub fn push(&self, chunk: &[u8]) {
@@ -194,33 +254,16 @@ impl OutputChannel {
             return;
         }
         // Fast in-memory path: stays entirely under `inner` without touching the disk spill mutex.
-        {
-            let mut inner = self.lock();
-            if inner.finished {
-                return;
-            }
-            if !inner.head_truncated
-                && inner.memory.len().saturating_add(chunk.len()) <= self.shared.memory_cap
-            {
-                inner.last_output_at = Some(Instant::now());
-                inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
-                if inner.first_ansi_offset.is_none()
-                    && has_ansi_start_bytes(chunk, self.shared.encoding, inner.total_bytes)
-                {
-                    inner.first_ansi_offset = Some(inner.total_bytes.saturating_sub(1));
-                }
-                inner.memory.extend_from_slice(chunk);
-                inner.total_bytes = inner.total_bytes.saturating_add(chunk.len() as u64);
-                self.shared
-                    .total_bytes
-                    .store(inner.total_bytes, Ordering::Release);
-                drop(inner);
+        match self.try_append_in_memory_only(chunk) {
+            InMemoryPush::Finished => return,
+            InMemoryPush::Appended => {
                 if let Some(ref tap) = self.shared.raw_tap {
                     tap.on_chunk(chunk);
                 }
                 self.shared.notify.notify_waiters();
                 return;
             }
+            InMemoryPush::NeedsSpill => {}
         }
 
         // Spill path: acquire `spill` before `inner` to serialize spill write order while keeping
@@ -232,13 +275,7 @@ impl OutputChannel {
                 if inner.finished {
                     return;
                 }
-                inner.last_output_at = Some(Instant::now());
-                inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
-                if inner.first_ansi_offset.is_none()
-                    && has_ansi_start_bytes(chunk, self.shared.encoding, inner.total_bytes)
-                {
-                    inner.first_ansi_offset = Some(inner.total_bytes.saturating_sub(1));
-                }
+                self.record_chunk_arrival(&mut inner, chunk);
                 let inner = &mut *inner;
                 let head_for_spill = if !inner.head_truncated {
                     inner.head_truncated = true;
@@ -671,5 +708,76 @@ mod tests {
 
         assert_eq!(ch.total_bytes(), 19);
         assert_eq!(*captured.lock(), b"0123456789abcdefXYZ");
+    }
+
+    #[test]
+    fn try_push_in_memory_accepts_within_cap_and_defers_spill_or_tap() {
+        let dir = std::env::temp_dir().join(format!("agyrs-ch-mem-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ch = OutputChannel::with_config(ChannelConfig {
+            encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            memory_cap: 16,
+            tail_capacity: 12,
+            spill_cap: 1024,
+            spill_dir: Some(dir.clone()),
+            raw_tap: None,
+        });
+
+        assert!(ch.try_push_in_memory(b""));
+        assert!(ch.last_output_at().is_none());
+        assert_eq!(ch.last_sequence(), 0);
+
+        assert!(ch.try_push_in_memory(b"01234567"));
+        assert!(ch.try_push_in_memory(b"89abcdef"));
+        assert_eq!(ch.total_bytes(), 16);
+        assert!(!ch.is_head_truncated());
+        assert!(ch.spill_path().is_none());
+        assert_eq!(ch.memory_head(), b"0123456789abcdef");
+
+        // Overflowing `memory_cap` must defer without touching disk spill.
+        assert!(!ch.try_push_in_memory(b"GHIJ"));
+        assert_eq!(ch.total_bytes(), 16);
+        assert!(!ch.is_head_truncated());
+        assert!(ch.spill_path().is_none());
+
+        // Worker-offloaded `push` performs the spill cleanly.
+        ch.push(b"GHIJ");
+        assert!(ch.is_head_truncated());
+        assert!(ch.spill_path().is_some());
+        assert_eq!(ch.total_bytes(), 20);
+
+        // Once spilled (`head_truncated`), even a 1-byte chunk defers to `push`.
+        assert!(!ch.try_push_in_memory(b"K"));
+        ch.push(b"K");
+        assert_eq!(ch.total_bytes(), 21);
+
+        ch.finish();
+        assert!(ch.try_push_in_memory(b"after-finish"));
+        assert_eq!(ch.total_bytes(), 21);
+
+        // Configured `raw_tap` must always defer off the IOCP reactor thread.
+        let tapped = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&tapped);
+        let ch_tap = OutputChannel::with_config(ChannelConfig {
+            encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            memory_cap: 64,
+            tail_capacity: 64,
+            spill_cap: 0,
+            spill_dir: None,
+            raw_tap: Some(RawByteTap::new(move |bytes| {
+                sink.lock().extend_from_slice(bytes);
+            })),
+        });
+        assert!(!ch_tap.try_push_in_memory(b"abc"));
+        assert_eq!(ch_tap.total_bytes(), 0);
+        assert!(tapped.lock().is_empty());
+        ch_tap.push(b"abc");
+        assert_eq!(ch_tap.total_bytes(), 3);
+        assert_eq!(*tapped.lock(), b"abc");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

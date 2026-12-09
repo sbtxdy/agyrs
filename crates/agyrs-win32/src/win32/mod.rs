@@ -12,6 +12,8 @@ mod console_break;
 mod file_locks;
 mod fs_native;
 mod handle;
+mod iocp_pipe;
+mod iocp_reactor;
 mod job;
 mod pipe_lock;
 mod proc_info;
@@ -28,6 +30,11 @@ pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FileLockOwner, FileLocksInfo, query_file_locks};
 pub use fs_native::{WinFileIdentity, file_identity_and_links, replace_file_posix};
 pub use handle::OwnedHandle;
+pub use iocp_pipe::OverlappedPipe;
+pub use iocp_reactor::{
+    IocpReactorStats, JobWatchRegistration, JobWatchSink, PipeEventSink, PipeRearmHandle,
+    PipeRegistration, iocp_reactor_stats, register_job_watch, register_overlapped_pipe,
+};
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
 pub use proc_info::{

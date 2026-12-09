@@ -113,6 +113,9 @@ fn make_drain_test_handle_with(
         started_at: Utc::now(),
         started_instant: Instant::now(),
         job,
+        pipe_guards: Mutex::new(Vec::new()),
+        job_watch: Mutex::new(None),
+        job_active_zero: AtomicBool::new(false),
         temp_script: Mutex::new(None),
         state: Mutex::new(HandleState {
             lifecycle: LifecycleState::Draining,
@@ -275,4 +278,158 @@ async fn wait_for_streams_drain_captures_delayed_reader_when_job_tree_empty_or_r
     let captured_unstarted =
         String::from_utf8_lossy(&h_unstarted.stdout().memory_head()).into_owned();
     assert_eq!(captured_unstarted, "DELAYED_READER_START\n");
+}
+
+#[tokio::test]
+async fn handle_captures_raw_tap_and_releases_iocp_registrations() {
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+    let tapped = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let tap_sink = Arc::clone(&tapped);
+    let spec = SpawnSpec {
+        executable: cmd_exe,
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "echo tap-one& echo tap-two".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: true,
+    };
+    let spawned = spawn_process(&spec).unwrap();
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: true,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: Some(RawByteTap::new(move |chunk| {
+            tap_sink.lock().extend_from_slice(chunk);
+        })),
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+    })
+    .unwrap();
+
+    let snap = handle.wait_settled().await;
+    assert_eq!(snap.exit_code, 0);
+    assert!(handle.pipe_guards.lock().is_empty());
+    assert!(handle.job_watch.lock().is_none());
+
+    let tap_text = String::from_utf8_lossy(&tapped.lock()).into_owned();
+    assert!(tap_text.contains("tap-one"), "tap_text={tap_text:?}");
+    assert!(tap_text.contains("tap-two"), "tap_text={tap_text:?}");
+    let head_text = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
+    assert_eq!(head_text, tap_text);
+}
+
+#[tokio::test]
+async fn handle_falls_back_to_wait_thread_when_job_is_disabled() {
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+    let spec = SpawnSpec {
+        executable: cmd_exe,
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "echo no-job-ok& exit 3".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: false,
+    };
+    let spawned = spawn_process(&spec).unwrap();
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: true,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+    })
+    .unwrap();
+
+    let snap = handle.wait_settled().await;
+    assert_eq!(snap.exit_code, 3);
+    assert!(handle.pipe_guards.lock().is_empty());
+    let out = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
+    assert!(out.contains("no-job-ok"), "stdout={out:?}");
+}
+
+#[tokio::test]
+async fn handle_streams_over_memory_cap_into_spill_via_iocp_backpressure() {
+    let dir = std::env::temp_dir().join(format!("agyrs-ph-spill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let payload_path = dir.join("payload.txt");
+    let line = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\r\n";
+    let expected: Vec<u8> = line
+        .iter()
+        .copied()
+        .cycle()
+        .take(line.len() * 10_000)
+        .collect();
+    assert!(expected.len() > crate::shared::limits::CHANNEL_MEMORY_CAP_BYTES);
+    std::fs::write(&payload_path, &expected).unwrap();
+
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+    let spec = SpawnSpec {
+        executable: cmd_exe,
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "type".to_string(),
+            payload_path.display().to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: true,
+    };
+    let spawned = spawn_process(&spec).unwrap();
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: true,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: Some(dir.clone()),
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+    })
+    .unwrap();
+
+    let snap = handle.wait_settled().await;
+    assert_eq!(snap.exit_code, 0);
+    assert!(handle.stdout().is_head_truncated());
+    assert!(handle.stdout().spill_path().is_some());
+    assert_eq!(handle.stdout().total_bytes(), expected.len() as u64);
+
+    let mut reader = crate::output::RawReader::new(handle.stdout());
+    assert!(reader.has_spill());
+    let mut actual = Vec::new();
+    reader.read_into(0, expected.len(), &mut actual);
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual, expected);
+    drop(reader);
+
+    handle.stdout().remove_spill_file();
+    let _ = std::fs::remove_dir_all(&dir);
 }

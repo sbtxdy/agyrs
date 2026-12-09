@@ -38,12 +38,10 @@ use super::handle::{
     OwnedHandle, ensure_no_interior_nul, ensure_os_str_no_interior_nul, last_os_error,
     os_str_to_wide_null, to_wide_null,
 };
+use super::iocp_pipe::{OverlappedPipe, PIPE_BUFFER_BYTES, create_overlapped_pipe_pair};
 use super::job::CommandJob;
 
 const SW_HIDE: u16 = 0;
-
-/// 64 KiB kernel pipe buffer (matches `OutputChannel` spill buffer and cuts bulk-I/O pipe stalls 16x).
-const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 
 /// Tiny exact-match cache of pre-sorted UTF-16LE environment blocks to skip repeated sorting & encoding.
 const ENV_BLOCK_CACHE_SLOTS: usize = 8;
@@ -81,8 +79,8 @@ pub struct SpawnedProcess {
     pub pid: u32,
     pub job: Option<CommandJob>,
     pub stdin: Option<File>,
-    pub stdout: File,
-    pub stderr: Option<File>,
+    pub stdout: OverlappedPipe,
+    pub stderr: Option<OverlappedPipe>,
 }
 
 /// Resolves working directories >= 248 UTF-16 code units via `\\?\` extended prefix and `GetShortPathNameW`
@@ -438,11 +436,11 @@ fn spawn_process_inner(
     } else {
         (None, None)
     };
-    let (parent_stdout, child_stdout) = create_pipe_pair()?;
+    let (parent_stdout, child_stdout) = create_overlapped_pipe_pair()?;
     let (parent_stderr, mut child_stderr_pipe) = if spec.merge_stderr {
         (None, None)
     } else {
-        let (read_end, write_end) = create_pipe_pair()?;
+        let (read_end, write_end) = create_overlapped_pipe_pair()?;
         (Some(read_end), Some(write_end))
     };
 
@@ -626,8 +624,8 @@ fn spawn_process_inner(
         pid,
         job,
         stdin: parent_stdin.map(OwnedHandle::into_file),
-        stdout: parent_stdout.into_file(),
-        stderr: parent_stderr.map(OwnedHandle::into_file),
+        stdout: parent_stdout,
+        stderr: parent_stderr,
     })
 }
 

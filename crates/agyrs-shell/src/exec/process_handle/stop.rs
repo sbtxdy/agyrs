@@ -33,13 +33,16 @@ impl ProcessHandle {
         false
     }
 
-    /// Returns `true` while pipe drain must not give up on `idle_budget` (either a pipe reader
-    /// thread has not started yet, or the Windows Job Object confirms zero live processes remain
+    /// Returns `true` while pipe drain must not give up on `idle_budget` (either an IOCP pipe reader
+    /// has not armed yet, or the Windows Job Object confirms zero live processes remain
     /// so the kernel has already closed the pipe write ends and EOF is guaranteed).
     pub(super) fn should_keep_draining(&self) -> bool {
         self.readers_pending
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
+            || self
+                .job_active_zero
+                .load(std::sync::atomic::Ordering::Acquire)
             || self
                 .job
                 .as_ref()

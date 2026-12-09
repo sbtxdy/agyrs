@@ -1,25 +1,28 @@
 //! Live process handle owning pipe readers, stdin delivery, bounded exit drain,
 //! timeout timers, Job Object tree stopping, and temp-script cleanup.
 
+mod iocp;
 mod stop;
 
 use crate::exec::runtimes::Runtime;
 use crate::output::{ChannelConfig, OutputChannel, RawByteTap, StreamEncoding};
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS};
-use crate::win32::{CommandJob, SpawnedProcess, terminate_process_handle, wait_process_handle};
+use crate::win32::{
+    CommandJob, JobWatchRegistration, PipeRegistration, SpawnedProcess, terminate_process_handle,
+};
 use chrono::{DateTime, Utc};
+use iocp::{register_pipe_watch, watch_process_exit};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, watch};
 
-const PIPE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const STDIN_WRITE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Cause of an explicit or automatic process-tree termination.
@@ -140,6 +143,9 @@ pub struct ProcessHandle {
     started_at: DateTime<Utc>,
     started_instant: Instant,
     job: Option<CommandJob>,
+    pipe_guards: Mutex<Vec<PipeRegistration>>,
+    job_watch: Mutex<Option<JobWatchRegistration>>,
+    job_active_zero: AtomicBool,
     temp_script: Mutex<Option<PathBuf>>,
     state: Mutex<HandleState>,
     timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -173,6 +179,7 @@ impl Drop for ProcessHandle {
         if let Some(handle) = task {
             handle.abort();
         }
+        self.release_iocp_registrations();
         self.cleanup_temp_script();
     }
 }
@@ -209,14 +216,14 @@ impl ProcessHandle {
             ..ChannelConfig::default()
         });
 
-        let stderr_file = if merge_stderr {
+        let stderr_pipe = if merge_stderr {
             stderr.finish();
             None
         } else {
             spawned.stderr.take()
         };
-        let initial_streams = if stderr_file.is_some() { 2 } else { 1 };
-        if !merge_stderr && stderr_file.is_none() {
+        let initial_streams = if stderr_pipe.is_some() { 2 } else { 1 };
+        if !merge_stderr && stderr_pipe.is_none() {
             stderr.finish();
         }
 
@@ -234,6 +241,9 @@ impl ProcessHandle {
             started_at: Utc::now(),
             started_instant: Instant::now(),
             job: spawned.job.take(),
+            pipe_guards: Mutex::new(Vec::with_capacity(initial_streams)),
+            job_watch: Mutex::new(None),
+            job_active_zero: AtomicBool::new(false),
             temp_script: Mutex::new(temp_script),
             state: Mutex::new(HandleState {
                 lifecycle: LifecycleState::Running,
@@ -265,6 +275,7 @@ impl ProcessHandle {
 
         let proc_handle = Arc::new(spawned.process_handle);
         let abort_child = |err: std::io::Error| -> std::io::Error {
+            handle.release_iocp_registrations();
             if let Some(ref job) = handle.job {
                 let _ = job.terminate(1);
             } else {
@@ -273,6 +284,8 @@ impl ProcessHandle {
             handle.cleanup_temp_script();
             err
         };
+
+        let rt = tokio::runtime::Handle::try_current().ok();
 
         // 1. Async stdin delivery thread (always closes pipe after writing; swallows BrokenPipe).
         if let Some(stdin_file) = spawned.stdin.take() {
@@ -283,45 +296,47 @@ impl ProcessHandle {
                 .map_err(&abort_child)?;
         }
 
-        // 2. Stdout reader thread.
-        let stdout_handle = Arc::clone(&handle);
-        let stdout_file = spawned.stdout;
-        std::thread::Builder::new()
-            .name(format!("agyrs-out-{}", handle.pid))
-            .spawn(move || pump_pipe_to_channel(stdout_file, &stdout_handle.stdout, &stdout_handle))
-            .map_err(&abort_child)?;
+        // 2. Register stdout (and separate stderr) overlapped pipes on the shared IOCP reactor.
+        let stdout_guard = register_pipe_watch(
+            spawned.stdout,
+            handle.stdout.clone(),
+            Arc::downgrade(&handle),
+            rt.clone(),
+        )
+        .map_err(&abort_child)?;
+        handle.pipe_guards.lock().push(stdout_guard);
 
-        // 3. Stderr reader thread (when separate).
-        if let Some(err_file) = stderr_file {
-            let stderr_handle = Arc::clone(&handle);
-            std::thread::Builder::new()
-                .name(format!("agyrs-err-{}", handle.pid))
-                .spawn(move || {
-                    pump_pipe_to_channel(err_file, &stderr_handle.stderr, &stderr_handle)
-                })
-                .map_err(&abort_child)?;
+        if let Some(err_pipe) = stderr_pipe {
+            let stderr_guard = register_pipe_watch(
+                err_pipe,
+                handle.stderr.clone(),
+                Arc::downgrade(&handle),
+                rt.clone(),
+            )
+            .map_err(&abort_child)?;
+            handle.pipe_guards.lock().push(stderr_guard);
         }
 
-        // 4. Process wait thread -> async drain & settlement task.
-        let (exit_tx, exit_rx) = oneshot::channel::<i32>();
-        let wait_proc = Arc::clone(&proc_handle);
-        let wait_pid = handle.pid;
-        std::thread::Builder::new()
-            .name(format!("agyrs-wait-{wait_pid}"))
-            .spawn(move || {
-                let code = match wait_process_handle(&wait_proc) {
-                    Ok(raw) => raw as i32,
-                    Err(_) => -1,
-                };
-                let _ = exit_tx.send(code);
-            })
-            .map_err(&abort_child)?;
+        // 3. Register Job Object exit/active-zero watch (or fallback wait thread) -> async drain & settlement.
+        let (job_guard, exit_rx) = watch_process_exit(
+            handle.job.as_ref(),
+            handle.pid,
+            Arc::clone(&proc_handle),
+            Arc::downgrade(&handle),
+        )
+        .map_err(&abort_child)?;
+        *handle.job_watch.lock() = job_guard;
 
         let settle_handle = Arc::clone(&handle);
-        tokio::spawn(async move {
+        let settle_fut = async move {
             let code = exit_rx.await.unwrap_or(-1);
             settle_handle.on_direct_process_exit(code).await;
-        });
+        };
+        if let Some(rt) = rt {
+            rt.spawn(settle_fut);
+        } else {
+            tokio::spawn(settle_fut);
+        }
 
         Ok(handle)
     }
@@ -511,6 +526,21 @@ impl ProcessHandle {
         }
     }
 
+    pub(super) fn note_job_active_zero(&self) {
+        self.job_active_zero.store(true, Ordering::Release);
+    }
+
+    fn release_iocp_registrations(&self) {
+        let guards: Vec<PipeRegistration> = self.pipe_guards.lock().drain(..).collect();
+        let job_watch = self.job_watch.lock().take();
+        for guard in guards {
+            guard.cancel();
+        }
+        if let Some(watch) = job_watch {
+            watch.unregister();
+        }
+    }
+
     async fn wait_for_streams_drain(&self, idle_budget: Duration, hard_cap: Duration) {
         let streams_done = || self.streams_remaining.load(Ordering::Acquire) == 0;
         if streams_done() {
@@ -573,7 +603,9 @@ impl ProcessHandle {
     }
 
     fn finalize_settlement(&self, observed_code: Option<i32>) {
-        // Flush and seal output channels before publishing the terminal snapshot.
+        // Detach IOCP pipe/job watches without terminating `CommandJob` or background grandchildren,
+        // then flush and seal output channels before publishing the terminal snapshot.
+        self.release_iocp_registrations();
         self.stdout.flush_spill();
         self.stderr.flush_spill();
         self.stdout.finish();
@@ -627,21 +659,6 @@ fn write_stdin_and_close(mut file: File, bytes: Vec<u8>) {
     }
     let _ = file.flush();
     drop(file);
-}
-
-fn pump_pipe_to_channel(mut file: File, channel: &OutputChannel, handle: &ProcessHandle) {
-    handle.note_reader_started();
-    let mut buf = vec![0u8; PIPE_READ_CHUNK_BYTES];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => channel.push(&buf[..n]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    channel.finish();
-    handle.note_stream_eof();
 }
 
 #[cfg(test)]
