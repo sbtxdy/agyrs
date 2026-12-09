@@ -706,7 +706,7 @@ async fn run_transaction(
         .saturating_mul(1_000);
         let deadline = call_started
             + std::time::Duration::from_millis(batch.verify_timeout_ms.min(safe_budget_cap_ms));
-        let verify_outcome = run_inline_verify(InlineVerifyContext {
+        return run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             norm_base: &batch.norm_base,
             writable_roots: (!allow_outside_cwd).then_some(batch.writable_roots.as_slice()),
@@ -730,15 +730,10 @@ async fn run_transaction(
             sig_deltas: &sig_deltas,
             conflicts,
             max_bytes,
+            workspace_engine,
+            mutated_paths,
         })
         .await;
-        if verify_outcome.rolled_back
-            && let Some(engine) = workspace_engine
-            && !mutated_paths.is_empty()
-        {
-            engine.notify_paths_mutated(&mutated_paths);
-        }
-        return verify_outcome.output;
     }
 
     let cleanup_warnings: &[String] = commit_receipt
