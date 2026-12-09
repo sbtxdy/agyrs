@@ -307,7 +307,6 @@ pub(super) struct BashProbeRunRequest<'a> {
     pub(super) cwd_path: &'a Path,
     pub(super) cwd_display: &'a str,
     pub(super) which: Option<&'a str>,
-    pub(super) one_shot: bool,
     pub(super) env_vars: Vec<(String, String)>,
 }
 
@@ -502,7 +501,7 @@ pub(super) async fn run_bash_probe(
             stdin: None,
             login: false,
             options: ExecOptions::default(),
-            reachable_exits: ReachableExits::from_one_shot(req.one_shot),
+            reachable_exits: ReachableExits::cli_only(),
             session_id: None,
             session_close: Some(cancel.clone()),
             spill_dir: None,

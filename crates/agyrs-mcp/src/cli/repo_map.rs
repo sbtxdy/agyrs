@@ -66,7 +66,7 @@ async fn prepare_repo_map_cli(
             "--focus" => focus.push(take_value(args, &mut i, inline_val, flag)?),
             "--diff" => diff = Some(parse_inline_bool_flag(flag, inline_val)?),
             "--base" => base = Some(take_value(args, &mut i, inline_val, flag)?),
-            "--staged" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
+            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
             "-m" | "--mode" => {
                 let raw = take_value(args, &mut i, inline_val, flag)?;
                 mode = Some(parse_repo_map_mode(&raw).map_err(CliOutcome::usage_err)?);
@@ -273,6 +273,26 @@ mod tests {
         };
         assert!(!json_override.request.exported_only);
         assert_eq!(json_override.request.mode, RepoMapMode::Signatures);
+
+        let PrepareRepoMapOutcome::Ready(cached_rmap) =
+            prepare_repo_map_cli(&vec_s(&["--cwd", &cwd, "--cached"]), None)
+                .await
+                .expect("parse repo-map --cached")
+        else {
+            panic!("expected Ready");
+        };
+        assert!(cached_rmap.request.staged);
+        assert!(cached_rmap.request.diff);
+
+        let PrepareRepoMapOutcome::Ready(cached_override) = prepare_repo_map_cli(
+            &vec_s(&["--cwd", &cwd, "--cached=false", "--json-stdin"]),
+            Some(r#"{"staged":true}"#),
+        )
+        .await
+        .expect("override staged with --cached=false") else {
+            panic!("expected Ready");
+        };
+        assert!(!cached_override.request.staged);
 
         let diff_conflict = prepare_repo_map_cli(
             &vec_s(&["--cwd", &cwd, "--diff=false", "--base", "HEAD"]),

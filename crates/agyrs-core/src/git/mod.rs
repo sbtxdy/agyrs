@@ -4,9 +4,8 @@ mod config_guard;
 
 pub use crate::process::{ExecOutput, exec_binary_async, find_windows_git_bash};
 pub use config_guard::{
-    HARDENED_GIT_BASE_ARGS, HARDENED_GIT_CONFIG_ENTRIES, NON_INTERACTIVE_GIT_ENV, ResolvedGitDirs,
-    collect_dangerous_repo_git_config_keys, exec_hardened_git_async, hardened_git_env_for_dir,
-    read_bounded_utf8_file, resolve_git_dirs_from_entry,
+    HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV, ResolvedGitDirs, exec_hardened_git_async,
+    hardened_git_env_for_dir, read_bounded_utf8_file, resolve_git_dirs_from_entry,
 };
 
 const READONLY_GIT_SUBCOMMANDS: &[&str] = &[

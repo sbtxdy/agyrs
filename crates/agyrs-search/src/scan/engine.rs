@@ -645,6 +645,7 @@ pub fn run_text_or_regex_search(
         discovery.budget_exceeded,
         discovery.external_base,
         discovery.empty_hint,
+        discovery.skipped_default_noise,
     ))
 }
 
@@ -871,6 +872,7 @@ impl<'a> QueryAccumulator<'a> {
         discovery_budget_exceeded: bool,
         external_base: Option<String>,
         empty_hint: Option<String>,
+        skipped_default_noise: usize,
     ) -> (TextSearchResult, AstPostprocessStats) {
         if self.summary_like {
             if self.has_ast_filters && self.run_enclosing && self.saw_raw_match {
@@ -919,6 +921,7 @@ impl<'a> QueryAccumulator<'a> {
                     external_base,
                     empty_hint,
                     skip_notes: self.skips.to_info(),
+                    skipped_default_noise,
                 },
                 if self.has_ast_filters {
                     self.ast_stats
@@ -956,6 +959,7 @@ impl<'a> QueryAccumulator<'a> {
                 external_base,
                 empty_hint,
                 skip_notes: self.skips.to_info(),
+                skipped_default_noise,
             },
             self.ast_stats,
         )

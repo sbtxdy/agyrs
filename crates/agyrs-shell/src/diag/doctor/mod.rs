@@ -84,7 +84,6 @@ pub struct DoctorQuery {
     pub cwd: Option<String>,
     pub which: Option<String>,
     pub which_shell: Option<WhichShell>,
-    pub one_shot: bool,
 }
 
 /// Result of resolving a single program via `doctor.which`.
@@ -453,9 +452,7 @@ async fn diagnose_host_pipeline(
 
     if query.which_shell == Some(WhichShell::Pwsh) {
         let which_name = query.which.as_deref().unwrap_or("");
-        return Ok(
-            diagnose_pwsh_command(which_name, &cwd_path, query.one_shot, warnings, &cancel).await,
-        );
+        return Ok(diagnose_pwsh_command(which_name, &cwd_path, warnings, &cancel).await);
     }
 
     let detect = detect_bash_outcome(&cwd_display, &cancel).await?;
@@ -470,7 +467,6 @@ async fn diagnose_host_pipeline(
                 cwd_path: &cwd_path,
                 cwd_display: &cwd_display,
                 which: query.which.as_deref(),
-                one_shot: query.one_shot,
                 env_vars: child_env.vars,
             },
             &mut warnings,

@@ -926,3 +926,376 @@ async fn dropped_inline_verify_rollback_still_notifies_workspace_engine_cache() 
         assert_eq!(st.files[idx].text.as_deref(), Some(orig_src));
     }
 }
+
+#[tokio::test]
+async fn inline_verify_job_handoff_preserves_warnings_sig_impact_and_diff() {
+    use crate::{
+        EditServices, VerifyRequest, VerifyResult, VerifyRunner, run_apply_edits_with_services,
+    };
+    use agyrs_core::process::ExecOutput;
+    use agyrs_verify::prepare_executed_verify;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct JobHandoffRunner {
+        job_id: &'static str,
+        expected_fg_wait_ms: u64,
+    }
+
+    impl VerifyRunner for JobHandoffRunner {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            assert_eq!(request.foreground_wait_ms, Some(self.expected_fg_wait_ms));
+            let job_id = self.job_id.to_string();
+            Box::pin(async move {
+                VerifyResult {
+                    executed: prepare_executed_verify(
+                        request.command,
+                        ExecOutput {
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            timed_out: false,
+                            error: None,
+                        },
+                        0,
+                        request.max_bytes,
+                    ),
+                    job_id: Some(job_id),
+                    log_id: None,
+                    pending_log: None,
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    let dir = TestDir::new("inline-verify-job-handoff");
+    let api_path = dir.path().join("api.rs");
+    let broken_path = dir.path().join("broken.rs");
+    let api_orig = "pub fn compute(val: i32) -> i32 {\n    val\n}\n";
+    let broken_orig = "fn helper() {\n    let ok = 1;\n}\n";
+    fs::write(&api_path, api_orig).expect("seed api.rs");
+    fs::write(&broken_path, broken_orig).expect("seed broken.rs");
+
+    let runner = JobHandoffRunner {
+        job_id: "job-handoff-1",
+        expected_fg_wait_ms: 5,
+    };
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. Standard handoff preserves top notice, applied summary, Diff, Syntax warnings, and [api-impact:].
+    let out = run_apply_edits_with_services(
+        json!({
+            "show_diff": true,
+            "syntax_check": "warn",
+            "verify": "sleep 1",
+            "verify_foreground_wait_ms": 5,
+            "edits": [
+                {
+                    "path": "api.rs",
+                    "hunks": [{ "target": "val: i32", "replacement": "val: i64" }]
+                },
+                {
+                    "path": "broken.rs",
+                    "hunks": [{ "target": "    let ok = 1;", "replacement": "    let v = ;" }]
+                }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+        EditServices {
+            verify_runner: Some(&runner),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!out.is_error, "handoff failed: {}", out.text);
+    assert!(out.text.len() <= default_cfg().inline_max_bytes);
+    assert_eq!(
+        out.text.lines().next(),
+        Some("Verify running; job_id job-handoff-1; use job_wait [effects: applied]."),
+        "unexpected top notice: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Applied edits to 2 file(s):"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Diff:") && out.text.contains("-pub fn compute(val: i32)"),
+        "expected diff in job handoff: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Syntax warnings (1 issue(s)):"),
+        "expected syntax warnings in job handoff: {}",
+        out.text
+    );
+    assert!(
+        out.text.contains("[api-impact:") && out.text.contains("api.rs:compute [sig changed]"),
+        "expected api-impact hint in job handoff: {}",
+        out.text
+    );
+    let state = out.structured_content.as_ref().expect("structured state");
+    assert_eq!(state["effects"], "applied");
+    assert_eq!(state["verify_status"], "running");
+    assert_eq!(state["job_id"], "job-handoff-1");
+
+    // 2. Clipped multi-file handoff under tight byte budget still keeps notice, Diff, warnings, and api-impact.
+    fs::write(&api_path, api_orig).expect("reset api.rs");
+    fs::write(&broken_path, broken_orig).expect("reset broken.rs");
+    let mut many_edits = vec![
+        json!({
+            "path": "api.rs",
+            "hunks": [{ "target": "val: i32", "replacement": "val: u64" }]
+        }),
+        json!({
+            "path": "broken.rs",
+            "hunks": [{ "target": "    let ok = 1;", "replacement": "    let v = ;" }]
+        }),
+    ];
+    for i in 0..25 {
+        many_edits.push(json!({
+            "path": format!("extra_{i:02}_padding_filename_for_clipping_budget_check.txt"),
+            "create": format!("item {i}\n")
+        }));
+    }
+    let tight_cfg = ToolRuntimeConfig {
+        inline_max_bytes: 2_000,
+        call_timeout_secs: 30,
+        workspace_engine: None,
+    };
+    let clipped = run_apply_edits_with_services(
+        json!({
+            "show_diff": true,
+            "syntax_check": "warn",
+            "verify": "sleep 1",
+            "verify_foreground_wait_ms": 5,
+            "edits": many_edits
+        }),
+        dir.path(),
+        tight_cfg,
+        Some(Arc::clone(&analyzer)),
+        EditServices {
+            verify_runner: Some(&runner),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        !clipped.is_error,
+        "clipped handoff failed: {}",
+        clipped.text
+    );
+    assert!(
+        clipped.text.len() <= tight_cfg.inline_max_bytes,
+        "exceeded max_bytes: {}",
+        clipped.text.len()
+    );
+    assert_eq!(
+        clipped.text.lines().next(),
+        Some("Verify running; job_id job-handoff-1; use job_wait [effects: applied]."),
+        "unexpected clipped top notice: {}",
+        clipped.text
+    );
+    assert!(
+        clipped.text.contains("omitted"),
+        "expected compacted summary omission notice under tight budget: {}",
+        clipped.text
+    );
+    assert!(
+        clipped.text.contains("Diff:"),
+        "expected Diff in clipped job handoff: {}",
+        clipped.text
+    );
+    assert!(
+        clipped.text.contains("Syntax warnings"),
+        "expected Syntax warnings in clipped job handoff: {}",
+        clipped.text
+    );
+    assert!(
+        clipped.text.contains("[api-impact:"),
+        "expected [api-impact: in clipped job handoff: {}",
+        clipped.text
+    );
+    let clipped_state = clipped.structured_content.as_ref().expect("clipped state");
+    assert_eq!(clipped_state["effects"], "applied");
+    assert_eq!(clipped_state["verify_status"], "running");
+    assert_eq!(clipped_state["job_id"], "job-handoff-1");
+
+    // 3. No-op handoff reports effects="none" in both text notice and structured_content.
+    let noop = run_apply_edits_with_services(
+        json!({
+            "verify": "sleep 1",
+            "verify_foreground_wait_ms": 5,
+            "edits": [{
+                "path": "api.rs",
+                "hunks": [{ "target": "pub fn compute", "replacement": "pub fn compute" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer),
+        EditServices {
+            verify_runner: Some(&runner),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!noop.is_error, "noop handoff failed: {}", noop.text);
+    assert_eq!(
+        noop.text.lines().next(),
+        Some("Verify running; job_id job-handoff-1; use job_wait [effects: none].")
+    );
+    let noop_state = noop.structured_content.as_ref().expect("noop state");
+    assert_eq!(noop_state["effects"], "none");
+    assert_eq!(noop_state["verify_status"], "running");
+    assert_eq!(noop_state["job_id"], "job-handoff-1");
+}
+
+#[tokio::test]
+async fn verify_foreground_wait_ms_requires_host_runner_and_call_timeout_zero_uses_mcp_budget() {
+    use crate::parse::validation::prepare_batch_entries;
+    use crate::{
+        EditServices, VerifyRequest, VerifyResult, VerifyRunner, run_apply_edits_with_services,
+    };
+    use agyrs_core::limits::{DEFAULT_VERIFY_TIMEOUT_MS, MCP_CALL_BUDGET_SEC};
+    use agyrs_core::process::ExecOutput;
+    use agyrs_verify::prepare_executed_verify;
+    use parking_lot::Mutex;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::{Duration, Instant};
+
+    let dir = TestDir::new("fg-wait-and-zero-budget");
+    let file = dir.path().join("app.txt");
+    fs::write(&file, "v = 1\n").expect("seed app.txt");
+
+    // 1. Live edit with verify_foreground_wait_ms and verify_runner = None must fail closed with [effects: none].
+    let missing_service = run_apply_edits(
+        json!({
+            "verify": "echo ok",
+            "verify_foreground_wait_ms": 50,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(missing_service.is_error);
+    assert_eq!(
+        missing_service.text,
+        "verify_foreground_wait_ms requires a host background job service [effects: none]"
+    );
+    let state = missing_service
+        .structured_content
+        .as_ref()
+        .expect("structured state");
+    assert_eq!(state["effects"], "none");
+    assert_eq!(state["verify_status"], "skipped");
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 1\n");
+
+    // dry_run with verify_foreground_wait_ms does not require a host background job service.
+    let dry_ok = run_apply_edits(
+        json!({
+            "dry_run": true,
+            "verify": "echo ok",
+            "verify_foreground_wait_ms": 50,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!dry_ok.is_error, "dry_run must succeed: {}", dry_ok.text);
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), "v = 1\n");
+
+    // 2. call_timeout_secs == 0 falls back to MCP_CALL_BUDGET_SEC in prepare_request_batch and runtime deadline.
+    let zero_cfg = ToolRuntimeConfig {
+        call_timeout_secs: 0,
+        ..default_cfg()
+    };
+    let default_batch = prepare_batch_entries(
+        &json!({
+            "verify": "echo ok",
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }]
+        }),
+        dir.path(),
+        zero_cfg,
+    )
+    .expect("prepare default verify timeout");
+    assert_eq!(default_batch.verify_timeout_ms, DEFAULT_VERIFY_TIMEOUT_MS);
+
+    let explicit_batch = prepare_batch_entries(
+        &json!({
+            "verify": "echo ok",
+            "verify_timeout_ms": 90_000,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }]
+        }),
+        dir.path(),
+        zero_cfg,
+    )
+    .expect("prepare explicit verify timeout");
+    assert_eq!(explicit_batch.verify_timeout_ms, 90_000);
+    assert!(explicit_batch.verify_timeout_ms <= MCP_CALL_BUDGET_SEC * 1_000);
+
+    struct DeadlineRecorder(Mutex<Option<Instant>>);
+    impl VerifyRunner for DeadlineRecorder {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            *self.0.lock() = Some(request.deadline);
+            Box::pin(async move {
+                VerifyResult {
+                    executed: prepare_executed_verify(
+                        request.command,
+                        ExecOutput {
+                            exit_code: Some(0),
+                            stdout: "ok".into(),
+                            stderr: String::new(),
+                            timed_out: false,
+                            error: None,
+                        },
+                        1,
+                        request.max_bytes,
+                    ),
+                    job_id: None,
+                    log_id: None,
+                    pending_log: None,
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    let entered = Instant::now();
+    let recorder = DeadlineRecorder(Mutex::new(None));
+    let out = run_apply_edits_with_services(
+        json!({
+            "verify": "dummy",
+            "verify_timeout_ms": 30_000,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "v = 1", "replacement": "v = 2" }] }]
+        }),
+        dir.path(),
+        zero_cfg,
+        None,
+        EditServices {
+            verify_runner: Some(&recorder),
+            entered_at: Some(entered),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let seen = recorder.0.lock().expect("recorded deadline");
+    assert_eq!(
+        seen.saturating_duration_since(entered),
+        Duration::from_secs(30)
+    );
+}

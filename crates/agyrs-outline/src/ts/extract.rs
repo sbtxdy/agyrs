@@ -288,7 +288,7 @@ pub(crate) fn extract_ts_js_from_str(
 
 fn extract_rust_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
     let mut out = Vec::new();
-    collect_rust_items(root, ctx, 0, None, None, false, &mut out);
+    collect_rust_items(root, ctx, 0, RustItemWalk::default(), &mut out);
     out
 }
 
@@ -332,9 +332,10 @@ pub(crate) fn rust_symbols_with_conditions(source: &str) -> Vec<OutlineSymbol> {
             tree.root_node(),
             &ctx,
             0,
-            None,
-            Some(""),
-            false,
+            RustItemWalk {
+                inherited_conditions: Some(""),
+                ..RustItemWalk::default()
+            },
             &mut symbols,
         );
     }
@@ -464,15 +465,27 @@ fn format_rust_use_argument(raw: &str, max_chars: usize) -> String {
     format!("{cut}{suffix}")
 }
 
+#[derive(Clone, Copy, Default)]
+struct RustItemWalk<'a> {
+    inherit_exported: Option<bool>,
+    inherited_conditions: Option<&'a str>,
+    in_cfg_test: bool,
+    in_private_mod: bool,
+}
+
 fn collect_rust_items(
     container: Node<'_>,
     ctx: &TsCtx<'_>,
     depth: usize,
-    inherit_exported: Option<bool>,
-    inherited_conditions: Option<&str>,
-    in_cfg_test: bool,
+    walk: RustItemWalk<'_>,
     out: &mut Vec<OutlineSymbol>,
 ) {
+    let RustItemWalk {
+        inherit_exported,
+        inherited_conditions,
+        in_cfg_test,
+        in_private_mod,
+    } = walk;
     let mut cursor = container.walk();
     for node in container.named_children(&mut cursor) {
         let kind_str = match node.kind() {
@@ -504,7 +517,14 @@ fn collect_rust_items(
                 if name.is_empty() {
                     continue;
                 }
-                make_symbol("reexport", name, span, !eff_cfg_test, detail, Vec::new())
+                make_symbol(
+                    "reexport",
+                    name,
+                    span,
+                    !eff_cfg_test && !in_private_mod,
+                    detail,
+                    Vec::new(),
+                )
             }
             "impl_item" => {
                 let ty = ctx.field_text(node, "type").unwrap_or_default();
@@ -526,9 +546,13 @@ fn collect_rust_items(
                         body,
                         ctx,
                         depth + 1,
-                        is_trait_impl.then_some(!eff_cfg_test),
-                        child_conditions,
-                        eff_cfg_test,
+                        RustItemWalk {
+                            inherit_exported: is_trait_impl
+                                .then_some(!eff_cfg_test && !in_private_mod),
+                            inherited_conditions: child_conditions,
+                            in_cfg_test: eff_cfg_test,
+                            in_private_mod,
+                        },
                         &mut children,
                     );
                 }
@@ -536,7 +560,7 @@ fn collect_rust_items(
                     "impl",
                     name,
                     span,
-                    !eff_cfg_test && is_trait_impl,
+                    !eff_cfg_test && !in_private_mod && is_trait_impl,
                     detail,
                     children,
                 )
@@ -545,19 +569,25 @@ fn collect_rust_items(
                 let Some(name) = ctx.field_text(node, "name") else {
                     continue;
                 };
-                let is_pub = !eff_cfg_test && rust_is_pub(node);
+                let node_is_pub = rust_is_pub(node);
+                let is_pub = !eff_cfg_test && !in_private_mod && node_is_pub;
                 let mut children = Vec::new();
                 if depth < MAX_CONTAINER_DEPTH
                     && let Some(body) = node.child_by_field_name("body")
                 {
                     let child_inherit = (node.kind() == "trait_item").then_some(is_pub);
+                    let child_in_private_mod =
+                        in_private_mod || (node.kind() == "mod_item" && !node_is_pub);
                     collect_rust_items(
                         body,
                         ctx,
                         depth + 1,
-                        child_inherit,
-                        child_conditions,
-                        eff_cfg_test,
+                        RustItemWalk {
+                            inherit_exported: child_inherit,
+                            inherited_conditions: child_conditions,
+                            in_cfg_test: eff_cfg_test,
+                            in_private_mod: child_in_private_mod,
+                        },
                         &mut children,
                     );
                 }
@@ -567,16 +597,20 @@ fn collect_rust_items(
                 let Some(name) = ctx.field_text(node, "name") else {
                     continue;
                 };
-                let base_exported = match other {
-                    "macro_definition" => has_macro_export,
-                    "function_item"
-                    | "function_signature_item"
-                    | "type_item"
-                    | "associated_type"
-                    | "const_item" => inherit_exported.unwrap_or_else(|| rust_is_pub(node)),
-                    _ => rust_is_pub(node),
+                let exported = match other {
+                    "macro_definition" => !eff_cfg_test && has_macro_export,
+                    _ => {
+                        let base_exported = match other {
+                            "function_item"
+                            | "function_signature_item"
+                            | "type_item"
+                            | "associated_type"
+                            | "const_item" => inherit_exported.unwrap_or_else(|| rust_is_pub(node)),
+                            _ => rust_is_pub(node),
+                        };
+                        !eff_cfg_test && !in_private_mod && base_exported
+                    }
                 };
-                let exported = !eff_cfg_test && base_exported;
                 let mut sym = make_symbol(kind_str, name, span, exported, detail, Vec::new());
                 match other {
                     "struct_item" | "union_item" => {

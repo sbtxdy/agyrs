@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { withWindowsEnvOverrides } from "./child-env.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -92,12 +93,20 @@ function coldMcpToolsList(binPath) {
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
   ].join("\n") + "\n";
 
+  const env = withWindowsEnvOverrides(process.env, {
+    AGYRS_HOT_RELOAD: null,
+    AGYRS_TOOL_PROFILE: null,
+    AGYRS_TOOLS: null,
+    AGYRS_EAGER_TOOLS: null,
+    AGYRS_MAX_INLINE_BYTES: "9800",
+    AGYRS_SESSION_IPC: "0",
+  });
   const res = spawnSync(binPath, [], {
     cwd: ROOT,
     input: requests,
     encoding: "utf8",
     timeout: 15_000,
-    env: { ...process.env, AGYRS_MAX_INLINE_BYTES: "9800", AGYRS_SESSION_IPC: "0" },
+    env,
   });
   if (res.error) {
     throw new Error(`failed to spawn ${binPath}: ${res.error.message}`);
@@ -133,12 +142,16 @@ function coldMcpToolsList(binPath) {
 }
 
 function runSessionStart(binPath, payloadObj) {
+  const env = withWindowsEnvOverrides(process.env, {
+    AGYRS_STABLE_PREFIX_ONLY: null,
+    AGY_SUBAGENT: null,
+  });
   const res = spawnSync(binPath, ["session-start"], {
     cwd: ROOT,
     input: JSON.stringify(payloadObj),
     encoding: "utf8",
     timeout: 15_000,
-    env: { ...process.env },
+    env,
   });
   if (res.error) {
     throw new Error(`session-start spawn failed: ${res.error.message}`);

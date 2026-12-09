@@ -1,4 +1,4 @@
-//! Cross-platform bidirectional NDJSON / Content-Length stdio JSON-RPC 2.0 transport engine for MCP.
+//! Bidirectional NDJSON / Content-Length stdio JSON-RPC 2.0 transport engine for MCP.
 //!
 //! Shared by `agyrs-mcp`, `agyrs-shell`, and `agyrs-app`. Supports arbitrary `AsyncBufRead` /
 //! `AsyncWrite` streams, concurrent per-request execution with `notifications/cancelled` routing,

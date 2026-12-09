@@ -384,6 +384,12 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--verifyCwd" | "--verify_cwd" if subcmd == "apply" => {
             Some("Hint: use '--verify-cwd <DIR>'.")
         }
+        "--verifyShell" | "--verify_shell" if subcmd == "apply" => {
+            Some("Hint: use '--verify-shell <SHELL>'.")
+        }
+        "--verifyForegroundWaitMs" | "--verify_foreground_wait_ms" if subcmd == "apply" => {
+            Some("Hint: use '--verify-foreground-wait-ms <MS>'.")
+        }
         "--verify-timeout" | "--verifyTimeoutSec" | "--verifyTimeoutMs" | "--verify_timeout_ms"
             if subcmd == "apply" =>
         {
@@ -414,7 +420,9 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--maxFiles" | "--max_files" if matches!(subcmd, "repo-map" | "pack") => {
             Some("Hint: use '--max-files <N>'.")
         }
-        "--excludeTests" | "--exclude_tests" if matches!(subcmd, "refs" | "repo-map" | "pack") => {
+        "--excludeTests" | "--exclude_tests"
+            if matches!(subcmd, "search" | "refs" | "repo-map" | "pack") =>
+        {
             Some("Hint: use '--exclude-tests'.")
         }
         "--fromDeps" | "--from_deps" if subcmd == "pack" => {
@@ -980,6 +988,13 @@ mod tests {
             ("snapshot", "--stablePrefix", "'--stable-prefix'"),
             ("apply", "--strictRev", "'--strict-rev'"),
             ("apply", "--verifyTimeoutMs", "'--verify-timeout-ms <MS>'"),
+            ("apply", "--verifyShell", "'--verify-shell <SHELL>'"),
+            (
+                "apply",
+                "--verify_foreground_wait_ms",
+                "'--verify-foreground-wait-ms <MS>'",
+            ),
+            ("search", "--excludeTests", "'--exclude-tests'"),
         ] {
             let outcome = unknown_option_error(subcmd, flag);
             assert_eq!(outcome.exit_code, 2, "subcmd={subcmd}, flag={flag}");

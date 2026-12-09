@@ -920,3 +920,194 @@ async fn empty_search_prioritizes_explicit_filters_and_bare_directory_glob_hint(
         "q6 missing bare-dir hint for path=crates glob=foo:\n{q6}"
     );
 }
+
+#[tokio::test]
+async fn empty_search_exclude_tests_emits_disable_exclude_tests_hint() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    let ws = TempWorkspace::new("empty-hint-exclude-tests");
+    ws.write_file("src/app.rs", "pub fn prod_only() {}\n");
+    ws.write_file("tests/unit.rs", "fn test_only_needle() {}\n");
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    for payload in [
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "test_only_needle", "exclude_tests": true }
+            ]
+        }),
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "test_only_needle", "exclude_tests": true },
+                { "type": "text", "pattern": "test_only_needle", "exclude_tests": true, "output_mode": "summary" }
+            ]
+        }),
+    ] {
+        let cold = run_batch_search(
+            payload.clone(),
+            &ws.root,
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        let hot = run_batch_search(payload, &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+        assert!(!cold.is_error, "cold error:\n{}", cold.text);
+        assert!(!hot.is_error, "hot error:\n{}", hot.text);
+        assert_eq!(hot.text, cold.text, "warm/cold exclude_tests hint mismatch");
+        assert!(
+            hot.text.contains("(no matches)") && hot.text.contains("disable exclude_tests"),
+            "missing disable exclude_tests hint:\n{}",
+            hot.text
+        );
+        let pos_excl = hot
+            .text
+            .find("disable exclude_tests")
+            .expect("disable exclude_tests tip");
+        let pos_case = hot
+            .text
+            .find("try case_sensitive: false")
+            .expect("case_sensitive tip");
+        assert!(
+            pos_excl < pos_case,
+            "Tier 1 exclude_tests hint must precede Tier 2 case_sensitive hint:\n{}",
+            hot.text
+        );
+    }
+
+    let unexcluded = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "test_only_needle", "exclude_tests": false }
+            ]
+        }),
+        &ws.root,
+        hot_cfg,
+        analyzer,
+    )
+    .await;
+    assert!(!unexcluded.is_error, "{}", unexcluded.text);
+    assert!(
+        unexcluded.text.contains("tests/unit.rs")
+            && !unexcluded.text.contains("disable exclude_tests"),
+        "{}",
+        unexcluded.text
+    );
+}
+
+#[tokio::test]
+async fn empty_search_default_skipped_artifacts_emits_glob_hint_before_include_ignored() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    let ws = TempWorkspace::new("empty-hint-default-noise");
+    ws.write_file("src/app.rs", "pub fn prod() {}\n");
+    ws.write_file("Cargo.lock", "name = \"LOCK_ONLY_TOKEN\"\n");
+    ws.write_file("assets/app.min.js", "const x = 'MIN_ONLY_TOKEN';\n");
+    ws.write_file(
+        "assets/app.js.map",
+        "{\"sourcesContent\":[\"MAP_ONLY_TOKEN\"]}\n",
+    );
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+
+    let artifact_tip =
+        "pass glob (e.g. \"*.lock\", \"*.min.*\", \"*.map\") to search default-skipped artifacts";
+    let ignored_tip = "set include_ignored: true to search gitignored/build dirs";
+
+    // Single-query path (discover.rs / indexed.rs)
+    let single_payload = json!({
+        "queries": [{ "type": "text", "pattern": "LOCK_ONLY_TOKEN" }]
+    });
+    let single_cold = run_batch_search(
+        single_payload.clone(),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let single_hot =
+        run_batch_search(single_payload, &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+    assert!(!single_cold.is_error, "{}", single_cold.text);
+    assert!(!single_hot.is_error, "{}", single_hot.text);
+    assert_eq!(single_hot.text, single_cold.text);
+    assert!(
+        single_hot.text.contains("(no matches)") && single_hot.text.contains(artifact_tip),
+        "single-query missing default-skipped artifact hint:\n{}",
+        single_hot.text
+    );
+    assert!(
+        single_hot.text.find(artifact_tip) < single_hot.text.find(ignored_tip),
+        "artifact hint must precede generic include_ignored tip:\n{}",
+        single_hot.text
+    );
+
+    // Multi-query batch path (fused.rs / indexed.rs) + suppression when glob/file_type/include_ignored set
+    let batch_payload = json!({
+        "queries": [
+            { "type": "text", "pattern": "LOCK_ONLY_TOKEN" },
+            { "type": "text", "pattern": "MIN_ONLY_TOKEN" },
+            { "type": "text", "pattern": "MAP_ONLY_TOKEN" },
+            { "type": "text", "pattern": "LOCK_ONLY_TOKEN", "glob": "*.rs" },
+            { "type": "text", "pattern": "LOCK_ONLY_TOKEN", "file_type": "rs" },
+            { "type": "text", "pattern": "LOCK_ONLY_TOKEN", "glob": "*.lock" },
+            { "type": "text", "pattern": "MIN_ONLY_TOKEN", "glob": "*.min.*" },
+            { "type": "text", "pattern": "MAP_ONLY_TOKEN", "glob": "*.map" }
+        ]
+    });
+    let batch_cold = run_batch_search(
+        batch_payload.clone(),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let batch_hot = run_batch_search(batch_payload, &ws.root, hot_cfg, analyzer).await;
+    assert!(!batch_cold.is_error, "{}", batch_cold.text);
+    assert!(!batch_hot.is_error, "{}", batch_hot.text);
+    assert_eq!(batch_hot.text, batch_cold.text);
+
+    let starts: Vec<usize> = (1..=8)
+        .map(|i| {
+            batch_hot
+                .text
+                .find(&format!("## Query {i} "))
+                .unwrap_or_else(|| panic!("missing ## Query {i} in:\n{}", batch_hot.text))
+        })
+        .collect();
+    let sec = |idx: usize| -> &str {
+        let end = starts.get(idx + 1).copied().unwrap_or(batch_hot.text.len());
+        &batch_hot.text[starts[idx]..end]
+    };
+
+    for (label, s) in [("lock", sec(0)), ("min", sec(1)), ("map", sec(2))] {
+        assert!(
+            s.contains("(no matches)") && s.contains(artifact_tip),
+            "{label} missing default-skipped artifact hint:\n{s}"
+        );
+        let pos_art = s.find(artifact_tip).expect("artifact tip");
+        let pos_ign = s.find(ignored_tip).expect("include_ignored tip");
+        assert!(
+            pos_art < pos_ign,
+            "{label} artifact hint must precede include_ignored:\n{s}"
+        );
+    }
+
+    for (label, s) in [("explicit-glob", sec(3)), ("explicit-file_type", sec(4))] {
+        assert!(
+            s.contains("(no matches)") && !s.contains(artifact_tip),
+            "{label} must not emit artifact glob hint:\n{s}"
+        );
+    }
+
+    assert!(sec(5).contains("Cargo.lock"), "{}", sec(5));
+    assert!(sec(6).contains("assets/app.min.js"), "{}", sec(6));
+    assert!(sec(7).contains("assets/app.js.map"), "{}", sec(7));
+}

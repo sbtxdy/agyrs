@@ -423,7 +423,6 @@ async fn inline_verify_and_pwsh_which_demote_windowsapps_like_exec() {
             cwd: Some(dir.to_string_lossy().into_owned()),
             which: Some("python".to_string()),
             which_shell: Some(WhichShell::Pwsh),
-            one_shot: false,
         },
         None,
         CancellationToken::new(),

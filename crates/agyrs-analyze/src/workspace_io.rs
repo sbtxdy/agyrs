@@ -40,7 +40,7 @@ pub(crate) struct RepoWalkResult {
     pub truncated: bool,
 }
 
-/// Simultaneous character + UTF-8 byte ceiling shared by `diff_impact`, `dep_graph`, and `affected_tests`.
+/// Simultaneous character + UTF-8 byte ceiling shared by `diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, and `pack_context`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DualBudget {
     pub chars: usize,

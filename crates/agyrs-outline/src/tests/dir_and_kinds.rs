@@ -1345,3 +1345,74 @@ function helper() {}
         top_priv_all.text
     );
 }
+
+#[test]
+fn standard_and_signatures_dir_exported_only_emits_footer_hint() {
+    let ws = TempWorkspace::new("std_sig_dir_exported_hint");
+    ws.write("mixed/pub_api.rs", "pub fn start() {}\nfn helper() {}\n");
+    ws.write(
+        "mixed/internal.rs",
+        "struct InternalState;\nfn compute() {}\n",
+    );
+    ws.write("internal_only/a.rs", "struct HiddenA;\nfn step_a() {}\n");
+    ws.write("internal_only/b.rs", "fn step_b() {}\n");
+
+    let cfg = ToolRuntimeConfig::default();
+
+    for extra in [json!({ "view": "standard" }), json!({ "signatures": true })] {
+        let mut mixed_args = json!({ "paths": ["mixed"], "exported_only": true });
+        if let (Some(dst), Some(src)) = (mixed_args.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let mixed_out = block_on(run_quick_outline(mixed_args, &ws.dir, cfg));
+        assert!(!mixed_out.is_error, "{}", mixed_out.text);
+        assert!(mixed_out.text.contains("start"), "{}", mixed_out.text);
+        assert!(
+            !mixed_out.text.contains("InternalState") && !mixed_out.text.contains("helper"),
+            "{}",
+            mixed_out.text
+        );
+        assert!(
+            mixed_out
+                .text
+                .contains("1 files with no exported symbols omitted; pass exported_only: false to include private symbols"),
+            "expected exported_only: false hint on mixed dir:\n{}",
+            mixed_out.text
+        );
+
+        let mut priv_args = json!({ "paths": ["internal_only"], "exported_only": true });
+        if let (Some(dst), Some(src)) = (priv_args.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let priv_out = block_on(run_quick_outline(priv_args, &ws.dir, cfg));
+        assert!(!priv_out.is_error, "{}", priv_out.text);
+        assert!(!priv_out.text.contains("HiddenA"), "{}", priv_out.text);
+        assert!(
+            priv_out
+                .text
+                .contains("0 exported symbols across 2 files in directory; pass exported_only: false to include private symbols"),
+            "expected exported_only: false hint on internal-only dir:\n{}",
+            priv_out.text
+        );
+
+        let mut all_args = json!({ "paths": ["mixed"], "exported_only": false });
+        if let (Some(dst), Some(src)) = (all_args.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let all_out = block_on(run_quick_outline(all_args, &ws.dir, cfg));
+        assert!(!all_out.is_error, "{}", all_out.text);
+        assert!(
+            all_out.text.contains("InternalState")
+                && all_out.text.contains("helper")
+                && !all_out.text.contains("exported_only: false"),
+            "{}",
+            all_out.text
+        );
+    }
+}

@@ -366,7 +366,6 @@ pub(super) fn finalize_job_record(
             &job.handle,
             snapshot.exit_code,
             &job.command,
-            inner.limits.reachable_exits,
             configured_preview_bytes(),
             None,
         )

@@ -175,7 +175,7 @@ async fn prepare_pack_cli(
             "--exclude" => exclude.push(take_value(args, &mut i, inline_val, flag)?),
             "--diff" => diff = Some(parse_inline_bool_flag(flag, inline_val)?),
             "--base" => base = Some(take_value(args, &mut i, inline_val, flag)?),
-            "--staged" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
+            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
             "--from-deps" => {
                 if let Some(val) = inline_val {
                     from_deps = Some(parse_int_flag(val, "--from-deps", 1, MAX_DEP_HOP_FLAG)?);
@@ -550,6 +550,26 @@ mod tests {
         .err()
         .expect("reject trailing slash directory --out");
         assert_eq!(trailing_err.exit_code, 2);
+
+        let PreparePackOutcome::Ready(cached_pack) =
+            prepare_pack_cli(&vec_s(&["--cwd", &cwd, "--cached"]), None)
+                .await
+                .expect("parse pack --cached")
+        else {
+            panic!("expected Ready");
+        };
+        assert!(cached_pack.request.staged);
+        assert!(cached_pack.request.diff);
+
+        let PreparePackOutcome::Ready(cached_override) = prepare_pack_cli(
+            &vec_s(&["--cwd", &cwd, "--cached=false", "--json-stdin"]),
+            Some(r#"{"staged":true,"paths":["src"]}"#),
+        )
+        .await
+        .expect("override staged with --cached=false") else {
+            panic!("expected Ready");
+        };
+        assert!(!cached_override.request.staged);
 
         let diff_conflict = prepare_pack_cli(
             &vec_s(&["--cwd", &cwd, "--diff=false", "--base", "HEAD", "src"]),

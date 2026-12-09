@@ -334,27 +334,29 @@ pub(super) fn expand_one_hop_barrels(
 
         let is_python_init = barrel_rel.ends_with("__init__.py");
         let is_rust = barrel_rel.ends_with(".rs");
-        let pub_mods: HashSet<&str> = if is_rust {
-            symbols_arc
-                .iter()
-                .filter(|s| s.kind == "mod" && s.exported)
-                .map(|s| s.name.as_str())
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let mut pub_mods: HashSet<&str> = HashSet::new();
+        let mut pub_mod_lines: HashSet<usize> = HashSet::new();
+        if is_rust {
+            for s in symbols_arc.iter() {
+                if s.kind == "mod" && s.exported {
+                    pub_mods.insert(s.name.as_str());
+                    pub_mod_lines.insert(s.decl_line_or_start());
+                }
+            }
+        }
 
         for imp in imports_arc.iter() {
             if imp.kind == "path" {
                 continue;
             }
+            let mod_name = imp
+                .specifier
+                .strip_prefix("mod ")
+                .unwrap_or(imp.specifier.as_str())
+                .trim();
             let mod_exported = is_rust
                 && imp.kind == "mod"
-                && imp
-                    .specifier
-                    .strip_prefix("mod ")
-                    .map(str::trim)
-                    .is_some_and(|name| pub_mods.contains(name));
+                && (pub_mods.contains(mod_name) || pub_mod_lines.contains(&imp.line));
             if !(imp.is_reexport || is_python_init || mod_exported) {
                 continue;
             }

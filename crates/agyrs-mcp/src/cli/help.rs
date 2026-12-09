@@ -330,6 +330,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                -d, --direction <DIR>    both (default) | deps | rdeps\n\
                --depth <N>              Expansion hops (1..=5, default: 1)\n\
+               --cycles[=true|false]    Run Tarjan SCC cycle detection (default: true)\n\
                --no-cycles              Disable Tarjan SCC cycle detection\n\
                --external               Include external/third-party package imports\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
@@ -350,7 +351,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                --def-file <FILE>        Explicit file defining the symbol (pins importer priority)\n\
                -p, --path <PATH>        Restrict reported references to file or directory (repeatable)\n\
-               --exclude-tests          Skip conventional test files\n\
+               --exclude-tests          Skip conventional test files and inline Rust #[cfg(test)]\n\
                --no-imports             Hide import-only lines; show usages only\n\
                --imports[=true|false]   Include import lines (default: true)\n\
                --max-results <N>        Max hits to display (1..=200, default: 40)\n\
@@ -374,7 +375,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --focus <PATH>           Seed Personalized PageRank from file or directory (repeatable)\n\
                --diff                   Seed Personalized PageRank from git working tree/HEAD changes\n\
                --base <REF>             Seed from git diff against <REF> (implies --diff)\n\
-               --staged                 Seed from staged git changes (implies --diff)\n\
+               --staged, --cached       Seed from staged git changes (implies --diff)\n\
                -m, --mode <MODE>        auto (default) | signatures | names\n\
                --max-files <N>          Max files to render (1..=100, default: 30)\n\
                --exported-only[=bool]   Prefer exported symbols only (default: true)\n\
@@ -401,7 +402,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --exclude <GLOB>         Exclude glob filter (repeatable)\n\
                --diff                   Seed from git working tree/HEAD changes\n\
                --base <REF>             Seed from git diff against <REF> (implies --diff)\n\
-               --staged                 Seed from staged git changes (implies --diff)\n\
+               --staged, --cached       Seed from staged git changes (implies --diff)\n\
                --from-deps[=<N>]        Expand static dependency closure by N hops (1..=5, default: 1)\n\
                --deps                   Alias for --from-deps 1\n\
                --include-rdeps          Also expand reverse dependents in --from-deps\n\

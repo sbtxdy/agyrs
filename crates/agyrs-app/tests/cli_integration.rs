@@ -2697,6 +2697,67 @@ fn apply_rejects_mcp_server_flags_as_usage_errors() {
 }
 
 #[test]
+fn apply_help_accepts_writable_dir_and_read_only_host_flags() {
+    let ws = TempDirGuard::new("apply-help-dir-flags");
+    let dir = ws.path().to_string_lossy().into_owned();
+
+    for args in [
+        ["--writable-dir", dir.as_str(), "apply_edits", "--help"].as_slice(),
+        [
+            "--read-only",
+            "--writable-dir",
+            dir.as_str(),
+            "apply",
+            "--help",
+        ]
+        .as_slice(),
+        [
+            "--read-only",
+            "--writable-dir",
+            dir.as_str(),
+            "apply_edits",
+            "--help",
+        ]
+        .as_slice(),
+        [
+            "--tools",
+            "batch_search",
+            "--writable-dir",
+            dir.as_str(),
+            "apply",
+            "--help",
+        ]
+        .as_slice(),
+    ] {
+        let out = run_bin(args, Some(ws.path()), None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?}, stdout={}, stderr={}",
+            stdout_str(&out),
+            stderr_str(&out)
+        );
+        assert!(
+            stdout_str(&out).contains("Usage: agyrs apply"),
+            "args={args:?}, stdout={}",
+            stdout_str(&out)
+        );
+    }
+
+    let non_apply = run_bin(
+        &["--writable-dir", &dir, "search", "--help"],
+        Some(ws.path()),
+        None,
+    );
+    assert_eq!(
+        non_apply.status.code(),
+        Some(2),
+        "non-apply subcommand with --writable-dir must exit 2: stderr={}",
+        stderr_str(&non_apply)
+    );
+}
+
+#[test]
 fn schema_supports_prefixed_aliases_and_inline_pretty_flags() {
     let by_prefixed = run_bin(&["schema", "agyrs_agyrs_batch_search"], None, None);
     assert_eq!(

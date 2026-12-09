@@ -22,14 +22,12 @@ use agyrs_core::{
 use std::path::Path;
 
 pub use dir_scan::MAX_DIR_OUTLINE_FILES;
-pub use slices::{
-    MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, ReadSlice, ReadSlicesRequest,
-    parse_read_slices_from_json, run_read_slices, run_read_slices_request,
-};
+#[cfg(test)]
+pub(crate) use slices::parse_read_slices_from_json;
+pub use slices::{MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, run_read_slices};
 pub use tool::{
-    EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode,
-    QuickOutlineRequest, parse_quick_outline_from_json, run_quick_outline,
-    run_quick_outline_request,
+    MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode, QuickOutlineRequest,
+    parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
 };
 
 pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> String {

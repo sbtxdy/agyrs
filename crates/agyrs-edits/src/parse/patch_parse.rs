@@ -67,7 +67,7 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
         if header.starts_with("--- ") || header.starts_with("diff --git ") {
             return Err(MULTI_FILE.into());
         }
-        let bounds = if header == "@@ @@" {
+        let bounds = if header == "@@ @@" || header.starts_with("@@ @@ ") {
             None
         } else {
             Some(
@@ -97,6 +97,22 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
                     && lines.clone().nth(1).is_some_and(|s| s.starts_with("+++ "))
                 {
                     return Err(MULTI_FILE.into());
+                }
+                if next.is_empty() {
+                    let mut lookahead = lines.clone();
+                    while lookahead.next_if(|s| s.is_empty()).is_some() {}
+                    match lookahead.next() {
+                        None => break,
+                        Some(after)
+                            if after.starts_with("@@")
+                                || after.starts_with("diff --git ")
+                                || (after.starts_with("--- ")
+                                    && lookahead.peek().is_some_and(|s| s.starts_with("+++ "))) =>
+                        {
+                            break;
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
             let line = lines

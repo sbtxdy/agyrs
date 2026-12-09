@@ -135,28 +135,19 @@ pub fn run(args: Vec<String>) -> ! {
         }
         emit_cli_outcome_sync(CliOutcome::ok(""));
     }
-    if !options.read_only_dirs.is_empty() || !options.writable_dirs.is_empty() {
-        if sub != "apply" {
-            usage("Directory permissions are supported by agyrs mcp and agyrs apply.");
-        }
-        let mut flags = Vec::new();
-        for (flag, dirs) in [
-            ("--read-only-dir", &options.read_only_dirs),
-            ("--writable-dir", &options.writable_dirs),
-        ] {
-            for dir in dirs {
-                flags.extend([flag.to_owned(), dir.to_string_lossy().into_owned()]);
-            }
-        }
-        options.args.splice(0..0, flags);
-    }
-    if options.explicit_workspace {
-        usage("--workspace is an MCP server option. Use the subcommand's --cwd for a CLI call.");
-    }
     let entry = Registry::cli_entry(&sub);
     // Only the standalone help form may bypass tool-surface selection.
     let is_help =
         matches!(options.args.as_slice(), [arg] if matches!(arg.as_str(), "-h" | "--help"));
+    let canonical_sub = entry.and_then(|e| e.cli).unwrap_or(sub.as_str());
+    if (!options.read_only_dirs.is_empty() || !options.writable_dirs.is_empty())
+        && canonical_sub != "apply"
+    {
+        usage("Directory permissions are supported by agyrs mcp and agyrs apply.");
+    }
+    if options.explicit_workspace {
+        usage("--workspace is an MCP server option. Use the subcommand's --cwd for a CLI call.");
+    }
     if let Some(e) = entry {
         if !is_help && registry.find(e.name).is_none() {
             emit_cli_outcome_sync(CliOutcome::tool_err(format!(
@@ -170,6 +161,18 @@ pub fn run(args: Vec<String>) -> ! {
         if let Some(canonical) = e.cli {
             sub = canonical.to_owned();
         }
+    }
+    if !is_help && (!options.read_only_dirs.is_empty() || !options.writable_dirs.is_empty()) {
+        let mut flags = Vec::new();
+        for (flag, dirs) in [
+            ("--read-only-dir", &options.read_only_dirs),
+            ("--writable-dir", &options.writable_dirs),
+        ] {
+            for dir in dirs {
+                flags.extend([flag.to_owned(), dir.to_string_lossy().into_owned()]);
+            }
+        }
+        options.args.splice(0..0, flags);
     }
     if matches!(
         sub.as_str(),

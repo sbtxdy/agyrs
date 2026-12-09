@@ -171,7 +171,6 @@ fn completed_hint(
             handle,
             snapshot.exit_code,
             &ctx.req.command,
-            exits,
             ctx.req
                 .options
                 .tail_bytes

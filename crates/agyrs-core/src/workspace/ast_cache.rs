@@ -1,8 +1,8 @@
 //! Fingerprint-verified, memory-bounded per-file AST and outline cache.
 //!
 //! Caches parsed symbols, noise spans, and imports across `quick_outline`,
-//! `batch_search`, `dep_graph`, and `diff_impact` without violating L0
-//! Tree-sitter isolation: callers pass `&dyn AstAnalyzer` on cache misses.
+//! `batch_search`, `dep_graph`, `diff_impact`, `refs`, `repo_map`, and `pack`
+//! without violating L0 Tree-sitter isolation: callers pass `&dyn AstAnalyzer` on cache misses.
 
 use crate::{AstAnalyzer, AstBundleRequest, ImportedModule, NoiseSpan, OutlineSymbol};
 use parking_lot::Mutex;

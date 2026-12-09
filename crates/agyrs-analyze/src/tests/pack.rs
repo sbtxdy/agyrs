@@ -622,3 +622,155 @@ fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
         "expected cap sweep to hit both 1/3 and 2/3 files (saw_one={saw_one}, saw_two={saw_two})"
     );
 }
+
+#[test]
+fn pack_tight_budget_caps_tree_and_never_starves_files() {
+    let dir = TempDirGuard::new("pack_tight_tree_budget");
+    for i in 0..32 {
+        dir.write(
+            &format!("src/domain/service/mod_{i:02}.rs"),
+            &format!("pub fn service_fn_{i:02}(x: i32) -> i32 {{\n    x + {i}\n}}\n"),
+        );
+    }
+
+    let out = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["src".to_string()],
+            max_chars: Some(2_000),
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig {
+            inline_max_bytes: 2_000,
+            ..ToolRuntimeConfig::default()
+        },
+        analyzer(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.chars().count() <= 2_000 && out.text.len() <= 2_000,
+        "output exceeded 2000 budget (chars={}, bytes={})",
+        out.text.chars().count(),
+        out.text.len()
+    );
+    assert!(
+        out.text.contains("omitted under tight budget"),
+        "expected oversized tree to fall back to compact summary:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("Pack Context: 0/"),
+        "tight budget tree must never starve files to 0/N:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("## src/domain/service/"),
+        "expected at least one file block rendered:\n{}",
+        out.text
+    );
+
+    // Skipped section must also respect MIN_BODY_RESERVE so skipped entries cannot starve bodies.
+    let files: Vec<PackedFile> = (0..30)
+        .map(|i| PackedFile {
+            rel_path: format!("src/pkg/item_{i:02}.rs"),
+            origin: PackOrigin::Seed,
+            lang_fence: "rust",
+            skeletonized: false,
+            body: format!("pub fn item_{i:02}() -> i32 {{ {i} }}\n"),
+            fallback_skeleton: None,
+            lines: 1,
+            bytes: 34,
+            tokens_est: 9,
+        })
+        .collect();
+    let skipped: Vec<SkippedFile> = (0..10)
+        .map(|i| SkippedFile {
+            rel_path: format!("assets/very_long_skipped_archive_entry_{i:02}.bin"),
+            reason: "binary or unreadable",
+        })
+        .collect();
+    let rendered = render_pack_context(
+        &CollectResult {
+            total_candidates: 40,
+            files,
+            skipped,
+            graph_scanned_files: None,
+            scan_truncated: false,
+            files_capped: false,
+        },
+        PackCompressMode::None,
+        DualBudget::new(600, 600),
+    );
+    assert!(
+        !rendered.contains("Pack Context: 0/") && rendered.contains("## src/pkg/"),
+        "skipped section must not starve files under 600-char budget:\n{rendered}"
+    );
+}
+
+#[test]
+fn pack_small_rust_file_degrades_to_fallback_skeleton_under_tight_budget() {
+    let dir = TempDirGuard::new("pack_small_fallback_skeleton");
+    let make_medium_rs = |name: &str| {
+        format!(
+            "pub fn {name}(input: i32) -> i32 {{\n\
+             \x20   let step_one = input.saturating_mul(3);\n\
+             \x20   let step_two = step_one.saturating_add(17);\n\
+             \x20   let step_three = step_two.wrapping_mul(5);\n\
+             \x20   let step_four = step_three.saturating_sub(9);\n\
+             \x20   let step_five = step_four ^ 0x5a;\n\
+             \x20   let step_six = step_five.saturating_add(11);\n\
+             \x20   let step_seven = step_six.saturating_mul(2);\n\
+             \x20   let step_eight = step_seven.saturating_sub(4);\n\
+             \x20   let step_nine = step_eight.saturating_add(19);\n\
+             \x20   let step_ten = step_nine.saturating_mul(3);\n\
+             \x20   step_ten\n\
+             }}\n"
+        )
+    };
+
+    let medium_a = make_medium_rs("compute_alpha");
+    let medium_b = make_medium_rs("compute_beta");
+    assert!(
+        medium_a.len() > 400 && medium_a.len() < 800,
+        "expected ~500-700B medium Rust fixture, got {}",
+        medium_a.len()
+    );
+    dir.write("src/a_first.rs", "pub fn tiny_seed() -> i32 { 1 }\n");
+    dir.write("src/b_medium.rs", &medium_a);
+    dir.write("src/c_medium.rs", &medium_b);
+
+    let out = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["src".to_string()],
+            compress: PackCompressMode::None,
+            max_chars: Some(1_024),
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig {
+            inline_max_bytes: 1_024,
+            ..ToolRuntimeConfig::default()
+        },
+        analyzer(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Pack Context: 3/3 files"),
+        "expected ~600-700B Rust siblings to degrade to fallback skeletons instead of omission:\n{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("src/b_medium.rs [seed, skeleton (budget fallback)")
+            && out
+                .text
+                .contains("src/c_medium.rs [seed, skeleton (budget fallback)"),
+        "expected skeleton (budget fallback) markers on medium files:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("compute_alpha") && out.text.contains("compute_beta"),
+        "fallback skeletons should retain exported signatures:\n{}",
+        out.text
+    );
+}

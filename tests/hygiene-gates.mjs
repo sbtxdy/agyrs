@@ -299,3 +299,39 @@ test("APP_BOOL_ENV_LOCKSTEP catches unregistered bool env switches and stale ent
     JSON.stringify(stale)
   );
 });
+
+test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS_STABLE_PREFIX_ONLY", () => {
+  const envFlagsSrc = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "agyrs-core", "src", "env_flags.rs"),
+    "utf8"
+  );
+  const appRefs = {
+    rel: "crates/agyrs-app/src/options.rs",
+    text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD"',
+  };
+  const snapshotAllowed = checkAppBoolEnvLockstep(envFlagsSrc, [
+    appRefs,
+    {
+      rel: "crates/agyrs-snapshot/src/lib.rs",
+      text: 'parse_env_bool("AGYRS_STABLE_PREFIX_ONLY", v)',
+    },
+  ]);
+  assert.deepEqual(snapshotAllowed, []);
+
+  const snapshotUnregistered = checkAppBoolEnvLockstep(envFlagsSrc, [
+    appRefs,
+    {
+      rel: "crates/agyrs-snapshot/src/lib.rs",
+      text: 'parse_env_bool("AGYRS_STABLE_PREFIX_ONLY", v)\nenv_var_is_truthy("AGYRS_SNAPSHOT_UNREGISTERED")',
+    },
+  ]);
+  assert.ok(
+    snapshotUnregistered.some(
+      (i) =>
+        i.rule === "APP_BOOL_ENV_LOCKSTEP" &&
+        i.location.includes("crates/agyrs-snapshot/src/lib.rs") &&
+        i.location.includes("AGYRS_SNAPSHOT_UNREGISTERED")
+    ),
+    JSON.stringify(snapshotUnregistered)
+  );
+});

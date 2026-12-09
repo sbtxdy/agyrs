@@ -3,9 +3,8 @@
 use crate::ast::ast_filter::AstCaches;
 use crate::parse::types::{ExecutedQuerySection, QueryBudget};
 use crate::parse::{
-    BatchSearchRequest, EXAMPLE_BATCH_SEARCH, GlobKind, MAX_QUERIES_PER_CALL, SearchQuery,
-    SearchQueryType, format_parsed_query_header, format_query_header, parse_batch_queries,
-    parse_single_query, validate_and_normalize_query,
+    EXAMPLE_BATCH_SEARCH, GlobKind, SearchQuery, SearchQueryType, format_query_header,
+    parse_batch_queries, parse_single_query,
 };
 use crate::render::batch_budget::format_batch_search_output;
 use crate::scan::engine::{
@@ -781,21 +780,12 @@ fn resolve_search_max_chars(
     }
 }
 
-pub async fn run_batch_search_request(
-    request: BatchSearchRequest,
+#[cfg(test)]
+pub(crate) async fn run_batch_search_request(
+    request: crate::parse::BatchSearchRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
-) -> ToolOutput {
-    run_batch_search_request_with_cancel(request, base_cwd, config, ast_analyzer, None).await
-}
-
-pub async fn run_batch_search_request_with_cancel(
-    request: BatchSearchRequest,
-    base_cwd: &Path,
-    config: ToolRuntimeConfig,
-    ast_analyzer: Arc<dyn AstAnalyzer>,
-    cancel: Option<CancellationToken>,
 ) -> ToolOutput {
     if request.queries.is_empty() {
         return ToolOutput::err(with_validation_example(
@@ -803,9 +793,10 @@ pub async fn run_batch_search_request_with_cancel(
             EXAMPLE_BATCH_SEARCH,
         ));
     }
-    if request.queries.len() > MAX_QUERIES_PER_CALL {
+    if request.queries.len() > crate::parse::MAX_QUERIES_PER_CALL {
         return ToolOutput::err(format!(
-            "Error: 'queries' supports at most {MAX_QUERIES_PER_CALL} queries per call."
+            "Error: 'queries' supports at most {} queries per call.",
+            crate::parse::MAX_QUERIES_PER_CALL
         ));
     }
     let max_chars = resolve_search_max_chars(config.inline_max_bytes, request.max_chars, None);
@@ -814,8 +805,8 @@ pub async fn run_batch_search_request_with_cancel(
         .into_iter()
         .enumerate()
         .map(|(idx, query)| {
-            let header = format_parsed_query_header(idx, &query);
-            match validate_and_normalize_query(query) {
+            let header = crate::parse::format_parsed_query_header(idx, &query);
+            match crate::parse::validate_and_normalize_query(query) {
                 Ok(valid) => PreparedQuery::Ready {
                     header,
                     query: valid,
@@ -824,7 +815,7 @@ pub async fn run_batch_search_request_with_cancel(
             }
         })
         .collect();
-    run_prepared_queries(prepared, base_cwd, max_chars, config, ast_analyzer, cancel).await
+    run_prepared_queries(prepared, base_cwd, max_chars, config, ast_analyzer, None).await
 }
 
 pub async fn run_batch_search(

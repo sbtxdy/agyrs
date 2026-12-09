@@ -259,8 +259,6 @@ fn find_enclosing_js_workspace(
     None
 }
 
-/// Probes upward from `start_cwd` to locate the enclosing repository/workspace root when
-/// `base_cwd` was narrowed to a leaf source directory (e.g. omitted `cwd` with absolute `paths`).
 fn cached_canon_temp_dir() -> &'static Path {
     static CANON_TEMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CANON_TEMP
@@ -275,6 +273,8 @@ fn cached_canon_home_dir() -> Option<&'static Path> {
         .as_deref()
 }
 
+/// Probes upward from `start_cwd` to locate the enclosing repository/workspace root when
+/// `base_cwd` was narrowed to a leaf source directory (e.g. omitted `cwd` with absolute `paths`).
 pub(crate) fn detect_dep_graph_root(start_cwd: &Path, resolved_targets: &[PathBuf]) -> PathBuf {
     let canon_start = canonicalize_best_effort(start_cwd);
     let all_targets_under = |cand: &Path| {

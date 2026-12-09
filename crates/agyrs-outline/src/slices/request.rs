@@ -36,17 +36,17 @@ pub(super) enum Selector {
 }
 
 #[derive(Debug, Clone)]
-pub struct ReadSlice {
-    pub path: String,
+pub(crate) struct ReadSlice {
+    pub(crate) path: String,
     pub(super) input_index: usize,
     pub(super) selector: Selector,
 }
 
 #[derive(Debug, Clone)]
-pub struct ReadSlicesRequest {
-    pub slices: Vec<ReadSlice>,
-    pub encoding: RequestedEncoding,
-    pub max_chars: Option<usize>,
+pub(crate) struct ReadSlicesRequest {
+    pub(crate) slices: Vec<ReadSlice>,
+    pub(crate) encoding: RequestedEncoding,
+    pub(crate) max_chars: Option<usize>,
 }
 
 fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
@@ -136,7 +136,7 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
     })
 }
 
-pub fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, ToolOutput> {
+pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequest, ToolOutput> {
     let obj = args
         .as_object()
         .ok_or_else(|| ToolOutput::err("Error: expected an object"))?;

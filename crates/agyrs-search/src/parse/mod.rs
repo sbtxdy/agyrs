@@ -4,11 +4,12 @@ pub mod json;
 pub mod types;
 
 pub use json::{format_query_header, parse_batch_queries, parse_single_query};
+#[cfg(test)]
+pub(crate) use types::BatchSearchRequest;
 pub use types::{
-    BatchSearchRequest, DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind,
-    MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL,
-    MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType,
-    SortBy,
+    DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_CONTEXT_LINES,
+    MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH,
+    MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, SortBy,
 };
 
 use agyrs_core::args::with_validation_example;
@@ -18,7 +19,8 @@ use types::encoding_cache_key;
 pub const EXAMPLE_BATCH_SEARCH: &str =
     r#"{"cwd":"C:\\path\\to\\repo","queries":[{"type":"text","pattern":"foo"}]}"#;
 
-pub fn format_parsed_query_header(index: usize, query: &SearchQuery) -> String {
+#[cfg(test)]
+pub(crate) fn format_parsed_query_header(index: usize, query: &SearchQuery) -> String {
     let type_label = query.query_type.as_str();
     let path_suffix = match query.path.as_deref() {
         Some(s) if !s.is_empty() => format!(" (in {s})"),

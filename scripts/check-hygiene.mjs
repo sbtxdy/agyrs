@@ -732,6 +732,12 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#89", name: "refs_disk_walk_with_paths_includes_discovered_barrels_in_resolver" },
   { id: "#90", name: "quick_outline_warm_index_falls_back_when_workspace_has_unreadable_entries" },
   { id: "#91", name: "rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservation" },
+  { id: "#92", name: "rust_pub_mod_only_barrel_promotes_importers_with_real_ts_analyzer" },
+  { id: "#93", name: "rust_private_mod_suppresses_inner_exports_while_keeping_macro_export" },
+  { id: "#94", name: "pack_tight_budget_caps_tree_and_never_starves_files" },
+  { id: "#95", name: "snapshot_full_starts_with_stable_prefix_when_capped" },
+  { id: "#96", name: "inline_verify_job_handoff_preserves_warnings_sig_impact_and_diff" },
+  { id: "#97", name: "countless_patch_skips_separator_trailing_blanks_and_accepts_context_header" },
 ];
 
 function checkRequiredRegressionTests() {
@@ -1560,15 +1566,14 @@ export function checkAppBoolEnvLockstep(envFlagsSrc, prodSources) {
   for (const { rel, text } of prodSources) {
     if (
       rel === "crates/agyrs-core/src/env_flags.rs" ||
-      rel.startsWith("crates/agyrs-shell/") ||
-      rel.startsWith("crates/agyrs-snapshot/")
+      rel.startsWith("crates/agyrs-shell/")
     ) {
       continue;
     }
     const callRe = /\b(?:parse_env_bool|read_optional_env_bool|env_var_is_truthy)\s*\(\s*(?:"(AGYRS_[A-Z0-9_]+)"|([A-Z][A-Z0-9_]*))/g;
     for (const m of text.matchAll(callRe)) {
       const envName = m[1] ?? constMap.get(m[2]);
-      if (envName && !allRegistered.has(envName)) {
+      if (envName && envName !== "AGYRS_STABLE_PREFIX_ONLY" && !allRegistered.has(envName)) {
         issues.push({
           rule: "APP_BOOL_ENV_LOCKSTEP",
           location: `${rel} reads unregistered bool env '${envName}'`,

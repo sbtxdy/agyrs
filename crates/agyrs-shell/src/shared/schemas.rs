@@ -342,8 +342,20 @@ fn build_base_tool_definitions() -> Vec<Value> {
     let wait_ms_desc =
         format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 
+    const NODE_ID_PATTERN: &str = "^[A-Za-z_][A-Za-z0-9_]*$";
+    let node_id_item =
+        json!({ "type": "string", "minLength": 1, "maxLength": 32, "pattern": NODE_ID_PATTERN });
     let batch_item = Obj::new()
-        .str_len("id", 1, 32, "Node ID ($OUT_<id>/$FILE_<id>).")
+        .p(
+            "id",
+            json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32,
+                "pattern": NODE_ID_PATTERN,
+                "description": "Node ID ($OUT_<id>/$FILE_<id>).",
+            }),
+        )
         .str_len("name", 1, 64, "Label.")
         .nonempty("command", "Source.")
         .p(
@@ -360,7 +372,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             prop_arr(
                 1,
                 MAX_BATCH_COMMANDS - 1,
-                json!({ "type": "string", "minLength": 1, "maxLength": 32 }),
+                node_id_item.clone(),
                 "Wait for succeeded IDs.",
             ),
         )
@@ -369,7 +381,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             prop_arr(
                 1,
                 MAX_BATCH_COMMANDS - 1,
-                json!({ "type": "string", "minLength": 1, "maxLength": 32 }),
+                node_id_item,
                 "Wait for settled IDs.",
             ),
         )
@@ -378,7 +390,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_BATCH_COMMANDS,
-        "description": "Commands (optional DAG via id/after/after_any); item fields override defaults.",
+        "description": "Commands (optional DAG); item fields override defaults.",
         "items": batch_item,
     });
 
@@ -402,7 +414,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-16 commands (default concurrency 8; optional DAG via id/after/after_any passing $OUT_<id>/$FILE_<id>). Failures set ok=false and populate failure_summary.",
+            "Run 1-16 commands (concurrency 8, optional DAG via $OUT_<id>/$FILE_<id>). Failures set ok=false + failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
@@ -430,7 +442,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "job_start",
             "Start background job",
-            "Start a background command/service and return job_id. Optionally wait for text or Windows TCP port.",
+            "Start background job returning job_id; optional text/port wait.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target("Lifetime ms (omit for unlimited).")
@@ -459,7 +471,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "job_wait",
             "Wait for job",
-            "Wait for exit, new output, or text/port readiness; use log_read for immediate snapshots/paging.",
+            "Wait for exit, output, or readiness (use log_read for snapshots/paging).",
             READ_ONLY_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Job ID.")
@@ -495,7 +507,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "job_kill",
             "Stop job tree",
-            "Stop an owned job tree; graceful_ms tries graceful stop first; discard frees metadata/spills.",
+            "Stop job tree (graceful_ms tries soft stop; discard frees metadata/spills).",
             MUTATING_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Job ID.")
@@ -645,5 +657,21 @@ mod tests {
             assert_eq!(compact_val, &stripped, "mismatch for key {key}");
             assert!(compact_val.get("description").is_none());
         }
+    }
+
+    #[test]
+    fn exec_batch_dag_node_ids_enforce_identifier_pattern() {
+        const EXPECTED_PATTERN: &str = "^[A-Za-z_][A-Za-z0-9_]*$";
+        let batch_def = tool_definition_by_name("exec_batch").expect("exec_batch must exist");
+        let item_props = &batch_def["inputSchema"]["properties"]["commands"]["items"]["properties"];
+        assert_eq!(item_props["id"]["pattern"], json!(EXPECTED_PATTERN));
+        assert_eq!(
+            item_props["after"]["items"]["pattern"],
+            json!(EXPECTED_PATTERN)
+        );
+        assert_eq!(
+            item_props["after_any"]["items"]["pattern"],
+            json!(EXPECTED_PATTERN)
+        );
     }
 }
