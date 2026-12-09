@@ -1,4 +1,4 @@
-//! Edit array parsing, host-corruption detection, hunk alias normalization, and line parsing.
+//! Edit array parsing, host-corruption detection, flat single-hunk normalization, and line-number parsing.
 
 use crate::parse::diagnostics::{
     collect_unknown_edit_entry_key_errors, collect_unknown_hunk_key_errors, is_flat_hunk_key,

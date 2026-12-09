@@ -800,17 +800,7 @@ impl Request {
 
 /// Executes a checkpoint action in the same resident session as apply_edits.
 pub async fn run_checkpoint(args: Value, base_cwd: &Path, config: ToolRuntimeConfig) -> ToolOutput {
-    run_checkpoint_with_writable_dirs(args, base_cwd, config, &[]).await
-}
-
-/// Executes a checkpoint action with additional authorized writable roots (e.g. sibling MCP roots).
-pub async fn run_checkpoint_with_writable_dirs(
-    args: Value,
-    base_cwd: &Path,
-    config: ToolRuntimeConfig,
-    extra_writable_dirs: &[PathBuf],
-) -> ToolOutput {
-    run_checkpoint_with_services(args, base_cwd, config, extra_writable_dirs, None).await
+    run_checkpoint_with_services(args, base_cwd, config, &[], None).await
 }
 
 /// Executes a checkpoint action with additional authorized writable roots and optional host lock diagnostics.

@@ -472,8 +472,13 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
             ctx.line_starts,
             &match_lines,
         );
+        let disambig_advice = if ctx.hunk.symbol.is_some() {
+            "Provide more surrounding context, omit 'symbol', or set replace_all: true."
+        } else {
+            "Provide start_line/end_line, more surrounding context, or set replace_all: true."
+        };
         return IgnoreIndentOutcome::Error(format!(
-            "{} hunk #{}: ignore_indentation matched {} locations (lines: {lines}). Provide start_line/end_line, more surrounding context, or set replace_all: true.{snippets}",
+            "{} hunk #{}: ignore_indentation matched {} locations (lines: {lines}). {disambig_advice}{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             matches.len()

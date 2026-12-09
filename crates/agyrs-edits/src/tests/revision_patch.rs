@@ -1021,3 +1021,118 @@ async fn stale_expected_rev_rejects_ignore_indentation_without_modifying_disk() 
     );
     assert_eq!(fs::read_to_string(&path).expect("unchanged"), new_content);
 }
+
+#[tokio::test]
+async fn symbol_scope_outside_match_diagnostics_omit_start_end_line_advice() {
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::sync::Arc;
+
+    let dir = TestDir::new("symbol-outside-match-hint");
+    let path = dir.path().join("lib.rs");
+    let source = "fn alpha() {\n    keep();\n}\n\nfn beta() {\n    only_beta();\n    other();\n}\n";
+    fs::write(&path, source).expect("seed lib.rs");
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    // 1. Literal miss inside symbol 'alpha' that exists in 'beta' suggests adjusting/omitting 'symbol', never start_line/end_line.
+    let literal_sym_miss = crate::run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "lib.rs",
+                "symbol": "alpha",
+                "target": "only_beta();",
+                "replacement": "changed();"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(literal_sym_miss.is_error);
+    assert!(
+        literal_sym_miss
+            .text
+            .contains("Exact match found outside symbol 'alpha' at L6 — adjust or omit 'symbol'.")
+            && !literal_sym_miss.text.contains("start_line/end_line"),
+        "symbol outside-match hint must not suggest start_line/end_line:\n{}",
+        literal_sym_miss.text
+    );
+
+    // 2. Regex miss inside symbol 'alpha' that matches in 'beta' also avoids start_line/end_line.
+    let regex_sym_miss = crate::run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "lib.rs",
+                "symbol": "alpha",
+                "target": r"only_beta\(\);",
+                "replacement": "changed();",
+                "regex": true
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(regex_sym_miss.is_error);
+    assert!(
+        regex_sym_miss
+            .text
+            .contains("regex matched outside symbol 'alpha' at L6 — adjust or omit 'symbol'.")
+            && !regex_sym_miss.text.contains("start_line/end_line"),
+        "symbol regex outside-match hint must not suggest start_line/end_line:\n{}",
+        regex_sym_miss.text
+    );
+
+    // 3. Anchored-range miss inside symbol 'alpha' that exists in 'beta' also avoids start_line/end_line.
+    let anchored_sym_miss = crate::run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "lib.rs",
+                "symbol": "alpha",
+                "target": "    only_beta();",
+                "end_target": "    other();",
+                "replacement": "    changed();"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(anchored_sym_miss.is_error);
+    assert!(
+        anchored_sym_miss
+            .text
+            .contains("start target found outside symbol 'alpha' at L6 — adjust or omit 'symbol'.")
+            && !anchored_sym_miss.text.contains("start_line/end_line"),
+        "symbol anchored outside-match hint must not suggest start_line/end_line:\n{}",
+        anchored_sym_miss.text
+    );
+
+    // 4. Manual start_line/end_line (without symbol) retains the original start_line/end_line guidance.
+    let manual_range_miss = crate::run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "lib.rs",
+                "start_line": 1,
+                "end_line": 3,
+                "target": "only_beta();",
+                "replacement": "changed();"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer),
+    )
+    .await;
+    assert!(manual_range_miss.is_error);
+    assert!(
+        manual_range_miss.text.contains(
+            "Exact match found outside range at L6 — adjust start_line/end_line or omit them."
+        ),
+        "manual range hint must remain unchanged:\n{}",
+        manual_range_miss.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), source);
+}

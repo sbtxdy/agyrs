@@ -106,9 +106,14 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
             .map(|&o| format_match_line_range(ctx.line_starts, o, ctx.norm_target.len(), "L"))
             .collect::<Vec<_>>()
             .join(", ");
-        return format!(
-            " Exact match found outside range at {hit_lines} — adjust start_line/end_line or omit them."
-        );
+        return match ctx.hunk.symbol.as_deref() {
+            Some(sym) => format!(
+                " Exact match found outside symbol '{sym}' at {hit_lines} — adjust or omit 'symbol'."
+            ),
+            None => format!(
+                " Exact match found outside range at {hit_lines} — adjust start_line/end_line or omit them."
+            ),
+        };
     }
 
     if let Some(ws) = ws_match.as_ref().filter(|m| m.outside_range) {
@@ -321,8 +326,13 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
             ctx.line_starts,
             &match_lines,
         );
+        let disambig_advice = if ctx.hunk.symbol.is_some() {
+            "Provide more surrounding context, omit 'symbol', or set replace_all: true."
+        } else {
+            "Provide start_line/end_line, more surrounding context, or set replace_all: true."
+        };
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: target matched {} times (lines: {lines}). Provide start_line/end_line, more surrounding context, or set replace_all: true.{snippets}",
+            "{} hunk #{}: target matched {} times (lines: {lines}). {disambig_advice}{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             found_offsets.len()

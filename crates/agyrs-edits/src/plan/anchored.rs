@@ -408,10 +408,15 @@ pub(crate) fn match_anchored_range_hunk(
             Vec::new()
         };
         let hint = if !global_hits.is_empty() {
-            format!(
-                " start target found at {} — adjust start_line/end_line or omit them.",
-                format_anchor_hit_lines(&global_hits, s_len, "L", 5)
-            )
+            let hit_lines = format_anchor_hit_lines(&global_hits, s_len, "L", 5);
+            match ctx.hunk.symbol.as_deref() {
+                Some(sym) => format!(
+                    " start target found outside symbol '{sym}' at {hit_lines} — adjust or omit 'symbol'."
+                ),
+                None => format!(
+                    " start target found at {hit_lines} — adjust start_line/end_line or omit them."
+                ),
+            }
         } else {
             build_anchored_miss_hint(&doc, ctx.norm_target, win_start, win_end)
         };
@@ -447,8 +452,13 @@ pub(crate) fn match_anchored_range_hunk(
                 doc.line_starts,
                 &start_matches,
             );
+            let disambig_advice = if ctx.hunk.symbol.is_some() {
+                "Omit 'symbol' or provide a more specific target."
+            } else {
+                "Provide start_line/end_line or a more specific target."
+            };
             return SingleHunkOutcome::Error(format!(
-                "{label}: start target matched {} times (lines: {lines}). Provide start_line/end_line or a more specific target.{snippets}",
+                "{label}: start target matched {} times (lines: {lines}). {disambig_advice}{snippets}",
                 start_matches.len()
             ));
         }
@@ -466,10 +476,15 @@ pub(crate) fn match_anchored_range_hunk(
             Vec::new()
         };
         let hint = if !forward_hits.is_empty() {
-            format!(
-                " end_target found at {} — adjust start_line/end_line or omit them.",
-                format_anchor_hit_lines(&forward_hits, e_len, "L", 5)
-            )
+            let hit_lines = format_anchor_hit_lines(&forward_hits, e_len, "L", 5);
+            match ctx.hunk.symbol.as_deref() {
+                Some(sym) => format!(
+                    " end_target found outside symbol '{sym}' at {hit_lines} — adjust or omit 'symbol'."
+                ),
+                None => format!(
+                    " end_target found at {hit_lines} — adjust start_line/end_line or omit them."
+                ),
+            }
         } else {
             build_anchored_miss_hint(&doc, &norm_end_target, min_end_block_start, win_end)
         };

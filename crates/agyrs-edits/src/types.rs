@@ -71,7 +71,7 @@ pub(crate) fn with_edit_state(
 }
 
 pub const MAX_EDITS_PER_CALL: usize = 100;
-pub const EXAMPLE_APPLY_EDITS: &str = r#"{"cwd":"C:\\path\\to\\repo","edits":[{"path":"src/index.ts","hunks":[{"target":"old","replacement":"new"}]}]}"#;
+pub(crate) const EXAMPLE_APPLY_EDITS: &str = r#"{"cwd":"C:\\path\\to\\repo","edits":[{"path":"src/index.ts","hunks":[{"target":"old","replacement":"new"}]}]}"#;
 
 pub(crate) const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -93,7 +93,7 @@ impl InsertMode {
 /// Verified coordinates from a parsed unified diff. Context lines anchor the match
 /// but are excluded from the byte ranges written to disk.
 #[derive(Debug, Clone)]
-pub struct PatchAnchor {
+pub(crate) struct PatchAnchor {
     pub(crate) old_start: Option<usize>,
     pub(crate) changes: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
 }
@@ -101,7 +101,7 @@ pub struct PatchAnchor {
 #[derive(Debug, Clone, Default)]
 pub struct EditHunk {
     /// Parsed unified-diff anchor and changed-run coordinates.
-    pub patch_anchor: Option<PatchAnchor>,
+    pub(crate) patch_anchor: Option<PatchAnchor>,
     pub target: String,
     pub replacement: String,
     pub symbol: Option<String>,

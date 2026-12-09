@@ -1,4 +1,4 @@
-//! Cross-platform filesystem helpers and path safety guards.
+//! Windows filesystem helpers, platform FS backend hooks, and path safety guards.
 
 use crate::lock_diagnostics::LockConflicts;
 use crate::types::MAX_EDIT_FILE_BYTES;

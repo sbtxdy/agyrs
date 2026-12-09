@@ -4,7 +4,7 @@ mod commit;
 mod journal;
 pub use journal::{
     close_checkpoint_session, has_active_checkpoints, run_checkpoint, run_checkpoint_with_services,
-    run_checkpoint_with_writable_dirs, sweep_orphan_tx_dirs,
+    sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;
@@ -40,7 +40,7 @@ use crate::types::{EditEffects, VerifyStatus, with_edit_state};
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -57,10 +57,9 @@ pub use crate::services::{
     VerifyRunner, check_verify_permission,
 };
 pub use crate::types::{
-    ApplyEditsRequest, EXAMPLE_APPLY_EDITS, EditHunk, FileEditInput, InsertMode,
-    MAX_EDITS_PER_CALL, PatchAnchor, SyntaxCheckMode, VerifyShell, VerifySpec,
+    ApplyEditsRequest, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL, SyntaxCheckMode,
+    VerifyShell, VerifySpec,
 };
-pub use agyrs_verify::{StandaloneVerifyConfig, run_standalone_verify};
 
 pub async fn run_apply_edits(
     args: Value,
@@ -118,7 +117,8 @@ pub async fn run_apply_edits_with_services(
     run_apply_edits_request_with_services(request, base_cwd, config, ast_analyzer, services).await
 }
 
-pub async fn run_apply_edits_request(
+#[cfg(test)]
+pub(crate) async fn run_apply_edits_request(
     request: ApplyEditsRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
@@ -152,12 +152,13 @@ pub async fn run_apply_edits_request_with_services(
     .await
 }
 
-pub async fn run_apply_edits_request_with_read_only_dirs(
+#[cfg(test)]
+pub(crate) async fn run_apply_edits_request_with_read_only_dirs(
     request: ApplyEditsRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
-    extra_read_only_dirs: &[PathBuf],
+    extra_read_only_dirs: &[std::path::PathBuf],
 ) -> ToolOutput {
     run_apply_edits_request_with_services(
         request,

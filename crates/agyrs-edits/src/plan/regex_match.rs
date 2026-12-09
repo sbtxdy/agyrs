@@ -245,9 +245,15 @@ fn build_regex_not_found_error(
             .find(|m| !m.is_empty())
     {
         let hit_label = format_match_line_range(ctx.line_starts, m.start(), m.len(), "L");
-        hint_section.push_str(&format!(
-            "\n  Hint: regex matched outside range at {hit_label} — adjust start_line/end_line or omit them."
-        ));
+        let outside_msg = match ctx.hunk.symbol.as_deref() {
+            Some(sym) => format!(
+                "\n  Hint: regex matched outside symbol '{sym}' at {hit_label} — adjust or omit 'symbol'."
+            ),
+            None => format!(
+                "\n  Hint: regex matched outside range at {hit_label} — adjust start_line/end_line or omit them."
+            ),
+        };
+        hint_section.push_str(&outside_msg);
     }
 
     let line_count = get_content_line_count(ctx.normalized_content, ctx.line_starts);
@@ -404,8 +410,13 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
             ctx.line_starts,
             &match_lines,
         );
+        let disambig_advice = if ctx.hunk.symbol.is_some() {
+            "Narrow the pattern, omit 'symbol', or set replace_all: true."
+        } else {
+            "Provide start_line/end_line, narrow the pattern, or set replace_all: true."
+        };
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: regex matched {} times (lines: {lines}). Provide start_line/end_line, narrow the pattern, or set replace_all: true.{snippets}",
+            "{} hunk #{}: regex matched {} times (lines: {lines}). {disambig_advice}{snippets}",
             ctx.display_path,
             ctx.idx + 1,
             spans.len()

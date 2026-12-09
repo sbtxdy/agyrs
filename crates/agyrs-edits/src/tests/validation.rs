@@ -781,6 +781,7 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
     let upper = agyrs_core::limits::compute_max_verify_chars_upper(max_bytes);
     let low = parse_apply_edits_from_json(
         &json!({
+            "verify": "echo ok",
             "max_verify_chars": 50,
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
         }),
@@ -794,6 +795,7 @@ async fn max_verify_chars_rejects_invalid_types_and_non_positive_values() {
 
     let high = parse_apply_edits_from_json(
         &json!({
+            "verify": "echo ok",
             "max_verify_chars": 999_999,
             "edits": [{ "path": "app.txt", "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }] }]
         }),
@@ -1599,4 +1601,181 @@ async fn regex_flag_g_and_verify_foreground_wait_ms_validation_rules() {
         "null verify_foreground_wait_ms must be treated as omitted: {}",
         null_wait.text
     );
+}
+
+#[tokio::test]
+async fn orphaned_verify_options_require_verify_in_json_and_typed_entries() {
+    let dir = TestDir::new("orphaned-verify-opts");
+    let file = dir.path().join("app.txt");
+    let orig = "hello = 1\n";
+    fs::write(&file, orig).expect("seed app.txt");
+    let edit_entry = json!({
+        "path": "app.txt",
+        "hunks": [{ "target": "hello = 1", "replacement": "hello = 2" }]
+    });
+
+    // 1. JSON path (including dry_run and verify: null) rejects orphaned rollback_on_verify_fail: true,
+    //    verify_timeout_ms, and max_verify_chars without touching disk.
+    for (extra, expected_key) in [
+        (
+            json!({ "rollback_on_verify_fail": true }),
+            "rollback_on_verify_fail",
+        ),
+        (
+            json!({ "verify": null, "rollback_on_verify_fail": true, "dry_run": true }),
+            "rollback_on_verify_fail",
+        ),
+        (json!({ "verify_timeout_ms": 10_000 }), "verify_timeout_ms"),
+        (
+            json!({ "verify": null, "verify_timeout_ms": 10_000 }),
+            "verify_timeout_ms",
+        ),
+        (json!({ "max_verify_chars": 500 }), "max_verify_chars"),
+        (
+            json!({ "verify": null, "max_verify_chars": 500 }),
+            "max_verify_chars",
+        ),
+    ] {
+        let mut payload = json!({ "edits": [edit_entry.clone()] });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+
+        let parsed_err = parse_apply_edits_from_json(&payload, default_cfg().inline_max_bytes)
+            .expect_err("parse_apply_edits_from_json must reject orphaned verify option");
+        assert!(
+            parsed_err.is_error
+                && parsed_err.text.contains("[effects: none]")
+                && parsed_err.text.contains(expected_key)
+                && parsed_err.text.contains("requires 'verify'"),
+            "unexpected parse error for {extra}: {}",
+            parsed_err.text
+        );
+
+        let out = run_apply_edits(payload, dir.path(), default_cfg()).await;
+        assert!(
+            out.is_error
+                && out.text.contains("[effects: none]")
+                && out.text.contains(expected_key)
+                && out.text.contains("requires 'verify'"),
+            "unexpected run_apply_edits error for {extra}: {}",
+            out.text
+        );
+        let state = out.structured_content.as_ref().expect("structured state");
+        assert_eq!(state["effects"], "none");
+        assert_eq!(state["verify_status"], "not_run");
+    }
+
+    // Multiple orphaned verify options report all present keys cleanly.
+    let combo_out = run_apply_edits(
+        json!({
+            "rollback_on_verify_fail": true,
+            "verify_timeout_ms": 10_000,
+            "max_verify_chars": 500,
+            "edits": [edit_entry.clone()]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        combo_out.is_error
+            && combo_out.text.contains("[effects: none]")
+            && combo_out.text.contains("rollback_on_verify_fail")
+            && combo_out.text.contains("verify_timeout_ms")
+            && combo_out.text.contains("max_verify_chars")
+            && combo_out.text.contains("require 'verify'"),
+        "unexpected multi-option orphaned error: {}",
+        combo_out.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+
+    // 2. Typed ApplyEditsRequest path rejects orphaned verify options without touching disk.
+    let base_typed = || ApplyEditsRequest {
+        edits: vec![FileEditInput {
+            path: "app.txt".to_string(),
+            hunks: vec![EditHunk {
+                target: "hello = 1".to_string(),
+                replacement: "hello = 2".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (req, expected_key) in [
+        (
+            ApplyEditsRequest {
+                rollback_on_verify_fail: true,
+                ..base_typed()
+            },
+            "rollback_on_verify_fail",
+        ),
+        (
+            ApplyEditsRequest {
+                verify_timeout_ms: Some(10_000),
+                ..base_typed()
+            },
+            "verify_timeout_ms",
+        ),
+        (
+            ApplyEditsRequest {
+                max_verify_chars: Some(500),
+                ..base_typed()
+            },
+            "max_verify_chars",
+        ),
+    ] {
+        let out = run_apply_edits_request(req, dir.path(), default_cfg(), None).await;
+        assert!(
+            out.is_error
+                && out.text.contains("[effects: none]")
+                && out.text.contains(expected_key)
+                && out.text.contains("requires 'verify'"),
+            "unexpected typed error for {expected_key}: {}",
+            out.text
+        );
+        let state = out.structured_content.as_ref().expect("structured state");
+        assert_eq!(state["effects"], "none");
+        assert_eq!(state["verify_status"], "not_run");
+    }
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+
+    // 3. Explicit nulls and rollback_on_verify_fail: false remain allowed without verify.
+    let allowed_json = run_apply_edits(
+        json!({
+            "dry_run": true,
+            "verify": null,
+            "rollback_on_verify_fail": false,
+            "verify_timeout_ms": null,
+            "max_verify_chars": null,
+            "edits": [edit_entry]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !allowed_json.is_error,
+        "false/null verify options without verify must remain allowed: {}",
+        allowed_json.text
+    );
+
+    let allowed_typed = run_apply_edits_request(
+        ApplyEditsRequest {
+            dry_run: true,
+            ..base_typed()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        !allowed_typed.is_error,
+        "default typed request without verify must remain allowed: {}",
+        allowed_typed.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
 }

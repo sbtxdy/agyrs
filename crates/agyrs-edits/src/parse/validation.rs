@@ -351,6 +351,34 @@ fn validate_verify_timeout_conflict(
     Ok(())
 }
 
+fn validate_verify_consistency(
+    verify: Option<&VerifySpec>,
+    rollback_on_verify_fail: bool,
+    verify_timeout_ms: Option<u64>,
+    max_verify_chars: Option<usize>,
+    max_bytes: usize,
+) -> Result<(), ToolOutput> {
+    if verify.is_some() {
+        return Ok(());
+    }
+    let mut orphaned = Vec::new();
+    if rollback_on_verify_fail {
+        orphaned.push("'rollback_on_verify_fail: true'");
+    }
+    if verify_timeout_ms.is_some() {
+        orphaned.push("'verify_timeout_ms'");
+    }
+    if max_verify_chars.is_some() {
+        orphaned.push("'max_verify_chars'");
+    }
+    let detail = match orphaned.as_slice() {
+        [] => return Ok(()),
+        [single] => format!("{single} requires 'verify'."),
+        many => format!("{} require 'verify'.", many.join(", ")),
+    };
+    Err(validation_example_err(&detail, max_bytes))
+}
+
 /// Parses untyped JSON arguments into a strongly-typed [`ApplyEditsRequest`], detecting
 /// host serialization corruption and hunk alias conflicts while preserving exact diagnostics.
 pub fn parse_apply_edits_from_json(
@@ -381,6 +409,13 @@ pub fn parse_apply_edits_from_json(
     let parsed_edits = parse_and_normalize_input_edits(obj.get("edits"), max_bytes)?;
     let opts = validate_top_level_options(obj, max_bytes)?;
     let verify = parse_verify_spec_json(obj, opts.verify_foreground_wait_ms, max_bytes)?;
+    validate_verify_consistency(
+        verify.as_ref(),
+        opts.rollback_on_verify_fail,
+        opts.verify_timeout_ms,
+        opts.max_verify_chars,
+        max_bytes,
+    )?;
     validate_verify_timeout_conflict(
         opts.verify_timeout_ms,
         verify.as_ref().and_then(|v| v.timeout_ms),
@@ -543,6 +578,13 @@ pub(crate) fn prepare_request_batch(
         ));
     }
 
+    validate_verify_consistency(
+        request.verify.as_ref(),
+        request.rollback_on_verify_fail,
+        request.verify_timeout_ms,
+        request.max_verify_chars,
+        max_bytes,
+    )?;
     validate_verify_timeout_conflict(
         request.verify_timeout_ms,
         request.verify.as_ref().and_then(|v| v.timeout_ms),
