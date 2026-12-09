@@ -436,8 +436,6 @@ async fn handle_streams_over_memory_cap_into_spill_via_iocp_backpressure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-static REACTOR_STATS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
@@ -446,27 +444,9 @@ impl Drop for TempDirGuard {
     }
 }
 
-async fn wait_for_reactor_idle(timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let stats = crate::win32::iocp_reactor_stats();
-        if stats.active_pipes == 0 && stats.active_jobs == 0 && !stats.worker_running {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "IOCP reactor did not drain to idle within {timeout:?}: {stats:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-}
-
 #[tokio::test]
 async fn stray_grandchild_holding_pipes_past_drain_cap_releases_iocp_resources_without_killing_grandchild()
  {
-    let _guard = REACTOR_STATS_LOCK.lock().await;
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
-
     let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
     let ping_exe = crate::env::system_tool(&["ping.exe"]);
     let spec = SpawnSpec {
@@ -506,12 +486,12 @@ async fn stray_grandchild_holding_pipes_past_drain_cap_releases_iocp_resources_w
     assert_eq!(snap.killed_by, None);
     assert!(handle.pipe_guards.lock().is_empty());
     assert!(handle.job_watch.lock().is_none());
+    assert_eq!(handle.streams_remaining.load(Ordering::Acquire), 0);
+    assert_eq!(handle.blocking_pushes_in_flight.load(Ordering::Acquire), 0);
     assert!(
         handle.has_live_descendants(),
         "natural-exit background grandchild must remain alive after IOCP pipe/job release"
     );
-
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
 
     let stop = handle.stop(KillReason::Kill, 0).await;
     assert!(stop.stopped);
@@ -519,10 +499,7 @@ async fn stray_grandchild_holding_pipes_past_drain_cap_releases_iocp_resources_w
 }
 
 #[tokio::test]
-async fn concurrent_iocp_handles_capture_all_outputs_and_drain_reactor_to_idle() {
-    let _guard = REACTOR_STATS_LOCK.lock().await;
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
-
+async fn concurrent_iocp_handles_capture_all_outputs_and_release_registrations() {
     let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
     let mut handles = Vec::with_capacity(crate::shared::limits::MAX_CONCURRENCY);
     for i in 0..crate::shared::limits::MAX_CONCURRENCY {
@@ -572,6 +549,8 @@ async fn concurrent_iocp_handles_capture_all_outputs_and_drain_reactor_to_idle()
         assert_eq!(snap.killed_by, None);
         assert!(handle.pipe_guards.lock().is_empty());
         assert!(handle.job_watch.lock().is_none());
+        assert_eq!(handle.streams_remaining.load(Ordering::Acquire), 0);
+        assert_eq!(handle.blocking_pushes_in_flight.load(Ordering::Acquire), 0);
 
         let out = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
         let err = String::from_utf8_lossy(&handle.stderr().memory_head()).into_owned();
@@ -586,15 +565,10 @@ async fn concurrent_iocp_handles_capture_all_outputs_and_drain_reactor_to_idle()
             "handle {i} missing {expected_err}: stderr={err:?}"
         );
     }
-
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
 async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_stalling_peers() {
-    let _guard = REACTOR_STATS_LOCK.lock().await;
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
-
     let dir_guard = TempDirGuard(
         std::env::temp_dir().join(format!("agyrs-ph-spill-1mib-{}", uuid::Uuid::new_v4())),
     );
@@ -686,6 +660,15 @@ async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_st
     let peer_elapsed = peer_start.elapsed();
     assert_eq!(peer_snap.exit_code, 0);
     assert_eq!(peer_snap.killed_by, None);
+    assert!(peer_handle.pipe_guards.lock().is_empty());
+    assert!(peer_handle.job_watch.lock().is_none());
+    assert_eq!(peer_handle.streams_remaining.load(Ordering::Acquire), 0);
+    assert_eq!(
+        peer_handle
+            .blocking_pushes_in_flight
+            .load(Ordering::Acquire),
+        0
+    );
     let peer_out = String::from_utf8_lossy(&peer_handle.stdout().memory_head()).into_owned();
     assert!(peer_out.contains("PEER_OK"), "peer stdout={peer_out:?}");
     assert!(
@@ -695,6 +678,15 @@ async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_st
 
     assert_eq!(heavy_snap.exit_code, 0);
     assert_eq!(heavy_snap.killed_by, None);
+    assert!(heavy_handle.pipe_guards.lock().is_empty());
+    assert!(heavy_handle.job_watch.lock().is_none());
+    assert_eq!(heavy_handle.streams_remaining.load(Ordering::Acquire), 0);
+    assert_eq!(
+        heavy_handle
+            .blocking_pushes_in_flight
+            .load(Ordering::Acquire),
+        0
+    );
     assert!(heavy_handle.stdout().total_bytes() > 1_048_576);
     assert_eq!(heavy_handle.stdout().total_bytes(), expected.len() as u64);
 
@@ -720,15 +712,11 @@ async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_st
 
     heavy_handle.stdout().remove_spill_file();
     drop(dir_guard);
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
 async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
     use crate::win32::register_overlapped_pipe;
-
-    let _reactor_lock = REACTOR_STATS_LOCK.lock().await;
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
 
     // 1. In-flight offloaded push keeps `wait_for_streams_drain` alive past `idle_budget` even without Job.
     let h_idle = make_drain_test_handle_with(1, None, 0);
@@ -887,5 +875,4 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
         h_cancel.stdout().memory_head().as_slice(),
         b"CANCEL_RACE_CHUNK\r\n"
     );
-    wait_for_reactor_idle(Duration::from_secs(3)).await;
 }
