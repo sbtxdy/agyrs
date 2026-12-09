@@ -335,4 +335,115 @@ mod tests {
             clean_prep.body_text
         );
     }
+
+    use proptest::prelude::*;
+
+    fn template_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum LogTemplateItem {
+        Tick(u16),
+        Block(u16),
+        SourceLoc,
+        CausedBy,
+        Plain(u16),
+    }
+
+    fn log_template_item_strategy() -> impl Strategy<Value = LogTemplateItem> {
+        prop_oneof![
+            3 => any::<u16>().prop_map(LogTemplateItem::Tick),
+            2 => any::<u16>().prop_map(LogTemplateItem::Block),
+            1 => Just(LogTemplateItem::SourceLoc),
+            1 => Just(LogTemplateItem::CausedBy),
+            1 => any::<u16>().prop_map(LogTemplateItem::Plain),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(template_prop_cfg())]
+
+        #[test]
+        fn prop_fold_repetitive_log_templates_non_expanding_preserves_protected_and_idempotent(
+            items in prop::collection::vec(log_template_item_strategy(), 0..35),
+            tail_seed in 0u32..1000,
+        ) {
+            let mut lines = Vec::new();
+            for item in items {
+                match item {
+                    LogTemplateItem::Tick(n) => {
+                        lines.push(format!(
+                            "2026-12-09T10:15:01Z INFO polling worker #{n} hash 0xdeadbeef{n:04x} took {n}ms"
+                        ));
+                    }
+                    LogTemplateItem::Block(n) => {
+                        lines.push(format!(
+                            "10:01:02 STEP A job 11111111-2222-3333-4444-{n:012x} pending"
+                        ));
+                        lines.push(format!("10:01:02 STEP B waiting {n}ms before retry"));
+                    }
+                    LogTemplateItem::SourceLoc => {
+                        lines.push("src/foo.rs:12:3: type mismatch".to_string());
+                    }
+                    LogTemplateItem::CausedBy => {
+                        lines.push("Caused by: upstream connection reset".to_string());
+                    }
+                    LogTemplateItem::Plain(n) => {
+                        lines.push(format!("unique plain entry #{n} alpha_beta"));
+                    }
+                }
+            }
+            for i in 0..PROTECTED_TAIL_LINES {
+                lines.push(format!(
+                    "10:02:{i:02} TAIL_PROTECTED_{tail_seed}_{i} took {i}ms"
+                ));
+            }
+
+            let expected_src_count = lines
+                .iter()
+                .filter(|l| l.as_str() == "src/foo.rs:12:3: type mismatch")
+                .count();
+            let expected_caused_count = lines
+                .iter()
+                .filter(|l| l.as_str() == "Caused by: upstream connection reset")
+                .count();
+            let expected_tail = lines[lines.len().saturating_sub(PROTECTED_TAIL_LINES)..].to_vec();
+            let orig_chars = total_chars(&lines);
+
+            let folded = fold_repetitive_log_templates(lines);
+            prop_assert!(
+                total_chars(&folded) <= orig_chars,
+                "template fold expanded output: {} > {}",
+                total_chars(&folded),
+                orig_chars
+            );
+            prop_assert_eq!(
+                folded
+                    .iter()
+                    .filter(|l| l.as_str() == "src/foo.rs:12:3: type mismatch")
+                    .count(),
+                expected_src_count
+            );
+            prop_assert_eq!(
+                folded
+                    .iter()
+                    .filter(|l| l.as_str() == "Caused by: upstream connection reset")
+                    .count(),
+                expected_caused_count
+            );
+            prop_assert!(folded.len() >= PROTECTED_TAIL_LINES);
+            prop_assert_eq!(
+                &folded[folded.len() - PROTECTED_TAIL_LINES..],
+                expected_tail.as_slice()
+            );
+
+            let folded_twice = fold_repetitive_log_templates(folded.clone());
+            prop_assert_eq!(folded_twice, folded, "fold_repetitive_log_templates is not idempotent");
+        }
+    }
 }

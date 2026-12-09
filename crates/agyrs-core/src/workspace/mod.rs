@@ -1727,25 +1727,43 @@ mod tests {
         repo.full_catalog_sync(true, true);
         assert!(!repo.read_state().has_symlinks);
 
-        // Best-effort file symlink replacement when Developer Mode / SeCreateSymbolicLinkPrivilege is enabled.
+        // File symlink replacement when Developer Mode / SeCreateSymbolicLinkPrivilege is enabled.
         fs::remove_file(&keep).unwrap();
-        if std::os::windows::fs::symlink_file(&outside_secret, &keep).is_ok() {
-            repo.deliver_notify_event_for_test(Event {
-                kind: EventKind::Modify(ModifyKind::Any),
-                paths: vec![keep.clone()],
-                attrs: Default::default(),
-            });
-            repo.sync_if_needed(true);
-            let st = repo.read_state();
-            assert!(
-                st.has_symlinks,
-                "replacing tracked file with symlink must set has_symlinks"
-            );
-            assert!(
-                !st.path_to_idx.contains_key("keep.rs"),
-                "symlinked file must not remain indexed as a regular file"
-            );
-            let _ = fs::remove_file(&keep);
+        match std::os::windows::fs::symlink_file(&outside_secret, &keep) {
+            Ok(()) => {
+                repo.deliver_notify_event_for_test(Event {
+                    kind: EventKind::Modify(ModifyKind::Any),
+                    paths: vec![keep.clone()],
+                    attrs: Default::default(),
+                });
+                repo.sync_if_needed(true);
+                let st = repo.read_state();
+                assert!(
+                    st.has_symlinks,
+                    "replacing tracked file with symlink must set has_symlinks"
+                );
+                assert!(
+                    !st.path_to_idx.contains_key("keep.rs"),
+                    "symlinked file must not remain indexed as a regular file"
+                );
+                let _ = fs::remove_file(&keep);
+            }
+            Err(err) => {
+                let require = crate::env_flags::env_var_is_truthy("CI")
+                    || crate::env_flags::env_var_is_truthy("AGYRS_REQUIRE_SYMLINKS");
+                let is_win_priv_err = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314);
+                if require || !is_win_priv_err {
+                    let _ = fs::remove_dir_all(&root);
+                    let _ = fs::remove_dir_all(&outside);
+                    panic!(
+                        "dirty_refresh_marks_has_symlinks_when_tracked_entry_replaced_by_junction_or_symlink: file symlink creation failed: {err}"
+                    );
+                }
+                eprintln!(
+                    "[SKIP] dirty_refresh_marks_has_symlinks_when_tracked_entry_replaced_by_junction_or_symlink file symlink phase: unprivileged Windows symlink creation unavailable ({err})"
+                );
+            }
         }
 
         let _ = fs::remove_dir_all(&root);

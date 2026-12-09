@@ -380,6 +380,59 @@ fn compacts_3_5_mib_ansi_fail_log_accurately() {
     assert!(rendered.contains("src/lib.rs:42:5"));
 }
 
+#[test]
+fn compiler_warning_headers_and_sections_are_excluded_from_error_signals() {
+    for warn_line in [
+        "warning: unused variable: `x`",
+        "warning[dead_code]: function `helper` is never used",
+        "src/foo.c:12:5: warning: implicit declaration of function 'bar'",
+        "src/W0.cs(10,5): warning CS0168: unused",
+        "src/W0.ts(10,2): warning unused declaration",
+        "@pkg/web:build: warning: unused export",
+    ] {
+        assert!(
+            is_compiler_warning_header(warn_line),
+            "expected warning header: {warn_line}"
+        );
+        assert_eq!(
+            classify_failure_line(warn_line),
+            FailureLineSignal::None,
+            "single-line warning must not classify as Error: {warn_line}"
+        );
+    }
+
+    for non_warn in [
+        "error[E0308]: mismatched types",
+        "src/foo.c:12:5: error: warning is treated as error",
+        "src/Real.cs(22,3): error CS0103: does not exist",
+        "error: warning: bad",
+    ] {
+        assert!(
+            !is_compiler_warning_header(non_warn),
+            "error line must not match warning header: {non_warn}"
+        );
+    }
+
+    let lines: Vec<String> = [
+        "warning: unused variable: `w`",
+        " --> src/w.rs:12:5",
+        "  |",
+        "12 | let w = 1;",
+        "  |     ^",
+        "  = note: `#[warn(unused_variables)]` on by default",
+        "error[E0308]: mismatched types",
+        " --> src/real.rs:42:9",
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+    let marks = mark_warning_section_lines(&lines);
+    assert_eq!(
+        marks,
+        vec![false, true, true, true, true, true, false, false]
+    );
+}
+
 use proptest::prelude::*;
 
 fn verify_prop_cfg() -> ProptestConfig {
@@ -501,5 +554,56 @@ proptest! {
         let got = normalize_and_fold_failure_lines(&stdout, &stderr);
         let expected = reference_fail_lines(&stdout, &stderr);
         prop_assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn normalize_and_fold_failure_lines_preserves_errors_panics_tail_without_bloat(
+        pre_parts in prop::collection::vec(verify_stream_token_strategy(), 0..24),
+        mid_parts in prop::collection::vec(verify_stream_token_strategy(), 0..16),
+    ) {
+        let mut stdout = pre_parts.concat();
+        if !stdout.is_empty() && !stdout.ends_with('\n') {
+            stdout.push('\n');
+        }
+        stdout.push_str("error[E0001]: sample failure\n");
+        let mut stderr = mid_parts.concat();
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str("thread 'worker' panicked at src/main.rs:9:5:\n");
+
+        let mut tail_lines = Vec::with_capacity(PROTECTED_TAIL_LINES);
+        for i in 0..PROTECTED_TAIL_LINES {
+            let line = format!("   Compiling tail_crate_{i:02} v0.1.0 (padding padding padding)");
+            stderr.push_str(&line);
+            stderr.push('\n');
+            tail_lines.push(line);
+        }
+
+        let got = normalize_and_fold_failure_lines(&stdout, &stderr);
+        let joined = got.join("\n");
+        let raw_bound = stdout.chars().count()
+            + stderr.chars().count()
+            + usize::from(!stdout.is_empty() && !stderr.is_empty() && !stdout.ends_with('\n'));
+        prop_assert!(
+            joined.chars().count() <= raw_bound,
+            "output expanded: {} > {}",
+            joined.chars().count(),
+            raw_bound
+        );
+        prop_assert!(
+            got.iter().any(|l| l == "error[E0001]: sample failure"),
+            "lost error[E0001]: {got:?}"
+        );
+        prop_assert!(
+            got.iter().any(|l| l == "thread 'worker' panicked at src/main.rs:9:5:"),
+            "lost panic line: {got:?}"
+        );
+        prop_assert!(got.len() >= PROTECTED_TAIL_LINES);
+        prop_assert_eq!(
+            &got[got.len() - PROTECTED_TAIL_LINES..],
+            tail_lines.as_slice(),
+            "protected tail altered or folded"
+        );
     }
 }

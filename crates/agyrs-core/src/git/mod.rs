@@ -1201,10 +1201,95 @@ mod tests {
         "no-trailer",
     ];
 
+    fn git_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum QuoteStyle {
+        Unquoted,
+        Single,
+        Double,
+    }
+
+    fn quote_style_strategy() -> impl Strategy<Value = QuoteStyle> {
+        prop_oneof![
+            Just(QuoteStyle::Unquoted),
+            Just(QuoteStyle::Single),
+            Just(QuoteStyle::Double),
+        ]
+    }
+
+    fn serialize_token_for_git_args(tok: &str, style: QuoteStyle) -> String {
+        let effective = match style {
+            QuoteStyle::Unquoted
+                if !tok
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '\'' || c == '"') =>
+            {
+                QuoteStyle::Unquoted
+            }
+            QuoteStyle::Single if !tok.contains('\'') => QuoteStyle::Single,
+            _ => QuoteStyle::Double,
+        };
+        match effective {
+            QuoteStyle::Unquoted => tok.to_string(),
+            QuoteStyle::Single => format!("'{tok}'"),
+            QuoteStyle::Double => {
+                let mut out = String::with_capacity(tok.len() + 2);
+                out.push('"');
+                for ch in tok.chars() {
+                    if ch == '\\' || ch == '"' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+                out
+            }
+        }
+    }
+
+    fn token_fragment_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just("a"),
+                Just("b"),
+                Just("-"),
+                Just(r"\"),
+                Just("\""),
+                Just("'"),
+                Just(" "),
+                Just("\t"),
+                Just("中文"),
+                Just("🚀"),
+            ],
+            1..8,
+        )
+        .prop_map(|v| v.concat())
+    }
+
     proptest! {
+        #![proptest_config(git_prop_cfg())]
+
         #[test]
         fn prop_tokenize_args_never_panics_on_quotes_escapes_and_whitespace(
-            chars in proptest::collection::vec(
+            token_specs in prop::collection::vec(
+                (
+                    token_fragment_strategy(),
+                    quote_style_strategy(),
+                    prop::sample::select(&[" ", "  ", "\t", "\n"][..]),
+                ),
+                0..10,
+            ),
+            leading_ws in prop::sample::select(&["", " ", "\t"][..]),
+            trailing_ws in prop::sample::select(&["", " ", "\n"][..]),
+            noisy_bytes in proptest::collection::vec(any::<u8>(), 0..96),
+            noisy_chars in proptest::collection::vec(
                 prop_oneof![
                     Just('"'),
                     Just('\''),
@@ -1213,21 +1298,33 @@ mod tests {
                     Just('\t'),
                     Just('\n'),
                     Just('a'),
-                    Just('b'),
                     Just('-'),
+                    Just('中'),
                 ],
-                0..64,
-            )
+                0..48,
+            ),
         ) {
-            let input: String = chars.into_iter().collect();
-            let res = tokenize_args(&input);
-            if !input.contains('\'') && !input.contains('\\') {
-                let quotes = input.bytes().filter(|&b| b == b'"').count();
-                if quotes % 2 == 1 {
-                    prop_assert!(res.is_err());
-                } else {
-                    prop_assert!(res.is_ok());
+            // (1) Exact roundtrip from serialized unquoted/single-quoted/double-quoted/backslash tokens.
+            let mut cmdline = String::from(leading_ws);
+            let mut expected = Vec::with_capacity(token_specs.len());
+            for (idx, (tok, style, sep)) in token_specs.iter().enumerate() {
+                if idx > 0 {
+                    cmdline.push_str(sep);
                 }
+                cmdline.push_str(&serialize_token_for_git_args(tok, *style));
+                expected.push(tok.clone());
+            }
+            cmdline.push_str(trailing_ws);
+            prop_assert_eq!(tokenize_args(&cmdline), Ok(expected));
+
+            // (2) Arbitrary messy lossy bytes & mixed quote/escape streams never panic.
+            let lossy_noisy = String::from_utf8_lossy(&noisy_bytes);
+            if let Ok(toks) = tokenize_args(&lossy_noisy) {
+                prop_assert!(toks.iter().all(|t| !t.is_empty()));
+            }
+            let char_noisy: String = noisy_chars.into_iter().collect();
+            if let Ok(toks) = tokenize_args(&char_noisy) {
+                prop_assert!(toks.iter().all(|t| !t.is_empty()));
             }
         }
 
@@ -1276,37 +1373,37 @@ mod tests {
                 "expected unterminated quote to fail: {input:?}"
             );
         }
+    }
 
-        #[test]
-        fn prop_branch_and_tag_reject_dangerous_long_option_prefixes(
-            is_branch in any::<bool>(),
-            flag_idx in 0usize..24,
-            prefix_seed in 1usize..32,
-            with_list in any::<bool>(),
-            with_eq_val in any::<bool>(),
-        ) {
-            let (subcmd, flags): (&str, &[&str]) = if is_branch {
-                ("branch", BRANCH_DANGEROUS_LONG_FLAGS)
-            } else {
-                ("tag", TAG_DANGEROUS_LONG_FLAGS)
-            };
-            let flag = flags[flag_idx % flags.len()];
-            let prefix_len = ((prefix_seed - 1) % flag.len()) + 1;
-            let prefix = &flag[..prefix_len];
-            let opt = if with_eq_val {
-                format!("--{prefix}=val")
-            } else {
-                format!("--{prefix}")
-            };
-            let query = if with_list {
-                format!("{subcmd} --list {opt} target")
-            } else {
-                format!("{subcmd} {opt} target")
-            };
-            prop_assert!(
-                validate_readonly_git_args(&query).is_err(),
-                "expected dangerous prefix query to be rejected: {query}"
-            );
+    #[test]
+    fn branch_and_tag_reject_all_dangerous_long_option_prefixes() {
+        for (subcmd, flags) in [
+            ("branch", BRANCH_DANGEROUS_LONG_FLAGS),
+            ("tag", TAG_DANGEROUS_LONG_FLAGS),
+        ] {
+            for flag in flags {
+                for prefix_len in 1..=flag.len() {
+                    let prefix = &flag[..prefix_len];
+                    for with_eq_val in [false, true] {
+                        let opt = if with_eq_val {
+                            format!("--{prefix}=val")
+                        } else {
+                            format!("--{prefix}")
+                        };
+                        for with_list in [false, true] {
+                            let query = if with_list {
+                                format!("{subcmd} --list {opt} target")
+                            } else {
+                                format!("{subcmd} {opt} target")
+                            };
+                            assert!(
+                                validate_readonly_git_args(&query).is_err(),
+                                "expected dangerous prefix query to be rejected: {query}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

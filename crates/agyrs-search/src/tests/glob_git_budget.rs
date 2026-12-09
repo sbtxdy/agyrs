@@ -132,14 +132,15 @@ async fn git_security_blocks_hostile_payloads() {
 #[tokio::test]
 async fn git_readonly_check_ignore_and_grep_exit_1() {
     let ws = TempWorkspace::new("git-readonly");
-    let ci_active = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let require_env = agyrs_core::env_flags::env_var_is_truthy("CI")
+        || agyrs_core::env_flags::env_var_is_truthy("AGYRS_REQUIRE_ENV_TESTS");
     let init_status = match std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&ws.root)
         .status()
     {
         Ok(status) => status,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !ci_active => {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require_env => {
             eprintln!("[SKIP] git_readonly_check_ignore_and_grep_exit_1: `git` not found in PATH");
             return;
         }
@@ -278,14 +279,15 @@ async fn git_query_rejects_regular_file_path_with_actionable_error() {
 #[tokio::test]
 async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
     let ws = TempWorkspace::new("git-max-results");
-    let ci_active = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let require_env = agyrs_core::env_flags::env_var_is_truthy("CI")
+        || agyrs_core::env_flags::env_var_is_truthy("AGYRS_REQUIRE_ENV_TESTS");
     let init_status = match std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&ws.root)
         .status()
     {
         Ok(status) => status,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !ci_active => {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require_env => {
             eprintln!(
                 "[SKIP] git_query_honors_explicit_max_results_and_validates_max_line_chars: `git` not found in PATH"
             );

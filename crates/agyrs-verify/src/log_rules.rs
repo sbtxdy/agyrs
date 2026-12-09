@@ -179,6 +179,91 @@ pub(crate) fn is_error_path_line(raw_line: &str) -> bool {
     .is_match(raw_line)
 }
 
+fn has_compiler_error_keyword(line: &str) -> bool {
+    static_re!(
+        r"(?i)(?:\berr!|\b(?:errors?|fatal|panic(?:ked)?|exception|traceback)\b|compilation error|caused by:)"
+    )
+    .is_match(line)
+}
+
+fn matches_warning_header_shape(trimmed: &str) -> bool {
+    static_re!(
+        r"(?i)^(?:warning(?:\[[^\]]+\])?:|.+?\S:\d+(?::\d+)?:\s*warning(?::|\[[^\]]+\]:|\s|$)|.+?\S\(\d+(?:,\d+)?\):\s*warning(?::|\[[^\]]+\]:|\s|$))"
+    )
+    .is_match(trimmed)
+}
+
+pub(crate) fn is_compiler_warning_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"warning"))
+        || has_compiler_error_keyword(trimmed)
+    {
+        return false;
+    }
+    matches_warning_header_shape(trimmed)
+        || strip_monorepo_prefix(trimmed)
+            .is_some_and(|(_, inner)| matches_warning_header_shape(inner))
+}
+
+fn is_explicit_compiler_error_start(trimmed: &str) -> bool {
+    static_re!(
+        r"(?i)^(?:(?:fatal\s+)?error(?:\[[^\]]+\])?:|.+?\S:\d+(?::\d+)?:\s*(?:fatal\s+)?error(?::|\[[^\]]+\]:|\s|$)|.+?\S\(\d+(?:,\d+)?\):\s*(?:fatal\s+)?error(?::|\[[^\]]+\]:|\s|$))"
+    )
+    .is_match(trimmed)
+}
+
+fn is_warning_continuation_line(raw_line: &str) -> bool {
+    let trimmed = raw_line.trim_start();
+    if trimmed.is_empty()
+        || is_root_cause_header_line(trimmed)
+        || is_compiler_warning_header(trimmed)
+        || is_explicit_compiler_error_start(trimmed)
+    {
+        return false;
+    }
+    raw_line.starts_with(char::is_whitespace)
+        || trimmed.starts_with("-->")
+        || trimmed.starts_with(":::")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('=')
+        || trimmed.starts_with("note:")
+        || trimmed.starts_with("help:")
+        || trimmed.starts_with('^')
+        || trimmed.starts_with('~')
+        || trimmed
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start()
+            .starts_with('|')
+}
+
+pub(crate) fn mark_warning_section_lines(lines: &[String]) -> Vec<bool> {
+    let mut marks = vec![false; lines.len()];
+    let mut in_warning = false;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_root_cause_header_line(trimmed) {
+            in_warning = false;
+            continue;
+        }
+        if is_compiler_warning_header(trimmed) {
+            in_warning = true;
+            continue;
+        }
+        if in_warning {
+            if is_warning_continuation_line(line) {
+                marks[idx] = true;
+            } else {
+                in_warning = false;
+            }
+        }
+    }
+    marks
+}
+
 fn is_error_line_cleaned(raw_line: &str, cleaned: &str) -> bool {
     if cleaned.is_ascii() {
         if static_bytes_re!(
@@ -205,6 +290,9 @@ fn is_error_line_cleaned(raw_line: &str, cleaned: &str) -> bool {
         })
     {
         return true;
+    }
+    if is_compiler_warning_header(cleaned) {
+        return false;
     }
     is_error_path_line(raw_line)
 }

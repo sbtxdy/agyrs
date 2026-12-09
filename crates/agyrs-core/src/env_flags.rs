@@ -59,6 +59,12 @@ pub fn validate_bool_env_vars(names: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` when `name` is present and trimmed ASCII-case-insensitively matches
+/// `1`, `true`, `yes`, or `on`. Unset, empty, `0`, `false`, `no`, `off`, or non-boolean values return `false`.
+pub fn env_var_is_truthy(name: &str) -> bool {
+    matches!(read_optional_env_bool(name), Ok(Some(true)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +82,6 @@ mod tests {
             assert!(err.contains("TEST_VAR"), "{err}");
             assert!(err.contains("1/true/yes/on"), "{err}");
         }
+        assert!(!env_var_is_truthy("AGYRS_DEFINITELY_UNSET_ENV_FLAG_TEST"));
     }
 }

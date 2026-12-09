@@ -1030,8 +1030,8 @@ mod tests {
     async fn exec_binary_async_preserves_trailing_error_under_small_cap_and_decodes_gb18030() {
         let dir = std::env::temp_dir();
         let Some(bash) = find_windows_git_bash() else {
-            if std::env::var_os("CI").is_some()
-                || std::env::var_os("AGYRS_REQUIRE_ENV_TESTS").is_some()
+            if crate::env_flags::env_var_is_truthy("CI")
+                || crate::env_flags::env_var_is_truthy("AGYRS_REQUIRE_ENV_TESTS")
             {
                 panic!(
                     "exec_binary_async_preserves_trailing_error_under_small_cap_and_decodes_gb18030: Git Bash is required when CI or AGYRS_REQUIRE_ENV_TESTS is set"
