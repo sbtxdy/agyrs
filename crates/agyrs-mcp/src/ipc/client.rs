@@ -206,15 +206,14 @@ fn narrow_subworkspace_dir(cwd: &Path, paths: &[String]) -> Option<(PathBuf, Vec
         }
     }
     let is_strictly_inside_cwd = |dir: &Path| {
-        rel_posix_under(&norm_cwd, dir).is_some_and(|r| !r.is_empty())
-            || rel_posix_under(&canon_cwd, &canonicalize_best_effort(dir))
-                .is_some_and(|r| !r.is_empty())
+        let canon_dir = canonicalize_best_effort(dir);
+        rel_posix_under(&canon_cwd, &canon_dir).is_some_and(|r| !r.is_empty())
     };
     let contains_all_paths = |dir: &Path| {
         let canon_dir = canonicalize_best_effort(dir);
         resolved_paths.iter().all(|p| {
-            rel_posix_under(dir, p).is_some()
-                || rel_posix_under(&canon_dir, &canonicalize_best_effort(p)).is_some()
+            rel_posix_under(&canon_dir, &canonicalize_best_effort(p)).is_some()
+                || rel_posix_under(dir, p).is_some()
         })
     };
     let narrow = if let Some(git_root) = find_git_root(&first_parent)

@@ -2168,7 +2168,7 @@ enum JournalModelStep {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
     fn checkpoint_journal_state_machine_matches_memory_snapshot_model(
@@ -2235,9 +2235,11 @@ proptest! {
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
                         .expect("commit create");
                     current_mem.insert(name.to_string(), new_bytes);
-                    let rec_res = session.record(&canon_root, &[p], &[], &[]);
-                    let _ = rec_res;
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model create record succeeds within limit");
                     snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
                 }
                 JournalModelStep::Modify { file, len, fill } => {
                     let name = names[file % names.len()];
@@ -2256,8 +2258,11 @@ proptest! {
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
                         .expect("commit modify");
                     current_mem.insert(name.to_string(), new_bytes);
-                    let _ = session.record(&canon_root, &[p], &[], &[]);
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model modify record succeeds within limit");
                     snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
                 }
                 JournalModelStep::Delete { file } => {
                     let name = names[file % names.len()];
@@ -2271,8 +2276,11 @@ proptest! {
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
                         .expect("commit delete");
                     current_mem.remove(name);
-                    let _ = session.record(&canon_root, &[p], &[], &[]);
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model delete record succeeds within limit");
                     snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
                 }
                 JournalModelStep::Rename { src, dst } => {
                     let src_idx = src % names.len();
@@ -2300,8 +2308,11 @@ proptest! {
                         .expect("commit rename");
                     current_mem.remove(src_name);
                     current_mem.insert(dst_name.to_string(), orig);
-                    let _ = session.record(&canon_root, &[p], &[], &[]);
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model rename record succeeds within limit");
                     snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
                 }
                 JournalModelStep::Mark => {
                     let lbl = format!("m_{step_idx}");
@@ -2396,8 +2407,18 @@ proptest! {
                                     }
                                     let _ = msg;
                                 }
-                                Err(_) => {
-                                    // e.g. selective path had no changes or quota exceeded -> disk untouched.
+                                Err(err) => {
+                                    // Full rollback to a valid checkpoint inside the controlled workspace must succeed;
+                                    // selective rollback legitimately rejects untouched paths.
+                                    if paths.is_none() {
+                                        proptest::prop_assert!(
+                                            false,
+                                            "full rollback to {} (id={}) failed unexpectedly: {}",
+                                            target,
+                                            target_id,
+                                            err
+                                        );
+                                    }
                                     proptest::prop_assert_eq!(read_workspace_snapshot(&root), current_mem.clone());
                                 }
                             }

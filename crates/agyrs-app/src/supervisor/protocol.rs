@@ -468,7 +468,10 @@ fn classify_host_item(
                         .get("params")
                         .and_then(|p| p.get("name"))
                         .and_then(Value::as_str)
-                        && matches!(name, "apply_edits" | "checkpoint")
+                        && matches!(
+                            name.strip_prefix("agyrs_agyrs_").unwrap_or(name),
+                            "apply_edits" | "checkpoint"
+                        )
                     {
                         accum.reply_on_cancel_keys.push(key.clone());
                     }

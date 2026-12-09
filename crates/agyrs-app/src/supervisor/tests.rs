@@ -2867,11 +2867,11 @@ async fn supervisor_keeps_cancelled_mutating_tool_in_flight_until_worker_reply_o
     assert_eq!(reloaded.status, "reloaded");
     assert_eq!(reloaded.new_worker_pid, Some(812));
 
-    // 2. Cancelled `checkpoint` where worker crashes mid-rollback must still emit -32603 to host with id.
+    // 2. Cancelled prefixed `agyrs_agyrs_checkpoint` where worker crashes mid-rollback must still emit -32603 to host with id.
     write_framed(
         &mut host.writer,
         WireFormat::Ndjson,
-        json!({"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "checkpoint", "arguments": {}}})
+        json!({"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "agyrs_agyrs_checkpoint", "arguments": {}}})
             .to_string(),
     )
     .await

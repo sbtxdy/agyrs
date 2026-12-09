@@ -93,43 +93,44 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
         if ($raw -match '(?m)^# skipped (\d+)\r?$' -and [int]$Matches[1] -gt 0) {
             $SkippedNotes.Add("${Label}: $($Matches[1]) skipped")
         }
-        return
-    }
-    if ($RequirePattern -and (-not $raw -or $raw -notmatch $RequirePattern)) {
-        [Console]::Error.WriteLine("ERROR: Step '$Label' is missing required output pattern '$RequirePattern'. Log: $LogFile")
-        exit 4
-    }
-    if (-not $raw) { return }
-    $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests? run:\s+(\d+)\s+passed,\s+(\d+)\s+skipped')
-    foreach ($m in $nextestMatches) {
-        $run = [int]$m.Groups[1].Value
-        $skipped = [int]$m.Groups[3].Value
-        if ($run -eq 0) {
-            [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 tests.")
+    } else {
+        if ($RequirePattern -and (-not $raw -or $raw -notmatch $RequirePattern)) {
+            [Console]::Error.WriteLine("ERROR: Step '$Label' is missing required output pattern '$RequirePattern'. Log: $LogFile")
             exit 4
         }
-        if ($skipped -gt 0) {
-            $SkippedNotes.Add("${Label}: $skipped skipped")
-        }
-    }
-    if ($nextestMatches.Count -eq 0) {
-        $cargoTestMatches = [regex]::Matches($raw, 'test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;')
-        if ($cargoTestMatches.Count -gt 0) {
-            $totalRan = 0
-            $totalIgnored = 0
-            foreach ($cm in $cargoTestMatches) {
-                $totalRan += [int]$cm.Groups[1].Value + [int]$cm.Groups[2].Value
-                $totalIgnored += [int]$cm.Groups[3].Value
-            }
-            if ($totalRan -eq 0) {
-                [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 cargo tests.")
+        if (-not $raw) { return }
+        $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests? run:\s+(\d+)\s+passed,\s*(?:[^,\r\n]*,\s*)?(\d+)\s+skipped')
+        foreach ($m in $nextestMatches) {
+            $run = [int]$m.Groups[1].Value
+            $skipped = [int]$m.Groups[3].Value
+            if ($run -eq 0) {
+                [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 tests.")
                 exit 4
             }
-            if ($totalIgnored -gt 0) {
-                $SkippedNotes.Add("${Label}: $totalIgnored ignored")
+            if ($skipped -gt 0) {
+                $SkippedNotes.Add("${Label}: $skipped skipped")
+            }
+        }
+        if ($nextestMatches.Count -eq 0) {
+            $cargoTestMatches = [regex]::Matches($raw, 'test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;')
+            if ($cargoTestMatches.Count -gt 0) {
+                $totalRan = 0
+                $totalIgnored = 0
+                foreach ($cm in $cargoTestMatches) {
+                    $totalRan += [int]$cm.Groups[1].Value + [int]$cm.Groups[2].Value
+                    $totalIgnored += [int]$cm.Groups[3].Value
+                }
+                if ($totalRan -eq 0) {
+                    [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 cargo tests.")
+                    exit 4
+                }
+                if ($totalIgnored -gt 0) {
+                    $SkippedNotes.Add("${Label}: $totalIgnored ignored")
+                }
             }
         }
     }
+    if (-not $raw) { return }
     $skipTagMatches = [regex]::Matches($raw, '(?m)^\s*\[SKIP\]\s+')
     if ($skipTagMatches.Count -gt 0) {
         $SkippedNotes.Add("${Label}: $($skipTagMatches.Count) env-skipped ([SKIP])")

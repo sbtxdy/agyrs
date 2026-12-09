@@ -431,6 +431,29 @@ fn compiler_warning_headers_and_sections_are_excluded_from_error_signals() {
         marks,
         vec![false, true, true, true, true, true, false, false]
     );
+
+    // Indented compiler/test error headers immediately following a warning without a blank line
+    // must terminate the warning section rather than being swallowed.
+    for immediate_err in [
+        "  src/app.ts:12:5 - error TS2322: bad assignment",
+        "  ./main.go:12:5: undefined: foo",
+        "  @pkg/api:build: error[E0308]: mismatched types",
+        "  [ERROR] compilation failed",
+        "  TypeError: boom",
+        "  thread 'worker' panicked at src/lib.rs:9:5:",
+    ] {
+        let block = vec![
+            "warning: unused variable: `w`".to_string(),
+            "  = note: warning detail".to_string(),
+            immediate_err.to_string(),
+            "  --> src/real.rs:10:2".to_string(),
+        ];
+        assert_eq!(
+            mark_warning_section_lines(&block),
+            vec![false, true, false, false],
+            "warning section swallowed indented error: {immediate_err}"
+        );
+    }
 }
 
 use proptest::prelude::*;

@@ -346,20 +346,16 @@ fn hook_workspace_from_fields(
 fn refine_hook_workspace(ws: PathBuf, path: &std::path::Path) -> PathBuf {
     if path.is_absolute()
         && let Some(git_root) = agyrs_core::paths::find_git_root(path.parent().unwrap_or(path))
-        && (agyrs_core::paths::rel_posix_under(&ws, &git_root).is_some()
-            || agyrs_core::paths::rel_posix_under(
-                &agyrs_core::paths::canonicalize_best_effort(&ws),
-                &agyrs_core::paths::canonicalize_best_effort(&git_root),
-            )
-            .is_some())
-        && (agyrs_core::paths::rel_posix_under(&git_root, path).is_some()
-            || agyrs_core::paths::rel_posix_under(
-                &agyrs_core::paths::canonicalize_best_effort(&git_root),
-                &agyrs_core::paths::canonicalize_best_effort(path),
-            )
-            .is_some())
     {
-        return git_root;
+        let canon_ws = agyrs_core::paths::canonicalize_best_effort(&ws);
+        let canon_git = agyrs_core::paths::canonicalize_best_effort(&git_root);
+        let canon_target = agyrs_core::paths::canonicalize_best_effort(path);
+        if agyrs_core::paths::rel_posix_under(&canon_ws, &canon_git).is_some()
+            && (agyrs_core::paths::rel_posix_under(&canon_git, &canon_target).is_some()
+                || agyrs_core::paths::rel_posix_under(&git_root, path).is_some())
+        {
+            return git_root;
+        }
     }
     ws
 }
