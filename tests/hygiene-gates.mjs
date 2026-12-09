@@ -68,11 +68,11 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   // Singular `1 test run:` nextest summary must still be caught for skips and zero-run rejections.
   check([
     "-Command",
-    "function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 0 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+    "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 0 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
   ], 0, /SKIPPED: .*L1 fast unit tests \(fake-crate\): 1 skipped/);
   check([
     "-Command",
-    "function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 0 tests run: 0 passed, 0 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+    "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 0 tests run: 0 passed, 0 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
   ], 4, /executed 0 tests/);
 });
 
