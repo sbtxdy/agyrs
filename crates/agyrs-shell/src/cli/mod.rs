@@ -1,4 +1,4 @@
-//! Tier 6 CLI adapter (`exec`/`run`, `schema`, `doctor`, `wsl-doctor`, `port-listeners`,
+//! Tier 6 CLI adapter (`exec`/`run`, `schema`, `doctor`, `port-listeners`,
 //! `file-locks`, `audit`) plus top-level MCP server startup flags (`--tools`, `--eager-tools`).
 
 mod audit_cmd;
@@ -13,8 +13,7 @@ use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION, build_info_json};
 use audit_cmd::{AuditQueryArgs, run_audit_clean, run_audit_query};
 use clap::{ArgAction, Args, Parser, Subcommand, error::ErrorKind};
 use doctor_cmd::{
-    DoctorArgs, FileLocksArgs, PortListenersArgs, WslDoctorArgs, run_doctor, run_file_locks,
-    run_port_listeners, run_wsl_doctor,
+    DoctorArgs, FileLocksArgs, PortListenersArgs, run_doctor, run_file_locks, run_port_listeners,
 };
 use exec_args::ExecArgs;
 use exec_cmd::run_exec;
@@ -42,7 +41,7 @@ pub enum CliAction {
 #[command(
     name = PACKAGE_NAME,
     version = VERSION_STR,
-    about = "Native Rust Git Bash (MSYS2), PowerShell, Python & WSL 2 MCP server and CLI for Windows",
+    about = "Native Rust Git Bash (MSYS2), PowerShell & Python MCP server and CLI for Windows",
     disable_version_flag = true,
     propagate_version = false,
 )]
@@ -86,10 +85,6 @@ enum CliCommand {
 
     /// Diagnose local host Bash/PowerShell environment
     Doctor(DoctorArgs),
-
-    /// Diagnose WSL 2 distribution, Linux tools, mounts and systemd job control (alias: wsl_doctor)
-    #[command(name = "wsl-doctor", alias = "wsl_doctor")]
-    WslDoctor(WslDoctorArgs),
 
     /// Inspect local Windows TCP listeners on a port (alias: port_listeners)
     #[command(name = "port-listeners", alias = "port_listeners")]
@@ -282,7 +277,6 @@ pub async fn run_cli_as_with_compactor(
         CliCommand::Exec(exec_args) => run_exec(exec_args, output_compactor).await,
         CliCommand::Schema(schema_args) => run_schema(schema_args),
         CliCommand::Doctor(doctor_args) => run_doctor(doctor_args).await,
-        CliCommand::WslDoctor(wsl_args) => run_wsl_doctor(wsl_args).await,
         CliCommand::PortListeners(port_args) => run_port_listeners(port_args).await,
         CliCommand::FileLocks(lock_args) => run_file_locks(lock_args).await,
         CliCommand::Audit(audit) => match audit.subcommand {
@@ -441,13 +435,13 @@ mod tests {
             }
             other => panic!("unexpected for schema: {other:?}"),
         }
-        let c_schema_one = parse(&["schema", "wsl-doctor"]).unwrap();
+        let c_schema_one = parse(&["schema", "job-wait"]).unwrap();
         match c_schema_one.command {
             Some(CliCommand::Schema(s)) => {
-                assert_eq!(s.tool.as_deref(), Some("wsl-doctor"));
+                assert_eq!(s.tool.as_deref(), Some("job-wait"));
                 assert!(!s.pretty);
             }
-            other => panic!("unexpected for schema wsl-doctor: {other:?}"),
+            other => panic!("unexpected for schema job-wait: {other:?}"),
         }
 
         // doctor local flags (removed --target / --probe and legacy composite flags rejected)
@@ -462,18 +456,6 @@ mod tests {
         assert!(parse(&["doctor", "--port", "8080"]).is_err());
         assert!(parse(&["doctor", "--check-excluded"]).is_err());
         assert!(parse(&["doctor", "--file-locks", r"C:\demo.txt"]).is_err());
-
-        // wsl-doctor & alias wsl_doctor
-        for cmd in ["wsl-doctor", "wsl_doctor"] {
-            let parsed = parse(&[cmd, "--cwd", "/tmp", "--json"]).unwrap();
-            match parsed.command {
-                Some(CliCommand::WslDoctor(WslDoctorArgs { cwd, json })) => {
-                    assert_eq!(cwd.as_deref(), Some("/tmp"));
-                    assert!(json);
-                }
-                other => panic!("unexpected for {cmd}: {other:?}"),
-            }
-        }
 
         // port-listeners & alias port_listeners
         for cmd in ["port-listeners", "port_listeners"] {

@@ -152,11 +152,10 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
 
     const retiredHints = {
       doctor: /agyrs doctor --json/,
-      wsl_doctor: /agyrs wsl-doctor --json/,
       port_listeners: /agyrs port-listeners/,
       file_locks: /agyrs file-locks/,
     }
-    for (const retiredTool of ['job_output', 'request_status', 'doctor', 'wsl_doctor', 'port_listeners', 'file_locks']) {
+    for (const retiredTool of ['job_output', 'request_status', 'doctor', 'port_listeners', 'file_locks']) {
       const retired = await session.call(retiredTool, {})
       assert.equal(retired.raw.isError, true)
       assert.match(retired.text, /-32602/)
@@ -488,43 +487,6 @@ test('9. MCP roots/list workspace resolution and notifications/cancelled handoff
   }
 })
 
-test('10. Real WSL 2 wsl_doctor, command execution, and graceful_ms descendant output', async (t) => {
-  if (process.env.AGYRS_SHELL_SKIP_WSL_TESTS === '1') {
-    t.skip('WSL 2 tests skipped via AGYRS_SHELL_SKIP_WSL_TESTS=1')
-    return
-  }
-  const session = await openClient()
-  try {
-    const wslDoc = diagnostic(['wsl-doctor', '--cwd', repoRoot])
-    assert.equal(wslDoc.ok, true, JSON.stringify(wslDoc))
-    assert.equal(wslDoc.wsl.cgroup_version, 2)
-
-    const wslRun = await session.call('exec', {
-      cwd: '/tmp',
-      shell: 'wsl',
-      command: 'uname -s && cat',
-      stdin: 'wsl-中文-stdin',
-    })
-    assert.equal(wslRun.json.exit_code, 0, JSON.stringify(wslRun.json))
-    assert.match(wslRun.json.stdout, /^Linux\n/)
-    assert.match(wslRun.json.stdout, /wsl-中文-stdin/)
-
-    const wslJob = await session.call('job_start', {
-      cwd: '/tmp',
-      shell: 'wsl',
-      command: "trap 'sleep 0.25; echo wsl-grace-cleanup; exit 0' TERM; echo wsl-ready; while true; do sleep 0.1; done",
-      ready: { text: 'wsl-ready', wait_ms: 8000 },
-    })
-    assert.equal(wslJob.json.wait_reason, 'matched', JSON.stringify(wslJob.json))
-    const stopRes = await session.call('job_kill', { job_id: wslJob.json.job_id, graceful_ms: 3000 })
-    assert.equal(stopRes.json.stop_method, 'graceful', JSON.stringify(stopRes.json))
-    const finalLog = await session.call('log_read', { job_id: wslJob.json.job_id })
-    assert.match(finalLog.json.stdout || '', /wsl-grace-cleanup/)
-  } finally {
-    await session.close()
-  }
-})
-
 test('11. Client disconnect cleanly terminates owned background process tree', async () => {
   const session = await openClient()
   const job = await session.call('job_start', {
@@ -729,7 +691,7 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
     assert.ok(tools.every(t => t._meta === undefined), 'expected --eager-tools none to clear _meta')
     assert.match(
       session.client.getInstructions() || '',
-      /agyrs doctor\|wsl-doctor\|port-listeners\|file-locks --json/,
+      /agyrs doctor\|port-listeners\|file-locks --json/,
       'filtered handshake instructions must route hidden diagnostics to CLI',
     )
 

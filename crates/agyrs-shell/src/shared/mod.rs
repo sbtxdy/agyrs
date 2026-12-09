@@ -14,8 +14,6 @@ pub const BUILD_GIT_SHA: &str = env!("AGYRS_BUILD_GIT_SHA");
 pub const BUILD_GIT_DIRTY: &str = env!("AGYRS_BUILD_GIT_DIRTY");
 pub const BUILD_PROFILE: &str = env!("AGYRS_BUILD_PROFILE");
 pub const BUILD_TARGET: &str = env!("AGYRS_BUILD_TARGET");
-pub const WSL_PROBE_PY: &str = include_str!("../../assets/wsl-probe.py");
-pub const WSL_COMMAND_PY: &str = include_str!("../../assets/wsl-command.py");
 
 /// Parsed compile-time git dirty indicator (`None` when built outside a git repository).
 pub fn build_git_dirty_bool() -> Option<bool> {

@@ -442,15 +442,11 @@ fn redacts_escaped_quotes_outer_quoted_assignments_and_unspaced_separators() {
         "API_KEY=;echo ok"
     );
 
-    // Backticks inside double quotes are NOT escape characters in bash/wsl or generic text
+    // Backticks inside double quotes are NOT escape characters in bash or generic text
     // (only in PowerShell): command substitution and SQL backticks must not swallow trailing secrets.
     let bash_backtick = format!("echo \"`hostname`\" && API_KEY={secret}");
     assert_eq!(
         redact_command(&bash_backtick, "bash"),
-        "echo \"`hostname`\" && API_KEY=[REDACTED]"
-    );
-    assert_eq!(
-        redact_command(&bash_backtick, "wsl"),
         "echo \"`hostname`\" && API_KEY=[REDACTED]"
     );
     let sql_backtick = format!("mysql -e \"SELECT `col`\" && MY_SECRET={secret}");
@@ -502,7 +498,7 @@ proptest! {
         secret_body in "[A-Za-z0-9]{20,30}",
         secret_prefix in prop::sample::select(&["sk-proj-", "ghp_", "glpat-", "npm_"][..]),
         quote_mode in 0u8..4u8,
-        shell in prop::sample::select(&["bash", "pwsh", "wsl"][..]),
+        shell in prop::sample::select(&["bash", "pwsh"][..]),
         note_text in "[a-z0-9 ]{0,12}",
     ) {
         let secret = format!("{secret_prefix}{secret_body}");

@@ -853,7 +853,6 @@ async fn abort_on_text_aborts_live_job_wait() {
             mode: JobMode::Background,
             audit_id: None,
             runtime: Runtime::Bash,
-            distro: None,
             command: "fatal test".to_string(),
             cwd: r"C:\Temp".to_string(),
             handle: Arc::clone(&handle),
@@ -1005,7 +1004,6 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .expect("wrap handle");
     let job = reg
@@ -1013,7 +1011,6 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
             mode: JobMode::Background,
             audit_id: None,
             runtime: Runtime::Pwsh,
-            distro: None,
             command: "text wait spill saturation".into(),
             cwd: std::env::temp_dir().display().to_string(),
             handle,
@@ -1235,7 +1232,6 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .expect("wrap ps handle");
     let port_job = reg
@@ -1243,7 +1239,6 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
             mode: JobMode::Background,
             audit_id: None,
             runtime: Runtime::Pwsh,
-            distro: None,
             command: "port wait spill saturation".into(),
             cwd: std::env::temp_dir().display().to_string(),
             handle: ps_handle,

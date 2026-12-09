@@ -678,7 +678,6 @@ mod tests {
             cwd: cwd.to_path_buf(),
             cwd_display: cwd.to_string_lossy().into_owned(),
             cwd_verified: false,
-            wsl_context: None,
             env: Vec::new(),
             path_conversion: false,
             known_python_dir: None,
@@ -712,7 +711,6 @@ mod tests {
                     executable: exe,
                     command,
                     cwd: dir,
-                    wsl_context: None,
                     extra_env: Vec::new(),
                     env: Vec::new(),
                     stdin: None,
@@ -722,8 +720,6 @@ mod tests {
                     stdout_tap: None,
                     stderr_tap: None,
                     reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
-                    session_id: None,
-                    session_close: None,
                 })
                 .await
                 .unwrap()
@@ -776,7 +772,6 @@ mod tests {
                 mode: JobMode::Background,
                 audit_id: None,
                 runtime: Runtime::Bash,
-                distro: None,
                 command: "sleep 30".to_string(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 handle: Arc::clone(&bg_handle),
@@ -875,7 +870,6 @@ mod tests {
                 mode: JobMode::Background,
                 audit_id: None,
                 runtime: Runtime::Bash,
-                distro: None,
                 command: "sleep 30".to_string(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 handle: Arc::clone(&bg_handle2),
@@ -956,7 +950,6 @@ mod tests {
                     executable: exe,
                     command: "sleep 30".to_string(),
                     cwd: dir,
-                    wsl_context: None,
                     extra_env: Vec::new(),
                     env: Vec::new(),
                     stdin: None,
@@ -966,8 +959,6 @@ mod tests {
                     stdout_tap: None,
                     stderr_tap: None,
                     reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
-                    session_id: None,
-                    session_close: None,
                 })
                 .await
                 .unwrap()
@@ -998,7 +989,6 @@ mod tests {
                 mode: JobMode::Background,
                 audit_id: Some("aud-handoff-n1-a".to_string()),
                 runtime: Runtime::Bash,
-                distro: None,
                 command: "sleep 30".to_string(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 handle: Arc::clone(&handle1),
@@ -1031,7 +1021,6 @@ mod tests {
                 mode: JobMode::Background,
                 audit_id: Some("aud-handoff-n1-b".to_string()),
                 runtime: Runtime::Bash,
-                distro: None,
                 command: "sleep 30".to_string(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 handle: Arc::clone(&handle2),
@@ -1069,7 +1058,6 @@ mod tests {
                 mode: JobMode::Background,
                 audit_id: Some("aud-handoff-n1-c".to_string()),
                 runtime: Runtime::Bash,
-                distro: None,
                 command: "sleep 30".to_string(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 handle: Arc::clone(&handle3),

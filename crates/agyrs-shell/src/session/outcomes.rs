@@ -88,8 +88,6 @@ pub struct ExecOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub distro: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(rename = "previewOverlap", skip_serializing_if = "Option::is_none")]
     pub preview_overlap: Option<PreviewOverlap>,
@@ -185,11 +183,6 @@ impl ExecOutcome {
 
     pub(crate) fn with_audit_id(mut self, audit_id: impl Into<String>) -> Self {
         self.audit_id = Some(audit_id.into());
-        self
-    }
-
-    pub(crate) fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
-        self.cwd = Some(cwd.into());
         self
     }
 

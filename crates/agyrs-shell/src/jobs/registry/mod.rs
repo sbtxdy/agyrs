@@ -74,7 +74,6 @@ pub struct JobRegistration {
     pub mode: JobMode,
     pub audit_id: Option<String>,
     pub runtime: Runtime,
-    pub distro: Option<String>,
     pub command: String,
     pub cwd: String,
     pub handle: Arc<ProcessHandle>,
@@ -432,7 +431,6 @@ impl JobRegistry {
                     .await;
                     if job_clone.handle.is_exited()
                         && job_clone.handle.command_job().is_some()
-                        && job_clone.handle.wsl_control().is_none()
                         && job_clone.handle.has_live_descendants()
                     {
                         res = job_clone.handle.stop(KillReason::Shutdown, 0).await;

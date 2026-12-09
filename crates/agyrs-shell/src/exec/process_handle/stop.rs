@@ -1,4 +1,4 @@
-//! Process-tree termination, graceful interrupt, WSL scope teardown,
+//! Process-tree termination, graceful interrupt,
 //! and descendant liveness checks for [`ProcessHandle`].
 
 use super::{KillReason, LifecycleState, ProcessHandle, StopResult};
@@ -25,12 +25,8 @@ enum RawTreeStop {
 }
 
 impl ProcessHandle {
-    /// Returns `true` when managed descendants are confirmed still active inside the WSL
-    /// systemd scope or Windows `CommandJob`.
+    /// Returns `true` when managed descendants are confirmed still active inside the Windows `CommandJob`.
     pub fn has_live_descendants(&self) -> bool {
-        if let Some(ref wsl) = self.wsl {
-            return wsl.has_live_wsl_members().unwrap_or(false);
-        }
         if let Some(ref job) = self.job {
             return job.active_processes().is_ok_and(|count| count > 0);
         }
@@ -153,7 +149,7 @@ impl ProcessHandle {
         let _ = self.kill_fail_tx.send(attempt);
     }
 
-    /// Stop the entire process tree (Windows `CommandJob` or WSL systemd scope).
+    /// Stop the entire process tree (Windows `CommandJob`).
     /// Serializes concurrent stop callers safely without holding any synchronous mutex across `.await`.
     pub async fn stop(self: &Arc<Self>, reason: KillReason, grace_ms: u64) -> StopResult {
         let _serial = self.stop_mutex.lock().await;
@@ -193,73 +189,7 @@ impl ProcessHandle {
             tx: &self.stop_in_flight_tx,
         };
 
-        let raw_outcome = if let Some(ref wsl) = self.wsl {
-            // For session-bound scopes (no LAUNCH_GATE) on forced stop, terminate the Windows
-            // `wsl.exe` wrapper first so it cannot register a late scope after `STATE` sees inactive.
-            let mut host_stopped_early = false;
-            if wsl.is_session_bound()
-                && clamped_grace == 0
-                && !was_direct_exited
-                && self.job.is_some()
-                && let RawTreeStop::Stopped(_) = self.stop_windows_job(0).await
-            {
-                host_stopped_early = true;
-            }
-            let mut wsl_res = wsl
-                .stop_wsl_scope_with_exit(clamped_grace, was_direct_exited || host_stopped_early)
-                .await;
-            match wsl_res.confirmed {
-                None => RawTreeStop::Failed(
-                    "Could not verify that the WSL systemd user scope stopped completely."
-                        .to_string(),
-                ),
-                Some(did_stop) if !self.is_exited() => {
-                    // Ensure the Windows `wsl.exe` wrapper process itself is also torn down if still alive.
-                    let host_res = if self.job.is_some() {
-                        self.stop_windows_job(0).await
-                    } else {
-                        RawTreeStop::Failed(
-                            "missing Windows Job Object for wsl.exe wrapper".to_string(),
-                        )
-                    };
-                    // If a session-bound scope looked inactive while `wsl.exe` was still launching,
-                    // re-verify and stop any scope that raced past `StartTransientUnit` before dying.
-                    if wsl.is_session_bound()
-                        && !did_stop
-                        && !matches!(host_res, RawTreeStop::Failed(_))
-                    {
-                        wsl_res = wsl.stop_wsl_scope_with_exit(0, true).await;
-                        if wsl_res.confirmed.is_none() {
-                            return self.fail_stop_after_in_flight(
-                                in_flight_guard,
-                                "Could not verify that the WSL systemd user scope stopped completely."
-                                    .to_string(),
-                                my_attempt,
-                            );
-                        }
-                    }
-                    let effective_did_stop =
-                        did_stop || host_stopped_early || wsl_res.confirmed == Some(true);
-                    match host_res {
-                        RawTreeStop::Failed(detail) if !self.is_exited() => {
-                            RawTreeStop::Failed(format!(
-                                "The WSL scope stopped, but terminating the Windows wsl.exe wrapper failed: {detail}"
-                            ))
-                        }
-                        RawTreeStop::Stopped(_) => {
-                            RawTreeStop::Stopped(wsl_res.method.or(Some("forced")))
-                        }
-                        _ if effective_did_stop => {
-                            RawTreeStop::Stopped(wsl_res.method.or(Some("forced")))
-                        }
-                        _ => RawTreeStop::AlreadyEmpty,
-                    }
-                }
-                Some(true) => RawTreeStop::Stopped(wsl_res.method),
-                Some(false) if host_stopped_early => RawTreeStop::Stopped(Some("forced")),
-                Some(false) => RawTreeStop::AlreadyEmpty,
-            }
-        } else if self.job.is_some() {
+        let raw_outcome = if self.job.is_some() {
             self.stop_windows_job(clamped_grace).await
         } else if self.is_exited() {
             RawTreeStop::AlreadyEmpty
@@ -367,23 +297,6 @@ impl ProcessHandle {
                     hint: Some(reason_msg),
                 }
             }
-        }
-    }
-
-    fn fail_stop_after_in_flight(
-        &self,
-        in_flight_guard: StopInFlightGuard<'_>,
-        reason_msg: String,
-        my_attempt: u64,
-    ) -> StopResult {
-        drop(in_flight_guard);
-        self.record_kill_failure(my_attempt);
-        StopResult {
-            stopped: false,
-            already_exited: self.is_exited(),
-            method: None,
-            kill_failed: true,
-            hint: Some(reason_msg),
         }
     }
 

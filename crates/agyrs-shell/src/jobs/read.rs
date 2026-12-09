@@ -2,7 +2,7 @@
 //! reading, missing-handle wrong-kind hints, and compact screen-budget `read_hint` guidance
 //! (1024..=9800 B, plugin default 9216 B).
 
-use crate::exec::{Heartbeat, Runtime, validate_common_option_bounds};
+use crate::exec::{Heartbeat, validate_common_option_bounds};
 use crate::jobs::outcomes::MissingHandleOutcome;
 use crate::jobs::read_pages::{
     SelectedPagesSnapshot, attach_job_read_hint, select_pages_with_snapshot,
@@ -89,7 +89,7 @@ fn validate_read_options(opts: &ReadOptions) -> Result<(), String> {
 }
 
 /// Strictly validate `req` against stream selection, merged-stderr rules, wait-option mutual
-/// exclusion, WSL port-ownership constraints, and precompile `filter_regex` / `ready.text` regexes.
+/// exclusion, and precompile `filter_regex` / `ready.text` regexes.
 pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<PreparedRead, String> {
     let readiness = req.ready.is_some();
     let text_wait = req.ready.as_ref().is_some_and(|r| r.text.is_some());
@@ -217,13 +217,6 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     } else {
         ReadTarget::Missing
     };
-
-    if let ReadTarget::Job(ref job) = target
-        && job.runtime == Runtime::Wsl
-        && req.ready.as_ref().and_then(|r| r.port).is_some()
-    {
-        return Err("WSL cannot verify port ownership. Use ready.text.".to_string());
-    }
 
     if target.merge_stderr() {
         if req.stream == Some(StreamSelection::Stderr) {

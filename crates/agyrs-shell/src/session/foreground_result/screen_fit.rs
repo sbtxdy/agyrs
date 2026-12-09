@@ -297,18 +297,13 @@ pub(in crate::session) fn render_head_tail_streams(
 fn outcome_measure_value(
     outcome: &ExecOutcome,
     overlap: Option<&PreviewOverlap>,
-    admitted: &AdmittedLaunch,
+    _admitted: &AdmittedLaunch,
 ) -> Value {
     let mut val = serde_json::to_value(outcome).expect("ExecOutcome serialization is infallible");
-    if let Some(obj) = val.as_object_mut() {
-        if let Some(ref wsl) = admitted.wsl_context {
-            obj.insert("shell".to_string(), json!("wsl"));
-            obj.insert("distro".to_string(), json!(wsl.distro));
-            obj.insert("cwd".to_string(), json!(admitted.cwd_display));
-        }
-        if let Some(ov) = overlap.and_then(|o| o.clone().into_option()) {
-            obj.insert("previewOverlap".to_string(), json!(ov));
-        }
+    if let Some(obj) = val.as_object_mut()
+        && let Some(ov) = overlap.and_then(|o| o.clone().into_option())
+    {
+        obj.insert("previewOverlap".to_string(), json!(ov));
     }
     val
 }

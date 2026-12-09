@@ -1,12 +1,11 @@
 //! Live process handle owning pipe readers, stdin delivery, bounded exit drain,
-//! timeout timers, Job Object / WSL scope tree stopping, and temp-script cleanup.
+//! timeout timers, Job Object tree stopping, and temp-script cleanup.
 
 mod stop;
 
 use crate::exec::runtimes::Runtime;
-use crate::exec::wsl_process::WslScopeControl;
 use crate::output::{ChannelConfig, OutputChannel, RawByteTap, StreamEncoding};
-use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS, WSL_EXIT_WATCH_WAIT_MS};
+use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS};
 use crate::win32::{CommandJob, SpawnedProcess, terminate_process_handle, wait_process_handle};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -124,11 +123,10 @@ pub(crate) struct ProcessHandleArgs {
     pub stderr_tap: Option<RawByteTap>,
     pub stdin_bytes: Option<Vec<u8>>,
     pub temp_script: Option<PathBuf>,
-    pub wsl: Option<Arc<WslScopeControl>>,
 }
 
-/// Shared handle to a launched child process, its captured output channels, Job Object / WSL
-/// scope ownership, timeout timer, and drain/settlement machinery.
+/// Shared handle to a launched child process, its captured output channels, Job Object
+/// ownership, timeout timer, and drain/settlement machinery.
 ///
 /// Internal `parking_lot::Mutex` locks guard only tiny scalar state updates and are NEVER held
 /// across `.await` points.
@@ -142,7 +140,6 @@ pub struct ProcessHandle {
     started_at: DateTime<Utc>,
     started_instant: Instant,
     job: Option<CommandJob>,
-    wsl: Option<Arc<WslScopeControl>>,
     temp_script: Mutex<Option<PathBuf>>,
     state: Mutex<HandleState>,
     timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -166,7 +163,6 @@ impl fmt::Debug for ProcessHandle {
             .field("cwd", &self.cwd)
             .field("merge_stderr", &self.merge_stderr)
             .field("has_job", &self.job.is_some())
-            .field("has_wsl", &self.wsl.is_some())
             .finish()
     }
 }
@@ -196,7 +192,6 @@ impl ProcessHandle {
             stderr_tap,
             stdin_bytes,
             temp_script,
-            wsl,
         } = args;
 
         let stdout = OutputChannel::with_config(ChannelConfig {
@@ -239,7 +234,6 @@ impl ProcessHandle {
             started_at: Utc::now(),
             started_instant: Instant::now(),
             job: spawned.job.take(),
-            wsl,
             temp_script: Mutex::new(temp_script),
             state: Mutex::new(HandleState {
                 lifecycle: LifecycleState::Running,
@@ -271,9 +265,6 @@ impl ProcessHandle {
 
         let proc_handle = Arc::new(spawned.process_handle);
         let abort_child = |err: std::io::Error| -> std::io::Error {
-            if let Some(ref wsl) = handle.wsl {
-                wsl.abort_spawn();
-            }
             if let Some(ref job) = handle.job {
                 let _ = job.terminate(1);
             } else {
@@ -373,11 +364,6 @@ impl ProcessHandle {
     /// Access the Windows `CommandJob` assigned to this process (used by port ownership checks).
     pub fn command_job(&self) -> Option<&CommandJob> {
         self.job.as_ref()
-    }
-
-    /// Access the WSL systemd scope controller when `runtime == Runtime::Wsl`.
-    pub fn wsl_control(&self) -> Option<&Arc<WslScopeControl>> {
-        self.wsl.as_ref()
     }
 
     pub fn is_exited(&self) -> bool {
@@ -570,9 +556,6 @@ impl ProcessHandle {
                 st.lifecycle = LifecycleState::Draining;
             }
         }
-        if let Some(ref wsl) = self.wsl {
-            wsl.notify_shell_exited();
-        }
         // Wait until an in-flight graceful stop releases before cutting off stream drain.
         let mut in_flight_rx = self.stop_in_flight_rx.clone();
         if *in_flight_rx.borrow() {
@@ -581,19 +564,11 @@ impl ProcessHandle {
         if self.is_settled() {
             return;
         }
-        let wsl_wait = async {
-            if let Some(ref wsl) = self.wsl {
-                wsl.wait_exit_watch(Duration::from_millis(WSL_EXIT_WATCH_WAIT_MS))
-                    .await;
-            }
-        };
-        tokio::join!(
-            self.wait_for_streams_drain(
-                Duration::from_millis(EXIT_DRAIN_MS),
-                Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS),
-            ),
-            wsl_wait,
-        );
+        self.wait_for_streams_drain(
+            Duration::from_millis(EXIT_DRAIN_MS),
+            Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS),
+        )
+        .await;
         self.finalize_settlement(Some(exit_code));
     }
 

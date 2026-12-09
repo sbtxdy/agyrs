@@ -363,9 +363,6 @@ impl McpHandler for UnifiedSession {
                     "doctor" => {
                         "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.".to_string()
                     }
-                    "wsl_doctor" => {
-                        "MCP error -32602: Tool 'wsl_doctor' not found; moved to CLI: run 'agyrs wsl-doctor --json'.".to_string()
-                    }
                     "port_listeners" => {
                         "MCP error -32602: Tool 'port_listeners' not found; moved to CLI: run 'agyrs port-listeners <PORT> --json'.".to_string()
                     }
@@ -1197,9 +1194,6 @@ mod tests {
         for (call_name, expected) in [
             ("doctor", "agyrs doctor --json"),
             ("agyrs_agyrs_doctor", "agyrs doctor --json"),
-            ("wsl-doctor", "agyrs wsl-doctor --json"),
-            ("wsl_doctor", "agyrs wsl-doctor --json"),
-            ("agyrs_agyrs_wsl-doctor", "agyrs wsl-doctor --json"),
             ("port-listeners", "agyrs port-listeners <PORT> --json"),
             ("port_listeners", "agyrs port-listeners <PORT> --json"),
             (

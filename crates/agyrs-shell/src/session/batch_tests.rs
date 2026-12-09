@@ -590,7 +590,6 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            wsl: None,
         })
         .expect("ProcessHandle::from_spawned");
         let snap = handle.wait_settled().await;
@@ -605,7 +604,6 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
         cwd: dir.clone(),
         cwd_display: dir.to_string_lossy().into_owned(),
         cwd_verified: true,
-        wsl_context: None,
         env: Vec::new(),
         path_conversion: false,
         known_python_dir: None,

@@ -8,7 +8,7 @@ Thank you for your interest in contributing to `agyrs`!
 - **C toolchain**: Required to compile the bundled Tree-sitter C grammars
 - **Node.js**: `20+` (CI runs `22`, for the zero-dependency E2E black-box test suites in `tests/`)
 - **Git**: Required for `diff_impact`, `snapshot`, and `batch_search` (`type: "git"`) tests
-- **Windows + Git for Windows** (for `agyrs-shell` tests; optional WSL 2 for full WSL E2E coverage, or pass `-SkipWslTests` to `scripts/check.ps1` / set `AGYRS_SHELL_SKIP_WSL_TESTS=1`)
+- **Windows + Git for Windows** (for `agyrs-shell` tests)
 
 ## Architecture & Verification Guards
 

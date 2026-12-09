@@ -1,12 +1,12 @@
 //! High-signal failure and spawn diagnostics: `apply_patch` shell misuse, Windows DLL/MSYS crashes,
-//! file locks, access denied, long paths, WSL/Bash CRLF, Windows 10013/10048 socket errors,
+//! file locks, access denied, long paths, Bash CRLF, Windows 10013/10048 socket errors,
 //! Store Python alias detection, TAP filtering, standalone sleep advice, and encoding hints.
 
 mod rules;
 
 pub use rules::is_long_standalone_sleep;
 
-use crate::env::{StatError, invalidate_runtime_by_path, shared_stat_info, windows_root};
+use crate::env::{StatError, invalidate_runtime_by_path, shared_stat_info};
 use crate::exec::process_handle::ProcessHandle;
 use crate::exec::runtimes::Runtime;
 #[cfg(test)]
@@ -111,9 +111,7 @@ pub async fn describe_spawn_failure(
     let mut hint = format!("The command could not be started: {raw_msg}");
 
     if is_not_found_spawn_error(err) {
-        let cwd_path = if runtime.is_wsl() {
-            windows_root()
-        } else if !working_directory.as_os_str().is_empty() {
+        let cwd_path = if !working_directory.as_os_str().is_empty() {
             working_directory.to_path_buf()
         } else {
             std::env::current_dir().unwrap_or_default()
@@ -136,65 +134,49 @@ pub async fn describe_spawn_failure(
         let cwd_disp = cwd_path.display();
         let exe_disp = executable.display();
 
-        if runtime.is_wsl() {
-            let status = |v: Option<bool>| match v {
-                None => "unknown",
-                Some(true) => "present",
-                Some(false) => "unavailable",
-            };
-            detail.push_str(&format!(
-                "\nHost directory {cwd_disp}: {}. WSL launcher {exe_disp}: {}.",
-                status(cwd_is_dir),
-                status(exe_is_file)
-            ));
-            hint = format!(
-                "Check the Windows host directory ({cwd_disp}) and WSL launcher ({exe_disp}). Run {doctor} to verify the installation."
-            );
-        } else {
-            let (extra_detail, next_hint) = match (cwd_is_dir, exe_is_file) {
-                (Some(false), Some(false)) => (
-                    format!(
-                        "\nThe bounded path check found that both the working directory and {label} path are unavailable."
-                    ),
-                    format!(
-                        "The command did not start. The working directory is not available: {cwd_disp}. The configured {label} executable is also not available as a file: {exe_disp}. Correct cwd and verify {setting} or run {doctor}, then retry."
-                    ),
+        let (extra_detail, next_hint) = match (cwd_is_dir, exe_is_file) {
+            (Some(false), Some(false)) => (
+                format!(
+                    "\nThe bounded path check found that both the working directory and {label} path are unavailable."
                 ),
-                (Some(false), _) => (
-                    "\nThe bounded path check found that the working directory is not available."
-                        .to_string(),
-                    format!(
-                        "The command did not start because the working directory is no longer available or is not a directory: {cwd_disp}. Set cwd to an existing directory, then retry."
-                    ),
+                format!(
+                    "The command did not start. The working directory is not available: {cwd_disp}. The configured {label} executable is also not available as a file: {exe_disp}. Correct cwd and verify {setting} or run {doctor}, then retry."
                 ),
-                (_, Some(false)) => (
-                    format!(
-                        "\nThe bounded path check found that the configured {label} executable is not available as a file."
-                    ),
-                    format!(
-                        "The command did not start because the configured {label} executable is unavailable: {exe_disp}. Verify {setting} or run {doctor}, then retry."
-                    ),
+            ),
+            (Some(false), _) => (
+                "\nThe bounded path check found that the working directory is not available."
+                    .to_string(),
+                format!(
+                    "The command did not start because the working directory is no longer available or is not a directory: {cwd_disp}. Set cwd to an existing directory, then retry."
                 ),
-                (Some(true), Some(true)) => (
-                    format!(
-                        "\nA bounded path check found both the working directory and {label} executable, so the exact ENOENT cause remains unclear."
-                    ),
-                    format!(
-                        "{label} could not be started (ENOENT), although a bounded follow-up check found both paths present. Recheck that cwd and the {label} executable remain reachable and usable: cwd {cwd_disp}, {label} {exe_disp}."
-                    ),
+            ),
+            (_, Some(false)) => (
+                format!(
+                    "\nThe bounded path check found that the configured {label} executable is not available as a file."
                 ),
-                _ => (
-                    format!(
-                        "\nA bounded follow-up check could not determine whether cwd or the {label} executable disappeared."
-                    ),
-                    format!(
-                        "{label} could not be started (ENOENT), and a bounded check could not identify the missing path. Recheck cwd ({cwd_disp}) and the configured {label} executable ({exe_disp}), then retry."
-                    ),
+                format!(
+                    "The command did not start because the configured {label} executable is unavailable: {exe_disp}. Verify {setting} or run {doctor}, then retry."
                 ),
-            };
-            detail.push_str(&extra_detail);
-            hint = next_hint;
-        }
+            ),
+            (Some(true), Some(true)) => (
+                format!(
+                    "\nA bounded path check found both the working directory and {label} executable, so the exact ENOENT cause remains unclear."
+                ),
+                format!(
+                    "{label} could not be started (ENOENT), although a bounded follow-up check found both paths present. Recheck that cwd and the {label} executable remain reachable and usable: cwd {cwd_disp}, {label} {exe_disp}."
+                ),
+            ),
+            _ => (
+                format!(
+                    "\nA bounded follow-up check could not determine whether cwd or the {label} executable disappeared."
+                ),
+                format!(
+                    "{label} could not be started (ENOENT), and a bounded check could not identify the missing path. Recheck cwd ({cwd_disp}) and the configured {label} executable ({exe_disp}), then retry."
+                ),
+            ),
+        };
+        detail.push_str(&extra_detail);
+        hint = next_hint;
     }
 
     SpawnFailureDescription { detail, hint }
@@ -280,12 +262,7 @@ pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
         return Some(hint);
     }
 
-    // 2. WSL-specific CRLF diagnostics (skip Windows-only rules for Linux guests)
-    if ctx.runtime.is_wsl() {
-        return rules::match_wsl_hint(ctx.exit_code, ctx.command, &detail);
-    }
-
-    // 3. Windows DLL/MSYS crashes, CRLF, Store Python alias, locks, 10013/10048,
+    // 2. Windows DLL/MSYS crashes, CRLF, Store Python alias, locks, 10013/10048,
     //    access denied, path too long, and GB18030 auto-decoding fallback.
     rules::match_windows_crash_hint(ctx, &detail)
         .or_else(|| rules::match_runtime_hint(ctx, &detail, &programs))

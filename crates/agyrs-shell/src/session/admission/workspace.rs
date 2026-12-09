@@ -1,11 +1,9 @@
 //! Default workspace directory provider abstraction and preflight working directory
-//! resolution across Windows, MSYS2 drive paths, and WSL 2 runtimes.
+//! resolution across Windows and MSYS2 drive paths.
 
 use super::{AdmissionAuditCtx, AdmissionOutcome};
-use crate::exec::{PreflightError, Runtime, normalize_windows_cwd, normalize_wsl_cwd};
-use crate::shared::win_path::{
-    is_direct_wsl_cwd, is_msys_drive_path, is_network_path, is_self_contained_windows_cwd,
-};
+use crate::exec::{PreflightError, normalize_windows_cwd};
+use crate::shared::win_path::{is_msys_drive_path, is_network_path, is_self_contained_windows_cwd};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -143,15 +141,6 @@ fn map_preflight_cwd_err(
     }
 }
 
-fn finish_wsl_cwd(
-    ctx: &AdmissionAuditCtx<'_>,
-    raw: &str,
-) -> Result<(PathBuf, String, bool), AdmissionOutcome> {
-    normalize_wsl_cwd(raw)
-        .map(|norm| (PathBuf::from(&norm), norm, false))
-        .map_err(|err| map_preflight_cwd_err(ctx, raw, err))
-}
-
 pub(super) async fn resolve_cwd_stage(
     ctx: &mut AdmissionAuditCtx<'_>,
     workspace: &dyn WorkspaceProvider,
@@ -162,22 +151,13 @@ pub(super) async fn resolve_cwd_stage(
     let trimmed = raw_cwd.map(str::trim).unwrap_or("");
     let raw_input = raw_cwd.unwrap_or("");
 
-    // Fast path for WSL direct paths (`/linux/path`, `~`, `D:\...`).
-    if ctx.req.runtime == Runtime::Wsl && !trimmed.is_empty() && is_direct_wsl_cwd(raw_input) {
-        return finish_wsl_cwd(ctx, raw_input);
-    }
-
     // Self-contained Windows paths (drive paths, MSYS `/x/...`, UNC, `/tmp`, `~`, bare `D:`) do not need workspace base.
     if !trimmed.is_empty()
-        && (is_self_contained_windows_cwd(raw_input)
-            || (ctx.req.runtime != Runtime::Wsl && is_msys_drive_path(trimmed)))
+        && (is_self_contained_windows_cwd(raw_input) || is_msys_drive_path(trimmed))
     {
         let resolved = normalize_windows_cwd(raw_input, None)
             .map_err(|err| map_preflight_cwd_err(ctx, raw_input, err))?;
         let display = resolved.to_string_lossy().into_owned();
-        if ctx.req.runtime == Runtime::Wsl {
-            return finish_wsl_cwd(ctx, &display);
-        }
         return Ok((resolved, display, false));
     }
 
@@ -222,10 +202,6 @@ pub(super) async fn resolve_cwd_stage(
         ctx.warnings.push(format!(
             "{reason} Using {base_kind} as the base; resolved cwd: {display}"
         ));
-    }
-
-    if ctx.req.runtime == Runtime::Wsl {
-        return finish_wsl_cwd(ctx, &display);
     }
 
     let cwd_verified = trimmed.is_empty() && ws.freshly_verified && !is_network_path(&display);

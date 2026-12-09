@@ -34,7 +34,6 @@ async fn handle_captures_output_drains_and_cleans_up_script() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: Some(temp_script.clone()),
-        wsl: None,
     })
     .unwrap();
 
@@ -77,7 +76,6 @@ async fn handle_stops_long_running_tree_and_records_kill_reason() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .unwrap();
 
@@ -115,7 +113,6 @@ fn make_drain_test_handle_with(
         started_at: Utc::now(),
         started_instant: Instant::now(),
         job,
-        wsl: None,
         temp_script: Mutex::new(None),
         state: Mutex::new(HandleState {
             lifecycle: LifecycleState::Draining,

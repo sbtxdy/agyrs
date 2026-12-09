@@ -281,7 +281,6 @@ mod tests {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            wsl: None,
         })
         .expect("wrap handle");
         let job = reg
@@ -289,7 +288,6 @@ mod tests {
                 mode: JobMode::Background,
                 audit_id: None,
                 runtime: Runtime::Pwsh,
-                distro: None,
                 command: "spill saturation test".into(),
                 cwd: std::env::temp_dir().display().to_string(),
                 handle,

@@ -502,14 +502,12 @@ mod buffered_abort_tests {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            wsl: None,
         })
         .expect("wrap handle");
         reg.register_job(JobRegistration {
             mode: JobMode::Background,
             audit_id: None,
             runtime: Runtime::Pwsh,
-            distro: None,
             command: command.to_string(),
             cwd: cwd.display().to_string(),
             handle,

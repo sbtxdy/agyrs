@@ -1,4 +1,4 @@
-//! Pure Windows / UNC / MSYS2 / WSL lexical path classification predicates (Tier 0 SSOT).
+//! Pure Windows / UNC / MSYS2 lexical path classification predicates (Tier 0 SSOT).
 
 /// Returns `true` for UNC / SMB network paths (`\\server\share`, `//server/share`, `\\?\UNC\...`,
 /// `\\.\UNC\...`) and `false` for local paths including extended local device paths
@@ -104,21 +104,6 @@ pub fn is_self_contained_windows_cwd(raw: &str) -> bool {
         || trimmed.starts_with(r"\\?\")
         || trimmed.starts_with(r"\\.\")
         || has_drive_prefix(trimmed)
-}
-
-/// Returns `true` when a raw WSL `cwd` argument is directly usable without a Windows workspace base.
-pub fn is_direct_wsl_cwd(raw: &str) -> bool {
-    let lead = raw.trim_start();
-    if lead.starts_with('/')
-        || lead == "~"
-        || lead.trim_end() == "~"
-        || lead.starts_with("~/")
-        || lead.starts_with("~\\")
-    {
-        return true;
-    }
-    let trimmed = raw.trim();
-    is_bare_drive(trimmed) || has_drive_root_prefix(trimmed)
 }
 
 /// Collapse `.` and `..` segments in a backslash-separated Windows path tail.
@@ -311,12 +296,6 @@ mod tests {
         assert!(is_self_contained_windows_cwd("~/proj"));
         assert!(!is_self_contained_windows_cwd("sub/dir"));
         assert!(!is_self_contained_windows_cwd("   "));
-
-        assert!(is_direct_wsl_cwd("/home/user"));
-        assert!(is_direct_wsl_cwd("D:/repo"));
-        assert!(is_direct_wsl_cwd("D:"));
-        assert!(!is_direct_wsl_cwd("relative/dir"));
-        assert!(!is_direct_wsl_cwd("   "));
     }
 
     #[test]

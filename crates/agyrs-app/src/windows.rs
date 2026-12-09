@@ -176,14 +176,7 @@ pub fn run(args: Vec<String>) -> ! {
     }
     if matches!(
         sub.as_str(),
-        "audit"
-            | "doctor"
-            | "wsl-doctor"
-            | "wsl_doctor"
-            | "file-locks"
-            | "file_locks"
-            | "port-listeners"
-            | "port_listeners"
+        "audit" | "doctor" | "file-locks" | "file_locks" | "port-listeners" | "port_listeners"
     ) {
         shell_cli(sub, options.args);
     }

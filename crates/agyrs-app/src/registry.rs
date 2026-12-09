@@ -337,7 +337,6 @@ impl Registry {
                         "repo_map" => Some("repo-map"),
                         "pack_context" | "pack" => Some("pack"),
                         "doctor" => Some("doctor"),
-                        "wsl_doctor" => Some("wsl-doctor"),
                         "port_listeners" => Some("port-listeners"),
                         "file_locks" => Some("file-locks"),
                         _ => None,
@@ -783,7 +782,6 @@ mod tests {
             ("pack_context", "pack"),
             ("pack", "pack"),
             ("doctor", "doctor"),
-            ("wsl_doctor", "wsl-doctor"),
             ("port_listeners", "port-listeners"),
             ("file_locks", "file-locks"),
         ] {

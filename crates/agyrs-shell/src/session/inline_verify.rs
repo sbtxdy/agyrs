@@ -292,9 +292,6 @@ impl ExecutionService {
                     .await
                     .map(|path| (path, None, false))
                     .map_err(detection_failure),
-                Runtime::Wsl => Err(InlineVerifyOutput::failure(
-                    "verify_shell requires a Windows workspace interpreter",
-                )),
             }
         };
         let (executable, bash, cmd_fallback) = tokio::select! {
@@ -321,7 +318,6 @@ impl ExecutionService {
                 )
                 .await
             }
-            Runtime::Wsl => None,
         };
         if self.shutdown.is_cancelled() {
             return InlineVerifyOutput::stopped(KillReason::Shutdown);
@@ -347,7 +343,6 @@ impl ExecutionService {
             executable,
             command: req.command.clone(),
             cwd: req.cwd,
-            wsl_context: None,
             extra_env: Vec::new(),
             env,
             stdin: None,
@@ -357,8 +352,6 @@ impl ExecutionService {
                 ..ExecOptions::default()
             },
             reachable_exits: ReachableExits::cli_only(),
-            session_id: Some(self.session_id),
-            session_close: Some(self.shutdown.clone()),
             spill_dir: self.spill_dir.clone(),
             stdout_tap: Some(stdout.capture_tap(self.stdout_tap.clone())),
             stderr_tap: Some(stderr.capture_tap(self.stderr_tap.clone())),
@@ -400,7 +393,6 @@ impl ExecutionService {
             mode: JobMode::Background,
             audit_id: Some(audit_id.clone()),
             runtime,
-            distro: None,
             command: req.command,
             cwd: cwd.clone(),
             handle: Arc::clone(&handle),

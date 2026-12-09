@@ -99,7 +99,6 @@ pub struct JobRecord {
     pub mode: JobMode,
     pub audit_id: Option<String>,
     pub runtime: Runtime,
-    pub distro: Option<String>,
     pub command: String,
     pub cwd: String,
     pub handle: Arc<ProcessHandle>,
@@ -139,9 +138,6 @@ impl fmt::Debug for JobRecord {
 
 impl JobRecord {
     pub(super) fn new(job_id: String, seq: u64, reg: JobRegistration) -> Self {
-        let distro = reg
-            .distro
-            .or_else(|| reg.handle.wsl_control().map(|w| w.distro().to_string()));
         let (finished_tx, finished_rx) = watch::channel(false);
         Self {
             job_id,
@@ -149,7 +145,6 @@ impl JobRecord {
             mode: reg.mode,
             audit_id: reg.audit_id,
             runtime: reg.runtime,
-            distro,
             command: reg.command,
             cwd: reg.cwd,
             handle: reg.handle,

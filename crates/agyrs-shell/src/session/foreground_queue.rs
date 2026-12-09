@@ -106,45 +106,37 @@ impl ExecutionService {
 
         // Post-queue working directory check: verify unverified CWDs (e.g. explicit or cached
         // roots) and re-check verified CWDs if the call waited in the FIFO queue.
-        let dir_elapsed_ms =
-            if admitted.wsl_context.is_none() && (!admitted.cwd_verified || queued_ms > 0) {
-                let dir_start = Instant::now();
-                if let Some(rejection) = self
-                    .recheck_directory_after_queue(req, admitted, avail, queued_ms, cancel)
-                    .await
-                {
-                    drop(permit);
-                    return Err(rejection);
-                }
-                elapsed_ms_since(dir_start)
-            } else {
-                if admitted.wsl_context.is_none() {
-                    if self.shutdown.is_cancelled() {
-                        drop(permit);
-                        let out = ExecOutcome::server_closed(
-                            &admitted.audit_id,
-                            "The server session ended before this command could start.",
-                        );
-                        return Err(self.record_post_admit_failure(
-                            admitted,
-                            req,
-                            out,
-                            "session-closed",
-                        ));
-                    }
-                    if cancel.is_cancelled() {
-                        drop(permit);
-                        let out = ExecOutcome::cancelled_before_start(&admitted.audit_id);
-                        return Err(self.record_post_admit_failure(
-                            admitted,
-                            req,
-                            out,
-                            "preflight-cancelled",
-                        ));
-                    }
-                }
-                0
-            };
+        let dir_elapsed_ms = if !admitted.cwd_verified || queued_ms > 0 {
+            let dir_start = Instant::now();
+            if let Some(rejection) = self
+                .recheck_directory_after_queue(req, admitted, avail, queued_ms, cancel)
+                .await
+            {
+                drop(permit);
+                return Err(rejection);
+            }
+            elapsed_ms_since(dir_start)
+        } else {
+            if self.shutdown.is_cancelled() {
+                drop(permit);
+                let out = ExecOutcome::server_closed(
+                    &admitted.audit_id,
+                    "The server session ended before this command could start.",
+                );
+                return Err(self.record_post_admit_failure(admitted, req, out, "session-closed"));
+            }
+            if cancel.is_cancelled() {
+                drop(permit);
+                let out = ExecOutcome::cancelled_before_start(&admitted.audit_id);
+                return Err(self.record_post_admit_failure(
+                    admitted,
+                    req,
+                    out,
+                    "preflight-cancelled",
+                ));
+            }
+            0
+        };
 
         let rem_after_dir = acquire_deadline.saturating_duration_since(Instant::now());
         if !one_shot && rem_after_dir <= Duration::from_millis(QUEUE_FLOOR_MS) {
@@ -184,10 +176,6 @@ impl ExecutionService {
         queued_ms: u64,
         cancel: &CancellationToken,
     ) -> Option<Value> {
-        if admitted.wsl_context.is_some() {
-            return None;
-        }
-
         let res = run_cancellable(cancel, &self.shutdown, |tok| {
             check_windows_cwd(&admitted.cwd, budget, tok)
         })
@@ -295,7 +283,6 @@ mod tests {
             cwd,
             cwd_display,
             cwd_verified,
-            wsl_context: None,
             env: Vec::new(),
             path_conversion: false,
             known_python_dir: None,

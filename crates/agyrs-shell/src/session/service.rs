@@ -7,10 +7,7 @@ pub use crate::session::validate::{
 };
 
 use crate::audit::AuditRecord;
-use crate::exec::{
-    Heartbeat, KillReason, LaunchRequest, ProcessHandle, drain_session_daemons_sync,
-    drain_wsl_guards,
-};
+use crate::exec::{Heartbeat, KillReason, LaunchRequest, ProcessHandle};
 use crate::jobs::{
     AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead,
     ReadJobRequest, StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read,
@@ -46,7 +43,6 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_AUTO_SPILL_GC_MS: AtomicU64 = AtomicU64::new(0);
 const AUTO_SPILL_GC_INTERVAL_MS: u64 = 10 * 60 * 1_000;
 
@@ -120,7 +116,6 @@ pub(super) fn build_job_registration(
         mode,
         audit_id: Some(admitted.audit_id.clone()),
         runtime: admitted.runtime,
-        distro: admitted.wsl_context.as_ref().map(|w| w.distro.clone()),
         command: command.to_string(),
         cwd: admitted.cwd_display.clone(),
         handle: Arc::clone(handle),
@@ -208,7 +203,6 @@ impl Default for ExecutionServiceConfig {
 /// Session-scoped execution orchestrator owning the foreground FIFO gate, job/log registry,
 /// workspace provider, and shutdown lifecycle.
 pub struct ExecutionService {
-    pub(super) session_id: u64,
     pub(super) verify_slots: FifoSemaphore,
     pub(super) verify_in_flight: AtomicUsize,
     pub(super) verify_tracked_in_flight: AtomicUsize,
@@ -229,7 +223,6 @@ pub struct ExecutionService {
 impl fmt::Debug for ExecutionService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExecutionService")
-            .field("session_id", &self.session_id)
             .field("in_flight", &self.in_flight_count())
             .field("verify_in_flight", &self.verify_in_flight_count())
             .field("jobs", &self.jobs)
@@ -256,7 +249,6 @@ impl ExecutionService {
             .reachable_exits
             .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
-            session_id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
             verify_slots: FifoSemaphore::new(INLINE_VERIFY_CONCURRENCY),
             verify_in_flight: AtomicUsize::new(0),
             verify_tracked_in_flight: AtomicUsize::new(0),
@@ -504,7 +496,6 @@ impl ExecutionService {
             reachable_exits: fg_opts.reachable_exits,
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
-            session_id: Some(self.session_id),
             no_roots: !call.allow_roots,
         };
 
@@ -550,7 +541,7 @@ impl ExecutionService {
             };
         }
 
-        let mut res = if run_in_background {
+        if run_in_background {
             let v = Box::pin(self.run_background(req, &admitted, ready_pattern, call)).await;
             BatchItemExecResult {
                 payload: v,
@@ -560,18 +551,7 @@ impl ExecutionService {
             }
         } else {
             Box::pin(self.run_foreground(req, &admitted, call, fg_opts)).await
-        };
-
-        // Attach WSL distro and Linux cwd metadata uniformly across foreground/background outcomes.
-        if let Some(ref wsl) = admitted.wsl_context
-            && let Some(obj) = res.payload.as_object_mut()
-        {
-            obj.insert("shell".to_string(), json!("wsl"));
-            obj.insert("distro".to_string(), json!(wsl.distro));
-            obj.insert("cwd".to_string(), json!(wsl.linux_cwd));
         }
-
-        res
     }
 
     pub(super) fn capacity_failure(&self, audit_id: &str, background: bool) -> Option<ExecOutcome> {
@@ -636,15 +616,12 @@ impl ExecutionService {
             executable: admitted.executable.clone(),
             command: req.command.clone(),
             cwd: admitted.cwd.clone(),
-            wsl_context: admitted.wsl_context.clone(),
             env: admitted.env.clone(),
             extra_env,
             stdin: req.stdin.clone(),
             login: req.login,
             options: req.options.clone(),
             reachable_exits: self.effective_exits(one_shot),
-            session_id: Some(self.session_id),
-            session_close: Some(self.shutdown.clone()),
             spill_dir: self.spill_dir.clone(),
             stdout_tap: self.stdout_tap.clone(),
             stderr_tap: self.stderr_tap.clone(),
@@ -653,7 +630,7 @@ impl ExecutionService {
 
     /// Gracefully cancel the session, stop all in-flight foreground commands, residual
     /// foreground Job Object descendants, and all registered background/handed-off jobs,
-    /// drain WSL session scope guards, and flush all queued audit writes.
+    /// and flush all queued audit writes.
     pub async fn close(&self) {
         self.shutdown.cancel();
 
@@ -681,7 +658,6 @@ impl ExecutionService {
         while join_set.join_next().await.is_some() {}
 
         tokio::join!(self.jobs.kill_all_jobs(), self.verify_slots.wait_idle());
-        drain_wsl_guards(self.session_id).await;
         flush_session_audits().await;
     }
 }
@@ -689,7 +665,6 @@ impl ExecutionService {
 impl Drop for ExecutionService {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        drain_session_daemons_sync(self.session_id);
     }
 }
 

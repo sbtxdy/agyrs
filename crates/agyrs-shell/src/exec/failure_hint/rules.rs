@@ -142,13 +142,6 @@ pub(super) fn match_apply_patch_hint(
     None
 }
 
-pub(super) fn match_wsl_hint(exit_code: i32, command: &str, detail: &str) -> Option<String> {
-    if exit_code == 2 && command.contains("\r\n") {
-        return Some("The Bash command contains CRLF. Retry with LF line endings.".to_string());
-    }
-    carriage_return_hint(detail)
-}
-
 pub(super) fn match_windows_crash_hint(
     ctx: &FailureHintContext<'_>,
     detail: &str,
@@ -368,7 +361,7 @@ pub(super) fn match_encoding_hint(ctx: &FailureHintContext<'_>, detail: &str) ->
 pub fn is_long_standalone_sleep(command: &str, runtime: Runtime) -> bool {
     let trimmed = command.trim();
     match runtime {
-        Runtime::Bash | Runtime::Wsl => BASH_SLEEP_RE.captures(trimmed).is_some_and(|c| {
+        Runtime::Bash => BASH_SLEEP_RE.captures(trimmed).is_some_and(|c| {
             let mult = match c
                 .get(2)
                 .map(|m| m.as_str().as_bytes()[0].to_ascii_lowercase())

@@ -25,7 +25,7 @@ const DESC_CONTEXT_LINES: &str = "Context lines.";
 const DESC_CASE_SENSITIVE: &str = "Case-sensitive (default true).";
 const DESC_INCLUDE_CMD: &str = "Include command.";
 const DESC_STDIN_FULL: &str = "UTF-8 stdin (<=1 MiB, closed after write).";
-const DESC_SHELL_FULL: &str = "bash (default)|pwsh|python (Windows) or wsl.";
+const DESC_SHELL_FULL: &str = "bash (default)|pwsh|python (Windows).";
 const DESC_CWD_FULL: &str = "Working dir (abs path).";
 
 struct Obj(Map<String, Value>);
@@ -129,7 +129,7 @@ impl Obj {
             )
             .str("cwd", DESC_CWD_FULL)
             .timeout(timeout_desc)
-            .bool("login", "Bash login (bash/wsl).")
+            .bool("login", "Bash login (-lc).")
     }
 
     fn finish(self, desc: Option<&str>, required: &[&str]) -> Value {
@@ -435,7 +435,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .str("cwd", DESC_CWD_FULL)
                 .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
                 .timeout(&fg_timeout_desc)
-                .bool("login", "Bash login (bash/wsl).")
+                .bool("login", "Bash login (-lc).")
                 .p("options", exec_options_schema())
                 .build_req(&["commands"]),
         ),
@@ -621,7 +621,7 @@ mod tests {
             assert!(def["inputSchema"].is_object());
         }
         assert!(tool_definition_by_name("unknown_tool").is_none());
-        assert!(tool_definition_by_name("wsl-doctor").is_none());
+        assert!(tool_definition_by_name("doctor").is_none());
 
         let job_wait = tool_definition_by_name("job_wait").expect("job_wait must exist");
         assert_eq!(

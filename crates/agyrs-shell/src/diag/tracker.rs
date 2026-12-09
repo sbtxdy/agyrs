@@ -6,7 +6,6 @@ use super::doctor::{DoctorQuery, DoctorReport, diagnose_host};
 use super::system_checks::{
     FileLocksDiagnosis, PortListenersDiagnosis, diagnose_file_locks, diagnose_port_listeners,
 };
-use super::wsl_doctor::{WslDoctorReport, diagnose_wsl};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -125,19 +124,6 @@ impl DiagnosticsTracker {
     ) -> DoctorReport {
         self.run_tracked(request_cancel, |cancel| {
             diagnose_host(query, default_cwd, cancel)
-        })
-        .await
-    }
-
-    /// Run `wsl-doctor` under session tracking.
-    pub async fn diagnose_wsl(
-        &self,
-        cwd: Option<&str>,
-        default_cwd: Option<&Path>,
-        request_cancel: CancellationToken,
-    ) -> WslDoctorReport {
-        self.run_tracked(request_cancel, |cancel| {
-            diagnose_wsl(cwd, default_cwd, cancel)
         })
         .await
     }
@@ -268,12 +254,6 @@ mod tests {
             .await;
         assert!(!host.ok);
         assert_eq!(host.error_code, Some(ErrorCode::Cancelled));
-
-        let wsl = tracker
-            .diagnose_wsl(Some("/tmp"), None, CancellationToken::new())
-            .await;
-        assert!(!wsl.ok);
-        assert_eq!(wsl.error_code, Some(ErrorCode::Cancelled));
 
         let port = tracker
             .diagnose_port_listeners(80, false, CancellationToken::new())
