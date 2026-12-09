@@ -2549,15 +2549,7 @@ proptest! {
     ) {
         use std::sync::OnceLock;
 
-        struct CloseSessionOnDrop;
-        impl Drop for CloseSessionOnDrop {
-            fn drop(&mut self) {
-                super::close_checkpoint_session();
-            }
-        }
-
-        super::close_checkpoint_session();
-        let _cleanup = CloseSessionOnDrop;
+        let local_session: super::Mutex<Option<super::Session>> = super::Mutex::new(None);
 
         static DETACHED_PROP_ENGINE: OnceLock<agyrs_core::workspace::WorkspaceEngine> =
             OnceLock::new();
@@ -2624,7 +2616,14 @@ proptest! {
                         &locks,
                     )
                     .expect("commit nested create");
-                    let recorded = Recorded::capture(&[p], &rec.created_dirs(), &canon_root, true, false);
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
                     next_tx = recorded.id().expect("recorded create tx");
                     current_mem.insert(fk, (rel.to_string(), bytes));
                     let flat = to_flat(&current_mem);
@@ -2653,7 +2652,14 @@ proptest! {
                         &locks,
                     )
                     .expect("commit nested modify");
-                    let recorded = Recorded::capture(&[p], &rec.created_dirs(), &canon_root, true, false);
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
                     next_tx = recorded.id().expect("recorded modify tx");
                     current_mem.insert(fk, (exact_rel, bytes));
                     snapshots.push(to_flat(&current_mem));
@@ -2675,7 +2681,14 @@ proptest! {
                         &locks,
                     )
                     .expect("commit nested delete");
-                    let recorded = Recorded::capture(&[p], &rec.created_dirs(), &canon_root, true, false);
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
                     next_tx = recorded.id().expect("recorded delete tx");
                     current_mem.remove(&fk);
                     snapshots.push(to_flat(&current_mem));
@@ -2714,7 +2727,14 @@ proptest! {
                         &locks,
                     )
                     .expect("commit nested case flip");
-                    let recorded = Recorded::capture(&[p], &rec.created_dirs(), &canon_root, true, false);
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
                     next_tx = recorded.id().expect("recorded case flip tx");
                     current_mem.insert(fk, (new_rel.to_string(), orig));
                     snapshots.push(to_flat(&current_mem));
@@ -2732,7 +2752,7 @@ proptest! {
                         dry_run: false,
                         force: false,
                     }
-                    .execute_detached(scope, 8192, prop_cfg, &locks)
+                    .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks)
                     .expect("detached mark succeeds");
                     prop_assert!(msg.contains(&lbl));
                     labels.push(lbl);
@@ -2745,7 +2765,8 @@ proptest! {
                     targets.extend(labels.iter().cloned());
                     let target = targets[target_pick % targets.len()].clone();
 
-                    let resolved_id = with_session(Some(&canon_root), |s| s.resolve(&canon_root, &target));
+                    let resolved_id =
+                        with_session_in(&local_session, Some(&canon_root), |s| s.resolve(&canon_root, &target));
                     let rb_res = Request {
                         action: Action::Rollback,
                         _cwd: None,
@@ -2755,7 +2776,7 @@ proptest! {
                         dry_run: false,
                         force: false,
                     }
-                    .execute_detached(scope, 8192, prop_cfg, &locks);
+                    .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks);
 
                     match resolved_id {
                         Err(_) => {
@@ -2780,8 +2801,9 @@ proptest! {
                                 .map(|(rel, b)| (tree_fold_key(rel), (rel.clone(), b.clone())))
                                 .collect();
                             model_dirs = expected_dirs.clone();
-                            let latest_now = with_session(Some(&canon_root), |s| Ok(s.latest))
-                                .expect("read latest");
+                            let latest_now =
+                                with_session_in(&local_session, Some(&canon_root), |s| Ok(s.latest))
+                                    .expect("read latest");
                             while (snapshots.len() as u64) <= latest_now {
                                 snapshots.push(to_flat(&current_mem));
                                 dir_snapshots.push(model_dirs.clone());

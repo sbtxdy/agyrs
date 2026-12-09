@@ -37,11 +37,12 @@ where
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-fn with_session<T>(
+fn with_session_in<T>(
+    store: &Mutex<Option<Session>>,
     root: Option<&Path>,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = SESSION.lock();
+    let mut guard = store.lock();
     if guard.is_none() {
         *guard = Some(
             Session::open(root.ok_or("Checkpoint session is closed")?)
@@ -53,6 +54,13 @@ fn with_session<T>(
         session.check_workspace(root)?;
     }
     f(session)
+}
+
+fn with_session<T>(
+    root: Option<&Path>,
+    f: impl FnOnce(&mut Session) -> Result<T, String>,
+) -> Result<T, String> {
+    with_session_in(&SESSION, root, f)
 }
 
 /// Call after draining resident requests, before process::exit bypasses Rust destructors.
@@ -449,10 +457,21 @@ impl Recorded {
         enabled: bool,
         pending: bool,
     ) -> Self {
+        Self::capture_in(&SESSION, plans, created_dirs, root, enabled, pending)
+    }
+
+    fn capture_in(
+        store: &Mutex<Option<Session>>,
+        plans: &[PlannedWrite],
+        created_dirs: &[PathBuf],
+        root: &Path,
+        enabled: bool,
+        pending: bool,
+    ) -> Self {
         if !enabled || plans.iter().all(|p| p.is_no_op) {
             return Self::empty();
         }
-        match with_session(Some(root), |s| {
+        match with_session_in(store, Some(root), |s| {
             let id = s
                 .record(root, plans, created_dirs, &[])
                 .map_err(|e| e.to_string())?;
@@ -522,14 +541,15 @@ enum Action {
     Rollback,
 }
 
-fn record_rollback_in_session(
+fn record_rollback_in_store(
+    store: &Mutex<Option<Session>>,
     expected_dir: &Path,
     canon_root: &Path,
     plans: &[PlannedWrite],
     created_dirs: &[PathBuf],
     removed_dirs: &[PathBuf],
 ) -> String {
-    let mut guard = SESSION.lock();
+    let mut guard = store.lock();
     let Some(session) = guard.as_mut() else {
         return " [checkpoint unavailable: Checkpoint session is closed]".to_string();
     };
@@ -608,16 +628,27 @@ impl Request {
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
     ) -> Result<String, String> {
+        self.execute_detached_in(&SESSION, scope, max_bytes, config, locks)
+    }
+
+    fn execute_detached_in(
+        self,
+        store: &Mutex<Option<Session>>,
+        scope: restore::RestoreScope<'_>,
+        max_bytes: usize,
+        config: ToolRuntimeConfig,
+        locks: &LockConflicts,
+    ) -> Result<String, String> {
         self.validate_shape()?;
         let canon_root = scope.canon_root;
         match self.action {
             Action::Mark => {
                 let label = self.label;
-                with_session(Some(canon_root), |s| {
+                with_session_in(store, Some(canon_root), |s| {
                     mark_label_in_session(s, canon_root, label)
                 })
             }
-            Action::List => with_session(Some(canon_root), |s| Ok(s.list(canon_root))),
+            Action::List => with_session_in(store, Some(canon_root), |s| Ok(s.list(canon_root))),
             Action::Rollback | Action::Diff => {
                 let target = self
                     .target
@@ -628,7 +659,7 @@ impl Request {
                 let force = self.force;
                 // Extract the snapshot while briefly holding SESSION, then release SESSION before
                 // waiting on cross-process file locks, reading disk files, or writing commits.
-                let prepared = with_session(Some(canon_root), |s| {
+                let prepared = with_session_in(store, Some(canon_root), |s| {
                     let id = s.resolve(canon_root, target)?;
                     let (changes, range) =
                         restore::since_selected(s, canon_root, id, selected, force, is_rollback)?;
@@ -672,7 +703,8 @@ impl Request {
                         restore::RollbackExecOutcome::NoOp(msg)
                         | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
                         restore::RollbackExecOutcome::Committed(committed) => {
-                            let suffix = record_rollback_in_session(
+                            let suffix = record_rollback_in_store(
+                                store,
                                 &snapshot.dir,
                                 canon_root,
                                 &committed.plans,

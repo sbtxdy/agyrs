@@ -212,10 +212,14 @@ proptest! {
         } else {
             let mut single = Cursor::new(text.as_bytes());
             let mut single_out = String::new();
-            let _ = decode_chunks(&mut single, UTF_8, |piece| {
+            decode_chunks(&mut single, UTF_8, |piece| {
                 single_out.push_str(piece);
                 Ok(())
-            });
+            })
+            .map_err(|e| match e {
+                DecodeError::Malformed => TestCaseError::fail("unexpected Malformed UTF-8"),
+                DecodeError::Other(msg) => TestCaseError::fail(msg),
+            })?;
             prop_assert_eq!(single_out, expected_utf8.as_ref());
         }
     }

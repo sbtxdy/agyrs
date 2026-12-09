@@ -387,8 +387,16 @@ async fn inline_verify_and_pwsh_which_demote_windowsapps_like_exec() {
         );
     };
 
+    struct TempDirCleanup(std::path::PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let dir = std::env::temp_dir().join(format!("agyrs-verify-winapps-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("create test dir");
+    let _cleanup = TempDirCleanup(dir.clone());
     let svc = test_service(&dir);
 
     for (runtime, cmd, label) in [
@@ -442,5 +450,4 @@ async fn inline_verify_and_pwsh_which_demote_windowsapps_like_exec() {
     );
 
     svc.close().await;
-    std::fs::remove_dir_all(dir).expect("remove test dir");
 }
