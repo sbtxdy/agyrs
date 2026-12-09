@@ -81,6 +81,7 @@ fn rejects_drive_relative_paths_and_preserves_absolute_drive_paths() {
         (r"c:foo\bar", r"C:\foo\bar"),
         ("c:foo/bar", r"C:\foo\bar"),
         (r"\\?\D:subdir", r"\\?\D:\subdir"),
+        ("//?/D:subdir", r"\\?\D:\subdir"),
     ] {
         let err = normalize_windows_cwd(bad, Some(base)).unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::InvalidCwd, "input={bad:?}");

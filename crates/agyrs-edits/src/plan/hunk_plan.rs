@@ -79,6 +79,7 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
         ctx.norm_target,
         ctx.window_start,
         ctx.window_end,
+        ctx.hunk.symbol.is_some(),
     )
     .map(|h| format!("\n  Hint: {h}"))
     .unwrap_or_default();
@@ -217,6 +218,7 @@ fn build_exact_not_found_hints(ctx: &HunkMatchContext<'_>) -> String {
         ctx.norm_target,
         0,
         ctx.normalized_content.len(),
+        ctx.hunk.symbol.is_some(),
     )
     .map(|h| format!("\n  Hint: {h}"))
     .unwrap_or_default();

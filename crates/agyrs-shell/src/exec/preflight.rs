@@ -74,14 +74,25 @@ fn resolve_base_dir(base: Option<&Path>) -> PathBuf {
     }
 }
 
+fn strip_win32_device_prefix(s: &str) -> Option<(char, &str)> {
+    let b = s.as_bytes();
+    if b.len() >= 4
+        && matches!(b[0], b'\\' | b'/')
+        && matches!(b[1], b'\\' | b'/')
+        && matches!(b[2], b'?' | b'.')
+        && matches!(b[3], b'\\' | b'/')
+    {
+        Some((b[2] as char, &s[4..]))
+    } else {
+        None
+    }
+}
+
 fn reject_drive_relative_cwd(raw: &str, trimmed: &str, drive: char, tail: &str) -> PreflightError {
     let example_tail = tail.replace('/', "\\");
-    let abs_example = if trimmed.starts_with(r"\\?\") {
-        format!(r"\\?\{drive}:\{example_tail}")
-    } else if trimmed.starts_with(r"\\.\") {
-        format!(r"\\.\{drive}:\{example_tail}")
-    } else {
-        format!(r"{drive}:\{example_tail}")
+    let abs_example = match strip_win32_device_prefix(trimmed) {
+        Some((kind, _)) => format!(r"\\{kind}\{drive}:\{example_tail}"),
+        None => format!(r"{drive}:\{example_tail}"),
     };
     invalid_cwd(
         raw,
@@ -92,6 +103,24 @@ fn reject_drive_relative_cwd(raw: &str, trimmed: &str, drive: char, tail: &str) 
             "Drive-relative paths like '{trimmed}' depend on the per-drive working directory and are not supported. Pass an absolute path like '{abs_example}'. The command was not started."
         ),
     )
+}
+fn check_drive_relative_cwd(raw: &str, trimmed: &str) -> Result<(), PreflightError> {
+    if let Some((_, after)) = strip_win32_device_prefix(trimmed)
+        && is_drive_relative(after)
+    {
+        let drive = after.as_bytes()[0].to_ascii_uppercase() as char;
+        return Err(reject_drive_relative_cwd(raw, trimmed, drive, &after[2..]));
+    }
+    if is_drive_relative(trimmed) {
+        let drive = trimmed.as_bytes()[0].to_ascii_uppercase() as char;
+        return Err(reject_drive_relative_cwd(
+            raw,
+            trimmed,
+            drive,
+            &trimmed[2..],
+        ));
+    }
+    Ok(())
 }
 
 const WINDOWS_CWD_HINT: &str =
@@ -233,18 +262,7 @@ pub fn normalize_windows_cwd(raw: &str, base: Option<&Path>) -> Result<PathBuf, 
         }
         return Ok(lexical_clean_windows(trimmed));
     }
-    let device_drive_rel = (trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\"))
-        && is_drive_relative(&trimmed[4..]);
-    if is_drive_relative(trimmed) || device_drive_rel {
-        let tail_start = if device_drive_rel { 6 } else { 2 };
-        let drive = trimmed.as_bytes()[tail_start - 2].to_ascii_uppercase() as char;
-        return Err(reject_drive_relative_cwd(
-            raw,
-            trimmed,
-            drive,
-            &trimmed[tail_start..],
-        ));
-    }
+    check_drive_relative_cwd(raw, trimmed)?;
     if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
         return Ok(lexical_clean_windows(trimmed));
     }
@@ -270,18 +288,7 @@ pub async fn check_windows_cwd(
 ) -> Result<PathBuf, PreflightError> {
     let cwd_display = cwd.to_string_lossy().into_owned();
     let trimmed = cwd_display.trim();
-    let device_drive_rel = (trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\"))
-        && is_drive_relative(&trimmed[4..]);
-    if is_drive_relative(trimmed) || device_drive_rel {
-        let tail_start = if device_drive_rel { 6 } else { 2 };
-        let drive = trimmed.as_bytes()[tail_start - 2].to_ascii_uppercase() as char;
-        return Err(reject_drive_relative_cwd(
-            &cwd_display,
-            trimmed,
-            drive,
-            &trimmed[tail_start..],
-        ));
-    }
+    check_drive_relative_cwd(&cwd_display, trimmed)?;
     match shared_stat_info(cwd.to_path_buf(), timeout, cancel).await {
         Ok(Some(info)) if info.is_dir => Ok(cwd.to_path_buf()),
         Ok(Some(_)) => Err(invalid_cwd(

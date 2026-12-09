@@ -1680,7 +1680,7 @@ function collectTopLevelLibExports(libText) {
           exports.push({ sym, kind: "pub use", lineNo: stmtLine });
         }
       } else {
-        const fnMatch = clean.match(/^pub\s+(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/);
+        const fnMatch = clean.match(/^pub\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/);
         const constMatch = clean.match(/^pub\s+const\s+([A-Za-z_][A-Za-z0-9_]*)/);
         const typeMatch = clean.match(/^pub\s+(?:struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)/);
         if (fnMatch) {
@@ -1702,21 +1702,108 @@ function collectTopLevelLibExports(libText) {
 function extractPubDeclSigs(prodCode) {
   const sigs = [];
   const lines = prodCode.split("\n");
+  let depth = 0;
+  let implCtx = null;
   let i = 0;
   while (i < lines.length) {
     const l = lines[i].trim();
-    if (/^pub\s+(?:(?:async\s+)?(?:unsafe\s+)?fn|struct|enum|trait|type)\b/.test(l)) {
+    if (!l) {
+      i++;
+      continue;
+    }
+
+    if (depth === 0 && /^impl\b/.test(l)) {
       let buf = l;
       let j = i;
-      const isFn = /^pub\s+(?:async\s+)?(?:unsafe\s+)?fn\b/.test(l);
-      while (j + 1 < lines.length && !buf.includes(";") && !(isFn && buf.includes("{")) && !buf.includes("}")) {
+      while (j + 1 < lines.length && !buf.includes("{") && !buf.includes(";")) {
         j++;
         buf += " " + lines[j].trim();
         if (buf.length > 1500) break;
       }
+      const braceIdx = buf.indexOf("{");
+      if (braceIdx !== -1 && !buf.slice(0, braceIdx).includes(";")) {
+        const header = buf.slice(0, braceIdx).trim();
+        let dDelta = 0;
+        for (const ch of buf) {
+          if (ch === "{") dDelta++;
+          else if (ch === "}") dDelta--;
+        }
+        if (dDelta > 0) {
+          depth += dDelta;
+          implCtx = { header, braceDepth: depth };
+        }
+        i = j + 1;
+        continue;
+      }
+    }
+
+    const inImplTop = implCtx !== null && depth === implCtx.braceDepth;
+    const isPubBlock = depth === 0 && /^pub\s+(?:struct|enum|trait)\b/.test(l);
+    const isPubItem =
+      (depth === 0 || inImplTop) &&
+      /^pub\s+(?:(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn|const|type)\b/.test(l);
+
+    if (isPubBlock) {
+      let buf = l;
+      let j = i;
+      let bDepth = 0;
+      let sawBrace = false;
+      for (const ch of buf) {
+        if (ch === "{") { bDepth++; sawBrace = true; }
+        else if (ch === "}") bDepth--;
+      }
+      while (j + 1 < lines.length && !(sawBrace ? bDepth === 0 : buf.includes(";"))) {
+        j++;
+        const nextLine = lines[j].trim();
+        buf += " " + nextLine;
+        for (const ch of nextLine) {
+          if (ch === "{") { bDepth++; sawBrace = true; }
+          else if (ch === "}") bDepth--;
+        }
+        if (buf.length > 4000) break;
+      }
       sigs.push(buf);
       i = j + 1;
       continue;
+    }
+
+    if (isPubItem) {
+      let buf = l;
+      let j = i;
+      const isFn = /^pub\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\b/.test(l);
+      let dDelta = 0;
+      for (const ch of buf) {
+        if (ch === "{") dDelta++;
+        else if (ch === "}") dDelta--;
+      }
+      while (
+        j + 1 < lines.length &&
+        !buf.includes(";") &&
+        !(isFn && buf.includes("{")) &&
+        dDelta >= 0
+      ) {
+        j++;
+        const nextLine = lines[j].trim();
+        buf += " " + nextLine;
+        for (const ch of nextLine) {
+          if (ch === "{") dDelta++;
+          else if (ch === "}") dDelta--;
+        }
+        if (buf.length > 1500) break;
+      }
+      sigs.push(inImplTop ? `${implCtx.header} ${buf}` : buf);
+      depth = Math.max(0, depth + dDelta);
+      if (implCtx && depth < implCtx.braceDepth) implCtx = null;
+      i = j + 1;
+      continue;
+    }
+
+    for (const ch of l) {
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth = Math.max(0, depth - 1);
+        if (implCtx && depth < implCtx.braceDepth) implCtx = null;
+      }
     }
     i++;
   }
@@ -1736,7 +1823,7 @@ export function checkWorkspaceLibPubExports(crateFiles, extraConsumerTexts = [])
     byCrate.get(file.crateName).push(file);
   }
   const extraJoined = extraConsumerTexts.join("\n");
-  const isPascal = (s) => /^[A-Z][A-Za-z0-9]*$/.test(s) && /[a-z]/.test(s);
+  const isPascal = (s) => /^[A-Z][A-Za-z0-9_]*$/.test(s) && /[a-z]/.test(s);
 
   for (const [crateName, files] of byCrate) {
     const libFile = files.find((f) => f.rel.endsWith("/src/lib.rs"));

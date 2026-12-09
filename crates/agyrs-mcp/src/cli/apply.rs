@@ -183,10 +183,8 @@ async fn prepare_apply_cli(
             .any(|key| ipc_payload.get(*key).is_some_and(|v| !v.is_null()));
     if let Some(out) = agyrs_edits::check_verify_permission(
         command_execution_allowed,
-        dry_run.unwrap_or_else(|| {
-            agyrs_core::args::parse_strict_optional_bool(ipc_payload.get("dry_run"), "dry_run")
-                == Ok(Some(true))
-        }),
+        dry_run
+            .unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true)),
         verify_present,
     ) {
         return Ok(PrepareApplyOutcome::Immediate(
@@ -1139,70 +1137,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_cli_string_dry_run_bypasses_verify_permission_denial_under_code_profile() {
+    async fn apply_cli_bool_dry_run_bypasses_verify_denial_and_string_dry_run_is_rejected() {
         let base = std::env::temp_dir().join(format!(
-            "agyrs-apply-cli-str-dry-run-{}",
+            "agyrs-apply-cli-bool-dry-run-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).expect("mkdir base");
         let cwd_str = base.to_string_lossy().into_owned();
 
-        // Boolean `true` under `--profile code` (`command_execution_allowed = false`) passes permission check.
-        let bool_dry =
-            r#"{"dry_run":true,"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#;
-        let PrepareApplyOutcome::Ready(bool_ready) =
-            prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(bool_dry), false)
+        // Boolean `true` and `--dry-run=true` under `--profile code` (`command_execution_allowed = false`)
+        // bypass verify denial and produce Ready / clean dry-run execution.
+        let code_services = EditServices::default().with_command_execution(false);
+        for (args, payload) in [
+            (
+                vec_s(&["--cwd", &cwd_str]),
+                r#"{"dry_run":true,"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#,
+            ),
+            (
+                vec_s(&["--cwd", &cwd_str, "--dry-run=true"]),
+                r#"{"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#,
+            ),
+        ] {
+            let PrepareApplyOutcome::Ready(ready) = prepare_apply_cli(&args, Some(payload), false)
                 .await
                 .expect("bool dry_run=true prepare ok")
-        else {
-            panic!("expected Ready for bool dry_run=true");
-        };
-        assert!(bool_ready.request.dry_run);
+            else {
+                panic!("expected Ready for args={args:?}");
+            };
+            assert!(ready.request.dry_run);
 
-        // String `"true"` (trimmed, case-insensitive) must also bypass verify permission denial
-        // under `--profile code` (`command_execution_allowed = false`) and never modify disk.
-        let code_services = EditServices::default().with_command_execution(false);
-        for raw_dry in [r#""true""#, r#"" TRUE ""#] {
-            let payload = format!(
-                r#"{{"dry_run":{raw_dry},"verify":"echo ok","edits":[{{"path":"a.txt","create":"hi"}}]}}"#
-            );
-            let outcome = prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(&payload), false)
-                .await
-                .expect("prepare_apply_cli outcome");
-            match outcome {
-                PrepareApplyOutcome::Ready(ready) => assert!(ready.request.dry_run),
-                PrepareApplyOutcome::Immediate(imm) => {
-                    assert!(
-                        !imm.stderr.contains("Command execution is disabled"),
-                        "dry_run={raw_dry} must bypass verify permission denial, stderr={}",
-                        imm.stderr
-                    );
-                }
-            }
-
+            let mut no_ipc_args = args.clone();
+            no_ipc_args.push("--no-ipc".to_string());
             let cli_out = run_apply_cli_with_services_and_ipc_dir(
-                &vec_s(&["--cwd", &cwd_str, "--no-ipc"]),
-                Some(&payload),
+                &no_ipc_args,
+                Some(payload),
                 &code_services,
                 None,
                 false,
             )
             .await
             .expect("cli outcome");
+            assert_eq!(cli_out.exit_code, 0, "stderr={}", cli_out.stderr);
             assert!(
                 !cli_out.stderr.contains("Command execution is disabled"),
-                "dry_run={raw_dry} CLI must bypass verify permission denial, stderr={}",
+                "dry_run=true CLI must bypass verify denial, stderr={}",
                 cli_out.stderr
             );
             assert!(!base.join("a.txt").exists());
         }
 
-        // Negative cases (`"false"`, `"yes"`, and `--dry-run=false` override) must still hit verify denial.
+        // String `"true"`, `"false"`, `"yes"`, and `--dry-run=false` do not bypass verify denial
+        // under `--profile code`, and `"dry_run": "true"` fails consistently with `must be a boolean`
+        // when command execution is enabled.
         for (args, raw_dry) in [
+            (vec_s(&["--cwd", &cwd_str]), r#""true""#),
             (vec_s(&["--cwd", &cwd_str]), r#""false""#),
             (vec_s(&["--cwd", &cwd_str]), r#""yes""#),
-            (vec_s(&["--cwd", &cwd_str, "--dry-run=false"]), r#""true""#),
+            (vec_s(&["--cwd", &cwd_str, "--dry-run=false"]), "true"),
         ] {
             let payload = format!(
                 r#"{{"dry_run":{raw_dry},"verify":"echo ok","edits":[{{"path":"a.txt","create":"hi"}}]}}"#
@@ -1221,6 +1213,22 @@ mod tests {
                 blocked.stderr
             );
         }
+
+        let str_payload =
+            r#"{"dry_run":"true","verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#;
+        let PrepareApplyOutcome::Immediate(type_err) =
+            prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(str_payload), true)
+                .await
+                .expect("string dry_run type rejection expected")
+        else {
+            panic!("expected Immediate type error for string dry_run");
+        };
+        assert_eq!(type_err.exit_code, 1);
+        assert!(
+            type_err.stderr.contains("'dry_run' must be a boolean"),
+            "stderr={}",
+            type_err.stderr
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

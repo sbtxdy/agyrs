@@ -168,8 +168,7 @@ pub(crate) fn extract_abs_targets_for_tool(
                     out.push(normalize_abs_target(Some(ren))?);
                 }
             }
-            if agyrs_core::args::parse_strict_optional_bool(args.get("dry_run"), "dry_run")
-                != Ok(Some(true))
+            if args.get("dry_run").and_then(Value::as_bool) != Some(true)
                 && let Some(verify) = args.get("verify")
             {
                 let cwd_val = match verify {

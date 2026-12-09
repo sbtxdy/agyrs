@@ -541,6 +541,7 @@ pub(crate) fn detect_eof_trailing_newline_mismatch_hint(
     norm_target: &str,
     window_start: usize,
     window_end: usize,
+    has_symbol: bool,
 ) -> Option<String> {
     let stripped = norm_target.strip_suffix('\n')?;
     if stripped.is_empty() {
@@ -555,10 +556,14 @@ pub(crate) fn detect_eof_trailing_newline_mismatch_hint(
             );
         }
         if normalized_content.ends_with(stripped) {
-            return Some(
-                "target has a trailing newline ('\\n') and the file ends without a trailing newline at EOF; omit the trailing '\\n' in target (and check start_line/end_line)."
-                    .to_string(),
-            );
+            let scope_hint = if has_symbol {
+                "'symbol'"
+            } else {
+                "start_line/end_line"
+            };
+            return Some(format!(
+                "target has a trailing newline ('\\n') and the file ends without a trailing newline at EOF; omit the trailing '\\n' in target (and check {scope_hint})."
+            ));
         }
     } else if stripped.ends_with('\n')
         && !normalized_content.ends_with("\n\n")

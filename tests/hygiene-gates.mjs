@@ -344,10 +344,16 @@ test("UNUSED_LIB_PUB_EXPORT catches unused lib exports and allows cross-crate, t
         crateName: "crate-a",
         rel: "crates/crate-a/src/lib.rs",
         text: [
-          "pub use inner::{UsedStruct, ReachableNestedType, DeadReexport};",
+          "pub use inner::{",
+          "  UsedStruct, ReachableNestedType, ImplReturnType, ConstType,",
+          "  MultiTrait, TraitSecondRet, MultiEnum, EnumFirst, EnumSecond, DeadReexport,",
+          "};",
           "pub const USED_CONST: usize = 1;",
+          "pub const TYPED_VAL: ConstType = ConstType;",
           "pub const SCRIPT_TAG: usize = 9;",
           "pub const DEAD_CONST: usize = 2;",
+          "pub const fn const_api() -> usize { 1 }",
+          "pub const fn dead_const_fn() -> usize { 0 }",
           "pub fn used_api() -> UsedStruct { todo!() }",
           "pub fn dead_helper() {}",
           "#[cfg(test)]",
@@ -359,14 +365,30 @@ test("UNUSED_LIB_PUB_EXPORT catches unused lib exports and allows cross-crate, t
         rel: "crates/crate-a/src/inner.rs",
         text: [
           "pub struct UsedStruct { pub nested: ReachableNestedType }",
+          "impl UsedStruct {",
+          "  pub fn get(&self) -> ImplReturnType { todo!() }",
+          "}",
           "pub struct ReachableNestedType;",
+          "pub struct ImplReturnType;",
+          "pub struct ConstType;",
+          "pub trait MultiTrait {",
+          "  fn a(&self);",
+          "  fn b(&self) -> TraitSecondRet;",
+          "}",
+          "pub struct TraitSecondRet;",
+          "pub enum MultiEnum {",
+          "  A { x: EnumFirst },",
+          "  B(EnumSecond),",
+          "}",
+          "pub struct EnumFirst;",
+          "pub struct EnumSecond;",
           "pub struct DeadReexport;",
         ].join("\n"),
       },
       {
         crateName: "crate-a",
         rel: "crates/crate-a/tests/it.rs",
-        text: "use crate_a::USED_CONST;",
+        text: "use crate_a::{USED_CONST, TYPED_VAL, MultiTrait, MultiEnum, const_api};",
       },
       {
         crateName: "crate-b",
@@ -377,11 +399,24 @@ test("UNUSED_LIB_PUB_EXPORT catches unused lib exports and allows cross-crate, t
     ["// script checks SCRIPT_TAG"]
   );
   const locations = issues.map((i) => i.location);
-  assert.equal(issues.length, 3, JSON.stringify(issues));
+  assert.equal(issues.length, 4, JSON.stringify(issues));
   assert.ok(issues.every((i) => i.rule === "UNUSED_LIB_PUB_EXPORT"));
   assert.ok(locations.some((l) => l.includes("'DeadReexport'")));
   assert.ok(locations.some((l) => l.includes("'DEAD_CONST'")));
+  assert.ok(locations.some((l) => l.includes("'dead_const_fn' (pub fn)")));
   assert.ok(locations.some((l) => l.includes("'dead_helper'")));
-  assert.ok(!locations.some((l) => l.includes("'UsedStruct'") || l.includes("'ReachableNestedType'") || l.includes("'SCRIPT_TAG'")));
-  assert.ok(!locations.some((l) => l.includes("'test_only_helper'")));
+  for (const okSym of [
+    "UsedStruct",
+    "ReachableNestedType",
+    "ImplReturnType",
+    "ConstType",
+    "TraitSecondRet",
+    "EnumFirst",
+    "EnumSecond",
+    "SCRIPT_TAG",
+    "const_api",
+    "test_only_helper",
+  ]) {
+    assert.ok(!locations.some((l) => l.includes(`'${okSym}'`)), `unexpected unused: ${okSym} -> ${JSON.stringify(issues)}`);
+  }
 });

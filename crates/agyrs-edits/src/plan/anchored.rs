@@ -23,6 +23,7 @@ struct AnchoredDoc<'a> {
     line_starts: &'a [usize],
     line_count: usize,
     ignore_indentation: bool,
+    has_symbol: bool,
 }
 
 fn split_anchor_lines(norm_anchor: &str) -> Vec<&str> {
@@ -165,10 +166,15 @@ fn build_anchored_miss_hint(
         .as_ref()
         .map(|h| format!("\n  {}", h.message))
         .unwrap_or_default();
-    let eof_nl_hint =
-        detect_eof_trailing_newline_mismatch_hint(doc.content, norm_target, win_start, win_end)
-            .map(|h| format!("\n  Hint: {h}"))
-            .unwrap_or_default();
+    let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
+        doc.content,
+        norm_target,
+        win_start,
+        win_end,
+        doc.has_symbol,
+    )
+    .map(|h| format!("\n  Hint: {h}"))
+    .unwrap_or_default();
 
     if !has_range {
         let snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
@@ -366,6 +372,7 @@ pub(crate) fn match_anchored_range_hunk(
         line_starts: ctx.line_starts,
         line_count: get_content_line_count(ctx.normalized_content, ctx.line_starts),
         ignore_indentation: ctx.hunk.ignore_indentation,
+        has_symbol: ctx.hunk.symbol.is_some(),
     };
     let win_start = ctx.hunk.start_line.unwrap_or(1);
     if ctx.hunk.start_line.is_some() && win_start > doc.line_count {
