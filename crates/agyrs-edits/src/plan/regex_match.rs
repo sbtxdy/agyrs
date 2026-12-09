@@ -24,7 +24,7 @@ pub(crate) fn parse_regex_flags(raw_flags: Option<&str>) -> Result<ParsedRegexFl
     if let Some(raw) = raw_flags {
         for ch in raw.chars() {
             match ch {
-                'g' | 'u' => {}
+                'u' => {}
                 'i' => flags.case_insensitive = true,
                 'm' => flags.multi_line = true,
                 's' => flags.dot_matches_new_line = true,
@@ -303,6 +303,13 @@ fn build_regex_not_found_error(
 pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
     let flags = match parse_regex_flags(ctx.hunk.regex_flags.as_deref()) {
         Ok(f) => f,
+        Err('g') => {
+            return SingleHunkOutcome::Error(format!(
+                "{} hunk #{}: unsupported regex flag 'g' — use replace_all: true for global replacement (allowed: i, m, s, u)",
+                ctx.display_path,
+                ctx.idx + 1
+            ));
+        }
         Err(other) => {
             return SingleHunkOutcome::Error(format!(
                 "{} hunk #{}: unsupported regex flag '{other}' (allowed: i, m, s, u)",

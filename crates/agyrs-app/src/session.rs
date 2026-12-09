@@ -358,7 +358,8 @@ impl McpHandler for UnifiedSession {
                     return self.shell.call_tool(name, args, ctx).await;
                 }
                 let bare = name.strip_prefix("agyrs_agyrs_").unwrap_or(&name);
-                let msg = match bare {
+                let normalized = bare.replace('-', "_");
+                let msg = match normalized.as_str() {
                     "doctor" => {
                         "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.".to_string()
                     }
@@ -377,13 +378,13 @@ impl McpHandler for UnifiedSession {
                     "dep_graph" => {
                         "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both'.".to_string()
                     }
-                    "affected_tests" | "affected-tests" => {
+                    "affected_tests" => {
                         "MCP error -32602: Tool 'affected_tests' not found; moved to CLI: run 'agyrs affected-tests --base HEAD' (or '<PATHS...>').".to_string()
                     }
                     "symbol_refs" | "refs" => {
                         "MCP error -32602: Tool 'symbol_refs' not found; moved to CLI: run 'agyrs refs <SYMBOL>'.".to_string()
                     }
-                    "repo_map" | "repo-map" => {
+                    "repo_map" => {
                         "MCP error -32602: Tool 'repo_map' not found; moved to CLI: run 'agyrs repo-map'.".to_string()
                     }
                     "pack_context" | "pack" => {
@@ -1188,6 +1189,69 @@ mod tests {
         assert!(!shell.code.has_ipc_tool("diff_impact"));
         assert!(!shell.code.has_ipc_tool("dep_graph"));
         shell.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn migrated_cli_tool_hints_accept_both_hyphenated_and_underscored_names() {
+        let (all, ctx) = test_session(Profile::All);
+        for (call_name, expected) in [
+            ("doctor", "agyrs doctor --json"),
+            ("agyrs_agyrs_doctor", "agyrs doctor --json"),
+            ("wsl-doctor", "agyrs wsl-doctor --json"),
+            ("wsl_doctor", "agyrs wsl-doctor --json"),
+            ("agyrs_agyrs_wsl-doctor", "agyrs wsl-doctor --json"),
+            ("port-listeners", "agyrs port-listeners <PORT> --json"),
+            ("port_listeners", "agyrs port-listeners <PORT> --json"),
+            (
+                "agyrs_agyrs_port-listeners",
+                "agyrs port-listeners <PORT> --json",
+            ),
+            ("file-locks", "agyrs file-locks <PATH> --json"),
+            ("file_locks", "agyrs file-locks <PATH> --json"),
+            ("agyrs_agyrs_file-locks", "agyrs file-locks <PATH> --json"),
+            ("diff-impact", "agyrs diff-impact"),
+            ("diff_impact", "agyrs diff-impact"),
+            ("agyrs_agyrs_diff-impact", "agyrs diff-impact"),
+            ("dep-graph", "agyrs dep-graph"),
+            ("dep_graph", "agyrs dep-graph"),
+            ("agyrs_agyrs_dep-graph", "agyrs dep-graph"),
+            ("affected-tests", "agyrs affected-tests"),
+            ("affected_tests", "agyrs affected-tests"),
+            ("agyrs_agyrs_affected-tests", "agyrs affected-tests"),
+            ("symbol-refs", "agyrs refs"),
+            ("symbol_refs", "agyrs refs"),
+            ("refs", "agyrs refs"),
+            ("agyrs_agyrs_symbol-refs", "agyrs refs"),
+            ("repo-map", "agyrs repo-map"),
+            ("repo_map", "agyrs repo-map"),
+            ("agyrs_agyrs_repo-map", "agyrs repo-map"),
+            ("pack-context", "agyrs pack"),
+            ("pack_context", "agyrs pack"),
+            ("pack", "agyrs pack"),
+            ("agyrs_agyrs_pack-context", "agyrs pack"),
+        ] {
+            let res = all
+                .call_tool(call_name.to_string(), json!({}), ctx.clone())
+                .await;
+            assert_eq!(res["isError"], json!(true), "{call_name}: {res}");
+            let msg = res["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("moved to CLI") && msg.contains(expected),
+                "{call_name}: {msg}"
+            );
+        }
+
+        let unknown = all
+            .call_tool("nonexistent_tool".to_string(), json!({}), ctx)
+            .await;
+        assert_eq!(unknown["isError"], json!(true));
+        let unknown_msg = unknown["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!unknown_msg.contains("moved to CLI"), "{unknown_msg}");
+        assert!(
+            unknown_msg.contains("Tool nonexistent_tool not found"),
+            "{unknown_msg}"
+        );
+        all.shell.close().await;
     }
 
     #[tokio::test]

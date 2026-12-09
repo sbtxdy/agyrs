@@ -2821,3 +2821,194 @@ proptest! {
         }
     }
 }
+
+#[tokio::test]
+async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label() {
+    use crate::{
+        EditServices, VerifyRequest, VerifyResult, VerifyRunner, run_apply_edits_with_services,
+    };
+    use agyrs_core::process::ExecOutput;
+    use agyrs_verify::prepare_executed_verify;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    // 1. Unit check: `mark_label_in_session` skips pending transactions, `remove_record` prunes
+    //    labels pointing to discarded transactions, while `store()` eviction keeps floor labels.
+    let dir = TestDir::new("checkpoint-pending-discard");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
+
+    let mk_create = |name: &str, bytes: &[u8]| {
+        let mut p = PlannedWrite::new(
+            crate::types::PlanKind::Write,
+            canon_ws.join(name),
+            name.to_string(),
+        );
+        p.existed = false;
+        p.new_bytes = bytes.to_vec();
+        p
+    };
+
+    let t1 = session
+        .record(&canon_ws, &[mk_create("a.txt", b"aaa")], &[], &[])
+        .expect("record t1");
+    let t2 = session
+        .record(&canon_ws, &[mk_create("b.txt", b"bbb")], &[], &[])
+        .expect("record t2");
+    session.pending.insert(t2);
+
+    let skipped_msg =
+        mark_label_in_session(&mut session, &canon_ws, Some("while_t2_pending".into()))
+            .expect("mark skips pending t2");
+    assert_eq!(skipped_msg, format!("Marked while_t2_pending at t{t1:03}"));
+    assert_eq!(session.resolve(&canon_ws, "while_t2_pending"), Ok(t1));
+
+    // When all transactions for this workspace are pending, mark falls back to `floor` (t000).
+    session.pending.insert(t1);
+    let floor_msg = mark_label_in_session(&mut session, &canon_ws, Some("all_pending".into()))
+        .expect("mark falls back to floor when all tx pending");
+    assert_eq!(floor_msg, "Marked all_pending at t000");
+    assert_eq!(session.resolve(&canon_ws, "all_pending"), Ok(0));
+    session.pending.remove(&t1);
+
+    // Discarding `t2` via `remove_record` must remove any label pointing to `t2` without disturbing earlier labels.
+    session
+        .labels
+        .insert((canon_ws.clone(), "dangling_t2".into()), t2);
+    session.remove_record(t2);
+    assert!(!session.records.iter().any(|r| r.id == t2));
+    assert!(!session.pending.contains(&t2));
+    assert!(
+        !session
+            .labels
+            .contains_key(&(canon_ws.clone(), "dangling_t2".into()))
+    );
+    assert!(session.resolve(&canon_ws, "dangling_t2").is_err());
+    assert!(!session.list(&canon_ws).contains("dangling_t2"));
+    assert_eq!(session.resolve(&canon_ws, "while_t2_pending"), Ok(t1));
+
+    // Quota eviction promoting `t1` to `floor` must continue to preserve floor labels.
+    let mut evict_session =
+        Session::open_in(&dir.path().join("private/evict"), 2_000).expect("open evict");
+    let e1 = evict_session
+        .record(&canon_ws, &[mk_create("e1.bin", &[b'1'; 900])], &[], &[])
+        .expect("record e1");
+    evict_session
+        .labels
+        .insert((canon_ws.clone(), "floor_lbl".into()), e1);
+    let _e2 = evict_session
+        .record(&canon_ws, &[mk_create("e2.bin", &[b'2'; 900])], &[], &[])
+        .expect("record e2 evicts e1 to floor");
+    assert_eq!(evict_session.floor, e1);
+    assert_eq!(evict_session.resolve(&canon_ws, "floor_lbl"), Ok(e1));
+
+    // 2. End-to-end: marking during an in-flight `rollback_on_verify_fail: true` verify skips
+    //    the pending tx and leaves a valid label after verify failure discards the pending tx.
+    let e2e_ws = dir.path().join("e2e_ws");
+    fs::create_dir_all(&e2e_ws).expect("mkdir e2e_ws");
+    let target = e2e_ws.join("f.txt");
+    fs::write(&target, "v0\n").expect("seed f.txt");
+    let tx1_out = apply(
+        &e2e_ws,
+        json!([{ "path": "f.txt", "hunks": [{ "target": "v0", "replacement": "v1" }] }]),
+    )
+    .await;
+    let tx1_id = tx1_out
+        .split("[tx: ")
+        .nth(1)
+        .expect("tx badge")
+        .split(']')
+        .next()
+        .expect("tx id")
+        .to_string();
+
+    struct MarkDuringVerifyRunner {
+        ws_root: PathBuf,
+        mark_out: Arc<Mutex<Option<agyrs_core::ToolOutput>>>,
+    }
+    impl VerifyRunner for MarkDuringVerifyRunner {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            let ws_root = self.ws_root.clone();
+            let mark_out = Arc::clone(&self.mark_out);
+            Box::pin(async move {
+                let out = run_checkpoint(
+                    json!({ "action": "mark", "label": "during_verify" }),
+                    &ws_root,
+                    cfg(),
+                )
+                .await;
+                *mark_out.lock() = Some(out);
+                VerifyResult {
+                    executed: prepare_executed_verify(
+                        request.command,
+                        ExecOutput {
+                            exit_code: Some(1),
+                            stdout: String::new(),
+                            stderr: "boom".into(),
+                            timed_out: false,
+                            error: None,
+                        },
+                        5,
+                        request.max_bytes,
+                    ),
+                    job_id: None,
+                    log_id: None,
+                    pending_log: None,
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    let mark_out = Arc::new(Mutex::new(None));
+    let runner = MarkDuringVerifyRunner {
+        ws_root: e2e_ws.clone(),
+        mark_out: Arc::clone(&mark_out),
+    };
+    let failed = run_apply_edits_with_services(
+        json!({
+            "edits": [{ "path": "f.txt", "hunks": [{ "target": "v1", "replacement": "v2" }] }],
+            "verify": "fail",
+            "rollback_on_verify_fail": true
+        }),
+        &e2e_ws,
+        cfg(),
+        None,
+        EditServices {
+            verify_runner: Some(&runner),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(failed.is_error, "expected verify rollback failure");
+    assert_eq!(fs::read_to_string(&target).expect("rolled back"), "v1\n");
+
+    let mark_res = mark_out.lock().take().expect("mark output");
+    assert!(!mark_res.is_error, "{}", mark_res.text);
+    assert_eq!(
+        mark_res.text,
+        format!("Marked during_verify at {tx1_id}"),
+        "mark during pending verify must skip the pending tx"
+    );
+
+    let listed = checkpoint(&e2e_ws, json!({ "action": "list" })).await;
+    assert!(
+        listed.contains(&format!("during_verify -> {tx1_id}")),
+        "{listed}"
+    );
+    let diff = checkpoint(
+        &e2e_ws,
+        json!({ "action": "diff", "target": "during_verify" }),
+    )
+    .await;
+    assert!(
+        diff.contains(&format!("No changes since {tx1_id}")),
+        "{diff}"
+    );
+}

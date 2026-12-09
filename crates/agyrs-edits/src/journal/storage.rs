@@ -197,10 +197,18 @@ impl Session {
     }
 
     pub fn remove_record(&mut self, id: u64) {
+        self.remove_record_with_label_prune(id, true);
+    }
+
+    fn remove_record_with_label_prune(&mut self, id: u64, prune_labels: bool) {
         let Some(pos) = self.records.iter().position(|r| r.id == id) else {
             return;
         };
         let record = self.records.remove(pos).expect("record found");
+        self.pending.remove(&id);
+        if prune_labels {
+            self.labels.retain(|_, v| *v != id);
+        }
         self.pending_deletions
             .insert(format!("t{id:03}.json"), record.disk_bytes);
         for hash in record.blob_hashes() {
@@ -252,7 +260,8 @@ impl Session {
                 .front()
                 .ok_or_else(|| io::Error::other("journal capacity exceeded"))?
                 .id;
-            self.remove_record(id);
+            // Preserve labels pointing at `id` until `expire_through(id)` promotes `id` to `floor`.
+            self.remove_record_with_label_prune(id, false);
             self.expire_through(id);
         }
         let mut added = Vec::new();

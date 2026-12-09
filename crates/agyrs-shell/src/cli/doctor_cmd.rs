@@ -193,7 +193,6 @@ pub(crate) async fn run_doctor_core(
             cwd: args.cwd,
             which: args.which,
             which_shell,
-            one_shot: true,
         },
         None,
         cancel,

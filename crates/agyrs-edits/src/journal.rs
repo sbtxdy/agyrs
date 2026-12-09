@@ -593,7 +593,7 @@ fn mark_label_in_session(
         .records
         .iter()
         .rev()
-        .find(|r| r.root == canon_root)
+        .find(|r| r.root == canon_root && !s.pending.contains(&r.id))
         .map_or(s.floor, |r| r.id.max(s.floor));
     s.labels.insert(key, id);
     Ok(format!("Marked {label} at t{id:03}"))

@@ -20,7 +20,8 @@ use agyrs_core::args::with_validation_example;
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
-    MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_max_verify_chars_upper,
+    MCP_CALL_BUDGET_SEC, MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS,
+    compute_max_verify_chars_upper,
 };
 use agyrs_core::paths::validate_existing_dir;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
@@ -94,14 +95,18 @@ pub(crate) fn parse_positive_u64(val: &Value, field: &str) -> Result<u64, String
     ))
 }
 
-fn parse_verify_timeout_ms_val(val: &Value, field: &str) -> Result<u64, String> {
+fn parse_ms_in_range(val: &Value, field: &str, min_ms: u64) -> Result<u64, String> {
     let ms = parse_positive_u64(val, field)?;
-    if !(MIN_VERIFY_TIMEOUT_MS..=MAX_VERIFY_TIMEOUT_MS).contains(&ms) {
+    if !(min_ms..=MAX_VERIFY_TIMEOUT_MS).contains(&ms) {
         return Err(format!(
-            "Invalid '{field}': {val} (must be an integer between {MIN_VERIFY_TIMEOUT_MS} and {MAX_VERIFY_TIMEOUT_MS} ms)"
+            "Invalid '{field}': {val} (must be an integer between {min_ms} and {MAX_VERIFY_TIMEOUT_MS} ms)"
         ));
     }
     Ok(ms)
+}
+
+fn parse_verify_timeout_ms_val(val: &Value, field: &str) -> Result<u64, String> {
+    parse_ms_in_range(val, field, MIN_VERIFY_TIMEOUT_MS)
 }
 
 struct TopLevelOptions {
@@ -111,6 +116,7 @@ struct TopLevelOptions {
     rollback_on_verify_fail: bool,
     strict_rev: bool,
     syntax_check: SyntaxCheckMode,
+    verify_foreground_wait_ms: Option<u64>,
     verify_timeout_ms: Option<u64>,
     max_verify_chars: Option<usize>,
 }
@@ -142,6 +148,22 @@ fn validate_top_level_options(
             SyntaxCheckMode::Warn
         }
     };
+    let verify_foreground_wait_ms = match obj.get("verify_foreground_wait_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => match parse_ms_in_range(v, "verify_foreground_wait_ms", 1) {
+            Ok(ms) => Some(ms),
+            Err(err) => {
+                errors.push(err);
+                None
+            }
+        },
+    };
+    if rollback_on_verify_fail && verify_foreground_wait_ms.is_some() {
+        errors.push(
+            "'verify_foreground_wait_ms' cannot be combined with 'rollback_on_verify_fail: true' (rollback requires synchronous verification)."
+                .to_string(),
+        );
+    }
     let verify_timeout_ms = match obj.get("verify_timeout_ms") {
         None | Some(Value::Null) => None,
         Some(v) => match parse_verify_timeout_ms_val(v, "verify_timeout_ms") {
@@ -178,6 +200,7 @@ fn validate_top_level_options(
         rollback_on_verify_fail,
         strict_rev,
         syntax_check,
+        verify_foreground_wait_ms,
         verify_timeout_ms,
         max_verify_chars,
     })
@@ -207,6 +230,7 @@ fn parse_opt_non_empty_cwd(
 
 fn parse_verify_spec_json(
     obj: &Map<String, Value>,
+    foreground_wait_ms: Option<u64>,
     max_bytes: usize,
 ) -> Result<Option<VerifySpec>, ToolOutput> {
     let top_verify_cwd = parse_opt_non_empty_cwd(obj, "verify_cwd", "verify_cwd", max_bytes)?;
@@ -223,20 +247,6 @@ fn parse_verify_spec_json(
                 ));
             }
         }),
-    };
-    let foreground_wait_ms = match obj.get("verify_foreground_wait_ms") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .filter(|ms| (1..=MAX_VERIFY_TIMEOUT_MS).contains(ms))
-                .ok_or_else(|| {
-                    validation_example_err(
-                        "'verify_foreground_wait_ms' must be an integer between 1 and 150000 ms.",
-                        max_bytes,
-                    )
-                })?,
-        ),
     };
     let parsed = match obj.get("verify") {
         None | Some(Value::Null) if shell.is_some() || foreground_wait_ms.is_some() => {
@@ -370,7 +380,7 @@ pub fn parse_apply_edits_from_json(
 
     let parsed_edits = parse_and_normalize_input_edits(obj.get("edits"), max_bytes)?;
     let opts = validate_top_level_options(obj, max_bytes)?;
-    let verify = parse_verify_spec_json(obj, max_bytes)?;
+    let verify = parse_verify_spec_json(obj, opts.verify_foreground_wait_ms, max_bytes)?;
     validate_verify_timeout_conflict(
         opts.verify_timeout_ms,
         verify.as_ref().and_then(|v| v.timeout_ms),
@@ -510,6 +520,22 @@ pub(crate) fn prepare_request_batch(
             ));
         }
     }
+    if let Some(ms) = request.verify.as_ref().and_then(|v| v.foreground_wait_ms) {
+        if !(1..=MAX_VERIFY_TIMEOUT_MS).contains(&ms) {
+            return Err(validation_example_err(
+                &format!(
+                    "Invalid 'verify_foreground_wait_ms': {ms} (must be an integer between 1 and {MAX_VERIFY_TIMEOUT_MS} ms)"
+                ),
+                max_bytes,
+            ));
+        }
+        if request.rollback_on_verify_fail {
+            return Err(validation_example_err(
+                "'verify_foreground_wait_ms' cannot be combined with 'rollback_on_verify_fail: true' (rollback requires synchronous verification).",
+                max_bytes,
+            ));
+        }
+    }
     if request.max_verify_chars == Some(0) {
         return Err(validation_example_err(
             "Invalid 'max_verify_chars': 0 (must be an integer >= 1)",
@@ -522,7 +548,12 @@ pub(crate) fn prepare_request_batch(
         request.verify.as_ref().and_then(|v| v.timeout_ms),
         max_bytes,
     )?;
-    let call_budget_ms = config.call_timeout_secs.max(1).saturating_mul(1_000);
+    let effective_call_budget = if config.call_timeout_secs > 0 {
+        config.call_timeout_secs
+    } else {
+        MCP_CALL_BUDGET_SEC
+    };
+    let call_budget_ms = effective_call_budget.saturating_mul(1_000);
     let verify_timeout_ms = request
         .verify
         .as_ref()

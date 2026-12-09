@@ -12,7 +12,6 @@ fn base_ctx<'a>(command: &'a str, stderr: &'a str) -> FailureHintContext<'a> {
         stderr_tail: None,
         stdout_channel: None,
         stderr_channel: None,
-        exits: ReachableExits::all_mcp(),
         known_python_dir: None,
     }
 }
@@ -168,7 +167,6 @@ fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
         stderr_tail: None,
         stdout_channel: Some(&stdout_ch),
         stderr_channel: Some(&stderr_ch),
-        exits: ReachableExits::all_mcp(),
         known_python_dir: None,
     };
     let out_hint = diagnose_failure_hint(&ctx_out).expect("stdout encoding hint expected");
@@ -200,7 +198,6 @@ fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
         stderr_tail: None,
         stdout_channel: Some(&stdout_ch),
         stderr_channel: Some(&stderr_bad),
-        exits: ReachableExits::all_mcp(),
         known_python_dir: None,
     };
     assert!(
@@ -223,7 +220,6 @@ fn diagnoses_windows_dll_init_and_msys_shared_section_crashes() {
         stderr_tail: None,
         stdout_channel: None,
         stderr_channel: None,
-        exits: ReachableExits::all_mcp(),
         known_python_dir: None,
     };
     let hint = diagnose_failure_hint(&dll_init).expect("0xC0000142 must produce crash hint");
@@ -241,7 +237,6 @@ fn diagnoses_windows_dll_init_and_msys_shared_section_crashes() {
         stderr_tail: None,
         stdout_channel: None,
         stderr_channel: None,
-        exits: ReachableExits::all_mcp(),
         known_python_dir: None,
     };
     let shm_hint =
@@ -325,7 +320,6 @@ async fn diagnoses_access_denied_os_error_5_with_av_and_icacls_guidance() {
         Path::new(r"C:\work"),
         Path::new(r"C:\Git\usr\bin\bash.exe"),
         Runtime::Bash,
-        ReachableExits::all_mcp(),
     )
     .await;
     assert!(desc.hint.contains("os error 5"));
@@ -334,37 +328,24 @@ async fn diagnoses_access_denied_os_error_5_with_av_and_icacls_guidance() {
 }
 
 #[test]
-fn routes_failure_hints_to_cli_exits_when_mcp_diag_tools_are_hidden() {
-    use crate::shared::tools::ToolFilter;
-
-    let filter = ToolFilter::parse(
-        Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"),
-        Some("exec"),
-    )
-    .unwrap();
-    let cli_diag_exits = ReachableExits::from_tool_filter(&filter);
-
-    let mut lock_ctx = base_ctx("rm locked.txt", "Error: EBUSY: resource busy\n");
-    lock_ctx.exits = cli_diag_exits;
+fn routes_failure_hints_to_cli_diag_commands() {
+    let lock_ctx = base_ctx("rm locked.txt", "Error: EBUSY: resource busy\n");
     let lock_hint = diagnose_failure_hint(&lock_ctx).unwrap();
     assert!(lock_hint.contains("agyrs file-locks FILE --json"));
     assert!(!lock_hint.contains("Use file_locks"));
 
-    let mut conflict_ctx = base_ctx("go run .", "listen tcp :5173: bind: os error 10048\n");
-    conflict_ctx.exits = cli_diag_exits;
+    let conflict_ctx = base_ctx("go run .", "listen tcp :5173: bind: os error 10048\n");
     let conflict_hint = diagnose_failure_hint(&conflict_ctx).unwrap();
     assert!(conflict_hint.contains("agyrs port-listeners 5173 --json"));
     assert!(!conflict_hint.contains("call port_listeners"));
 
-    let mut refused_ctx = base_ctx("node srv.js", "Error: listen EACCES 0.0.0.0:3000\n");
-    refused_ctx.exits = cli_diag_exits;
+    let refused_ctx = base_ctx("node srv.js", "Error: listen EACCES 0.0.0.0:3000\n");
     let refused_hint = diagnose_failure_hint(&refused_ctx).unwrap();
     assert!(refused_hint.contains("agyrs port-listeners PORT --check-excluded --json"));
     assert!(!refused_hint.contains("use port_listeners"));
 
     let mut crash_ctx = base_ctx("git status", "");
     crash_ctx.exit_code = -1_073_741_502;
-    crash_ctx.exits = cli_diag_exits;
     let crash_hint = diagnose_failure_hint(&crash_ctx).unwrap();
     assert!(crash_hint.contains("agyrs doctor --json"));
 }

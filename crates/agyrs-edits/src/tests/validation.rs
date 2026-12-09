@@ -1329,3 +1329,274 @@ async fn explicit_false_flat_bools_ignored_and_active_hunk_options_explain_hunks
         misplaced.text
     );
 }
+
+#[tokio::test]
+async fn countless_patch_skips_separator_trailing_blanks_and_accepts_context_header() {
+    use crate::parse::patch_parse::parse_patch;
+
+    let patch = "\
+--- a/src.rs
++++ b/src.rs
+@@ @@ fn foo()
+ fn foo() {
+
+-    let a = 1;
++    let a = 2;
+     let b = 3;
+ }
+
+
+@@ @@ fn bar()
+ fn bar() {
+-    old();
++    new();
+ }
+
+
+";
+    let hunks =
+        parse_patch(patch).expect("countless patch with context header and blank separators");
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(
+        hunks[0].target,
+        "fn foo() {\n\n    let a = 1;\n    let b = 3;\n}\n"
+    );
+    assert_eq!(
+        hunks[0].replacement,
+        "fn foo() {\n\n    let a = 2;\n    let b = 3;\n}\n"
+    );
+    assert_eq!(hunks[1].target, "fn bar() {\n    old();\n}\n");
+    assert_eq!(hunks[1].replacement, "fn bar() {\n    new();\n}\n");
+
+    // Deleted SQL comment line `--- note` after internal blank line is NOT treated as multi-file header.
+    let sql_patch = "@@ @@ fn query()\n SELECT 1;\n\n--- old comment\n+SELECT 2;\n\n";
+    let sql_hunks = parse_patch(sql_patch).expect("internal blank before --- line without +++");
+    assert_eq!(sql_hunks.len(), 1);
+    assert_eq!(sql_hunks[0].target, "SELECT 1;\n\n-- old comment\n");
+    assert_eq!(sql_hunks[0].replacement, "SELECT 1;\n\nSELECT 2;\n");
+
+    // Multi-file patch separated by blank lines still triggers multi-file rejection.
+    let multi_file =
+        "--- a/one.rs\n+++ b/one.rs\n@@ @@\n-a\n+b\n\n--- a/two.rs\n+++ b/two.rs\n@@ @@\n-c\n+d\n";
+    let err = parse_patch(multi_file).expect_err("multi-file after blank run must fail");
+    assert!(
+        err.contains("multiple file sections"),
+        "unexpected err: {err}"
+    );
+
+    // End-to-end apply_edits with countless patch containing @@ @@ fn foo(), internal blank, inter-hunk blanks, and trailing blanks.
+    let dir = TestDir::new("countless-patch-blanks");
+    let file = dir.path().join("src.rs");
+    fs::write(
+        &file,
+        "fn foo() {\n\n    let a = 1;\n    let b = 3;\n}\n\nfn bar() {\n    old();\n}\n",
+    )
+    .expect("seed src.rs");
+    let out = run_apply_edits(
+        json!({
+            "edits": [{ "path": "src.rs", "patch": patch }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "patch apply failed: {}", out.text);
+    assert_eq!(
+        fs::read_to_string(&file).expect("read patched"),
+        "fn foo() {\n\n    let a = 2;\n    let b = 3;\n}\n\nfn bar() {\n    new();\n}\n"
+    );
+}
+
+#[tokio::test]
+async fn regex_flag_g_and_verify_foreground_wait_ms_validation_rules() {
+    let dir = TestDir::new("regex-g-and-fg-wait");
+    let file = dir.path().join("app.txt");
+    let orig = "item = 1\nitem = 2\n";
+    fs::write(&file, orig).expect("seed app.txt");
+
+    // 1. regex_flags: "g" and "ig" rejected with explicit replace_all: true hint; replace_all: true succeeds.
+    for raw_flags in ["g", "ig"] {
+        let g_err = run_apply_edits(
+            json!({
+                "edits": [{
+                    "path": "app.txt",
+                    "hunks": [{
+                        "target": r"item = \d+",
+                        "replacement": "item = 9",
+                        "regex": true,
+                        "regex_flags": raw_flags
+                    }]
+                }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(g_err.is_error);
+        assert!(
+            g_err.text.contains(
+                "unsupported regex flag 'g' — use replace_all: true for global replacement (allowed: i, m, s, u)"
+            ) && g_err.text.contains("[effects: none]"),
+            "unexpected 'g' flag error for {raw_flags}: {}",
+            g_err.text
+        );
+    }
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+
+    let replace_all_ok = run_apply_edits(
+        json!({
+            "dry_run": true,
+            "edits": [{
+                "path": "app.txt",
+                "hunks": [{
+                    "target": r"item = \d+",
+                    "replacement": "item = 9",
+                    "regex": true,
+                    "regex_flags": "i",
+                    "replace_all": true
+                }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !replace_all_ok.is_error,
+        "replace_all: true with 'i' must succeed: {}",
+        replace_all_ok.text
+    );
+
+    // 2. Invalid verify_foreground_wait_ms values rejected consistently via parse_positive_u64 + MAX_VERIFY_TIMEOUT_MS.
+    for bad_wait in [
+        json!(0),
+        json!(150_001),
+        json!(-5),
+        json!(1.5),
+        json!("500"),
+        json!(true),
+        json!([]),
+        json!({}),
+    ] {
+        let out = run_apply_edits(
+            json!({
+                "verify": "echo ok",
+                "verify_foreground_wait_ms": bad_wait,
+                "edits": [{ "path": "app.txt", "hunks": [{ "target": "item = 1", "replacement": "item = 3" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error
+                && out.text.contains("verify_foreground_wait_ms")
+                && out.text.contains("[effects: none]"),
+            "expected invalid verify_foreground_wait_ms for {bad_wait}: {}",
+            out.text
+        );
+        if bad_wait == json!(150_001) {
+            assert!(
+                out.text.contains("150000"),
+                "expected MAX_VERIFY_TIMEOUT_MS in range error: {}",
+                out.text
+            );
+        }
+    }
+
+    // Integer-valued float (e.g. 500.0) parses via parse_positive_u64.
+    let parsed_float = parse_apply_edits_from_json(
+        &json!({
+            "verify": "echo ok",
+            "verify_foreground_wait_ms": 500.0,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "item = 1", "replacement": "item = 3" }] }]
+        }),
+        default_cfg().inline_max_bytes,
+    )
+    .expect("500.0 must parse as 500");
+    assert_eq!(
+        parsed_float
+            .verify
+            .as_ref()
+            .and_then(|v| v.foreground_wait_ms),
+        Some(500)
+    );
+
+    // 3. rollback_on_verify_fail: true + verify_foreground_wait_ms rejected in both JSON and typed paths.
+    let combo_json = run_apply_edits(
+        json!({
+            "verify": "echo ok",
+            "verify_foreground_wait_ms": 500,
+            "rollback_on_verify_fail": true,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "item = 1", "replacement": "item = 3" }] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        combo_json.is_error
+            && combo_json.text.contains(
+                "'verify_foreground_wait_ms' cannot be combined with 'rollback_on_verify_fail: true' (rollback requires synchronous verification)."
+            )
+            && combo_json.text.contains("[effects: none]"),
+        "unexpected combo error: {}",
+        combo_json.text
+    );
+    assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
+
+    let combo_typed = run_apply_edits_request(
+        ApplyEditsRequest {
+            dry_run: true,
+            rollback_on_verify_fail: true,
+            verify: Some(VerifySpec {
+                shell: None,
+                foreground_wait_ms: Some(500),
+                command: "echo ok".to_string(),
+                cwd: None,
+                timeout_ms: None,
+            }),
+            edits: vec![FileEditInput {
+                path: "app.txt".to_string(),
+                hunks: vec![EditHunk {
+                    target: "item = 1".to_string(),
+                    replacement: "item = 3".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        combo_typed.is_error
+            && combo_typed.text.contains(
+                "'verify_foreground_wait_ms' cannot be combined with 'rollback_on_verify_fail: true' (rollback requires synchronous verification)."
+            ),
+        "unexpected typed combo error: {}",
+        combo_typed.text
+    );
+
+    // null verify_foreground_wait_ms alongside rollback_on_verify_fail: true stays allowed.
+    let null_wait = run_apply_edits(
+        json!({
+            "dry_run": true,
+            "verify": "echo ok",
+            "verify_foreground_wait_ms": null,
+            "rollback_on_verify_fail": true,
+            "edits": [{ "path": "app.txt", "hunks": [{ "target": "item = 1", "replacement": "item = 3" }] }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !null_wait.is_error,
+        "null verify_foreground_wait_ms must be treated as omitted: {}",
+        null_wait.text
+    );
+}

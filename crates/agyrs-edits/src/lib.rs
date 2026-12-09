@@ -232,6 +232,22 @@ async fn run_apply_edits_request_inner(
             VerifyStatus::Skipped,
         );
     }
+    if !request.dry_run
+        && services.verify_runner.is_none()
+        && request
+            .verify
+            .as_ref()
+            .is_some_and(|spec| spec.foreground_wait_ms.is_some())
+    {
+        return with_edit_state(
+            ToolOutput::err(format!(
+                "verify_foreground_wait_ms requires a host background job service {}",
+                EditEffects::None.text_tag()
+            )),
+            EditEffects::None,
+            VerifyStatus::Skipped,
+        );
+    }
     let conflicts = lock_diagnostics::LockConflicts::default();
     let out = run_transaction(
         request,

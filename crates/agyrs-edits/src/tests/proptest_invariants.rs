@@ -429,7 +429,26 @@ proptest! {
             range_note: "",
         };
 
-        if let SingleHunkOutcome::Matched { spans, .. } = match_regex_hunk(&ctx) {
+        let outcome = match_regex_hunk(&ctx);
+        if matches!(flags, Some("g" | "z")) {
+            match outcome {
+                SingleHunkOutcome::Error(err) => {
+                    prop_assert!(
+                        err.contains("unsupported regex flag"),
+                        "unexpected error: {err}"
+                    );
+                    if flags == Some("g") {
+                        prop_assert!(
+                            err.contains("replace_all: true"),
+                            "expected replace_all: true hint for 'g': {err}"
+                        );
+                    }
+                }
+                SingleHunkOutcome::Matched { .. } => {
+                    prop_assert!(false, "expected unsupported regex flag error for {:?}", flags);
+                }
+            }
+        } else if let SingleHunkOutcome::Matched { spans, .. } = outcome {
             let mut prev_end = 0usize;
             let mut spliced = String::new();
             for sp in spans {

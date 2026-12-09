@@ -128,10 +128,65 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
             "Verify running; job_id {job_id}; use job_wait [effects: {}].\n",
             effects.as_str()
         );
-        let text = format!(
-            "{notice}{}",
-            truncate_with_byte_notice(ctx.applied_full, ctx.max_bytes.saturating_sub(notice.len()))
+        let remaining_budget = ctx.max_bytes.saturating_sub(notice.len());
+        let cleanup_warnings: &[String] = ctx
+            .commit_receipt
+            .as_ref()
+            .map(|r| r.cleanup_warnings.as_slice())
+            .unwrap_or(&[]);
+        let cleanup_section = render_cleanup_warnings_budgeted(cleanup_warnings, remaining_budget);
+        let warnings_section = render_syntax_warnings_budgeted(
+            ctx.syntax_warnings,
+            remaining_budget,
+            25,
+            160,
+            remaining_budget / 3,
         );
+        let budget_after_warnings =
+            remaining_budget.saturating_sub(warnings_section.len() + cleanup_section.len());
+        let header_floor = ctx.header.len().min(budget_after_warnings / 2);
+        let sig_reserve = if ctx.sig_deltas.is_empty() {
+            0
+        } else {
+            let max_sig_cap = (budget_after_warnings / 4)
+                .max(160)
+                .min(budget_after_warnings.saturating_sub(header_floor));
+            format_sig_impact_hint(ctx.sig_deltas, max_sig_cap).len()
+        };
+        let content_budget = budget_after_warnings.saturating_sub(sig_reserve);
+        let applied_budget =
+            if ctx.show_diff && ctx.applied_full.len() > content_budget.saturating_sub(256) {
+                ((content_budget * 4) / 10)
+                    .max(128.min(content_budget))
+                    .min(content_budget)
+            } else {
+                content_budget
+            };
+        let omit_reason = if ctx.show_diff {
+            SummaryOmitReason::Diff
+        } else {
+            SummaryOmitReason::Verify
+        };
+        let applied_section = compact_summary_lines_to_bytes(
+            ctx.header,
+            ctx.summary_lines,
+            ctx.no_op_count,
+            applied_budget,
+            false,
+            omit_reason,
+        );
+        let rem_for_diff = content_budget.saturating_sub(applied_section.len());
+        let fitted_diff = if ctx.show_diff && rem_for_diff >= 120 {
+            build_plans_diff_section(ctx.plans, rem_for_diff)
+        } else {
+            String::new()
+        };
+        let mut text =
+            format!("{notice}{applied_section}{fitted_diff}{warnings_section}{cleanup_section}");
+        let sig_hint =
+            format_sig_impact_hint(ctx.sig_deltas, ctx.max_bytes.saturating_sub(text.len()));
+        text.push_str(&sig_hint);
+
         let mut output = with_edit_state(
             clamp_output_to_bytes(ToolOutput::ok(text), ctx.max_bytes),
             effects,

@@ -13,7 +13,6 @@ use crate::exec::runtimes::Runtime;
 use crate::output::StreamEncoding;
 use crate::output::{OutputChannel, decode_bytes, read_retained_tail_text, strip_ansi};
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES, SPAWN_PATH_CHECK_MS};
-use crate::shared::tools::ReachableExits;
 use regex::Regex;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,7 +39,6 @@ pub struct FailureHintContext<'a> {
     pub stderr_tail: Option<&'a str>,
     pub stdout_channel: Option<&'a OutputChannel>,
     pub stderr_channel: Option<&'a OutputChannel>,
-    pub exits: ReachableExits,
     pub known_python_dir: Option<&'a Path>,
 }
 
@@ -86,7 +84,6 @@ pub async fn describe_spawn_failure(
     working_directory: &Path,
     executable: &Path,
     runtime: Runtime,
-    _exits: ReachableExits,
 ) -> SpawnFailureDescription {
     let raw_msg = err.to_string();
     if let Some(script_detail) = raw_msg.strip_prefix("SCRIPT_UNAVAILABLE: ") {
@@ -303,7 +300,6 @@ pub fn diagnose_handle_failure_hint(
     handle: &ProcessHandle,
     exit_code: i32,
     command: &str,
-    exits: ReachableExits,
     tail_bytes: usize,
     known_python_dir: Option<&Path>,
 ) -> Option<String> {
@@ -344,7 +340,6 @@ pub fn diagnose_handle_failure_hint(
         stderr_tail: stderr_tail.as_deref(),
         stdout_channel: Some(handle.stdout()),
         stderr_channel: Some(handle.stderr()),
-        exits,
         known_python_dir,
     };
     diagnose_failure_hint(&ctx)

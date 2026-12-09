@@ -101,7 +101,6 @@ struct PwshWhichPayload {
 pub(super) async fn diagnose_pwsh_command(
     which: &str,
     cwd_path: &Path,
-    one_shot: bool,
     mut warnings: Vec<String>,
     cancel: &CancellationToken,
 ) -> DoctorReport {
@@ -176,7 +175,7 @@ pub(super) async fn diagnose_pwsh_command(
         stdin: Some(which.to_string()),
         login: false,
         options: ExecOptions::default(),
-        reachable_exits: ReachableExits::from_one_shot(one_shot),
+        reachable_exits: ReachableExits::cli_only(),
         session_id: None,
         session_close: Some(cancel.clone()),
         spill_dir: None,
@@ -277,7 +276,6 @@ mod tests {
         let report = diagnose_pwsh_command(
             "cmd",
             &std::env::temp_dir(),
-            false,
             vec!["pre-warn".to_string()],
             &cancel,
         )
@@ -308,7 +306,7 @@ mod tests {
         let cwd = std::env::temp_dir();
 
         // 1. Application (`cmd` -> System32\cmd.exe).
-        let app = diagnose_pwsh_command("cmd", &cwd, false, Vec::new(), &cancel).await;
+        let app = diagnose_pwsh_command("cmd", &cwd, Vec::new(), &cancel).await;
         assert!(app.ok, "expected cmd application lookup ok: {app:?}");
         assert_eq!(app.error_code, None);
         let app_lookup = app.which.expect("application lookup");
@@ -326,7 +324,7 @@ mod tests {
         assert!(!app_lookup.paths.is_empty());
 
         // 2. Cmdlet (`Get-ChildItem`).
-        let cmdlet = diagnose_pwsh_command("Get-ChildItem", &cwd, false, Vec::new(), &cancel).await;
+        let cmdlet = diagnose_pwsh_command("Get-ChildItem", &cwd, Vec::new(), &cancel).await;
         assert!(
             cmdlet.ok,
             "expected Get-ChildItem cmdlet lookup ok: {cmdlet:?}"
@@ -336,7 +334,7 @@ mod tests {
         assert_eq!(cmdlet_lookup.kind.as_deref(), Some("Cmdlet"));
 
         // 3. Alias (`ls`).
-        let alias = diagnose_pwsh_command("ls", &cwd, false, Vec::new(), &cancel).await;
+        let alias = diagnose_pwsh_command("ls", &cwd, Vec::new(), &cancel).await;
         assert!(alias.ok, "expected ls alias lookup ok: {alias:?}");
         let alias_lookup = alias.which.expect("alias lookup");
         assert_eq!(alias_lookup.shell, WhichShell::Pwsh);
@@ -345,7 +343,7 @@ mod tests {
         // 4. Wildcard literals (`[nonexistent]`, `*`) must be escaped as literal names, returning
         //    clean `ProgramNotFound` without wildcard errors or false matches.
         for literal in ["[nonexistent]", "*"] {
-            let wild = diagnose_pwsh_command(literal, &cwd, false, Vec::new(), &cancel).await;
+            let wild = diagnose_pwsh_command(literal, &cwd, Vec::new(), &cancel).await;
             assert!(
                 !wild.ok,
                 "wildcard literal {literal:?} must not match: {wild:?}"
@@ -366,7 +364,7 @@ mod tests {
 
         // 5. Missing command returns structured `ProgramNotFound` with hint.
         let missing_name = "agyrs_shell_nonexistent_cmd_9f3a";
-        let missing = diagnose_pwsh_command(missing_name, &cwd, false, Vec::new(), &cancel).await;
+        let missing = diagnose_pwsh_command(missing_name, &cwd, Vec::new(), &cancel).await;
         assert!(!missing.ok);
         assert_eq!(missing.error_code, Some(ErrorCode::ProgramNotFound));
         assert!(missing.hint.is_some());

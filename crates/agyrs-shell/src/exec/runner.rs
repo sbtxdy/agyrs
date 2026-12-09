@@ -84,14 +84,7 @@ fn cleanup_failed_temp_script(temp_script: Option<PathBuf>) {
 }
 
 async fn spawn_failed(err: &std::io::Error, req: &LaunchRequest) -> LaunchError {
-    let desc = describe_spawn_failure(
-        err,
-        &req.cwd,
-        &req.executable,
-        req.runtime,
-        req.reachable_exits,
-    )
-    .await;
+    let desc = describe_spawn_failure(err, &req.cwd, &req.executable, req.runtime).await;
     LaunchError {
         code: ErrorCode::SpawnFailed,
         message: desc.detail,
