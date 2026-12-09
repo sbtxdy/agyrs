@@ -157,6 +157,10 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+pub(crate) fn current_ipc_build_profile() -> &'static str {
+    env!("AGYRS_BUILD_PROFILE")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDiscoveryRecord {
     pub version: u32,
@@ -169,6 +173,8 @@ pub struct SessionDiscoveryRecord {
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_creation_100ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_profile: Option<String>,
 }
 
 impl SessionDiscoveryRecord {
@@ -185,6 +191,11 @@ impl SessionDiscoveryRecord {
             return None;
         }
         rec.roots.retain(|s| !s.is_empty());
+        rec.build_profile = rec
+            .build_profile
+            .take()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
         Some(rec)
     }
 }
@@ -660,6 +671,7 @@ mod tests {
             roots: vec![],
             created_at_ms: 12345,
             process_creation_100ns: None,
+            build_profile: Some("debug".to_string()),
         };
         let text = serde_json::to_string(&rec.to_json_value()).expect("serialize");
         let parsed = SessionDiscoveryRecord::from_json_str(&text).expect("parse");
@@ -770,6 +782,7 @@ mod tests {
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: 1,
             process_creation_100ns: None,
+            build_profile: None,
         };
         write_discovery_file_atomic(&stale_path, &stale_rec).expect("write stale record");
         assert!(stale_path.is_file());
@@ -930,6 +943,7 @@ mod tests {
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
+            build_profile: None,
         };
         write_discovery_file_atomic(&ipc_dir.join("session-stall.json"), &rec)
             .expect("write stall record");
@@ -1064,6 +1078,7 @@ mod tests {
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
+            build_profile: None,
         };
         write_discovery_file_atomic(&drop_dir.join("session-drop.json"), &drop_rec)
             .expect("write drop rec");
@@ -1838,6 +1853,7 @@ mod tests {
                 roots: vec![ws_str.clone()],
                 created_at_ms: now.saturating_sub(100_000),
                 process_creation_100ns: None,
+                build_profile: None,
             };
             write_discovery_file_atomic(&p, &rec).expect("write stale");
             let file = fs::File::options().write(true).open(&p).expect("open");
@@ -1856,6 +1872,7 @@ mod tests {
             roots: vec![ws_str],
             created_at_ms: now.saturating_sub(50_000),
             process_creation_100ns: Some(4242),
+            build_profile: None,
         };
         write_discovery_file_atomic(&live_path, &live_rec).expect("write live");
 
@@ -1884,6 +1901,172 @@ mod tests {
             "stale discovery file should have been reclaimed"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn build_profile_isolates_tool_forwarding_while_keeping_cross_profile_invalidation() {
+        use crate::ipc::client::{notify_external_writes_in_dir, try_forward_tool_in_dir};
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::{McpServer, RegisteredTool};
+        use agyrs_core::ToolOutput;
+        use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let base = short_ipc_test_base("profile-iso");
+        let ws = base.join("ws");
+        let ipc_dir = base.join("rt");
+        let other_only_dir = base.join("rt-other");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        fs::create_dir_all(&other_only_dir).expect("mkdir rt-other");
+        let file_a = ws.join("a.txt");
+        fs::write(&file_a, "v1\n").expect("write a");
+        let ws_str = canonicalize_best_effort(&ws).to_string_lossy().into_owned();
+        let foreign_profile = if current_ipc_build_profile() == "release" {
+            "debug"
+        } else {
+            "release"
+        };
+
+        let search_tool = RegisteredTool {
+            name: "batch_search".to_string(),
+            definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
+            handler: Arc::new(|_args, _root, _overrides| {
+                Box::pin(async { ToolOutput::ok("PROFILE_MATCHED_HIT") })
+            }),
+        };
+        let server = Arc::new(McpServer::new(vec![search_tool]));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![ws.clone()]),
+                plugin_root: None,
+                process_creation_100ns: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let disc_raw = fs::read_to_string(handle.discovery_path()).expect("read discovery");
+        let disc_rec = SessionDiscoveryRecord::from_json_str(&disc_raw).expect("parse discovery");
+        assert_eq!(
+            disc_rec.build_profile.as_deref(),
+            Some(current_ipc_build_profile())
+        );
+
+        // Plant 4 newer foreign-profile candidates so only pre-take filtering avoids candidate cap starvation.
+        let now = now_unix_ms();
+        for i in 0..4u32 {
+            let foreign_rec = SessionDiscoveryRecord {
+                version: IPC_PROTOCOL_VERSION,
+                pid: std::process::id(),
+                endpoint: format!(r"\\.\pipe\agyrs-ipc-foreign-{}-{i}", std::process::id()),
+                token: format!("{:032x}", 0x1000 + i),
+                roots: vec![ws_str.clone()],
+                created_at_ms: now.saturating_add(10_000 + u64::from(i)),
+                process_creation_100ns: None,
+                build_profile: Some(foreign_profile.to_string()),
+            };
+            write_discovery_file_atomic(
+                &ipc_dir.join(format!("session-foreign-{i}.json")),
+                &foreign_rec,
+            )
+            .expect("write foreign rec");
+        }
+
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "queries".to_string(),
+            json!([{ "type": "text", "pattern": "v1" }]),
+        );
+        let hit = try_forward_tool_in_dir("batch_search", &args, &ws, 9_800, 30, Some(&ipc_dir))
+            .await
+            .expect("same-profile server must still be reached past 4 foreign candidates");
+        assert_eq!(hit.text, "PROFILE_MATCHED_HIT");
+
+        // Direct handshake checks: mismatched profile gets ok=false, fallback=true; omitted profile remains allowed.
+        for (hello_frame, expected_ok) in [
+            (
+                json!({
+                    "v": IPC_PROTOCOL_VERSION,
+                    "op": "hello",
+                    "token": handle.token(),
+                    "tool": "batch_search",
+                    "profile": foreign_profile,
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "v": IPC_PROTOCOL_VERSION,
+                    "op": "hello",
+                    "token": handle.token(),
+                    "tool": "batch_search",
+                }),
+                true,
+            ),
+        ] {
+            let (client, host) = tokio::io::duplex(4096);
+            let task = tokio::spawn(server::handle_ipc_connection(
+                host,
+                server.code_tools(),
+                server.subscribe_roots(),
+                Arc::from(handle.token()),
+                tokio_util::sync::CancellationToken::new(),
+            ));
+            let (read_half, mut write_half) = tokio::io::split(client);
+            let mut reader = BufReader::new(read_half);
+            let payload = format!("{hello_frame}\n");
+            write_half
+                .write_all(payload.as_bytes())
+                .await
+                .expect("write hello");
+            let line = read_bounded_ndjson_line_buf(&mut reader, 4096)
+                .await
+                .expect("read ack")
+                .expect("ack line");
+            let ack: Value = serde_json::from_str(&line).expect("json ack");
+            assert_eq!(ack["ok"], json!(expected_ok), "{ack}");
+            if !expected_ok {
+                assert_eq!(ack["fallback"], json!(true), "{ack}");
+            }
+            drop(write_half);
+            drop(reader);
+            task.await.expect("connection task finished");
+        }
+
+        // Foreign-profile-only discovery skips tool forwarding, yet still receives InvalidatePaths.
+        let mut foreign_live = disc_rec.clone();
+        foreign_live.build_profile = Some(foreign_profile.to_string());
+        write_discovery_file_atomic(
+            &other_only_dir.join(format!("session-{}.json", std::process::id())),
+            &foreign_live,
+        )
+        .expect("write foreign live record");
+
+        assert!(
+            try_forward_tool_in_dir("batch_search", &args, &ws, 9_800, 30, Some(&other_only_dir))
+                .await
+                .is_none(),
+            "tool forwarding must fall back when only foreign-profile sessions exist"
+        );
+
+        let canon_a = canonicalize_best_effort(&file_a);
+        let fp_a = FileFingerprint::from_path(&canon_a).expect("stat a");
+        let ast_cache = WorkspaceEngine::global().ast_cache();
+        ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("cached"), Arc::new(vec![]));
+        assert!(ast_cache.get_outline_canonical(&canon_a, fp_a).is_some());
+
+        notify_external_writes_in_dir(&ws, &[PathBuf::from("a.txt")], Some(&other_only_dir)).await;
+        assert!(
+            ast_cache.get_outline_canonical(&canon_a, fp_a).is_none(),
+            "cross-profile InvalidatePaths must still clear resident AST cache"
+        );
+
+        handle.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
 }

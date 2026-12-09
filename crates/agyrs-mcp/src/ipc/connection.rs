@@ -289,6 +289,20 @@ pub(crate) async fn handle_ipc_connection<S>(
             let _ = write_ndjson_value(&mut write_half, &err_val).await;
             return;
         }
+        if let Some(client_profile) = first_obj
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && client_profile != super::current_ipc_build_profile()
+        {
+            let _ = write_ndjson_value(
+                &mut write_half,
+                &fallback_error("IPC build profile mismatch"),
+            )
+            .await;
+            return;
+        }
         // Legacy v1 clients retry locally after *any* unsuccessful hello. A policy denial for a
         // write must reach the call response, where those clients honor fallback=false.
         if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)

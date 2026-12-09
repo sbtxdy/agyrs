@@ -1090,6 +1090,7 @@ mod tests {
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
+            build_profile: None,
         };
         write_discovery_file_atomic(
             &ipc_dir.join(format!("session-{}.json", std::process::id())),

@@ -30,6 +30,7 @@ pub(super) struct IpcCandidate {
     pub(super) pid: Option<u32>,
     pub(super) created_at_ms: u64,
     pub(super) specificity: usize,
+    pub(super) build_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +73,7 @@ pub(super) fn collect_candidates_with(
                 pid: None,
                 created_at_ms: u64::MAX,
                 specificity: usize::MAX,
+                build_profile: None,
             }];
         }
     }
@@ -130,6 +132,7 @@ pub(super) fn collect_candidates_with(
             pid: Some(record.pid),
             created_at_ms: record.created_at_ms,
             specificity,
+            build_profile: record.build_profile,
         });
     }
 
@@ -414,6 +417,7 @@ where
         "op": "hello",
         "token": candidate.token,
         "tool": req.tool_name,
+        "profile": super::current_ipc_build_profile(),
     });
     let Some(rem_write) = handshake_deadline.checked_duration_since(Instant::now()) else {
         return CandidateAttempt::Fallback;
@@ -606,7 +610,16 @@ pub async fn try_forward_tool_in_dir(
         timeout_secs,
     };
     let candidates = collect_candidates(cwd, runtime_dir_override);
-    for candidate in candidates.iter().take(MAX_DISCOVERY_CANDIDATES) {
+    let current_profile = super::current_ipc_build_profile();
+    for candidate in candidates
+        .iter()
+        .filter(|c| {
+            c.build_profile
+                .as_deref()
+                .is_none_or(|p| p == current_profile)
+        })
+        .take(MAX_DISCOVERY_CANDIDATES)
+    {
         match try_candidate(candidate, req).await {
             CandidateAttempt::Handled(out) => return Some(out),
             CandidateAttempt::DeadEndpoint => {

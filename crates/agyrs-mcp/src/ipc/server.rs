@@ -551,6 +551,7 @@ pub async fn start_ipc_server_for_tools(
         roots: initial_roots,
         created_at_ms,
         process_creation_100ns: options.process_creation_100ns,
+        build_profile: Some(super::current_ipc_build_profile().to_string()),
     };
     write_discovery_file_atomic(&discovery_path, &base_record)?;
 
