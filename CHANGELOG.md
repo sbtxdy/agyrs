@@ -4,6 +4,22 @@ All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0] - 2026-12-09
+
+Feature, performance, and two-round deep audit hardening release adding CLI-only repository mapping/context packing (`refs`, `repo-map`, `pack`), Windows shell `direct_spawn` / `exec_batch` DAG / `options.digest`, ergonomic search/read/edit upgrades, and unified verification gates.
+
+### Added
+- **CLI-Only Code Intelligence (`agyrs-core`, `agyrs-outline`, `agyrs-analyze`, `agyrs-mcp`, `agyrs-app`)**: Added IPC-backed `agyrs refs` (zero-LSP AST definitions, constructor caller patterns, and import-ranked references), `agyrs repo-map` (Personalized PageRank AST skeleton maps under `DualBudget`), and `agyrs pack` (dependency-closure context bundling with tree, token stats, `--compress none|deps|skeleton`, and atomic `--out` writes), backed by shared skeleton rendering, full dep-graph snapshots, and a shared Git changed-file helper.
+- **Windows Shell `direct_spawn`, `exec_batch` DAG & Output Digest (`agyrs-shell`)**: Added the `direct_spawn` fast path (`AGYRS_SHELL_DIRECT_SPAWN`, enabled by default) with directory-mtime-validated `PATH` negative/hit caching and `PYTHONIOENCODING=utf-8`; added lightweight DAG orchestration (`id`, `after`, `after_any`, `$OUT_<id>`, `$FILE_<id>` with downstream handoff spill retention), per-command `options` overrides, `verify_compact: "on_fail"`, and active in-flight `fail_fast` abort to `exec_batch`; and added non-build structured `options.digest` (`JSON`/`NDJSON`/table/Markdown-TOML-YAML outline/text) across `exec`, `exec_batch`, and `log_read`.
+- **Code Engine & Snapshot Ergonomics (`agyrs-search`, `agyrs-outline`, `agyrs-edits`, `agyrs-snapshot`)**: Added `batch_search` `definition_body`, `exclude_tests`, default minified/sourcemap exclusion, `context_lines` up to `20`, scoped cold indexing, and single-pass multi-literal counting; added `read_slices` multi-symbol `symbols[]` & `[resume slice: ...]` continuations; added `apply_edits` symbol-scoped `symbol` hunks, countless `@@ @@` unified diffs, `verify_shell`, and `verify_foreground_wait_ms` handoff; and added workspace ignore precedence, Git ownership refusal reporting, and `git status -uno` timeout fallback in `agyrs-snapshot`.
+- **Host Verification & Quality Gates (`scripts/`, `.github/`, `tests/`, `Cargo.toml`)**: Added `scripts/verify-antigravity.mjs` (`--oracle`, `--workflows`), `.github/check-release-docs.py`, unified local/CI `scripts/check.ps1 -Compact` with strict E2E/skip enforcement, workspace `proptest` invariants, and hygiene regression anchors `#1`–`#83`.
+
+### Changed
+- **Shared Pipelines & Prompt Trim (`agyrs-core`, `agyrs-search`, `agyrs-outline`, `agyrs-mcp`, `agyrs-app`, `skills/`, `plugin/`)**: Deduplicated CLI local/IPC request execution, outline quote/comment scanning, search walker error/ordering paths, and build provenance; condensed `plugin/rules/` and `skills/` while dropping the obsolete `## References` truncation branch from guide loaders.
+
+### Fixed
+- **Deep Audit Hardening Rounds (2026-12-08 & 2026-12-09)**: Bound `FileAstCache` lookups to handle `FileFingerprint` against AST TOCTOU; widened `edit_scope` across TS/Go/Python/Ruby declarations and aligned Windows drive/subpath casing; added Phase 1/2 `apply_edits` lock-wait cancellation, inline verify `AGYRS_NO_IPC=1`, and subrepo `hook-post-tool` IPC invalidation; hardened UTF-16LE odd-offset & surrogate decoding, `TailRing` bounds, and `direct_spawn` `cmd.exe`/MSYS pathconv guards; preserved client roots & tracked cancelled mutating calls across `--hot-reload` supervisor restarts; fixed `pack --out` cwd resolution/cache invalidation, `refs` truncation propagation, `verify` non-ASCII prefix stripping & warning isolation, and full Windows test sandbox isolation.
+
 ## [4.0.0] - 2026-12-06
 
 Major schema unification, 12-tool MCP surface slimming, fail-closed security hardening, and MCP skill discoverability release.

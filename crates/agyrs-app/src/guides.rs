@@ -118,15 +118,8 @@ fn resource_text_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> 
 }
 
 fn prompt_body_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> {
-    if matches!(spec.scope, GuideScope::Shell) {
-        if !registry.can_execute() {
-            return inspection_guide_body(&registry.shell_filter());
-        }
-        let body = strip_frontmatter(spec.raw_markdown);
-        return Cow::Borrowed(match body.find("\n## References") {
-            Some(pos) => body[..pos].trim(),
-            None => body,
-        });
+    if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
+        return inspection_guide_body(&registry.shell_filter());
     }
     Cow::Borrowed(strip_frontmatter(spec.raw_markdown))
 }

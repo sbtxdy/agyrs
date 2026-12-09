@@ -32,12 +32,13 @@ Check the current session's `tools/list` before using any MCP route in this guid
 | Goal | Exact `options` shape | Notes |
 | :--- | :--- | :--- |
 | Compact noisy builds/tests (`exec` / `exec_batch` / `log_read`) | `{"options":{"verify_compact":true}}` | Compacts output + first-error context while keeping `log_id` (propagates across handoff); mutually exclusive with `filter_regex`/`tail_*`. |
+| Summarize structured output (`exec` / `exec_batch` / `log_read`) | `{"options":{"digest":true}}` | Structure digest for JSON/NDJSON/CSV/table/Markdown/outline/text (keeps `log_id`); mutually exclusive with `verify_compact`/`filter_regex`/`tail_*` (and offsets in `log_read`). |
 | Search newest matching lines (`log_read`) | `{"options":{"tail_lines":200,"filter_regex":"ERR","max_matches":50}}` | `max_matches` is `log_read`-only. Omit byte cursor for latest matches; pass cursor (including `0`) to search forward. |
 | Page retained compact log | `log_read` with the returned `log_id` | Follow `read_hint`. Separate stderr has its own byte offset. |
 
 ## Batches & Background Jobs
 
-Each `commands[]` item can override individual `options` fields. Unspecified fields inherit the batch defaults. Use `verify_compact: "on_fail"` for ordinary previews on success and compact diagnostics on failure.
+Each `commands[]` item can override individual `options` fields. Unspecified fields inherit the batch defaults. Use `verify_compact: "on_fail"` for ordinary previews on success and compact diagnostics on failure. Use `id`, `after`, and `after_any` for DAG dependencies and pass outputs via `$OUT_<id>` or `$FILE_<id>`; `fail_fast: true` actively aborts in-flight items and skips remaining ones.
 
 | Need | Tool & key parameters |
 | :--- | :--- |

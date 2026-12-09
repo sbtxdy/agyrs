@@ -18,7 +18,7 @@ body:
     id: version
     attributes:
       label: agyrs version & OS
-      placeholder: "e.g. agyrs 4.0.0 on Windows 11"
+      placeholder: "e.g. agyrs 4.1.0 on Windows 11"
     validations:
       required: true
 

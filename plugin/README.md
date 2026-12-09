@@ -15,6 +15,7 @@ Run the Windows installer from the repository root to compile and install into `
   Windows MCP registrations enable `--hot-reload` by default. To disable the persistent `--hot-reload` supervisor, set `"AGYRS_HOT_RELOAD": "0"` in the `env` section of `mcp_config.json`. The next MCP process started by the host reads this setting and disables the supervisor even if `args` still contains `--hot-reload`. Running `sync-plugin.ps1` again removes that argument. `-NoReload` skips the reload signal for that sync run. You can inspect or trigger a live swap manually with `agyrs reload --status` or `agyrs reload`.
 
 Existing unrelated MCP entries, `hooks.json`, and locally customized `rules/AGENTS.md` files are preserved on upgrades unless you pass `-ForceTemplates`/`-ForceRules`.
+`hooks.template.json` enables `SessionStart` by default; `agyrs hook-post-tool` remains available if you opt to wire a manual `PostToolUse` cache-invalidation hook.
 
 ## Attribution
 

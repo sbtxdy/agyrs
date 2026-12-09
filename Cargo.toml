@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.0"
+version = "4.1.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -40,13 +40,13 @@ todo = "warn"
 large_futures = "warn"
 
 [workspace.dependencies]
-agyrs-core = { version = "4.0.0", path = "crates/agyrs-core" }
-agyrs-verify = { version = "4.0.0", path = "crates/agyrs-verify" }
-agyrs-search = { version = "4.0.0", path = "crates/agyrs-search" }
-agyrs-outline = { version = "4.0.0", path = "crates/agyrs-outline" }
-agyrs-edits = { version = "4.0.0", path = "crates/agyrs-edits" }
-agyrs-snapshot = { version = "4.0.0", path = "crates/agyrs-snapshot" }
-agyrs-analyze = { version = "4.0.0", path = "crates/agyrs-analyze" }
+agyrs-core = { version = "4.1.0", path = "crates/agyrs-core" }
+agyrs-verify = { version = "4.1.0", path = "crates/agyrs-verify" }
+agyrs-search = { version = "4.1.0", path = "crates/agyrs-search" }
+agyrs-outline = { version = "4.1.0", path = "crates/agyrs-outline" }
+agyrs-edits = { version = "4.1.0", path = "crates/agyrs-edits" }
+agyrs-snapshot = { version = "4.1.0", path = "crates/agyrs-snapshot" }
+agyrs-analyze = { version = "4.1.0", path = "crates/agyrs-analyze" }
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "io-std", "io-util", "process", "time", "sync", "macros", "fs"] }
 rayon = "1.12"

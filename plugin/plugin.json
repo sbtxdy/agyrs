@@ -1,8 +1,8 @@
 {
   "name": "agyrs",
   "displayName": "agyrs",
-  "version": "4.0.0",
-  "description": "High-performance Windows-native Rust dual-engine (MCP + CLI) AI coding workbench: workspace code accelerator (trigram/AST search, 18 Tree-sitter + 14 lightweight outlines, revision-aware read_slices, atomic CAS edits & session checkpoints, AST diff impact, static dep graph, noise-compacted verify, instant snapshots) plus native Windows shell, diagnostics & MCP --hot-reload supervisor (Git Bash, PowerShell 7, Python, WSL 2, batch jobs, port listeners & file locks).",
+  "version": "4.1.0",
+  "description": "High-performance Windows-native Rust dual-engine (MCP + CLI) AI coding workbench: workspace code accelerator (trigram/AST search, 18 Tree-sitter + 14 lightweight outlines, revision-aware read_slices, atomic CAS edits & session checkpoints, AST diff impact, static dep graph, affected-tests, refs, repo-map, pack, noise-compacted verify, instant snapshots) plus native Windows shell, diagnostics & MCP --hot-reload supervisor (Git Bash, PowerShell 7, Python, WSL 2, direct spawn, exec_batch DAG, output digest, background jobs, port listeners & file locks).",
   "logo": "assets/logo.svg",
   "author": {
     "name": "sbtxdy",

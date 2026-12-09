@@ -330,12 +330,10 @@ impl McpHandler for McpSession {
             return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
         }
         let (description, body) = if self.tool_filter.can_execute() {
-            let raw_body = shell_guide_body();
-            let body = match raw_body.find("\n## References") {
-                Some(pos) => raw_body[..pos].trim(),
-                None => raw_body,
-            };
-            (Cow::Borrowed(PROMPT_DESCRIPTION), Cow::Borrowed(body))
+            (
+                Cow::Borrowed(PROMPT_DESCRIPTION),
+                Cow::Borrowed(shell_guide_body()),
+            )
         } else {
             (
                 inspection_guide_description(&self.tool_filter),

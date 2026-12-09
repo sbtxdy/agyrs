@@ -93,18 +93,18 @@ node scripts/verify-install.mjs --check-source
 ```
 
 - To verify real host tool calls, run `node scripts/verify-antigravity.mjs` from an authenticated `agy` installation. It checks a Rust search and two symbols against the local CLI, including returned text and file revisions. Pass an agyrs source checkout as the first argument to replay on fixed data. For a frozen baseline add `--oracle output-oracle.json`.
-- Use `--workflows` to compare definition bodies and revisions, budgeted symbol reads and symbol-scoped edit previews through the installed `agy` host against the same CLI build.
+- Use `--workflows` to compare definition bodies and revisions, budgeted symbol reads and symbol-scoped edit previews through the installed `agy` host against the same CLI build, and verify per-command `exec_batch` `options` overrides (`verify_compact`).
 
 </details>
 
 ## Benchmarks
 
-Measured serially on this real repository (11 Rust crates / 386 source files) plus an isolated 3-file Rust fault sandbox (3–5 serial runs, p50 median), comparing **Antigravity Native Tools**, **`agy-fast v0.3.4`** (persistent Node.js MCP), and **`agyrs v2.0.0`** (persistent Rust MCP) (measured baseline; `v3.0.0` adds further hot-path index, AST, and verify optimizations on top):
+Measured serially on this real repository (11 Rust crates / 386 source files) plus an isolated 3-file Rust fault sandbox (3–5 serial runs, p50 median), comparing **Antigravity Native Tools**, **`agy-fast v0.3.4`** (persistent Node.js MCP), and **`agyrs v2.0.0`** (persistent Rust MCP) (measured baseline; `v3.0–v4.1` add further hot-path index, AST, `direct_spawn`, `digest`, and verify optimizations on top):
 
 | Benchmark Scenario | Native Tools | `agy-fast v0.3.4` (Node) | `agyrs v2.0.0` (Rust) |
 | :--- | :--- | :--- | :--- |
 | **MCP Cold Start + Handshake** | No daemon (`pwsh` ~276 ms/call) | `42.0 ms` | **`9.7 ms`** (**4.3×** faster) |
-| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current: 3 eager + 9 lazy = 12 tools, `diff-impact` & `dep-graph` via CLI + warm IPC) |
+| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current: 3 eager + 9 lazy = 12 tools, `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map` & `pack` via CLI + warm IPC) |
 | **Single Text Search** (`crates/`) | `pwsh+rg` `275.8 ms` / `34.5 KB` | Cold `82.9 ms` / Warm `50.5 ms` / `3.2 KB` | Cold `29.1 ms` / Warm **`1.6 ms`** (AST filter **`2.7 ms`**) |
 | **4-Way Batch Search** (text+regex+glob+git) | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB` (no AST) | **`42.8 ms`** / `~4.6–6.6 KB` (with AST filter) |
 | **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
@@ -125,7 +125,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-en-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-en-light.svg" />
-    <img alt="agyrs v4.0.0 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
+    <img alt="agyrs v4.1.0 Native Rust Dual-Engine Hybrid Architecture" src="docs/assets/architecture-en-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -160,9 +160,9 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; UTF-8/GB18030/UTF-16LE streaming decode; `options.verify_compact` compaction; MCP hands off a running command when `foreground_wait_ms` expires or the call is cancelled. Reaching `timeout_ms` triggers process-tree termination. One-shot CLI waits for completion and stops the tree on cancellation |
-| `exec_batch` | Parallel or sequential command gates | Concurrent runs or sequential gates (`concurrency: 1`, `fail_fast`, `omit_passing_output`, `options.verify_compact`) |
-| `log_read` | Snapshot, byte paging & RE2 regex filtering | Spill-backed logs, dynamic compact screen fit, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
+| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; `direct_spawn` fast path (`AGYRS_SHELL_DIRECT_SPAWN`); UTF-8/GB18030/UTF-16LE streaming decode; `options.verify_compact` compaction & `options.digest` structure digest; MCP hands off a running command when `foreground_wait_ms` expires or the call is cancelled. Reaching `timeout_ms` triggers process-tree termination. One-shot CLI waits for completion and stops the tree on cancellation |
+| `exec_batch` | Parallel or sequential command gates | Concurrent runs, lightweight DAG (`id`/`after`/`after_any`, `$OUT_<id>`/`$FILE_<id>`), or sequential gates (`concurrency: 1`, `fail_fast` active abort, `omit_passing_output`, per-command `options` overrides, `verify_compact: "on_fail"`, `options.digest`) |
+| `log_read` | Snapshot, byte paging & RE2 regex filtering | Spill-backed logs, dynamic compact screen fit, `options.verify_compact` / `options.digest`, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
 | `agyrs doctor` / `wsl-doctor` / `port-listeners` / `file-locks` | Read-only Windows & WSL 2 diagnostics | Native CLI subcommands (`--json`) for host, WSL 2, TCP ports, and file locks |
 
@@ -172,10 +172,16 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 # Code Engine CLI
 agyrs snapshot .
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
+agyrs read crates/agyrs-core/src/lib.rs:1-40
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
-agyrs diff-impact --base main...WORKTREE
+agyrs checkpoint mark before-refactor
+agyrs diff-impact --base main...WORKTREE --with-tests
+agyrs affected-tests crates/agyrs-core/src/lib.rs
 agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both
+agyrs refs Registry::select --def-file crates/agyrs-app/src/registry.rs --exclude-tests
+agyrs repo-map --focus crates/agyrs-core/src --mode auto --max-files 30
+agyrs pack crates/agyrs-core/src --from-deps 1 --compress deps --out context.md
 agyrs verify --timeout 120 cargo test --workspace
 agyrs schema batch_search --pretty
 
@@ -198,7 +204,7 @@ Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhea
 <details>
 <summary><b>Do 12 MCP tools bloat the model's context window?</b></summary>
 
-The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the other 9 tools on demand, while `diff-impact` and `dep-graph` run via CLI with automatic warm `--ipc` cache reuse. The Turn-0 check caps eager schemas at 11,500 bytes and the initial prefix at 22,000 bytes. Code-tool inline output defaults to 9,800 bytes and shell compact previews default to 9,216 bytes (safely below Antigravity's ~10 KB inline truncation cutoff).
+The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the other 9 tools on demand, while `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, and `pack` run via CLI with automatic warm `--ipc` cache reuse. The Turn-0 check caps eager schemas at 11,500 bytes and the initial prefix at 22,000 bytes. Code-tool inline output defaults to 9,800 bytes and shell compact previews default to 9,216 bytes (safely below Antigravity's ~10 KB inline truncation cutoff).
 
 </details>
 

@@ -93,18 +93,18 @@ node scripts/verify-install.mjs --check-source
 ```
 
 - 在已登录 `agy` 的机器上运行 `node scripts/verify-antigravity.mjs` 可验收真实宿主调用。脚本把 Rust 搜索、两个符号的正文和文件版本号与本地 CLI 逐项比对。第一个参数可指定固定的 agyrs 源码副本，已有冻结基线时加 `--oracle output-oracle.json`。
-- 加 `--workflows` 可验收定义搜索返回正文和版本、多片预算下的符号读取，以及按符号预演编辑。宿主返回的文本逐项与同一构建的 CLI 比对。
+- 加 `--workflows` 可验收定义搜索返回正文和版本、多片预算下的符号读取、按符号预演编辑，以及 `exec_batch` 逐项 `options` 覆盖（`verify_compact`）；其中代码工作流由宿主返回文本与同一构建 CLI 逐项比对。
 
 </details>
 
 ## 实测对比
 
-在真实仓库（`d:\agyrs`，11 个 Rust Crate / 386 源码文件）及独立 3 文件 Rust 故障沙盒上，对 **Antigravity 原生工具**、**`agy-fast v0.3.4`**（常驻 Node.js MCP）与 **`agyrs v2.0.0`**（常驻 Rust MCP）进行 3–5 轮串行同题实测（取 p50 中位数）（`v2.0.0` 实测基线；`v3.0.0` 在此基础上进一步优化了热路径索引、AST 与校验压噪）：
+在真实仓库（`d:\agyrs`，11 个 Rust Crate / 386 源码文件）及独立 3 文件 Rust 故障沙盒上，对 **Antigravity 原生工具**、**`agy-fast v0.3.4`**（常驻 Node.js MCP）与 **`agyrs v2.0.0`**（常驻 Rust MCP）进行 3–5 轮串行同题实测（取 p50 中位数）（`v2.0.0` 实测基线；`v3.0–v4.1` 在此基础上进一步优化了热路径索引、AST、`direct_spawn` 直启、`digest` 摘要与校验压噪）：
 
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
 | **MCP 冷启 + 握手** | 无常驻（每次 `pwsh` ~276 ms） | `42.0 ms` | **`9.7 ms`**（快 **4.3×**） |
-| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前为 3 常驻 + 9 懒加载 = 12 工具，`diff-impact` 与 `dep-graph` 走 CLI + 热 IPC 复用） |
+| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前为 3 常驻 + 9 懒加载 = 12 工具，`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map` 与 `pack` 走 CLI + 热 IPC 复用） |
 | **单路全文搜索**（`crates/`） | `pwsh+rg` `275.8 ms` / `34.5 KB` | 冷 `82.9 ms` / 热 `50.5 ms` / `3.2 KB` | 冷 `29.1 ms` / 热 **`1.6 ms`**（AST 去噪 **`2.7 ms`**） |
 | **4 路复合搜索**（文本+正则+glob+git） | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB`（无 AST） | **`42.8 ms`** / `~4.6–6.6 KB`（含 AST 去噪） |
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
@@ -125,7 +125,7 @@ node scripts/verify-install.mjs --check-source
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.svg" />
-    <img alt="agyrs v4.0.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
+    <img alt="agyrs v4.1.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
   </picture>
 </p>
 
@@ -160,9 +160,9 @@ node scripts/verify-install.mjs --check-source
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、UTF-8/GB18030/UTF-16LE 流式防乱码、`options.verify_compact` 构建压噪。MCP 前台等待 `foreground_wait_ms` 到期或调用被取消时，可将仍在运行的命令交给后台。命令达到 `timeout_ms` 时会尝试终止进程树。一次性 CLI 等待命令结束，取消时终止进程树 |
-| `exec_batch` | 并行或串行命令门禁 | 并发执行或串行门禁（`concurrency: 1`、`fail_fast`、`omit_passing_output`、`options.verify_compact`） |
-| `log_read` | 日志快照、分页续读与 RE2 正则筛选 | 磁盘转存分页、动态紧凑首屏拟合、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
+| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、`direct_spawn` 直启（`AGYRS_SHELL_DIRECT_SPAWN`）、UTF-8/GB18030/UTF-16LE 流式防乱码、`options.verify_compact` 构建压噪与 `options.digest` 结构摘要。MCP 前台等待 `foreground_wait_ms` 到期或调用被取消时，可将仍在运行的命令交给后台。命令达到 `timeout_ms` 时会尝试终止进程树。一次性 CLI 等待命令结束，取消时终止进程树 |
+| `exec_batch` | 并行或串行命令门禁 | 并发执行、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）或串行门禁（`concurrency: 1`、`fail_fast` 主动中止在途项、`omit_passing_output`、逐项 `options` 覆盖、`verify_compact: "on_fail"`、`options.digest`） |
+| `log_read` | 日志快照、分页续读与 RE2 正则筛选 | 磁盘转存分页、动态紧凑首屏拟合、`options.verify_compact` / `options.digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
 | `agyrs doctor` / `wsl-doctor` / `port-listeners` / `file-locks` | 原生只读体检与故障排查 | 原生 CLI 子命令（支持 `--json`），覆盖宿主环境、WSL 2、端口占用与文件锁 |
 
@@ -172,10 +172,16 @@ node scripts/verify-install.mjs --check-source
 # 代码引擎 CLI
 agyrs snapshot .
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
+agyrs read crates/agyrs-core/src/lib.rs:1-40
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
-agyrs diff-impact --base main...WORKTREE
+agyrs checkpoint mark before-refactor
+agyrs diff-impact --base main...WORKTREE --with-tests
+agyrs affected-tests crates/agyrs-core/src/lib.rs
 agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both
+agyrs refs Registry::select --def-file crates/agyrs-app/src/registry.rs --exclude-tests
+agyrs repo-map --focus crates/agyrs-core/src --mode auto --max-files 30
+agyrs pack crates/agyrs-core/src --from-deps 1 --compress deps --out context.md
 agyrs verify --timeout 120 cargo test --workspace
 agyrs schema batch_search --pretty
 
@@ -198,7 +204,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>12 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
-默认常驻 `batch_search`、`apply_edits` 和 `exec`，其余 9 个工具按需加载；`diff-impact` 与 `dep-graph` 仅走 CLI 并自动复用常驻 `--ipc` 热缓存。Turn-0 门禁要求常驻工具 Schema 合计不超过 11,500 字节，初始前缀不超过 22,000 字节。代码工具内联输出默认 9,800 字节、Shell 紧凑首屏默认 9,216 字节（避免触发反重力 ~10 KB 截断线）。
+默认常驻 `batch_search`、`apply_edits` 和 `exec`，其余 9 个工具按需加载；`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map` 与 `pack` 仅走 CLI 并自动复用常驻 `--ipc` 热缓存。Turn-0 门禁要求常驻工具 Schema 合计不超过 11,500 字节，初始前缀不超过 22,000 字节。代码工具内联输出默认 9,800 字节、Shell 紧凑首屏默认 9,216 字节（避免触发反重力 ~10 KB 截断线）。
 
 </details>
 

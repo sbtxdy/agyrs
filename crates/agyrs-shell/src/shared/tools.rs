@@ -35,7 +35,7 @@ pub const READ_ONLY_SHELL_GUIDE: &str = "\
 Read-only inspection for active background jobs, retained logs, and Windows diagnostics.
 
 ## Tools
-- `log_read`: Page retained output (`{\"log_id\":\"...\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}`). Supports `options.encoding` (`auto`, `utf-16le`, `gb18030`), `options.filter_regex`, `options.case_sensitive` (default `true`), `options.tail_lines`, `options.max_matches`, and `options.verify_compact`. Follow `read_hint` (`offset_bytes` / `stderr_offset_bytes`).
+- `log_read`: Page retained output (`{\"log_id\":\"...\",\"stream\":\"stdout\",\"offset_bytes\":0,\"options\":{\"tail_bytes\":4096}}`). Supports `options.encoding` (`auto`, `utf-16le`, `gb18030`), `options.filter_regex`, `options.case_sensitive` (default `true`), `options.tail_lines`, `options.max_matches`, `options.verify_compact`, and `options.digest`. Follow `read_hint` (`offset_bytes` / `stderr_offset_bytes`).
 - `job_wait`: Await exit, new output, or text/port readiness on an active job (`job_id`, `wait_ms`, `offset_bytes`, `stderr_offset_bytes`, `ready`, `wait_for_output`, `include_output`, `verify_compact`).
 - `job_list`: List active background jobs (`active_total`).
 
