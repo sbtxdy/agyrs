@@ -3,6 +3,7 @@ mod audit_regressions;
 mod dir_and_kinds;
 mod lightweight;
 mod outline_enhancements;
+mod proptest_invariants;
 mod read_slices;
 mod rich_filter_and_fields;
 mod tool_and_render;

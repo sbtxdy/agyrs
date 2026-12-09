@@ -1472,3 +1472,123 @@ end
         assert_eq!(resolved, (start, end));
     }
 }
+
+#[test]
+fn quick_outline_warm_index_falls_back_when_workspace_has_unreadable_entries() {
+    use agyrs_core::paths::canonicalize_best_effort;
+    use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    struct BlindSpotFixtureGuard {
+        root: PathBuf,
+        blocked_dir: PathBuf,
+        repo: Option<Arc<RepoHandle>>,
+    }
+    impl Drop for BlindSpotFixtureGuard {
+        fn drop(&mut self) {
+            if let Some(repo) = self.repo.take() {
+                repo.stop_watcher();
+            }
+            let _ = Command::new("icacls")
+                .arg(&self.blocked_dir)
+                .args(["/remove:d", "*S-1-1-0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!(
+            "agyrs-outline-blind-spot-{}-{id}",
+            std::process::id()
+        ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git")).expect("create fixture git boundary");
+    std::fs::create_dir_all(root.join("src")).expect("create src dir");
+    std::fs::create_dir_all(root.join("blocked_dir")).expect("create blocked_dir");
+    std::fs::write(
+        root.join("src/visible.rs"),
+        "pub fn visible_outline_marker() -> usize { 1 }\n",
+    )
+    .expect("write visible.rs");
+    std::fs::write(
+        root.join("blocked_dir/hidden.rs"),
+        "pub fn hidden_outline_marker() -> usize { 2 }\n",
+    )
+    .expect("write hidden.rs");
+    let blocked_dir = root.join("blocked_dir");
+
+    let mut guard = BlindSpotFixtureGuard {
+        root: root.clone(),
+        blocked_dir: blocked_dir.clone(),
+        repo: None,
+    };
+    let status = Command::new("icacls")
+        .arg(&blocked_dir)
+        .args(["/deny", "*S-1-1-0:(RD)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("invoke icacls to deny directory listing");
+    assert!(status.success(), "icacls /deny failed: {status}");
+    assert!(
+        std::fs::read_dir(&blocked_dir).is_err(),
+        "blocked_dir must reject read_dir after icacls /deny *S-1-1-0:(RD)"
+    );
+
+    static BLINDSPOT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = BLINDSPOT_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let canon_root = canonicalize_best_effort(&root);
+    let repo = engine.get_or_create_repo(&canon_root);
+    repo.sync_if_needed(true);
+    guard.repo = Some(Arc::clone(&repo));
+    {
+        let st = repo.read_state();
+        assert!(!repo.is_ephemeral(), "fixture must be non-ephemeral");
+        assert!(st.initialized, "warm repo must be initialized");
+        assert!(st.watcher_active, "warm repo watcher must be active");
+        assert_eq!(
+            st.unreachable_dirs, 1,
+            "expected 1 unreachable dir recorded in RepoState"
+        );
+    }
+
+    let cold = block_on(run_quick_outline(
+        json!({ "paths": ["."] }),
+        &root,
+        ToolRuntimeConfig::default(),
+    ));
+    let hot = block_on(run_quick_outline(
+        json!({ "paths": ["."] }),
+        &root,
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+    ));
+
+    assert!(!cold.is_error, "cold error: {}", cold.text);
+    assert!(!hot.is_error, "hot error: {}", hot.text);
+    assert!(
+        hot.text.contains("[incomplete dir scan:"),
+        "warm quick_outline must disclose blind spots:\n{}",
+        hot.text
+    );
+    assert!(
+        hot.text.contains("visible_outline_marker"),
+        "expected visible symbol in warm outline:\n{}",
+        hot.text
+    );
+    assert_eq!(
+        hot.text, cold.text,
+        "warm indexed quick_outline must match cold disk walk blind-spot output"
+    );
+    drop(guard);
+}
