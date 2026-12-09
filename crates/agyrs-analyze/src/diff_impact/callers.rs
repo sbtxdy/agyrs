@@ -333,6 +333,11 @@ pub(crate) fn scan_callers(
     )
 }
 
+pub(crate) struct CallerScanScope<'a> {
+    pub file_filter: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+    pub max_scan_files: usize,
+}
+
 pub(crate) fn scan_callers_with_filter(
     repo_root: &Path,
     targets: &[CallerTarget],
@@ -342,6 +347,31 @@ pub(crate) fn scan_callers_with_filter(
     deadline: Instant,
     file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
 ) -> (Vec<CallerReport>, bool /* scan_truncated */) {
+    scan_callers_with_filter_and_cap(
+        repo_root,
+        targets,
+        max_callers_per_symbol,
+        ast_analyzer,
+        source,
+        deadline,
+        CallerScanScope {
+            file_filter,
+            max_scan_files: MAX_CALLER_SCAN_FILES,
+        },
+    )
+}
+
+pub(crate) fn scan_callers_with_filter_and_cap(
+    repo_root: &Path,
+    targets: &[CallerTarget],
+    max_callers_per_symbol: usize,
+    ast_analyzer: &dyn AstAnalyzer,
+    source: CallerSource<'_>,
+    deadline: Instant,
+    scope: CallerScanScope<'_>,
+) -> (Vec<CallerReport>, bool /* scan_truncated */) {
+    let file_filter = scope.file_filter;
+    let max_scan_files = scope.max_scan_files;
     if targets.is_empty() {
         return (Vec::new(), false);
     }
@@ -440,7 +470,7 @@ pub(crate) fn scan_callers_with_filter(
                         if file_filter.is_some_and(|pred| !pred(&f.rel_posix)) {
                             continue;
                         }
-                        if eligible_indices.len() >= MAX_CALLER_SCAN_FILES {
+                        if eligible_indices.len() >= max_scan_files {
                             truncated = true;
                             if !has_source_paths {
                                 break;
@@ -529,10 +559,12 @@ pub(crate) fn scan_callers_with_filter(
             let walked = walk_repo_files(
                 repo_root,
                 repo_root,
-                MAX_CALLER_SCAN_FILES,
+                max_scan_files,
                 deadline,
-                |abs_path, _| {
-                    (ast_analyzer.is_supported_path(abs_path) && is_code_file_for_callers(abs_path))
+                |abs_path, rel_path| {
+                    (ast_analyzer.is_supported_path(abs_path)
+                        && is_code_file_for_callers(abs_path)
+                        && file_filter.is_none_or(|pred| pred(rel_path)))
                         || (has_source_paths && is_resolver_manifest_path(abs_path))
                 },
             );

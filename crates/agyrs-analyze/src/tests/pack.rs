@@ -1,7 +1,11 @@
 use super::TempDirGuard;
+use crate::pack::collect::{CollectResult, PackOrigin, PackedFile, SkippedFile};
+use crate::pack::format::render_pack_context;
+use crate::workspace_io::DualBudget;
 use crate::{PackCompressMode, PackRequest, parse_pack_from_json, run_pack_context_request};
 use agyrs_core::{AstAnalyzer, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
+use proptest::prelude::*;
 use serde_json::json;
 use std::process::Command;
 use std::sync::Arc;
@@ -234,4 +238,186 @@ fn pack_context_supports_globs_diff_seeds_and_skeleton_compress() {
             .is_some_and(|r| r.contains("truncated at 8 bytes")),
         "expected truncation reason, got {reason:?}"
     );
+}
+
+#[test]
+fn pack_diff_with_directory_scope_only_packs_changed_files() {
+    let dir = TempDirGuard::new("pack_diff_dir_scope");
+    for i in 0..4 {
+        dir.write(
+            &format!("src/aaa_unchanged_{i}.ts"),
+            &format!("export const unchanged_{i} = {i};\n"),
+        );
+    }
+    dir.write(
+        "src/zzz_changed.ts",
+        "export function changedTarget(): number {\n  return 1;\n}\n",
+    );
+    dir.write("other/changed_outside.ts", "export const outside = 1;\n");
+
+    run_git(dir.path(), &["init"]);
+    run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+    run_git(dir.path(), &["config", "user.name", "Test User"]);
+    run_git(dir.path(), &["add", "."]);
+    run_git(dir.path(), &["commit", "-m", "init"]);
+
+    // Clean repository with `--diff` and `paths: ["."]` must NOT fall back to walking `.`.
+    let clean_dot = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec![".".to_string()],
+            diff: true,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!clean_dot.is_error, "{}", clean_dot.text);
+    assert!(
+        clean_dot.text.contains("No packable files matched."),
+        "clean diff with paths=[\".\"] must report no matches:\n{}",
+        clean_dot.text
+    );
+    assert!(
+        !clean_dot.text.contains("aaa_unchanged"),
+        "clean diff must not include unchanged files:\n{}",
+        clean_dot.text
+    );
+
+    // Dirty repository: modify both `src/zzz_changed.ts` and `other/changed_outside.ts`.
+    dir.write(
+        "src/zzz_changed.ts",
+        "export function changedTarget(): number {\n  return 99;\n}\n",
+    );
+    dir.write("other/changed_outside.ts", "export const outside = 2;\n");
+
+    // Directory scope `src` with `max_files=1` must only pack `src/zzz_changed.ts`, never
+    // evicted by lexicographically earlier unchanged files under `src/`.
+    let scoped_dir = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["src".to_string()],
+            diff: true,
+            max_files: 1,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!scoped_dir.is_error, "{}", scoped_dir.text);
+    assert!(
+        scoped_dir.text.contains("Pack Context: 1/1 files")
+            && scoped_dir.text.contains("src/zzz_changed.ts")
+            && !scoped_dir.text.contains("aaa_unchanged")
+            && !scoped_dir.text.contains("other/changed_outside.ts"),
+        "diff with directory scope must only pack changed files inside scope:\n{}",
+        scoped_dir.text
+    );
+
+    // Explicit file paths under `--diff` must also intersect with git diff instead of forcing
+    // unchanged files into candidates.
+    let scoped_files = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec![
+                "src/aaa_unchanged_0.ts".to_string(),
+                "src/zzz_changed.ts".to_string(),
+            ],
+            diff: true,
+            max_files: 1,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!scoped_files.is_error, "{}", scoped_files.text);
+    assert!(
+        scoped_files.text.contains("Pack Context: 1/1 files")
+            && scoped_files.text.contains("src/zzz_changed.ts")
+            && !scoped_files.text.contains("aaa_unchanged_0.ts"),
+        "diff with explicit file list must only pack changed files:\n{}",
+        scoped_files.text
+    );
+}
+
+fn arb_unicode_body() -> impl Strategy<Value = String> {
+    proptest::collection::vec(
+        prop_oneof![
+            Just("fn demo() { let x = 1; }\n".to_string()),
+            Just("中文注释内容🚀✨\n".to_string()),
+            Just("const label = \"你好🌍测试\";\n".to_string()),
+            any::<String>(),
+        ],
+        0..6,
+    )
+    .prop_map(|parts| parts.concat())
+}
+
+fn arb_extreme_dual_budget() -> impl Strategy<Value = DualBudget> {
+    prop_oneof![
+        Just(DualBudget::new(0, 0)),
+        Just(DualBudget::new(0, 64)),
+        Just(DualBudget::new(64, 0)),
+        (1usize..=64, 1usize..=64).prop_map(|(c, b)| DualBudget::new(c, b)),
+        (8usize..=120, 200usize..=1200).prop_map(|(c, b)| DualBudget::new(c, b)),
+        (200usize..=1200, 8usize..=120).prop_map(|(c, b)| DualBudget::new(c, b)),
+        (120usize..=1600, 120usize..=1600).prop_map(|(c, b)| DualBudget::new(c, b)),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn prop_render_pack_context_respects_extreme_dual_budgets(
+        bodies in proptest::collection::vec(arb_unicode_body(), 0..5),
+        skipped_count in 0usize..4,
+        mode_idx in 0usize..3,
+        scan_truncated in any::<bool>(),
+        files_capped in any::<bool>(),
+        graph_scanned in prop::option::of(0usize..500),
+        budget in arb_extreme_dual_budget(),
+    ) {
+        let files: Vec<PackedFile> = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(idx, body)| PackedFile {
+                rel_path: format!("src/模块_{idx}/file_{idx}.rs"),
+                origin: if idx == 0 { PackOrigin::Seed } else { PackOrigin::Dep(idx) },
+                lang_fence: "rust",
+                skeletonized: idx % 2 == 1,
+                lines: if body.is_empty() { 0 } else { body.split('\n').count() },
+                bytes: body.len(),
+                tokens_est: body.len() / 4 + 1,
+                body,
+            })
+            .collect();
+        let skipped: Vec<SkippedFile> = (0..skipped_count)
+            .map(|i| SkippedFile {
+                rel_path: format!("skip/文件_{i}.lock"),
+                reason: "lockfile",
+            })
+            .collect();
+        let compress = match mode_idx {
+            0 => PackCompressMode::None,
+            1 => PackCompressMode::Deps,
+            _ => PackCompressMode::Skeleton,
+        };
+        let result = CollectResult {
+            total_candidates: files.len() + skipped.len(),
+            files,
+            skipped,
+            graph_scanned_files: graph_scanned,
+            scan_truncated,
+            files_capped,
+        };
+
+        let out = render_pack_context(&result, compress, budget);
+        prop_assert!(
+            out.chars().count() <= budget.chars && out.len() <= budget.bytes,
+            "budget violated: chars={} > {} or bytes={} > {}",
+            out.chars().count(),
+            budget.chars,
+            out.len(),
+            budget.bytes
+        );
+    }
 }

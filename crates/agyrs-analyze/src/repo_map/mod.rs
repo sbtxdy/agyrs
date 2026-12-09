@@ -1,7 +1,7 @@
 //! `repo_map` (`agyrs repo-map`): Personalized PageRank over static imports + adaptive AST skeleton map.
 
-mod format;
-mod pagerank;
+pub(crate) mod format;
+pub(crate) mod pagerank;
 
 pub use format::RepoMapMode;
 

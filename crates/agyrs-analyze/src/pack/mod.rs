@@ -1,7 +1,7 @@
 //! `pack_context` (`agyrs pack`): pure read-only module/diff/dependency context packing.
 
-mod collect;
-mod format;
+pub(crate) mod collect;
+pub(crate) mod format;
 
 pub use collect::PackCompressMode;
 

@@ -1,8 +1,11 @@
 use super::{TempDirGuard, run_git_sync};
 use crate::dep_graph::graph::is_rust_direct_parent_child;
+use crate::dep_graph::{DepDirection, FullDepGraphSnapshot, expand_dep_closure};
 use crate::{AnalyzeRuntimeConfig, run_dep_graph};
 use agyrs_outline::TreeSitterAstAnalyzer;
+use proptest::prelude::*;
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -566,4 +569,78 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
         "expected actionable cwd hint in outside-root error:\n{}",
         cross.text
     );
+}
+
+proptest! {
+    #[test]
+    fn prop_expand_dep_closure_excludes_seeds_and_respects_hop_bounds(
+        n in 1usize..=16,
+        edges in proptest::collection::vec((0usize..16, 0usize..16), 0..48),
+        seed_indices in proptest::collection::vec(0usize..16, 0..6),
+        dir_idx in 0usize..3,
+        depth in 0usize..=6,
+    ) {
+        let nodes: Vec<String> = (0..n).map(|i| format!("n{i:02}.ts")).collect();
+        let mut forward_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut reverse_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (u_raw, v_raw) in edges {
+            let u = &nodes[u_raw % n];
+            let v = &nodes[v_raw % n];
+            forward_edges.entry(u.clone()).or_default().insert(v.clone());
+            reverse_edges.entry(v.clone()).or_default().insert(u.clone());
+        }
+        let seeds: Vec<String> = seed_indices.into_iter().map(|i| nodes[i % n].clone()).collect();
+        let seed_set: HashSet<String> = seeds.iter().cloned().collect();
+        let direction = match dir_idx {
+            0 => DepDirection::Deps,
+            1 => DepDirection::Rdeps,
+            _ => DepDirection::Both,
+        };
+        let snap = FullDepGraphSnapshot {
+            forward_edges,
+            reverse_edges,
+            all_files: nodes,
+            scanned_files: n,
+            scan_truncated: false,
+        };
+
+        let closure = expand_dep_closure(&seeds, direction, depth, &snap);
+
+        // Reference BFS to verify shortest-hop distances and exact node set.
+        let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+        let mut visited: HashSet<String> = seed_set.clone();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        for s in &seed_set {
+            queue.push_back((s.clone(), 0));
+        }
+        while let Some((cur, d)) = queue.pop_front() {
+            if d >= depth {
+                continue;
+            }
+            let next_hop = d + 1;
+            let mut neighbors = BTreeSet::new();
+            if matches!(direction, DepDirection::Deps | DepDirection::Both)
+                && let Some(fwd) = snap.forward_edges.get(&cur)
+            {
+                neighbors.extend(fwd.iter().cloned());
+            }
+            if matches!(direction, DepDirection::Rdeps | DepDirection::Both)
+                && let Some(rev) = snap.reverse_edges.get(&cur)
+            {
+                neighbors.extend(rev.iter().cloned());
+            }
+            for nb in neighbors {
+                if visited.insert(nb.clone()) {
+                    expected.insert(nb.clone(), next_hop);
+                    queue.push_back((nb, next_hop));
+                }
+            }
+        }
+
+        for (node, hop) in &closure {
+            prop_assert!(!seed_set.contains(node), "closure must never return seed {node}");
+            prop_assert!((1..=depth).contains(hop), "hop {hop} outside 1..={depth}");
+        }
+        prop_assert_eq!(closure, expected);
+    }
 }

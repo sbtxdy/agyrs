@@ -963,6 +963,32 @@ pub(super) fn execute_cached(
 }
 
 #[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct CachedGraphEdgeKeys {
+    pub files: BTreeSet<String>,
+    pub forward_edges: BTreeMap<String, BTreeSet<String>>,
+    pub cycle_forward_edges: BTreeMap<String, BTreeSet<String>>,
+    pub reverse_edges: BTreeMap<String, BTreeSet<String>>,
+    pub external_edges: BTreeMap<String, BTreeSet<String>>,
+    pub rendered_cache_len: usize,
+}
+
+#[cfg(test)]
+impl CachedRepoDepGraph {
+    pub(crate) fn debug_edge_keys(&self) -> CachedGraphEdgeKeys {
+        let st = self.inner.lock();
+        CachedGraphEdgeKeys {
+            files: st.files.keys().cloned().collect(),
+            forward_edges: st.forward_edges.clone(),
+            cycle_forward_edges: st.cycle_forward_edges.clone(),
+            reverse_edges: st.reverse_edges.clone(),
+            external_edges: st.external_edges.clone(),
+            rendered_cache_len: st.rendered_cache.len(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use agyrs_core::{ImportedModule, OutlineSymbol};
@@ -1390,6 +1416,32 @@ mod tests {
         .expect("cataloged file should be served from cache");
         assert!(!warm.is_error);
 
+        // Tracked normal directory must stay on the cached path (not trigger disk fallback).
+        let tracked_dir = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon, "src", DepDirection::Both),
+            &analyzer,
+            &engine,
+        )
+        .expect("tracked normal directory should be served from cache");
+        assert!(!tracked_dir.is_error && tracked_dir.text.contains("src/index.ts"));
+
+        // Hidden directory with a single source file (non-truncated dir_walk) must still fall back.
+        fs::create_dir_all(root.join(".single_hidden")).unwrap();
+        fs::write(
+            root.join(".single_hidden/only.ts"),
+            "export const one = 1;\n",
+        )
+        .unwrap();
+        assert!(
+            try_execute_dep_graph_cached(
+                &make_dep_opts(&canon, ".single_hidden", DepDirection::Both),
+                &analyzer,
+                &engine,
+            )
+            .is_none(),
+            "single-file hidden directory must fall back to sync disk walk even without truncation"
+        );
+
         // Explicit hidden directory must not falsely report "No supported source files found";
         // returning None triggers `execute_dep_graph_sync` fallback matching uncached behavior.
         let hidden_opts = make_dep_opts(&canon, ".hidden", DepDirection::Both);
@@ -1421,5 +1473,171 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_stale_writeback_checks_every_generation_boundary() {
+        let st = DepGraphCacheState {
+            catalog_generation: 10,
+            manifest_generation: 20,
+            synced_content_generation: 30,
+            rendered_generation: 35,
+            ..DepGraphCacheState::default()
+        };
+
+        assert!(!st.is_stale_writeback(10, 20, 35));
+        assert!(!st.is_stale_writeback(10, 20, 40));
+
+        // Each independent generation check triggers staleness on mismatch or regression.
+        assert!(st.is_stale_writeback(9, 20, 40));
+        assert!(st.is_stale_writeback(11, 20, 40));
+        assert!(st.is_stale_writeback(10, 19, 40));
+        assert!(st.is_stale_writeback(10, 21, 40));
+        assert!(st.is_stale_writeback(10, 20, 34));
+
+        let synced_higher = DepGraphCacheState {
+            catalog_generation: 10,
+            manifest_generation: 20,
+            synced_content_generation: 31,
+            rendered_generation: 25,
+            ..DepGraphCacheState::default()
+        };
+        assert!(!synced_higher.is_stale_writeback(10, 20, 31));
+        assert!(synced_higher.is_stale_writeback(10, 20, 30));
+    }
+
+    #[test]
+    fn prepare_render_generation_and_store_rendered_cover_all_guards() {
+        let mut st = DepGraphCacheState {
+            catalog_generation: 2,
+            manifest_generation: 3,
+            synced_content_generation: 5,
+            rendered_generation: 4,
+            ..DepGraphCacheState::default()
+        };
+        st.rendered_cache.insert("k".into(), "old".into());
+
+        // `synced_content_generation > content_gen` rejects without wiping cache or bumping gen.
+        assert!(!st.prepare_render_generation(4));
+        assert_eq!(st.rendered_generation, 4);
+        assert_eq!(st.rendered_cache.get("k").map(String::as_str), Some("old"));
+
+        // Advancing past both generations clears stale rendered_cache and updates rendered_generation.
+        assert!(st.prepare_render_generation(5));
+        assert_eq!(st.rendered_generation, 5);
+        assert!(st.rendered_cache.is_empty());
+
+        // Same generation succeeds and preserves existing rendered_cache entries.
+        st.store_rendered("k".into(), "gen5".into(), 5, 2, 3);
+        assert_eq!(st.rendered_cache.get("k").map(String::as_str), Some("gen5"));
+        assert!(st.prepare_render_generation(5));
+        assert_eq!(st.rendered_cache.get("k").map(String::as_str), Some("gen5"));
+
+        // Mismatched generation fields in `store_rendered` must drop stale outputs.
+        st.store_rendered("bad_cat".into(), "x".into(), 5, 1, 3);
+        st.store_rendered("bad_man".into(), "x".into(), 5, 2, 4);
+        st.store_rendered("bad_gen".into(), "x".into(), 6, 2, 3);
+        assert_eq!(st.rendered_cache.len(), 1);
+
+        // `rendered_generation > content_gen` rejects cleanly.
+        assert!(!st.prepare_render_generation(4));
+        assert_eq!(st.rendered_generation, 5);
+
+        // Filling up to MAX_RENDERED_GRAPH_CACHE keeps entries; exceeding clears before inserting.
+        for i in 0..(MAX_RENDERED_GRAPH_CACHE - 1) {
+            st.store_rendered(format!("fill_{i}"), format!("v_{i}"), 5, 2, 3);
+        }
+        assert_eq!(st.rendered_cache.len(), MAX_RENDERED_GRAPH_CACHE);
+        st.store_rendered("overflow".into(), "v_over".into(), 5, 2, 3);
+        assert_eq!(st.rendered_cache.len(), 1);
+    }
+
+    #[test]
+    fn cached_resolver_if_fresh_checks_both_catalog_and_manifest_generations() {
+        let (root, canon) = make_staged_fixture("resolver-fresh-gens");
+        let engine = WorkspaceEngine::new_default();
+        let analyzer = DummyImportAnalyzer;
+        let out = try_execute_dep_graph_cached(
+            &make_dep_opts(&canon, "a.ts", DepDirection::Deps),
+            &analyzer,
+            &engine,
+        )
+        .expect("cached dep graph");
+        assert!(!out.is_error, "{}", out.text);
+
+        let repo = engine.get_or_create_repo(&canon);
+        let state = repo.read_state();
+        let (cat, man) = (state.catalog_generation, state.manifest_generation);
+        drop(state);
+
+        let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+        assert!(cache_ext.cached_resolver_if_fresh(cat, man).is_some());
+        assert!(cache_ext.cached_resolver_if_fresh(cat + 1, man).is_none());
+        assert!(cache_ext.cached_resolver_if_fresh(cat, man + 1).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_file_edges_and_apply_recomputed_edges_maintain_all_edge_maps() {
+        let mut st = DepGraphCacheState::default();
+        let entry_a = CachedFileEntry {
+            fingerprint: FileFingerprint {
+                len: 10,
+                mtime_ns: 1,
+            },
+            imports: Arc::new(Vec::new()),
+            edges: ResolvedFileEdges {
+                locals: BTreeSet::from(["b.ts".to_string()]),
+                cycle_locals: BTreeSet::from(["b.ts".to_string()]),
+                externals: BTreeSet::from(["pkg-a".to_string()]),
+            },
+        };
+        let entry_c = CachedFileEntry {
+            fingerprint: FileFingerprint {
+                len: 12,
+                mtime_ns: 2,
+            },
+            imports: Arc::new(Vec::new()),
+            edges: ResolvedFileEdges {
+                locals: BTreeSet::from(["b.ts".to_string()]),
+                cycle_locals: BTreeSet::new(),
+                externals: BTreeSet::new(),
+            },
+        };
+        st.insert_file_edges("a.ts".to_string(), entry_a);
+        st.insert_file_edges("c.ts".to_string(), entry_c);
+        assert_eq!(
+            st.reverse_edges.get("b.ts").map(|s| s.len()),
+            Some(2),
+            "both a.ts and c.ts should appear in b.ts reverse_edges"
+        );
+
+        // Unchanged recomputation is a clean no-op.
+        st.apply_recomputed_edges(
+            "a.ts",
+            ResolvedFileEdges {
+                locals: BTreeSet::from(["b.ts".to_string()]),
+                cycle_locals: BTreeSet::from(["b.ts".to_string()]),
+                externals: BTreeSet::from(["pkg-a".to_string()]),
+            },
+        );
+        assert!(st.forward_edges.contains_key("a.ts"));
+
+        // Clearing edges via `apply_recomputed_edges` removes empty map entries & prunes reverse_edges.
+        st.apply_recomputed_edges("a.ts", ResolvedFileEdges::default());
+        assert!(!st.forward_edges.contains_key("a.ts"));
+        assert!(!st.cycle_forward_edges.contains_key("a.ts"));
+        assert!(!st.external_edges.contains_key("a.ts"));
+        assert_eq!(
+            st.reverse_edges.get("b.ts"),
+            Some(&BTreeSet::from(["c.ts".to_string()]))
+        );
+
+        // Removing the remaining importer deletes the empty `reverse_edges["b.ts"]` bucket too.
+        st.remove_file_edges("c.ts");
+        assert!(!st.files.contains_key("c.ts"));
+        assert!(!st.forward_edges.contains_key("c.ts"));
+        assert!(!st.reverse_edges.contains_key("b.ts"));
     }
 }
