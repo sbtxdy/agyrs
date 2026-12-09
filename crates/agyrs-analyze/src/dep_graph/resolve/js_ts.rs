@@ -56,7 +56,7 @@ fn regular_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
 }
 
 fn push_unique_base_url(vec: &mut Vec<(String, String)>, config_dir: String, base_url: String) {
-    if !base_url.is_empty() && !vec.iter().any(|(c, b)| c == &config_dir && b == &base_url) {
+    if !vec.iter().any(|(c, b)| c == &config_dir && b == &base_url) {
         vec.push((config_dir, base_url));
     }
 }
