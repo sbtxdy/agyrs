@@ -433,3 +433,290 @@ async fn handle_streams_over_memory_cap_into_spill_via_iocp_backpressure() {
     handle.stdout().remove_spill_file();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+static REACTOR_STATS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn wait_for_reactor_idle(timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let stats = crate::win32::iocp_reactor_stats();
+        if stats.active_pipes == 0 && stats.active_jobs == 0 && !stats.worker_running {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "IOCP reactor did not drain to idle within {timeout:?}: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn stray_grandchild_holding_pipes_past_drain_cap_releases_iocp_resources_without_killing_grandchild()
+ {
+    let _guard = REACTOR_STATS_LOCK.lock().await;
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+    let ping_exe = crate::env::system_tool(&["ping.exe"]);
+    let spec = SpawnSpec {
+        executable: cmd_exe,
+        args: Vec::new(),
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    };
+    let spawned = crate::win32::spawn_cmd_command(
+        &spec,
+        &format!(r#"start "" /b "{}" -n 30 127.0.0.1"#, ping_exe.display()),
+    )
+    .unwrap();
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+    })
+    .unwrap();
+
+    let snap = tokio::time::timeout(Duration::from_secs(10), handle.wait_settled())
+        .await
+        .expect("parent cmd.exe must settle without waiting for background ping grandchild");
+    assert_eq!(snap.exit_code, 0);
+    assert_eq!(snap.killed_by, None);
+    assert!(handle.pipe_guards.lock().is_empty());
+    assert!(handle.job_watch.lock().is_none());
+    assert!(
+        handle.has_live_descendants(),
+        "natural-exit background grandchild must remain alive after IOCP pipe/job release"
+    );
+
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+
+    let stop = handle.stop(KillReason::Kill, 0).await;
+    assert!(stop.stopped);
+    assert!(!handle.has_live_descendants());
+}
+
+#[tokio::test]
+async fn concurrent_iocp_handles_capture_all_outputs_and_drain_reactor_to_idle() {
+    let _guard = REACTOR_STATS_LOCK.lock().await;
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+    let mut handles = Vec::with_capacity(crate::shared::limits::MAX_CONCURRENCY);
+    for i in 0..crate::shared::limits::MAX_CONCURRENCY {
+        let spec = SpawnSpec {
+            executable: cmd_exe.clone(),
+            args: vec![
+                "/d".to_string(),
+                "/c".to_string(),
+                format!("echo OUT-{i}& echo ERR-{i} 1>&2"),
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        };
+        let spawned = spawn_process(&spec).unwrap();
+        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+            spawned,
+            runtime: Runtime::Bash,
+            cwd: std::env::temp_dir(),
+            merge_stderr: false,
+            stdout_encoding: StreamEncoding::Auto,
+            stderr_encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            stdin_bytes: None,
+            temp_script: None,
+        })
+        .unwrap();
+        handles.push((i, handle));
+    }
+
+    let mut waiters = Vec::with_capacity(handles.len());
+    for (i, handle) in handles {
+        waiters.push(tokio::spawn(async move {
+            let snap = handle.wait_settled().await;
+            (i, snap, handle)
+        }));
+    }
+
+    for task in waiters {
+        let (i, snap, handle) = task.await.unwrap();
+        assert_eq!(snap.exit_code, 0, "handle {i} exited unexpectedly");
+        assert_eq!(snap.killed_by, None);
+        assert!(handle.pipe_guards.lock().is_empty());
+        assert!(handle.job_watch.lock().is_none());
+
+        let out = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
+        let err = String::from_utf8_lossy(&handle.stderr().memory_head()).into_owned();
+        let expected_out = format!("OUT-{i}");
+        let expected_err = format!("ERR-{i}");
+        assert!(
+            out.lines().any(|line| line.trim() == expected_out),
+            "handle {i} missing {expected_out}: stdout={out:?}"
+        );
+        assert!(
+            err.lines().any(|line| line.trim() == expected_err),
+            "handle {i} missing {expected_err}: stderr={err:?}"
+        );
+    }
+
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_stalling_peers() {
+    let _guard = REACTOR_STATS_LOCK.lock().await;
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+
+    let dir_guard = TempDirGuard(
+        std::env::temp_dir().join(format!("agyrs-ph-spill-1mib-{}", uuid::Uuid::new_v4())),
+    );
+    let dir = dir_guard.0.clone();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let payload_path = dir.join("payload.txt");
+    let mut expected = Vec::with_capacity(24_000 * 56);
+    for idx in 0..24_000usize {
+        use std::io::Write as _;
+        writeln!(
+            &mut expected,
+            "LINE_{idx:05}_PADDING_0123456789ABCDEF0123456789ABCDEF\r"
+        )
+        .unwrap();
+    }
+    assert!(
+        expected.len() > 1_200_000,
+        "expected payload > 1.2 MiB, got {}",
+        expected.len()
+    );
+    std::fs::write(&payload_path, &expected).unwrap();
+
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+    let heavy_spawned = spawn_process(&SpawnSpec {
+        executable: cmd_exe.clone(),
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "type".to_string(),
+            payload_path.display().to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: true,
+    })
+    .unwrap();
+    let heavy_handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned: heavy_spawned,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: true,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: Some(dir.clone()),
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+    })
+    .unwrap();
+
+    let peer_start = Instant::now();
+    let peer_spawned = spawn_process(&SpawnSpec {
+        executable: cmd_exe,
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "echo PEER_OK".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .unwrap();
+    let peer_handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned: peer_spawned,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+    })
+    .unwrap();
+
+    let (peer_snap, heavy_snap) =
+        tokio::join!(peer_handle.wait_settled(), heavy_handle.wait_settled());
+    let peer_elapsed = peer_start.elapsed();
+    assert_eq!(peer_snap.exit_code, 0);
+    assert_eq!(peer_snap.killed_by, None);
+    let peer_out = String::from_utf8_lossy(&peer_handle.stdout().memory_head()).into_owned();
+    assert!(peer_out.contains("PEER_OK"), "peer stdout={peer_out:?}");
+    assert!(
+        peer_elapsed < Duration::from_secs(5),
+        "peer handle stalled under heavy spill load: {peer_elapsed:?}"
+    );
+
+    assert_eq!(heavy_snap.exit_code, 0);
+    assert_eq!(heavy_snap.killed_by, None);
+    assert!(heavy_handle.stdout().total_bytes() > 1_048_576);
+    assert_eq!(heavy_handle.stdout().total_bytes(), expected.len() as u64);
+
+    let spill_path = heavy_handle
+        .stdout()
+        .spill_path()
+        .expect("spill_path must be populated above memory cap");
+    assert!(spill_path.is_file(), "missing spill file at {spill_path:?}");
+    let spill_bytes = std::fs::read(&spill_path).unwrap();
+    assert_eq!(
+        spill_bytes.len() as u64,
+        heavy_handle.stdout().total_bytes(),
+        "spill file byte count mismatch"
+    );
+    assert_eq!(spill_bytes, expected);
+
+    let mut reader = crate::output::RawReader::new(heavy_handle.stdout());
+    assert!(reader.has_spill());
+    let mut actual = Vec::with_capacity(expected.len());
+    reader.read_into(0, expected.len(), &mut actual);
+    assert_eq!(actual, expected);
+    drop(reader);
+
+    heavy_handle.stdout().remove_spill_file();
+    drop(dir_guard);
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+}

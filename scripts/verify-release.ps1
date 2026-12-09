@@ -297,8 +297,8 @@ if (-not $manifestXml.Contains($expectedAsmVersion)) {
 $checkedSums = 0
 if (-not [string]::IsNullOrWhiteSpace($ChecksumsFile)) {
     $resolvedSums = (Resolve-Path -LiteralPath $ChecksumsFile).Path
-    $sumDir = Split-Path -LiteralPath $resolvedSums -Parent
-    $pkgParentDir = Split-Path -LiteralPath $resolvedPackageDir -Parent
+    $sumDir = [System.IO.Path]::GetDirectoryName($resolvedSums)
+    $pkgParentDir = [System.IO.Path]::GetDirectoryName($resolvedPackageDir)
     [byte[]]$sumBytes = [System.IO.File]::ReadAllBytes($resolvedSums)
     if ($sumBytes.Length -ge 3 -and $sumBytes[0] -eq 0xEF -and $sumBytes[1] -eq 0xBB -and $sumBytes[2] -eq 0xBF) {
         throw "Checksums file must not have a UTF-8 BOM: $resolvedSums"

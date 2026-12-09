@@ -15,13 +15,14 @@
 
 - **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`（Bash 模式排除 `.com`，PowerShell 模式对齐 `Get-Verb` 与默认内置别名）；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
 - **作业、分页与诊断**：不提供跨会话持久化作业；不主动杀自然退出的后台子进程，不为淘汰后代启常驻轮询线程；DAG `$FILE_*` 临时目录随 `HandedOff` 下游作业保活至终结。随机偏移分页严禁 O(N) 重扫，UTF-16LE 窗口按偶字节边界对齐读取；等待超时返回可续传偏移；3 项诊断严格只读且脱敏，不宣称沙箱拦截。
+- **`.cmd`/`.bat` 直启回退边界**：`Pwsh` 遇同名 `.ps1` 遮蔽即跳过直启；`Bash` 仅放行无 MSYS POSIX 路径风险的显式 `.cmd`/`.bat` 调用，永不为裸命令名自动补全 `.cmd`/`.bat`；参数含 `"`、`\r`、`\n`、`\0`、命令行超 `8,191` UTF-16 码元、或含 `%` 且显式设置 `CD` 环境变量时均静默回退真实 shell（`None`），缺失或无效 `COMSPEC` 亦干净回退。
+- **IOCP 与 Job 完成端口边界**：stdout/stderr 管道复用按需启停的共享 Win32 IOCP（64 KiB 单槽背压与 `CancelIoEx` 清理），到达 `EXIT_DRAIN_HARD_CAP_MS` 后释放 OS 句柄与缓冲而不杀自然退出的后台孙进程；若受限容器拒绝 `JobObjectAssociateCompletionPortInformation`，`ProcessHandle` 自动回退至 `WaitForSingleObject` 等待线程。
 
 ## 3. 插件同步与热重启边界（`plugin` / `scripts`）
 
 - **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换；`--hot-reload` 继承并预置客户端 `roots/list` 与 `active_roots`（新 worker 就绪即可跨兄弟根操作），关闭宽限期覆盖 IPC 取消回滚（6s）与串联排空链路（40s），存在未完成前沿调用或运行中作业时延迟切换；不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
 - **热重启检查点与暂缓项**：检查点仅属当前 worker；Supervisor 独立写通道重构与冷建库异步取消暂缓（前者已靠串联宽限期与排空对齐兜底，后者实测毫秒级且设 30s 硬上限）。
 - **故意不兜底的窄竞态与 OS 边界**：
-  - 游离孙进程继承 stdout/stderr 管道导致阻塞 `ReadFile` 线程在有限退出排空硬上限后仍存活。
   - 多工作区并发下全局检查点预算底线的跨工作区标签淘汰。
   - 冷启动 `job_start` 与内嵌 `ExecutionService::close` 的并发关闭竞态。
   - Windows 上并发 `job_kill(discard: true)` 与 `log_read` 触发的 `STATUS_DELETE_PENDING`。
