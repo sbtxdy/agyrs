@@ -45,7 +45,7 @@ pub(crate) struct ReadSlice {
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSlicesRequest {
     pub(crate) slices: Vec<ReadSlice>,
-    pub(crate) encoding: RequestedEncoding,
+    pub(crate) encoding: Option<(RequestedEncoding, String)>,
     pub(crate) max_chars: Option<usize>,
 }
 
@@ -242,12 +242,15 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
         ));
     }
     let encoding = match obj.get("encoding") {
-        None | Some(Value::Null) => RequestedEncoding::Auto,
-        Some(Value::String(raw)) => normalize_requested_encoding(raw).ok_or_else(|| {
-            ToolOutput::err(format!(
-                "Error: unsupported encoding '{raw}' (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)."
-            ))
-        })?,
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let encoding = normalize_requested_encoding(raw).ok_or_else(|| {
+                ToolOutput::err(format!(
+                    "Error: unsupported encoding '{raw}' (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)."
+                ))
+            })?;
+            Some((encoding, raw.trim().to_owned()))
+        }
         Some(other) => {
             return Err(ToolOutput::err(format!(
                 "Error: unsupported encoding {other} (supported: auto, utf-8, utf-16le, utf-16be, gb18030, gbk)."

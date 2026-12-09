@@ -612,6 +612,70 @@ fn truncated_symbol_returns_a_replayable_slice_for_its_remaining_lines() {
     );
 }
 #[test]
+fn replaying_an_explicit_encoding_preserves_ambiguous_bytes_across_pages() {
+    let ws = TempWorkspace::new("encoded-resume");
+    // C3 A9 is both UTF-8 é and GB18030 茅.
+    let body = "    // é\n".repeat(80);
+    ws.write(
+        "a.rs",
+        &format!("fn example() {{\n{body}}}\nfn unrelated() {{}}\n"),
+    );
+    for slice in [
+        json!({"path":"a.rs","symbol":"example"}),
+        json!({"path":"a.rs","start_line":1,"end_line":82}),
+    ] {
+        let args = json!({"slices":[slice],"encoding":"gb18030"});
+        let whole = read(&ws, args.clone());
+        let mut paged = args;
+        paged["max_chars"] = json!(450);
+        let first = read(&ws, paged);
+        let (before, hint) = first
+            .text
+            .split_once("[resume request: ")
+            .expect("request hint");
+        let request: Value =
+            serde_json::from_str(hint.trim_end().strip_suffix(']').unwrap()).unwrap();
+        assert_eq!(request["encoding"], "gb18030");
+        assert!(std::path::Path::new(request["slices"][0]["path"].as_str().unwrap()).is_absolute());
+        let rest = read(&ws, request);
+        assert!(
+            before.contains('茅') && rest.text.contains('茅'),
+            "{before}\n{}",
+            rest.text
+        );
+        let rows = |text: &str| {
+            text.lines()
+                .filter(|row| {
+                    row.split_once(':')
+                        .is_some_and(|(n, _)| n.parse::<usize>().is_ok())
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let mut combined = rows(before);
+        combined.extend(rows(&rest.text));
+        assert_eq!(combined, rows(&whole.text));
+    }
+}
+#[test]
+fn tight_encoded_continuation_keeps_the_window_and_top_level_encoding() {
+    let ws = TempWorkspace::new("compact-encoded-resume");
+    ws.write("s.txt", &format!("{}\né\nthird", "é".repeat(600)));
+    let result = read(
+        &ws,
+        json!({"slices":[{"path":"s.txt","start_line":1,"end_line":3}],
+        "encoding":"gb18030","max_chars":180}),
+    );
+    assert!(
+        result
+            .text
+            .contains("slices[0]: L2-L3; top-level encoding=gb18030"),
+        "{}",
+        result.text
+    );
+    assert!(result.text.chars().count() <= 180);
+}
+#[test]
 fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
     let ws = TempWorkspace::new("read-remaining-slices");
     let a_long: String = (1..=30)

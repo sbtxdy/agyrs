@@ -15,7 +15,7 @@ use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::MAX_EDITS_PER_CALL;
 use agyrs_outline::{
     MAX_DIR_OUTLINE_FILES, MAX_OUTLINES, MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS,
-    MAX_SYMBOLS_FILTER, TreeSitterAstAnalyzer, run_quick_outline,
+    MAX_SYMBOLS_FILTER, TreeSitterAstAnalyzer, run_quick_outline_with_budget,
 };
 use agyrs_search::{
     DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS,
@@ -134,7 +134,9 @@ async fn dispatch_tool(
         }
         "checkpoint" => ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await,
         "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
-        "quick_outline" => run_quick_outline(args, &cwd, cfg).await,
+        "quick_outline" => {
+            run_quick_outline_with_budget(args, &cwd, cfg, ctx.call.mcp_response).await
+        }
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
         "dep_graph" => run_dep_graph(args, &cwd, cfg, ctx.analyzer).await,
         "affected_tests" => run_affected_tests_json(args, &cwd, cfg, ctx.analyzer).await,

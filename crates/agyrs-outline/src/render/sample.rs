@@ -134,7 +134,7 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
     by_depth: &BTreeMap<usize, Vec<usize>>,
     top_chars: usize,
     top_bytes: usize,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     if top_chars > ctx.char_budget || top_bytes > ctx.byte_budget {
         return None;
     }
@@ -147,9 +147,9 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
     }
     let n = nested_order.len();
     if n == 0 {
-        return Some(format!(
-            "{header}\n{}",
-            join_item_lines(ctx.items, ctx.top_indices)
+        return Some((
+            format!("{header}\n{}", join_item_lines(ctx.items, ctx.top_indices)),
+            0,
         ));
     }
 
@@ -217,7 +217,10 @@ pub(super) fn try_pack_all_top_and_backfill_nested(
     let mut ordered: Vec<usize> = selected.into_iter().collect();
     ordered.sort_unstable();
     let body = join_item_lines(ctx.items, &ordered);
-    Some(format!("{header}\n{body}{chosen_footer}"))
+    Some((
+        format!("{header}\n{body}{chosen_footer}"),
+        ctx.symbols.len() - ordered.len(),
+    ))
 }
 
 pub(super) fn build_top_suffix_line_bounds(

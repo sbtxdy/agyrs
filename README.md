@@ -117,7 +117,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | **Short Command & 4-Way Parallel Gate** | `pwsh` `276 ms` / 4× `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
 | **Background Jobs, Multi-Shell & Diagnostics** | `pwsh` only, no lock tool | Short sync `run_checks` only | **Bash/Pwsh/Py + `job_*` + 3 CLI diags + redaction** |
 
-> **Fair Trade-Offs**: `agy-fast` shines for zero-compile pure-Node deployment, an ultra-slim `5.2 KB` schema, built-in `fuzzy`, and ~30 ms less overhead on bare synchronous `run_checks`. For just `+1.4 KB` of eager footprint, `agyrs` delivers in-memory search/outline speeds (6×–31× faster), real Tree-sitter accuracy, atomic fault rollback, architecture-level analysis, and full Windows shell & diagnostics governance.
+> **Fair Trade-Offs**: `agy-fast` shines for zero-compile pure-Node deployment, an ultra-slim `5.2 KB` schema, a `fuzzy` MCP tool, and ~30 ms less overhead on bare synchronous `run_checks`. For just `+1.4 KB` of eager footprint, `agyrs` delivers in-memory search/outline speeds (6×–31× faster), real Tree-sitter accuracy, atomic fault rollback, architecture-level analysis, and full Windows shell & diagnostics governance.
 
 ## Dual-Engine Hybrid Architecture
 
@@ -175,6 +175,7 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 agyrs snapshot .
 agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
 agyrs read crates/agyrs-core/src/lib.rs:1-40
+agyrs search --fuzzy budget pack -p crates
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
 agyrs apply --path notes.txt --target old --replacement new
@@ -214,7 +215,7 @@ The plugin loads `batch_search`, `apply_edits` and `exec` eagerly. It loads the 
 <details>
 <summary><b>Does <code>agyrs</code> replace built-in <code>read_file</code> or <code>edit_file</code>?</b></summary>
 
-No. The bundled routing rules keep single-file reads (`≤800` lines), known line ranges, ordinary single-file edits (`edit_file` with `Edits[]`), trivial read-only `git` checks, host-token commands (`ANTIGRAVITY_*`), and high-risk remote/destructive commands on built-in tools, while routing multi-query search, large-file outlines, multi-file atomic refactors, architecture analysis, noisy builds, and background jobs to `agyrs`.
+Use `read_file` for a whole file when you need its full text and know it has at most 800 lines. For known line ranges, use `read_slices` or a ranged `read_file`. For files of unknown length, locate the symbol with search or outline first. The bundled rules keep ordinary single-file edits (`edit_file` with `Edits[]`), trivial read-only `git` checks, host-token commands (`ANTIGRAVITY_*`), and high-risk remote/destructive commands on built-in tools, while routing multi-query search, large-file outlines, multi-file atomic refactors, architecture analysis, noisy builds, and background jobs to `agyrs`.
 
 </details>
 

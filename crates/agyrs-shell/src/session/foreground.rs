@@ -8,6 +8,7 @@ use crate::exec::{
 };
 use crate::jobs::JobMode;
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
+use crate::session::batch_dag::{DagCapture, DagNodeOutput};
 use crate::session::foreground_queue::AcquiredForegroundSlot;
 use crate::session::foreground_result::{
     CompletedResultContext, assemble_completed_result, assemble_handoff_result,
@@ -168,7 +169,7 @@ pub(super) struct ForegroundRunOpts {
     pub(super) one_shot: bool,
     pub(super) reachable_exits: ReachableExits,
     pub(super) extra_env: Vec<(String, String)>,
-    pub(super) capture_dag_stdout: bool,
+    pub(super) capture_dag_stdout: Option<DagCapture>,
     pub(super) abort: Option<CancellationToken>,
 }
 
@@ -181,23 +182,19 @@ struct ActiveForeground {
     rem_after_dir: Duration,
 }
 
-fn capture_dag_stdout_if_needed(
+async fn capture_dag_stdout_if_needed(
     handle: &ProcessHandle,
     req: &ExecuteRequest,
     fg_opts: &ForegroundRunOpts,
-) -> Option<String> {
-    if !fg_opts.capture_dag_stdout {
-        return None;
-    }
-    let raw = crate::output::capture_channel_for_compact_with_encoding(
-        handle.stdout(),
-        req.options.encoding,
-    );
-    Some(if req.options.effective_strip_ansi() {
-        crate::output::strip_ansi(&raw)
-    } else {
-        raw
-    })
+) -> Option<Result<DagNodeOutput, String>> {
+    let capture = fg_opts.capture_dag_stdout.clone()?;
+    let stdout = handle.stdout().clone();
+    let options = req.options.clone();
+    Some(
+        tokio::task::spawn_blocking(move || capture.capture(&stdout, &options))
+            .await
+            .unwrap_or_else(|err| Err(format!("DAG stdout capture failed: {err}"))),
+    )
 }
 
 impl ExecutionService {
@@ -273,6 +270,7 @@ impl ExecutionService {
         match outcome {
             ForegroundOutcome::Completed(snapshot) => {
                 self.settle_foreground_completed(req, admitted, active, snapshot, &fg_opts)
+                    .await
             }
             ForegroundOutcome::HandedOff { .. }
                 if fg_opts.one_shot || self.shutdown.is_cancelled() =>
@@ -381,7 +379,7 @@ impl ExecutionService {
         .await
     }
 
-    fn settle_foreground_completed(
+    async fn settle_foreground_completed(
         &self,
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
@@ -403,7 +401,7 @@ impl ExecutionService {
             .finish_in_flight(handle_key, retain_descendant, &self.shutdown);
         drop(permit);
 
-        let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts);
+        let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts).await;
 
         let assembly = assemble_completed_result(
             &handle,
@@ -558,7 +556,7 @@ impl ExecutionService {
         drop(permit);
 
         if let Some(snap) = handle.snapshot() {
-            let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts);
+            let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts).await;
             let assembly = assemble_completed_result(
                 &handle,
                 &snap,

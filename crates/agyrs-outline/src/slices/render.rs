@@ -16,6 +16,8 @@ fn wire_prefix(s: &str, content_budget: usize) -> &str {
 
 pub(super) struct FileResult {
     pub display: String,
+    /// Absolute path and explicitly requested decoding for standalone continuations.
+    pub encoded_source: Option<(String, String)>,
     pub rev: String,
     pub lines: usize,
     pub windows: Vec<Window>,
@@ -83,10 +85,25 @@ struct Writer<'a> {
     allow_truncation: bool,
 }
 
-fn resume_slice(path: &str, start: usize, end: usize) -> String {
-    let slice = serde_json::json!({ "path": path, "start_line": start, "end_line": end });
-    format!("[resume slice: {slice}]")
+impl FileResult {
+    fn resume_hint(&self, start: usize, end: usize) -> String {
+        let slice =
+            |path: &str| serde_json::json!({ "path": path, "start_line": start, "end_line": end });
+        if let Some((path, encoding)) = &self.encoded_source {
+            let request = serde_json::json!({ "encoding": encoding, "slices": [slice(path)] });
+            format!("[resume request: {request}]")
+        } else {
+            format!("[resume slice: {}]", slice(&self.display))
+        }
+    }
+
+    fn compact_encoded_hint(&self, input: usize, start: usize, end: usize) -> Option<String> {
+        self.encoded_source.as_ref().map(|(_, encoding)| {
+            format!("[slices[{input}]: L{start}-L{end}; top-level encoding={encoding}]")
+        })
+    }
 }
+
 fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
     let rem = loc.remaining_after;
     let plural = if rem == 1 { "" } else { "s" };
@@ -255,10 +272,9 @@ impl<'a> Writer<'a> {
                 (
                     Entry::Slice(file, w, _),
                     LocKind::SliceMid { line, .. } | LocKind::SliceOmitted { line },
-                ) if w.has_symbol() => vec![format!(
-                    "{prefix}{}",
-                    resume_slice(&file.display, line, w.end)
-                )],
+                ) if w.has_symbol() || file.encoded_source.is_some() => {
+                    vec![format!("{prefix}{}", file.resume_hint(line, w.end))]
+                }
                 _ => format_truncation_notes(loc, prefix),
             };
             let next_hint = format_remaining_slices_hint(entries, loc.entry_idx);
@@ -319,9 +335,14 @@ fn format_remaining_slices_hint(entries: &[Entry<'_>], current_idx: usize) -> Op
     }
     let mut parts: Vec<String> = Vec::new();
     let mut omitted_total = 0usize;
+    let mut encoding = None;
     for entry in tail {
         if let Entry::Slice(file, win, _) = entry {
             omitted_total += 1;
+            encoding = file
+                .encoded_source
+                .as_ref()
+                .map(|(_, label)| label.as_str());
             if parts.len() < MAX_LISTED_NEXT_SLICES {
                 parts.push(format!("{}:L{}", file.display, win.start));
             }
@@ -332,10 +353,12 @@ fn format_remaining_slices_hint(entries: &[Entry<'_>], current_idx: usize) -> Op
     }
     let extra = omitted_total.saturating_sub(parts.len());
     if extra > 0 {
-        Some(format!("\n[next: {}, +{extra} more]", parts.join(", ")))
-    } else {
-        Some(format!("\n[next: {}]", parts.join(", ")))
+        parts.push(format!("+{extra} more"));
     }
+    if let Some(label) = encoding {
+        parts.push(format!("top-level encoding={label}"));
+    }
+    Some(format!("\n[next: {}]", parts.join(", ")))
 }
 
 pub(super) fn render(
@@ -395,8 +418,8 @@ fn render_fair(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Option<Stri
         raw_chars.push(complete.as_ref().map_or(chars, |s| s.chars().count()));
         raw_bytes.push(complete.as_deref().map_or(bytes, wire_bytes));
         let hint = match entry {
-            Entry::Slice(file, w, _) if w.has_symbol() => {
-                resume_slice(&file.display, w.start, w.end)
+            Entry::Slice(file, w, _) if file.encoded_source.is_some() || w.has_symbol() => {
+                file.resume_hint(w.start, w.end)
             }
             Entry::Slice(file, w, _) => format!(
                 "[{}: continue from start_line={}, end_line={}]",
@@ -471,6 +494,32 @@ fn single_header(file: &FileResult, w: &Window) -> String {
     header
 }
 
+fn next_slice_suffixes(
+    file: &FileResult,
+    window: &Window,
+    input: usize,
+    extra: usize,
+) -> Vec<String> {
+    if let Some(compact) = file.compact_encoded_hint(input, window.start, window.end) {
+        return vec![
+            format!("]\n{}", file.resume_hint(window.start, window.end)),
+            format!("]\n{compact}"),
+        ];
+    }
+    let mut suffixes = Vec::new();
+    if extra > 0 {
+        suffixes.push(format!(
+            "; continue slices[{input}] from start_line={} (+{extra} more)]",
+            window.start
+        ));
+    }
+    suffixes.push(format!(
+        "; continue slices[{input}] from start_line={}]",
+        window.start
+    ));
+    suffixes
+}
+
 fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Option<String> {
     let &first = entries.first()?;
     let remaining = entries.len().saturating_sub(1);
@@ -481,7 +530,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
         None
     };
     let (prefix, content, slice_line_meta, suffixes) = match first {
-        Entry::Slice(file, window, _) => {
+        Entry::Slice(file, window, input) => {
             let line = window.start;
             let prefix = format!(
                 "{} [rev:{}, {}L]\n{}",
@@ -496,30 +545,26 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
                 .max(row.map_or(0, |r| r.chars().count()));
             let mut suffixes = Vec::new();
             if line < window.end {
-                if window.has_symbol() {
-                    suffixes.push(format!(
-                        "]\n{}",
-                        resume_slice(&file.display, line + 1, window.end)
-                    ));
+                if window.has_symbol() || file.encoded_source.is_some() {
+                    suffixes.push(format!("]\n{}", file.resume_hint(line + 1, window.end)));
                 }
-                if let Some(more) = &more_suffix {
-                    suffixes.push(format!("; continue from start_line={}{more}]", line + 1));
+                if let Some(compact) = file.compact_encoded_hint(input, line + 1, window.end) {
+                    suffixes.push(format!("]\n{compact}"));
+                } else {
+                    if let Some(more) = &more_suffix {
+                        suffixes.push(format!("; continue from start_line={}{more}]", line + 1));
+                    }
+                    suffixes.push(format!("; continue from start_line={}]", line + 1));
                 }
-                suffixes.push(format!("; continue from start_line={}]", line + 1));
             } else if let Some(next) = entries.get(1) {
                 match next {
-                    Entry::Slice(_, next_win, next_input) => {
-                        let extra = entries.len().saturating_sub(2);
-                        if extra > 0 {
-                            suffixes.push(format!(
-                                "; continue slices[{}] from start_line={} (+{extra} more)]",
-                                next_input, next_win.start
-                            ));
-                        }
-                        suffixes.push(format!(
-                            "; continue slices[{}] from start_line={}]",
-                            next_input, next_win.start
-                        ));
+                    Entry::Slice(next_file, next_win, next_input) => {
+                        suffixes = next_slice_suffixes(
+                            next_file,
+                            next_win,
+                            *next_input,
+                            entries.len() - 2,
+                        );
                     }
                     Entry::Error(_, _) => {
                         if let Some(more) = &more_suffix {
@@ -536,18 +581,8 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
         Entry::Error(err, _) => {
             let prefix = format!("== {} ==\nERROR: ", err.display);
             let mut suffixes = Vec::new();
-            if let Some(Entry::Slice(_, next_win, next_input)) = entries.get(1) {
-                let extra = entries.len().saturating_sub(2);
-                if extra > 0 {
-                    suffixes.push(format!(
-                        "; continue slices[{}] from start_line={} (+{extra} more)]",
-                        next_input, next_win.start
-                    ));
-                }
-                suffixes.push(format!(
-                    "; continue slices[{}] from start_line={}]",
-                    next_input, next_win.start
-                ));
+            if let Some(Entry::Slice(next_file, next_win, next_input)) = entries.get(1) {
+                suffixes = next_slice_suffixes(next_file, next_win, *next_input, entries.len() - 2);
             } else if let Some(more) = &more_suffix {
                 suffixes.push(format!("{more}]"));
                 suffixes.push("]".to_string());

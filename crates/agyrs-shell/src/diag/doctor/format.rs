@@ -22,6 +22,10 @@ pub(super) fn format_host_doctor_report(doc: &DoctorReport, meta: &HostReportMet
         ),
         format!("version  : {}", doc.server.package_version),
         format!(
+            "plugin   : {}",
+            doc.server.plugin_version.as_deref().unwrap_or("unknown")
+        ),
+        format!(
             "build    : {} (dirty={}, profile={})",
             doc.server.git_sha.as_deref().unwrap_or("unknown"),
             doc.server

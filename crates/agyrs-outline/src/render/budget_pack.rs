@@ -7,7 +7,10 @@ use super::sample::{
 };
 use super::signatures::{format_compact_signature_item, format_signature_item};
 use crate::lang::split_normalized_lines;
-use agyrs_core::budget::{TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget};
+use agyrs_core::budget::{
+    TruncateMode, compute_water_fill_budgets, enforce_char_and_byte_budget,
+    fit_sections_to_byte_budget,
+};
 use agyrs_core::lang::FileLang;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -130,20 +133,12 @@ pub(super) fn join_item_lines(items: &[FormattedOutlineItem], indices: &[usize])
         .join("\n")
 }
 
-pub(crate) fn format_cap_label(max_bytes: usize) -> String {
-    let tenths = ((max_bytes as f64 / 1000.0) * 10.0).round() as usize;
-    if tenths.is_multiple_of(10) {
-        format!("{}KB", tenths / 10)
+fn format_outline_batch_tip(omitted_files: usize) -> String {
+    if omitted_files == 1 {
+        "[tip: symbols omitted in 1 file; use filter]\n".to_owned()
     } else {
-        format!("{}.{}KB", tenths / 10, tenths % 10)
+        format!("[tip: symbols omitted in {omitted_files} files; use smaller batches or filter]\n")
     }
-}
-
-pub(crate) fn format_outline_batch_tip(max_bytes: usize) -> String {
-    format!(
-        "\n[tip: outlining >20 files splits the {} cap thinly; batch 10-20 files per call for fuller outlines]",
-        format_cap_label(max_bytes)
-    )
 }
 
 pub(crate) fn format_symbol_line(s: &FlatSymbol) -> String {
@@ -216,7 +211,7 @@ fn try_pack_all_top_for_items(
     top_indices: &[usize],
     by_depth: &BTreeMap<usize, Vec<usize>>,
     budget: TopPackBudget,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     let (char_budget, byte_budget) = (budget.chars, budget.bytes);
     let header_chars = header.chars().count();
     let header_bytes = header.len();
@@ -234,7 +229,10 @@ fn try_pack_all_top_for_items(
 
     if nested_total_count == 0 {
         if top_chars <= char_budget && top_bytes <= byte_budget {
-            return Some(format!("{header}\n{}", join_item_lines(items, top_indices)));
+            return Some((
+                format!("{header}\n{}", join_item_lines(items, top_indices)),
+                0,
+            ));
         }
         return None;
     }
@@ -259,7 +257,7 @@ fn pack_outline_to_budget(
     char_budget: usize,
     byte_budget: usize,
     is_filtered: bool,
-) -> String {
+) -> (String, usize) {
     let mut by_depth: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (idx, sym) in symbols.iter().enumerate() {
         by_depth.entry(sym.depth).or_default().push(idx);
@@ -343,14 +341,20 @@ fn pack_outline_to_budget(
 
     if !is_filtered && let Some((picked, footer)) = try_pack_exported_priority_sample(&ctx) {
         let body = join_item_lines(&fallback_items, &picked);
-        return format!("{effective_header}\n{body}{footer}");
+        return (
+            format!("{effective_header}\n{body}{footer}"),
+            symbols.len() - picked.len(),
+        );
     }
 
     let (suffix_min_start, suffix_max_end) = build_top_suffix_line_bounds(symbols, top_indices);
     let (picked_count, footer) = try_pack_top_prefix(&ctx, &suffix_min_start, &suffix_max_end);
     if picked_count > 0 {
         let body = join_item_lines(&fallback_items, &top_indices[..picked_count]);
-        return format!("{effective_header}\n{body}{footer}");
+        return (
+            format!("{effective_header}\n{body}{footer}"),
+            symbols.len() - picked_count,
+        );
     }
 
     if !top_indices.is_empty()
@@ -363,9 +367,12 @@ fn pack_outline_to_budget(
             byte_budget.saturating_sub(header_bytes),
         )
     {
-        return format!("{effective_header}{fallback_footer}");
+        return (
+            format!("{effective_header}{fallback_footer}"),
+            symbols.len(),
+        );
     }
-    effective_header.to_string()
+    (effective_header.to_string(), symbols.len())
 }
 
 fn render_hybrid_or_compact(
@@ -446,7 +453,6 @@ fn effective_section_weight(entry: &RenderedSection) -> (usize, usize) {
 
 pub(crate) fn assemble_budgeted_sections(
     section_entries: &[RenderedSection],
-    outlines_count: usize,
     max_chars: usize,
     max_bytes: usize,
 ) -> String {
@@ -478,24 +484,6 @@ pub(crate) fn assemble_budgeted_sections(
             .join(separator);
     }
 
-    let active_tip = (outlines_count > 20).then(|| format_outline_batch_tip(max_bytes));
-    let (apply_tip, tip_chars, tip_bytes) = match active_tip.as_deref() {
-        Some(tip) => {
-            let tc = tip.chars().count();
-            let tb = tip.len();
-            let apply = max_chars > tc + 200 && max_bytes > tb + 200;
-            (apply, tc, tb)
-        }
-        None => (false, 0, 0),
-    };
-    let tip_suffix = active_tip.as_deref().filter(|_| apply_tip);
-    let with_tip = |body: String| match tip_suffix {
-        Some(tip) => format!("{body}{tip}"),
-        None => body,
-    };
-    let body_max_chars = max_chars.saturating_sub(if apply_tip { tip_chars } else { 0 });
-    let body_max_bytes = max_bytes.saturating_sub(if apply_tip { tip_bytes } else { 0 });
-
     let has_no_fields = section_entries.iter().any(|s| {
         if let RenderedSection::Outline {
             symbols,
@@ -513,12 +501,12 @@ pub(crate) fn assemble_budgeted_sections(
         && let Some(body) = try_assemble_degraded_signatures(
             section_entries,
             separator,
-            body_max_chars,
-            body_max_bytes,
+            max_chars,
+            max_bytes,
             SignatureDegradeTier::NoFields,
         )
     {
-        return with_tip(body);
+        return body;
     }
 
     let has_compact_sigs = section_entries.iter().any(|s| {
@@ -535,11 +523,11 @@ pub(crate) fn assemble_budgeted_sections(
             if let Some(body) = try_assemble_degraded_signatures(
                 section_entries,
                 separator,
-                body_max_chars,
-                body_max_bytes,
+                max_chars,
+                max_bytes,
                 tier,
             ) {
-                return with_tip(body);
+                return body;
             }
         }
     }
@@ -551,54 +539,86 @@ pub(crate) fn assemble_budgeted_sections(
     let weight_chars: Vec<usize> = weights.iter().map(|&(c, _)| c).collect();
     let weight_bytes: Vec<usize> = weights.iter().map(|&(_, b)| b).collect();
 
-    let char_budgets =
-        compute_water_fill_budgets(&weight_chars, body_max_chars.saturating_sub(sep_chars));
-    let byte_budgets =
-        compute_water_fill_budgets(&weight_bytes, body_max_bytes.saturating_sub(sep_bytes));
+    let pack = |body_max_chars: usize, body_max_bytes: usize| {
+        let char_budgets =
+            compute_water_fill_budgets(&weight_chars, body_max_chars.saturating_sub(sep_chars));
+        let byte_budgets =
+            compute_water_fill_budgets(&weight_bytes, body_max_bytes.saturating_sub(sep_bytes));
 
-    let sections: Vec<String> = section_entries
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| match entry {
-            RenderedSection::Outline {
-                header,
-                symbols,
-                formatted_items,
-                lazy_sigs,
-                full_text: _,
-                is_filtered,
-            } if char_sizes[idx] > char_budgets[idx] || byte_sizes[idx] > byte_budgets[idx] => {
-                let no_fields = lazy_sigs.as_ref().and_then(|lazy| {
-                    formatted_items
-                        .as_deref()
-                        .and_then(|fmt| lazy.no_fields(symbols, fmt))
-                });
-                let compact = lazy_sigs.as_ref().map(|lazy| lazy.compact(symbols));
-                pack_outline_to_budget(
-                    header,
-                    symbols,
-                    SignatureItems {
-                        formatted: formatted_items.as_deref(),
-                        no_fields,
-                        compact,
-                    },
-                    char_budgets[idx],
-                    byte_budgets[idx],
-                    *is_filtered,
-                )
-            }
-            RenderedSection::Outline { full_text, .. } | RenderedSection::Static { full_text } => {
-                full_text.clone()
-            }
-        })
-        .collect();
+        let mut omitted_files = 0;
+        let sections: Vec<String> = section_entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let (text, omitted) = match entry {
+                    RenderedSection::Outline {
+                        header,
+                        symbols,
+                        formatted_items,
+                        lazy_sigs,
+                        full_text: _,
+                        is_filtered,
+                    } if char_sizes[idx] > char_budgets[idx]
+                        || byte_sizes[idx] > byte_budgets[idx] =>
+                    {
+                        let no_fields = lazy_sigs.as_ref().and_then(|lazy| {
+                            formatted_items
+                                .as_deref()
+                                .and_then(|fmt| lazy.no_fields(symbols, fmt))
+                        });
+                        let compact = lazy_sigs.as_ref().map(|lazy| lazy.compact(symbols));
+                        pack_outline_to_budget(
+                            header,
+                            symbols,
+                            SignatureItems {
+                                formatted: formatted_items.as_deref(),
+                                no_fields,
+                                compact,
+                            },
+                            char_budgets[idx],
+                            byte_budgets[idx],
+                            *is_filtered,
+                        )
+                    }
+                    RenderedSection::Outline { full_text, .. }
+                    | RenderedSection::Static { full_text } => (full_text.clone(), 0),
+                };
+                omitted_files += usize::from(omitted > 0);
+                // A header or static diagnostic alone may exceed its share. Cap it here
+                // so fitting the joined response cannot cut symbols from another file.
+                if text.len() > byte_budgets[idx] || text.chars().count() > char_budgets[idx] {
+                    enforce_char_and_byte_budget(&text, char_budgets[idx], byte_budgets[idx])
+                } else {
+                    text
+                }
+            })
+            .collect();
 
-    let body = fit_sections_to_byte_budget(
-        &sections,
-        body_max_chars,
-        body_max_bytes,
-        separator,
-        TruncateMode::Head,
-    );
-    with_tip(body)
+        let body = fit_sections_to_byte_budget(
+            &sections,
+            body_max_chars,
+            body_max_bytes,
+            separator,
+            TruncateMode::Head,
+        );
+        (body, omitted_files)
+    };
+    let (body, omitted_files) = pack(max_chars, max_bytes);
+    if omitted_files == 0 {
+        return body;
+    }
+    let tip = format_outline_batch_tip(omitted_files);
+    if body.chars().count() + tip.len() <= max_chars && body.len() + tip.len() <= max_bytes {
+        return tip + &body;
+    }
+    // Reserve the longest possible count before recomputing actual omissions.
+    let reserve = format_outline_batch_tip(section_entries.len()).len();
+    if max_chars <= reserve + 200 || max_bytes <= reserve + 200 {
+        return body;
+    }
+    let (body, omitted_files) = pack(max_chars - reserve, max_bytes - reserve);
+    if omitted_files == 0 {
+        return body;
+    }
+    format_outline_batch_tip(omitted_files) + &body
 }

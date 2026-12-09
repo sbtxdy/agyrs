@@ -97,6 +97,7 @@ struct ChannelInner {
     total_bytes: u64,
     head_truncated: bool,
     finished: bool,
+    reached_eof: bool,
     last_output_at: Option<Instant>,
     last_sequence: u64,
     first_ansi_offset: Option<u64>,
@@ -166,6 +167,7 @@ impl OutputChannel {
             total_bytes: 0,
             head_truncated: false,
             finished: false,
+            reached_eof: false,
             last_output_at: None,
             last_sequence: 0,
             first_ansi_offset: None,
@@ -347,9 +349,29 @@ impl OutputChannel {
 
     /// Mark the stream as finished (EOF), flush and close the spill writer, and wake all waiters.
     pub fn finish(&self) {
+        self.seal(true);
+    }
+
+    /// Seal an interrupted stream without marking it complete. Later cleanup
+    /// must preserve the first terminal reason for this channel.
+    pub(crate) fn finish_interrupted(&self) {
+        self.seal(false);
+    }
+
+    pub(crate) fn reached_eof(&self) -> bool {
+        self.lock().reached_eof
+    }
+
+    fn seal(&self, eof: bool) {
         {
             let mut spill = self.lock_spill();
-            self.lock().finished = true;
+            {
+                let mut inner = self.lock();
+                if !inner.finished {
+                    inner.finished = true;
+                    inner.reached_eof = eof;
+                }
+            }
             if let Some(sink) = spill.as_mut() {
                 sink.finish();
                 let meta = SpillMeta::from_sink(sink);

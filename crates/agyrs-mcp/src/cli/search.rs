@@ -8,9 +8,9 @@ use super::options::{
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
 use agyrs_search::{
-    EnclosingRole, GlobKind, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS,
-    MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode, SearchQueryType, SortBy,
-    run_batch_search,
+    EnclosingRole, FuzzyFileSearch, GlobKind, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS,
+    MAX_MAX_RESULTS, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode,
+    SearchQueryType, SortBy, run_batch_search,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -47,6 +47,7 @@ struct ParsedSearchCli {
     query: QueryFlags,
     common: CommonCliFlags,
     positionals: Vec<String>,
+    fuzzy: bool,
 }
 
 enum SearchCliParseOutcome {
@@ -109,6 +110,10 @@ fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOu
                 return Ok(SearchCliParseOutcome::Immediate(CliOutcome::ok(
                     subcommand_help_text("search").unwrap_or(""),
                 )));
+            }
+            "--fuzzy" => {
+                reject_inline_flag_value(flag, inline_val)?;
+                parsed.fuzzy = true;
             }
             "-t" | "--type" => {
                 parsed.query.query_type = Some(take_value(args, &mut i, inline_val, flag)?);
@@ -340,6 +345,62 @@ impl QueryFlags {
     }
 }
 
+fn run_fuzzy_cli(
+    mut query: QueryFlags,
+    common: CommonCliFlags,
+    positionals: &[String],
+) -> Result<CliOutcome, CliOutcome> {
+    if common.json_file.is_some() || common.json_stdin {
+        return Err(CliOutcome::usage_err(
+            "Error: --fuzzy requires positional search terms.",
+        ));
+    }
+    let pattern = positionals.join(" ");
+    if pattern.trim().is_empty() {
+        return Err(CliOutcome::usage_err(
+            "Error: missing fuzzy file name or path fragment.",
+        ));
+    }
+    let path = query.path_filter.take();
+    let search = FuzzyFileSearch {
+        pattern: &pattern,
+        path: path.as_deref(),
+        max_results: query.max_results.take().unwrap_or(5),
+        max_depth: query.max_depth.take(),
+        include_ignored: query.include_ignored.take().unwrap_or(false),
+    };
+    if query != QueryFlags::default() {
+        return Err(CliOutcome::usage_err(
+            "Error: --fuzzy supports --path, --max-depth, --include-ignored, --max-results and global options.",
+        ));
+    }
+    let cwd = resolve_cli_cwd(common.cwd.as_deref(), None)?;
+    let config = common.runtime_config();
+    let paths = search
+        .run(&cwd, config.call_timeout_secs)
+        .map_err(CliOutcome::tool_err)?;
+    // A displayed candidate must still be a usable path, even under a small budget.
+    let mut chars_left = common.max_chars.unwrap_or(config.inline_max_bytes);
+    let mut end = 0;
+    for line in paths.lines() {
+        let separator = usize::from(end > 0);
+        let next_end = end + separator + line.len();
+        let chars = separator + line.chars().count();
+        if next_end > config.inline_max_bytes || chars > chars_left {
+            let hint = "Increase --max-chars or --max-bytes to see the remaining fuzzy results.";
+            if end == 0 {
+                return Err(CliOutcome::tool_err(hint));
+            }
+            let mut outcome = CliOutcome::ok(&paths[..end]);
+            outcome.stderr = hint.into();
+            return Ok(outcome);
+        }
+        end = next_end;
+        chars_left -= chars;
+    }
+    Ok(CliOutcome::ok(paths))
+}
+
 pub(crate) async fn run_search_cli(
     args: &[String],
     stdin_override: Option<&str>,
@@ -348,10 +409,15 @@ pub(crate) async fn run_search_cli(
         query,
         mut common,
         positionals,
+        fuzzy,
     } = match parse_search_cli_args(args)? {
         SearchCliParseOutcome::Immediate(out) => return Ok(out),
         SearchCliParseOutcome::Ready(parsed) => *parsed,
     };
+
+    if fuzzy {
+        return run_fuzzy_cli(query, common, &positionals);
+    }
 
     let (mut payload, json_cwd) = if common.wants_json(!positionals.is_empty(), stdin_override) {
         if !positionals.is_empty() {

@@ -1,5 +1,8 @@
 //! `quick_outline` domain request, parallel Rayon extraction, and budget packing.
 
+use agyrs_core::budget::{
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, json_string_encoded_len, slice_prefix_for_json_budget,
+};
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, normalize_crlf_cow,
     read_text_file_bounded_auto_gb_with_meta,
@@ -56,6 +59,7 @@ struct OutlineExecutionOpts {
     kind_filter: Option<KindFilter>,
     max_chars: usize,
     max_bytes: usize,
+    mcp_response: bool,
     workspace_engine: Option<&'static WorkspaceEngine>,
     dir_file_cap_override: Option<usize>,
 }
@@ -128,6 +132,7 @@ pub(crate) fn load_file_for_toctou_test(
         kind_filter: None,
         max_chars: 16 * 1024,
         max_bytes: 64 * 1024,
+        mcp_response: false,
         workspace_engine: Some(engine),
         dir_file_cap_override: None,
     };
@@ -418,10 +423,15 @@ fn push_prefix_line(
     prefix: &mut String,
     rem_chars: &mut usize,
     rem_bytes: &mut usize,
+    mcp_response: bool,
     line: &str,
 ) -> bool {
     let lc = line.chars().count();
-    let lb = line.len();
+    let lb = if mcp_response {
+        json_string_encoded_len(line) - 2
+    } else {
+        line.len()
+    };
     if *rem_chars > lc + 64 && *rem_bytes > lb + 64 {
         prefix.push_str(line);
         *rem_chars -= lc;
@@ -462,7 +472,6 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         None => (false, false),
     };
 
-    let target_count = expanded.targets.len();
     let loaded: Vec<LoadedTarget> = expanded
         .targets
         .into_par_iter()
@@ -522,23 +531,41 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
 
     let mut prefix = String::new();
     let mut rem_chars = opts.max_chars;
-    let mut rem_bytes = opts.max_bytes;
+    let mut rem_bytes = if opts.mcp_response {
+        opts.max_bytes
+            .saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 2)
+    } else {
+        opts.max_bytes
+    };
 
     if !all_failed && let Some(note) = opts.precedence_note {
-        push_prefix_line(&mut prefix, &mut rem_chars, &mut rem_bytes, note);
+        push_prefix_line(
+            &mut prefix,
+            &mut rem_chars,
+            &mut rem_bytes,
+            opts.mcp_response,
+            note,
+        );
     }
     if !expanded.incomplete_reasons.is_empty() {
         let banner = format!(
             "[incomplete dir scan: {}; narrow 'paths' to inspect the rest]\n",
             expanded.incomplete_reasons.join("; ")
         );
-        push_prefix_line(&mut prefix, &mut rem_chars, &mut rem_bytes, &banner);
+        push_prefix_line(
+            &mut prefix,
+            &mut rem_chars,
+            &mut rem_bytes,
+            opts.mcp_response,
+            &banner,
+        );
     }
     if used_auto_fallback {
         push_prefix_line(
             &mut prefix,
             &mut rem_chars,
             &mut rem_bytes,
+            opts.mcp_response,
             "[note: no exported symbols matched in directory; showing all symbols]\n",
         );
     }
@@ -554,7 +581,13 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
     let short_display: Option<Vec<Option<String>>> = if parsed_rels.len() >= 2 {
         extract_common_base_dir(&parsed_rels).and_then(|(base_prefix, stripped)| {
             let base_line = format!("[Base: \"{base_prefix}\"]\n");
-            if !push_prefix_line(&mut prefix, &mut rem_chars, &mut rem_bytes, &base_line) {
+            if !push_prefix_line(
+                &mut prefix,
+                &mut rem_chars,
+                &mut rem_bytes,
+                opts.mcp_response,
+                &base_line,
+            ) {
                 return None;
             }
             let mut mapped: Vec<Option<String>> = vec![None; loaded.len()];
@@ -655,7 +688,9 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             omitted_dir_kinds: &omitted_dir_kinds,
         });
 
-        assemble_names_sections(&sections, trailing_note.as_deref(), rem_chars, rem_bytes)
+        render_body(rem_bytes, opts.mcp_response, |budget| {
+            assemble_names_sections(&sections, trailing_note.as_deref(), rem_chars, budget)
+        })
     } else {
         let is_filtered =
             opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
@@ -735,8 +770,9 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             sections.push(RenderedSection::Static { full_text: note });
         }
 
-        let batch_tip_count = if expanded.has_dir { 0 } else { target_count };
-        assemble_budgeted_sections(&sections, batch_tip_count, rem_chars, rem_bytes)
+        render_body(rem_bytes, opts.mcp_response, |budget| {
+            assemble_budgeted_sections(&sections, rem_chars, budget)
+        })
     };
 
     ToolOutput {
@@ -744,6 +780,22 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         is_error: all_failed,
         structured_content: None,
     }
+}
+
+/// Repack the original sections if JSON escaping would cause the transport to clip
+/// the rendered result. Every attempt derives its own omission counts. The final
+/// conservative cap also bounds work on adversarial, escape-heavy source text.
+fn render_body(max_bytes: usize, mcp_response: bool, render: impl Fn(usize) -> String) -> String {
+    let mut raw_budget = max_bytes;
+    for _ in 0..3 {
+        let body = render(raw_budget);
+        if !mcp_response || json_string_encoded_len(&body) - 2 <= max_bytes {
+            return body;
+        }
+        raw_budget = slice_prefix_for_json_budget(&body, max_bytes + 2).len();
+    }
+    // A single raw control byte can occupy six bytes as a JSON escape.
+    render(max_bytes / 6)
 }
 
 fn resolve_short_display<'a>(
@@ -762,6 +814,7 @@ async fn run_quick_outline_request_inner(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     dir_file_cap_override: Option<usize>,
+    mcp_response: bool,
 ) -> ToolOutput {
     if request.paths.is_empty() {
         return missing_paths_error();
@@ -817,6 +870,7 @@ async fn run_quick_outline_request_inner(
         kind_filter,
         max_chars,
         max_bytes,
+        mcp_response,
         workspace_engine: config.workspace_engine,
         dir_file_cap_override,
     };
@@ -831,7 +885,7 @@ pub async fn run_quick_outline_request(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
 ) -> ToolOutput {
-    run_quick_outline_request_inner(request, base_cwd, config, None).await
+    run_quick_outline_request_inner(request, base_cwd, config, None, false).await
 }
 
 #[cfg(test)]
@@ -841,7 +895,7 @@ pub(crate) async fn run_quick_outline_with_dir_cap(
     config: ToolRuntimeConfig,
     dir_file_cap: usize,
 ) -> ToolOutput {
-    run_quick_outline_request_inner(request, base_cwd, config, Some(dir_file_cap)).await
+    run_quick_outline_request_inner(request, base_cwd, config, Some(dir_file_cap), false).await
 }
 
 pub async fn run_quick_outline(
@@ -849,9 +903,18 @@ pub async fn run_quick_outline(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
 ) -> ToolOutput {
+    run_quick_outline_with_budget(args, base_cwd, config, false).await
+}
+
+pub async fn run_quick_outline_with_budget(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    mcp_response: bool,
+) -> ToolOutput {
     let request = match parse_quick_outline_from_json(&args) {
         Ok(req) => req,
         Err(err) => return err,
     };
-    run_quick_outline_request_inner(request, base_cwd, config, None).await
+    run_quick_outline_request_inner(request, base_cwd, config, None, mcp_response).await
 }

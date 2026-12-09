@@ -147,6 +147,7 @@ fn make_file_result(
     let out = scan.finish();
     (!out.windows.is_empty()).then_some(FileResult {
         display,
+        encoded_source: None,
         rev: out.rev,
         lines: out.lines,
         windows: out.windows,

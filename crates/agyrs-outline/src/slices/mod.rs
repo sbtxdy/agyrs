@@ -87,7 +87,12 @@ fn push_window_errors(
     }
 }
 
-fn read_group(group: &Group, encoding: RequestedEncoding, cfg: ToolRuntimeConfig) -> GroupOutcome {
+fn read_group(
+    group: &Group,
+    requested: Option<&(RequestedEncoding, String)>,
+    cfg: ToolRuntimeConfig,
+) -> GroupOutcome {
+    let encoding = requested.map_or(RequestedEncoding::Auto, |(encoding, _)| *encoding);
     let path = &group.path;
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
@@ -295,6 +300,8 @@ fn read_group(group: &Group, encoding: RequestedEncoding, cfg: ToolRuntimeConfig
     }
     let file = (!finished.windows.is_empty()).then_some(FileResult {
         display: group.display.clone(),
+        encoded_source: requested
+            .map(|(_, label)| (to_posix_path(&path.to_string_lossy()), label.clone())),
         rev: finished.rev,
         lines: finished.lines,
         windows: finished.windows,
@@ -341,12 +348,12 @@ fn execute(
     let outcomes: Vec<GroupOutcome> = if group_list.len() > 1 {
         group_list
             .par_iter()
-            .map(|group| read_group(group, request.encoding, cfg))
+            .map(|group| read_group(group, request.encoding.as_ref(), cfg))
             .collect()
     } else {
         group_list
             .iter()
-            .map(|group| read_group(group, request.encoding, cfg))
+            .map(|group| read_group(group, request.encoding.as_ref(), cfg))
             .collect()
     };
     let mut files = Vec::with_capacity(outcomes.len());

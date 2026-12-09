@@ -17,13 +17,18 @@ struct ChannelSinkShared {
     handle: Weak<ProcessHandle>,
     push_in_flight: AtomicBool,
     eof_pending: AtomicBool,
+    interrupted: AtomicBool,
     eof_finalized: AtomicBool,
 }
 
 impl ChannelSinkShared {
     fn finalize_eof_once(&self) {
         if !self.eof_finalized.swap(true, Ordering::AcqRel) {
-            self.channel.finish();
+            if self.interrupted.load(Ordering::Acquire) {
+                self.channel.finish_interrupted();
+            } else {
+                self.channel.finish();
+            }
             if let Some(h) = self.handle.upgrade() {
                 h.note_stream_eof();
             }
@@ -77,6 +82,7 @@ impl ChannelPipeSink {
                 handle,
                 push_in_flight: AtomicBool::new(false),
                 eof_pending: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
                 eof_finalized: AtomicBool::new(false),
             }),
             rt,
@@ -117,6 +123,11 @@ impl PipeEventSink for ChannelPipeSink {
                 .spawn(run_push);
         }
         false
+    }
+
+    fn on_interrupted(&self) {
+        self.shared.interrupted.store(true, Ordering::Release);
+        self.on_eof();
     }
 
     fn on_eof(&self) {

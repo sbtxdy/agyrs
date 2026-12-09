@@ -4,6 +4,7 @@ pub(crate) mod accumulator;
 pub mod discover;
 pub mod engine;
 pub mod fused;
+pub(crate) mod fuzzy;
 pub mod git;
 pub mod glob;
 pub mod glob_filter;

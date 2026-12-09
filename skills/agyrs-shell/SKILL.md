@@ -37,7 +37,7 @@ Check the current session's `tools/list` before using any MCP route in this guid
 
 ## Batches & Background Jobs
 
-Each `commands[]` item can override individual `options` fields. Unspecified fields inherit the batch defaults. Use `verify_compact: "on_fail"` for ordinary previews on success and compact diagnostics on failure. Use `id`, `after`, and `after_any` for DAG dependencies and pass outputs via `$OUT_<id>` or `$FILE_<id>`; `fail_fast: true` actively aborts in-flight items and skips remaining ones.
+Each `commands[]` item can override individual `options` fields. Unspecified fields inherit the batch defaults. Use `verify_compact: "on_fail"` for ordinary previews on success and compact diagnostics on failure. Use `id`, `after`, and `after_any` for DAG dependencies and pass outputs via `$OUT_<id>` (short text) or `$FILE_<id>` (complete decoded UTF-8 above 4096 bytes or when inline limits apply). Set `raw_file: true` on the producer for a byte-exact file of any size. A dependency whose full stdout exceeds retention causes a downstream error. `fail_fast: true` actively aborts in-flight items and skips remaining ones.
 
 | Need | Tool & key parameters |
 | :--- | :--- |

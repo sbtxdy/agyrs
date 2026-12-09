@@ -2385,6 +2385,156 @@ async fn real_git_bash_and_pwsh_exec_batch_dag_diamond_file_spill_and_failure_ga
 }
 
 #[tokio::test]
+async fn dag_rejects_truncated_stdout_and_accepts_complete_stdout_with_open_stderr() {
+    if crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ =
+            crate::shared::require_env_test("DAG descendant pipe regression: Python unavailable");
+        return;
+    }
+    let svc = test_service(std::env::temp_dir());
+    let producer = |id: &str, stream: &str| BatchCommandItem {
+        id: Some(id.into()),
+        command: format!(
+            r#"import os, subprocess, sys
+os.write(1, b'prefix')
+subprocess.Popen([sys.executable, '-c', "import os, time; time.sleep(5); os.write({}, b'late')"], stdin=subprocess.DEVNULL, stdout={}, stderr={})"#,
+            if stream == "stdout" { 1 } else { 2 },
+            if stream == "stdout" {
+                "sys.stdout"
+            } else {
+                "subprocess.DEVNULL"
+            },
+            if stream == "stderr" {
+                "sys.stderr"
+            } else {
+                "subprocess.DEVNULL"
+            },
+        ),
+        ..Default::default()
+    };
+    let reader = |id: &str| BatchCommandItem {
+        command: format!(
+            "import os
+print(os.environ['OUT_{id}'])"
+        ),
+        after: Some(vec![id.into()]),
+        ..Default::default()
+    };
+    let batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    producer("a", "stdout"),
+                    producer("b", "stderr"),
+                    reader("a"),
+                    reader("b"),
+                ],
+                shell: Some(crate::exec::Runtime::Python),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["results"][0]["exit_code"], 0, "{batch}");
+    assert_eq!(batch["results"][1]["exit_code"], 0, "{batch}");
+    assert_eq!(batch["results"][2]["error_code"], "EXEC_FAILED", "{batch}");
+    assert!(
+        batch["results"][2]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("before stdout reached EOF")
+    );
+    assert_eq!(
+        batch["results"][3]["stdout"].as_str().unwrap().trim(),
+        "prefix",
+        "{batch}"
+    );
+    svc.close().await;
+}
+
+#[tokio::test]
+async fn real_git_bash_dag_files_preserve_full_json_and_opt_in_raw_bytes() {
+    use crate::output::StreamEncoding;
+    use sha2::{Digest, Sha256};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("agyrs-dag-data-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let svc = test_service(dir.clone());
+    let payload = "j".repeat(9 * 1024 * 1024);
+    std::fs::write(
+        dir.join("large.json"),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .unwrap();
+    let text = "测试".repeat(1150);
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(dir.join("utf16.bin"), &utf16).unwrap();
+    let bytes = [0xff, 0xfe, 0x1b, b'[', b'0', b'm', 0, 0x80, 0x0a];
+    std::fs::write(dir.join("bytes.bin"), bytes).unwrap();
+    let batch = svc
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("json".into()),
+                        command: "cat large.json".into(),
+                        ..Default::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("text".into()),
+                        command: "cat utf16.bin".into(),
+                        options: Some(ExecOptions {
+                            encoding: Some(StreamEncoding::Utf16Le),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("bin".into()),
+                        command: "cat bytes.bin".into(),
+                        raw_file: Some(true),
+                        ..Default::default()
+                    },
+                    BatchCommandItem {
+                        after: Some(vec!["json".into(), "text".into(), "bin".into()]),
+                        command: r#"cp "$FILE_json" copy.json && cp "$FILE_text" copy.txt && sha256sum < "$FILE_bin" | cut -d' ' -f1"#.into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["succeeded"], 4, "{batch}");
+    let copy = std::fs::read(dir.join("copy.json")).unwrap();
+    let parsed: String = serde_json::from_slice(&copy).unwrap();
+    assert!(parsed == payload, "downstream JSON payload differs");
+    assert_eq!(std::fs::read_to_string(dir.join("copy.txt")).unwrap(), text);
+    assert_eq!(
+        batch["results"][3]["stdout"].as_str().unwrap().trim(),
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    svc.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn real_git_bash_exec_batch_fail_fast_aborts_in_flight_and_keeps_outer_cancel_handoff() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;

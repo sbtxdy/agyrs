@@ -4,8 +4,9 @@ Check the current `tools/list` on `mcpServers.agyrs` (prefix `agyrs_agyrs`). Use
 
 | Task | Preferred Tool | Routing Rule |
 | :--- | :--- | :--- |
-| File known to be `<=800` lines, or exact range known | Built-in `read_file` | Read the small file or requested range directly; parallelize independent reads |
-| Exploring directories or files of unknown size or `>800` lines | `quick_outline` / `batch_search` → `read_slices` | Locate relevant ranges first; use slice revs as `expected_rev` |
+| Need the entire file and know it is `<=800` lines | Built-in `read_file` | Read in parallel in full |
+| Know the target line range | `read_slices` / ranged `read_file` | Read the requested lines directly |
+| Explore unfamiliar directories, large files, or files of unknown length | `batch_search` / `quick_outline` → `read_slices` | Locate the symbol first; use slice revs as `expected_rev` |
 | Run `>=2` text/regex/glob/read-only `git` queries | `batch_search` | Pack into 1 call; start wide scans with `summary`/`count` |
 | Edit/create 1 file (no rename/CAS/syntax gate) | Built-in `edit_file` / `write_file` | Fast path (supports `Edits[]`) |
 | Edit `>=2` files, rename/delete, or CAS/syntax gate | `apply_edits` | Atomic CAS + rollback (`best_effort: false`); prefer `syntax_check: "strict"`; omit `verify`/`verify_cwd` |

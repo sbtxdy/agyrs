@@ -342,6 +342,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 "description": "Node ID ($OUT_<id>/$FILE_<id>).",
             }),
         )
+        .bool("raw_file", "Raw stdout in FILE_<id>.")
         .str_len("name", 1, 64, "Label.")
         .nonempty("command", "Source.")
         .p(

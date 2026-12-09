@@ -870,6 +870,10 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
         h_cancel.blocking_pushes_in_flight.load(Ordering::Acquire),
         0
     );
+    assert!(
+        !h_cancel.stdout().reached_eof(),
+        "cancelled push cannot certify EOF"
+    );
     assert_eq!(tapped.lock().as_slice(), b"CANCEL_RACE_CHUNK\r\n");
     assert_eq!(
         h_cancel.stdout().memory_head().as_slice(),

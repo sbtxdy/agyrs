@@ -22,6 +22,7 @@ pub use tracker::DiagnosticsTracker;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -32,13 +33,52 @@ pub struct ServerIdentity {
     pub pid: u32,
     pub started_at: String,
     pub entry: String,
+    /// Version compiled into the running executable.
     pub package_version: String,
+    /// Version declared by the package containing this executable, if installed as a plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_dirty: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_profile: Option<String>,
+}
+
+fn installed_plugin_version(executable: &Path) -> Option<String> {
+    let bin = executable.parent()?;
+    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let root = bin.parent()?;
+    for relative in [".codex-plugin/plugin.json", "plugin.json"] {
+        let path = root.join(relative);
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        // Read only the small package manifest alongside the actual binary.
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct Manifest {
+            name: String,
+            version: String,
+        }
+        let manifest: Manifest = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+        if manifest.name == "agyrs"
+            && !manifest.version.is_empty()
+            && manifest
+                .version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+        {
+            return Some(manifest.version);
+        }
+    }
+    None
 }
 
 static SERVER_IDENTITY: LazyLock<ServerIdentity> = LazyLock::new(|| {
@@ -58,6 +98,7 @@ static SERVER_IDENTITY: LazyLock<ServerIdentity> = LazyLock::new(|| {
     ServerIdentity {
         pid,
         started_at,
+        plugin_version: installed_plugin_version(Path::new(&entry)),
         entry,
         package_version: crate::shared::PACKAGE_VERSION.to_string(),
         git_sha,
@@ -122,6 +163,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_installed_package_independently_of_binary_version() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let codex = root.join(".codex-plugin");
+        std::fs::create_dir_all(&codex).unwrap();
+        let exe = root.join("bin/agyrs.exe");
+        assert_eq!(installed_plugin_version(&exe), None);
+        std::fs::write(
+            root.join("plugin.json"),
+            r#"{"name":"agyrs","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        assert_eq!(installed_plugin_version(&exe).as_deref(), Some("1.2.3"));
+        std::fs::write(
+            codex.join("plugin.json"),
+            r#"{"name":"agyrs","version":"4.0.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(installed_plugin_version(&exe).as_deref(), Some("4.0.4"));
+        assert_eq!(
+            installed_plugin_version(&root.join("debug/agyrs.exe")),
+            None
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn server_identity_is_stable_and_populated() {
