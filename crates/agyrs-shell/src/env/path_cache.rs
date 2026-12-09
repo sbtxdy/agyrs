@@ -135,11 +135,6 @@ impl DirectPathCache {
                 .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase() == target_lower)
         });
     }
-
-    fn clear(&mut self) {
-        self.envs.clear();
-        self.entries.clear();
-    }
 }
 
 static DIRECT_PATH_CACHE: LazyLock<Mutex<DirectPathCache>> =
@@ -361,11 +356,6 @@ pub fn resolve_direct_executable(
 /// Remove any cached direct-spawn entry resolving to `path` (case-insensitively on Windows).
 pub fn invalidate_direct_exec_path(path: &Path) {
     invalidate_direct_exec_path_in(&DIRECT_PATH_CACHE, path);
-}
-
-/// Clear all cached direct-spawn `PATH` entries.
-pub fn clear_direct_exec_cache() {
-    DIRECT_PATH_CACHE.lock().clear();
 }
 
 #[cfg(test)]

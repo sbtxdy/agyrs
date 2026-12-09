@@ -159,7 +159,7 @@ async fn real_bash_exec_all_three_input_modes_pretty_and_options_match() {
     if !require_git_bash("real_bash_exec_all_three_input_modes_pretty_and_options_match").await {
         return;
     }
-    let work = std::env::temp_dir().join(format!("gitbash-cli-modes-{}", Uuid::new_v4()));
+    let work = std::env::temp_dir().join(format!("agyrs-cli-modes-{}", Uuid::new_v4()));
     fs::create_dir_all(&work).unwrap();
 
     // 1. Equivalent execution across --stdin-json, positional '-', positional JSON (with BOM), and --command.
@@ -288,7 +288,7 @@ async fn real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir() {
     if !require_git_bash("real_bash_exec_bom_exit_code_timeout_cancel_and_raw_log_dir").await {
         return;
     }
-    let work = std::env::temp_dir().join(format!("gitbash-cli-exec-{}", Uuid::new_v4()));
+    let work = std::env::temp_dir().join(format!("agyrs-cli-exec-{}", Uuid::new_v4()));
     fs::create_dir_all(&work).unwrap();
 
     // 1. UTF-8 BOM input + ordered JSON output + exit code 0.

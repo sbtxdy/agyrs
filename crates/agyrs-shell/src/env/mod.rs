@@ -15,13 +15,9 @@ pub use detect::{
     BashCandidate, BashDetection, DetectError, GIT_FOR_WINDOWS_URL, MSYS_SUBDIRS,
     PythonAliasStatus, RuntimeKind, detect_bash, detect_pwsh, detect_python, direct_git_bash,
     find_in_path, has_windowsapps_on_path, inspect_windowsapps_python_alias,
-    invalidate_runtime_by_path, invalidate_runtime_path, is_git_bin_bash_wrapper,
-    is_windowsapps_dir, is_wsl_bash_path,
+    invalidate_runtime_by_path, is_git_bin_bash_wrapper, is_windowsapps_dir, is_wsl_bash_path,
 };
-pub use path_cache::{
-    DirectResolveMode, clear_direct_exec_cache, invalidate_direct_exec_path,
-    resolve_direct_executable,
-};
+pub use path_cache::{DirectResolveMode, invalidate_direct_exec_path, resolve_direct_executable};
 pub use path_stat::{PathKindInfo, StatError, filesystem_root, is_network_path, shared_stat_info};
 pub use registry_path::{
     append_path_entries, cached_registry_paths, collect_process_path_entries,

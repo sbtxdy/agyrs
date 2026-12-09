@@ -19,8 +19,8 @@ pub use failure_hint::{
     diagnose_handle_failure_hint, is_long_standalone_sleep,
 };
 pub use inputs::{
-    ExecOptions, MAX_CONTEXT_LINES, MAX_TAIL_LINES, VerifyCompact, compile_exec_filter,
-    validate_command_and_stdin, validate_common_option_bounds,
+    ExecOptions, MAX_CONTEXT_LINES, MAX_TAIL_LINES, VerifyCompact, validate_command_and_stdin,
+    validate_common_option_bounds,
 };
 pub use native_process::{
     PWSH_INLINE_LIMIT, PYTHON_DIRECT_LIMIT, build_pwsh_source, encode_pwsh_utf16le_base64,

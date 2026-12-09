@@ -109,6 +109,7 @@ pub struct CompactChannelsArgs<'a> {
 }
 
 /// Capture bounded head+tail UTF-8 output from an [`OutputChannel`] for [`BuildOutputCompactor`].
+#[cfg(test)]
 pub fn capture_channel_for_compact(ch: &OutputChannel) -> String {
     capture_channel_for_compact_with_encoding(ch, None)
 }

@@ -678,7 +678,6 @@ mod tests {
             cwd_display: cwd.to_string_lossy().into_owned(),
             cwd_verified: false,
             env: Vec::new(),
-            path_conversion: false,
             known_python_dir: None,
             warnings: Vec::new(),
             audit_id: "aud-test".to_string(),

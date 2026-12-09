@@ -439,7 +439,7 @@ pub fn check_audit_directory_writable(dir: &Path) -> AuditDirCheck {
         }
     }
 
-    let probe = existing.join(format!(".gitbash-audit-probe-{}.tmp", uuid::Uuid::new_v4()));
+    let probe = existing.join(format!(".agyrs-audit-probe-{}.tmp", uuid::Uuid::new_v4()));
     let probe_res = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -166,6 +166,7 @@ fn channel_expansion_ratio(
 /// Estimate a practical per-stream page size for a compact screen of `screen_budget` bytes
 /// using at most a 4 KiB sample from each channel (measured JSON escape expansion + safety
 /// margin for settled valid UTF-8 streams, conservative 2x for unsettled or non-UTF-8 streams).
+#[cfg(test)]
 pub fn screen_page_bytes_for_budget(
     channels: &[&OutputChannel],
     settled: bool,
@@ -181,7 +182,7 @@ pub fn screen_page_bytes_for_budget(
     )
 }
 
-/// Same as [`screen_page_bytes_for_budget`], honoring an explicit `encoding` override
+/// Same as `screen_page_bytes_for_budget`, honoring an explicit `encoding` override
 /// when estimating JSON escape expansion (e.g. BOM-less UTF-16LE read via `encoding: "utf-16le"`).
 pub fn screen_page_bytes_for_budget_with_encoding(
     channels: &[&OutputChannel],

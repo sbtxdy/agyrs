@@ -3,7 +3,7 @@
 
 pub(crate) use crate::session::validate::validate_execute_request_with_cache;
 pub use crate::session::validate::{
-    ExecuteRequest, JobStartReady, OneShotExecInput, ValidatedExec, validate_execute_request,
+    ExecuteRequest, JobStartReady, OneShotExecInput, validate_execute_request,
 };
 
 use crate::audit::AuditRecord;
@@ -493,7 +493,6 @@ impl ExecutionService {
             cwd: req.cwd.clone(),
             timeout_ms: req.timeout_ms,
             run_in_background,
-            reachable_exits: fg_opts.reachable_exits,
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
             no_roots: !call.allow_roots,

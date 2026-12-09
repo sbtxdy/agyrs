@@ -9,6 +9,7 @@ pub mod tools;
 pub mod win_path;
 
 pub const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
+pub(crate) const DOCTOR_COMMAND: &str = "agyrs doctor --json";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_GIT_SHA: &str = env!("AGYRS_BUILD_GIT_SHA");
 pub const BUILD_GIT_DIRTY: &str = env!("AGYRS_BUILD_GIT_DIRTY");

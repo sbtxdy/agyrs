@@ -20,7 +20,7 @@ impl Heartbeat for CountingHeartbeat {
 #[tokio::test]
 async fn launch_reports_enoent_and_invalidates_missing_executable() {
     let missing_exe =
-        std::env::temp_dir().join(format!("gitbash-no-such-exe-{}.exe", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("agyrs-no-such-exe-{}.exe", uuid::Uuid::new_v4()));
     let req = LaunchRequest {
         runtime: Runtime::Bash,
         executable: missing_exe,

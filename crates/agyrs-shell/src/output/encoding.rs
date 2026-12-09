@@ -377,25 +377,6 @@ fn fallback_byte_count(
     Some(bytes.len())
 }
 
-/// Convert a UTF-8 byte position `text_end` inside an already decoded string `text`
-/// back to the corresponding raw source byte count in `raw`.
-pub fn bytes_through_text(
-    raw: &[u8],
-    text: &str,
-    text_end: usize,
-    is_stream_start: bool,
-    encoding: StreamEncoding,
-) -> usize {
-    bytes_through_text_with_fallback(
-        raw,
-        text,
-        text_end,
-        is_stream_start,
-        encoding,
-        legacy_fallback_encoding(),
-    )
-}
-
 pub fn bytes_through_text_with_fallback(
     raw: &[u8],
     text: &str,

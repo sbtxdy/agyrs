@@ -78,7 +78,6 @@ pub struct BatchRequest {
 /// Pre-validated, field-merged batch command ready for parallel or DAG dispatch.
 #[derive(Debug, Clone)]
 pub struct PreparedBatchItem {
-    pub index: usize,
     pub id: Option<String>,
     pub name: Option<String>,
     pub request: ExecuteRequest,
@@ -157,7 +156,6 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
         let validated = validate_execute_request_with_cache(&effective, &mut filter_cache)
             .map_err(|msg| format!("commands[{index}]: {msg}"))?;
         prepared.push(PreparedBatchItem {
-            index,
             id: item.id.clone(),
             name: item.name.clone(),
             request: effective,
@@ -520,29 +518,6 @@ pub(crate) struct BatchRunCtx<'a> {
     pub(crate) heartbeat: Option<&'a dyn Heartbeat>,
     pub(crate) compact_screen_budget: Option<usize>,
     pub(crate) allow_roots: bool,
-}
-
-/// Dispatch pre-validated batch items in parallel within a single shared foreground budget.
-pub async fn run_batch(
-    service: &Arc<ExecutionService>,
-    req: &BatchRequest,
-    items: &[PreparedBatchItem],
-    cancel: CancellationToken,
-    heartbeat: Option<&dyn Heartbeat>,
-    compact_screen_budget: Option<usize>,
-) -> Value {
-    run_batch_with_ctx(
-        service,
-        req,
-        items,
-        BatchRunCtx {
-            cancel,
-            heartbeat,
-            compact_screen_budget,
-            allow_roots: true,
-        },
-    )
-    .await
 }
 
 pub(crate) async fn run_batch_with_ctx(

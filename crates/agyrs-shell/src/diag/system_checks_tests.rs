@@ -195,7 +195,7 @@ async fn diagnoses_real_file_locks_for_open_and_missing_files() {
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    let path = std::env::temp_dir().join(format!("gitbash-diag-lock-{}.tmp", uuid::Uuid::new_v4()));
+    let path = std::env::temp_dir().join(format!("agyrs-diag-lock-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -215,7 +215,7 @@ async fn diagnoses_real_file_locks_for_open_and_missing_files() {
     assert!(diag.owners.is_some());
 
     let missing =
-        std::env::temp_dir().join(format!("gitbash-diag-missing-{}.tmp", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("agyrs-diag-missing-{}.tmp", uuid::Uuid::new_v4()));
     let missing_diag = diagnose_file_locks(&missing, CancellationToken::new()).await;
     assert!(!missing_diag.ok);
     assert_eq!(
@@ -237,4 +237,27 @@ async fn honors_pre_cancelled_tokens_for_port_and_file_lock_checks() {
     let file_diag = diagnose_file_locks(Path::new(r"C:\Windows\win.ini"), cancel).await;
     assert!(!file_diag.ok);
     assert_eq!(file_diag.error_code, Some(ErrorCode::Cancelled));
+}
+
+#[test]
+fn host_error_hint_covers_pwsh_detection_timeout_and_host_codes() {
+    for code in [
+        ErrorCode::InvalidCwd,
+        ErrorCode::BashDetectionTimeout,
+        ErrorCode::BashNotFound,
+        ErrorCode::BashProbeFailed,
+        ErrorCode::PwshNotFound,
+        ErrorCode::PwshDetectionTimeout,
+        ErrorCode::PwshProbeFailed,
+        ErrorCode::ProgramNotFound,
+        ErrorCode::FileLockQueryFailed,
+    ] {
+        assert!(
+            host_error_hint(code).is_some_and(|h| !h.is_empty()),
+            "expected non-empty host_error_hint for {code:?}"
+        );
+    }
+    let pwsh_to = host_error_hint(ErrorCode::PwshDetectionTimeout).unwrap();
+    assert!(pwsh_to.contains("PowerShell 7") && pwsh_to.contains("timed out"));
+    assert_eq!(host_error_hint(ErrorCode::Cancelled), None);
 }

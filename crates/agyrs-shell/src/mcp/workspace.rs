@@ -10,7 +10,7 @@ use crate::shared::limits::{
 };
 use crate::shared::settings::{configured_default_cwd, is_cwd_required};
 use crate::shared::win_path::{has_drive_root_prefix, is_bare_drive, is_network_path};
-pub use agyrs_core::paths::file_uri_to_path;
+use agyrs_core::paths::file_uri_to_path;
 use parking_lot::Mutex;
 use std::future::Future;
 use std::path::{Path, PathBuf};

@@ -18,7 +18,6 @@ fn cmd_item(
 
 fn prep_item(id: Option<&str>, after: Vec<usize>, after_any: Vec<usize>) -> PreparedBatchItem {
     PreparedBatchItem {
-        index: 0,
         id: id.map(str::to_string),
         name: None,
         request: ExecuteRequest::default(),

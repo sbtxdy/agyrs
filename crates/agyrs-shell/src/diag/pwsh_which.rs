@@ -98,6 +98,37 @@ struct PwshWhichPayload {
     paths: Vec<String>,
 }
 
+fn pwsh_detect_error_report(
+    err: DetectError,
+    cwd_display: String,
+    warnings: Vec<String>,
+) -> DoctorReport {
+    match err {
+        DetectError::Cancelled => DoctorReport::cancelled(
+            cwd_display,
+            warnings,
+            "PowerShell runtime lookup cancelled.",
+        ),
+        DetectError::Timeout { .. } => DoctorReport {
+            error_code: Some(ErrorCode::PwshDetectionTimeout),
+            hint: host_error_hint(ErrorCode::PwshDetectionTimeout).map(str::to_string),
+            probe_timed_out: Some(true),
+            incomplete: Some(true),
+            cwd: cwd_display,
+            warnings,
+            report: "PowerShell runtime lookup timed out.".to_string(),
+            ..DoctorReport::default()
+        },
+        DetectError::NotFound { .. } => DoctorReport::minimal_error(
+            Some(ErrorCode::PwshNotFound),
+            host_error_hint(ErrorCode::PwshNotFound).map(str::to_string),
+            cwd_display,
+            warnings,
+            "PowerShell 7 was not found.".to_string(),
+        ),
+    }
+}
+
 pub(super) async fn diagnose_pwsh_command(
     which: &str,
     cwd_path: &Path,
@@ -114,36 +145,7 @@ pub(super) async fn diagnose_pwsh_command(
     .await
     {
         Ok(p) => p,
-        Err(DetectError::Cancelled) => {
-            return DoctorReport::cancelled(
-                cwd_display,
-                warnings,
-                "PowerShell runtime lookup cancelled.",
-            );
-        }
-        Err(DetectError::Timeout { .. }) => {
-            return DoctorReport {
-                error_code: Some(ErrorCode::PwshProbeFailed),
-                hint: Some(
-                    "PowerShell 7 runtime detection timed out. Check PATH directories and retry the command lookup."
-                        .to_string(),
-                ),
-                probe_timed_out: Some(true),
-                cwd: cwd_display,
-                warnings,
-                report: "PowerShell runtime lookup timed out.".to_string(),
-                ..DoctorReport::default()
-            };
-        }
-        Err(DetectError::NotFound { .. }) => {
-            return DoctorReport::minimal_error(
-                Some(ErrorCode::PwshNotFound),
-                host_error_hint(ErrorCode::PwshNotFound).map(str::to_string),
-                cwd_display,
-                warnings,
-                "PowerShell 7 was not found.".to_string(),
-            );
-        }
+        Err(err) => return pwsh_detect_error_report(err, cwd_display, warnings),
     };
 
     let source = [
@@ -265,6 +267,27 @@ pub(super) async fn diagnose_pwsh_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pwsh_detect_timeout_maps_to_pwsh_detection_timeout_and_incomplete() {
+        let report = pwsh_detect_error_report(
+            DetectError::Timeout {
+                kind: crate::env::RuntimeKind::Pwsh,
+                candidates: Vec::new(),
+            },
+            r"D:\repo".to_string(),
+            vec!["warn-1".to_string()],
+        );
+        assert!(!report.ok);
+        assert_eq!(report.error_code, Some(ErrorCode::PwshDetectionTimeout));
+        assert_eq!(report.incomplete, Some(true));
+        assert_eq!(report.probe_timed_out, Some(true));
+        assert_eq!(
+            report.hint,
+            host_error_hint(ErrorCode::PwshDetectionTimeout).map(str::to_string)
+        );
+        assert_eq!(report.warnings, vec!["warn-1"]);
+    }
 
     #[tokio::test]
     async fn pwsh_which_precancelled_token_returns_cancelled_immediately() {

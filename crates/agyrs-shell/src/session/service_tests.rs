@@ -55,7 +55,7 @@ async fn real_git_bash_foreground_completion_and_timeout_handoff() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-fg-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-fg-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -130,7 +130,7 @@ async fn real_git_bash_exec_batch_concurrency_fail_fast_and_omit_passing() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-batch-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-batch-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -240,7 +240,7 @@ async fn service_close_stops_in_flight_foreground_and_background_jobs() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-close-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-close-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -304,7 +304,7 @@ async fn real_git_bash_one_shot_kills_at_timeout_without_handoff() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-oneshot-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-oneshot-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -339,7 +339,7 @@ async fn real_git_bash_filter_truncation_log_id_and_keyed_ready_resume() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-filter-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-filter-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -421,7 +421,7 @@ async fn exec_batch_omit_passing_omits_redundant_read_hint_for_short_passes() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-omit-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-omit-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -569,7 +569,7 @@ async fn real_git_bash_compact_screen_fit_advances_read_hint_without_replaying_h
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-screenfit-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-screenfit-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -764,7 +764,7 @@ async fn real_git_bash_exec_batch_mixed_stream_overflow_preserves_precise_stdout
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-batch-mixed-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-batch-mixed-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -901,7 +901,7 @@ async fn real_git_bash_compact_screen_fit_multibyte_chinese_and_high_escape_reco
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-cjk-escape-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-cjk-escape-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -1009,7 +1009,7 @@ async fn real_git_bash_high_concurrency_cold_start_and_timeout_settlement() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-conc-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-conc-{}", Uuid::new_v4()));
     let spill_dir = dir.join("spill");
     std::fs::create_dir_all(&spill_dir).unwrap();
     let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
@@ -1122,7 +1122,7 @@ async fn real_git_bash_exec_batch_4kib_compacts_passing_and_trims_failing_within
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-batch-4k-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-batch-4k-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -1326,7 +1326,7 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-verify-compact-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-verify-compact-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // 1. Injected compactor produces `verify_summary`, clears redundant stdout/stderr, and keeps `log_id`.
@@ -1543,7 +1543,7 @@ async fn real_git_bash_16kib_compact_screen_fit_and_batch_stay_within_budget() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-16kib-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-16kib-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
     let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
@@ -1689,7 +1689,7 @@ async fn real_git_bash_progress_collapse_binary_guard_and_silent_handoff_process
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-hardening-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-hardening-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -1818,7 +1818,7 @@ async fn verify_compact_handoff_auto_compacts_on_job_wait_once_finished() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-handoff-verify-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-handoff-verify-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
@@ -1904,7 +1904,7 @@ async fn exec_non_head_tail_lines_and_filter_regex_fit_compact_screen_budget() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-nonhead-fit-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-nonhead-fit-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -1990,8 +1990,7 @@ async fn exec_filter_regex_keeps_earliest_matches_when_exceeding_preview_budget(
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir =
-        std::env::temp_dir().join(format!("gitbash-filter-preview-budget-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-filter-preview-budget-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -2120,7 +2119,7 @@ async fn real_git_bash_exec_digest_renders_csv_skeleton_and_retains_log_id() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-digest-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-digest-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -2167,7 +2166,7 @@ async fn real_git_bash_and_pwsh_exec_batch_dag_diamond_file_spill_and_failure_ga
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-session-dag-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-session-dag-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
@@ -2390,7 +2389,7 @@ async fn real_git_bash_exec_batch_fail_fast_aborts_in_flight_and_keeps_outer_can
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("gitbash-fail-fast-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-fail-fast-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 

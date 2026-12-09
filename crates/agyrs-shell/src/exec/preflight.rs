@@ -3,8 +3,8 @@
 use crate::env::{StatError, filesystem_root, shared_stat_info};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::win_path::{
-    collapse_windows_segments, has_drive_prefix, is_bare_drive, is_network_path, is_root_relative,
-    parse_msys_drive_path, split_windows_root,
+    collapse_windows_segments, has_drive_root_prefix, is_bare_drive, is_drive_relative,
+    is_network_path, is_root_relative, parse_msys_drive_path, split_windows_root,
 };
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -74,6 +74,26 @@ fn resolve_base_dir(base: Option<&Path>) -> PathBuf {
     }
 }
 
+fn reject_drive_relative_cwd(raw: &str, trimmed: &str, drive: char, tail: &str) -> PreflightError {
+    let example_tail = tail.replace('/', "\\");
+    let abs_example = if trimmed.starts_with(r"\\?\") {
+        format!(r"\\?\{drive}:\{example_tail}")
+    } else if trimmed.starts_with(r"\\.\") {
+        format!(r"\\.\{drive}:\{example_tail}")
+    } else {
+        format!(r"{drive}:\{example_tail}")
+    };
+    invalid_cwd(
+        raw,
+        format!(
+            "Windows drive-relative paths like '{trimmed}' are not supported; pass an absolute path like '{abs_example}'."
+        ),
+        format!(
+            "Drive-relative paths like '{trimmed}' depend on the per-drive working directory and are not supported. Pass an absolute path like '{abs_example}'. The command was not started."
+        ),
+    )
+}
+
 const WINDOWS_CWD_HINT: &str =
     "Set cwd to an existing, accessible directory. The command was not started.";
 
@@ -96,7 +116,7 @@ fn lexical_clean_windows(raw: &str) -> PathBuf {
         return out;
     }
     let (mut root, tail, mut rooted) = split_windows_root(&slashed);
-    if has_drive_prefix(&root) {
+    if has_drive_root_prefix(&root) {
         let drive = (root.as_bytes()[0] as char).to_ascii_uppercase();
         root = format!(r"{drive}:\");
         rooted = true;
@@ -213,10 +233,22 @@ pub fn normalize_windows_cwd(raw: &str, base: Option<&Path>) -> Result<PathBuf, 
         }
         return Ok(lexical_clean_windows(trimmed));
     }
+    let device_drive_rel = (trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\"))
+        && is_drive_relative(&trimmed[4..]);
+    if is_drive_relative(trimmed) || device_drive_rel {
+        let tail_start = if device_drive_rel { 6 } else { 2 };
+        let drive = trimmed.as_bytes()[tail_start - 2].to_ascii_uppercase() as char;
+        return Err(reject_drive_relative_cwd(
+            raw,
+            trimmed,
+            drive,
+            &trimmed[tail_start..],
+        ));
+    }
     if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
         return Ok(lexical_clean_windows(trimmed));
     }
-    if has_drive_prefix(trimmed) {
+    if has_drive_root_prefix(trimmed) {
         return Ok(lexical_clean_windows(trimmed));
     }
 
@@ -237,6 +269,19 @@ pub async fn check_windows_cwd(
     cancel: CancellationToken,
 ) -> Result<PathBuf, PreflightError> {
     let cwd_display = cwd.to_string_lossy().into_owned();
+    let trimmed = cwd_display.trim();
+    let device_drive_rel = (trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\"))
+        && is_drive_relative(&trimmed[4..]);
+    if is_drive_relative(trimmed) || device_drive_rel {
+        let tail_start = if device_drive_rel { 6 } else { 2 };
+        let drive = trimmed.as_bytes()[tail_start - 2].to_ascii_uppercase() as char;
+        return Err(reject_drive_relative_cwd(
+            &cwd_display,
+            trimmed,
+            drive,
+            &trimmed[tail_start..],
+        ));
+    }
     match shared_stat_info(cwd.to_path_buf(), timeout, cancel).await {
         Ok(Some(info)) if info.is_dir => Ok(cwd.to_path_buf()),
         Ok(Some(_)) => Err(invalid_cwd(

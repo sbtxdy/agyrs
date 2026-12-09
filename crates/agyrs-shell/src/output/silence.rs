@@ -108,22 +108,6 @@ fn prompt_rule(text: &str) -> Option<&'static PromptRule> {
     PROMPT_RULES.iter().find(|rule| rule.pattern.is_match(line))
 }
 
-/// Probe silence duration and interactive prompt state across live stdout/stderr channels.
-pub fn probe_silence(
-    stdout: &OutputChannel,
-    stderr: Option<&OutputChannel>,
-    merged: bool,
-) -> (Option<u64>, Option<SilenceDiagnosis>) {
-    probe_silence_at(
-        stdout,
-        stderr,
-        merged,
-        Instant::now(),
-        PROMPT_SILENCE_MS,
-        None,
-    )
-}
-
 /// Probe silence duration, interactive prompts, lock waits, and prolonged zero-output hangs.
 pub fn probe_silence_with_elapsed(
     stdout: &OutputChannel,

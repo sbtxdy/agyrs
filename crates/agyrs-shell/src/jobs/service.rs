@@ -570,7 +570,7 @@ pub fn suggested_log_page_bytes_with_encoding(
 ///
 /// Normalizes `/` and `\`, resolves `.` / `..`, lowercases, and trims a trailing `\`
 /// unless the path is a drive/UNC root.
-pub fn directory_key(path: &str) -> String {
+pub(crate) fn directory_key(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }

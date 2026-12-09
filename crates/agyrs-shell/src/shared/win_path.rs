@@ -48,6 +48,13 @@ pub fn has_drive_root_prefix(s: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
+/// Returns `true` for a Windows drive-relative path where an ASCII drive prefix is immediately
+/// followed by a non-separator relative tail (`D:subdir`, `c:foo\bar`).
+pub fn is_drive_relative(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b[2], b'\\' | b'/')
+}
+
 /// Returns `true` for a single-separator root-relative Windows path (`\foo` or `/foo`),
 /// excluding double-separator UNC/device prefixes (`\\...` or `//...`).
 pub fn is_root_relative(s: &str) -> bool {
@@ -103,7 +110,7 @@ pub fn is_self_contained_windows_cwd(raw: &str) -> bool {
         || is_network_path(trimmed)
         || trimmed.starts_with(r"\\?\")
         || trimmed.starts_with(r"\\.\")
-        || has_drive_prefix(trimmed)
+        || has_drive_root_prefix(trimmed)
 }
 
 /// Collapse `.` and `..` segments in a backslash-separated Windows path tail.
@@ -264,6 +271,11 @@ mod tests {
         assert!(has_drive_root_prefix("C:\\work"));
         assert!(has_drive_root_prefix("D:/work"));
         assert!(!has_drive_root_prefix("D:rel"));
+        assert!(is_drive_relative("D:subdir"));
+        assert!(is_drive_relative(r"c:foo\bar"));
+        assert!(!is_drive_relative("D:"));
+        assert!(!is_drive_relative(r"D:\subdir"));
+        assert!(!is_drive_relative("D:/subdir"));
 
         assert!(is_network_path(r"\\server\share"));
         assert!(is_network_path("//server/share/dir"));
@@ -292,6 +304,10 @@ mod tests {
         assert!(!is_msys_drive_path("/tmp/foo"));
 
         assert!(is_self_contained_windows_cwd("D:/repo"));
+        assert!(is_self_contained_windows_cwd(r"D:\subdir"));
+        assert!(is_self_contained_windows_cwd(r"\\?\D:\subdir"));
+        assert!(!is_self_contained_windows_cwd("D:subdir"));
+        assert!(!is_self_contained_windows_cwd(r"c:foo\bar"));
         assert!(is_self_contained_windows_cwd("/tmp/work"));
         assert!(is_self_contained_windows_cwd("~/proj"));
         assert!(!is_self_contained_windows_cwd("sub/dir"));

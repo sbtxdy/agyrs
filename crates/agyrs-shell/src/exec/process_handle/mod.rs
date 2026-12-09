@@ -278,7 +278,7 @@ impl ProcessHandle {
         if let Some(stdin_file) = spawned.stdin.take() {
             let payload = stdin_bytes.unwrap_or_default();
             std::thread::Builder::new()
-                .name(format!("gitbash-stdin-{}", handle.pid))
+                .name(format!("agyrs-stdin-{}", handle.pid))
                 .spawn(move || write_stdin_and_close(stdin_file, payload))
                 .map_err(&abort_child)?;
         }
@@ -287,7 +287,7 @@ impl ProcessHandle {
         let stdout_handle = Arc::clone(&handle);
         let stdout_file = spawned.stdout;
         std::thread::Builder::new()
-            .name(format!("gitbash-out-{}", handle.pid))
+            .name(format!("agyrs-out-{}", handle.pid))
             .spawn(move || pump_pipe_to_channel(stdout_file, &stdout_handle.stdout, &stdout_handle))
             .map_err(&abort_child)?;
 
@@ -295,7 +295,7 @@ impl ProcessHandle {
         if let Some(err_file) = stderr_file {
             let stderr_handle = Arc::clone(&handle);
             std::thread::Builder::new()
-                .name(format!("gitbash-err-{}", handle.pid))
+                .name(format!("agyrs-err-{}", handle.pid))
                 .spawn(move || {
                     pump_pipe_to_channel(err_file, &stderr_handle.stderr, &stderr_handle)
                 })
@@ -307,7 +307,7 @@ impl ProcessHandle {
         let wait_proc = Arc::clone(&proc_handle);
         let wait_pid = handle.pid;
         std::thread::Builder::new()
-            .name(format!("gitbash-wait-{wait_pid}"))
+            .name(format!("agyrs-wait-{wait_pid}"))
             .spawn(move || {
                 let code = match wait_process_handle(&wait_proc) {
                     Ok(raw) => raw as i32,

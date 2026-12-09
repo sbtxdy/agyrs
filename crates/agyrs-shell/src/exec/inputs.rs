@@ -206,7 +206,7 @@ pub fn validate_command_and_stdin(command: &str, stdin: Option<&str>) -> Result<
 }
 
 /// Compile `options.filter_regex` (checking `MAX_PATTERN_LENGTH` and honoring `case_sensitive`).
-pub fn compile_exec_filter(opts: &ExecOptions) -> Result<Option<Regex>, String> {
+fn compile_exec_filter(opts: &ExecOptions) -> Result<Option<Regex>, String> {
     let Some(ref pattern) = opts.filter_regex else {
         return Ok(None);
     };

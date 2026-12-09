@@ -17,12 +17,6 @@ pub async fn run_stdio_server() -> io::Result<()> {
     run_stdio_server_with_options(ToolFilter::default(), None).await
 }
 
-/// Run the MCP server over process `stdin` / `stdout` with an explicit [`ToolFilter`]
-/// (`--tools` / `--eager-tools` / `--read-only`) until EOF, broken pipe, or OS exit signal.
-pub async fn run_stdio_server_with_filter(tool_filter: ToolFilter) -> io::Result<()> {
-    run_stdio_server_with_options(tool_filter, None).await
-}
-
 /// Run the MCP server over process `stdin` / `stdout` with an explicit [`ToolFilter`] and
 /// optional static `--workspace` directory until EOF, broken pipe, or OS exit signal.
 ///

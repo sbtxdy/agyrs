@@ -175,7 +175,7 @@ fn spawn_process_does_not_inherit_unrelated_inheritable_handles() {
 #[test]
 fn spawn_process_preserves_os_error_code_for_missing_exe_and_cwd() {
     let temp = std::env::temp_dir();
-    let missing_exe = temp.join(format!("gitbash-missing-exe-{}.exe", uuid::Uuid::new_v4()));
+    let missing_exe = temp.join(format!("agyrs-missing-exe-{}.exe", uuid::Uuid::new_v4()));
     let missing_exe_spec = SpawnSpec {
         executable: missing_exe,
         args: Vec::new(),
@@ -194,7 +194,7 @@ fn spawn_process_preserves_os_error_code_for_missing_exe_and_cwd() {
 
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let cmd_exe = PathBuf::from(&root).join("System32").join("cmd.exe");
-    let missing_cwd = temp.join(format!("gitbash-missing-cwd-{}", uuid::Uuid::new_v4()));
+    let missing_cwd = temp.join(format!("agyrs-missing-cwd-{}", uuid::Uuid::new_v4()));
     let missing_cwd_spec = SpawnSpec {
         executable: cmd_exe,
         args: vec!["/d".to_string(), "/c".to_string(), "echo ok".to_string()],
@@ -222,7 +222,7 @@ fn spawn_process_concurrent_mixed_outcomes_do_not_leak_pipe_handles() {
     let findstr = PathBuf::from(&root).join("System32").join("findstr.exe");
     let temp = std::env::temp_dir();
     let missing_exe = temp.join(format!(
-        "gitbash-concurrent-missing-{}.exe",
+        "agyrs-concurrent-missing-{}.exe",
         uuid::Uuid::new_v4()
     ));
 

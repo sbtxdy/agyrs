@@ -243,7 +243,8 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
 }
 
 /// Validate and execute a `log_read` or `job_wait` request.
-pub async fn read_job(
+#[cfg(test)]
+pub(crate) async fn read_job(
     req: &ReadJobRequest,
     registry: &JobRegistry,
     cancel: CancellationToken,
@@ -262,7 +263,8 @@ pub async fn read_job(
 }
 
 /// Validate and execute a `log_read` or `job_wait` request with an optional `BuildOutputCompactor`.
-pub async fn read_job_with_compactor(
+#[cfg(test)]
+pub(crate) async fn read_job_with_compactor(
     req: &ReadJobRequest,
     registry: &JobRegistry,
     cancel: CancellationToken,

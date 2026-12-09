@@ -41,7 +41,7 @@ fn recognizes_windowsapps_directories_and_wsl_shims() {
 
 #[test]
 fn find_in_path_handles_quotes_pathext_and_deduplication() {
-    let root = std::env::temp_dir().join(format!("gitbash-find-path-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-find-path-{}", uuid::Uuid::new_v4()));
     let dir_a = root.join("quoted dir");
     let dir_b = root.join("second");
     std::fs::create_dir_all(&dir_a).unwrap();
@@ -79,7 +79,7 @@ fn find_in_path_handles_quotes_pathext_and_deduplication() {
 
 #[tokio::test]
 async fn detect_bash_respects_priority_companion_dirs_and_scoop() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-bash-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-detect-bash-{}", uuid::Uuid::new_v4()));
     let git_usr = root
         .join("ProgramFiles")
         .join("Git")
@@ -180,7 +180,7 @@ async fn detect_bash_respects_priority_companion_dirs_and_scoop() {
 
 #[tokio::test]
 async fn detect_python_skips_windowsapps_stub_and_finds_real_install() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-py-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-detect-py-{}", uuid::Uuid::new_v4()));
     let store = root.join("Microsoft").join("WindowsApps");
     let real = root.join("Python312");
     std::fs::create_dir_all(&store).unwrap();
@@ -237,7 +237,7 @@ async fn detect_python_skips_windowsapps_stub_and_finds_real_install() {
 
 #[tokio::test]
 async fn detect_bash_infers_install_root_from_subsequent_git_on_path() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-git-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-detect-git-{}", uuid::Uuid::new_v4()));
     let git_only = root.join("git-only").join("cmd");
     let git_full_cmd = root.join("git-full").join("cmd");
     let git_full_bin = root.join("git-full").join("bin");
@@ -321,8 +321,7 @@ fn env_snapshot_appends_missing_registry_paths_without_reordering() {
 
 #[tokio::test]
 async fn detect_bash_includes_companion_dirs_for_non_msys_layouts() {
-    let root =
-        std::env::temp_dir().join(format!("gitbash-detect-niubash-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-detect-niubash-{}", uuid::Uuid::new_v4()));
     let flat_dir = root.join("niubash");
     let bin_root = root.join("custom");
     let bin_dir = bin_root.join("bin");
@@ -380,7 +379,7 @@ async fn detect_bash_includes_companion_dirs_for_non_msys_layouts() {
 
 #[tokio::test]
 async fn detect_bash_prefers_git_owning_subsystem_over_compat_shim() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-subsys-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-detect-subsys-{}", uuid::Uuid::new_v4()));
 
     // Git for Windows v2.56+ layout: ucrt64\bin owns git.exe while mingw64\bin only holds a compat shim.
     let modern_git = root.join("Modern").join("Git");
@@ -455,7 +454,7 @@ async fn probe_candidates_isolates_slow_local_dir_records_skipped_and_finds_late
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let root = std::env::temp_dir().join(format!("gitbash-slow-local-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-slow-local-{}", uuid::Uuid::new_v4()));
     let good_dir = root.join("Python312");
     std::fs::create_dir_all(&good_dir).unwrap();
     let good_py = good_dir.join("python.exe");
@@ -526,10 +525,8 @@ async fn probe_candidates_isolates_slow_local_dir_records_skipped_and_finds_late
 
 #[tokio::test]
 async fn detect_bash_upgrades_scoop_shim_on_path_to_real_git_install() {
-    let root = std::env::temp_dir().join(format!(
-        "gitbash-detect-scoop-shim-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("agyrs-detect-scoop-shim-{}", uuid::Uuid::new_v4()));
     let scoop_root = root.join("Scoop");
     let scoop_shims = scoop_root.join("shims");
     let scoop_git = scoop_root.join("apps").join("git").join("current");
@@ -703,7 +700,7 @@ fn env_snapshot_from_pairs_merges_three_path_variants_and_skips_empty_segments()
 
 #[tokio::test]
 async fn detect_python_windowsapps_only_returns_timeout_when_budget_expired() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-py-to-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-detect-py-to-{}", uuid::Uuid::new_v4()));
     let store = root.join("Microsoft").join("WindowsApps");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("python.exe"), b"stub").unwrap();
@@ -736,7 +733,7 @@ async fn detect_python_windowsapps_only_returns_timeout_when_budget_expired() {
 
 #[tokio::test]
 async fn detect_bash_force_refresh_candidate_scan_and_network_cache_policy() {
-    let root = std::env::temp_dir().join(format!("gitbash-detect-cache-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agyrs-detect-cache-{}", uuid::Uuid::new_v4()));
     let override_dir = root.join("Override");
     let pf_git_usr = root
         .join("ProgramFiles")
@@ -929,7 +926,7 @@ fn configured_bash_prefers_canonical_name_and_falls_back_to_legacy_alias() {
 #[tokio::test]
 async fn detect_retries_transiently_slow_local_dir_within_remaining_budget() {
     let root =
-        std::env::temp_dir().join(format!("gitbash-retry-slow-local-{}", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("agyrs-retry-slow-local-{}", uuid::Uuid::new_v4()));
     let slow_ok_dir = root.join("SlowOkGit").join("usr").join("bin");
     std::fs::create_dir_all(&slow_ok_dir).unwrap();
     let slow_ok_exe = slow_ok_dir.join("bash.exe");

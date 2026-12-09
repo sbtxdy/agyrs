@@ -199,7 +199,7 @@ async fn diagnoses_real_host_bash_which_and_invalid_cwd() {
     assert!(obj.contains_key("server"));
 
     let missing_dir = std::env::temp_dir()
-        .join(format!("gitbash-diag-no-such-dir-{}", uuid::Uuid::new_v4()))
+        .join(format!("agyrs-diag-no-such-dir-{}", uuid::Uuid::new_v4()))
         .to_string_lossy()
         .into_owned();
     let bad_cwd = diagnose_host(

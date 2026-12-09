@@ -207,6 +207,7 @@ where
 }
 
 /// Recover the ANSI parser state entering `target_offset` from a bounded 2 KiB look-back window.
+#[cfg(test)]
 pub fn ansi_state_at(channel: &OutputChannel, target_offset: u64) -> AnsiState {
     ansi_state_at_with_fallback(channel, target_offset, legacy_fallback_encoding())
 }

@@ -284,7 +284,6 @@ mod tests {
             cwd_display,
             cwd_verified,
             env: Vec::new(),
-            path_conversion: false,
             known_python_dir: None,
             warnings: Vec::new(),
             audit_id: "aud-fg-queue-test".to_string(),

@@ -3,9 +3,10 @@
 
 mod parse;
 
+#[cfg(test)]
+use crate::shared::schemas::tool_definition_by_name;
 pub use crate::shared::schemas::{
-    tool_definition_by_name, tool_definitions, tool_definitions_for,
-    tool_definitions_result_json_for,
+    tool_definitions, tool_definitions_for, tool_definitions_result_json_for,
 };
 pub use parse::{
     ParsedJobKill, parse_exec_args, parse_exec_batch_args, parse_job_kill_args,

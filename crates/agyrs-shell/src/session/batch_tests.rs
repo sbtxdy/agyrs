@@ -605,7 +605,6 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
         cwd_display: dir.to_string_lossy().into_owned(),
         cwd_verified: true,
         env: Vec::new(),
-        path_conversion: false,
         known_python_dir: None,
         warnings: Vec::new(),
         audit_id: "aud-med-batch".to_string(),

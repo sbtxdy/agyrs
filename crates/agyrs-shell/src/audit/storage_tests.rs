@@ -1,7 +1,7 @@
 use super::*;
 
 fn temp_audit_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gitbash-audit-{tag}-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-audit-{tag}-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     dir
 }

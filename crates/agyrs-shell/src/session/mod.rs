@@ -17,23 +17,21 @@ mod service;
 mod validate;
 mod verify_compact;
 
-pub use crate::jobs::StreamSelection;
 pub use crate::output::{BuildOutputCompactor, CompactCommandInput};
-pub use admission::{
-    AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceDefault,
-    WorkspaceError, WorkspaceFuture, WorkspaceProvider, admit_execution,
+pub use admission::WorkspaceError;
+pub(crate) use admission::{
+    StaticWorkspaceProvider, WorkspaceDefault, WorkspaceFuture, WorkspaceProvider,
 };
-pub use batch::{
-    BatchCommandItem, BatchRequest, PreparedBatchItem, prepare_batch_items, run_batch,
+#[cfg(test)]
+pub(crate) use batch::BatchCommandItem;
+pub(crate) use batch::BatchRequest;
+#[cfg(test)]
+pub(crate) use batch::prepare_batch_items;
+pub(crate) use foreground_result::base_result_map;
+pub use inline_verify::{InlineVerifyRequest, PendingRetainedLog};
+#[cfg(test)]
+pub(crate) use semaphore::FifoSemaphore;
+pub(crate) use service::{
+    ExecuteRequest, JobStartReady, OneShotExecInput, validate_execute_request,
 };
-pub use foreground_result::{DeferredScreenLog, base_result_map};
-pub use inline_verify::{InlineVerifyOutput, InlineVerifyRequest, PendingRetainedLog};
-pub use outcomes::{
-    BackgroundStartedOutcome, BatchFailureRow, BatchHandoffRow, BatchNotStartedRow, BatchOutcome,
-    BatchSuccessLogRow, ExecOutcome, PreviewOverlap,
-};
-pub use semaphore::{AcquireError, FifoPermit, FifoSemaphore};
-pub use service::{
-    ExecuteRequest, ExecutionService, ExecutionServiceConfig, JobStartReady, OneShotExecInput,
-    ValidatedExec, validate_execute_request,
-};
+pub use service::{ExecutionService, ExecutionServiceConfig};

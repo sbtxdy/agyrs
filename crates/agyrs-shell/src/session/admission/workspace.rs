@@ -3,7 +3,9 @@
 
 use super::{AdmissionAuditCtx, AdmissionOutcome};
 use crate::exec::{PreflightError, normalize_windows_cwd};
-use crate::shared::win_path::{is_msys_drive_path, is_network_path, is_self_contained_windows_cwd};
+use crate::shared::win_path::{
+    is_drive_relative, is_msys_drive_path, is_network_path, is_self_contained_windows_cwd,
+};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -87,6 +89,7 @@ impl StaticWorkspaceProvider {
 
     /// Create a provider returning an explicit [`WorkspaceDefault`] (useful for testing
     /// `CWD_REQUIRED` and fallback warnings).
+    #[cfg(test)]
     pub fn with_default(default: WorkspaceDefault) -> Self {
         Self { default }
     }
@@ -151,9 +154,12 @@ pub(super) async fn resolve_cwd_stage(
     let trimmed = raw_cwd.map(str::trim).unwrap_or("");
     let raw_input = raw_cwd.unwrap_or("");
 
-    // Self-contained Windows paths (drive paths, MSYS `/x/...`, UNC, `/tmp`, `~`, bare `D:`) do not need workspace base.
+    // Self-contained Windows paths (drive paths, MSYS `/x/...`, UNC, `/tmp`, `~`, bare `D:`)
+    // and invalid drive-relative paths (`D:subdir`) do not need workspace base.
     if !trimmed.is_empty()
-        && (is_self_contained_windows_cwd(raw_input) || is_msys_drive_path(trimmed))
+        && (is_self_contained_windows_cwd(raw_input)
+            || is_msys_drive_path(trimmed)
+            || is_drive_relative(trimmed))
     {
         let resolved = normalize_windows_cwd(raw_input, None)
             .map_err(|err| map_preflight_cwd_err(ctx, raw_input, err))?;

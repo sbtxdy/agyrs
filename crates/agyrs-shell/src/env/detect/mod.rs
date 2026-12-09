@@ -341,7 +341,8 @@ pub fn find_in_path(name: &str, path_env: &str, pathext: &str) -> Vec<PathBuf> {
 }
 
 /// Immediately clear the discovery cache for `kind` (for example after `ENOENT` on spawn).
-pub fn invalidate_runtime_path(kind: RuntimeKind) {
+#[cfg(test)]
+fn invalidate_runtime_path(kind: RuntimeKind) {
     match kind {
         RuntimeKind::Bash => bash::invalidate_cache(),
         RuntimeKind::Pwsh => native::invalidate_pwsh_cache(),

@@ -72,9 +72,48 @@ fn rejects_incomplete_unc_path() {
     ));
 }
 
+#[test]
+fn rejects_drive_relative_paths_and_preserves_absolute_drive_paths() {
+    let base = Path::new(r"D:\workspace\project");
+    for (bad, expected_abs) in [
+        ("D:subdir", r"D:\subdir"),
+        ("  D:subdir  ", r"D:\subdir"),
+        (r"c:foo\bar", r"C:\foo\bar"),
+        ("c:foo/bar", r"C:\foo\bar"),
+        (r"\\?\D:subdir", r"\\?\D:\subdir"),
+    ] {
+        let err = normalize_windows_cwd(bad, Some(base)).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::InvalidCwd, "input={bad:?}");
+        let PreflightError::InvalidCwd { message, hint, .. } = err else {
+            panic!("expected InvalidCwd for {bad:?}");
+        };
+        assert!(
+            message.contains("drive-relative") && message.contains(expected_abs),
+            "unexpected message for {bad:?}: {message}"
+        );
+        assert!(
+            hint.contains(expected_abs),
+            "unexpected hint for {bad:?}: {hint}"
+        );
+    }
+
+    assert_eq!(
+        normalize_windows_cwd(r"D:\subdir", Some(base)).unwrap(),
+        PathBuf::from(r"D:\subdir")
+    );
+    assert_eq!(
+        normalize_windows_cwd("D:/subdir", Some(base)).unwrap(),
+        PathBuf::from(r"D:\subdir")
+    );
+    assert_eq!(
+        normalize_windows_cwd(r"\\?\D:\subdir", Some(base)).unwrap(),
+        PathBuf::from(r"\\?\D:\subdir")
+    );
+}
+
 #[tokio::test]
 async fn checks_windows_cwd_existence_file_and_cancellation() {
-    let dir = std::env::temp_dir().join(format!("gitbash-cwd-check-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("agyrs-cwd-check-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("not-a-dir.txt");
     std::fs::write(&file, b"hi").unwrap();

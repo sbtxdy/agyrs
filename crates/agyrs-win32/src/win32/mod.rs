@@ -31,7 +31,7 @@ pub use registry::{RegistryPathSnapshot, read_long_paths_enabled, read_registry_
 pub use reparse::read_link_or_app_exec_target;
 pub use spawn::{
     SpawnSpec, SpawnedProcess, spawn_cmd_command, spawn_process, terminate_process_handle,
-    wait_process_handle, wait_process_handle_timeout,
+    wait_process_handle,
 };
 pub use tcp::{
     PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, lookup_port_owner,

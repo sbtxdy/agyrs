@@ -131,7 +131,7 @@ async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff
 
 #[tokio::test]
 async fn evicts_oldest_retained_jobs_logs_and_enforces_spill_budget() {
-    let spill_dir = std::env::temp_dir().join(format!("gitbash-reg-evict-{}", Uuid::new_v4()));
+    let spill_dir = std::env::temp_dir().join(format!("agyrs-reg-evict-{}", Uuid::new_v4()));
     fs::create_dir_all(&spill_dir).unwrap();
 
     let reg = JobRegistry::with_limits(test_limits(2, 120));

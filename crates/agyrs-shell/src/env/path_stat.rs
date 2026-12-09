@@ -248,7 +248,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_stat_handles_existing_missing_and_cancelled() {
-        let dir = std::env::temp_dir().join(format!("gitbash-stat-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("agyrs-stat-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.txt");
         std::fs::write(&file, b"hello").unwrap();

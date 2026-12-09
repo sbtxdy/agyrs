@@ -361,7 +361,7 @@ mod tests {
     use uuid::Uuid;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("gitbash-cli-audit-{tag}-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("agyrs-cli-audit-{tag}-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

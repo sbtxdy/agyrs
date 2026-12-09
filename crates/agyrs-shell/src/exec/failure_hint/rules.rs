@@ -147,7 +147,7 @@ pub(super) fn match_windows_crash_hint(
     detail: &str,
 ) -> Option<String> {
     if ctx.exit_code == STATUS_DLL_INIT_FAILED || MSYS_SHM_CONFLICT_RE.is_match(detail) {
-        let doctor = ctx.runtime.doctor_command();
+        let doctor = crate::shared::DOCTOR_COMMAND;
         return Some(format!(
             "Windows DLL or MSYS shared-section initialization failed (0xC0000142 / Win32 error 5). Check for lingering external MSYS/Bash processes and run {doctor}. Prior side effects may exist; inspect state before retrying and do not switch shells to blindly replay."
         ));

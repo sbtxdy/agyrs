@@ -17,16 +17,16 @@ pub const PWSH_INLINE_LIMIT: usize = 24_000;
 pub const PYTHON_DIRECT_LIMIT: usize = 7_000;
 
 const PYTHON_FILE_LOADER: &str = concat!(
-    "with open(__import__('os').environ.pop('AGYRS_SHELL_COMMAND_SCRIPT'), encoding='utf-8', newline='') as _gitbash_file:\n",
-    "    _gitbash_code = compile(_gitbash_file.read(), '<string>', 'exec')\n",
-    "del _gitbash_file\n",
-    "exec(globals().pop('_gitbash_code'))",
+    "with open(__import__('os').environ.pop('AGYRS_SHELL_COMMAND_SCRIPT'), encoding='utf-8', newline='') as _agyrs_file:\n",
+    "    _agyrs_code = compile(_agyrs_file.read(), '<string>', 'exec')\n",
+    "del _agyrs_file\n",
+    "exec(globals().pop('_agyrs_code'))",
 );
 
 const PWSH_STATUS_SETTLEMENT: &str = concat!(
-    r#"$gitbashExitCode = if ($?) { 0 } else { "#,
-    r#"$gitbashFinalExit = $ExecutionContext.SessionState.PSVariable.GetValue("LASTEXITCODE"); "#,
-    r#"if ($gitbashFinalExit -and ![object]::ReferenceEquals($gitbashPreviousExit, $gitbashFinalExit)) { $gitbashFinalExit } else { 1 } }"#,
+    r#"$agyrsExitCode = if ($?) { 0 } else { "#,
+    r#"$agyrsFinalExit = $ExecutionContext.SessionState.PSVariable.GetValue("LASTEXITCODE"); "#,
+    r#"if ($agyrsFinalExit -and ![object]::ReferenceEquals($agyrsPreviousExit, $agyrsFinalExit)) { $agyrsFinalExit } else { 1 } }"#,
 );
 
 /// Returns `true` when `command` can be embedded directly inside `try { ... } finally { ... }`
@@ -197,10 +197,10 @@ fn build_pwsh_direct_source(command: &str) -> String {
         "$ErrorActionPreference = 'Stop'\n\
 $ProgressPreference = 'SilentlyContinue'\n\
 [Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding\n\
-$gitbashExitCode = 0\n\
-$gitbashPreviousExit = $null\n\
+$agyrsExitCode = 0\n\
+$agyrsPreviousExit = $null\n\
 $ExecutionContext.InvokeCommand.PostCommandLookupAction = {\n\
-  $script:gitbashPreviousExit = $ExecutionContext.SessionState.PSVariable.GetValue(\"LASTEXITCODE\")\n\
+  $script:agyrsPreviousExit = $ExecutionContext.SessionState.PSVariable.GetValue(\"LASTEXITCODE\")\n\
 }\n\
 try {\n",
     );
@@ -210,7 +210,7 @@ try {\n",
     }
     out.push_str("} finally { ");
     out.push_str(PWSH_STATUS_SETTLEMENT);
-    out.push_str(" }\nexit $gitbashExitCode");
+    out.push_str(" }\nexit $agyrsExitCode");
     out
 }
 
@@ -225,7 +225,7 @@ fn build_pwsh_ast_source(command: &str, has_stdin: bool) -> String {
         "$ErrorActionPreference = 'Stop'",
         "$ProgressPreference = 'SilentlyContinue'",
         "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding",
-        "$gitbashScript = & {",
+        "$agyrsScript = & {",
         &decode_line,
         "  $script = [ScriptBlock]::Create($body)",
         "  $blocks = [Collections.Generic.List[object]]::new(4)",
@@ -238,7 +238,7 @@ fn build_pwsh_ast_source(command: &str, has_stdin: bool) -> String {
         "  foreach ($block in $blocks) {",
         "    $at = $block.Extent.EndOffset",
         "    $suffix = if ($block.BlockKind -eq 'Clean') {",
-        "      ' } catch { if (!$gitbashExitCode) { $gitbashExitCode = 1 }; throw }'",
+        "      ' } catch { if (!$agyrsExitCode) { $agyrsExitCode = 1 }; throw }'",
         &finally_line,
         "    if ($block.Unnamed) { $suffix = [Environment]::NewLine + $suffix } else { $at-- }",
         "    $first = $block.Statements[0].Extent.StartOffset",
@@ -248,48 +248,48 @@ fn build_pwsh_ast_source(command: &str, has_stdin: bool) -> String {
         "  }",
         "  [ScriptBlock]::Create($body)",
         "}",
-        "$gitbashExitCode = 0",
-        "$gitbashPreviousExit = $null",
+        "$agyrsExitCode = 0",
+        "$agyrsPreviousExit = $null",
         "$ExecutionContext.InvokeCommand.PostCommandLookupAction = {",
-        "  $script:gitbashPreviousExit = $ExecutionContext.SessionState.PSVariable.GetValue(\"LASTEXITCODE\")",
+        "  $script:agyrsPreviousExit = $ExecutionContext.SessionState.PSVariable.GetValue(\"LASTEXITCODE\")",
         "}",
     ];
 
     if has_stdin {
         lines.extend([
-            "$gitbashUsesInput = $gitbashScript.Ast.Find({ param($node) $node -is [Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.UserPath -match '^(?:(?:local|script|global|private|variable):)?input$' }, $false)",
-            "if (!$gitbashUsesInput -and $gitbashScript.Ast.ParamBlock.Parameters.Count) {",
-            "  $gitbashUsesInput = & {",
-            "    ${function:gitbashPipelineProbe} = $gitbashScript",
-            "    $metadata = [Management.Automation.CommandMetadata]::new((Get-Item Function:gitbashPipelineProbe))",
+            "$agyrsUsesInput = $agyrsScript.Ast.Find({ param($node) $node -is [Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.UserPath -match '^(?:(?:local|script|global|private|variable):)?input$' }, $false)",
+            "if (!$agyrsUsesInput -and $agyrsScript.Ast.ParamBlock.Parameters.Count) {",
+            "  $agyrsUsesInput = & {",
+            "    ${function:agyrsPipelineProbe} = $agyrsScript",
+            "    $metadata = [Management.Automation.CommandMetadata]::new((Get-Item Function:agyrsPipelineProbe))",
             "    foreach ($parameter in $metadata.Parameters.get_Values()) {",
             "      if ($parameter.ParameterSets.get_Values().ValueFromPipeline -contains $true) { return $true }",
             "    }",
             "  }",
             "}",
-            "if (!$gitbashUsesInput -and $gitbashScript.Ast.ProcessBlock) {",
-            "  $gitbashItemName = '^(?:(?:local|script|global|private|variable):)?(?:_|PSItem)$'",
-            "  $gitbashUsesInput = $gitbashScript.Ast.ProcessBlock.Find({",
+            "if (!$agyrsUsesInput -and $agyrsScript.Ast.ProcessBlock) {",
+            "  $agyrsItemName = '^(?:(?:local|script|global|private|variable):)?(?:_|PSItem)$'",
+            "  $agyrsUsesInput = $agyrsScript.Ast.ProcessBlock.Find({",
             "    param($node)",
-            "    if ($node -isnot [Management.Automation.Language.VariableExpressionAst] -or $node.VariablePath.UserPath -notmatch $gitbashItemName) { return $false }",
-            "    for ($cur = $node; $null -ne $cur.Parent -and ![object]::ReferenceEquals($cur.Parent, $gitbashScript.Ast.ProcessBlock); $cur = $cur.Parent) {",
+            "    if ($node -isnot [Management.Automation.Language.VariableExpressionAst] -or $node.VariablePath.UserPath -notmatch $agyrsItemName) { return $false }",
+            "    for ($cur = $node; $null -ne $cur.Parent -and ![object]::ReferenceEquals($cur.Parent, $agyrsScript.Ast.ProcessBlock); $cur = $cur.Parent) {",
             "      $p = $cur.Parent",
             "      if ($p -is [Management.Automation.Language.CatchClauseAst] -or $p -is [Management.Automation.Language.TrapStatementAst]) { return $false }",
             "      if ($p -is [Management.Automation.Language.SwitchStatementAst] -and $cur -ne $p.Condition) { return $false }",
-            "      if ($p -is [Management.Automation.Language.ForEachStatementAst] -and $p.Variable.VariablePath.UserPath -match $gitbashItemName -and $cur -ne $p.Condition) { return $false }",
+            "      if ($p -is [Management.Automation.Language.ForEachStatementAst] -and $p.Variable.VariablePath.UserPath -match $agyrsItemName -and $cur -ne $p.Condition) { return $false }",
             "    }",
             "    $true",
             "  }, $false)",
             "}",
-            "if ($gitbashUsesInput) {",
-            "  & { while ($null -ne ($line = [Console]::ReadLine())) { $line } } | . $gitbashScript",
-            "} else { . $gitbashScript }",
+            "if ($agyrsUsesInput) {",
+            "  & { while ($null -ne ($line = [Console]::ReadLine())) { $line } } | . $agyrsScript",
+            "} else { . $agyrsScript }",
         ]);
     } else {
-        lines.push(". $gitbashScript");
+        lines.push(". $agyrsScript");
     }
 
-    lines.push("exit $gitbashExitCode");
+    lines.push("exit $agyrsExitCode");
     lines.join("\n")
 }
 
@@ -507,7 +507,7 @@ mod tests {
             .temp_script
             .expect("long python source must spill to .py");
         assert!(script.exists());
-        assert!(long.spec.args[4].contains("compile(_gitbash_file.read(), '<string>', 'exec')"));
+        assert!(long.spec.args[4].contains("compile(_agyrs_file.read(), '<string>', 'exec')"));
         assert!(
             long.spec
                 .env

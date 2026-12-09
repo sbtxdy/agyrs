@@ -9,7 +9,6 @@ fn sample_req(command: &str, cwd: Option<&str>) -> AdmissionRequest {
         cwd: cwd.map(str::to_string),
         timeout_ms: None,
         run_in_background: false,
-        reachable_exits: ReachableExits::all_mcp(),
         audit_id: "audit-test-1".to_string(),
         batch_deadline: None,
         no_roots: false,
@@ -63,6 +62,25 @@ async fn enforces_cwd_required_for_omitted_and_relative_paths() {
         }
         AdmissionOutcome::Admitted(_) => panic!("expected CWD_REQUIRED for relative path"),
     }
+
+    for (bad, expected_abs) in [("D:subdir", r"D:\subdir"), (r"c:foo\bar", r"C:\foo\bar")] {
+        let out = admit_execution(
+            &sample_req("echo ok", Some(bad)),
+            &ws,
+            &AuditTarget::Disabled,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await;
+        match out {
+            AdmissionOutcome::Rejected(v) => {
+                assert_eq!(v["error_code"], "INVALID_CWD", "input={bad:?} out={v}");
+                assert!(v["stderr"].as_str().unwrap().contains("drive-relative"));
+                assert!(v["hint"].as_str().unwrap().contains(expected_abs));
+            }
+            AdmissionOutcome::Admitted(_) => panic!("expected INVALID_CWD for {bad:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -106,8 +124,8 @@ async fn handles_preflight_cancel_and_session_closed_immediately() {
 #[tokio::test]
 async fn background_admission_rejects_missing_cwd_and_writes_audit() {
     let audit_path =
-        std::env::temp_dir().join(format!("gitbash-admit-audit-{}.jsonl", Uuid::new_v4()));
-    let missing = std::env::temp_dir().join(format!("gitbash-no-such-dir-{}", Uuid::new_v4()));
+        std::env::temp_dir().join(format!("agyrs-admit-audit-{}.jsonl", Uuid::new_v4()));
+    let missing = std::env::temp_dir().join(format!("agyrs-no-such-dir-{}", Uuid::new_v4()));
     let ws = StaticWorkspaceProvider::new(std::env::temp_dir());
 
     let mut req = sample_req("echo hi", Some(&missing.to_string_lossy()));

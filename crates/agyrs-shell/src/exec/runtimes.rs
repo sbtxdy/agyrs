@@ -54,11 +54,6 @@ impl Runtime {
             Self::Pwsh | Self::Python => "PATH",
         }
     }
-
-    /// CLI diagnostic command suggested in error hints for this runtime.
-    pub const fn doctor_command(self) -> &'static str {
-        "agyrs doctor --json"
-    }
 }
 
 impl fmt::Display for Runtime {
@@ -92,9 +87,5 @@ mod tests {
         assert!(Runtime::Bash.supports_login());
         assert!(!Runtime::Pwsh.supports_login());
         assert!(!Runtime::Python.supports_login());
-
-        assert_eq!(Runtime::Bash.doctor_command(), "agyrs doctor --json");
-        assert_eq!(Runtime::Pwsh.doctor_command(), "agyrs doctor --json");
-        assert_eq!(Runtime::Python.doctor_command(), "agyrs doctor --json");
     }
 }

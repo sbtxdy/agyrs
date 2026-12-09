@@ -22,7 +22,6 @@ use crate::shared::limits::{
     CWD_PROBE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
     QUEUE_FLOOR_MS,
 };
-use crate::shared::tools::ReachableExits;
 use serde_json::Value;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -38,7 +37,6 @@ pub struct AdmissionRequest {
     pub cwd: Option<String>,
     pub timeout_ms: Option<u64>,
     pub run_in_background: bool,
-    pub reachable_exits: ReachableExits,
     pub audit_id: String,
     pub batch_deadline: Option<Instant>,
     pub no_roots: bool,
@@ -53,7 +51,6 @@ pub struct AdmittedLaunch {
     pub cwd_display: String,
     pub cwd_verified: bool,
     pub env: Vec<(String, String)>,
-    pub path_conversion: bool,
     pub known_python_dir: Option<PathBuf>,
     pub warnings: Vec<String>,
     pub audit_id: String,
@@ -355,7 +352,7 @@ impl<'a> AdmissionAuditCtx<'a> {
                 if self.req.runtime == Runtime::Bash {
                     hint.push_str(&format!(
                         "\n3. Run {} for detailed diagnostics.",
-                        Runtime::Bash.doctor_command()
+                        crate::shared::DOCTOR_COMMAND
                     ));
                 }
                 let out =
@@ -369,7 +366,6 @@ impl<'a> AdmissionAuditCtx<'a> {
 struct ResolvedRuntime {
     executable: PathBuf,
     env: Vec<(String, String)>,
-    path_conversion: bool,
     known_python_dir: Option<PathBuf>,
 }
 
@@ -462,7 +458,6 @@ async fn resolve_runtime_stage(
     Ok(ResolvedRuntime {
         executable,
         env: built.vars,
-        path_conversion: built.path_conversion,
         known_python_dir,
     })
 }
@@ -583,7 +578,6 @@ pub async fn admit_execution(
         cwd_display,
         cwd_verified,
         env: runtime_res.env,
-        path_conversion: runtime_res.path_conversion,
         known_python_dir: runtime_res.known_python_dir,
         warnings: ctx.warnings,
         audit_id: req.audit_id.clone(),

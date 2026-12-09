@@ -651,12 +651,6 @@ pub fn terminate_process_handle(handle: &OwnedHandle, code: u32) -> io::Result<(
     Ok(())
 }
 
-/// Waits up to `timeout_ms` for `handle` to exit, returning `true` if it exited within the window.
-pub fn wait_process_handle_timeout(handle: &OwnedHandle, timeout_ms: u32) -> bool {
-    // SAFETY: `handle` is a valid owned process handle.
-    unsafe { WaitForSingleObject(handle.as_raw(), timeout_ms) == WAIT_OBJECT_0 }
-}
-
 #[cfg(test)]
 #[path = "spawn_tests.rs"]
 mod tests;

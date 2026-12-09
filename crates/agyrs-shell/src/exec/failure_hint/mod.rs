@@ -128,7 +128,7 @@ pub async fn describe_spawn_failure(
             invalidate_runtime_by_path(executable);
         }
 
-        let doctor = runtime.doctor_command();
+        let doctor = crate::shared::DOCTOR_COMMAND;
         let label = runtime.label();
         let setting = runtime.setting_name();
         let cwd_disp = cwd_path.display();

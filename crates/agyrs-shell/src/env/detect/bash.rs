@@ -29,6 +29,7 @@ static GIT_BIN_BASH_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static BASH_CACHE: RuntimeCache<BashDetection> = RuntimeCache::new();
 
+#[cfg(test)]
 pub(super) fn invalidate_cache() {
     BASH_CACHE.clear();
 }

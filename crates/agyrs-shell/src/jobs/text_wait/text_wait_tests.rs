@@ -465,7 +465,7 @@ async fn utf16le_odd_chunk_split_and_gb18030_map_exact_next_offsets() {
 
 #[tokio::test]
 async fn regex_skips_overlong_lines_handles_zero_width_and_clips_context() {
-    let spill_dir = std::env::temp_dir().join(format!("gitbash-tw-long-{}", uuid::Uuid::new_v4()));
+    let spill_dir = std::env::temp_dir().join(format!("agyrs-tw-long-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&spill_dir).unwrap();
     let out = OutputChannel::with_config(ChannelConfig {
         spill_dir: Some(spill_dir.clone()),
@@ -655,7 +655,7 @@ async fn ready_and_abort_on_error_same_line_aborts_instead_of_matching() {
 #[tokio::test]
 async fn literal_ready_and_abort_match_overlong_single_lines_without_skipping() {
     let spill_dir =
-        std::env::temp_dir().join(format!("gitbash-tw-overlong-lit-{}", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("agyrs-tw-overlong-lit-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&spill_dir).unwrap();
 
     // Test both >300 KiB (> MAX_REGEX_LINE) and >1.2 MiB (> max_raw_line = 4 * MAX_REGEX_LINE + 8)

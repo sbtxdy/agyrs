@@ -39,10 +39,12 @@ static PYTHON_MANAGER_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PWSH_CACHE: RuntimeCache<Option<PathBuf>> = RuntimeCache::new();
 static PYTHON_CACHE: RuntimeCache<Option<PathBuf>> = RuntimeCache::new();
 
+#[cfg(test)]
 pub(super) fn invalidate_pwsh_cache() {
     PWSH_CACHE.clear();
 }
 
+#[cfg(test)]
 pub(super) fn invalidate_python_cache() {
     PYTHON_CACHE.clear();
 }

@@ -49,6 +49,9 @@ pub const fn host_error_hint(code: ErrorCode) -> Option<&'static str> {
             Some("Check bash_path and set AGYRS_BASH to a working Git for Windows bash.exe.")
         }
         ErrorCode::PwshNotFound => Some("Install PowerShell 7 and put pwsh.exe on PATH."),
+        ErrorCode::PwshDetectionTimeout => Some(
+            "PowerShell 7 runtime detection timed out. Check PATH directories and retry the command lookup.",
+        ),
         ErrorCode::PwshProbeFailed => Some(
             "Verify that pwsh starts cleanly in the selected directory without extra stdout or errors, then retry the command lookup.",
         ),

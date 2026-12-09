@@ -282,7 +282,7 @@ mod tests {
             drop(listener);
 
             // Live file-lock check through `file-locks` core (JSON + text).
-            let dir = std::env::temp_dir().join(format!("gitbash-cli-locks-{}", Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("agyrs-cli-locks-{}", Uuid::new_v4()));
             fs::create_dir_all(&dir).unwrap();
             let lock_file = dir.join("held.txt");
             let handle = OpenOptions::new()
