@@ -8,13 +8,9 @@ pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 pub const BASH_SETTINGS: [&str; 2] = ["AGYRS_BASH", "AGYRS_SHELL_BASH"];
 
-pub const SETTING_DESCRIPTIONS: [(&str, &str); 15] = [
+pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     (BASH_SETTINGS[0], "Bash path"),
     (BASH_SETTINGS[1], "Deprecated alias for AGYRS_BASH"),
-    (
-        "AGYRS_SHELL_WSL_DISTRO",
-        "Optional registered WSL 2 distribution for shell wsl",
-    ),
     (
         "AGYRS_SHELL_DEFAULT_CWD",
         "fallback workspace when the client provides no usable roots",
@@ -208,10 +204,6 @@ pub fn configured_output_encoding() -> String {
     read_trimmed_env("AGYRS_SHELL_OUTPUT_ENCODING")
 }
 
-pub fn configured_wsl_distro() -> String {
-    read_trimmed_env("AGYRS_SHELL_WSL_DISTRO")
-}
-
 pub fn active_setting_names() -> Vec<&'static str> {
     SETTING_DESCRIPTIONS
         .iter()
@@ -240,7 +232,7 @@ mod tests {
         assert_eq!(parse_bool_str("Off"), Some(false));
         assert_eq!(parse_bool_str(""), None);
         assert_eq!(parse_bool_str("banana"), None);
-        assert_eq!(SETTING_DESCRIPTIONS.len(), 15);
+        assert_eq!(SETTING_DESCRIPTIONS.len(), 14);
     }
 
     #[test]

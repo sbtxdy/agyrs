@@ -38,14 +38,6 @@ define_error_codes! {
     PwshDetectionTimeout => "PWSH_DETECTION_TIMEOUT",
     PythonDetectionTimeout => "PYTHON_DETECTION_TIMEOUT",
     BashDetectionTimeout => "BASH_DETECTION_TIMEOUT",
-    WslNotFound => "WSL_NOT_FOUND",
-    WslDistroNotFound => "WSL_DISTRO_NOT_FOUND",
-    WslVersionUnsupported => "WSL_VERSION_UNSUPPORTED",
-    WslBashNotFound => "WSL_BASH_NOT_FOUND",
-    WslPythonNotFound => "WSL_PYTHON_NOT_FOUND",
-    WslJobControlUnavailable => "WSL_JOB_CONTROL_UNAVAILABLE",
-    WslUnavailable => "WSL_UNAVAILABLE",
-    WslDetectionTimeout => "WSL_DETECTION_TIMEOUT",
     InvalidCwd => "INVALID_CWD",
     CwdProbeTimeout => "CWD_PROBE_TIMEOUT",
     CwdRequired => "CWD_REQUIRED",
@@ -85,14 +77,6 @@ impl ErrorCode {
             | Self::PwshDetectionTimeout
             | Self::PythonDetectionTimeout
             | Self::BashDetectionTimeout
-            | Self::WslNotFound
-            | Self::WslDistroNotFound
-            | Self::WslVersionUnsupported
-            | Self::WslBashNotFound
-            | Self::WslPythonNotFound
-            | Self::WslJobControlUnavailable
-            | Self::WslUnavailable
-            | Self::WslDetectionTimeout
             | Self::SpawnFailed
             | Self::ExecFailed
             | Self::ExecQueueTimeout
@@ -124,9 +108,6 @@ mod tests {
     fn serializes_as_screaming_snake_case() {
         let s = serde_json::to_string(&ErrorCode::BashNotFound).unwrap();
         assert_eq!(s, "\"BASH_NOT_FOUND\"");
-        assert_eq!(
-            ErrorCode::WslJobControlUnavailable.as_str(),
-            "WSL_JOB_CONTROL_UNAVAILABLE"
-        );
+        assert_eq!(ErrorCode::InvalidCwd.as_str(), "INVALID_CWD");
     }
 }

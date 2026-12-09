@@ -1,7 +1,7 @@
 //! Unified subprocess launch primitive (`launch`) and foreground budget/handoff orchestrator
 //! (`run_with_foreground_budget`), independent of MCP protocol transport.
 
-use crate::env::{WslContext, invalidate_direct_exec_path, merge_extra_env_case_insensitive};
+use crate::env::{invalidate_direct_exec_path, merge_extra_env_case_insensitive};
 use crate::exec::bash_process::prepare_bash_spawn;
 use crate::exec::direct_spawn::try_prepare_direct_spawn;
 use crate::exec::failure_hint::describe_spawn_failure;
@@ -9,8 +9,6 @@ use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
 use crate::exec::native_process::{prepare_pwsh_spawn, prepare_python_spawn};
 use crate::exec::process_handle::{ExitSnapshot, KillReason, ProcessHandle, ProcessHandleArgs};
 use crate::exec::runtimes::Runtime;
-use crate::exec::wsl_process::WslSpawnOptions;
-use crate::exec::wsl_spawn::spawn_wsl_process;
 use crate::output::RawByteTap;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::HEARTBEAT_MS;
@@ -35,15 +33,12 @@ pub struct LaunchRequest {
     pub executable: PathBuf,
     pub command: String,
     pub cwd: PathBuf,
-    pub wsl_context: Option<WslContext>,
     pub env: Vec<(String, String)>,
     pub extra_env: Vec<(String, String)>,
     pub stdin: Option<String>,
     pub login: bool,
     pub options: ExecOptions,
     pub reachable_exits: ReachableExits,
-    pub session_id: Option<u64>,
-    pub session_close: Option<CancellationToken>,
     pub spill_dir: Option<PathBuf>,
     pub stdout_tap: Option<RawByteTap>,
     pub stderr_tap: Option<RawByteTap>,
@@ -113,127 +108,81 @@ pub(crate) async fn launch_with_interpreter(
     let merge_stderr = req.options.effective_merge_stderr();
     let strip_ansi = req.options.effective_strip_ansi();
 
-    let (spawned, cwd, stdin_bytes, temp_script, wsl) = if req.runtime == Runtime::Wsl {
-        let Some(ref wsl_ctx) = req.wsl_context else {
-            return Err(LaunchError {
-                code: ErrorCode::WslUnavailable,
-                message: "Missing resolved WSL context for WSL launch.".to_string(),
-                hint: Some("Probe WSL before launching a WSL command.".to_string()),
-            });
-        };
-        let exe = req.executable.clone();
-        let wsl_ctx_owned = wsl_ctx.clone();
-        let cmd_owned = req.command.clone();
-        let stdin_owned = req.stdin.clone();
-        let wsl_opts = WslSpawnOptions {
-            login: req.login,
-            merge_stderr,
-            session_id: req.session_id,
-            session_close: req.session_close.clone(),
-            extra_env: std::mem::take(&mut req.extra_env),
-        };
-        let wsl_res = tokio::task::spawn_blocking(move || {
-            spawn_wsl_process(
-                &exe,
-                &wsl_ctx_owned,
-                &cmd_owned,
-                stdin_owned.as_deref(),
-                wsl_opts,
-            )
-        })
-        .await
-        .map_err(|join_err| std::io::Error::other(format!("WSL spawn task panicked: {join_err}")))
-        .and_then(|res| res);
-        let wsl_spawned = match wsl_res {
-            Ok(proc) => proc,
-            Err(err) => return Err(spawn_failed(&err, &req).await),
-        };
-        (
-            wsl_spawned.spawned,
-            PathBuf::from(&wsl_ctx.linux_cwd),
-            wsl_spawned.stdin_bytes,
-            None,
-            Some(wsl_spawned.control),
-        )
-    } else {
-        if !req.extra_env.is_empty() {
-            merge_extra_env_case_insensitive(&mut req.env, &req.extra_env);
+    if !req.extra_env.is_empty() {
+        merge_extra_env_case_insensitive(&mut req.env, &req.extra_env);
+    }
+    let direct_spec = (!cmd_fallback)
+        .then(|| try_prepare_direct_spawn(&req))
+        .flatten();
+    let has_stdin = req.stdin.is_some();
+    let env = std::mem::take(&mut req.env);
+    let runtime = req.runtime;
+    let exe = req.executable.clone();
+    let cmd_owned = req.command.clone();
+    let cwd_owned = req.cwd.clone();
+    let login = req.login;
+    let stdin_owned = req.stdin.take();
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        if let Some(direct) = direct_spec {
+            match spawn_process(&direct) {
+                Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
+                Err(_) => invalidate_direct_exec_path(&direct.executable),
+            }
         }
-        let direct_spec = (!cmd_fallback)
-            .then(|| try_prepare_direct_spawn(&req))
-            .flatten();
-        let has_stdin = req.stdin.is_some();
-        let env = std::mem::take(&mut req.env);
-        let runtime = req.runtime;
-        let exe = req.executable.clone();
-        let cmd_owned = req.command.clone();
-        let cwd_owned = req.cwd.clone();
-        let login = req.login;
-        let stdin_owned = req.stdin.take();
-        let spawn_res = tokio::task::spawn_blocking(move || {
-            if let Some(direct) = direct_spec {
-                match spawn_process(&direct) {
-                    Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
-                    Err(_) => invalidate_direct_exec_path(&direct.executable),
-                }
+        if cmd_fallback {
+            let spec = SpawnSpec {
+                executable: exe,
+                args: Vec::new(),
+                cwd: cwd_owned,
+                env,
+                has_stdin,
+                merge_stderr,
+                use_job: true,
+            };
+            let proc = spawn_cmd_command(&spec, &cmd_owned)?;
+            return Ok((proc, stdin_owned.map(String::into_bytes), None));
+        }
+        let prepared = match runtime {
+            Runtime::Bash => prepare_bash_spawn(
+                &exe,
+                &cmd_owned,
+                login,
+                &cwd_owned,
+                env,
+                has_stdin,
+                merge_stderr,
+            ),
+            Runtime::Pwsh => {
+                prepare_pwsh_spawn(&exe, &cmd_owned, &cwd_owned, env, has_stdin, merge_stderr)
             }
-            if cmd_fallback {
-                let spec = SpawnSpec {
-                    executable: exe,
-                    args: Vec::new(),
-                    cwd: cwd_owned,
-                    env,
-                    has_stdin,
-                    merge_stderr,
-                    use_job: true,
-                };
-                let proc = spawn_cmd_command(&spec, &cmd_owned)?;
-                return Ok((proc, stdin_owned.map(String::into_bytes), None));
+            Runtime::Python => {
+                prepare_python_spawn(&exe, &cmd_owned, &cwd_owned, env, has_stdin, merge_stderr)
             }
-            let prepared = match runtime {
-                Runtime::Bash => prepare_bash_spawn(
-                    &exe,
-                    &cmd_owned,
-                    login,
-                    &cwd_owned,
-                    env,
-                    has_stdin,
-                    merge_stderr,
-                ),
-                Runtime::Pwsh => {
-                    prepare_pwsh_spawn(&exe, &cmd_owned, &cwd_owned, env, has_stdin, merge_stderr)
-                }
-                Runtime::Python => {
-                    prepare_python_spawn(&exe, &cmd_owned, &cwd_owned, env, has_stdin, merge_stderr)
-                }
-                Runtime::Wsl => unreachable!("handled above"),
-            }?;
-            match spawn_process(&prepared.spec) {
-                Ok(proc) => Ok((
-                    proc,
-                    stdin_owned.map(String::into_bytes),
-                    prepared.temp_script,
-                )),
-                Err(err) => {
-                    cleanup_failed_temp_script(prepared.temp_script);
-                    Err(err)
-                }
+        }?;
+        match spawn_process(&prepared.spec) {
+            Ok(proc) => Ok((
+                proc,
+                stdin_owned.map(String::into_bytes),
+                prepared.temp_script,
+            )),
+            Err(err) => {
+                cleanup_failed_temp_script(prepared.temp_script);
+                Err(err)
             }
-        })
-        .await
-        .map_err(|join_err| std::io::Error::other(format!("spawn task panicked: {join_err}")))
-        .and_then(|res| res);
-        let (spawned, stdin_bytes, temp_script) = match spawn_res {
-            Ok(triple) => triple,
-            Err(err) => return Err(spawn_failed(&err, &req).await),
-        };
-        (spawned, req.cwd, stdin_bytes, temp_script, None)
+        }
+    })
+    .await
+    .map_err(|join_err| std::io::Error::other(format!("spawn task panicked: {join_err}")))
+    .and_then(|res| res);
+    let (spawned, stdin_bytes, temp_script) = match spawn_res {
+        Ok(triple) => triple,
+        Err(err) => return Err(spawn_failed(&err, &req).await),
     };
 
     ProcessHandle::from_spawned(ProcessHandleArgs {
         spawned,
         runtime: req.runtime,
-        cwd,
+        cwd: req.cwd,
         merge_stderr,
         stdout_encoding: encoding,
         stderr_encoding: encoding,
@@ -243,7 +192,6 @@ pub(crate) async fn launch_with_interpreter(
         stderr_tap: req.stderr_tap,
         stdin_bytes,
         temp_script,
-        wsl,
     })
     .map_err(|err| LaunchError {
         code: ErrorCode::SpawnFailed,

@@ -150,7 +150,7 @@ impl McpSession {
     }
 
     /// Idempotently close the session: abort workspace lookups, stop diagnostics and all active
-    /// execution trees/jobs, drain WSL guards, and flush pending audit writes.
+    /// execution trees/jobs, and flush pending audit writes.
     pub async fn close(&self) {
         let _ = self
             .close_once

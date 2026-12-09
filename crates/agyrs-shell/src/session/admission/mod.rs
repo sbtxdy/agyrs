@@ -1,9 +1,8 @@
 //! Pre-launch execution admission: workspace resolution, `CWD_REQUIRED` enforcement,
-//! Windows/WSL directory normalization, runtime detection, child environment assembly,
+//! Windows directory normalization, runtime detection, child environment assembly,
 //! Windows native switch advice, and unified session failure auditing.
 
 mod workspace;
-mod wsl;
 
 pub(crate) use workspace::posix_system_dir_hint;
 pub use workspace::{
@@ -12,8 +11,8 @@ pub use workspace::{
 
 use crate::audit::{AuditRecord, flush_audit, spawn_audit_append};
 use crate::env::{
-    DetectError, WslContext, WslError, build_child_env, detect_bash, detect_pwsh, detect_python,
-    effective_process_path, has_windowsapps_on_path,
+    DetectError, build_child_env, detect_bash, detect_pwsh, detect_python, effective_process_path,
+    has_windowsapps_on_path,
 };
 use crate::exec::{PreflightError, Runtime, check_windows_cwd, check_windows_switch_warning};
 use crate::jobs::AuditTarget;
@@ -30,9 +29,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use workspace::resolve_cwd_stage;
-#[cfg(test)]
-use wsl::probe_wsl_with_guard_then_fallback;
-use wsl::resolve_wsl_probe;
 
 /// Inputs required to admit one command execution.
 #[derive(Debug, Clone)]
@@ -45,7 +41,6 @@ pub struct AdmissionRequest {
     pub reachable_exits: ReachableExits,
     pub audit_id: String,
     pub batch_deadline: Option<Instant>,
-    pub session_id: Option<u64>,
     pub no_roots: bool,
 }
 
@@ -57,7 +52,6 @@ pub struct AdmittedLaunch {
     pub cwd: PathBuf,
     pub cwd_display: String,
     pub cwd_verified: bool,
-    pub wsl_context: Option<WslContext>,
     pub env: Vec<(String, String)>,
     pub path_conversion: bool,
     pub known_python_dir: Option<PathBuf>,
@@ -278,9 +272,7 @@ impl<'a> AdmissionAuditCtx<'a> {
                     .to_string()
             }
         };
-        let hint = if self.req.runtime == Runtime::Wsl {
-            "Pass an absolute Linux directory or Windows drive path as cwd."
-        } else if supplied.is_some_and(|s| s.starts_with('/')) {
+        let hint = if supplied.is_some_and(|s| s.starts_with('/')) {
             "Use cygpath -w in Git Bash and pass the resulting absolute Windows cwd."
         } else {
             "Pass an absolute Windows cwd in this request (or configure AGYRS_SHELL_DEFAULT_CWD). The command was not started."
@@ -322,18 +314,6 @@ impl<'a> AdmissionAuditCtx<'a> {
         self.record_failure(out, "preflight-timeout")
     }
 
-    fn reject_wsl_timeout(&self) -> AdmissionOutcome {
-        let hint = format!(
-            "WSL startup exceeded the request budget. Run {} or allow a longer timeout.",
-            Runtime::Wsl.doctor_command()
-        );
-        let mut out = ExecOutcome::failure(ErrorCode::WslDetectionTimeout, hint)
-            .with_audit_id(&self.req.audit_id)
-            .with_timing(self.elapsed_ms(), 0, self.foreground_budget_ms);
-        out.timed_out = true;
-        self.record_failure(out, "preflight-timeout")
-    }
-
     fn reject_host_detect_timeout(
         &self,
         detect_start: Instant,
@@ -343,7 +323,6 @@ impl<'a> AdmissionAuditCtx<'a> {
             Runtime::Bash => ErrorCode::BashDetectionTimeout,
             Runtime::Pwsh => ErrorCode::PwshDetectionTimeout,
             Runtime::Python => ErrorCode::PythonDetectionTimeout,
-            Runtime::Wsl => ErrorCode::WslDetectionTimeout,
         };
         let hint = if self.req.runtime == Runtime::Bash {
             "Checking Bash candidate paths did not finish in time. Verify that the Git installation and PATH directories are accessible, then retry.".to_string()
@@ -389,7 +368,6 @@ impl<'a> AdmissionAuditCtx<'a> {
 
 struct ResolvedRuntime {
     executable: PathBuf,
-    wsl_context: Option<WslContext>,
     env: Vec<(String, String)>,
     path_conversion: bool,
     known_python_dir: Option<PathBuf>,
@@ -418,66 +396,10 @@ where
 
 async fn resolve_runtime_stage(
     ctx: &mut AdmissionAuditCtx<'_>,
-    cwd_display: &mut String,
-    cwd_path: &mut PathBuf,
     cwd_probe_timeout: Duration,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
 ) -> Result<ResolvedRuntime, AdmissionOutcome> {
-    if ctx.req.runtime == Runtime::Wsl {
-        let budget = ctx.remaining_budget();
-        if budget.is_zero() {
-            return Err(ctx.reject_wsl_timeout());
-        }
-        let session_id = ctx.req.session_id;
-        let cwd_req = cwd_display.clone();
-        let probe_res = run_cancellable(cancel, shutdown, |tok| async move {
-            resolve_wsl_probe(session_id, &cwd_req, budget, tok).await
-        })
-        .await;
-        return match probe_res {
-            Err(StopCause::Closed) => {
-                Err(ctx.reject_closed("The session ended during WSL detection."))
-            }
-            Err(StopCause::Cancelled) => Err(ctx.reject_cancelled()),
-            Ok(Ok(probe)) => {
-                *cwd_display = probe.context.linux_cwd.clone();
-                *cwd_path = PathBuf::from(&probe.context.linux_cwd);
-                ctx.cwd_display = Some(cwd_display.clone());
-                Ok(ResolvedRuntime {
-                    executable: probe.executable,
-                    wsl_context: Some(probe.context),
-                    env: Vec::new(),
-                    path_conversion: false,
-                    known_python_dir: None,
-                })
-            }
-            Ok(Err(WslError {
-                error_code: ErrorCode::Cancelled,
-                ..
-            })) => {
-                if shutdown.is_cancelled() {
-                    Err(ctx.reject_closed("The session ended during WSL detection."))
-                } else {
-                    Err(ctx.reject_cancelled())
-                }
-            }
-            Ok(Err(WslError {
-                error_code: ErrorCode::WslDetectionTimeout,
-                ..
-            })) => Err(ctx.reject_wsl_timeout()),
-            Ok(Err(err)) => {
-                let mut out = ExecOutcome::failure(err.error_code, err.hint)
-                    .with_audit_id(&ctx.req.audit_id)
-                    .with_cwd(cwd_display.as_str());
-                if let Some(detail) = err.detail {
-                    out.stderr = detail;
-                }
-                Err(ctx.record_failure(out, "error"))
-            }
-        };
-    }
-
     let detect_budget = cwd_probe_timeout.min(ctx.remaining_budget());
     let detect_start = Instant::now();
     if detect_budget.is_zero() {
@@ -525,7 +447,6 @@ async fn resolve_runtime_stage(
             let py_dir = exe.parent().map(Path::to_path_buf);
             (exe, None, py_dir)
         }
-        Runtime::Wsl => unreachable!("handled above"),
     };
 
     let built = build_child_env(
@@ -540,7 +461,6 @@ async fn resolve_runtime_stage(
     }
     Ok(ResolvedRuntime {
         executable,
-        wsl_context: None,
         env: built.vars,
         path_conversion: built.path_conversion,
         known_python_dir,
@@ -612,29 +532,21 @@ pub async fn admit_execution(
     };
     let cwd_probe_timeout = Duration::from_millis(cwd_probe_ms);
 
-    let (mut cwd_path, mut cwd_display, mut cwd_verified) =
+    let (cwd_path, cwd_display, mut cwd_verified) =
         match resolve_cwd_stage(&mut ctx, workspace, &cancel, &shutdown).await {
             Ok(triple) => triple,
             Err(rejected) => return rejected,
         };
     ctx.cwd_display = Some(cwd_display.clone());
 
-    let runtime_res = match resolve_runtime_stage(
-        &mut ctx,
-        &mut cwd_display,
-        &mut cwd_path,
-        cwd_probe_timeout,
-        &cancel,
-        &shutdown,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(rejected) => return rejected,
-    };
+    let runtime_res =
+        match resolve_runtime_stage(&mut ctx, cwd_probe_timeout, &cancel, &shutdown).await {
+            Ok(resolved) => resolved,
+            Err(rejected) => return rejected,
+        };
 
     // Background checks cwd immediately unless already freshly verified; foreground re-checks after queue wait.
-    if req.run_in_background && req.runtime != Runtime::Wsl && !cwd_verified {
+    if req.run_in_background && !cwd_verified {
         let dir_start = Instant::now();
         let budget = ctx.remaining_budget();
         let budget_ms = duration_ms(budget);
@@ -670,7 +582,6 @@ pub async fn admit_execution(
         cwd: cwd_path,
         cwd_display,
         cwd_verified,
-        wsl_context: runtime_res.wsl_context,
         env: runtime_res.env,
         path_conversion: runtime_res.path_conversion,
         known_python_dir: runtime_res.known_python_dir,

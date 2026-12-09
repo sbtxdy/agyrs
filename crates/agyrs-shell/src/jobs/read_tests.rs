@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::Runtime;
 use crate::jobs::registry::RetainedLogRegistration;
 use crate::jobs::service::test_support::test_registry;
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding};
@@ -553,7 +554,6 @@ Start-Sleep -Milliseconds 150
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .unwrap();
     let job = reg
@@ -561,7 +561,6 @@ Start-Sleep -Milliseconds 150
             mode: JobMode::Background,
             audit_id: Some("aud-wait-out".to_string()),
             runtime: Runtime::Pwsh,
-            distro: None,
             command: "incremental output test".to_string(),
             cwd: r"C:\Temp".to_string(),
             handle,
@@ -660,7 +659,6 @@ Start-Sleep -Milliseconds 150
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .unwrap();
     let quiet_job = reg
@@ -668,7 +666,6 @@ Start-Sleep -Milliseconds 150
             mode: JobMode::Background,
             audit_id: Some("aud-wait-quiet".to_string()),
             runtime: Runtime::Bash,
-            distro: None,
             command: "ping 30".to_string(),
             cwd: r"C:\Temp".to_string(),
             handle: quiet_handle,
@@ -925,7 +922,6 @@ async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .unwrap();
     let job = reg
@@ -933,7 +929,6 @@ async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
             audit_id: Some("a-abort-err".to_string()),
             mode: crate::jobs::JobMode::Background,
             runtime: Runtime::Pwsh,
-            distro: None,
             command: "abort_on_error test".to_string(),
             cwd: std::env::temp_dir().display().to_string(),
             handle,
@@ -1194,7 +1189,6 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            wsl: None,
         })
         .unwrap();
         let job = reg
@@ -1202,7 +1196,6 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
                 mode: JobMode::Background,
                 audit_id: Some("a-vc-job".to_string()),
                 runtime: Runtime::Pwsh,
-                distro: None,
                 command: "verify_compact job_wait".to_string(),
                 cwd: std::env::temp_dir().display().to_string(),
                 handle,
@@ -1599,7 +1592,6 @@ async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_outpu
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .unwrap();
     let job = reg
@@ -1607,7 +1599,6 @@ async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_outpu
             mode: JobMode::Background,
             audit_id: Some("a-vc-running".to_string()),
             runtime: Runtime::Pwsh,
-            distro: None,
             command: "running verify_compact".to_string(),
             cwd: std::env::temp_dir().display().to_string(),
             handle,
@@ -2306,7 +2297,6 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .expect("wrap handle");
     let job = reg
@@ -2314,7 +2304,6 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
             audit_id: Some("a-wait-cursors".to_string()),
             mode: crate::jobs::JobMode::Background,
             runtime: Runtime::Pwsh,
-            distro: None,
             command: "wait cursors and timeout tail".to_string(),
             cwd: std::env::temp_dir().display().to_string(),
             handle,

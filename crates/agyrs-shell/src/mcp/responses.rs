@@ -127,9 +127,6 @@ pub(crate) fn retired_diagnostic_hint(tool_name: &str) -> Option<&'static str> {
         "doctor" => Some(
             "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.",
         ),
-        "wsl_doctor" => Some(
-            "MCP error -32602: Tool 'wsl_doctor' not found; moved to CLI: run 'agyrs wsl-doctor --json'.",
-        ),
         "port_listeners" => Some(
             "MCP error -32602: Tool 'port_listeners' not found; moved to CLI: run 'agyrs port-listeners <PORT> --json'.",
         ),

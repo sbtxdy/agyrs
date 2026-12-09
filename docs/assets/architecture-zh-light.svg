@@ -121,7 +121,7 @@
     <!-- Shell Core Box -->
     <rect x="22" y="44" width="464" height="52" rx="10" fill="#F8FAFC" stroke="rgba(2,132,199,0.4)" stroke-width="1"/>
     <text x="34" y="65" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#0369A1">原生进程隔离与流式解码底座</text>
-    <text x="34" y="84" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="11.5" fill="#475569">四壳冷启（Bash 49ms / Pwsh / Python / WSL2）· 句柄白名单 · 双层 Job Object</text>
+    <text x="34" y="84" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="11.5" fill="#475569">三壳冷启（Bash 49ms / Pwsh / Python）· 句柄白名单 · 双层 Job Object</text>
 
     
     <g transform="translate(22, 108)">
@@ -145,8 +145,8 @@
     <g transform="translate(22, 234)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(2,132,199,0.11)" stroke="rgba(2,132,199,0.4)" stroke-width="1"/>
-      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#0369A1">4 项原生 CLI 诊断</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#0F172A">doctor · wsl-doctor · port-listeners · file-locks</text>
+      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#0369A1">3 项原生 CLI 诊断</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#0F172A">doctor · port-listeners · file-locks</text>
     </g>
   </g>
 

@@ -1,6 +1,5 @@
 //! Lists all matching jobs and retained logs from a single registry snapshot.
 
-use crate::exec::Runtime;
 use crate::jobs::registry::{JobRecord, JobRegistry, JobStatus, RetainedLogRecord};
 use crate::jobs::service::{
     PayloadRenderOptions, attach_silence_report, directory_key, job_payload,
@@ -53,13 +52,6 @@ impl ListEntry {
         match self {
             Self::Job(j) => &j.cwd,
             Self::Log(l) => &l.cwd,
-        }
-    }
-
-    fn runtime(&self) -> Runtime {
-        match self {
-            Self::Job(j) => j.runtime,
-            Self::Log(l) => l.runtime,
         }
     }
 
@@ -144,8 +136,7 @@ pub fn list_job_summaries(
         }
         if let Some(ref target_cwd) = req.cwd
             && entry.cwd() != target_cwd.as_str()
-            && directory_key(entry.cwd(), entry.runtime())
-                != directory_key(target_cwd, entry.runtime())
+            && directory_key(entry.cwd()) != directory_key(target_cwd)
         {
             continue;
         }
@@ -207,6 +198,7 @@ pub fn list_job_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::Runtime;
     use crate::jobs::registry::{JobMode, JobRegistration, RetainedLogRegistration};
     use crate::jobs::service::test_support::{spawn_test_handle, system_exe, test_registry};
     use crate::output::{OutputChannel, StreamEncoding};
@@ -229,7 +221,6 @@ mod tests {
             mode: JobMode::Background,
             audit_id: audit_id.map(str::to_string),
             runtime: Runtime::Bash,
-            distro: None,
             command: command_label.to_string(),
             cwd: cwd.to_string(),
             handle,
@@ -330,174 +321,17 @@ mod tests {
         assert_eq!(bounded["logs"][0].as_object().unwrap().len(), 1);
         assert_eq!(bounded["logs"][0]["log_id"], l1.log_id);
         assert!(bounded.get("next_cursor").is_none());
-
-        // 5. WSL directory_key preserves case and trailing space while trimming only trailing '/'.
-        assert_eq!(directory_key("/tmp/Demo /", Runtime::Wsl), "/tmp/Demo ");
-        assert_eq!(directory_key("/tmp/demo/", Runtime::Wsl), "/tmp/demo");
-        assert_ne!(
-            directory_key("/tmp/Demo", Runtime::Wsl),
-            directory_key("/tmp/demo", Runtime::Wsl)
-        );
     }
 
     #[tokio::test]
     async fn job_list_sees_retained_job_immediately_after_exit_notification() {
-        use crate::env::detect_python;
-        use crate::exec::{
-            ProcessHandle, ProcessHandleArgs, drain_session_daemons_sync,
-            spawn_mock_session_guard_for_test,
-        };
+        use crate::exec::{ProcessHandle, ProcessHandleArgs};
         use crate::win32::{SpawnSpec, spawn_process};
-        use std::path::PathBuf;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::Duration;
-        use tokio_util::sync::CancellationToken;
-
-        let py_script = concat!(
-            "import sys, time\n",
-            "sys.stdout.write('ready\\n'); sys.stdout.flush()\n",
-            "for line in sys.stdin:\n",
-            "    parts = line.strip().split(' ')\n",
-            "    if parts[0] == 'WATCH' and len(parts) == 2:\n",
-            "        time.sleep(0.06)\n",
-            "        sys.stdout.write('RETAINED ' + parts[1] + '\\n'); sys.stdout.flush()\n",
-        );
-        let ps_script = r#"
-[Console]::Out.Write("ready`n"); [Console]::Out.Flush()
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  $parts = $line.Split(' ', 3)
-  if ($parts[0] -eq 'WATCH') {
-    Start-Sleep -Milliseconds 60
-    [Console]::Out.Write("RETAINED $($parts[1])`n"); [Console]::Out.Flush()
-  }
-}
-"#;
-        let (exe, args) = if let Ok(py) =
-            detect_python(false, Duration::from_secs(5), CancellationToken::new()).await
-        {
-            (
-                py,
-                vec!["-u".to_string(), "-c".to_string(), py_script.to_string()],
-            )
-        } else {
-            let ps = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
-            assert!(
-                ps.is_file(),
-                "Python or Windows PowerShell must exist for mock guard"
-            );
-            (
-                ps,
-                vec![
-                    "-NoProfile".to_string(),
-                    "-NonInteractive".to_string(),
-                    "-Command".to_string(),
-                    ps_script.to_string(),
-                ],
-            )
-        };
-
-        let session_id = 930_000_001;
-        let distro = "MockRetainRaceDistro";
-        let guard = spawn_mock_session_guard_for_test(session_id, distro, exe, args);
-        assert!(
-            guard.wait_ready_blocking(Duration::from_secs(10)),
-            "mock session guard must become ready"
-        );
-        let unit_name = "agyrs-shell-retain-race-u1";
-        let wsl_ctrl = guard.bind_control(
-            PathBuf::from(r"C:\__agyrs_shell_nonexistent_wsl__.exe"),
-            distro,
-            unit_name,
-        );
 
         let cmd_exe = system_exe("cmd.exe");
         assert!(cmd_exe.is_file(), "cmd.exe must exist");
-        let spawned = spawn_process(&SpawnSpec {
-            executable: cmd_exe.clone(),
-            args: vec!["/d".to_string(), "/c".to_string(), "exit 0".to_string()],
-            cwd: std::env::temp_dir(),
-            env: Vec::new(),
-            has_stdin: false,
-            merge_stderr: false,
-            use_job: true,
-        })
-        .expect("spawn fast-exiting direct shell");
-        let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-            spawned,
-            runtime: Runtime::Wsl,
-            cwd: std::env::temp_dir(),
-            merge_stderr: false,
-            stdout_encoding: StreamEncoding::Auto,
-            stderr_encoding: StreamEncoding::Auto,
-            strip_ansi: true,
-            spill_dir: None,
-            stdout_tap: None,
-            stderr_tap: None,
-            stdin_bytes: None,
-            temp_script: None,
-            wsl: Some(Arc::clone(&wsl_ctrl)),
-        })
-        .unwrap();
 
-        let reg = test_registry();
-        let job = reg
-            .register_job(JobRegistration {
-                mode: JobMode::Background,
-                audit_id: Some("aud-retain-race".to_string()),
-                runtime: Runtime::Wsl,
-                distro: Some(distro.to_string()),
-                command: "echo fast-exit &".to_string(),
-                cwd: "/tmp".to_string(),
-                handle,
-                requested_timeout_ms: 0,
-                queued_ms: 0,
-                warnings: Vec::new(),
-                spawn_error: None,
-            })
-            .unwrap();
-
-        let stop_poll = Arc::new(AtomicBool::new(false));
-        let min_active = Arc::new(AtomicUsize::new(usize::MAX));
-        let poller_stop = Arc::clone(&stop_poll);
-        let poller_min = Arc::clone(&min_active);
-        let poller_reg = reg.clone();
-        let poller = tokio::spawn(async move {
-            while !poller_stop.load(Ordering::Acquire) {
-                let snap = list_job_summaries(&poller_reg, &JobListRequest::default(), None);
-                let active = snap["active_total"].as_u64().unwrap_or(0) as usize;
-                poller_min.fetch_min(active, Ordering::AcqRel);
-                assert_eq!(
-                    snap["jobs"].as_array().unwrap().len(),
-                    1,
-                    "job must stay visible across settlement: {snap}"
-                );
-                tokio::task::yield_now().await;
-            }
-        });
-
-        job.wait_finished().await;
-        let immediate = list_job_summaries(&reg, &JobListRequest::default(), None);
-        stop_poll.store(true, Ordering::Release);
-        poller.await.unwrap();
-
-        assert_eq!(
-            min_active.load(Ordering::Acquire),
-            1,
-            "job_list must never observe transient active_total: 0 across exit transition"
-        );
-        assert_eq!(immediate["active_total"], 1, "immediate={immediate}");
-        assert_eq!(immediate["running_total"], 0, "immediate={immediate}");
-        let rows = immediate["jobs"].as_array().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["job_id"], job.job_id);
-        assert_eq!(rows[0]["status"], "exited");
-        assert_eq!(rows[0]["still_running"], false);
-
-        drain_session_daemons_sync(session_id);
-        let _ = guard.monitor.join();
-        assert!(reg.discard_evicted_job(&job.job_id) || reg.get_job(&job.job_id).is_some());
-
-        // Also verify Windows CommandJob with a live background descendant stays retained.
+        // Verify Windows CommandJob with a live background descendant stays retained.
         let reg_win = test_registry();
         let spawned_win = spawn_process(&SpawnSpec {
             executable: cmd_exe,
@@ -526,7 +360,6 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            wsl: None,
         })
         .unwrap();
         let job_win = reg_win
@@ -534,7 +367,6 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 mode: JobMode::Background,
                 audit_id: Some("aud-win-retain".to_string()),
                 runtime: Runtime::Bash,
-                distro: None,
                 command: "ping &".to_string(),
                 cwd: std::env::temp_dir().display().to_string(),
                 handle: handle_win,

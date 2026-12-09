@@ -70,14 +70,6 @@ impl RegistryState {
 
     pub(super) fn prune_settled_evicted_controls(&mut self) {
         self.evicted_controls.retain(|_, job| {
-            if let Some(wsl) = job.handle.wsl_control() {
-                if wsl.is_confirmed_stopped() {
-                    job.evicted_control.store(false, Ordering::Release);
-                    job.clear_retained_descendants();
-                    return false;
-                }
-                return true;
-            }
             if job.handle.command_job().is_some() && probe_windows_descendants(job) == Some(false) {
                 job.evicted_control.store(false, Ordering::Release);
                 job.clear_retained_descendants();
@@ -96,17 +88,6 @@ impl RegistryState {
                 .iter()
                 .filter_map(|id| self.jobs.get(id))
                 .filter(|job| {
-                    if let Some(wsl) = job.handle.wsl_control() {
-                        if wsl.is_confirmed_stopped() {
-                            job.clear_retained_descendants();
-                            return false;
-                        }
-                        if wsl.has_live_wsl_members() == Some(true) {
-                            job.retained_descendants.store(true, Ordering::Release);
-                            return true;
-                        }
-                        return job.has_retained_descendants();
-                    }
                     if !job.has_retained_descendants() {
                         return false;
                     }
@@ -211,19 +192,7 @@ fn probe_windows_descendants(job: &JobRecord) -> Option<bool> {
 }
 
 fn has_managed_tree_control(job: &JobRecord) -> bool {
-    if job.handle.command_job().is_some() && job.handle.wsl_control().is_none() {
-        return !matches!(probe_windows_descendants(job), Some(false));
-    }
-    if let Some(wsl) = job.handle.wsl_control() {
-        if wsl.is_confirmed_stopped() {
-            return false;
-        }
-        return match wsl.has_live_wsl_members() {
-            Some(true) | None => true,
-            Some(false) => job.killed_by().is_none() || job.kill_failed(),
-        };
-    }
-    false
+    job.handle.command_job().is_some() && !matches!(probe_windows_descendants(job), Some(false))
 }
 
 fn evict_history_job(st: &mut RegistryState, id: &str, actions: &mut Vec<EvictionPostAction>) {
@@ -381,15 +350,9 @@ pub(super) fn finalize_job_record(
         (None, None)
     };
 
-    // Synchronously seed Windows / WSL retained-descendant flag before notifying waiters so
+    // Synchronously seed Windows retained-descendant flag before notifying waiters so
     // `active_total` reflects live descendants immediately upon settlement.
-    if job.handle.command_job().is_some() && job.handle.wsl_control().is_none() {
-        if probe_windows_descendants(job) == Some(true) {
-            job.retained_descendants.store(true, Ordering::Release);
-        }
-    } else if let Some(wsl) = job.handle.wsl_control()
-        && wsl.has_live_wsl_members() == Some(true)
-    {
+    if job.handle.command_job().is_some() && probe_windows_descendants(job) == Some(true) {
         job.retained_descendants.store(true, Ordering::Release);
     }
 

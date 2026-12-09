@@ -1,7 +1,7 @@
 //! Shared job/log service types, payload rendering helpers, working-directory
 //! normalization, and re-exports for the read, wait, list, and kill services.
 
-use crate::exec::{ProcessHandle, Runtime};
+use crate::exec::ProcessHandle;
 use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
 use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
 use crate::output::{
@@ -226,7 +226,6 @@ pub(crate) fn job_payload_with_snapshot(
         still_running: running,
         mode: job.mode.as_str(),
         shell: job.runtime.as_str(),
-        distro: job.distro.as_deref(),
         command: opts.include_command.then_some(job.command.as_str()),
         cwd: &job.cwd,
         pid: job.pid(),
@@ -569,19 +568,11 @@ pub fn suggested_log_page_bytes_with_encoding(
 
 /// Normalize a working directory path for `job_list.cwd` matching.
 ///
-/// - WSL preserves exact case and trailing spaces, trimming only trailing `/`.
-/// - Windows normalizes `/` and `\`, resolves `.` / `..`, lowercases, and trims a trailing `\`
-///   unless the path is a drive/UNC root.
-pub fn directory_key(path: &str, runtime: Runtime) -> String {
+/// Normalizes `/` and `\`, resolves `.` / `..`, lowercases, and trims a trailing `\`
+/// unless the path is a drive/UNC root.
+pub fn directory_key(path: &str) -> String {
     if path.is_empty() {
         return String::new();
-    }
-    if runtime == Runtime::Wsl {
-        let trimmed = path.trim_end_matches('/');
-        if trimmed.is_empty() && path.starts_with('/') {
-            return "/".to_string();
-        }
-        return trimmed.to_string();
     }
     let (root, collapsed) = collapse_windows_path(path);
     let lower = format!("{root}{collapsed}").to_lowercase();
@@ -640,7 +631,6 @@ pub(crate) mod test_support {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            wsl: None,
         })
         .unwrap()
     }

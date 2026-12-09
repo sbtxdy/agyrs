@@ -1,4 +1,4 @@
-//! Tier 4 host, WSL 2, TCP listener, and Restart Manager file-lock diagnostics
+//! Tier 4 host, TCP listener, and Restart Manager file-lock diagnostics
 //! plus session-scoped probe cancellation tracking.
 
 mod doctor;
@@ -6,7 +6,6 @@ mod doctor_probes;
 mod pwsh_which;
 mod system_checks;
 mod tracker;
-mod wsl_doctor;
 
 pub use doctor::{
     DOCTOR_TOOLS, DoctorQuery, DoctorReport, HomeEncodingCheck, JobObjectCheck, PathConversionInfo,
@@ -20,7 +19,6 @@ pub use system_checks::{
     parse_netsh_excluded_ranges,
 };
 pub use tracker::DiagnosticsTracker;
-pub use wsl_doctor::{WslDoctorDetails, WslDoctorReport, diagnose_wsl};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};

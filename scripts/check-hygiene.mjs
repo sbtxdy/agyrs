@@ -643,7 +643,6 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#2", name: "transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_permanent_failures" },
   { id: "#3", name: "local_apply_with_dir_policy_notifies_resident_ipc_cache" },
   { id: "#4", name: "batch_cat_file_kills_stalled_child_without_stdin_pipe_deadlock" },
-  { id: "#5", name: "wsl_session_guard_marks_unhealthy_on_timeout_and_deducts_admission_budget" },
   { id: "#6", name: "supervisor_recovers_from_active_worker_broken_pipe_without_exiting" },
   { id: "#7a", name: "checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readonly_guards" },
   { id: "#7b", name: "aliased_workspace_accepts_canonical_paths_verify_cwd_and_checkpoint_paths" },
@@ -666,7 +665,6 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#23", name: "log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits" },
   { id: "#24", name: "drain_status_counts_active_ipc_and_inline_verify_calls" },
   { id: "#25", name: "ipc_server_handle_tracks_in_flight_calls_across_request_lifecycle" },
-  { id: "#26", name: "wsl_short_grace_window_timeout_does_not_mark_shared_guard_unhealthy" },
   { id: "#27", name: "port_wait_waits_for_job_finalization_on_fast_crash" },
   { id: "#28", name: "exec_batch_fits_multiple_handoffs_within_compact_screen_budget" },
   { id: "#29", name: "compacts_rust_173_non_assertion_panic_keeping_payload_line" },
@@ -675,7 +673,6 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#32", name: "job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail" },
   { id: "#33", name: "detect_retries_transiently_slow_local_dir_within_remaining_budget" },
   { id: "#34", name: "worker_mode_stdin_eof_drains_in_flight_ipc_inline_verify_before_closing_shell" },
-  { id: "#35", name: "wsl_short_cwd_budget_with_active_sibling_does_not_evict_shared_guard" },
   { id: "#36", name: "text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abort_wait" },
   { id: "#37", name: "exec_filter_regex_keeps_earliest_matches_when_exceeding_preview_budget" },
   { id: "#38", name: "historical_and_staged_callers_follow_the_diff_endpoint" },
@@ -1527,7 +1524,7 @@ function parseRustStringSlice(src, name, fileRel) {
 }
 
 export function checkCliOnlyToolsLockstep(ipcOnlyCodeTools, psCliOnlyTools) {
-  const expected = [...ipcOnlyCodeTools, "doctor", "wsl_doctor", "port_listeners", "file_locks"];
+  const expected = [...ipcOnlyCodeTools, "doctor", "port_listeners", "file_locks"];
   const diff = diffSets(psCliOnlyTools, expected);
   if (diff.ok) return [];
   const details = [];
@@ -1650,7 +1647,7 @@ function checkReachableExitsAndProvenance(ssot) {
 
   // 5b. Code engine production string literals must never point at CLI-only MCP tools hidden by default.
   const hiddenDiagHintRe =
-    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|wsl_doctor|diff_impact|dep_graph|affected_tests|symbol_refs|repo_map|pack_context)`?\b[^"\n]*"/i;
+    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|diff_impact|dep_graph|affected_tests|symbol_refs|repo_map|pack_context)`?\b[^"\n]*"/i;
   for (const crateName of CODE_ENGINE_CRATES) {
     const srcDir = path.join(ROOT, "crates", crateName, "src");
     for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
@@ -1942,16 +1939,16 @@ function checkDocDriftAndOrphans() {
     },
     {
       re: /diagnostics.*re-enabled on MCP/i,
-      fix: "Diagnostics are CLI-only (`agyrs doctor|wsl-doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
+      fix: "Diagnostics are CLI-only (`agyrs doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
     },
     {
       re: /\b(?:agyrs-code|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
       fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
     },
     {
-      re: /`(?:wsl_doctor|port_listeners|file_locks)`/,
+      re: /`(?:port_listeners|file_locks)`/,
       only: new Set(["README.md", "README.zh-CN.md"]),
-      fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `wsl-doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
+      fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
     },
     {
       re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec|maxChars|wordBoundary|outputMode|caseSensitive|dryRun|bestEffort|showDiff|rollbackOnVerifyFail|verifyTimeoutMs|maxVerifyChars|renameTo|endTarget|exportedOnly|withTests|withCallers|detectCycles|verifyCompact|tailLines|filterRegex)\b|\bverify\.cwd\b/,

@@ -45,11 +45,6 @@ pub fn cmd_executable_from<S: AsRef<str>>(get: impl Fn(&str) -> Option<S>) -> Pa
     system32_dir_from(get).join("cmd.exe")
 }
 
-/// Resolve `wsl.exe` (`<WindowsRoot>\System32\wsl.exe`).
-pub fn wsl_executable() -> PathBuf {
-    system_tool(&["wsl.exe"])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +86,5 @@ mod tests {
                 .join("System32")
                 .join("cmd.exe")
         );
-        assert!(wsl_executable().ends_with("wsl.exe"));
     }
 }

@@ -113,7 +113,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | **Fault Injection: Syntax & Compile Fail** | No gate / no rollback (dirty disk) | Written to disk / no rollback (`isError: false`) | **Strict syntax checking blocked the edit. With rollback enabled, failed verification restored the original files.** |
 | **51-Test Output Compaction** (`cargo test`) | Raw `5.0 KB` (66 lines) | `258 B` (grabbed doc-tests `0 passed`) | **`425 B`** (accurate `51 passed` + `log_read` paging) |
 | **Short Command & 4-Way Parallel Gate** | `pwsh` `276 ms` / 4× `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
-| **Background Jobs, Multi-Shell & Diagnostics** | `pwsh` only, no lock tool | Short sync `run_checks` only | **Bash/Pwsh/Py/WSL + `job_*` + 4 CLI diags + redaction** |
+| **Background Jobs, Multi-Shell & Diagnostics** | `pwsh` only, no lock tool | Short sync `run_checks` only | **Bash/Pwsh/Py + `job_*` + 3 CLI diags + redaction** |
 
 > **Fair Trade-Offs**: `agy-fast` shines for zero-compile pure-Node deployment, an ultra-slim `5.2 KB` schema, built-in `fuzzy`, and ~30 ms less overhead on bare synchronous `run_checks`. For just `+1.4 KB` of eager footprint, `agyrs` delivers in-memory search/outline speeds (6×–31× faster), real Tree-sitter accuracy, atomic fault rollback, architecture-level analysis, and full Windows shell & diagnostics governance.
 
@@ -132,7 +132,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 - **Persistent RAM Workspace Engine**: OS file watcher (`notify`) + sharded trigram index + LRU content & AST caches with synchronous write-through invalidation on edits and rollbacks.
 - **Zero-LSP Code Intelligence**: Bundled Tree-sitter grammars + lightweight scanners for 32-language symbol outlines, API signature skeletons, comment/string AST filtering, `agyrs diff-impact` caller blast radius, `agyrs dep-graph` Tarjan cycle detection, `agyrs refs` import-ranked symbol references, `agyrs repo-map` PageRank skeleton maps, and `agyrs pack` dependency-aware context bundling.
 - **Atomic Multi-File Transactions**: Two-phase CAS edits, cross-process write locks, pre-commit Tree-sitter checks (`syntax_check` defaults to `warn`, `strict` blocks new syntax errors), reverse rollback, lossless UTF-16 BOM / CRLF preservation, workspace `cwd` write & `verify_cwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root workspace siblings, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), configurable session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`), and inline `verify` (`rollback_on_verify_fail: true` restores committed edits on failure, default `false`).
-- **Native Windows Process & Handle Isolation**: Clean cold-spawn execution across 4 runtimes (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, fail-closed boolean env gates, 4 profile-scoped MCP Skill Prompts & Resources (`skill://agyrs-*/SKILL.md`), and sub-millisecond Win32 port/file-lock diagnostics.
+- **Native Windows Process & Handle Isolation**: Clean cold-spawn execution across 3 runtimes (zero idle warm-pool processes), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, automatic audit redaction, fail-closed boolean env gates, 4 profile-scoped MCP Skill Prompts & Resources (`skill://agyrs-*/SKILL.md`), and sub-millisecond Win32 port/file-lock diagnostics.
 
 ## Tool Reference
 
@@ -160,11 +160,11 @@ Exact parameters, limits, and schemas are introspectable via `agyrs schema [TOOL
 
 | Tool (MCP / CLI) | Capability | Key Features |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`, `wsl`; `direct_spawn` fast path (`AGYRS_SHELL_DIRECT_SPAWN`); UTF-8/GB18030/UTF-16LE streaming decode; `options.verify_compact` compaction & `options.digest` structure digest; MCP hands off a running command when `foreground_wait_ms` expires or the call is cancelled. Reaching `timeout_ms` triggers process-tree termination. One-shot CLI waits for completion and stops the tree on cancellation |
+| `exec` / `agyrs exec` | Foreground command execution | `bash`, `pwsh`, `python`; `direct_spawn` fast path (`AGYRS_SHELL_DIRECT_SPAWN`); UTF-8/GB18030/UTF-16LE streaming decode; `options.verify_compact` compaction & `options.digest` structure digest; MCP hands off a running command when `foreground_wait_ms` expires or the call is cancelled. Reaching `timeout_ms` triggers process-tree termination. One-shot CLI waits for completion and stops the tree on cancellation |
 | `exec_batch` | Parallel or sequential command gates | Concurrent runs, lightweight DAG (`id`/`after`/`after_any`, `$OUT_<id>`/`$FILE_<id>`), or sequential gates (`concurrency: 1`, `fail_fast` active abort, `omit_passing_output`, per-command `options` overrides, `verify_compact: "on_fail"`, `options.digest`) |
 | `log_read` | Snapshot, byte paging & RE2 regex filtering | Spill-backed logs, dynamic compact screen fit, `options.verify_compact` / `options.digest`, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | Managed background jobs | `ready.text` / `ready.port` (kernel TCP ownership check), `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup |
-| `agyrs doctor` / `wsl-doctor` / `port-listeners` / `file-locks` | Read-only Windows & WSL 2 diagnostics | Native CLI subcommands (`--json`) for host, WSL 2, TCP ports, and file locks |
+| `agyrs doctor` / `port-listeners` / `file-locks` | Read-only Windows diagnostics | Native CLI subcommands (`--json`) for host, TCP ports, and file locks |
 
 ## Dual-Shell CLI Quickstart
 

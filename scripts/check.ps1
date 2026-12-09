@@ -9,8 +9,6 @@ param(
 
     [switch]$WithE2e,
 
-    [switch]$SkipWslTests,
-
     [switch]$StrictTools,
 
     [switch]$RequireCargoDeny,
@@ -339,16 +337,11 @@ try {
                 Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
                 Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
                 $prevShellBin = $env:AGYRS_SHELL_BIN
-                $prevSkipWsl = $env:AGYRS_SHELL_SKIP_WSL_TESTS
                 try {
                     $env:AGYRS_SHELL_BIN = "./target/release/agyrs.exe"
-                    if ($SkipWslTests) {
-                        $env:AGYRS_SHELL_SKIP_WSL_TESTS = "1"
-                    }
                     Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs"
                 } finally {
                     if ($null -eq $prevShellBin) { Remove-Item Env:AGYRS_SHELL_BIN -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_BIN = $prevShellBin }
-                    if ($null -eq $prevSkipWsl) { Remove-Item Env:AGYRS_SHELL_SKIP_WSL_TESTS -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_SKIP_WSL_TESTS = $prevSkipWsl }
                 }
             }
             if ($DegradedSteps.Count -gt 0) {

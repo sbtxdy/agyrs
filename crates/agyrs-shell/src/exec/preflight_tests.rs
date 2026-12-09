@@ -72,34 +72,6 @@ fn rejects_incomplete_unc_path() {
     ));
 }
 
-#[test]
-fn normalizes_and_validates_wsl_cwds() {
-    assert_eq!(normalize_wsl_cwd("/home/dev/app").unwrap(), "/home/dev/app");
-    assert_eq!(
-        normalize_wsl_cwd("   /tmp/my folder  ").unwrap(),
-        "/tmp/my folder  "
-    );
-    assert_eq!(
-        normalize_wsl_cwd(r"D:\workspace\repo").unwrap(),
-        r"D:\workspace\repo"
-    );
-    assert_eq!(normalize_wsl_cwd("d:").unwrap(), r"D:\");
-    assert_eq!(normalize_wsl_cwd("C:/Users/dev").unwrap(), "C:/Users/dev");
-
-    for bad in [
-        "~",
-        "  ~  ",
-        "~/project",
-        "~\\docs",
-        "//server/share",
-        "rel/dir",
-        "",
-    ] {
-        let err = normalize_wsl_cwd(bad).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::InvalidCwd, "input={bad:?}");
-    }
-}
-
 #[tokio::test]
 async fn checks_windows_cwd_existence_file_and_cancellation() {
     let dir = std::env::temp_dir().join(format!("gitbash-cwd-check-{}", Uuid::new_v4()));

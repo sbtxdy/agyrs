@@ -113,7 +113,7 @@ node scripts/verify-install.mjs --check-source
 | **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **严格语法检查在落盘前拦截了错误。启用回滚后，编译校验失败会恢复原文件。** |
 | **51 个单测输出降噪**（`cargo test`） | 全量 `5.0 KB`（66 行） | `258 B`（误抓末尾 Doc-tests 报 `0 passed`） | **`425 B`**（准确聚合 `51 passed` + `log_read` 反查） |
 | **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
-| **后台作业、四壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py/WSL + `job_*` + 4 项诊断 + 脱敏审计** |
+| **后台作业、三壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py + `job_*` + 3 项诊断 + 脱敏审计** |
 
 > **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**、独有 `fuzzy` 工具以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 用多出约 `1.4 KB` 的常驻上下文，换来了内存级搜索/大纲速度（6×–31×）、真正的 AST 精度、原子容错安全网、架构级分析与完整 Windows 终端治理。
 
@@ -132,7 +132,7 @@ node scripts/verify-install.mjs --check-source
 - **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
 - **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`agyrs diff-impact` 调用方影响面、`agyrs dep-graph` Tarjan 环检测、`agyrs refs` 导入优先级符号引用、`agyrs repo-map` PageRank 骨架图与 `agyrs pack` 依赖闭包打包。
 - **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 检查（`syntax_check` 默认 `warn`，设为 `strict` 时拦截新增语法错误）、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verify_cwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail` 默认 `false`，设为 `true` 时校验失败会撤回本次编辑）。
-- **原生 Windows 进程与句柄隔离**：四运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、布尔环境变量失败即闭（fail-closed）校验、按 profile 与只读权限作用域裁剪的 4 份 MCP Skill Prompt/Resource（`skill://agyrs-*/SKILL.md`）、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
+- **原生 Windows 进程与句柄隔离**：三运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、布尔环境变量失败即闭（fail-closed）校验、按 profile 与只读权限作用域裁剪的 4 份 MCP Skill Prompt/Resource（`skill://agyrs-*/SKILL.md`）、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
 
 ## 工具能力一览
 
@@ -160,11 +160,11 @@ node scripts/verify-install.mjs --check-source
 
 | 工具（MCP / CLI） | 核心功能 | 关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`/`wsl`、`direct_spawn` 直启（`AGYRS_SHELL_DIRECT_SPAWN`）、UTF-8/GB18030/UTF-16LE 流式防乱码、`options.verify_compact` 构建压噪与 `options.digest` 结构摘要。MCP 前台等待 `foreground_wait_ms` 到期或调用被取消时，可将仍在运行的命令交给后台。命令达到 `timeout_ms` 时会尝试终止进程树。一次性 CLI 等待命令结束，取消时终止进程树 |
+| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`、`direct_spawn` 直启（`AGYRS_SHELL_DIRECT_SPAWN`）、UTF-8/GB18030/UTF-16LE 流式防乱码、`options.verify_compact` 构建压噪与 `options.digest` 结构摘要。MCP 前台等待 `foreground_wait_ms` 到期或调用被取消时，可将仍在运行的命令交给后台。命令达到 `timeout_ms` 时会尝试终止进程树。一次性 CLI 等待命令结束，取消时终止进程树 |
 | `exec_batch` | 并行或串行命令门禁 | 并发执行、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）或串行门禁（`concurrency: 1`、`fail_fast` 主动中止在途项、`omit_passing_output`、逐项 `options` 覆盖、`verify_compact: "on_fail"`、`options.digest`） |
 | `log_read` | 日志快照、分页续读与 RE2 正则筛选 | 磁盘转存分页、动态紧凑首屏拟合、`options.verify_compact` / `options.digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
-| `agyrs doctor` / `wsl-doctor` / `port-listeners` / `file-locks` | 原生只读体检与故障排查 | 原生 CLI 子命令（支持 `--json`），覆盖宿主环境、WSL 2、端口占用与文件锁 |
+| `agyrs doctor` / `port-listeners` / `file-locks` | 原生只读体检与故障排查 | 原生 CLI 子命令（支持 `--json`），覆盖宿主环境、端口占用与文件锁 |
 
 ## 双壳 CLI 速查
 

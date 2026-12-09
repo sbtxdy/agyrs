@@ -81,8 +81,6 @@ pub(crate) struct JobMetadataPayload<'a> {
     pub mode: &'static str,
     pub shell: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub distro: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<&'a str>,
     pub cwd: &'a str,
     pub pid: u32,

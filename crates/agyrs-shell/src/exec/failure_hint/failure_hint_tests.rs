@@ -122,7 +122,7 @@ fn extracts_tcp_udp_and_named_pipe_10048_conflicts() {
 }
 
 #[test]
-fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
+fn diagnoses_store_python_and_encoding_override() {
     // Store Python alias
     let mut py = base_ctx(
         "python -c 'print(1)'",
@@ -132,12 +132,6 @@ fn diagnoses_store_python_wsl_crlf_and_encoding_override() {
     py.known_python_dir = Some(Path::new(r"C:\Python312"));
     let py_hint = diagnose_failure_hint(&py).unwrap();
     assert!(py_hint.contains(r"C:\Python312"));
-
-    // WSL CRLF
-    let mut wsl = base_ctx("echo hi\r\necho bye\r\n", "bash: line 1: syntax error\n");
-    wsl.runtime = Runtime::Wsl;
-    wsl.exit_code = 2;
-    assert!(diagnose_failure_hint(&wsl).unwrap().contains("CRLF"));
 
     // Encoding override hint: split stream with non-zero stderr hints stderr_encoding,
     // and only hints stdout_encoding when stderr has 0 bytes!
@@ -273,7 +267,6 @@ fn detects_only_long_standalone_sleep_commands() {
         Runtime::Bash
     ));
     assert!(is_long_standalone_sleep("sleep.exe 1m", Runtime::Bash));
-    assert!(is_long_standalone_sleep("sleep 0.5m", Runtime::Wsl));
     assert!(is_long_standalone_sleep(
         "Start-Sleep -Seconds 25",
         Runtime::Pwsh

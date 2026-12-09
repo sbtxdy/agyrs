@@ -1,6 +1,6 @@
 ---
 name: agyrs-shell
-description: Windows shell MCP server (bash/pwsh/python/wsl) with foreground handoff, log_read paging, job_* management, and CLI host diagnostics.
+description: Windows shell MCP server (bash/pwsh/python) with foreground handoff, log_read paging, job_* management, and CLI host diagnostics.
 ---
 
 # agyrs-shell
@@ -16,7 +16,6 @@ Check the current session's `tools/list` before using any MCP route in this guid
 | Windows: Git, builds, tests, native CLI | `{"command":"git status --short","cwd":"D:/projects/demo"}` | Default `shell: "bash"`; pass `login: true` at top level. |
 | PowerShell 7, COM/CIM, bulk walks/stats | `{"shell":"pwsh","cwd":"D:/repo","command":"..."}` | Prefer `pwsh`/`python`/`rg`/`fd` over subprocesses in Bash loops. |
 | Python scripts, structured data transforms | `{"shell":"python","cwd":"D:/repo","command":"..."}` | Runs `-X utf8 -u`; up to 1 MiB UTF-8 via `stdin` (pipe closes after write). |
-| Linux filesystem / toolchains / explicit WSL | `{"shell":"wsl","cwd":"/home/me/app","command":"..."}` | Check guest via `agyrs wsl-doctor --json`. Wait via `ready.text`; collect shutdown logs via `job_kill` (`graceful_ms`) → `log_read` on original `job_id`. |
 
 **Path & env rules**:
 - Every call starts a fresh process; set `cwd` and use relative paths.
@@ -54,7 +53,6 @@ Run Windows diagnostics from the CLI.
 
 ```bash
 agyrs doctor --json                                 # optional: --cwd <DIR> --which <CMD> --which-shell bash|pwsh
-agyrs wsl-doctor --json                             # optional: --cwd <DIR>
 agyrs port-listeners <PORT> --check-excluded --json # Windows TCP listeners + excluded ranges
 agyrs file-locks "<ABS_PATH>" --json                # up to 16 processes holding file handles
 ```

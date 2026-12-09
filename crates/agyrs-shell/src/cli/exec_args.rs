@@ -25,7 +25,7 @@ pub struct ExecArgs {
     /// Command source to execute (named mode)
     #[arg(long, value_name = "CMD")]
     pub command: Option<String>,
-    /// Target runtime: bash, pwsh, python, or wsl
+    /// Target runtime: bash, pwsh, or python
     #[arg(long, value_name = "SHELL")]
     pub shell: Option<String>,
     /// Working directory path
@@ -34,7 +34,7 @@ pub struct ExecArgs {
     /// Execution lifetime timeout in milliseconds (1000-3600000)
     #[arg(long, value_name = "MS")]
     pub timeout_ms: Option<u64>,
-    /// Start Bash/WSL as a login shell (`-lc`)
+    /// Start Bash as a login shell (`-lc`)
     #[arg(long)]
     pub login: bool,
     /// UTF-8 stdin text supplied to the child process (<= 1 MiB)

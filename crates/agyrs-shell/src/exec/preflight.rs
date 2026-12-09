@@ -1,10 +1,10 @@
-//! Working directory normalization and bounded async preflight validation for Windows and WSL.
+//! Working directory normalization and bounded async preflight validation for Windows.
 
 use crate::env::{StatError, filesystem_root, shared_stat_info};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::win_path::{
-    collapse_windows_segments, has_drive_prefix, has_drive_root_prefix, is_bare_drive,
-    is_network_path, is_root_relative, parse_msys_drive_path, split_windows_root,
+    collapse_windows_segments, has_drive_prefix, is_bare_drive, is_network_path, is_root_relative,
+    parse_msys_drive_path, split_windows_root,
 };
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -76,7 +76,6 @@ fn resolve_base_dir(base: Option<&Path>) -> PathBuf {
 
 const WINDOWS_CWD_HINT: &str =
     "Set cwd to an existing, accessible directory. The command was not started.";
-const WSL_CWD_HINT: &str = "Use an absolute Linux directory or a Windows drive path for WSL.";
 
 fn lexical_clean_windows(raw: &str) -> PathBuf {
     let slashed = raw.replace('/', "\\");
@@ -260,72 +259,6 @@ pub async fn check_windows_cwd(
             WINDOWS_CWD_HINT,
         )),
     }
-}
-
-/// Normalize and validate a requested WSL working directory.
-///
-/// - Leading whitespace before `/` is stripped while internal and trailing spaces in Linux absolute
-///   paths are preserved verbatim.
-/// - Windows drive paths (`D:\repo`, `C:/work`, or bare `D:` -> `D:\`) are accepted.
-/// - `~`, `~/...`, relative paths and UNC paths are rejected with `PreflightError::InvalidCwd`.
-pub fn normalize_wsl_cwd(raw: &str) -> Result<String, PreflightError> {
-    if raw.contains('\0') {
-        return Err(invalid_cwd(
-            raw,
-            "The WSL working directory contains a NUL byte.",
-            WSL_CWD_HINT,
-        ));
-    }
-
-    let trimmed_start = raw.trim_start();
-    if trimmed_start.is_empty() {
-        return Err(invalid_cwd(
-            raw,
-            "The WSL working directory is empty.",
-            WSL_CWD_HINT,
-        ));
-    }
-
-    // Reject tilde shorthand explicitly so Windows host expansion never hijacks it.
-    if trimmed_start == "~"
-        || trimmed_start.trim_end() == "~"
-        || trimmed_start.starts_with("~/")
-        || trimmed_start.starts_with("~\\")
-    {
-        return Err(invalid_cwd(
-            trimmed_start,
-            format!("Home directory shorthand (~) is not supported for WSL cwd: {trimmed_start}"),
-            "Use an absolute Linux directory (for example /home/<user>/...) or a Windows drive path for WSL.",
-        ));
-    }
-
-    // Linux absolute path: preserve all spaces after the opening `/`, reject `//...` UNC paths.
-    if let Some(rest) = trimmed_start.strip_prefix('/') {
-        if rest.starts_with('/') {
-            return Err(invalid_cwd(
-                raw,
-                format!("Unsupported WSL cwd: {raw}"),
-                WSL_CWD_HINT,
-            ));
-        }
-        return Ok(trimmed_start.to_string());
-    }
-
-    // Windows drive path (bare `D:` -> `D:\`, or `D:\...` / `D:/...`)
-    let trimmed = raw.trim();
-    if is_bare_drive(trimmed) {
-        let drive = trimmed.as_bytes()[0].to_ascii_uppercase() as char;
-        return Ok(format!(r"{drive}:\"));
-    }
-    if has_drive_root_prefix(trimmed) {
-        return Ok(trimmed.to_string());
-    }
-
-    Err(invalid_cwd(
-        raw,
-        format!("Unsupported WSL cwd: {raw}"),
-        WSL_CWD_HINT,
-    ))
 }
 
 #[cfg(test)]

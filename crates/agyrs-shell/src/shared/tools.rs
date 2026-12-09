@@ -18,10 +18,10 @@ pub const EAGER_TOOLS: [&str; 3] = ["exec", "exec_batch", "log_read"];
 pub const READ_ONLY_TOOLS: [&str; 3] = ["log_read", "job_wait", "job_list"];
 
 pub const INSTRUCTIONS: &str = concat!(
-    "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.\n",
-    "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.\n",
+    "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.\n",
+    "Pass cwd for project commands.\n",
     "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
-    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
+    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
 );
 
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-shell/SKILL.md");
@@ -42,7 +42,6 @@ Read-only inspection for active background jobs, retained logs, and Windows diag
 ## CLI Diagnostics
 ```bash
 agyrs doctor --json
-agyrs wsl-doctor --json
 agyrs port-listeners <PORT> --check-excluded --json
 agyrs file-locks \"<ABS_PATH>\" --json
 ```";
@@ -161,8 +160,8 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
 
     let mut lines = if can_exec {
         vec![
-            "Windows native shell (Git Bash, PowerShell 7, Python, WSL 2) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
-            "Pass cwd for project commands. Use bash, pwsh or python on Windows drives, and wsl for Linux filesystems or explicit WSL tasks.".to_string(),
+            "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
+            "Pass cwd for project commands.".to_string(),
         ]
     } else if filter.is_enabled("job_kill") {
         vec!["Windows native shell (job management mode).".to_string()]
@@ -187,11 +186,11 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     }
     if can_exec {
         lines.push(format!(
-            "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
+            "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
         ));
     } else {
         lines.push(format!(
-            "{follow_clause} run CLI `agyrs doctor|wsl-doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` for rules."
+            "{follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` for rules."
         ));
     }
     Cow::Owned(lines.join("\n"))
@@ -456,7 +455,7 @@ mod tests {
         assert_eq!(default.enabled_tools(), TOOL_NAMES);
         assert_eq!(default.eager_tools(), EAGER_TOOLS);
 
-        for diagnostic in ["doctor", "wsl_doctor", "port_listeners", "file_locks"] {
+        for diagnostic in ["doctor", "port_listeners", "file_locks"] {
             assert!(ToolFilter::parse(Some(diagnostic), None).is_err());
         }
 
@@ -504,7 +503,7 @@ mod tests {
         );
         assert_eq!(instructions_for(&default).as_ref(), INSTRUCTIONS);
 
-        // Plugin default profile omits all 4 diagnostic MCP tools -> routes to CLI subcommands.
+        // Plugin default profile omits all 3 diagnostic MCP tools -> routes to CLI subcommands.
         let plugin_default = ToolFilter::parse(
             Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"),
             Some("exec"),
@@ -514,12 +513,12 @@ mod tests {
         assert!(exits.job_start);
         assert!(exits.job_wait);
         let text = instructions_for(&plugin_default);
-        assert!(text.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"));
-        assert!(!text.contains("use doctor, wsl_doctor"));
+        assert!(text.contains("agyrs doctor|port-listeners|file-locks --json"));
+        assert!(!text.contains("use doctor, port_listeners"));
 
         let partial = ToolFilter::parse(Some("exec"), Some("exec")).unwrap();
         let partial_text = instructions_for(&partial);
-        assert!(partial_text.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"));
+        assert!(partial_text.contains("agyrs doctor|port-listeners|file-locks --json"));
         assert!(!partial_text.contains("exec_batch"));
         assert!(!partial_text.contains("job_start"));
         assert!(!partial_text.contains("log_read"));
@@ -530,7 +529,7 @@ mod tests {
         assert!(ro_exits.log_read && ro_exits.job_wait);
         assert!(!ro_exits.job_start && !ro_exits.job_kill);
         let ro_text = instructions_for(&ro);
-        assert!(ro_text.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"));
+        assert!(ro_text.contains("agyrs doctor|port-listeners|file-locks --json"));
         assert!(ro_text.contains("job_wait/job_list"));
         assert!(!ro_text.contains("in exec"));
         assert!(!ro_text.contains("exec_batch"));

@@ -372,7 +372,6 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                     "did you mean 'case_sensitive'?",
                 ),
                 ("doctor", json!({}), "not found"),
-                ("wsl_doctor", json!({}), "not found"),
                 ("port_listeners", json!({}), "not found"),
                 ("file_locks", json!({}), "not found"),
                 ("unknown_tool", json!({}), "not found"),
@@ -1220,7 +1219,7 @@ async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
             .await;
         let instructions = init["result"]["instructions"].as_str().unwrap_or("");
         assert!(
-            instructions.contains("agyrs doctor|wsl-doctor|port-listeners|file-locks --json"),
+            instructions.contains("agyrs doctor|port-listeners|file-locks --json"),
             "filtered handshake instructions must point to reachable CLI diagnostics: {instructions}"
         );
 

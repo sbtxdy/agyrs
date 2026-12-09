@@ -148,9 +148,6 @@ pub(crate) fn validate_execute_request_with_cache(
 
     let ready_pattern = match req.ready.as_ref() {
         Some(ready) => {
-            if ready.spec.port.is_some() && req.shell == Runtime::Wsl {
-                return Err("WSL cannot verify port ownership. Use ready.text.".to_string());
-            }
             if let Some(wms) = ready.wait_ms
                 && (wms == 0 || wms > MAX_JOB_WAIT_MS)
             {
@@ -188,20 +185,6 @@ mod tests {
             ..ExecuteRequest::default()
         };
         assert!(validate_execute_request(&bad_login).is_err());
-
-        let bad_wsl_port = ExecuteRequest {
-            command: "echo hi".to_string(),
-            shell: Runtime::Wsl,
-            ready: Some(JobStartReady {
-                spec: ReadySpec {
-                    port: Some(8080),
-                    ..ReadySpec::default()
-                },
-                wait_ms: Some(1000),
-            }),
-            ..ExecuteRequest::default()
-        };
-        assert!(validate_execute_request(&bad_wsl_port).is_err());
 
         let bad_timeout = ExecuteRequest {
             command: "echo hi".to_string(),

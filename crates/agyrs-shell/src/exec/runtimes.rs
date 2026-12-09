@@ -11,7 +11,6 @@ pub enum Runtime {
     Bash,
     Pwsh,
     Python,
-    Wsl,
 }
 
 impl Runtime {
@@ -21,29 +20,22 @@ impl Runtime {
             Self::Bash => "bash",
             Self::Pwsh => "pwsh",
             Self::Python => "python",
-            Self::Wsl => "wsl",
         }
     }
 
-    /// Parse a runtime name (`bash`, `pwsh`, `python`, `wsl`), ignoring ASCII case and surrounding whitespace.
+    /// Parse a runtime name (`bash`, `pwsh`, `python`), ignoring ASCII case and surrounding whitespace.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "bash" => Some(Self::Bash),
             "pwsh" => Some(Self::Pwsh),
             "python" => Some(Self::Python),
-            "wsl" => Some(Self::Wsl),
             _ => None,
         }
     }
 
-    /// Returns `true` when this runtime executes inside WSL 2.
-    pub const fn is_wsl(self) -> bool {
-        matches!(self, Self::Wsl)
-    }
-
     /// Returns `true` when this runtime honors the `login` flag (`-lc`).
     pub const fn supports_login(self) -> bool {
-        matches!(self, Self::Bash | Self::Wsl)
+        matches!(self, Self::Bash)
     }
 
     /// Human-readable runtime label used in startup diagnostics.
@@ -52,7 +44,6 @@ impl Runtime {
             Self::Bash => "Bash",
             Self::Pwsh => "pwsh",
             Self::Python => "python",
-            Self::Wsl => "wsl",
         }
     }
 
@@ -60,16 +51,13 @@ impl Runtime {
     pub const fn setting_name(self) -> &'static str {
         match self {
             Self::Bash => "AGYRS_BASH",
-            Self::Pwsh | Self::Python | Self::Wsl => "PATH",
+            Self::Pwsh | Self::Python => "PATH",
         }
     }
 
     /// CLI diagnostic command suggested in error hints for this runtime.
     pub const fn doctor_command(self) -> &'static str {
-        match self {
-            Self::Wsl => "agyrs wsl-doctor --json",
-            Self::Bash | Self::Pwsh | Self::Python => "agyrs doctor --json",
-        }
+        "agyrs doctor --json"
     }
 }
 
@@ -89,28 +77,24 @@ mod tests {
         assert_eq!(Runtime::parse("bash"), Some(Runtime::Bash));
         assert_eq!(Runtime::parse(" PWSH "), Some(Runtime::Pwsh));
         assert_eq!(Runtime::parse("Python"), Some(Runtime::Python));
-        assert_eq!(Runtime::parse("wsl"), Some(Runtime::Wsl));
+        assert_eq!(Runtime::parse("wsl"), None);
         assert_eq!(Runtime::parse("cmd"), None);
         assert_eq!(Runtime::parse("toString"), None);
         assert_eq!(Runtime::parse("__proto__"), None);
 
-        for rt in [Runtime::Bash, Runtime::Pwsh, Runtime::Python, Runtime::Wsl] {
+        for rt in [Runtime::Bash, Runtime::Pwsh, Runtime::Python] {
             let json = serde_json::to_string(&rt).unwrap();
             let roundtrip: Runtime = serde_json::from_str(&json).unwrap();
             assert_eq!(roundtrip, rt);
             assert_eq!(format!("{rt}"), rt.as_str());
         }
 
-        assert!(Runtime::Wsl.is_wsl());
-        assert!(!Runtime::Bash.is_wsl());
         assert!(Runtime::Bash.supports_login());
-        assert!(Runtime::Wsl.supports_login());
         assert!(!Runtime::Pwsh.supports_login());
         assert!(!Runtime::Python.supports_login());
 
         assert_eq!(Runtime::Bash.doctor_command(), "agyrs doctor --json");
         assert_eq!(Runtime::Pwsh.doctor_command(), "agyrs doctor --json");
         assert_eq!(Runtime::Python.doctor_command(), "agyrs doctor --json");
-        assert_eq!(Runtime::Wsl.doctor_command(), "agyrs wsl-doctor --json");
     }
 }

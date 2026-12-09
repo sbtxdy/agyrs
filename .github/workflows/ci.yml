@@ -48,4 +48,4 @@ jobs:
           GIT_AUTHOR_EMAIL: ci@example.com
           GIT_COMMITTER_NAME: CI Test
           GIT_COMMITTER_EMAIL: ci@example.com
-        run: pwsh -File scripts/check.ps1 l3 -WithE2e -SkipWslTests -RequireCargoDeny
+        run: pwsh -File scripts/check.ps1 l3 -WithE2e -RequireCargoDeny

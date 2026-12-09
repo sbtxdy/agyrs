@@ -396,11 +396,9 @@ impl ExecutionService {
             queued_ms,
             ..
         } = active;
-        let retain_descendant = (!fg_opts.one_shot
-            && handle.command_job().is_some()
-            && handle.wsl_control().is_none()
-            && handle.has_live_descendants())
-        .then(|| Arc::clone(&handle));
+        let retain_descendant =
+            (!fg_opts.one_shot && handle.command_job().is_some() && handle.has_live_descendants())
+                .then(|| Arc::clone(&handle));
         self.tracked_handles
             .finish_in_flight(handle_key, retain_descendant, &self.shutdown);
         drop(permit);
@@ -675,7 +673,6 @@ mod tests {
             executable: bash.to_path_buf(),
             command: "sleep 15".to_string(),
             cwd: cwd.to_path_buf(),
-            wsl_context: None,
             extra_env: Vec::new(),
             env: Vec::new(),
             stdin: None,
@@ -685,8 +682,6 @@ mod tests {
             stdout_tap: None,
             stderr_tap: None,
             reachable_exits: ReachableExits::all_mcp(),
-            session_id: None,
-            session_close: None,
         })
         .await
         .expect("launch bash sleep handle")
@@ -789,7 +784,6 @@ mod tests {
             cwd: cwd.clone(),
             cwd_display: cwd.to_string_lossy().into_owned(),
             cwd_verified: true,
-            wsl_context: None,
             env: Vec::new(),
             path_conversion: false,
             known_python_dir: None,
@@ -876,7 +870,6 @@ mod tests {
             executable: bash.path.clone(),
             command: "echo fast-exit".to_string(),
             cwd: dir.clone(),
-            wsl_context: None,
             extra_env: Vec::new(),
             env: Vec::new(),
             stdin: None,
@@ -886,8 +879,6 @@ mod tests {
             stdout_tap: None,
             stderr_tap: None,
             reachable_exits: ReachableExits::all_mcp(),
-            session_id: None,
-            session_close: None,
         })
         .await
         .expect("launch fast bash handle");
@@ -913,7 +904,6 @@ mod tests {
             cwd: dir.clone(),
             cwd_display: dir.to_string_lossy().into_owned(),
             cwd_verified: true,
-            wsl_context: None,
             env: Vec::new(),
             path_conversion: false,
             known_python_dir: None,

@@ -21,14 +21,12 @@ fn register_spawned(reg: &JobRegistry, spec: SpawnSpec, runtime: Runtime) -> Arc
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        wsl: None,
     })
     .unwrap();
     reg.register_job(JobRegistration {
         mode: JobMode::Background,
         audit_id: None,
         runtime,
-        distro: None,
         command: "port test".to_string(),
         cwd: r"C:\Temp".to_string(),
         handle,

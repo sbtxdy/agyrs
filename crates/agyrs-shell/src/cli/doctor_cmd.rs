@@ -1,9 +1,8 @@
-//! `agyrs-shell doctor`, `wsl-doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
+//! `agyrs-shell doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
 
 use crate::diag::{
     DoctorQuery, DoctorReport, WhichShell, check_file_lock_path, check_program_name,
     compact_doctor_value, diagnose_file_locks, diagnose_host, diagnose_port_listeners,
-    diagnose_wsl,
 };
 use crate::shared::limits::MAX_PORT;
 use crate::shared::settings::is_compact_default_enabled;
@@ -24,17 +23,6 @@ pub struct DoctorArgs {
     /// Shell used by `--which` (`bash` or `pwsh`)
     #[arg(long, value_name = "SHELL")]
     pub which_shell: Option<String>,
-    /// Output JSON report
-    #[arg(long)]
-    pub json: bool,
-}
-
-/// CLI flags for `agyrs-shell wsl-doctor`.
-#[derive(Debug, Clone, Default, Args)]
-pub struct WslDoctorArgs {
-    /// Working directory for WSL diagnostics (Windows or Linux path)
-    #[arg(long, value_name = "DIR")]
-    pub cwd: Option<String>,
     /// Output JSON report
     #[arg(long)]
     pub json: bool,
@@ -94,15 +82,6 @@ fn emit_diag_output((out, code): (String, i32)) -> i32 {
     code
 }
 
-pub(crate) async fn run_wsl_doctor_core(
-    cwd: Option<&str>,
-    json: bool,
-    cancel: CancellationToken,
-) -> (String, i32) {
-    let diag = diagnose_wsl(cwd, None, cancel).await;
-    format_diag_output(&diag, diag.ok, &diag.report, json)
-}
-
 pub(crate) async fn run_port_listeners_core(
     raw_port: &str,
     field: &str,
@@ -124,13 +103,6 @@ pub(crate) async fn run_file_locks_core(
     let checked = check_file_lock_path(raw_path, field)?;
     let diag = diagnose_file_locks(&checked, cancel).await;
     Ok(format_diag_output(&diag, diag.ok, &diag.report, json))
-}
-
-/// CLI entrypoint for `agyrs-shell wsl-doctor` (alias: `wsl_doctor`).
-pub async fn run_wsl_doctor(args: WslDoctorArgs) -> Result<i32, String> {
-    Ok(emit_diag_output(
-        run_wsl_doctor_core(args.cwd.as_deref(), args.json, CancellationToken::new()).await,
-    ))
 }
 
 /// CLI entrypoint for `agyrs-shell port-listeners` (alias: `port_listeners`).
@@ -262,15 +234,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(bad_path.contains("file-locks <PATH>"), "err={bad_path}");
-
-        // Cancelled wsl-doctor returns structured CANCELLED report + exit code 1.
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let (wsl_out, wsl_code) = run_wsl_doctor_core(None, true, cancelled).await;
-        assert_eq!(wsl_code, 1);
-        let wsl_json: Value = serde_json::from_str(&wsl_out).unwrap();
-        assert_eq!(wsl_json["ok"], false);
-        assert_eq!(wsl_json["error_code"], "CANCELLED");
 
         {
             // Live TCP listener check through `port-listeners` core (JSON + text + excluded ranges).

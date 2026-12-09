@@ -106,15 +106,12 @@ pub(super) enum ProbeRunError {
 }
 
 pub(super) async fn run_probe_process(
-    mut req: LaunchRequest,
+    req: LaunchRequest,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<ProbeRunOutput, ProbeRunError> {
     if cancel.is_cancelled() {
         return Err(ProbeRunError::Cancelled);
-    }
-    if req.session_close.is_none() {
-        req.session_close = Some(cancel.clone());
     }
     let handle = launch(req).await.map_err(ProbeRunError::Launch)?;
     if cancel.is_cancelled() {
@@ -495,15 +492,12 @@ pub(super) async fn run_bash_probe(
             executable: bash_path.to_path_buf(),
             command: build_bash_probe_command(which_cmd.as_deref(), parallel_git.is_none()),
             cwd: req.cwd_path.to_path_buf(),
-            wsl_context: None,
             extra_env: Vec::new(),
             env: req.env_vars,
             stdin: None,
             login: false,
             options: ExecOptions::default(),
             reachable_exits: ReachableExits::cli_only(),
-            session_id: None,
-            session_close: Some(cancel.clone()),
             spill_dir: None,
             stdout_tap: None,
             stderr_tap: None,

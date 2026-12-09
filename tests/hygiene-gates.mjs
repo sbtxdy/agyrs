@@ -263,13 +263,13 @@ test("SYNC_CLI_ONLY_DRIFT catches missing CLI-only tools in sync-plugin.ps1", ()
   assert.deepEqual(
     checkCliOnlyToolsLockstep(
       ["diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"],
-      ["doctor", "wsl_doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"]
+      ["doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"]
     ),
     []
   );
   const drifted = checkCliOnlyToolsLockstep(
     ["diff_impact", "dep_graph", "affected_tests"],
-    ["doctor", "wsl_doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph"]
+    ["doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph"]
   );
   assert.ok(
     drifted.some((i) => i.rule === "SYNC_CLI_ONLY_DRIFT" && i.location.includes("affected_tests")),

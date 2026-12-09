@@ -30,7 +30,6 @@ pub const PROMPT_SILENCE_MS: u64 = 4_000;
 pub const KILL_GRACE_MS: u64 = 1_500;
 pub const EXIT_DRAIN_MS: u64 = 250;
 pub const EXIT_DRAIN_HARD_CAP_MS: u64 = 2_000;
-pub const WSL_EXIT_WATCH_WAIT_MS: u64 = 1_000;
 pub const SPILL_FLUSH_TIMEOUT_MS: u64 = 5_000;
 pub const SPAWN_PATH_CHECK_MS: u64 = 300;
 pub const AUDIT_MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -62,4 +61,4 @@ pub const MAX_ABORT_TEXT_ITEMS: usize = 16;
 pub const MAX_BATCH_COMMANDS: usize = 16;
 pub const MAX_PORT: u16 = 65_535;
 
-pub const RUNTIME_NAMES: [&str; 4] = ["bash", "pwsh", "python", "wsl"];
+pub const RUNTIME_NAMES: [&str; 3] = ["bash", "pwsh", "python"];

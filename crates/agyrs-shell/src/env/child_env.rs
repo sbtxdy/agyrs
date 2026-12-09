@@ -68,7 +68,7 @@ pub const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("GCM_INTERACTIVE", "never"),
 ];
 
-/// Host-first defaults for pipe-backed shells forwarded into WSL via `WSLENV`.
+/// Host-first defaults for pipe-backed shells.
 pub const PIPE_DEFAULTS: &[(&str, &str)] = &[
     ("GIT_PAGER", "cat"),
     ("PAGER", "cat"),
@@ -84,24 +84,6 @@ const HOST_ONLY_DEFAULTS: &[(&str, &str)] = &[
     ("POWERSHELL_UPDATECHECK", "Off"),
     ("MSYS2_PATH_TYPE", "inherit"),
 ];
-
-const WSL_FORWARDED_ENV_ARRAY: [&str; NON_INTERACTIVE_ENV.len() + PIPE_DEFAULTS.len()] = {
-    let mut out = [""; NON_INTERACTIVE_ENV.len() + PIPE_DEFAULTS.len()];
-    let mut i = 0;
-    while i < NON_INTERACTIVE_ENV.len() {
-        out[i] = NON_INTERACTIVE_ENV[i].0;
-        i += 1;
-    }
-    let mut j = 0;
-    while j < PIPE_DEFAULTS.len() {
-        out[i + j] = PIPE_DEFAULTS[j].0;
-        j += 1;
-    }
-    out
-};
-
-/// Variables forwarded from the Windows host into WSL guests via `WSLENV`.
-pub const WSL_FORWARDED_ENV: &[&str] = &WSL_FORWARDED_ENV_ARRAY;
 
 /// Result of constructing a child runtime environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,36 +473,6 @@ pub fn merge_extra_env_case_insensitive(
     for (key, value) in extra_env {
         set_env_case_insensitive(vars, key, value);
     }
-}
-
-/// Merge per-command extra environment variables into a WSL launcher environment and append them
-/// to `WSLENV` (`FILE_*` gets `/p` for path translation; all other keys get `/u` UTF-8 forwarding).
-pub fn merge_wsl_extra_env(vars: &mut Vec<(String, String)>, extra_env: &[(String, String)]) {
-    if extra_env.is_empty() {
-        return;
-    }
-    merge_extra_env_case_insensitive(vars, extra_env);
-    let mut entries: Vec<String> = vars
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("WSLENV"))
-        .map(|(_, v)| {
-            v.split(':')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    for (key, _) in extra_env {
-        let flag = if key.starts_with("FILE_") { "p" } else { "u" };
-        entries.retain(|entry| {
-            !entry
-                .split('/')
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case(key))
-        });
-        entries.push(format!("{key}/{flag}"));
-    }
-    set_env_case_insensitive(vars, "WSLENV", &entries.join(":"));
 }
 
 #[cfg(test)]
