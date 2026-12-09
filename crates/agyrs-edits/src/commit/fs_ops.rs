@@ -58,7 +58,7 @@ pub(crate) fn parse_outside_cwd_env_value(raw: &str) -> bool {
     agyrs_core::env_flags::parse_env_bool("AGYRS_ALLOW_OUTSIDE_CWD", raw).unwrap_or(false)
 }
 
-pub(crate) fn is_outside_cwd_write_allowed() -> bool {
+pub fn is_outside_cwd_write_allowed() -> bool {
     std::env::var("AGYRS_ALLOW_OUTSIDE_CWD")
         .ok()
         .is_some_and(|v| parse_outside_cwd_env_value(&v))

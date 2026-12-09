@@ -199,6 +199,15 @@ pub(crate) struct AstBatchFilter<'a> {
     line_regex: Option<SpanRegex>,
 }
 
+fn downgrade_match_to_context(line: &mut SearchLine) {
+    line.is_match = false;
+    line.match_start = None;
+    line.match_end = None;
+    line.extra_match_spans.clear();
+    line.annotation = None;
+    line.definition = None;
+}
+
 impl<'a> AstBatchFilter<'a> {
     pub(crate) fn new(
         query: &'a SearchQuery,
@@ -239,6 +248,7 @@ impl<'a> AstBatchFilter<'a> {
         &self,
         abs_path: &Path,
         lines: &mut Vec<SearchLine>,
+        keep_as_context: bool,
     ) -> (usize, usize, usize) {
         let entry = self.caches.entry(abs_path, self.query.encoding);
         if self.scanner.is_some() && self.run_enclosing {
@@ -260,7 +270,12 @@ impl<'a> AstBatchFilter<'a> {
                         true
                     } else {
                         f_noise += 1;
-                        false
+                        if keep_as_context {
+                            downgrade_match_to_context(line);
+                            true
+                        } else {
+                            false
+                        }
                     }
                 });
             }
@@ -282,12 +297,22 @@ impl<'a> AstBatchFilter<'a> {
                         EnclosingRole::Def if is_def => true,
                         EnclosingRole::Def => {
                             f_refs += 1;
-                            false
+                            if keep_as_context {
+                                downgrade_match_to_context(line);
+                                true
+                            } else {
+                                false
+                            }
                         }
                         EnclosingRole::Ref if !is_def => true,
                         EnclosingRole::Ref => {
                             f_defs += 1;
-                            false
+                            if keep_as_context {
+                                downgrade_match_to_context(line);
+                                true
+                            } else {
+                                false
+                            }
                         }
                     }
                 });

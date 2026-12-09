@@ -4,12 +4,16 @@ use super::callers_ctor::{
     SecondaryScanInput, classify_constructor_target, file_may_have_secondary_ctor_caller,
     is_target_lang_compatible, scan_secondary_ctor_callers, target_regex_pattern,
 };
+use super::callers_filter::{
+    collect_rust_inline_test_ranges, expand_one_hop_barrels, is_qualified_match_rejected,
+    line_in_ranges,
+};
 use super::symbols::{FileImpactSummary, SymbolChangeKind};
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
 use crate::workspace_io::{push_unique_str, read_bounded_text, walk_repo_files};
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{detect_file_lang, is_code_file_for_callers};
+use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{FileFingerprint, TrigramQueryResult, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest};
@@ -63,6 +67,7 @@ pub(crate) struct CallerTarget {
     pub exported: bool,
     pub source_paths: Vec<String>,
     pub def_exclusions: Vec<(String, usize, usize)>,
+    pub qualified_owner: Option<String>,
 }
 
 impl CallerTarget {
@@ -210,6 +215,7 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
                     exported: sym.exported,
                     source_paths: Vec::new(),
                     def_exclusions: Vec::new(),
+                    qualified_owner: None,
                 }
             });
             entry.exported |= sym.exported;
@@ -336,6 +342,7 @@ pub(crate) fn scan_callers(
 pub(crate) struct CallerScanScope<'a> {
     pub file_filter: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     pub max_scan_files: usize,
+    pub exclude_inline_tests: bool,
 }
 
 pub(crate) fn scan_callers_with_filter(
@@ -357,6 +364,7 @@ pub(crate) fn scan_callers_with_filter(
         CallerScanScope {
             file_filter,
             max_scan_files: MAX_CALLER_SCAN_FILES,
+            exclude_inline_tests: false,
         },
     )
 }
@@ -605,6 +613,16 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             Some(Arc::new(ImportResolver::build(repo_root, known_files)))
         };
 
+    let effective_source_paths = expand_one_hop_barrels(
+        repo_root,
+        targets,
+        resolver.as_deref(),
+        ast_analyzer,
+        workspace_engine,
+        deadline,
+    );
+
+    let exclude_inline_tests = scope.exclude_inline_tests;
     let deadline_hit = AtomicBool::new(false);
     let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files
         .par_iter()
@@ -631,8 +649,10 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             }
 
             let normalized = normalize_crlf_cow(&raw_content);
+            let need_inline_test_symbols =
+                exclude_inline_tests && file_lang == Some(FileLang::Rust);
             let want = AstBundleRequest {
-                symbols: has_secondary,
+                symbols: has_secondary || need_inline_test_symbols,
                 noise_spans: true,
                 imports: true,
             };
@@ -680,10 +700,16 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             }
 
             let lines: Vec<&str> = normalized.split('\n').collect();
+            let inline_test_ranges = if need_inline_test_symbols {
+                collect_rust_inline_test_ranges(&symbols_arc, &lines)
+            } else {
+                Vec::new()
+            };
             let mut file_hits: Vec<(usize, CallerHit)> = Vec::new();
             let mut seen_hits: HashSet<(usize, usize)> = HashSet::new();
             let mut push_hit = |target_idx: usize, line_num: usize, line: &str| {
-                if !is_def_exclusion(&targets[target_idx], &wf.rel_path, line_num)
+                if !line_in_ranges(line_num, &inline_test_ranges)
+                    && !is_def_exclusion(&targets[target_idx], &wf.rel_path, line_num)
                     && seen_hits.insert((target_idx, line_num))
                 {
                     file_hits.push((
@@ -701,7 +727,8 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             if has_primary {
                 for (idx, &line) in lines.iter().enumerate() {
                     let line_num = idx + 1;
-                    if !combined_re.is_match(line) {
+                    if line_in_ranges(line_num, &inline_test_ranges) || !combined_re.is_match(line)
+                    {
                         continue;
                     }
                     let line_noise = noise_by_line.get(&line_num);
@@ -710,6 +737,18 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                             if !overlaps_noise(line_noise, m.start(), m.end())
                                 && let Some(&target_idx) = bare_index.get(m.as_str())
                             {
+                                let target = &targets[target_idx];
+                                if let Some(ref expected_owner) = target.qualified_owner
+                                    && is_qualified_match_rejected(
+                                        line,
+                                        m.start(),
+                                        m.end(),
+                                        expected_owner,
+                                        file_lang,
+                                    )
+                                {
+                                    continue;
+                                }
                                 push_hit(target_idx, line_num, line);
                             }
                         }
@@ -774,8 +813,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
 
             for (target_idx, hit) in &mut file_hits {
                 let target = &targets[*target_idx];
-                let imports_target = target
-                    .source_paths
+                let imports_target = effective_source_paths[*target_idx]
                     .iter()
                     .any(|sp| sp == &wf.rel_path || imported_files.contains(sp));
                 let raw_line = lines.get(hit.line.saturating_sub(1)).copied().unwrap_or("");

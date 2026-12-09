@@ -1,6 +1,5 @@
 //! Phase 0 argument parsing, option validation, and typed batch preparation.
 
-pub(crate) use crate::commit::fs_ops::is_outside_cwd_write_allowed;
 #[cfg(test)]
 pub(crate) use crate::commit::fs_ops::parse_outside_cwd_env_value;
 use crate::commit::fs_ops::{

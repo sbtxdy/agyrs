@@ -288,7 +288,7 @@ pub(crate) fn extract_ts_js_from_str(
 
 fn extract_rust_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
     let mut out = Vec::new();
-    collect_rust_items(root, ctx, 0, None, None, &mut out);
+    collect_rust_items(root, ctx, 0, None, None, false, &mut out);
     out
 }
 
@@ -296,6 +296,37 @@ fn rust_is_pub(node: Node<'_>) -> bool {
     let mut c = node.walk();
     node.children(&mut c)
         .any(|ch| ch.kind() == "visibility_modifier")
+}
+
+fn rust_attr_is_cfg_test(raw: &str) -> bool {
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact == "#[cfg(test)]" {
+        return true;
+    }
+    if !compact.starts_with("#[cfg(") || compact.contains("not(test)") {
+        return false;
+    }
+    compact.contains("(test)")
+        || compact.contains("(test,")
+        || compact.contains(",test)")
+        || compact.contains(",test,")
+}
+
+fn rust_has_cfg_test(node: Node<'_>, ctx: &TsCtx<'_>) -> bool {
+    let mut prev = node.prev_named_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => {
+                if rust_attr_is_cfg_test(ctx.text(sib)) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        prev = sib.prev_named_sibling();
+    }
+    false
 }
 
 fn rust_attr_head(raw: &str) -> Option<&str> {
@@ -311,7 +342,15 @@ pub(crate) fn rust_symbols_with_conditions(source: &str) -> Vec<OutlineSymbol> {
     let mut symbols = Vec::new();
     if let Some(tree) = parse_tree_for_lang(FileLang::Rust, source) {
         let ctx = TsCtx::new(source, source.lines().count());
-        collect_rust_items(tree.root_node(), &ctx, 0, None, Some(""), &mut symbols);
+        collect_rust_items(
+            tree.root_node(),
+            &ctx,
+            0,
+            None,
+            Some(""),
+            false,
+            &mut symbols,
+        );
     }
     symbols
 }
@@ -445,6 +484,7 @@ fn collect_rust_items(
     depth: usize,
     inherit_exported: Option<bool>,
     inherited_conditions: Option<&str>,
+    in_cfg_test: bool,
     out: &mut Vec<OutlineSymbol>,
 ) {
     let mut cursor = container.walk();
@@ -467,6 +507,7 @@ fn collect_rust_items(
         let (span, decl_line, detail, has_macro_export) =
             rust_item_meta(node, ctx, inherited_conditions);
         let child_conditions = inherited_conditions.map(|_| detail.as_deref().unwrap_or_default());
+        let eff_cfg_test = in_cfg_test || rust_has_cfg_test(node, ctx);
 
         let mut sym = match node.kind() {
             "use_declaration" => {
@@ -477,7 +518,7 @@ fn collect_rust_items(
                 if name.is_empty() {
                     continue;
                 }
-                make_symbol("reexport", name, span, true, detail, Vec::new())
+                make_symbol("reexport", name, span, !eff_cfg_test, detail, Vec::new())
             }
             "impl_item" => {
                 let ty = ctx.field_text(node, "type").unwrap_or_default();
@@ -499,18 +540,26 @@ fn collect_rust_items(
                         body,
                         ctx,
                         depth + 1,
-                        is_trait_impl.then_some(true),
+                        is_trait_impl.then_some(!eff_cfg_test),
                         child_conditions,
+                        eff_cfg_test,
                         &mut children,
                     );
                 }
-                make_symbol("impl", name, span, is_trait_impl, detail, children)
+                make_symbol(
+                    "impl",
+                    name,
+                    span,
+                    !eff_cfg_test && is_trait_impl,
+                    detail,
+                    children,
+                )
             }
             "trait_item" | "mod_item" => {
                 let Some(name) = ctx.field_text(node, "name") else {
                     continue;
                 };
-                let is_pub = rust_is_pub(node);
+                let is_pub = !eff_cfg_test && rust_is_pub(node);
                 let mut children = Vec::new();
                 if depth < MAX_CONTAINER_DEPTH
                     && let Some(body) = node.child_by_field_name("body")
@@ -522,6 +571,7 @@ fn collect_rust_items(
                         depth + 1,
                         child_inherit,
                         child_conditions,
+                        eff_cfg_test,
                         &mut children,
                     );
                 }
@@ -531,7 +581,7 @@ fn collect_rust_items(
                 let Some(name) = ctx.field_text(node, "name") else {
                     continue;
                 };
-                let exported = match other {
+                let base_exported = match other {
                     "macro_definition" => has_macro_export,
                     "function_item"
                     | "function_signature_item"
@@ -540,6 +590,7 @@ fn collect_rust_items(
                     | "const_item" => inherit_exported.unwrap_or_else(|| rust_is_pub(node)),
                     _ => rust_is_pub(node),
                 };
+                let exported = !eff_cfg_test && base_exported;
                 let mut sym = make_symbol(kind_str, name, span, exported, detail, Vec::new());
                 match other {
                     "struct_item" | "union_item" => {

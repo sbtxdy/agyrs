@@ -24,6 +24,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use storage::sweep_orphan_tx_dirs;
 
+pub const CHECKPOINT_KEYS: &[&str] = &[
+    "action", "cwd", "label", "target", "paths", "dry_run", "force",
+];
+
+fn deserialize_null_default_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 fn with_session<T>(
@@ -496,9 +507,9 @@ struct Request {
     label: Option<String>,
     target: Option<String>,
     paths: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
     dry_run: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
     force: bool,
 }
 
@@ -811,9 +822,6 @@ async fn run_checkpoint_inner(
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
             obj.remove(*key);
         }
-        const CHECKPOINT_KEYS: &[&str] = &[
-            "action", "cwd", "label", "target", "paths", "dry_run", "force",
-        ];
         let unknown =
             agyrs_core::args::collect_unknown_key_errors(obj, CHECKPOINT_KEYS, &[], &[], "");
         if !unknown.is_empty() {

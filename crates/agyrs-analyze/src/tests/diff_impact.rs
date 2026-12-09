@@ -607,6 +607,7 @@ fn scan_callers_marks_truncated_when_deadline_expires() {
         exported: true,
         source_paths: Vec::new(),
         def_exclusions: Vec::new(),
+        qualified_owner: None,
     }];
 
     let deadline = Instant::now() + Duration::from_millis(120);

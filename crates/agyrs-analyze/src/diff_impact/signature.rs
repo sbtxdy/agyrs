@@ -523,6 +523,22 @@ pub(crate) fn extract_signature_fingerprint(
     extract_signature_fingerprint_with_lang(lines, start_line, end_line, None)
 }
 
+fn is_single_line_header_lang(lang: Option<FileLang>) -> bool {
+    matches!(
+        lang,
+        Some(
+            FileLang::Markdown
+                | FileLang::Toml
+                | FileLang::Yaml
+                | FileLang::Csv
+                | FileLang::Tsv
+                | FileLang::Diff
+                | FileLang::Makefile
+                | FileLang::Dockerfile
+        )
+    )
+}
+
 /// Language-aware signature fingerprint extractor that distinguishes Rust/C/Java/Go char literals
 /// and Rust lifetimes from single-quoted string literals.
 pub(crate) fn extract_signature_fingerprint_with_lang(
@@ -533,6 +549,12 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
 ) -> (String, usize) {
     if lines.is_empty() || start_line == 0 || start_line > lines.len() {
         return (String::new(), start_line);
+    }
+    if is_single_line_header_lang(lang) {
+        return (
+            normalize_sig_whitespace(lines[start_line - 1].trim()),
+            start_line,
+        );
     }
     let last_idx = end_line.min(lines.len()).saturating_sub(1);
     let mut idx = start_line.saturating_sub(1);

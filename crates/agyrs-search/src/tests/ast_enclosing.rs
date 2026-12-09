@@ -343,7 +343,7 @@ fn ast_filter_preserves_matches_when_supported_source_is_unreadable() {
     let analyzer = MockAstAnalyzer::new();
     let caches = AstCaches::new();
     let filter = AstBatchFilter::new(&query, &analyzer, &caches);
-    let (_f_noise, _f_defs, f_refs) = filter.filter_file_lines(&missing_rs, &mut lines);
+    let (_f_noise, _f_defs, f_refs) = filter.filter_file_lines(&missing_rs, &mut lines, false);
 
     assert_eq!(
         lines.len(),

@@ -22,7 +22,7 @@ use crate::commit::cas::{
 };
 use crate::commit::file_lock::{LockAcquireError, acquire_for_plans_cancellable};
 use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
-use crate::parse::validation::{is_outside_cwd_write_allowed, prepare_request_batch};
+use crate::parse::validation::prepare_request_batch;
 use crate::plan::planner::plan_batch_entries;
 use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_symbols};
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
@@ -45,9 +45,11 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub use crate::commit::fs_ops::{
-    ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, FileIdentity, PlatformFsBackend, query_file_identity,
-    register_platform_fs_backend, set_process_read_only_dirs, set_process_writable_dirs,
+    ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, FileIdentity, PlatformFsBackend,
+    is_outside_cwd_write_allowed, query_file_identity, register_platform_fs_backend,
+    set_process_read_only_dirs, set_process_writable_dirs,
 };
+pub use crate::journal::CHECKPOINT_KEYS;
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::services::{

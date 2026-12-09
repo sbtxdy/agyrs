@@ -37,7 +37,6 @@ define_error_codes! {
     WslBashNotFound => "WSL_BASH_NOT_FOUND",
     WslPythonNotFound => "WSL_PYTHON_NOT_FOUND",
     WslJobControlUnavailable => "WSL_JOB_CONTROL_UNAVAILABLE",
-    WslMountUnsupported => "WSL_MOUNT_UNSUPPORTED",
     WslUnavailable => "WSL_UNAVAILABLE",
     WslDetectionTimeout => "WSL_DETECTION_TIMEOUT",
     InvalidCwd => "INVALID_CWD",
@@ -58,10 +57,6 @@ define_error_codes! {
     Cancelled => "CANCELLED",
     FileLockQueryFailed => "FILE_LOCK_QUERY_FAILED",
     PathconvPrecheckLimit => "PATHCONV_PRECHECK_LIMIT",
-    ProbeToolFailed => "PROBE_TOOL_FAILED",
-    ProbeExitNonzero => "PROBE_EXIT_NONZERO",
-    ProbeOutputMismatch => "PROBE_OUTPUT_MISMATCH",
-    ProbeResponseFailed => "PROBE_RESPONSE_FAILED",
 }
 
 impl fmt::Display for ErrorCode {

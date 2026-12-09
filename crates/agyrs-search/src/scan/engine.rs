@@ -398,8 +398,10 @@ pub(crate) fn scan_decoded_content_with_seed(
         if ctx.budget.is_expired() {
             return FileScanOutcome::TimedOut;
         }
+        let keep_as_context =
+            ctx.query.output_mode == OutputMode::Content && ctx.query.context_lines > 0;
         (filtered_noise, filtered_defs, filtered_refs) =
-            af.filter_file_lines(&target.abs, &mut lines);
+            af.filter_file_lines(&target.abs, &mut lines, keep_as_context);
         count = lines.iter().filter(|l| l.is_match).count();
         file_truncated = false;
         if count == 0 {

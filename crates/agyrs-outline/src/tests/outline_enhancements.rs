@@ -694,3 +694,78 @@ pub use crate::opt::Opt;
     );
     assert!(!out.text.contains("HashMap"), "{}", out.text);
 }
+
+#[test]
+fn cfg_test_suppresses_exported_on_all_nested_rust_items_and_trait_impls() {
+    let rs_src = "\
+pub struct Real;
+impl Default for Real {
+    fn default() -> Self { Self }
+}
+
+#[cfg(not(test))]
+pub fn prod_fn() {}
+
+#[cfg(test)]
+pub fn top_test_helper() {}
+
+#[cfg(test)]
+mod tests {
+    pub use super::Real;
+    pub struct Mock;
+    impl Default for Mock {
+        fn default() -> Self { Self }
+    }
+    pub fn helper() {}
+}
+";
+    let syms = extract("lib.rs", rs_src);
+    let real = syms.iter().find(|s| s.name == "Real").expect("Real");
+    assert!(real.exported);
+    let real_impl = syms
+        .iter()
+        .find(|s| s.kind == "impl" && s.name == "Default for Real")
+        .expect("Default for Real");
+    assert!(real_impl.exported);
+    assert!(
+        syms.iter().any(|s| s.name == "prod_fn" && s.exported),
+        "cfg(not(test)) must stay exported"
+    );
+    assert!(
+        syms.iter()
+            .any(|s| s.name == "top_test_helper" && !s.exported),
+        "cfg(test) item must not be exported"
+    );
+
+    let tests_mod = syms.iter().find(|s| s.name == "tests").expect("mod tests");
+    assert!(!tests_mod.exported);
+    assert!(
+        tests_mod
+            .children
+            .iter()
+            .all(|c| !c.exported && c.children.iter().all(|gc| !gc.exported)),
+        "all children inside #[cfg(test)] mod tests must have exported=false: {:?}",
+        tests_mod.children
+    );
+
+    let ws = TempWorkspace::new("cfg_test_exported");
+    ws.write("lib.rs", rs_src);
+    let out = block_on(run_quick_outline(
+        json!({ "paths": ["lib.rs"], "exported_only": true }),
+        &ws.dir,
+        OutlineRuntimeConfig::default(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Real") && out.text.contains("prod_fn"),
+        "{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("Mock")
+            && !out.text.contains("top_test_helper")
+            && !out.text.contains("helper"),
+        "cfg(test) items must be omitted by exported_only:\n{}",
+        out.text
+    );
+}

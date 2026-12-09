@@ -1,0 +1,366 @@
+//! Qualified-owner caller filtering, Rust inline test range detection, and 1-hop barrel re-export expansion.
+
+use super::callers::{CallerTarget, MAX_CALLER_FILE_BYTES, is_ident_char, is_valid_ident_chars};
+use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
+use crate::workspace_io::{push_unique_str, read_bounded_text};
+use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::lang::FileLang;
+use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn strip_trailing_angle_args(mut s: &str) -> &str {
+    s = s.trim_end();
+    if s.ends_with('>') {
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        for (idx, &b) in bytes.iter().enumerate().rev() {
+            match b {
+                b'>' => depth += 1,
+                b'<' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        s = s[..idx].trim_end();
+                        s = s.strip_suffix("::").unwrap_or(s).trim_end();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    s
+}
+
+fn trailing_ident(s: &str) -> Option<&str> {
+    let start = s
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_ident_char(c))
+        .last()
+        .map(|(idx, _)| idx)?;
+    let ident = &s[start..];
+    is_valid_ident_chars(ident).then_some(ident)
+}
+
+pub(super) fn is_qualified_match_rejected(
+    line: &str,
+    match_start: usize,
+    match_end: usize,
+    expected_owner: &str,
+    file_lang: Option<FileLang>,
+) -> bool {
+    if file_lang == Some(FileLang::Rust) {
+        let after = line[match_end..].trim_start();
+        if after.starts_with('!') && !after.starts_with("!=") {
+            return true;
+        }
+    }
+    let before = line[..match_start].trim_end();
+    if let Some(prefix) = before.strip_suffix("::") {
+        let base = strip_trailing_angle_args(prefix);
+        if let Some(prev_ident) = trailing_ident(base) {
+            return prev_ident != expected_owner && prev_ident != "Self";
+        }
+    } else if let Some(prefix) = before.strip_suffix('.')
+        && expected_owner
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        let base = prefix.trim_end();
+        if let Some(prev_ident) = trailing_ident(base)
+            && prev_ident
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return prev_ident != expected_owner && prev_ident != "Self" && prev_ident != "Super";
+        }
+    }
+    false
+}
+
+pub(crate) fn is_rust_inline_test_attr(raw: &str) -> bool {
+    if raw.contains("not(test)") {
+        return false;
+    }
+    if raw.contains("#[test]") || raw.contains("#[tokio::test") || raw.contains("#[rstest") {
+        return true;
+    }
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.contains("#[cfg(test)]")
+        || (compact.contains("#[cfg(")
+            && (compact.contains("(test)")
+                || compact.contains("(test,")
+                || compact.contains(",test)")
+                || compact.contains(",test,")))
+}
+
+pub(crate) fn collect_rust_inline_test_ranges(
+    symbols: &[OutlineSymbol],
+    lines: &[&str],
+) -> Vec<(usize, usize)> {
+    fn walk(syms: &[OutlineSymbol], lines: &[&str], out: &mut Vec<(usize, usize)>) {
+        for sym in syms {
+            let start = sym.start_line.max(1);
+            let end = sym.end_line.max(start);
+            let detail_is_test = sym.detail.as_deref().is_some_and(is_rust_inline_test_attr);
+            let header_is_test = !detail_is_test && {
+                let lo = start.saturating_sub(1);
+                let hi = (start + 3).min(end).min(lines.len());
+                lo < hi && lines[lo..hi].iter().any(|l| is_rust_inline_test_attr(l))
+            };
+            if detail_is_test || header_is_test {
+                out.push((start, end));
+            } else if !sym.children.is_empty() {
+                walk(&sym.children, lines, out);
+            }
+        }
+    }
+    let mut ranges = Vec::new();
+    walk(symbols, lines, &mut ranges);
+    ranges
+}
+
+pub(super) fn line_in_ranges(line_num: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| line_num >= s && line_num <= e)
+}
+
+fn collect_candidate_barrel_paths(
+    sp: &str,
+    resolver: &ImportResolver,
+    repo_root: &Path,
+) -> Vec<String> {
+    let mut cands = Vec::new();
+    let mut push_if_exists = |rel: String| {
+        if rel != sp && (resolver.contains_known_file(&rel) || repo_root.join(&rel).is_file()) {
+            push_unique_str(&mut cands, rel);
+        }
+    };
+    let ext = Path::new(sp)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let parent = sp.rsplit_once('/').map_or("", |(d, _)| d);
+    match ext.as_deref() {
+        Some("rs") => {
+            if !parent.is_empty() {
+                push_if_exists(format!("{parent}/mod.rs"));
+                push_if_exists(format!("{parent}.rs"));
+            }
+            let mut cur = parent;
+            for _ in 0..4 {
+                if cur.is_empty() {
+                    for root_file in ["src/lib.rs", "src/main.rs", "lib.rs", "main.rs"] {
+                        push_if_exists(root_file.to_string());
+                    }
+                    break;
+                }
+                push_if_exists(format!("{cur}/lib.rs"));
+                push_if_exists(format!("{cur}/main.rs"));
+                push_if_exists(format!("{cur}/mod.rs"));
+                cur = cur.rsplit_once('/').map_or("", |(p, _)| p);
+            }
+        }
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "mts" | "cjs" | "cts") => {
+            let grand = parent.rsplit_once('/').map_or("", |(d, _)| d);
+            for dir in [parent, grand] {
+                for idx_name in [
+                    "index.ts",
+                    "index.tsx",
+                    "index.js",
+                    "index.mjs",
+                    "index.mts",
+                ] {
+                    let rel = if dir.is_empty() {
+                        idx_name.to_string()
+                    } else {
+                        format!("{dir}/{idx_name}")
+                    };
+                    push_if_exists(rel);
+                }
+            }
+        }
+        Some("py") => {
+            let grand = parent.rsplit_once('/').map_or("", |(d, _)| d);
+            for dir in [parent, grand] {
+                let rel = if dir.is_empty() {
+                    "__init__.py".to_string()
+                } else {
+                    format!("{dir}/__init__.py")
+                };
+                push_if_exists(rel);
+            }
+        }
+        _ => {}
+    }
+    cands
+}
+
+pub(super) fn expand_one_hop_barrels(
+    repo_root: &Path,
+    targets: &[CallerTarget],
+    resolver: Option<&ImportResolver>,
+    ast_analyzer: &dyn AstAnalyzer,
+    workspace_engine: Option<&WorkspaceEngine>,
+    deadline: Instant,
+) -> Vec<HashSet<String>> {
+    let mut effective: Vec<HashSet<String>> = targets
+        .iter()
+        .map(|t| t.source_paths.iter().cloned().collect())
+        .collect();
+    let Some(res) = resolver else {
+        return effective;
+    };
+    if Instant::now() >= deadline {
+        return effective;
+    }
+
+    let mut by_barrel: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (t_idx, target) in targets.iter().enumerate() {
+        for sp in &target.source_paths {
+            for cand in collect_candidate_barrel_paths(sp, res, repo_root) {
+                let list = by_barrel.entry(cand).or_default();
+                if !list.contains(&t_idx) {
+                    list.push(t_idx);
+                }
+            }
+        }
+    }
+    if by_barrel.is_empty() {
+        return effective;
+    }
+
+    let ram_lookup = workspace_engine.and_then(|eng| {
+        let repo = eng.get_or_create_repo(repo_root);
+        if repo.root() != canonicalize_best_effort(repo_root) {
+            return None;
+        }
+        repo.sync_if_needed(false);
+        let state = repo.read_state();
+        if !state.initialized || state.has_symlinks || !state.content_loaded {
+            return None;
+        }
+        let mut map = HashMap::new();
+        for barrel_rel in by_barrel.keys() {
+            if let Some(&idx) = state.path_to_idx.get(barrel_rel) {
+                let f = &state.files[idx];
+                if f.fingerprint.len <= MAX_CALLER_FILE_BYTES
+                    && let Some(ref text) = f.text
+                {
+                    map.insert(
+                        barrel_rel.clone(),
+                        (f.abs_path.clone(), Some(f.fingerprint), Arc::clone(text)),
+                    );
+                }
+            }
+        }
+        Some(map)
+    });
+
+    for (barrel_rel, target_indices) in by_barrel {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let (abs_path, fp, text_cow) =
+            if let Some((abs, fp, arc)) = ram_lookup.as_ref().and_then(|m| m.get(&barrel_rel)) {
+                (abs.clone(), *fp, Cow::Owned(arc.to_string()))
+            } else {
+                let abs = repo_root.join(&barrel_rel);
+                let Some(text) = read_bounded_text(&abs, MAX_CALLER_FILE_BYTES) else {
+                    continue;
+                };
+                let fp = FileFingerprint::from_path(&abs);
+                (abs, fp, Cow::Owned(text))
+            };
+        if !ast_analyzer.is_supported_path(&abs_path) {
+            continue;
+        }
+        let normalized = normalize_crlf_cow(&text_cow);
+        let want = AstBundleRequest {
+            symbols: true,
+            noise_spans: false,
+            imports: true,
+        };
+        let (symbols_arc, imports_arc) = if let Some(engine) = workspace_engine
+            && let Some(fp) = fp
+        {
+            let cb = engine.ast_cache().get_or_compute_bundle_canonical(
+                &abs_path,
+                fp,
+                &normalized,
+                ast_analyzer,
+                want,
+            );
+            (
+                cb.symbols.unwrap_or_else(|| Arc::new(Vec::new())),
+                cb.imports.unwrap_or_else(|| Arc::new(Vec::new())),
+            )
+        } else {
+            let bundle = ast_analyzer.analyze_bundle(&abs_path, &normalized, want);
+            (Arc::new(bundle.symbols), Arc::new(bundle.imports))
+        };
+
+        let is_python_init = barrel_rel.ends_with("__init__.py");
+        let is_rust = barrel_rel.ends_with(".rs");
+        let pub_mods: HashSet<&str> = if is_rust {
+            symbols_arc
+                .iter()
+                .filter(|s| s.kind == "mod" && s.exported)
+                .map(|s| s.name.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        for imp in imports_arc.iter() {
+            if imp.kind == "path" {
+                continue;
+            }
+            let mod_exported = is_rust
+                && imp.kind == "mod"
+                && imp
+                    .specifier
+                    .strip_prefix("mod ")
+                    .map(str::trim)
+                    .is_some_and(|name| pub_mods.contains(name));
+            if !(imp.is_reexport || is_python_init || mod_exported) {
+                continue;
+            }
+            let ResolvedImport::Local(resolved_paths) = res.resolve(&barrel_rel, imp) else {
+                continue;
+            };
+            for &t_idx in &target_indices {
+                let target = &targets[t_idx];
+                let matches_source = target.source_paths.iter().any(|sp| {
+                    if resolved_paths.iter().any(|rp| rp == sp) {
+                        return true;
+                    }
+                    is_rust
+                        && resolved_paths.iter().any(|rp| {
+                            let dir = rp
+                                .strip_suffix("/mod.rs")
+                                .or_else(|| rp.strip_suffix(".rs"));
+                            dir.is_some_and(|d| {
+                                sp.starts_with(&format!("{d}/"))
+                                    && (imp.specifier.contains(&target.bare_name)
+                                        || imp.specifier.ends_with("::*")
+                                        || mod_exported)
+                            })
+                        })
+                });
+                if matches_source {
+                    effective[t_idx].insert(barrel_rel.clone());
+                }
+            }
+        }
+    }
+
+    effective
+}

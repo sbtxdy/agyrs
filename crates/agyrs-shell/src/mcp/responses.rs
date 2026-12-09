@@ -177,12 +177,12 @@ pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
                 | "WSL_BASH_NOT_FOUND"
                 | "WSL_PYTHON_NOT_FOUND"
                 | "WSL_JOB_CONTROL_UNAVAILABLE"
-                | "WSL_MOUNT_UNSUPPORTED"
                 | "WSL_UNAVAILABLE"
                 | "WSL_DETECTION_TIMEOUT"
                 | "SPAWN_FAILED"
                 | "EXEC_FAILED"
                 | "EXEC_QUEUE_TIMEOUT"
+                | "EXEC_CANCELLED"
                 | "TOO_MANY_JOBS"
                 | "SERVER_CLOSED"
                 | "PATHCONV_PRECHECK_LIMIT"
@@ -333,5 +333,13 @@ mod tests {
             resolve_compact_text_budget(true, true, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
             None
         );
+    }
+
+    #[test]
+    fn exec_cancelled_is_treated_as_tool_level_error() {
+        assert!(is_tool_level_error_payload(&json!({
+            "error_code": "EXEC_CANCELLED",
+            "message": "Execution cancelled."
+        })));
     }
 }
