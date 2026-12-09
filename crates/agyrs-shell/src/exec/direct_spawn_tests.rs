@@ -610,13 +610,49 @@ fn accepts_safe_batch_shims_and_falls_back_on_hazards() {
     );
     assert!(try_prepare_direct_spawn(&make_request(Runtime::Pwsh, "shim plain", cd_env)).is_some());
 
-    // Missing/non-existent COMSPEC falls back cleanly to None.
-    let mut bad_comspec_env = base_env;
+    // Missing/non-existent or non-cmd.exe COMSPEC falls back cleanly to None.
+    let mut bad_comspec_env = base_env.clone();
     bad_comspec_env.push(("COMSPEC".to_string(), r"C:\nonexistent\cmd.exe".to_string()));
     assert!(
         try_prepare_direct_spawn(&make_request(Runtime::Pwsh, "shim ok", bad_comspec_env))
             .is_none()
     );
+
+    let fake_comspec = dir.join("not-cmd.exe");
+    fs::write(&fake_comspec, b"").expect("create fake non-cmd COMSPEC");
+    let mut non_cmd_comspec_env = base_env.clone();
+    non_cmd_comspec_env.push((
+        "COMSPEC".to_string(),
+        fake_comspec.to_string_lossy().into_owned(),
+    ));
+    assert!(
+        try_prepare_direct_spawn(&make_request(Runtime::Pwsh, "shim ok", non_cmd_comspec_env))
+            .is_none()
+    );
+
+    // UNC or >=248 UTF-16 code unit cwd falls back cleanly so cmd.exe never defaults to C:\Windows.
+    for bad_cwd in [
+        PathBuf::from(r"\\server\share\repo"),
+        PathBuf::from("//server/share/repo"),
+        PathBuf::from(format!(r"C:\{}", "a".repeat(250))),
+    ] {
+        let mut unc_req = make_request(Runtime::Pwsh, "shim ok", base_env.clone());
+        unc_req.cwd = bad_cwd;
+        assert!(
+            try_prepare_direct_spawn(&unc_req).is_none(),
+            "batch direct spawn must fall back for cwd {:?}",
+            unc_req.cwd
+        );
+    }
+
+    // Control chars (\x0B, \x0C, \x1A) must fall back cleanly.
+    for ctrl_cmd in ["shim 'a\x0Bb'", "shim 'a\x0Cb'", "shim 'a\x1Ab'"] {
+        assert!(
+            try_prepare_direct_spawn(&make_request(Runtime::Pwsh, ctrl_cmd, base_env.clone()))
+                .is_none(),
+            "batch direct spawn must fall back for {ctrl_cmd:?}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -631,10 +667,9 @@ async fn real_host_batch_shim_executes_with_literal_metacharacters_and_spaces() 
     };
     use tokio_util::sync::CancellationToken;
 
-    let expected =
-        "CMD:&;|;%PATH%;^;C:\\dir with space\\\\\nARGV:&;|;%PATH%;^;C:\\dir with space\\";
-    let pwsh_cmd = r"shim '&' '|' '%PATH%' '^' 'C:\dir with space\'";
-    let bash_cmd = r"shim.cmd '&' '|' '%PATH%' '^' 'C:\dir with space\'";
+    let expected = "CMD:&;|;%PATH%;!PATH!;^;C:\\dir with space\\\\\nARGV:&;|;%PATH%;!PATH!;^;C:\\dir with space\\";
+    let pwsh_cmd = r"shim '&' '|' '%PATH%' '!PATH!' '^' 'C:\dir with space\'";
+    let bash_cmd = r"shim.cmd '&' '|' '%PATH%' '!PATH!' '^' 'C:\dir with space\'";
 
     if let Some(dir_os) = std::env::var_os("AGYRS_TEST_EXEC_SVC_SHIM_DIR") {
         let dir = PathBuf::from(dir_os);
@@ -735,8 +770,9 @@ async fn real_host_batch_shim_executes_with_literal_metacharacters_and_spaces() 
         "set \"A3=%~3\"\r\n",
         "set \"A4=%~4\"\r\n",
         "set \"A5=%~5\"\r\n",
+        "set \"A6=%~6\"\r\n",
         "setlocal EnableDelayedExpansion\r\n",
-        "echo(CMD:!A1!;!A2!;!A3!;!A4!;!A5!\r\n",
+        "echo(CMD:!A1!;!A2!;!A3!;!A4!;!A5!;!A6!\r\n",
         "endlocal\r\n",
         "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -File \"%~dp0dump.ps1\" %*\r\n",
     );

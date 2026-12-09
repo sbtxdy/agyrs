@@ -12,12 +12,57 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::oneshot;
 
-pub(super) struct ChannelPipeSink {
+struct ChannelSinkShared {
     channel: OutputChannel,
     handle: Weak<ProcessHandle>,
+    push_in_flight: AtomicBool,
+    eof_pending: AtomicBool,
+    eof_finalized: AtomicBool,
+}
+
+impl ChannelSinkShared {
+    fn finalize_eof_once(&self) {
+        if !self.eof_finalized.swap(true, Ordering::AcqRel) {
+            self.channel.finish();
+            if let Some(h) = self.handle.upgrade() {
+                h.note_stream_eof();
+            }
+        }
+    }
+}
+
+struct BlockingPushGuard {
+    shared: Arc<ChannelSinkShared>,
+    handle: Option<Arc<ProcessHandle>>,
+}
+
+impl BlockingPushGuard {
+    fn new(shared: Arc<ChannelSinkShared>) -> Self {
+        shared.push_in_flight.store(true, Ordering::SeqCst);
+        let handle = shared.handle.upgrade();
+        if let Some(ref h) = handle {
+            h.note_blocking_push_started();
+        }
+        Self { shared, handle }
+    }
+}
+
+impl Drop for BlockingPushGuard {
+    fn drop(&mut self) {
+        self.shared.push_in_flight.store(false, Ordering::SeqCst);
+        if self.shared.eof_pending.load(Ordering::SeqCst) {
+            self.shared.finalize_eof_once();
+        }
+        if let Some(ref h) = self.handle {
+            h.note_blocking_push_finished();
+        }
+    }
+}
+
+pub(super) struct ChannelPipeSink {
+    shared: Arc<ChannelSinkShared>,
     rt: Option<tokio::runtime::Handle>,
     armed_recorded: AtomicBool,
-    eof_recorded: AtomicBool,
 }
 
 impl ChannelPipeSink {
@@ -27,17 +72,21 @@ impl ChannelPipeSink {
         rt: Option<tokio::runtime::Handle>,
     ) -> Self {
         Self {
-            channel,
-            handle,
+            shared: Arc::new(ChannelSinkShared {
+                channel,
+                handle,
+                push_in_flight: AtomicBool::new(false),
+                eof_pending: AtomicBool::new(false),
+                eof_finalized: AtomicBool::new(false),
+            }),
             rt,
             armed_recorded: AtomicBool::new(false),
-            eof_recorded: AtomicBool::new(false),
         }
     }
 
     fn ensure_armed(&self) {
         if !self.armed_recorded.swap(true, Ordering::AcqRel)
-            && let Some(h) = self.handle.upgrade()
+            && let Some(h) = self.shared.handle.upgrade()
         {
             h.note_reader_started();
         }
@@ -50,34 +99,31 @@ impl PipeEventSink for ChannelPipeSink {
     }
 
     fn on_data(&self, chunk: &[u8], rearm: PipeRearmHandle) -> bool {
-        if self.channel.try_push_in_memory(chunk) {
+        if self.shared.channel.try_push_in_memory(chunk) {
             return true;
         }
         let bytes = chunk.to_vec();
-        let channel = self.channel.clone();
+        let guard = BlockingPushGuard::new(Arc::clone(&self.shared));
+        let run_push = move || {
+            guard.shared.channel.push(&bytes);
+            drop(guard);
+            rearm.rearm();
+        };
         if let Some(rt) = &self.rt {
-            rt.spawn_blocking(move || {
-                channel.push(&bytes);
-                rearm.rearm();
-            });
+            rt.spawn_blocking(run_push);
         } else {
             let _ = std::thread::Builder::new()
                 .name("agyrs-spill-push".into())
-                .spawn(move || {
-                    channel.push(&bytes);
-                    rearm.rearm();
-                });
+                .spawn(run_push);
         }
         false
     }
 
     fn on_eof(&self) {
         self.ensure_armed();
-        if !self.eof_recorded.swap(true, Ordering::AcqRel) {
-            self.channel.finish();
-            if let Some(h) = self.handle.upgrade() {
-                h.note_stream_eof();
-            }
+        self.shared.eof_pending.store(true, Ordering::SeqCst);
+        if !self.shared.push_in_flight.load(Ordering::SeqCst) {
+            self.shared.finalize_eof_once();
         }
     }
 }

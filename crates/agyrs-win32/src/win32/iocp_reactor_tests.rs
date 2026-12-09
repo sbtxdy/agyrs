@@ -507,4 +507,62 @@ fn iocp_job_watch_tracks_exit_terminate_already_exited_and_unregister() {
             worker_running: false,
         }
     );
+
+    // 5. Target exits before `register_job_watch` while a background descendant keeps active_processes > 0.
+    let parent_with_bg_spec = SpawnSpec {
+        executable: system_exe("cmd.exe"),
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "start /b cmd /d /c ping -n 4 127.0.0.1 >nul & exit 13".to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: true,
+        use_job: true,
+    };
+    let bg_child = spawn_process(&parent_with_bg_spec).expect("spawn parent with bg descendant");
+    assert_eq!(
+        wait_process_handle(&bg_child.process_handle).expect("wait parent exit 13"),
+        13
+    );
+    let bg_job = bg_child.job.as_ref().expect("CommandJob attached");
+    assert!(
+        bg_job.active_processes().unwrap_or(0) > 0,
+        "expected live background descendant inside CommandJob"
+    );
+    let bg_proc = Arc::new(bg_child.process_handle);
+    let (tx5, rx5) = mpsc::channel();
+    let reg5 = register_job_watch(
+        bg_job,
+        bg_child.pid,
+        Arc::clone(&bg_proc),
+        Box::new(ChannelJobSink { tx: tx5 }),
+    )
+    .expect("register job watch after target exited with live descendant");
+    let mut exit_code_5 = None;
+    let deadline5 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline5 {
+        match rx5.recv_timeout(Duration::from_millis(200)) {
+            Ok(JobEvent::TargetExit(code)) => {
+                exit_code_5 = Some(code);
+                break;
+            }
+            Ok(JobEvent::ActiveZero) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert_eq!(exit_code_5, Some(13));
+    let _ = bg_job.terminate(1);
+    reg5.unregister();
+    assert_eq!(
+        wait_for_reactor_idle(Duration::from_secs(2)),
+        IocpReactorStats {
+            active_pipes: 0,
+            active_jobs: 0,
+            worker_running: false,
+        }
+    );
 }

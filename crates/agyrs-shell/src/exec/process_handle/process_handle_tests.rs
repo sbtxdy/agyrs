@@ -135,7 +135,9 @@ fn make_drain_test_handle_with(
         timeout_task: Mutex::new(None),
         streams_remaining: AtomicUsize::new(streams),
         readers_pending: AtomicUsize::new(readers_pending),
+        blocking_pushes_in_flight: AtomicUsize::new(0),
         streams_done_notify: Notify::new(),
+        blocking_pushes_done: Notify::new(),
         done_tx,
         done_rx,
         kill_fail_tx,
@@ -718,5 +720,172 @@ async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_st
 
     heavy_handle.stdout().remove_spill_file();
     drop(dir_guard);
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
+    use crate::win32::register_overlapped_pipe;
+
+    let _reactor_lock = REACTOR_STATS_LOCK.lock().await;
+    wait_for_reactor_idle(Duration::from_secs(3)).await;
+
+    // 1. In-flight offloaded push keeps `wait_for_streams_drain` alive past `idle_budget` even without Job.
+    let h_idle = make_drain_test_handle_with(1, None, 0);
+    h_idle.note_blocking_push_started();
+    let h_finish = Arc::clone(&h_idle);
+    let pusher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        h_finish.stdout().push(b"OFFLOADED_BEFORE_IDLE_CUTOFF\n");
+        h_finish.note_blocking_push_finished();
+        h_finish.stdout().finish();
+        h_finish.note_stream_eof();
+    });
+    h_idle
+        .wait_for_streams_drain(Duration::from_millis(40), Duration::from_millis(1_000))
+        .await;
+    pusher.await.unwrap();
+    let captured = String::from_utf8_lossy(&h_idle.stdout().memory_head()).into_owned();
+    assert_eq!(captured, "OFFLOADED_BEFORE_IDLE_CUTOFF\n");
+
+    // 2. Cancelling the IOCP pipe while an offloaded `spawn_blocking` raw_tap push is slow
+    //    must wait for `push` before calling `channel.finish()` and never drop the chunk.
+    let tapped = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let tap_sink = Arc::clone(&tapped);
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(Some(gate_rx)));
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+
+    let tap = RawByteTap::new(move |bytes: &[u8]| {
+        if let Some(tx) = started_tx.lock().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = gate_rx.lock().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+        tap_sink.lock().extend_from_slice(bytes);
+    });
+
+    let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
+    let ping_exe = crate::env::system_tool(&["ping.exe"]);
+    let spawned = crate::win32::spawn_cmd_command(
+        &SpawnSpec {
+            executable: cmd_exe,
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: true,
+            use_job: true,
+        },
+        &format!(
+            r#"echo CANCEL_RACE_CHUNK&"{}" -n 10 127.0.0.1 >nul"#,
+            ping_exe.display()
+        ),
+    )
+    .expect("spawn child keeping stdout pipe open");
+
+    let h_cancel = Arc::new(ProcessHandle {
+        pid: spawned.pid,
+        runtime: Runtime::Bash,
+        cwd: std::env::temp_dir(),
+        merge_stderr: true,
+        stdout: OutputChannel::with_config(crate::output::ChannelConfig {
+            encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            raw_tap: Some(tap),
+            ..crate::output::ChannelConfig::default()
+        }),
+        stderr: OutputChannel::new(StreamEncoding::Auto, true),
+        started_at: Utc::now(),
+        started_instant: Instant::now(),
+        job: None,
+        pipe_guards: Mutex::new(Vec::new()),
+        job_watch: Mutex::new(None),
+        job_active_zero: AtomicBool::new(false),
+        temp_script: Mutex::new(None),
+        state: Mutex::new(HandleState {
+            lifecycle: LifecycleState::Draining,
+            direct_exited: true,
+            raw_exit_code: Some(0),
+            killed_by: None,
+            kill_failed: false,
+            kill_pending: false,
+            kill_queued: 0,
+            kill_attempt: 0,
+            stop_method: None,
+            requested_timeout_ms: 0,
+            active_timeout_ms: 0,
+            timeout_gen: 0,
+            settled_snapshot: None,
+        }),
+        timeout_task: Mutex::new(None),
+        streams_remaining: AtomicUsize::new(1),
+        readers_pending: AtomicUsize::new(1),
+        blocking_pushes_in_flight: AtomicUsize::new(0),
+        streams_done_notify: Notify::new(),
+        blocking_pushes_done: Notify::new(),
+        done_tx: watch::channel(None).0,
+        done_rx: watch::channel(None).1,
+        kill_fail_tx: watch::channel(0).0,
+        kill_fail_rx: watch::channel(0).1,
+        stop_in_flight_tx: watch::channel(false).0,
+        stop_in_flight_rx: watch::channel(false).1,
+        stop_mutex: tokio::sync::Mutex::new(()),
+    });
+
+    let sink = super::iocp::ChannelPipeSink::new(
+        h_cancel.stdout().clone(),
+        Arc::downgrade(&h_cancel),
+        Some(tokio::runtime::Handle::current()),
+    );
+    let guard = register_overlapped_pipe(spawned.stdout, Box::new(sink)).expect("register pipe");
+
+    // Wait until the slow `raw_tap` inside `spawn_blocking` is actively running.
+    started_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("spawn_blocking push must start");
+
+    // Trigger `CancelPipe` while child still holds the write end open and `spawn_blocking` is paused mid-push.
+    guard.cancel();
+    std::thread::sleep(Duration::from_millis(30));
+
+    let waiter_handle = Arc::clone(&h_cancel);
+    let waiter = tokio::spawn(async move {
+        waiter_handle
+            .wait_for_cancelled_streams_and_pushes(Duration::from_secs(2))
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !waiter.is_finished(),
+        "must wait for in-flight push before finishing"
+    );
+    assert_eq!(h_cancel.streams_remaining.load(Ordering::Acquire), 1);
+    assert_eq!(
+        h_cancel.blocking_pushes_in_flight.load(Ordering::Acquire),
+        1
+    );
+
+    // Unblock the slow `spawn_blocking` push; chunk must land in both raw_tap and OutputChannel.
+    let _ = gate_tx.send(());
+    waiter.await.unwrap();
+
+    if let Some(job) = spawned.job {
+        let _ = job.terminate(1);
+    }
+    drop(spawned.process_handle);
+
+    assert_eq!(h_cancel.streams_remaining.load(Ordering::Acquire), 0);
+    assert_eq!(
+        h_cancel.blocking_pushes_in_flight.load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(tapped.lock().as_slice(), b"CANCEL_RACE_CHUNK\r\n");
+    assert_eq!(
+        h_cancel.stdout().memory_head().as_slice(),
+        b"CANCEL_RACE_CHUNK\r\n"
+    );
     wait_for_reactor_idle(Duration::from_secs(3)).await;
 }

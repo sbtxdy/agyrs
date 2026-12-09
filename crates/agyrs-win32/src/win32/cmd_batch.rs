@@ -1,4 +1,4 @@
-//! BatBadBut-hardened `cmd.exe /D /S /C` command-line construction for `.bat`/`.cmd` shims,
+//! BatBadBut-hardened `cmd.exe /D /E:ON /V:OFF /S /C` command-line construction for `.bat`/`.cmd` shims,
 //! Win32/MSYS2 argv quoting, and UTF-16 command-line length enforcement.
 
 use std::io;
@@ -61,10 +61,13 @@ pub(super) fn check_cmdline_utf16_limit(
 }
 
 fn append_cmd_batch_arg(out: &mut String, arg: &str) -> io::Result<()> {
-    if arg.chars().any(|c| matches!(c, '"' | '\r' | '\n' | '\0')) {
+    if arg
+        .chars()
+        .any(|c| matches!(c, '"' | '\r' | '\n' | '\0') || (c.is_control() && c != '\t'))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "cmd.exe batch argument must not contain '\"', CR, LF, or NUL",
+            "cmd.exe batch argument must not contain '\"' or unsafe control characters",
         ));
     }
     let needs_quote = arg.is_empty()
@@ -99,7 +102,7 @@ fn append_cmd_batch_arg(out: &mut String, arg: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Builds a BatBadBut-hardened `cmd.exe /D /S /C ""batch_path" ..."` command line.
+/// Builds a BatBadBut-hardened `cmd.exe /D /E:ON /V:OFF /S /C ""batch_path" ..."` command line.
 pub fn build_cmd_batch_command_line(
     cmd_exe: &Path,
     batch_path: &Path,
@@ -135,7 +138,7 @@ pub fn build_cmd_batch_command_line(
     }
 
     let mut cmdline = quote_win32_arg(&exe_display);
-    cmdline.push_str(" /D /S /C \"\"");
+    cmdline.push_str(" /D /E:ON /V:OFF /S /C \"\"");
     cmdline.push_str(batch_str);
     cmdline.push('"');
     for arg in args {
@@ -185,7 +188,7 @@ mod tests {
         let built = build_cmd_batch_command_line(cmd, shim, &args)
             .expect("valid batch command line should succeed");
         let expected = concat!(
-            r#"C:\Windows\System32\cmd.exe /D /S /C ""C:\My Tools\sub;1,2=3.~_-\tool-v1.cmd" "#,
+            r#"C:\Windows\System32\cmd.exe /D /E:ON /V:OFF /S /C ""C:\My Tools\sub;1,2=3.~_-\tool-v1.cmd" "#,
             r#"plain "" "hello world" "tab	arg" "C:\foo bar\\" C:\plain_trail\ "#,
             r#"C:\two_slashes\\ "100%%cd:~,%" "%%cd:~,%%%cd:~,%" "%%cd:~,%1" "#,
             r#""%%cd:~,%PATH%%cd:~,%" "!PATH!" "a&|<>()^;=,b" "#,
@@ -202,7 +205,7 @@ mod tests {
             .expect("forward slashes in batch_path and spaces in cmd_exe should succeed");
         assert_eq!(
             built,
-            r#""C:\Custom Dir\cmd.exe" /D /S /C ""C:/Tools/run_shim.cmd"""#
+            r#""C:\Custom Dir\cmd.exe" /D /E:ON /V:OFF /S /C ""C:/Tools/run_shim.cmd"""#
         );
     }
 
@@ -211,7 +214,9 @@ mod tests {
         let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
         let shim = Path::new(r"C:\tools\run.cmd");
 
-        for bad_arg in ["a\"b", "a\rb", "a\nb", "a\0b"] {
+        for bad_arg in [
+            "a\"b", "a\rb", "a\nb", "a\0b", "a\x0Bb", "a\x0Cb", "a\x1Ab", "a\x1Bb",
+        ] {
             let err = build_cmd_batch_command_line(cmd, shim, &[bad_arg.to_string()])
                 .expect_err("unsafe arg must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

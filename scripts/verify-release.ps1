@@ -313,7 +313,7 @@ if (-not [string]::IsNullOrWhiteSpace($ChecksumsFile)) {
         if ([string]::IsNullOrWhiteSpace($line)) {
             continue
         }
-        if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') {
+        if ($line -notmatch '^([0-9a-fA-F]{64}) [ \*](.+)$') {
             throw "Invalid checksum line format in ${resolvedSums}: $line"
         }
         $expectedHash = $Matches[1].ToLowerInvariant()

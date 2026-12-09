@@ -151,7 +151,9 @@ pub struct ProcessHandle {
     timeout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     streams_remaining: AtomicUsize,
     readers_pending: AtomicUsize,
+    blocking_pushes_in_flight: AtomicUsize,
     streams_done_notify: Notify,
+    blocking_pushes_done: Notify,
     done_tx: watch::Sender<Option<ExitSnapshot>>,
     done_rx: watch::Receiver<Option<ExitSnapshot>>,
     kill_fail_tx: watch::Sender<u64>,
@@ -263,7 +265,9 @@ impl ProcessHandle {
             timeout_task: Mutex::new(None),
             streams_remaining: AtomicUsize::new(initial_streams),
             readers_pending: AtomicUsize::new(initial_streams),
+            blocking_pushes_in_flight: AtomicUsize::new(0),
             streams_done_notify: Notify::new(),
+            blocking_pushes_done: Notify::new(),
             done_tx,
             done_rx,
             kill_fail_tx,
@@ -520,6 +524,21 @@ impl ProcessHandle {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     }
 
+    pub(super) fn note_blocking_push_started(&self) {
+        self.blocking_pushes_in_flight
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn note_blocking_push_finished(&self) {
+        if self
+            .blocking_pushes_in_flight
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.blocking_pushes_done.notify_waiters();
+        }
+    }
+
     fn note_stream_eof(&self) {
         if self.streams_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.streams_done_notify.notify_waiters();
@@ -599,6 +618,9 @@ impl ProcessHandle {
             Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS),
         )
         .await;
+        self.release_iocp_registrations();
+        self.wait_for_cancelled_streams_and_pushes(Duration::from_millis(500))
+            .await;
         self.finalize_settlement(Some(exit_code));
     }
 

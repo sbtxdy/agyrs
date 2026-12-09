@@ -33,13 +33,17 @@ impl ProcessHandle {
         false
     }
 
-    /// Returns `true` while pipe drain must not give up on `idle_budget` (either an IOCP pipe reader
-    /// has not armed yet, or the Windows Job Object confirms zero live processes remain
-    /// so the kernel has already closed the pipe write ends and EOF is guaranteed).
+    /// Returns `true` while pipe drain must not give up on `idle_budget` (an IOCP pipe reader
+    /// has not armed yet, an offloaded blocking push is still in flight, or the Windows Job Object
+    /// confirms zero live processes remain so the kernel has closed write ends and EOF is guaranteed).
     pub(super) fn should_keep_draining(&self) -> bool {
         self.readers_pending
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
+            || self
+                .blocking_pushes_in_flight
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
             || self
                 .job_active_zero
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -47,6 +51,43 @@ impl ProcessHandle {
                 .job
                 .as_ref()
                 .is_some_and(|job| job.active_processes().is_ok_and(|count| count == 0))
+    }
+
+    /// Waits boundedly after `release_iocp_registrations()` for all stream EOFs and any already
+    /// dequeued offloaded `spawn_blocking` chunk pushes to finish before `finalize_settlement`.
+    pub(super) async fn wait_for_cancelled_streams_and_pushes(&self, timeout: Duration) {
+        let settled = || {
+            self.streams_remaining
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+                && self
+                    .blocking_pushes_in_flight
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+        };
+        if settled() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut streams_notified = std::pin::pin!(self.streams_done_notify.notified());
+            streams_notified.as_mut().enable();
+            let mut pushes_notified = std::pin::pin!(self.blocking_pushes_done.notified());
+            pushes_notified.as_mut().enable();
+            if settled() {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            let _ = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    () = &mut streams_notified => {}
+                    () = &mut pushes_notified => {}
+                }
+            })
+            .await;
+        }
     }
 
     /// Formats a bounded single-line summary of live processes inside this handle's Windows
@@ -230,6 +271,9 @@ impl ProcessHandle {
                         .await;
                     }
                     if !self.is_settled() {
+                        self.release_iocp_registrations();
+                        self.wait_for_cancelled_streams_and_pushes(Duration::from_millis(500))
+                            .await;
                         self.finalize_settlement(None);
                     }
                 }

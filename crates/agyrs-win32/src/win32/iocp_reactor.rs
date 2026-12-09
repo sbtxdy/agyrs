@@ -144,6 +144,7 @@ enum ReactorCmd {
         proc_handle: Arc<OwnedHandle>,
         sink: Arc<dyn JobWatchSink>,
         initial_active_zero: bool,
+        target_left_job: bool,
     },
     UnregisterJob(usize),
 }
@@ -271,12 +272,15 @@ pub fn register_job_watch(
             shared.worker_running = true;
         }
         let initial_active_zero = job.active_processes().is_ok_and(|c| c == 0);
+        let target_left_job =
+            !initial_active_zero && job.job_pids().is_ok_and(|pids| !pids.contains(&target_pid));
         shared.pending_cmds.push_back(ReactorCmd::RegisterJob {
             key,
             target_pid,
             proc_handle,
             sink: Arc::from(sink),
             initial_active_zero,
+            target_left_job,
         });
     }
     // SAFETY: `reactor.iocp` is a valid persistent IOCP handle; `KEY_CONTROL` uses a null OVERLAPPED pointer.
@@ -457,6 +461,7 @@ fn handle_cmd(
             proc_handle,
             sink,
             initial_active_zero,
+            target_left_job,
         } => {
             let mut slot = JobSlot {
                 target_pid,
@@ -467,7 +472,7 @@ fn handle_cmd(
                 probe_spawned: false,
                 cancelled: Arc::new(AtomicBool::new(false)),
             };
-            slot.try_emit_target_exit(initial_active_zero);
+            slot.try_emit_target_exit(initial_active_zero || target_left_job);
             if initial_active_zero {
                 slot.emit_active_zero_once();
             }

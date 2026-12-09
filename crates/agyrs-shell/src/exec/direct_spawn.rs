@@ -221,7 +221,11 @@ fn resolve_cmd_executable_for_batch(env: &[(String, String)]) -> Option<PathBuf>
             .map(PathBuf::from)
     };
     let cmd_exe = comspec.unwrap_or_else(|| cmd_executable_from(|k| env_or_process(env, k)));
-    cmd_exe.is_file().then_some(cmd_exe)
+    let is_cmd_exe = cmd_exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"));
+    (is_cmd_exe && cmd_exe.is_file()).then_some(cmd_exe)
 }
 
 fn prepare_batch_shim_plan(
@@ -229,6 +233,14 @@ fn prepare_batch_shim_plan(
     batch_path: PathBuf,
     args: Vec<String>,
 ) -> Option<DirectSpawnPlan> {
+    let cwd_raw = req.cwd.to_string_lossy();
+    if cwd_raw.starts_with(r"\\")
+        || cwd_raw.starts_with("//")
+        || cwd_raw.encode_utf16().count() >= 248
+    {
+        return None;
+    }
+
     let has_cd_override = if req.env.is_empty() {
         std::env::var_os("CD").is_some()
     } else {

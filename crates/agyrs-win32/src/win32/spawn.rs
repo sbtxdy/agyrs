@@ -363,7 +363,7 @@ pub fn spawn_cmd_command(spec: &SpawnSpec, command: &str) -> io::Result<SpawnedP
     spawn_process_inner(spec, true, CmdLineMode::CmdCommand(command))
 }
 
-/// Spawns `cmd.exe /D /S /C` for a `.bat`/`.cmd` file using BatBadBut-hardened argument quoting
+/// Spawns `cmd.exe /D /E:ON /V:OFF /S /C` for a `.bat`/`.cmd` file using BatBadBut-hardened argument quoting
 /// inside a hidden exclusive console (`CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP`) so
 /// graceful `CTRL_BREAK_EVENT` signaling remains available.
 pub fn spawn_cmd_batch(spec: &SpawnSpec, batch_path: &Path) -> io::Result<SpawnedProcess> {
@@ -424,6 +424,14 @@ fn spawn_process_inner(
     let mut wide_cmdline = to_wide_null(&cmdline);
 
     let resolved_cwd = resolve_working_directory(&spec.cwd);
+    if matches!(mode, CmdLineMode::PrebuiltCmdLine(_))
+        && (resolved_cwd.starts_with(r"\\") || resolved_cwd.starts_with("//"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cmd.exe batch execution does not support UNC or extended-length working directories",
+        ));
+    }
     let wide_cwd = if resolved_cwd.is_empty() {
         None
     } else {
