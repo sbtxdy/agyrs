@@ -1,6 +1,6 @@
 //! `refs` (`symbol_refs`): zero-LSP AST definition discovery + import-ranked cross-file references.
 
-mod format;
+pub(crate) mod format;
 
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start};
 use crate::diff_impact::callers::{
@@ -30,6 +30,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const EXAMPLE_SYMBOL_REFS: &str =
@@ -70,16 +71,16 @@ impl Default for SymbolRefsRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SymbolSep {
+pub(crate) enum SymbolSep {
     ColonColon,
     Dot,
 }
 
 #[derive(Debug, Clone)]
-struct ParsedSymbolQuery {
-    owner: Option<String>,
-    bare: String,
-    sep: Option<SymbolSep>,
+pub(crate) struct ParsedSymbolQuery {
+    pub(crate) owner: Option<String>,
+    pub(crate) bare: String,
+    pub(crate) sep: Option<SymbolSep>,
 }
 
 fn clean_owner_segment(raw: &str) -> Option<String> {
@@ -102,7 +103,7 @@ fn clean_owner_segment(raw: &str) -> Option<String> {
     Some(seg.to_string())
 }
 
-fn parse_symbol_query(raw: &str) -> Result<ParsedSymbolQuery, String> {
+pub(crate) fn parse_symbol_query(raw: &str) -> Result<ParsedSymbolQuery, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(
@@ -358,7 +359,27 @@ fn discover_definitions(
     ast_analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
-) -> Vec<DiscoveredDef> {
+) -> (Vec<DiscoveredDef>, bool) {
+    discover_definitions_with_cap(
+        root,
+        explicit_def,
+        query,
+        ast_analyzer,
+        engine,
+        deadline,
+        MAX_CALLER_SCAN_FILES,
+    )
+}
+
+pub(crate) fn discover_definitions_with_cap(
+    root: &Path,
+    explicit_def: Option<(&Path, &str)>,
+    query: &ParsedSymbolQuery,
+    ast_analyzer: &dyn AstAnalyzer,
+    engine: Option<&WorkspaceEngine>,
+    deadline: Instant,
+    max_scan_files: usize,
+) -> (Vec<DiscoveredDef>, bool) {
     if let Some((def_abs, def_rel)) = explicit_def {
         let (ram_text, fp) = engine
             .and_then(|eng| {
@@ -380,7 +401,7 @@ fn discover_definitions(
             Some(arc) => arc.to_string(),
             None => match read_bounded_text(def_abs, MAX_CALLER_FILE_BYTES) {
                 Some(t) => t,
-                None => return Vec::new(),
+                None => return (Vec::new(), false),
             },
         };
         let mut defs =
@@ -390,9 +411,10 @@ fn discover_definitions(
                 .cmp(&!b.exported)
                 .then_with(|| a.start_line.cmp(&b.start_line))
         });
-        return defs;
+        return (defs, false);
     }
 
+    let mut defs_truncated = false;
     let mut candidates: Option<Vec<DefCandidateFile>> = None;
     if let Some(eng) = engine {
         let repo = eng.get_or_create_repo(root);
@@ -410,7 +432,8 @@ fn discover_definitions(
                     if ast_analyzer.is_supported_path(&f.abs_path)
                         && is_code_file_for_callers(&f.abs_path)
                     {
-                        if eligible.len() >= MAX_CALLER_SCAN_FILES {
+                        if eligible.len() >= max_scan_files {
+                            defs_truncated = true;
                             break;
                         }
                         eligible.push(idx);
@@ -453,9 +476,10 @@ fn discover_definitions(
     }
 
     let files = candidates.unwrap_or_else(|| {
-        let walked = walk_repo_files(root, root, MAX_CALLER_SCAN_FILES, deadline, |abs, _| {
+        let walked = walk_repo_files(root, root, max_scan_files, deadline, |abs, _| {
             ast_analyzer.is_supported_path(abs) && is_code_file_for_callers(abs)
         });
+        defs_truncated |= walked.truncated;
         walked
             .files
             .into_iter()
@@ -468,10 +492,12 @@ fn discover_definitions(
             .collect()
     });
 
+    let deadline_hit = AtomicBool::new(false);
     let mut defs: Vec<DiscoveredDef> = files
         .par_iter()
         .filter_map(|f| {
             if Instant::now() >= deadline {
+                deadline_hit.store(true, Ordering::Relaxed);
                 return None;
             }
             let text_cow;
@@ -502,6 +528,7 @@ fn discover_definitions(
         })
         .flatten()
         .collect();
+    defs_truncated |= deadline_hit.load(Ordering::Relaxed);
 
     defs.sort_by(|a, b| {
         (!a.exported)
@@ -509,7 +536,7 @@ fn discover_definitions(
             .then_with(|| a.rel_path.cmp(&b.rel_path))
             .then_with(|| a.start_line.cmp(&b.start_line))
     });
-    defs
+    (defs, defs_truncated)
 }
 
 fn infer_ctor_target(
@@ -675,7 +702,7 @@ pub async fn run_symbol_refs_request(
         let def_refs = explicit_def
             .as_ref()
             .map(|(abs, rel)| (abs.as_path(), rel.as_str()));
-        let defs = discover_definitions(
+        let (defs, defs_truncated) = discover_definitions(
             &root,
             def_refs,
             &query,
@@ -719,7 +746,7 @@ pub async fn run_symbol_refs_request(
         let file_filter = |rel: &str| {
             scope.matches(rel) && (!exclude_tests || test_base(Path::new(rel)).is_none())
         };
-        let (mut reports, scan_truncated) = scan_callers_with_filter(
+        let (mut reports, mut scan_truncated) = scan_callers_with_filter(
             &root,
             &[target],
             usize::MAX,
@@ -728,6 +755,7 @@ pub async fn run_symbol_refs_request(
             deadline,
             Some(&file_filter),
         );
+        scan_truncated |= defs_truncated;
         let report = reports.pop();
         let mut hits: Vec<CallerHit> = report
             .map(|r| r.hits)

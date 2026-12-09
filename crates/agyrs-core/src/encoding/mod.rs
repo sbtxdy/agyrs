@@ -1058,4 +1058,97 @@ mod tests {
             Err(TextEncodingError::Encoding(_))
         ));
     }
+
+    use proptest::prelude::*;
+
+    fn encoding_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn encoding_text_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just("abc"),
+                Just("XYZ"),
+                Just("012"),
+                Just(" "),
+                Just("\t"),
+                Just("\n"),
+                Just("\r\n"),
+                Just("\x07"),
+                Just("\x1b"),
+                Just("\x7f"),
+                Just("中文"),
+                Just("函数"),
+                Just("🚀"),
+                Just("🦀"),
+            ],
+            1..20,
+        )
+        .prop_map(|parts| parts.concat())
+    }
+
+    proptest! {
+        #![proptest_config(encoding_prop_cfg())]
+
+        #[test]
+        fn prop_strict_encode_decode_roundtrips_across_all_encodings_and_bom_modes(
+            text in encoding_text_strategy(),
+        ) {
+            let pairs = [
+                (DetectedEncoding::Utf8, RequestedEncoding::Utf8, false),
+                (DetectedEncoding::Utf8, RequestedEncoding::Utf8, true),
+                (DetectedEncoding::Utf16Le, RequestedEncoding::Utf16Le, false),
+                (DetectedEncoding::Utf16Le, RequestedEncoding::Utf16Le, true),
+                (DetectedEncoding::Utf16Be, RequestedEncoding::Utf16Be, false),
+                (DetectedEncoding::Utf16Be, RequestedEncoding::Utf16Be, true),
+                (DetectedEncoding::Gb18030, RequestedEncoding::Gb18030, false),
+                (DetectedEncoding::Gb18030, RequestedEncoding::Gb18030, true),
+            ];
+            for (enc, req, has_bom) in pairs {
+                let encoded = encode_text_buffer_strict(&text, enc, has_bom, "prop.txt")
+                    .expect("strict encode succeeds for ASCII/CJK/emoji/control chars");
+                let decoded = decode_text_buffer(&encoded, "prop.txt", req, true)
+                    .expect("strict explicit decode succeeds");
+                let expected_bom = has_bom && enc != DetectedEncoding::Gb18030;
+                prop_assert_eq!(&decoded.raw_content, &text, "enc={:?} bom={}", enc, has_bom);
+                prop_assert_eq!(decoded.encoding, enc);
+                prop_assert_eq!(decoded.has_bom, expected_bom);
+
+                // Verify Auto decoding consistency for self-identifying encodings.
+                let auto_self_identifying = match (enc, has_bom) {
+                    (DetectedEncoding::Utf8, _) => true,
+                    (DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be, true) => true,
+                    (DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be, false) => {
+                        let has_allowed_ascii = text
+                            .chars()
+                            .any(|c| c.is_ascii() && (c as u32 >= 0x20 || matches!(c, '\t' | '\n' | '\r' | '\x0C')));
+                        let has_disallowed_ctrl = text
+                            .chars()
+                            .any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r' | '\x0C'));
+                        has_allowed_ascii && !has_disallowed_ctrl && text.encode_utf16().count() >= 2
+                    }
+                    (DetectedEncoding::Gb18030, _) => {
+                        !text.is_ascii() && std::str::from_utf8(&encoded).is_err()
+                    }
+                };
+                if auto_self_identifying {
+                    let auto_dec = decode_text_buffer_with_gb_fallback(
+                        &encoded,
+                        "prop.txt",
+                        RequestedEncoding::Auto,
+                        true,
+                    )
+                    .expect("auto decode succeeds");
+                    prop_assert_eq!(&auto_dec.raw_content, &text);
+                    prop_assert_eq!(auto_dec.encoding, enc);
+                    prop_assert_eq!(auto_dec.has_bom, expected_bom);
+                }
+            }
+        }
+    }
 }

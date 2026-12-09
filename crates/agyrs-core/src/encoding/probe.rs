@@ -420,4 +420,90 @@ mod tests {
             vec!["utf-16be"]
         );
     }
+
+    use proptest::prelude::*;
+
+    fn probe_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn utf16_sample_chunk_strategy() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(
+            &[
+                "fn main() {}\n",
+                "let val = 42;\t",
+                "中文注释",
+                "🚀",
+                "🦀",
+                "\r\n",
+            ][..],
+        )
+    }
+
+    proptest! {
+        #![proptest_config(probe_prop_cfg())]
+
+        #[test]
+        fn prop_bomless_utf16_sample_aligns_up_to_8kib_and_rejects_nul_or_control_binary(
+            chunks in prop::collection::vec(utf16_sample_chunk_strategy(), 16..64),
+            is_le in any::<bool>(),
+            prefix_len in 0usize..=8192,
+            nul_pairs_count in 2usize..32,
+            ctrl_byte in prop_oneof![1u8..=8, Just(11u8), 14u8..=31],
+            ctrl_pos_seed in any::<usize>(),
+        ) {
+            let mut text = String::from("ascii_head ");
+            for c in &chunks {
+                text.push_str(c);
+            }
+            // Repeat to guarantee > 8 KiB UTF-16 buffer for testing 8 KiB prefix boundary & mid-surrogate cuts.
+            while text.encode_utf16().count() <= 4_100 {
+                text.push_str("alpha🚀中文\n");
+            }
+            let enc = if is_le {
+                DetectedEncoding::Utf16Le
+            } else {
+                DetectedEncoding::Utf16Be
+            };
+            let full = encode_text_buffer(&text, enc, false);
+            prop_assert!(full.len() > 8192);
+
+            let full_res = detect_bomless_utf16(&full);
+            let expected = Some(if is_le {
+                Utf16BomKind::Le
+            } else {
+                Utf16BomKind::Be
+            });
+            prop_assert_eq!(full_res, expected);
+
+            for boundary in [8190usize, 8191, 8192] {
+                prop_assert_eq!(
+                    detect_bomless_utf16_sample(&full[..boundary], Some(full.len())),
+                    full_res
+                );
+            }
+            let bounded_len = prefix_len.min(full.len());
+            let sample_res = detect_bomless_utf16_sample(&full[..bounded_len], Some(full.len()));
+            if let Some(kind) = sample_res {
+                prop_assert_eq!(Some(kind), full_res);
+            }
+
+            // All-\0\0 buffers are never misclassified as BOM-less UTF-16.
+            let zeros = vec![0u8; nul_pairs_count * 2];
+            prop_assert_eq!(detect_bomless_utf16_sample(&zeros, Some(zeros.len())), None);
+            prop_assert_eq!(detect_bomless_utf16(&zeros), None);
+
+            // Disallowed control chars (< 0x20 except \t/\n/\r/\x0C) in LE or BE pairs are rejected.
+            let mut ctrl_buf = encode_text_buffer("abcd", enc, false);
+            let pair = if is_le { [ctrl_byte, 0] } else { [0, ctrl_byte] };
+            let insert_pair_at = (ctrl_pos_seed % (ctrl_buf.len() / 2 + 1)) * 2;
+            ctrl_buf.splice(insert_pair_at..insert_pair_at, pair);
+            prop_assert_eq!(detect_bomless_utf16_sample(&ctrl_buf, Some(ctrl_buf.len())), None);
+            prop_assert_eq!(detect_bomless_utf16(&ctrl_buf), None);
+        }
+    }
 }

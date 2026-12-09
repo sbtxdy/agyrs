@@ -923,3 +923,300 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
         third.text
     );
 }
+
+#[tokio::test]
+async fn dep_graph_cache_clears_edges_after_file_deletion_and_emptied_imports() {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    let dir = TempDirGuard::new("dep-graph-cache-delete-clear");
+    dir.write(
+        "src/a.ts",
+        "import { b } from './b';\nimport 'ext-a';\nexport const a = b;\n",
+    );
+    dir.write(
+        "src/b.ts",
+        "import { a } from './a';\nimport 'ext-b';\nexport const b = a;\n",
+    );
+    dir.write(
+        "src/c.ts",
+        "import { b } from './b';\nexport const c = b;\n",
+    );
+
+    let initial = run_dep_graph(
+        json!({
+            "paths": ["src/a.ts"],
+            "direction": "both",
+            "detect_cycles": true,
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!initial.is_error, "{}", initial.text);
+
+    let repo = engine.get_or_create_repo(dir.path());
+    let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    let snap0 = cache_ext.debug_edge_keys();
+    assert!(snap0.forward_edges.contains_key("src/a.ts"));
+    assert!(snap0.cycle_forward_edges.contains_key("src/a.ts"));
+    assert!(snap0.external_edges.contains_key("src/a.ts"));
+    assert!(
+        snap0
+            .reverse_edges
+            .get("src/b.ts")
+            .is_some_and(|r| r.contains("src/a.ts") && r.contains("src/c.ts"))
+    );
+
+    // 1. Clear all imports in `src/a.ts`: all edge maps for `src/a.ts` must be scrubbed.
+    dir.write("src/a.ts", "export const a = 1;\n");
+    let after_clear = run_dep_graph(
+        json!({
+            "paths": ["src/a.ts"],
+            "direction": "both",
+            "detect_cycles": true,
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!after_clear.is_error, "{}", after_clear.text);
+
+    let snap1 = cache_ext.debug_edge_keys();
+    assert!(
+        !snap1.forward_edges.contains_key("src/a.ts")
+            && !snap1.cycle_forward_edges.contains_key("src/a.ts")
+            && !snap1.external_edges.contains_key("src/a.ts"),
+        "clearing imports in src/a.ts left stale edge entries: {snap1:?}"
+    );
+    assert!(
+        snap1
+            .reverse_edges
+            .get("src/b.ts")
+            .is_some_and(|r| !r.contains("src/a.ts") && r.contains("src/c.ts")),
+        "reverse_edges for src/b.ts must remove src/a.ts: {:?}",
+        snap1.reverse_edges
+    );
+
+    // 2. Delete `src/b.ts` from disk: `src/b.ts` must be removed from all cache edge maps.
+    std::fs::remove_file(dir.path().join("src/b.ts")).expect("delete src/b.ts");
+    let after_delete = run_dep_graph(
+        json!({
+            "paths": ["src/c.ts"],
+            "direction": "both",
+            "detect_cycles": true,
+            "include_external": true
+        }),
+        dir.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(!after_delete.is_error, "{}", after_delete.text);
+
+    let snap2 = cache_ext.debug_edge_keys();
+    assert!(
+        !snap2.files.contains("src/b.ts")
+            && !snap2.forward_edges.contains_key("src/b.ts")
+            && !snap2.cycle_forward_edges.contains_key("src/b.ts")
+            && !snap2.external_edges.contains_key("src/b.ts")
+            && !snap2.reverse_edges.contains_key("src/b.ts")
+            && snap2
+                .reverse_edges
+                .values()
+                .all(|set| !set.contains("src/b.ts")),
+        "deleting src/b.ts left stale entries in cache: {snap2:?}"
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_invalidates_rendered_cache_when_out_of_repo_extended_config_changes() {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    let parent = TempDirGuard::new("dep-graph-outside-extends");
+    parent.write(
+        "shared.base.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@ext/*": ["src/v1/*"]
+    }
+  }
+}
+"#,
+    );
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("src/v1")).expect("mkdir v1");
+    std::fs::create_dir_all(repo_dir.join("src/v2_updated")).expect("mkdir v2");
+    run_git_sync(&repo_dir, &["init"]);
+    parent.write(
+        "repo/tsconfig.json",
+        "{\n  \"extends\": \"../shared.base.json\"\n}\n",
+    );
+    parent.write("repo/src/v1/target.ts", "export const ver = 1;\n");
+    parent.write("repo/src/v2_updated/target.ts", "export const ver = 2;\n");
+    parent.write(
+        "repo/src/entry.ts",
+        "import { ver } from '@ext/target';\nexport const out = ver;\n",
+    );
+
+    // 1st query builds resolver + rendered_cache; 2nd identical query hits rendered_cache.
+    let q1 = run_dep_graph(
+        json!({
+            "paths": ["src/entry.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        &repo_dir,
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(
+        !q1.is_error && q1.text.contains("src/v1/target.ts"),
+        "{}",
+        q1.text
+    );
+
+    let q2 = run_dep_graph(
+        json!({
+            "paths": ["src/entry.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        &repo_dir,
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert_eq!(q1.text, q2.text);
+
+    let repo = engine.get_or_create_repo(&repo_dir);
+    let gen_before = repo.read_state().content_generation;
+    let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    assert!(
+        cache_ext.debug_edge_keys().rendered_cache_len >= 1,
+        "second identical query must populate rendered_cache"
+    );
+
+    // Modify ONLY `../shared.base.json` outside the repo (`content_generation` remains identical).
+    parent.write(
+        "shared.base.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@ext/*": ["src/v2_updated/*"]
+    }
+  }
+}
+"#,
+    );
+
+    let q3 = run_dep_graph(
+        json!({
+            "paths": ["src/entry.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        &repo_dir,
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert_eq!(
+        repo.read_state().content_generation,
+        gen_before,
+        "editing out-of-repo shared.base.json must not alter repo content_generation"
+    );
+    assert!(
+        !q3.is_error
+            && q3.text.contains("src/v2_updated/target.ts")
+            && !q3.text.contains("src/v1/target.ts"),
+        "out-of-repo extended config edit must invalidate rendered_cache:\n{}",
+        q3.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_cache_falls_back_to_disk_for_explicit_gitignored_or_hidden_subdir() {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+
+    let dir = TempDirGuard::new("dep-graph-cache-ignored-fallback");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write(".gitignore", "ignored_pkg/\n");
+    dir.write("src/main.ts", "export const main = 1;\n");
+    dir.write(
+        "ignored_pkg/a.ts",
+        "import { b } from './b';\nexport const a = b;\n",
+    );
+    dir.write("ignored_pkg/b.ts", "export const b = 2;\n");
+    dir.write(
+        ".hidden_pkg/x.ts",
+        "import { y } from './y';\nexport const x = y;\n",
+    );
+    dir.write(".hidden_pkg/y.ts", "export const y = 3;\n");
+
+    let warm = run_dep_graph(
+        json!({ "paths": ["src/main.ts"], "direction": "both" }),
+        dir.path(),
+        cfg,
+        analyzer.clone(),
+    )
+    .await;
+    assert!(!warm.is_error, "{}", warm.text);
+
+    for sub in ["ignored_pkg", ".hidden_pkg"] {
+        let out = run_dep_graph(
+            json!({ "paths": [sub], "direction": "both" }),
+            dir.path(),
+            cfg,
+            analyzer.clone(),
+        )
+        .await;
+        assert!(!out.is_error, "{sub}: {}", out.text);
+        assert!(
+            out.text.contains(&format!("{sub}/")),
+            "explicit {sub} must fall back to disk walk instead of returning empty:\n{}",
+            out.text
+        );
+    }
+
+    let repo = engine.get_or_create_repo(dir.path());
+    let cached_keys = repo
+        .dep_graph_extension(CachedRepoDepGraph::new)
+        .debug_edge_keys();
+    assert!(
+        !cached_keys
+            .files
+            .iter()
+            .any(|p| p.starts_with("ignored_pkg/") || p.starts_with(".hidden_pkg/")),
+        "ignored/hidden fallback must not pollute warm cache files: {:?}",
+        cached_keys.files
+    );
+}

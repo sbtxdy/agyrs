@@ -4,7 +4,7 @@ use super::help::subcommand_help_text;
 use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_inline_bool_flag, parse_int_flag,
     reject_inline_flag_value, resolve_cli_cwd, split_flag, take_int_flag, take_value,
-    try_forward_request, unknown_option_error,
+    try_forward_cli_ipc_in_dir, unknown_option_error,
 };
 use agyrs_analyze::{
     DEFAULT_PACK_FILES, MAX_PACK_FILES, MIN_PACK_FILES, PackCompressMode, PackRequest,
@@ -42,7 +42,7 @@ fn is_git_internal_path(path: &Path) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(".git"))
 }
 
-fn validate_and_resolve_out_file(raw: &str) -> Result<PathBuf, CliOutcome> {
+fn validate_and_resolve_out_file(raw: &str, base_cwd: &Path) -> Result<PathBuf, CliOutcome> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CliOutcome::usage_err(
@@ -69,8 +69,7 @@ fn validate_and_resolve_out_file(raw: &str) -> Result<PathBuf, CliOutcome> {
             "Error: Windows reserved device path is not allowed for --out: {trimmed:?}"
         )));
     }
-    let proc_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let abs = resolve_path(trimmed, &proc_cwd);
+    let abs = resolve_path(trimmed, base_cwd);
     let canon = canonicalize_best_effort(&abs);
     if is_git_internal_path(&abs) || is_git_internal_path(&canon) {
         return Err(CliOutcome::usage_err(format!(
@@ -117,7 +116,7 @@ fn write_packed_output_atomic(path: &Path, content: &str) -> Result<usize, Strin
         .and_then(|n| n.to_str())
         .unwrap_or("pack.md");
     let seq = PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    let tmp_path = parent.join(format!(".{file_name}.agy-tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp_path, lf.as_bytes()).map_err(|e| {
         format!(
             "failed to write temporary file '{}': {e}",
@@ -230,11 +229,6 @@ async fn prepare_pack_cli(
         i += 1;
     }
 
-    let out_file = match out_raw.as_deref() {
-        Some(raw) => Some(validate_and_resolve_out_file(raw)?),
-        None => None,
-    };
-
     let wants_json = common.json_file.is_some() || common.json_stdin;
     let (mut request, json_cwd) = if wants_json {
         if !paths.is_empty() {
@@ -280,6 +274,12 @@ async fn prepare_pack_cli(
             },
             None,
         )
+    };
+
+    let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
+    let out_file = match out_raw.as_deref() {
+        Some(raw) => Some(validate_and_resolve_out_file(raw, &base_cwd)?),
+        None => None,
     };
 
     if !paths.is_empty() {
@@ -344,7 +344,6 @@ async fn prepare_pack_cli(
         common.max_bytes = common.max_bytes.max(mc.min(CLI_MAX_BYTES_CEILING));
     }
 
-    let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let runtime_cfg = common.runtime_config();
     Ok(PreparePackOutcome::Ready(Box::new(PreparedPackCli {
         request,
@@ -359,19 +358,35 @@ pub(crate) async fn run_pack_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
+    run_pack_cli_with_ipc_dir(args, stdin_override, None).await
+}
+
+async fn run_pack_cli_with_ipc_dir(
+    args: &[String],
+    stdin_override: Option<&str>,
+    ipc_runtime_dir: Option<&Path>,
+) -> Result<CliOutcome, CliOutcome> {
     let prepared = match prepare_pack_cli(args, stdin_override).await? {
         PreparePackOutcome::Immediate(out) => return Ok(out),
         PreparePackOutcome::Ready(p) => *p,
     };
-    let outcome = if let Some(out) = try_forward_request(
-        "pack_context",
-        &prepared.request,
-        &prepared.base_cwd,
-        &prepared.runtime_cfg,
-        prepared.no_ipc,
-    )
-    .await
+    let forwarded = if !prepared.no_ipc
+        && let Ok(mut payload) = serde_json::to_value(&prepared.request)
+        && let Some(obj) = payload.as_object_mut()
     {
+        try_forward_cli_ipc_in_dir(
+            "pack_context",
+            obj,
+            &prepared.base_cwd,
+            &prepared.runtime_cfg,
+            prepared.no_ipc,
+            ipc_runtime_dir,
+        )
+        .await
+    } else {
+        None
+    };
+    let outcome = if let Some(out) = forwarded {
         out
     } else {
         let out = run_pack_context_request(
@@ -389,6 +404,29 @@ pub(crate) async fn run_pack_cli(
     {
         match write_packed_output_atomic(&out_path, &outcome.stdout) {
             Ok(bytes) => {
+                if !prepared.no_ipc {
+                    let canon_base = canonicalize_best_effort(&prepared.base_cwd);
+                    let canon_out = canonicalize_best_effort(&out_path);
+                    let notify_cwd =
+                        if agyrs_core::paths::rel_posix_under(&prepared.base_cwd, &out_path)
+                            .is_some()
+                            || agyrs_core::paths::rel_posix_under(&canon_base, &canon_out).is_some()
+                        {
+                            prepared.base_cwd.as_path()
+                        } else {
+                            out_path.parent().unwrap_or(prepared.base_cwd.as_path())
+                        };
+                    if let Some(dir) = ipc_runtime_dir {
+                        crate::ipc::client::notify_external_writes_in_dir(
+                            notify_cwd,
+                            std::slice::from_ref(&out_path),
+                            Some(dir),
+                        )
+                        .await;
+                    } else {
+                        crate::ipc::client::notify_external_write(notify_cwd, &out_path).await;
+                    }
+                }
                 let tokens = (bytes.saturating_mul(5)).div_ceil(19);
                 let lines = if outcome.stdout.is_empty() {
                     0
@@ -584,5 +622,291 @@ mod tests {
         let _ = std::fs::set_permissions(&atomic_target, rw_perms);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pack_out_resolves_relative_to_cwd_and_notifies_resident_ipc_cache() {
+        use crate::ipc::client::try_forward_tool_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::McpServer;
+        use crate::tools::register_tools_with_mode;
+        use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine, is_agy_transient_file};
+        use serde_json::{Map, json};
+
+        let pid = std::process::id();
+        assert!(is_agy_transient_file(&format!(
+            ".bundle.md.agy-tmp-{pid}-0"
+        )));
+
+        let proc_cwd = std::env::current_dir().expect("process cwd");
+        let base = std::env::temp_dir().join(format!("agyrs-pack-out-ipc-{pid}"));
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        let ipc_dir = base.join("rt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir ws/src");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
+        assert_ne!(
+            canonicalize_best_effort(&proc_cwd),
+            canonicalize_best_effort(&ws)
+        );
+
+        let src_lib = ws.join("src/lib.rs");
+        let bundle_path = ws.join("bundle.md");
+        let outside_bundle = outside.join("ext_bundle.md");
+        std::fs::write(
+            &src_lib,
+            "pub fn pack_probe_v1() -> &'static str {\n    \"PACK_LIVE_V1\"\n}\n",
+        )
+        .expect("write src/lib.rs v1");
+        std::fs::write(&bundle_path, "STALE_BUNDLE_BEFORE_PACK\n").expect("seed bundle.md");
+        std::fs::write(&outside_bundle, "STALE_OUTSIDE_BEFORE_PACK\n").expect("seed ext_bundle.md");
+
+        let server = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![ws.clone(), outside.clone()]),
+                plugin_root: None,
+                process_creation_100ns: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let search_in = |pattern: &str, path: &str| -> Map<String, Value> {
+            json!({
+                "queries": [{ "type": "text", "pattern": pattern, "path": path }]
+            })
+            .as_object()
+            .expect("search obj")
+            .clone()
+        };
+        let read_file_args = |path: &str| -> Map<String, Value> {
+            json!({ "slices": [{ "path": path }] })
+                .as_object()
+                .expect("read obj")
+                .clone()
+        };
+
+        // Warm resident IPC WorkspaceEngine + AST cache before `pack --out`.
+        let warm_search = try_forward_tool_in_dir(
+            "batch_search",
+            &search_in("STALE_BUNDLE_BEFORE_PACK", "bundle.md"),
+            &ws,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("warm IPC search");
+        assert!(
+            warm_search.text.contains("bundle.md"),
+            "{}",
+            warm_search.text
+        );
+        let warm_read = try_forward_tool_in_dir(
+            "read_slices",
+            &read_file_args("bundle.md"),
+            &ws,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("warm IPC read");
+        assert!(
+            warm_read.text.contains("STALE_BUNDLE_BEFORE_PACK"),
+            "{}",
+            warm_read.text
+        );
+        let warm_outside = try_forward_tool_in_dir(
+            "batch_search",
+            &search_in("STALE_OUTSIDE_BEFORE_PACK", "ext_bundle.md"),
+            &outside,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("warm outside IPC search");
+        assert!(
+            warm_outside.text.contains("ext_bundle.md"),
+            "{}",
+            warm_outside.text
+        );
+
+        let canon_bundle = canonicalize_best_effort(&bundle_path);
+        let fp_before = FileFingerprint::from_path(&canon_bundle).expect("stat bundle before");
+        WorkspaceEngine::global().ast_cache().put_outline_canonical(
+            &canon_bundle,
+            fp_before,
+            Arc::from("stale_outline"),
+            Arc::new(vec![]),
+        );
+
+        // 1. CLI `--cwd` + relative `--out bundle.md` writes inside `ws` (never process cwd)
+        //    and immediately invalidates resident IPC cache for `search` and `read_slices`.
+        let ws_str = ws.to_string_lossy().into_owned();
+        let cli_out = run_pack_cli_with_ipc_dir(
+            &vec_s(&["--cwd", &ws_str, "--out", "bundle.md", "src/lib.rs"]),
+            None,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("cli pack --out");
+        assert_eq!(cli_out.exit_code, 0, "stderr: {}", cli_out.stderr);
+        assert!(
+            !proc_cwd.join("bundle.md").exists(),
+            "relative --out must never write into process current_dir"
+        );
+        assert!(bundle_path.is_file());
+        assert!(
+            WorkspaceEngine::global()
+                .ast_cache()
+                .get_outline_canonical(&canon_bundle, fp_before)
+                .is_none(),
+            "pack --out must invalidate stale AST cache via IPC"
+        );
+
+        let fresh_search = try_forward_tool_in_dir(
+            "batch_search",
+            &search_in("PACK_LIVE_V1", "bundle.md"),
+            &ws,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("immediate IPC search after pack --out");
+        assert!(
+            !fresh_search.is_error
+                && fresh_search.text.contains("bundle.md")
+                && fresh_search.text.contains("PACK_LIVE_V1"),
+            "IPC search must observe overwritten --out immediately:\n{}",
+            fresh_search.text
+        );
+        let stale_gone = try_forward_tool_in_dir(
+            "batch_search",
+            &search_in("STALE_BUNDLE_BEFORE_PACK", "bundle.md"),
+            &ws,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("immediate stale check");
+        assert!(
+            stale_gone.text.contains("(no matches)"),
+            "IPC search must not return stale text after pack --out:\n{}",
+            stale_gone.text
+        );
+        let fresh_read = try_forward_tool_in_dir(
+            "read_slices",
+            &read_file_args("bundle.md"),
+            &ws,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("immediate IPC read_slices after pack --out");
+        assert!(
+            !fresh_read.is_error
+                && fresh_read.text.contains("PACK_LIVE_V1")
+                && !fresh_read.text.contains("STALE_BUNDLE_BEFORE_PACK"),
+            "IPC read_slices must read new --out content immediately:\n{}",
+            fresh_read.text
+        );
+
+        // 2. `--json-stdin` `"cwd"` + relative nested `--out` resolves relative to JSON cwd.
+        std::fs::write(
+            &src_lib,
+            "pub fn pack_probe_v2() -> &'static str {\n    \"PACK_LIVE_V2\"\n}\n",
+        )
+        .expect("write src/lib.rs v2");
+        let nested_rel = format!("pack_sub_{pid}/nested.md");
+        let json_payload = json!({ "cwd": ws_str, "paths": ["src/lib.rs"] }).to_string();
+        let json_out = run_pack_cli_with_ipc_dir(
+            &vec_s(&["--json-stdin", "--out", &nested_rel]),
+            Some(&json_payload),
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("json-stdin pack --out");
+        assert_eq!(json_out.exit_code, 0, "stderr: {}", json_out.stderr);
+        assert!(
+            !proc_cwd.join(&nested_rel).exists(),
+            "relative --out with JSON cwd must never write into process current_dir"
+        );
+        assert!(ws.join(&nested_rel).is_file());
+
+        let nested_search = try_forward_tool_in_dir(
+            "batch_search",
+            &search_in("PACK_LIVE_V2", &nested_rel),
+            &ws,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("IPC search for newly created nested --out");
+        assert!(
+            nested_search.text.contains("nested.md") && nested_search.text.contains("PACK_LIVE_V2"),
+            "{}",
+            nested_search.text
+        );
+        let nested_read = try_forward_tool_in_dir(
+            "read_slices",
+            &read_file_args(&nested_rel),
+            &ws,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("IPC read_slices for newly created nested --out");
+        assert!(
+            nested_read.text.contains("PACK_LIVE_V2"),
+            "{}",
+            nested_read.text
+        );
+
+        // 3. `--out` targeting a sibling root outside `base_cwd` notifies `out_path.parent()`.
+        let ext_out = run_pack_cli_with_ipc_dir(
+            &vec_s(&[
+                "--cwd",
+                &ws_str,
+                "--out",
+                "../outside/ext_bundle.md",
+                "src/lib.rs",
+            ]),
+            None,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("outside --out pack");
+        assert_eq!(ext_out.exit_code, 0, "stderr: {}", ext_out.stderr);
+        assert!(outside_bundle.is_file());
+        let ext_search = try_forward_tool_in_dir(
+            "batch_search",
+            &search_in("PACK_LIVE_V2", "ext_bundle.md"),
+            &outside,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("IPC search on sibling root after pack --out");
+        assert!(
+            ext_search.text.contains("ext_bundle.md") && ext_search.text.contains("PACK_LIVE_V2"),
+            "{}",
+            ext_search.text
+        );
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

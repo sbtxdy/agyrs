@@ -684,9 +684,13 @@ proptest! {
         cap in 1usize..=64,
         tail in any::<bool>(),
     ) {
-        let mut data = Vec::with_capacity(char_count * 2);
+        let mut data = Vec::with_capacity(char_count * 4);
         for i in 0..char_count {
-            let ch = if i % 2 == 0 { '中' } else { 'A' };
+            let ch = match i % 3 {
+                0 => '中',
+                1 => 'A',
+                _ => '🚀',
+            };
             let mut buf = [0u16; 2];
             for unit in ch.encode_utf16(&mut buf) {
                 data.extend_from_slice(&unit.to_le_bytes());
@@ -718,5 +722,76 @@ proptest! {
             prop_assert!(page.offset >= min_offset);
             prop_assert!(page.next_offset <= total);
         }
+    }
+}
+
+#[test]
+fn utf16le_min_offset_mid_surrogate_skips_orphaned_low_surrogate_without_replacement() {
+    let mut data = Vec::new();
+    for ch in ['A', '🚀', '中'] {
+        let mut buf = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buf) {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    // 'A' (0..2), '🚀' (2..6: high 2..4, low 4..6), '中' (6..8)
+    let total = data.len() as u64;
+    let mut read_at = |pos: u64, len: usize| -> Vec<u8> {
+        let start = (pos as usize).min(data.len());
+        let end = start.saturating_add(len).min(data.len());
+        data[start..end].to_vec()
+    };
+
+    for tail in [false, true] {
+        let page = dispatch_window_read(
+            StreamEncoding::Utf16Le,
+            &mut read_at,
+            0,
+            total,
+            1,
+            &WindowSliceOpts {
+                tail,
+                is_final: true,
+                min_offset: 3, // rounds to 4 (low surrogate of '🚀')
+                fallback: encoding_rs::UTF_8,
+            },
+        );
+        assert!(
+            !page.text.contains('\u{FFFD}'),
+            "tail={tail} emitted U+FFFD: {page:?}"
+        );
+        assert_eq!(page.text, "中");
+        assert_eq!(page.offset, 6);
+        assert_eq!(page.next_offset, 8);
+    }
+
+    // Only an orphaned low surrogate remains between min_offset and EOF.
+    let rocket: Vec<u8> = '🚀'
+        .encode_utf16(&mut [0u16; 2])
+        .iter()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let mut read_rocket = |pos: u64, len: usize| -> Vec<u8> {
+        let start = (pos as usize).min(rocket.len());
+        let end = start.saturating_add(len).min(rocket.len());
+        rocket[start..end].to_vec()
+    };
+    for tail in [false, true] {
+        let page = dispatch_window_read(
+            StreamEncoding::Utf16Le,
+            &mut read_rocket,
+            0,
+            rocket.len() as u64,
+            2,
+            &WindowSliceOpts {
+                tail,
+                is_final: true,
+                min_offset: 2,
+                fallback: encoding_rs::UTF_8,
+            },
+        );
+        assert_eq!(page.text, "");
+        assert_eq!(page.offset, 4);
+        assert_eq!(page.next_offset, 4);
     }
 }

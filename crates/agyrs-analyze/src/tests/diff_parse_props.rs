@@ -110,16 +110,59 @@ fn arb_diff_line() -> impl Strategy<Value = String> {
     ]
 }
 
+fn git_c_escape_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            0x00..=0x1f | 0x7f..=0xff => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\{:03o}", b);
+            }
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+
+fn git_c_quote_path(s: &str) -> String {
+    format!("\"{}\"", git_c_escape_inner(s))
+}
+
 proptest! {
     #[test]
     fn prop_unquote_git_path_never_panics_on_quotes_escapes_or_b_markers(
-        raw in arb_adversarial_path_str()
+        raw in arb_adversarial_path_str(),
+        clean_utf8 in "[a-zA-Z0-9_ /\\\\\"\\t\\n中文🚀.-]{0,40}",
+        clean_no_edge_quotes in "[a-zA-Z0-9_ /\\\\\\t\\n中文🚀.-]{1,32}",
     ) {
-        let _ = unquote_git_path(&raw);
+        let unquoted_raw = unquote_git_path(&raw);
         let quoted = format!("\"{raw}\"");
-        let _ = unquote_git_path(&quoted);
+        let unquoted_q = unquote_git_path(&quoted);
         let padded = format!("  \"{raw}\"  ");
-        let _ = unquote_git_path(&padded);
+        prop_assert_eq!(unquote_git_path(&padded), unquoted_q);
+
+        // Plain path without outer quotes or leading/trailing whitespace stays verbatim.
+        let trimmed_raw = raw.trim();
+        if !(trimmed_raw.starts_with('"') && trimmed_raw.ends_with('"') && trimmed_raw.len() >= 2) {
+            prop_assert_eq!(unquoted_raw, trimmed_raw);
+        }
+
+        // Exact C-quoted round-trip for arbitrary UTF-8, escapes, and non-ASCII octals.
+        let c_quoted = git_c_quote_path(&clean_utf8);
+        prop_assert_eq!(unquote_git_path(&c_quoted), clean_utf8);
+
+        let c_quoted_no_edge = git_c_quote_path(&clean_no_edge_quotes);
+        let roundtrip_no_edge = unquote_git_path(&c_quoted_no_edge);
+        prop_assert_eq!(&roundtrip_no_edge, &clean_no_edge_quotes);
+        prop_assert!(!roundtrip_no_edge.starts_with('"') && !roundtrip_no_edge.ends_with('"'));
+
+        // Malformed / non-UTF-8 escapes never panic and strip outer quotes cleanly.
+        prop_assert_eq!(unquote_git_path("\"\\7\\999\\377\""), "\\7\\999\u{FFFD}");
     }
 
     #[test]
@@ -137,16 +180,56 @@ proptest! {
         left in arb_adversarial_path_str(),
         right in arb_adversarial_path_str(),
         segs in proptest::collection::vec(arb_clean_segment(), 1..5),
+        other_segs in proptest::collection::vec(
+            prop_oneof![
+                Just("pkg".to_string()),
+                Just("my dir".to_string()),
+                Just("old file.rs".to_string()),
+            ],
+            1..4
+        ),
     ) {
         let _ = parse_diff_git_header(&format!("diff --git {left} {right}"));
         let _ = parse_diff_git_header(&format!("diff --git \"a/{left}\" \"b/{right}\""));
-        let _ = parse_diff_git_header(&left);
+        if !left.starts_with("diff --git ") {
+            prop_assert_eq!(parse_diff_git_header(&left), None);
+        }
 
         let same_path = segs.join("/");
         let same_header = format!("diff --git a/{same_path} b/{same_path}");
         prop_assert_eq!(
             parse_diff_git_header(&same_header),
-            Some((same_path.clone(), same_path))
+            Some((same_path.clone(), same_path.clone()))
+        );
+
+        let plain_old = other_segs.join("/");
+        let diff_unquoted = format!("diff --git a/{plain_old} b/{same_path}");
+        prop_assert_eq!(
+            parse_diff_git_header(&diff_unquoted),
+            Some((plain_old.clone(), same_path.clone()))
+        );
+
+        // Quoted both sides with spaces, `" b/"`, quotes, backslashes, and Unicode.
+        let q_left = format!("{same_path}/\"quote\"\\seg");
+        let q_right = format!("{plain_old}/\" b/\"/中文.rs");
+        let quoted_both = format!(
+            "diff --git \"a/{}\" \"b/{}\"",
+            git_c_escape_inner(&q_left),
+            git_c_escape_inner(&q_right)
+        );
+        prop_assert_eq!(
+            parse_diff_git_header(&quoted_both),
+            Some((q_left, q_right.clone()))
+        );
+
+        // Mixed quoting: plain old + quoted new containing spaces & `" b/"`.
+        let mixed_hdr = format!(
+            "diff --git a/{plain_old} \"b/{}\"",
+            git_c_escape_inner(&q_right)
+        );
+        prop_assert_eq!(
+            parse_diff_git_header(&mixed_hdr),
+            Some((plain_old, q_right))
         );
     }
 

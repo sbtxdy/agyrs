@@ -393,7 +393,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-line-numbers        Omit line numbers\n\
                --exclude-tests          Skip conventional test files\n\
                --max-files <N>          Max files to include (1..=200, default: 60)\n\
-               -o, --out <FILE>         Write packed output to file (raises default budget to 512 KiB)\n\
+               -o, --out <FILE>         Write packed output to file (relative to --cwd; raises default budget to 512 KiB)\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\

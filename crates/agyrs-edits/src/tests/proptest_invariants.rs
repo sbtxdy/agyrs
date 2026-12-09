@@ -419,66 +419,104 @@ proptest! {
 
         if let SingleHunkOutcome::Matched { spans, .. } = match_regex_hunk(&ctx) {
             let mut prev_end = 0usize;
+            let mut spliced = String::new();
             for sp in spans {
                 prop_assert!(sp.start < sp.end);
                 prop_assert!(sp.end <= content.len());
                 prop_assert!(sp.start >= prev_end);
                 prop_assert!(content.is_char_boundary(sp.start));
                 prop_assert!(content.is_char_boundary(sp.end));
+                spliced.push_str(&content[prev_end..sp.start]);
+                spliced.push_str(&sp.replacement);
                 prev_end = sp.end;
+            }
+            spliced.push_str(&content[prev_end..]);
+            prop_assert!(std::str::from_utf8(spliced.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn regex_match_expands_dollar_and_backslash_capture_templates_and_splices_cleanly(
+        prefix in "[0-9_ !?]{0,8}",
+        cap1 in "[a-zα]{1,6}",
+        suffix in "[0-9_ !?]{0,8}",
+    ) {
+        let content = format!("{prefix}TAG={cap1}{suffix}");
+        let line_starts = compute_line_starts(&content);
+        let cases = [
+            ("[$1]", format!("{prefix}[{cap1}]{suffix}")),
+            (r"[\1]", format!("{prefix}[{cap1}]{suffix}")),
+            ("[$$]", format!("{prefix}[$]{suffix}")),
+            ("[${1}]", format!("{prefix}[{cap1}]{suffix}")),
+            (r"[$$|\1]", format!("{prefix}[$|{cap1}]{suffix}")),
+        ];
+        for (replacement, expected) in cases {
+            let hunk = EditHunk {
+                target: r"TAG=([a-zα]+)".to_string(),
+                replacement: replacement.to_string(),
+                regex: true,
+                ..Default::default()
+            };
+            let ctx = HunkMatchContext {
+                normalized_content: &content,
+                line_starts: &line_starts,
+                window_start: 0,
+                window_end: content.len(),
+                norm_target: &hunk.target,
+                norm_replacement: &hunk.replacement,
+                hunk: &hunk,
+                idx: 0,
+                display_path: "prop.txt",
+                has_range: false,
+                range_note: "",
+            };
+            match match_regex_hunk(&ctx) {
+                SingleHunkOutcome::Matched { spans, .. } => {
+                    prop_assert_eq!(spans.len(), 1);
+                    let sp = &spans[0];
+                    let actual = format!(
+                        "{}{}{}",
+                        &content[..sp.start],
+                        sp.replacement,
+                        &content[sp.end..]
+                    );
+                    prop_assert_eq!(actual, expected, "template={}", replacement);
+                }
+                SingleHunkOutcome::Error(err) => {
+                    prop_assert!(false, "expected match for {replacement}, got error: {err}");
+                }
             }
         }
     }
 
     #[test]
-    fn trailing_ws_fallback_never_splits_mid_line_or_identifier_when_target_ends_with_ws(
-        lines in prop::collection::vec(
-            (
-                prop::collection::vec(
-                    prop::sample::select(&['a', 'b', 'c', '_', '0', ' ', ';', '中'][..]),
-                    1..12,
-                )
-                .prop_map(|v| v.into_iter().collect::<String>()),
-                0usize..4,
-            ),
-            1..8,
-        ),
+    fn trailing_ws_fallback_hits_unique_line_end_when_target_ends_with_ws(
+        leading_indent in "[ \t]{0,4}",
+        ident in "[a-z]{2,6}_[0-9]{1,4}",
+        line_ws_count in 1usize..5,
+        target_ws_count in 1usize..4,
+        before_lines in prop::collection::vec("[0-9;]{1,8}", 0..3),
+        after_lines in prop::collection::vec("[0-9;]{1,8}", 0..3),
         trailing_nl in any::<bool>(),
-        target_word in prop::collection::vec(
-            prop::sample::select(&['a', 'b', 'c', '_', '0', ' '][..]),
-            0..5,
-        )
-        .prop_map(|v| {
-            let mut s = String::from("a");
-            for ch in v {
-                s.push(ch);
-            }
-            s
-        }),
         use_tab in any::<bool>(),
-        replace_all in any::<bool>(),
     ) {
-        let mut content = String::new();
-        for (i, (body, spaces)) in lines.iter().enumerate() {
-            if i > 0 {
-                content.push('\n');
-            }
-            content.push_str(body);
-            for _ in 0..*spaces {
-                content.push(if use_tab { '\t' } else { ' ' });
-            }
-        }
+        let ws_ch = if use_tab { '\t' } else { ' ' };
+        let line_ws: String = std::iter::repeat_n(ws_ch, line_ws_count).collect();
+        let target_ws: String = std::iter::repeat_n(ws_ch, target_ws_count).collect();
+
+        let mut all_lines = before_lines;
+        all_lines.push(format!("{leading_indent}{ident}{line_ws}"));
+        all_lines.extend(after_lines);
+        let mut content = all_lines.join("\n");
         if trailing_nl {
             content.push('\n');
         }
-        let target = format!("{target_word}{}", if use_tab { "\t" } else { " " });
-        let trimmed_target = target.trim_end_matches([' ', '\t']);
+        let target = format!("{ident}{target_ws}");
 
         let line_starts = compute_line_starts(&content);
         let hunk = EditHunk {
             target: target.clone(),
             replacement: "REPLACED".to_string(),
-            replace_all,
             ..Default::default()
         };
         let ctx = HunkMatchContext {
@@ -495,35 +533,62 @@ proptest! {
             range_note: "",
         };
 
-        if let Some((spans, _)) = match_trailing_ws_fallback(&ctx) {
-            let starts_word = trimmed_target
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-            let mut prev_end = 0usize;
-            for sp in spans {
-                prop_assert!(sp.start < sp.end);
-                prop_assert!(sp.end <= content.len());
-                prop_assert!(sp.start >= prev_end);
-                prop_assert!(content.is_char_boundary(sp.start));
-                prop_assert!(content.is_char_boundary(sp.end));
-                prop_assert!(
-                    sp.end == content.len() || content.as_bytes()[sp.end] == b'\n',
-                    "trailing-ws match must end at line end/EOF: content={:?}, span={:?}",
-                    content,
-                    &content[sp.start..sp.end]
-                );
-                if starts_word && sp.start > 0 {
-                    let prev = content.as_bytes()[sp.start - 1];
-                    prop_assert!(
-                        !(prev.is_ascii_alphanumeric() || prev == b'_'),
-                        "word-start trailing-ws match split identifier: content={:?}, span={:?}",
-                        content,
-                        &content[sp.start..sp.end]
-                    );
-                }
-                prev_end = sp.end;
-            }
+        let matched = match_trailing_ws_fallback(&ctx);
+        prop_assert!(matched.is_some(), "expected hit for content={content:?}, target={target:?}");
+        let (spans, _) = matched.unwrap();
+        prop_assert_eq!(spans.len(), 1);
+        let sp = &spans[0];
+        prop_assert!(sp.start < sp.end && sp.end <= content.len());
+        prop_assert!(sp.end == content.len() || content.as_bytes()[sp.end] == b'\n');
+        if sp.start > 0 {
+            let prev = content.as_bytes()[sp.start - 1];
+            prop_assert!(!(prev.is_ascii_alphanumeric() || prev == b'_'));
+        }
+    }
+
+    #[test]
+    fn trailing_ws_fallback_rejects_mid_line_and_mid_identifier_prefixes(
+        ident in "[a-z]{2,6}_[0-9]{1,4}",
+        mid_word_prefix in "[a-z_]{1,4}",
+        tail_token in "[a-z0-9]{1,5}",
+        line_ws_count in 0usize..4,
+        target_ws_count in 1usize..4,
+        use_tab in any::<bool>(),
+    ) {
+        let ws_ch = if use_tab { '\t' } else { ' ' };
+        let line_ws: String = std::iter::repeat_n(ws_ch, line_ws_count).collect();
+        let target_ws: String = std::iter::repeat_n(ws_ch, target_ws_count).collect();
+        let target = format!("{ident}{target_ws}");
+
+        for content in [
+            // Followed by another token on the same line -> mid-line hit must be rejected.
+            format!("{ident} {tail_token}{line_ws}\n"),
+            // Preceded immediately by identifier character at line end -> mid-identifier split must be rejected.
+            format!("{mid_word_prefix}{ident}{line_ws}\n"),
+        ] {
+            let line_starts = compute_line_starts(&content);
+            let hunk = EditHunk {
+                target: target.clone(),
+                replacement: "REPLACED".to_string(),
+                ..Default::default()
+            };
+            let ctx = HunkMatchContext {
+                normalized_content: &content,
+                line_starts: &line_starts,
+                window_start: 0,
+                window_end: content.len(),
+                norm_target: &target,
+                norm_replacement: "REPLACED",
+                hunk: &hunk,
+                idx: 0,
+                display_path: "prop.txt",
+                has_range: false,
+                range_note: "",
+            };
+            prop_assert!(
+                match_trailing_ws_fallback(&ctx).is_none(),
+                "expected None for content={content:?}, target={target:?}"
+            );
         }
     }
 }

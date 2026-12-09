@@ -1,4 +1,5 @@
 use super::*;
+use proptest::prelude::*;
 
 #[test]
 fn omits_python_source_but_redacts_diagnostic_text() {
@@ -488,6 +489,59 @@ fn redacts_mixed_case_powershell_env_assignments() {
             assert!(
                 !out.contains(leaked),
                 "secret {leaked} leaked in redacted output: {cmd} -> {out}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn redacts_high_entropy_secrets_while_preserving_allowlist_params_across_quotes(
+        secret_body in "[A-Za-z0-9]{20,30}",
+        secret_prefix in prop::sample::select(&["sk-proj-", "ghp_", "glpat-", "npm_"][..]),
+        quote_mode in 0u8..4u8,
+        shell in prop::sample::select(&["bash", "pwsh", "wsl"][..]),
+        note_text in "[a-z0-9 ]{0,12}",
+    ) {
+        let secret = format!("{secret_prefix}{secret_body}");
+        let allowlist = "TOKEN_EXPIRES_IN=3600 TOKEN_TYPE=Bearer AWS_DEFAULT_OUTPUT=json";
+        let cmd = match quote_mode {
+            0 => format!("{allowlist} API_KEY={secret} echo \"{note_text}\""),
+            1 => format!("echo '\"escaped\" {note_text}'; {allowlist} --api-key '{secret}'"),
+            2 => format!("echo 'C:\\dir\\' && {allowlist} MY_TOKEN=\"{secret}\""),
+            _ => format!("{allowlist} echo \"{secret}\" && echo '{note_text}'"),
+        };
+
+        let out = redact_command(&cmd, shell);
+        prop_assert!(
+            !out.contains(&secret),
+            "secret {} leaked in shell={} cmd={:?} -> {:?}",
+            secret,
+            shell,
+            cmd,
+            out
+        );
+        prop_assert!(
+            out.contains("[REDACTED]"),
+            "missing [REDACTED] marker for shell={} cmd={:?} -> {:?}",
+            shell,
+            cmd,
+            out
+        );
+        for allowed in [
+            "TOKEN_EXPIRES_IN=3600",
+            "TOKEN_TYPE=Bearer",
+            "AWS_DEFAULT_OUTPUT=json",
+        ] {
+            prop_assert!(
+                out.contains(allowed),
+                "allowlist param {} stripped in shell={} cmd={:?} -> {:?}",
+                allowed,
+                shell,
+                cmd,
+                out
             );
         }
     }

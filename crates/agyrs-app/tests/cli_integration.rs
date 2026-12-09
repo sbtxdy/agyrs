@@ -1550,7 +1550,11 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     let alias_dir = TempDirGuard::new("ipc-grant-alias");
     let alias = alias_dir.path().join("sibling");
     let link_dir = std::os::windows::fs::symlink_dir;
-    let grant_name = if link_dir(grant.path(), &alias).is_ok() {
+    let using_symlink = require_or_skip_symlink(
+        link_dir(grant.path(), &alias),
+        "phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup grant symlink",
+    );
+    let grant_name = if using_symlink {
         alias.as_path()
     } else {
         grant.path()
@@ -1663,7 +1667,7 @@ fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
         dir_selector.to_str().expect("UTF-8 directory"),
         external_file.to_str().expect("UTF-8 file"),
     ];
-    if grant_name == alias {
+    if using_symlink {
         std::fs::remove_dir(&alias).expect("remove directory symlink");
         link_dir(alias_dir.path(), &alias).expect("retarget grant alias");
         let denied = scoped(
@@ -3056,5 +3060,113 @@ fn cli_refs_repo_map_and_pack_work_end_to_end() {
     assert!(
         !packed.contains("internalScale"),
         "deps compression must skeletonize dependency:\n{packed}"
+    );
+}
+
+#[test]
+fn inline_verify_sets_no_ipc_preventing_nested_apply_verify_deadlock() {
+    use std::time::{Duration, Instant};
+
+    let ws = TempDirGuard::new("nested-verify-ws");
+    let ipc_dir = TempDirGuard::new("nested-verify-rt");
+    let state = TempDirGuard::new("nested-verify-state");
+    std::fs::write(ws.path().join("main.txt"), "v1\n").expect("seed main.txt");
+    std::fs::write(
+        ws.path().join("nested.json"),
+        json!({
+            "edits": [{ "path": "sibling.txt", "create": "nested-ok\n" }],
+            "verify": "echo nested"
+        })
+        .to_string(),
+    )
+    .expect("seed nested.json");
+
+    let bin_dir = Path::new(BIN).parent().expect("BIN parent dir");
+    let host_path = match std::env::var_os("PATH") {
+        Some(orig) => std::env::join_paths(
+            std::iter::once(bin_dir.to_path_buf()).chain(std::env::split_paths(&orig)),
+        )
+        .expect("join PATH"),
+        None => std::ffi::OsString::from(bin_dir.as_os_str()),
+    };
+
+    let mut host = sandboxed_bin_cmd(state.path())
+        .args(["mcp", "--ipc"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .env("PATH", &host_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ipc mcp host");
+
+    let discovery = ipc_dir.path().join(format!("session-{}.json", host.id()));
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !discovery.is_file() && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        discovery.is_file(),
+        "expected discovery file {}",
+        discovery.display()
+    );
+
+    let payload = json!({
+        "edits": [{
+            "path": "main.txt",
+            "hunks": [{ "target": "v1", "replacement": "v2" }]
+        }],
+        "verify": "agyrs.exe apply --json-file nested.json",
+        "verify_timeout_ms": 10_000
+    })
+    .to_string();
+
+    let started = Instant::now();
+    let mut apply_child = sandboxed_bin_cmd(state.path())
+        .args(["apply", "--json-stdin"])
+        .current_dir(ws.path())
+        .env("AGYRS_IPC_DIR", ipc_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn outer cli apply");
+    apply_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(payload.as_bytes())
+        .expect("write apply payload");
+
+    let apply_out = apply_child.wait_with_output().expect("wait outer apply");
+    let elapsed = started.elapsed();
+
+    drop(host.stdin.take());
+    let host_out = host.wait_with_output().expect("wait host shutdown");
+    assert!(
+        host_out.status.success(),
+        "host stderr: {}",
+        stderr_str(&host_out)
+    );
+
+    assert_eq!(
+        apply_out.status.code(),
+        Some(0),
+        "outer apply failed (elapsed={elapsed:?}): stdout={} stderr={}",
+        stdout_str(&apply_out),
+        stderr_str(&apply_out)
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "nested apply --verify took too long ({elapsed:?}), likely deadlocked on verify_slots"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("main.txt")).expect("read main.txt"),
+        "v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("sibling.txt")).expect("read sibling.txt"),
+        "nested-ok\n"
     );
 }

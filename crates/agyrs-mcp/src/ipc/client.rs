@@ -8,7 +8,10 @@ use super::{
     reclaim_stale_discovery_file_if_unchanged, resolve_ipc_runtime_dir, write_ndjson_value,
 };
 use agyrs_core::ToolOutput;
-use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::paths::{
+    canonicalize_best_effort, find_git_root, normalize_lexical, rel_posix_under,
+    resolve_checked_path, strip_windows_verbatim,
+};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -183,6 +186,53 @@ async fn send_invalidate_chunk(
         .ok()?
 }
 
+fn narrow_subworkspace_dir(cwd: &Path, paths: &[String]) -> Option<(PathBuf, Vec<String>)> {
+    let norm_cwd = normalize_lexical(&strip_windows_verbatim(cwd.to_path_buf()));
+    let canon_cwd = canonicalize_best_effort(&norm_cwd);
+    let mut resolved_paths = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let stripped = strip_windows_verbatim(PathBuf::from(raw));
+        let resolved = resolve_checked_path(&stripped.to_string_lossy(), &norm_cwd).ok()?;
+        resolved_paths.push(resolved);
+    }
+    let first_parent = resolved_paths.first()?.parent()?.to_path_buf();
+    let mut common_parent = first_parent.clone();
+    for p in &resolved_paths[1..] {
+        let p_parent = p.parent().unwrap_or(p);
+        while rel_posix_under(&common_parent, p_parent).is_none() {
+            if !common_parent.pop() {
+                return None;
+            }
+        }
+    }
+    let is_strictly_inside_cwd = |dir: &Path| {
+        let canon_dir = canonicalize_best_effort(dir);
+        rel_posix_under(&canon_cwd, &canon_dir).is_some_and(|r| !r.is_empty())
+    };
+    let contains_all_paths = |dir: &Path| {
+        let canon_dir = canonicalize_best_effort(dir);
+        resolved_paths.iter().all(|p| {
+            rel_posix_under(&canon_dir, &canonicalize_best_effort(p)).is_some()
+                || rel_posix_under(dir, p).is_some()
+        })
+    };
+    let narrow = if let Some(git_root) = find_git_root(&first_parent)
+        .map(|g| normalize_lexical(&strip_windows_verbatim(g)))
+        .filter(|g| is_strictly_inside_cwd(g) && contains_all_paths(g))
+    {
+        git_root
+    } else if is_strictly_inside_cwd(&common_parent) && contains_all_paths(&common_parent) {
+        common_parent
+    } else {
+        return None;
+    };
+    let narrow_paths: Vec<String> = resolved_paths
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    Some((narrow, narrow_paths))
+}
+
 pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
     cwd: &Path,
     paths: &[P],
@@ -195,22 +245,46 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
         .iter()
         .map(|p| p.as_ref().to_string_lossy().into_owned())
         .collect();
-    let connect_deadline = Instant::now() + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS);
+    let discover_deadline = Instant::now() + Duration::from_millis(150);
     let ack_deadline = Instant::now() + Duration::from_millis(250);
-    let root = cwd.to_path_buf();
+    let mut effective_cwd = cwd.to_path_buf();
+    let mut effective_paths = path_strings;
+    let root = effective_cwd.clone();
+    let paths_for_narrow = effective_paths.clone();
     let dir_override = runtime_dir_override.map(Path::to_path_buf);
-    let candidates =
-        tokio::task::spawn_blocking(move || collect_candidates(&root, dir_override.as_deref()));
-    let Ok(Ok(candidates)) = tokio::time::timeout_at(connect_deadline, candidates).await else {
+    let discovery = tokio::task::spawn_blocking(move || {
+        let candidates = collect_candidates(&root, dir_override.as_deref());
+        if !candidates.is_empty() {
+            return (candidates, None);
+        }
+        if let Some((narrow_cwd, narrow_paths)) = narrow_subworkspace_dir(&root, &paths_for_narrow)
+        {
+            let narrow_candidates = collect_candidates(&narrow_cwd, dir_override.as_deref());
+            if !narrow_candidates.is_empty() {
+                return (narrow_candidates, Some((narrow_cwd, narrow_paths)));
+            }
+        }
+        (candidates, None)
+    });
+    let Ok(Ok((candidates, narrowed))) =
+        tokio::time::timeout_at(discover_deadline, discovery).await
+    else {
         return;
     };
     if candidates.is_empty() {
         return;
     }
+    if let Some((narrow_cwd, narrow_paths)) = narrowed {
+        effective_cwd = narrow_cwd;
+        effective_paths = narrow_paths;
+    }
+    let connect_deadline = (Instant::now()
+        + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS))
+    .min(ack_deadline);
     let mut pending = tokio::task::JoinSet::new();
     for candidate in candidates {
-        let cwd_owned = cwd.to_path_buf();
-        let path_strings_owned = path_strings.clone();
+        let cwd_owned = effective_cwd.clone();
+        let path_strings_owned = effective_paths.clone();
         pending.spawn(async move {
             const FALLBACK_CHUNK_SIZE: usize = 30;
             let single_frame = json!({

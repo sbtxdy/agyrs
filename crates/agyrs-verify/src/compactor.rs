@@ -2,8 +2,8 @@
 
 use crate::log_rules::{
     CargoTestResult, FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line,
-    is_summary_line, normalize_and_fold_failure_lines, normalize_terminal_output,
-    parse_cargo_test_result_line, strip_benign_zero_counts,
+    is_summary_line, mark_warning_section_lines, normalize_and_fold_failure_lines,
+    normalize_terminal_output, parse_cargo_test_result_line, strip_benign_zero_counts,
 };
 use crate::root_cause::{
     DiagnosticKind, collect_diagnostic_diff_lines, diagnostics, group_failure_lines, is_hint,
@@ -303,6 +303,7 @@ fn select_preferred_frame(
 fn pack_diagnostic_headers(
     lines: &[String],
     blocks: &[crate::root_cause::Diagnostic],
+    in_warning: &[bool],
     max_chars: usize,
     max_bytes: usize,
     cwd: Option<&Path>,
@@ -312,8 +313,12 @@ fn pack_diagnostic_headers(
     let mut end = 0;
     for block in blocks {
         for (i, line) in lines[end..block.start].iter().enumerate() {
-            if classify_failure_line(line) != FailureLineSignal::None {
-                core.insert(end + i);
+            let idx = end + i;
+            let sig = classify_failure_line(line);
+            if sig == FailureLineSignal::RootCause
+                || (sig == FailureLineSignal::Error && !in_warning[idx])
+            {
+                core.insert(idx);
             }
         }
         core.insert(block.start);
@@ -392,8 +397,12 @@ fn pack_diagnostic_headers(
         end = block.end;
     }
     for (i, line) in lines[end..].iter().enumerate() {
-        if classify_failure_line(line) != FailureLineSignal::None {
-            core.insert(end + i);
+        let idx = end + i;
+        let sig = classify_failure_line(line);
+        if sig == FailureLineSignal::RootCause
+            || (sig == FailureLineSignal::Error && !in_warning[idx])
+        {
+            core.insert(idx);
         }
     }
     core.insert(lines.len() - 1);
@@ -477,6 +486,7 @@ fn compact_failure_lines_with_cwd(
         };
     }
 
+    let in_warning = mark_warning_section_lines(lines);
     let (mut first_root, mut first_err, mut keep) = (None, None, BTreeSet::new());
     for (i, line) in lines.iter().enumerate() {
         let after = match classify_failure_line(line) {
@@ -484,11 +494,11 @@ fn compact_failure_lines_with_cwd(
                 first_root.get_or_insert(i);
                 8
             }
-            FailureLineSignal::Error => {
+            FailureLineSignal::Error if !in_warning[i] => {
                 first_err.get_or_insert(i);
                 3
             }
-            FailureLineSignal::None => continue,
+            FailureLineSignal::Error | FailureLineSignal::None => continue,
         };
         keep.extend(i.saturating_sub(1)..=(i + after).min(lines.len() - 1));
     }
@@ -512,7 +522,8 @@ fn compact_failure_lines_with_cwd(
     let blocks = diagnostics(lines);
     if blocks.iter().any(|b| {
         b.kind == DiagnosticKind::Traceback || is_hint(&lines[b.start]) || b.end > b.start + 1
-    }) && let Some(compact) = pack_diagnostic_headers(lines, &blocks, max_chars, max_bytes, cwd)
+    }) && let Some(compact) =
+        pack_diagnostic_headers(lines, &blocks, &in_warning, max_chars, max_bytes, cwd)
     {
         return compact;
     }
@@ -1494,5 +1505,71 @@ mod tests {
         ] {
             assert!(out.contains(needle), "missing {needle}:\n{out}");
         }
+    }
+
+    #[test]
+    fn warning_locations_do_not_hijack_error_anchor_or_drop_real_errors() {
+        // 1. Rust: 60 leading warnings + real error[E0308] + 30 trailing warnings over budget.
+        let mut rust_log = String::new();
+        for i in 0..60 {
+            let _ = writeln!(rust_log, "warning: unused variable: `w_{i}`");
+            let _ = writeln!(rust_log, " --> src/w_{i}.rs:12:5");
+            let _ = writeln!(rust_log, "  |");
+            let _ = writeln!(rust_log, "12 | let w_{i} = {i};");
+            let _ = writeln!(rust_log, "  |     ^^^ help: prefix with `_`");
+            let _ = writeln!(
+                rust_log,
+                "  = note: `#[warn(unused_variables)]` on by default"
+            );
+        }
+        rust_log.push_str("error[E0308]: mismatched types\n");
+        rust_log.push_str(" --> src/real.rs:42:9\n");
+        rust_log.push_str("  |\n42 |     let x: usize = \"bad\";\n  |                    ^^^^^ expected `usize`, found `&str`\n");
+        for i in 60..90 {
+            let _ = writeln!(rust_log, "warning: unused variable: `w_{i}`");
+            let _ = writeln!(rust_log, " --> src/w_{i}.rs:12:5");
+            let _ = writeln!(rust_log, "  |");
+            let _ = writeln!(rust_log, "12 | let w_{i} = {i};");
+        }
+        rust_log.push_str("error: could not compile `demo` due to 1 previous error\n");
+
+        let rust_prep = prepare_compact_command_output(&rust_log, "", Some(101), false, None);
+        let rust_rendered = render_prepared_to_bytes(&rust_prep, 900, 1_800);
+        assert!(rust_rendered.chars().count() <= 900, "{rust_rendered}");
+        assert!(
+            rust_rendered.contains("error[E0308]"),
+            "warning location hijacked error[E0308] anchor:\n{rust_rendered}"
+        );
+        assert!(
+            rust_rendered.contains("src/real.rs:42:9"),
+            "real error location src/real.rs:42:9 dropped:\n{rust_rendered}"
+        );
+
+        let rust_lines: Vec<String> = rust_log.lines().map(ToString::to_string).collect();
+        let rust_compact = compact_long_failure_lines(&rust_lines, 700);
+        assert!(rust_compact.contains("error[E0308]"), "{rust_compact}");
+        assert!(rust_compact.contains("src/real.rs:42:9"), "{rust_compact}");
+
+        // 2. C#/TS: 60 single-line warnings + real error CS0103 + 30 trailing warnings.
+        let mut cs_log = String::new();
+        for i in 0..60 {
+            let _ = writeln!(cs_log, "src/W{i}.cs(10,5): warning CS0168: unused");
+        }
+        cs_log.push_str("src/Real.cs(22,3): error CS0103: does not exist\n");
+        for i in 60..90 {
+            let _ = writeln!(cs_log, "src/W{i}.cs(10,5): warning CS0168: unused");
+        }
+
+        let cs_prep = prepare_compact_command_output(&cs_log, "", Some(1), false, None);
+        let cs_rendered = render_prepared_to_bytes(&cs_prep, 700, 1_400);
+        assert!(cs_rendered.chars().count() <= 700, "{cs_rendered}");
+        assert!(
+            cs_rendered.contains("error CS0103"),
+            "C# warnings hijacked error CS0103 anchor:\n{cs_rendered}"
+        );
+        assert!(
+            cs_rendered.contains("src/Real.cs(22,3)"),
+            "C# real error location dropped:\n{cs_rendered}"
+        );
     }
 }

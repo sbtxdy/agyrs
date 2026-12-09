@@ -632,5 +632,9 @@ async fn session_guard_py_uses_sub_5s_timeouts_cwd_isolation_and_thread_locks() 
             "python -I -S validation failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    } else {
+        let _ = crate::shared::require_env_test(
+            "wsl_session_guard_tests: Python unavailable for SESSION_GUARD_PY ast.parse check",
+        );
     }
 }

@@ -231,14 +231,16 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
     let mut candidates: BTreeMap<String, PackOrigin> = BTreeMap::new();
     let mut scan_truncated = args.git_incomplete;
 
-    for rel in args.target_files {
-        if should_keep_discovered(
-            rel,
-            args.include_globs,
-            args.exclude_globs,
-            args.exclude_tests,
-        ) {
-            candidates.insert(rel.clone(), PackOrigin::Seed);
+    if !args.want_diff {
+        for rel in args.target_files {
+            if should_keep_discovered(
+                rel,
+                args.include_globs,
+                args.exclude_globs,
+                args.exclude_tests,
+            ) {
+                candidates.insert(rel.clone(), PackOrigin::Seed);
+            }
         }
     }
 
@@ -261,7 +263,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
         }
     }
 
-    let walk_roots: Vec<PathBuf> = if !args.target_dirs.is_empty() {
+    let walk_roots: Vec<PathBuf> = if !args.want_diff && !args.target_dirs.is_empty() {
         args.target_dirs.iter().map(|d| args.root.join(d)).collect()
     } else if !args.want_diff
         && args.include_globs.is_some()

@@ -230,11 +230,13 @@ fn strip_cwd_prefix_for_dep_check(raw_path: &str, cwd: &Path) -> Option<String> 
         return None;
     }
     let cand_bytes = cand_posix.as_bytes();
-    if cand_posix.len() > cwd_trimmed.len()
-        && cand_posix[..cwd_trimmed.len()].eq_ignore_ascii_case(cwd_trimmed)
-        && cand_bytes[cwd_trimmed.len()] == b'/'
+    let cwd_len = cwd_trimmed.len();
+    if cand_bytes.len() > cwd_len
+        && cand_bytes[cwd_len] == b'/'
+        && cand_posix.is_char_boundary(cwd_len)
+        && cand_posix[..cwd_len].eq_ignore_ascii_case(cwd_trimmed)
     {
-        return Some(cand_posix[cwd_trimmed.len() + 1..].to_string());
+        return Some(cand_posix[cwd_len + 1..].to_string());
     }
     None
 }
@@ -1931,7 +1933,10 @@ mod tests {
         #[cfg(unix)]
         let symlink_res =
             std::os::unix::fs::symlink(work.path().join(".env"), work.path().join("safe.txt"));
-        if symlink_res.is_ok() {
+        if require_or_skip_symlink(
+            symlink_res,
+            "skips_sensitive_workspace_files_including_symlinks_while_hydrating_normal_code",
+        ) {
             log.push_str("error: symlink failure\n --> safe.txt:1:1\n");
         }
         log.push_str("error: ci yaml\n --> .github/ci.yml:2:1\n");
@@ -1966,6 +1971,112 @@ mod tests {
                 !joined.contains(leaked),
                 "sensitive content '{leaked}' must never be hydrated:\n{joined}"
             );
+        }
+    }
+
+    fn require_or_skip_symlink(res: std::io::Result<()>, context: &str) -> bool {
+        let err = match res {
+            Ok(()) => return true,
+            Err(err) => err,
+        };
+        let require = agyrs_core::env_flags::env_var_is_truthy("CI")
+            || agyrs_core::env_flags::env_var_is_truthy("AGYRS_REQUIRE_SYMLINKS");
+        let is_win_priv_err = cfg!(windows)
+            && (err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(1314));
+        assert!(
+            !require && is_win_priv_err,
+            "{context}: symlink creation failed: {err}"
+        );
+        eprintln!("[SKIP] {context}: unprivileged Windows symlink creation unavailable ({err})");
+        false
+    }
+
+    #[test]
+    fn strip_cwd_prefix_handles_non_ascii_sibling_paths_without_panic() {
+        assert!(!is_dependency_frame_line(
+            r" --> D:\测试\src\lib.rs:12:5",
+            Some(Path::new(r"D:\repo")),
+        ));
+        assert!(is_dependency_frame_line(
+            r" --> D:\测试\node_modules\pkg\index.js:12:5",
+            Some(Path::new(r"D:\repo")),
+        ));
+        assert!(!is_dependency_frame_line(
+            r" --> D:\测试\target\debug\out.rs:12:5",
+            Some(Path::new(r"D:\repo")),
+        ));
+        assert_eq!(
+            strip_cwd_prefix_for_dep_check(r"D:\测试\src\lib.rs", Path::new(r"D:\repo")),
+            None
+        );
+
+        let zh_cwd = Path::new(r"D:\中文目录");
+        assert_eq!(
+            strip_cwd_prefix_for_dep_check(r"D:\english_sibling\src\lib.rs", zh_cwd),
+            None
+        );
+        assert!(!is_dependency_frame_line(
+            r" --> D:\english_sibling\src\lib.rs:10:2",
+            Some(zh_cwd),
+        ));
+        assert_eq!(
+            strip_cwd_prefix_for_dep_check(r"D:\中文目录\target\debug\out.rs", zh_cwd),
+            Some("target/debug/out.rs".to_string())
+        );
+        assert!(is_dependency_frame_line(
+            r" --> D:\中文目录\target\debug\out.rs:10:2",
+            Some(zh_cwd),
+        ));
+        assert_eq!(
+            strip_cwd_prefix_for_dep_check(r"D:\a\测试.ts", Path::new(r"D:\中文a")),
+            None
+        );
+    }
+
+    use proptest::prelude::*;
+
+    fn source_context_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn unicode_path_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just(r"D:\".to_string()),
+                Just("repo".to_string()),
+                Just("测试".to_string()),
+                Just("中文目录".to_string()),
+                Just("🚀".to_string()),
+                Just("node_modules".to_string()),
+                Just("target".to_string()),
+                Just("src".to_string()),
+                Just("/".to_string()),
+                Just(r"\".to_string()),
+                any::<String>(),
+            ],
+            0..6,
+        )
+        .prop_map(|parts| parts.concat())
+    }
+
+    proptest! {
+        #![proptest_config(source_context_prop_cfg())]
+
+        #[test]
+        fn prop_strip_cwd_prefix_and_dependency_frame_never_panic_on_unicode_paths(
+            raw_path in unicode_path_strategy(),
+            cwd in unicode_path_strategy(),
+            arbitrary_line in any::<String>(),
+        ) {
+            let _ = strip_cwd_prefix_for_dep_check(&raw_path, Path::new(&cwd));
+            let arrow_line = format!(" --> {raw_path}:12:5");
+            let _ = is_dependency_frame_line(&arrow_line, Some(Path::new(&cwd)));
+            let _ = is_dependency_frame_line(&arbitrary_line, Some(Path::new(&cwd)));
         }
     }
 

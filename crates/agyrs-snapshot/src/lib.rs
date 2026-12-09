@@ -398,7 +398,8 @@ pub(crate) fn require_git_or_skip(test_name: &str) -> bool {
         .output()
         .is_ok_and(|o| o.status.success());
     if !git_ok {
-        if std::env::var_os("CI").is_some() || std::env::var_os("AGYRS_REQUIRE_ENV_TESTS").is_some()
+        if agyrs_core::env_flags::env_var_is_truthy("CI")
+            || agyrs_core::env_flags::env_var_is_truthy("AGYRS_REQUIRE_ENV_TESTS")
         {
             panic!("{test_name}: `git` is required when CI or AGYRS_REQUIRE_ENV_TESTS is set");
         }

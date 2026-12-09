@@ -1,9 +1,19 @@
 use super::TempDirGuard;
+use crate::diff_impact::callers::{
+    CallerHit, CallerMatchKind, CallerScanScope, CallerSource, CallerTarget,
+    scan_callers_with_filter_and_cap,
+};
+use crate::refs::format::{DiscoveredDef, RefsRenderInput, render_symbol_refs};
+use crate::refs::{ParsedSymbolQuery, discover_definitions_with_cap, parse_symbol_query};
+use crate::workspace_io::DualBudget;
 use crate::{SymbolRefsRequest, parse_symbol_refs_from_json, run_symbol_refs_request};
+use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
+use proptest::prelude::*;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 fn analyzer() -> Arc<dyn AstAnalyzer> {
@@ -267,4 +277,293 @@ fn symbol_refs_scoped_or_test_excluded_does_not_drop_hits_past_500() {
         "tests/ must remain excluded:\n{}",
         out_prod.text
     );
+}
+
+#[tokio::test]
+async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
+    let dir = TempDirGuard::new("refs_trunc_scope_pushdown");
+    dir.write(
+        "package.json",
+        "{\n  \"name\": \"refs-pushdown\",\n  \"private\": true\n}\n",
+    );
+    for i in 0..4 {
+        dir.write(
+            &format!("pkg_a/pad_{i}.ts"),
+            &format!("export const pad_{i} = {i};\n"),
+        );
+    }
+    dir.write(
+        "pkg_a/def.ts",
+        "export function targetApi(v: number): number {\n  return v + 1;\n}\n",
+    );
+    dir.write(
+        "pkg_z/caller_1.ts",
+        "import { targetApi } from '../pkg_a/def';\nexport const res1 = targetApi(42);\n",
+    );
+    dir.write(
+        "pkg_z/caller_2.ts",
+        "import { targetApi } from '../pkg_a/def';\nexport const res2 = targetApi(84);\n",
+    );
+
+    let ts_analyzer = TreeSitterAstAnalyzer;
+    let query = parse_symbol_query("targetApi").expect("parse symbol query");
+    let future_deadline = Instant::now() + Duration::from_secs(30);
+
+    // 1. Definition discovery truncation propagates on both disk walk and warm RAM paths.
+    let (_disk_defs, disk_defs_truncated) = discover_definitions_with_cap(
+        dir.path(),
+        None,
+        &query,
+        &ts_analyzer,
+        None,
+        future_deadline,
+        2,
+    );
+    assert!(
+        disk_defs_truncated,
+        "disk definition discovery must report truncation when capped at 2 files"
+    );
+
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(dir.path());
+    repo.sync_if_needed(true);
+    let (_ram_defs, ram_defs_truncated) = discover_definitions_with_cap(
+        dir.path(),
+        None,
+        &query,
+        &ts_analyzer,
+        Some(&engine),
+        future_deadline,
+        2,
+    );
+    assert!(
+        ram_defs_truncated,
+        "RAM definition discovery must report truncation when capped at 2 files"
+    );
+
+    let expired_deadline = Instant::now() - Duration::from_millis(1);
+    let (_expired_defs, expired_truncated) = discover_definitions_with_cap(
+        dir.path(),
+        None,
+        &query,
+        &ts_analyzer,
+        Some(&engine),
+        expired_deadline,
+        100,
+    );
+    assert!(
+        expired_truncated,
+        "expired deadline during parallel def discovery must report truncation"
+    );
+
+    let rendered_incomplete = render_symbol_refs(
+        &RefsRenderInput {
+            display_name: "targetApi",
+            defs: &[],
+            hits: &[],
+            total_hits: 0,
+            include_imports: true,
+            scan_truncated: disk_defs_truncated,
+            results_capped: false,
+            scope_note: Some("scoped"),
+        },
+        DualBudget::new(4_000, 4_000),
+    );
+    assert!(
+        rendered_incomplete.contains("[incomplete scan; scoped]"),
+        "definition truncation must surface in [incomplete scan] banner:\n{rendered_incomplete}"
+    );
+
+    // 2. Disk scope filter pushdown: with max_scan_files=3 across 8 repo files (package.json +
+    //    5 files in pkg_a + 2 files in pkg_z), unscoped scan always hits truncation, whereas
+    //    scoped `file_filter` skips pkg_a/ inside `walk_repo_files`, preserves package.json,
+    //    never truncates, and finds both pkg_z callers as confirmed importers.
+    let target = CallerTarget {
+        display_name: "targetApi".to_string(),
+        bare_name: "targetApi".to_string(),
+        match_kind: CallerMatchKind::BareIdent,
+        exported: true,
+        source_paths: vec!["pkg_a/def.ts".to_string()],
+        def_exclusions: Vec::new(),
+    };
+    let (_unscoped_reports, unscoped_truncated) = scan_callers_with_filter_and_cap(
+        dir.path(),
+        std::slice::from_ref(&target),
+        usize::MAX,
+        &ts_analyzer,
+        CallerSource::Workspace(None),
+        future_deadline,
+        CallerScanScope {
+            file_filter: None,
+            max_scan_files: 3,
+        },
+    );
+    assert!(
+        unscoped_truncated,
+        "unscoped cap=3 across 8 files must report truncation"
+    );
+
+    let scope_pred = |rel: &str| rel.starts_with("pkg_z/");
+    let (scoped_reports, scoped_truncated) = scan_callers_with_filter_and_cap(
+        dir.path(),
+        std::slice::from_ref(&target),
+        usize::MAX,
+        &ts_analyzer,
+        CallerSource::Workspace(None),
+        future_deadline,
+        CallerScanScope {
+            file_filter: Some(&scope_pred),
+            max_scan_files: 3,
+        },
+    );
+    assert!(
+        !scoped_truncated,
+        "pushed-down file_filter must not waste scan cap on out-of-scope pkg_a files"
+    );
+    assert!(
+        scoped_reports[0]
+            .hits
+            .iter()
+            .any(|h| h.rel_path == "pkg_z/caller_1.ts" && h.line == 2 && h.priority == 0)
+            && scoped_reports[0]
+                .hits
+                .iter()
+                .any(|h| h.rel_path == "pkg_z/caller_2.ts" && h.line == 2 && h.priority == 0),
+        "pushed-down file_filter must find both pkg_z callers as confirmed importers: {:?}",
+        scoped_reports[0].hits
+    );
+
+    // End-to-end async check through `run_symbol_refs_request`.
+    let e2e = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "targetApi".to_string(),
+            paths: vec!["pkg_z".to_string()],
+            ..SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!e2e.is_error, "{}", e2e.text);
+    assert!(
+        e2e.text.contains("pkg_a/def.ts:L1-L3")
+            && e2e.text.contains("pkg_z/caller_1.ts:2")
+            && e2e.text.contains("pkg_z/caller_2.ts:2"),
+        "{}",
+        e2e.text
+    );
+}
+
+fn arb_refs_text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("call_target(中文参数, '🚀')".to_string()),
+        Just("模块::类型::方法".to_string()),
+        any::<String>(),
+    ]
+}
+
+fn arb_extreme_refs_budget() -> impl Strategy<Value = DualBudget> {
+    prop_oneof![
+        Just(DualBudget::new(0, 0)),
+        Just(DualBudget::new(0, 64)),
+        Just(DualBudget::new(64, 0)),
+        (1usize..=64, 1usize..=64).prop_map(|(c, b)| DualBudget::new(c, b)),
+        (8usize..=120, 200usize..=1200).prop_map(|(c, b)| DualBudget::new(c, b)),
+        (200usize..=1200, 8usize..=120).prop_map(|(c, b)| DualBudget::new(c, b)),
+        (120usize..=1600, 120usize..=1600).prop_map(|(c, b)| DualBudget::new(c, b)),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn prop_render_symbol_refs_respects_extreme_dual_budgets(
+        display_name in arb_refs_text(),
+        def_count in 0usize..5,
+        hit_snippets in proptest::collection::vec((arb_refs_text(), 0u8..=3), 0..7),
+        include_imports in any::<bool>(),
+        scan_truncated in any::<bool>(),
+        results_capped in any::<bool>(),
+        has_scope in any::<bool>(),
+        budget in arb_extreme_refs_budget(),
+    ) {
+        let defs: Vec<DiscoveredDef> = (0..def_count)
+            .map(|i| DiscoveredDef {
+                rel_path: format!("src/定义_{i}.rs"),
+                kind: "fn".to_string(),
+                qualified_name: format!("Mod::sym_{i}"),
+                start_line: i + 1,
+                end_line: i + 3,
+                sig_end_line: i + 1,
+                exported: i % 2 == 0,
+            })
+            .collect();
+        let hits: Vec<CallerHit> = hit_snippets
+            .into_iter()
+            .enumerate()
+            .map(|(i, (snippet, priority))| CallerHit {
+                rel_path: format!("src/调用方_{i}.rs"),
+                line: i + 1,
+                snippet,
+                priority,
+            })
+            .collect();
+        let out = render_symbol_refs(
+            &RefsRenderInput {
+                display_name: &display_name,
+                defs: &defs,
+                hits: &hits,
+                total_hits: hits.len() + 2,
+                include_imports,
+                scan_truncated,
+                results_capped,
+                scope_note: has_scope.then_some("scoped"),
+            },
+            budget,
+        );
+        prop_assert!(
+            out.chars().count() <= budget.chars && out.len() <= budget.bytes,
+            "refs budget violated: chars={} > {} or bytes={} > {}",
+            out.chars().count(),
+            budget.chars,
+            out.len(),
+            budget.bytes
+        );
+    }
+
+    #[test]
+    fn prop_parse_symbol_query_never_panics_and_has_no_empty_segments(
+        raw in prop_oneof![
+            any::<String>(),
+            proptest::collection::vec(
+                prop_oneof![
+                    Just("::".to_string()),
+                    Just(".".to_string()),
+                    Just(" for ".to_string()),
+                    Just("<T>".to_string()),
+                    Just(" ".to_string()),
+                    Just("Foo".to_string()),
+                    Just("bar_1".to_string()),
+                    Just("中文".to_string()),
+                    Just("🚀".to_string()),
+                    Just("\n".to_string()),
+                    Just("\0".to_string()),
+                ],
+                0..8
+            ).prop_map(|parts| parts.concat()),
+        ],
+    ) {
+        if let Ok(parsed) = parse_symbol_query(&raw) {
+            let ParsedSymbolQuery { owner, bare, sep } = parsed;
+            prop_assert!(!bare.is_empty());
+            prop_assert!(!bare.contains("::") && !bare.contains('.'));
+            if let Some(ref own) = owner {
+                prop_assert!(!own.is_empty());
+                prop_assert!(!own.contains("::") && !own.contains('.'));
+                prop_assert!(sep.is_some());
+            } else {
+                prop_assert!(sep.is_none());
+            }
+        }
+    }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::tests::TestDir;
+use proptest::prelude::*;
 use serde_json::json;
 
 fn cfg() -> ToolRuntimeConfig {
@@ -2003,4 +2004,431 @@ async fn checkpoint_lock_wait_does_not_block_has_active_checkpoints() {
         fs::read_to_string(&target).expect("read restored target"),
         "v0\n"
     );
+}
+
+fn read_workspace_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if path.is_file() {
+                out.insert(name, fs::read(&path).expect("read ws file"));
+            }
+        }
+    }
+    out
+}
+
+fn assert_journal_session_invariants(
+    session: &Session,
+    canon_root: &Path,
+    model_labels: &BTreeMap<String, u64>,
+) {
+    assert!(
+        session.bytes <= session.limit,
+        "quota exceeded: bytes={} > limit={}",
+        session.bytes,
+        session.limit
+    );
+
+    let mut expected_blobs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut expected_records_bytes = 0usize;
+    for r in &session.records {
+        expected_records_bytes += r.disk_bytes;
+        for hash in r.blob_hashes() {
+            *expected_blobs.entry(hash.to_owned()).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(
+        session.blobs.len(),
+        expected_blobs.len(),
+        "blob map length mismatch: {:?} vs {:?}",
+        session.blobs.keys().collect::<Vec<_>>(),
+        expected_blobs.keys().collect::<Vec<_>>()
+    );
+    let mut expected_blob_bytes = 0usize;
+    for (hash, expected_refs) in &expected_blobs {
+        let (size, actual_refs) = session
+            .blobs
+            .get(hash)
+            .copied()
+            .unwrap_or_else(|| panic!("missing blob {hash}"));
+        assert_eq!(
+            actual_refs, *expected_refs,
+            "blob refcount mismatch for {hash}"
+        );
+        expected_blob_bytes += size;
+    }
+    let pending_bytes: usize = session.pending_deletions.values().sum();
+    assert_eq!(
+        session.bytes,
+        expected_records_bytes + expected_blob_bytes + pending_bytes,
+        "session.bytes accounting mismatch"
+    );
+
+    // Check actual files on disk inside session.dir.
+    let mut disk_file_count = 0usize;
+    let mut disk_non_lock_bytes = 0usize;
+    let mut disk_names = BTreeSet::new();
+    for entry in fs::read_dir(&session.dir).expect("read session.dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata().expect("entry metadata");
+        disk_file_count += 1;
+        if name != "owner.lock" {
+            disk_non_lock_bytes += meta.len() as usize;
+            disk_names.insert((name, meta.len() as usize));
+        }
+    }
+    assert_eq!(
+        disk_file_count,
+        1 + session.records.len() + session.blobs.len() + session.pending_deletions.len(),
+        "on-disk journal file count mismatch"
+    );
+    assert_eq!(
+        disk_non_lock_bytes, session.bytes,
+        "on-disk byte sum mismatch"
+    );
+    for r in &session.records {
+        let rname = format!("t{:03}.json", r.id);
+        assert!(
+            disk_names.contains(&(rname.clone(), r.disk_bytes)),
+            "missing/sized-wrong record file {rname}"
+        );
+    }
+    for (hash, (size, _)) in &session.blobs {
+        assert!(
+            disk_names.contains(&(hash.clone(), *size)),
+            "missing/sized-wrong blob file {hash}"
+        );
+    }
+
+    // `resolve` must never cross `floor`.
+    for id in 0..=session.latest {
+        let target = format!("t{id:03}");
+        if id < session.floor {
+            assert!(
+                session.resolve(canon_root, &target).is_err(),
+                "resolve crossed floor for {target} (floor={})",
+                session.floor
+            );
+        }
+    }
+    if session.floor > 0 {
+        assert!(
+            session.resolve(canon_root, "initial").is_err(),
+            "initial must expire once floor > 0"
+        );
+    }
+    for (lbl, anchor) in model_labels {
+        if *anchor < session.floor {
+            assert!(
+                !session
+                    .labels
+                    .contains_key(&(canon_root.to_path_buf(), lbl.clone())),
+                "expired label {lbl} (anchor={anchor}) survived floor={}",
+                session.floor
+            );
+            assert!(session.resolve(canon_root, lbl).is_err());
+        } else {
+            assert_eq!(session.resolve(canon_root, lbl), Ok(*anchor));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum JournalModelStep {
+    Create {
+        file: usize,
+        len: usize,
+        fill: u8,
+    },
+    Modify {
+        file: usize,
+        len: usize,
+        fill: u8,
+    },
+    Delete {
+        file: usize,
+    },
+    Rename {
+        src: usize,
+        dst: usize,
+    },
+    Mark,
+    Expire {
+        numerator: usize,
+    },
+    Rollback {
+        target_pick: usize,
+        path_pick: Option<usize>,
+        force: bool,
+    },
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn checkpoint_journal_state_machine_matches_memory_snapshot_model(
+        limit in 2200usize..3800usize,
+        seed_mask in 0u8..16u8,
+        steps in prop::collection::vec(
+            prop_oneof![
+                (0usize..4usize, 40usize..360usize, b'a'..=b'z')
+                    .prop_map(|(file, len, fill)| JournalModelStep::Create { file, len, fill }),
+                (0usize..4usize, 40usize..360usize, b'a'..=b'z')
+                    .prop_map(|(file, len, fill)| JournalModelStep::Modify { file, len, fill }),
+                (0usize..4usize).prop_map(|file| JournalModelStep::Delete { file }),
+                (0usize..4usize, 0usize..4usize).prop_map(|(src, dst)| JournalModelStep::Rename { src, dst }),
+                Just(JournalModelStep::Mark),
+                (0usize..16usize).prop_map(|numerator| JournalModelStep::Expire { numerator }),
+                (0usize..16usize, prop::option::of(0usize..4usize), any::<bool>())
+                    .prop_map(|(target_pick, path_pick, force)| JournalModelStep::Rollback { target_pick, path_pick, force }),
+            ],
+            4..=12,
+        )
+    ) {
+        let dir = TestDir::new("journal-model");
+        let root = dir.path().join("ws");
+        fs::create_dir_all(&root).expect("mkdir ws");
+        let canon_root = agyrs_core::paths::canonicalize_best_effort(&root);
+        let mut session = Session::open_in(&dir.path().join("private/tx"), limit).expect("open");
+
+        let names = ["f0.txt", "f1.txt", "f2.txt", "f3.txt"];
+        let mut current_mem: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (idx, name) in names.iter().enumerate() {
+            if (seed_mask & (1 << idx)) != 0 {
+                let bytes = vec![b'0' + idx as u8; 48];
+                fs::write(root.join(name), &bytes).expect("seed");
+                current_mem.insert((*name).to_string(), bytes);
+            }
+        }
+
+        // Index by transaction id (`snapshots[id]` is exact workspace state right after tx `id`).
+        let mut snapshots: Vec<BTreeMap<String, Vec<u8>>> = vec![current_mem.clone()];
+        let mut model_labels: BTreeMap<String, u64> = BTreeMap::new();
+        let scope = restore::RestoreScope {
+            norm_root: &root,
+            canon_root: &canon_root,
+            allow_outside_cwd: false,
+            extra_writable_dirs: &[],
+        };
+        let locks = LockConflicts::default();
+
+        assert_journal_session_invariants(&session, &canon_root, &model_labels);
+
+        for (step_idx, step) in steps.into_iter().enumerate() {
+            match step {
+                JournalModelStep::Create { file, len, fill } => {
+                    let name = names[file % names.len()];
+                    if current_mem.contains_key(name) {
+                        continue;
+                    }
+                    let path = canon_root.join(name);
+                    let new_bytes = vec![fill; len];
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path.clone(), name.into());
+                    p.existed = false;
+                    p.created = true;
+                    p.new_bytes = new_bytes.clone();
+                    crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
+                        .expect("commit create");
+                    current_mem.insert(name.to_string(), new_bytes);
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model create record succeeds within limit");
+                    snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
+                }
+                JournalModelStep::Modify { file, len, fill } => {
+                    let name = names[file % names.len()];
+                    let Some(orig) = current_mem.get(name).cloned() else {
+                        continue;
+                    };
+                    let path = canon_root.join(name);
+                    let mut new_bytes = vec![fill; len];
+                    if new_bytes == orig {
+                        new_bytes.push(b'!');
+                    }
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path.clone(), name.into());
+                    p.existed = true;
+                    p.original_bytes = Some(orig);
+                    p.new_bytes = new_bytes.clone();
+                    crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
+                        .expect("commit modify");
+                    current_mem.insert(name.to_string(), new_bytes);
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model modify record succeeds within limit");
+                    snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
+                }
+                JournalModelStep::Delete { file } => {
+                    let name = names[file % names.len()];
+                    let Some(orig) = current_mem.get(name).cloned() else {
+                        continue;
+                    };
+                    let path = canon_root.join(name);
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Delete, path.clone(), name.into());
+                    p.existed = true;
+                    p.original_bytes = Some(orig);
+                    crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
+                        .expect("commit delete");
+                    current_mem.remove(name);
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model delete record succeeds within limit");
+                    snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
+                }
+                JournalModelStep::Rename { src, dst } => {
+                    let src_idx = src % names.len();
+                    let dst_idx = dst % names.len();
+                    if src_idx == dst_idx {
+                        continue;
+                    }
+                    let src_name = names[src_idx];
+                    let dst_name = names[dst_idx];
+                    let Some(orig) = current_mem.get(src_name).cloned() else {
+                        continue;
+                    };
+                    let src_path = canon_root.join(src_name);
+                    let dst_path = canon_root.join(dst_name);
+                    let dest_orig = current_mem.get(dst_name).cloned();
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Rename, src_path, src_name.into());
+                    p.existed = true;
+                    p.original_bytes = Some(orig.clone());
+                    p.rename_target_path = Some(dst_path);
+                    p.rename_rel_path = Some(dst_name.into());
+                    p.dest_existed = dest_orig.is_some();
+                    p.dest_original_bytes = dest_orig;
+                    p.new_bytes = orig.clone();
+                    crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
+                        .expect("commit rename");
+                    current_mem.remove(src_name);
+                    current_mem.insert(dst_name.to_string(), orig);
+                    let id = session
+                        .record(&canon_root, &[p], &[], &[])
+                        .expect("model rename record succeeds within limit");
+                    snapshots.push(current_mem.clone());
+                    assert_eq!(id as usize, snapshots.len() - 1);
+                }
+                JournalModelStep::Mark => {
+                    let lbl = format!("m_{step_idx}");
+                    let out = Request {
+                        action: Action::Mark,
+                        _cwd: None,
+                        label: Some(lbl.clone()),
+                        target: None,
+                        paths: None,
+                        dry_run: false,
+                        force: false,
+                    }
+                    .execute(&mut session, scope, 8192, cfg(), &locks)
+                    .expect("mark succeeds");
+                    assert!(out.contains(&lbl));
+                    let anchor = session
+                        .records
+                        .iter()
+                        .rev()
+                        .find(|r| r.root == canon_root)
+                        .map_or(session.floor, |r| r.id.max(session.floor));
+                    model_labels.insert(lbl, anchor);
+                }
+                JournalModelStep::Expire { numerator } => {
+                    let id = if session.latest == 0 {
+                        0
+                    } else {
+                        (numerator as u64) % (session.latest + 1)
+                    };
+                    session.expire_through(id);
+                    assert!(session.floor >= id);
+                }
+                JournalModelStep::Rollback { target_pick, path_pick, force } => {
+                    let mut candidate_targets: Vec<String> = vec!["last".into(), "initial".into()];
+                    for id in 0..=session.latest {
+                        candidate_targets.push(format!("t{id:03}"));
+                    }
+                    candidate_targets.extend(model_labels.keys().cloned());
+                    let target = candidate_targets[target_pick % candidate_targets.len()].clone();
+                    let paths = path_pick.map(|p| vec![names[p % names.len()].to_string()]);
+
+                    let expected_target_id = session.resolve(&canon_root, &target);
+                    let pre_latest = session.latest;
+                    let rb_res = Request {
+                        action: Action::Rollback,
+                        _cwd: None,
+                        label: None,
+                        target: Some(target.clone()),
+                        paths: paths.clone(),
+                        dry_run: false,
+                        force,
+                    }
+                    .execute(&mut session, scope, 8192, cfg(), &locks);
+
+                    match expected_target_id {
+                        Err(_) => {
+                            proptest::prop_assert!(
+                                rb_res.is_err(),
+                                "rollback to unresolvable target {target} succeeded unexpectedly"
+                            );
+                            proptest::prop_assert_eq!(read_workspace_snapshot(&root), current_mem.clone());
+                        }
+                        Ok(target_id) => {
+                            let expected_snap = &snapshots[target_id as usize];
+                            match rb_res {
+                                Ok(msg) => {
+                                    let disk_now = read_workspace_snapshot(&root);
+                                    if paths.is_none() {
+                                        proptest::prop_assert_eq!(
+                                            &disk_now,
+                                            expected_snap,
+                                            "full rollback to {} (id={}) did not match snapshot",
+                                            target,
+                                            target_id
+                                        );
+                                    } else if let Some(ref sel) = paths {
+                                        for sel_name in sel {
+                                            proptest::prop_assert_eq!(
+                                                disk_now.get(sel_name),
+                                                expected_snap.get(sel_name),
+                                                "selective rollback path {} did not match snapshot",
+                                                sel_name
+                                            );
+                                        }
+                                    }
+                                    current_mem = disk_now;
+                                    if session.latest > pre_latest {
+                                        // If rollback itself recorded a new tx, align snapshots vec.
+                                        while (snapshots.len() as u64) <= session.latest {
+                                            snapshots.push(current_mem.clone());
+                                        }
+                                    }
+                                    let _ = msg;
+                                }
+                                Err(err) => {
+                                    // Full rollback to a valid checkpoint inside the controlled workspace must succeed;
+                                    // selective rollback legitimately rejects untouched paths.
+                                    if paths.is_none() {
+                                        proptest::prop_assert!(
+                                            false,
+                                            "full rollback to {} (id={}) failed unexpectedly: {}",
+                                            target,
+                                            target_id,
+                                            err
+                                        );
+                                    }
+                                    proptest::prop_assert_eq!(read_workspace_snapshot(&root), current_mem.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(read_workspace_snapshot(&root), current_mem);
+            assert_journal_session_invariants(&session, &canon_root, &model_labels);
+        }
+    }
 }

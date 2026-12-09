@@ -51,8 +51,17 @@ pub(super) fn default_cfg() -> EditsRuntimeConfig {
     EditsRuntimeConfig::default()
 }
 pub(crate) fn require_symlink_or_skip(name: &str, err: &std::io::Error) -> bool {
-    let require = std::env::var_os("CI").is_some()
-        || std::env::var_os("AGYRS_REQUIRE_SYMLINKS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let env_truthy = |key: &str| {
+        std::env::var(key).is_ok_and(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty()
+                && trimmed != "0"
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("no")
+                && !trimmed.eq_ignore_ascii_case("off")
+        })
+    };
+    let require = env_truthy("CI") || env_truthy("AGYRS_REQUIRE_SYMLINKS");
     let is_win_priv_err = cfg!(windows)
         && (err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314));
     assert!(

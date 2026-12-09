@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 const LOCK_SLOTS: usize = 256;
 pub(crate) const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,6 +21,12 @@ const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 #[derive(Debug)]
 pub(crate) struct FileLockGuard {
     _held: Vec<File>,
+}
+
+#[derive(Debug)]
+pub(crate) enum LockAcquireError {
+    Cancelled,
+    Failed(String),
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -60,16 +67,35 @@ pub(crate) fn collect_plan_lock_paths(plans: &[PlannedWrite]) -> Vec<PathBuf> {
     paths
 }
 
-pub(crate) fn acquire_for_plans(plans: &[PlannedWrite]) -> Result<FileLockGuard, String> {
+pub(crate) fn acquire_for_plans_cancellable(
+    plans: &[PlannedWrite],
+    cancel: Option<&CancellationToken>,
+) -> Result<FileLockGuard, LockAcquireError> {
     let owned = collect_plan_lock_paths(plans);
     let refs: Vec<&Path> = owned.iter().map(PathBuf::as_path).collect();
-    acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)
+    acquire_for_paths_with_timeout_cancellable(&refs, DEFAULT_LOCK_TIMEOUT, cancel)
 }
 
 pub(crate) fn acquire_for_paths_with_timeout(
     paths: &[&Path],
     timeout: Duration,
 ) -> Result<FileLockGuard, String> {
+    acquire_for_paths_with_timeout_cancellable(paths, timeout, None).map_err(|err| match err {
+        LockAcquireError::Failed(msg) => msg,
+        LockAcquireError::Cancelled => {
+            "Cancelled while waiting for cross-process edit lock".to_owned()
+        }
+    })
+}
+
+pub(crate) fn acquire_for_paths_with_timeout_cancellable(
+    paths: &[&Path],
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<FileLockGuard, LockAcquireError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(LockAcquireError::Cancelled);
+    }
     if paths.is_empty() {
         return Ok(FileLockGuard { _held: Vec::new() });
     }
@@ -112,11 +138,11 @@ pub(crate) fn acquire_for_paths_with_timeout(
     });
     if !lock_dir.is_dir() {
         fs::create_dir_all(lock_dir).map_err(|err| {
-            format!(
+            LockAcquireError::Failed(format!(
                 "Failed to initialize cross-process edit lock directory {}: {}",
                 lock_dir.display(),
                 format_io_error(&err)
-            )
+            ))
         })?;
     }
 
@@ -124,6 +150,9 @@ pub(crate) fn acquire_for_paths_with_timeout(
     let mut held: Vec<File> = Vec::with_capacity(slots.len());
 
     for slot in slots {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(LockAcquireError::Cancelled);
+        }
         let slot_path = lock_dir.join(format!("slot-{slot:02x}.lock"));
         let file = match OpenOptions::new()
             .read(true)
@@ -142,24 +171,27 @@ pub(crate) fn acquire_for_paths_with_timeout(
                     .truncate(false)
                     .open(&slot_path)
                     .map_err(|e| {
-                        format!(
+                        LockAcquireError::Failed(format!(
                             "Failed to open cross-process edit lock {}: {}",
                             slot_path.display(),
                             format_io_error(&e)
-                        )
+                        ))
                     })?
             }
             Err(err) => {
-                return Err(format!(
+                return Err(LockAcquireError::Failed(format!(
                     "Failed to open cross-process edit lock {}: {}",
                     slot_path.display(),
                     format_io_error(&err)
-                ));
+                )));
             }
         };
 
         let mut backoff = INITIAL_BACKOFF;
         loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(LockAcquireError::Cancelled);
+            }
             match file.try_lock() {
                 Ok(()) => {
                     held.push(file);
@@ -168,19 +200,25 @@ pub(crate) fn acquire_for_paths_with_timeout(
                 Err(TryLockError::WouldBlock) => {
                     let remaining = timeout.saturating_sub(start.elapsed());
                     if remaining.is_zero() {
-                        return Err(format!(
+                        return Err(LockAcquireError::Failed(format!(
                             "Timed out after {}ms waiting for cross-process edit lock (slot {slot:02x}): another process is currently editing target file(s); retry after it finishes",
                             timeout.as_millis()
-                        ));
+                        )));
+                    }
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(LockAcquireError::Cancelled);
                     }
                     std::thread::sleep(backoff.min(remaining));
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(LockAcquireError::Cancelled);
+                    }
                     backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
                 }
                 Err(TryLockError::Error(io_err)) => {
-                    return Err(format!(
+                    return Err(LockAcquireError::Failed(format!(
                         "Failed to acquire cross-process edit lock (slot {slot:02x}): {}",
                         format_io_error(&io_err)
-                    ));
+                    )));
                 }
             }
         }

@@ -986,24 +986,73 @@ mod tests {
         prop::collection::vec(prop::sample::select(TOKS), 1..12).prop_map(|v| v.concat())
     }
 
+    fn trigram_regex_atom_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            3 => prop::sample::select(
+                &[
+                    "foo",
+                    "bar",
+                    "baz",
+                    "FOO",
+                    "Bar",
+                    "123",
+                    "_id",
+                    "str",
+                    "kel",
+                    "中",
+                    "中文",
+                    "\u{017F}tr",
+                    "\u{212A}el",
+                ][..],
+            )
+            .prop_map(str::to_string),
+            1 => prop::sample::select(
+                &[
+                    "[a-z]",
+                    "[a-z_]+",
+                    "[A-Za-z0-9_]",
+                    "[[:alpha:]]",
+                    r"\d{1,3}",
+                    r"\w+",
+                    ".",
+                ][..],
+            )
+            .prop_map(str::to_string),
+        ]
+    }
+
     fn trigram_regex_strategy() -> impl Strategy<Value = String> {
-        prop::sample::select(
-            &[
-                "foo",
-                "foobar",
-                "foo|bar",
-                "(foo|bar)123",
-                "foo[a-z_]+",
-                "(?i)foobar",
-                "bar\\d{1,3}",
-                "foo.*baz",
-                "str",
-                "kel",
-                "(foo)?bar",
-                "[[:alpha:]]+bar",
-            ][..],
+        let leaf = trigram_regex_atom_strategy();
+        let node = leaf.prop_recursive(2, 12, 3, |inner| {
+            prop_oneof![
+                2 => (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("{a}{b}")),
+                1 => (inner.clone(), prop::sample::select(&["?", "*", "+"][..]))
+                    .prop_map(|(a, q)| format!("(?:{a}){q}")),
+                1 => (inner.clone(), inner).prop_map(|(a, b)| format!("(?:{a}|{b})")),
+            ]
+        });
+        (any::<bool>(), node).prop_map(
+            |(ci_inline, pat)| {
+                if ci_inline { format!("(?i){pat}") } else { pat }
+            },
         )
-        .prop_map(str::to_string)
+    }
+
+    fn extract_char_fragment(doc: &str, start_seed: usize, len_seed: usize) -> Option<String> {
+        let indices: Vec<usize> = doc.char_indices().map(|(i, _)| i).collect();
+        if indices.is_empty() {
+            return None;
+        }
+        let start_idx = start_seed % indices.len();
+        let max_chars = (indices.len() - start_idx).min(5);
+        let take_chars = (len_seed % max_chars).max(1);
+        let start_byte = indices[start_idx];
+        let end_byte = indices
+            .get(start_idx + take_chars)
+            .copied()
+            .unwrap_or(doc.len());
+        let frag = &doc[start_byte..end_byte];
+        (!frag.trim().is_empty()).then(|| frag.to_string())
     }
 
     proptest! {
@@ -1014,6 +1063,9 @@ mod tests {
             docs in prop::collection::vec(trigram_doc_strategy(), 2..7),
             pattern in trigram_regex_strategy(),
             case_sensitive in any::<bool>(),
+            frag_doc_seed in any::<usize>(),
+            frag_start_seed in any::<usize>(),
+            frag_len_seed in any::<usize>(),
         ) {
             let Ok(re) = regex::RegexBuilder::new(&pattern)
                 .case_insensitive(!case_sensitive)
@@ -1021,24 +1073,73 @@ mod tests {
             else {
                 return Ok(());
             };
+            // Exercise both normal indexed postings and overflow/hot paths (including \u{017F} / \u{212A}).
             let entries: Vec<(u32, Option<Vec<u32>>)> = docs
                 .iter()
                 .enumerate()
                 .map(|(id, body)| (id as u32, extract_unique_trigrams(body.as_bytes())))
                 .collect();
             let idx = TrigramIndex::build_from_files(entries);
-            let res = idx.query_regex(&pattern, case_sensitive);
+            let split = docs.len() / 2;
+            let inc_init: Vec<(u32, Option<Vec<u32>>)> = docs[..split]
+                .iter()
+                .enumerate()
+                .map(|(id, body)| (id as u32, extract_unique_trigrams(body.as_bytes())))
+                .collect();
+            let inc_rest: Vec<(u32, Option<Vec<u32>>)> = docs[split..]
+                .iter()
+                .enumerate()
+                .map(|(off, body)| ((split + off) as u32, extract_unique_trigrams(body.as_bytes())))
+                .collect();
+            let inc_idx = TrigramIndex::build_from_files(inc_init).extend_new_files(inc_rest);
 
+            let check_hits = |res: &TrigramQueryResult, id: u32, ctx: &str| -> Result<(), TestCaseError> {
+                let found = match res {
+                    TrigramQueryResult::All => true,
+                    TrigramQueryResult::Candidates(ids) => ids.contains(&id),
+                };
+                prop_assert!(found, "trigram false negative ({ctx}) id={id} res={res:?}");
+                Ok(())
+            };
+
+            let res_cold = idx.query_regex(&pattern, case_sensitive);
+            let res_hot = inc_idx.query_regex(&pattern, case_sensitive);
             for (id, body) in docs.iter().enumerate() {
                 if re.is_match(body) {
-                    let found = match &res {
-                        TrigramQueryResult::All => true,
-                        TrigramQueryResult::Candidates(ids) => ids.contains(&(id as u32)),
-                    };
-                    prop_assert!(
-                        found,
-                        "trigram false negative for pattern={pattern:?} cs={case_sensitive} doc={body:?} res={res:?}"
-                    );
+                    check_hits(&res_cold, id as u32, &format!("regex cold pat={pattern:?} cs={case_sensitive} doc={body:?}"))?;
+                    check_hits(&res_hot, id as u32, &format!("regex hot pat={pattern:?} cs={case_sensitive} doc={body:?}"))?;
+                }
+            }
+
+            // Directly extract a real fragment from a generated document and test literal, regex, and union paths.
+            if let Some(frag) = extract_char_fragment(&docs[frag_doc_seed % docs.len()], frag_start_seed, frag_len_seed) {
+                let escaped = regex::escape(&frag);
+                let combined_pat = format!("(?:{pattern}|{escaped})");
+                let frag_re = regex::RegexBuilder::new(&escaped)
+                    .case_insensitive(!case_sensitive)
+                    .build()
+                    .expect("escaped fragment regex");
+                let comb_re = regex::RegexBuilder::new(&combined_pat)
+                    .case_insensitive(!case_sensitive)
+                    .build()
+                    .expect("combined regex");
+
+                let lit_cold = idx.query_literal(&frag, case_sensitive);
+                let lit_hot = inc_idx.query_literal(&frag, case_sensitive);
+                let any_cold = idx.query_any_literals(&[&frag, "absent_xyz"], case_sensitive);
+                let comb_cold = idx.query_regex(&combined_pat, case_sensitive);
+                let comb_hot = inc_idx.query_regex(&combined_pat, case_sensitive);
+
+                for (id, body) in docs.iter().enumerate() {
+                    if frag_re.is_match(body) {
+                        check_hits(&lit_cold, id as u32, &format!("lit cold frag={frag:?} doc={body:?}"))?;
+                        check_hits(&lit_hot, id as u32, &format!("lit hot frag={frag:?} doc={body:?}"))?;
+                        check_hits(&any_cold, id as u32, &format!("any_lit cold frag={frag:?} doc={body:?}"))?;
+                    }
+                    if comb_re.is_match(body) {
+                        check_hits(&comb_cold, id as u32, &format!("comb cold pat={combined_pat:?} doc={body:?}"))?;
+                        check_hits(&comb_hot, id as u32, &format!("comb hot pat={combined_pat:?} doc={body:?}"))?;
+                    }
                 }
             }
         }

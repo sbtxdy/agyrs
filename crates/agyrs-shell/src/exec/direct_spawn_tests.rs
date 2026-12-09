@@ -214,30 +214,86 @@ fn pwsh_rejects_hyphenless_builtins_aliases_and_get_verb_cmdlets_even_with_match
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn direct_spawn_pwsh_preserves_single_dash_dot_arguments() {
+    let dir = std::env::temp_dir().join(format!("agyrs-direct-pwsh-dot-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let fake_tool = dir.join("mytool.exe");
+    fs::write(&fake_tool, b"MZ-test").expect("write fake mytool.exe");
+    let env = vec![("PATH".to_string(), dir.to_string_lossy().into_owned())];
+
+    // Per specs/NON_GOALS.md, direct_spawn must never auto-rewrite user command text;
+    // single-dash dotted flags/modules stay intact as single literal argv tokens.
+    let spec = try_prepare_direct_spawn(&make_request(
+        Runtime::Pwsh,
+        "mytool -Dfoo.bar=1 -I. -mhttp.server",
+        env,
+    ))
+    .expect("pwsh single-dash dotted arguments must direct spawn");
+    assert_eq!(spec.executable, fake_tool);
+    assert_eq!(spec.args, vec!["-Dfoo.bar=1", "-I.", "-mhttp.server"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
-    fn parse_simple_command_never_panics_on_arbitrary_quotes_pipes_and_whitespace(
-        input in r#"[a-zA-Z0-9 '"|&;$`\\\t\r\n一中😀]{0,128}"#
+    fn parse_simple_command_roundtrips_exact_literal_argv(
+        cmd in "[a-z][a-z0-9_-]{0,10}",
+        args in prop::collection::vec(
+            (
+                "[a-zA-Z0-9_./=:-]{1,12}",
+                0u8..3u8,
+            ),
+            0..6,
+        ),
+        runtime in prop::sample::select(&[Runtime::Bash, Runtime::Pwsh][..]),
     ) {
-        for runtime in [Runtime::Bash, Runtime::Pwsh, Runtime::Python] {
-            let parsed = parse_simple_command(&input, runtime);
-            if runtime == Runtime::Python {
-                prop_assert!(parsed.is_none());
-                continue;
-            }
-            if let Some((cmd, args)) = parsed {
-                prop_assert!(!cmd.is_empty());
-                for tok in std::iter::once(&cmd).chain(args.iter()) {
-                    prop_assert!(
-                        !tok.chars().any(|c| c.is_control() && c != ' ' && c != '\t'),
-                        "parsed token contained unexpected control char: {:?}",
-                        tok
-                    );
+        let mut parts = vec![cmd.clone()];
+        let mut expected_args = Vec::with_capacity(args.len());
+        for (raw, quote_kind) in args {
+            let formatted = match quote_kind {
+                1 => format!("'{raw}'"),
+                2 => format!("\"{raw}\""),
+                _ => {
+                    if runtime == Runtime::Pwsh && raw.starts_with('-') && raw.contains(':') {
+                        format!("\"{raw}\"")
+                    } else {
+                        raw.clone()
+                    }
                 }
-            }
+            };
+            parts.push(formatted);
+            expected_args.push(raw);
         }
+        let command_line = parts.join(" ");
+        prop_assert_eq!(
+            parse_simple_command(&command_line, runtime),
+            Some((cmd, expected_args)),
+            "failed roundtrip for {:?}: {:?}",
+            runtime,
+            command_line
+        );
+    }
+
+    #[test]
+    fn parse_simple_command_rejects_metacharacters_and_unclosed_quotes(
+        cmd in "[a-z]{1,8}",
+        arg in "[a-z0-9]{1,8}",
+        hazard in prop::sample::select(&[
+            "|", "&", ";", "<", ">", "(", ")", "$x", "`x", "\n", "'unclosed", "\"unclosed",
+        ][..]),
+        runtime in prop::sample::select(&[Runtime::Bash, Runtime::Pwsh, Runtime::Python][..]),
+    ) {
+        let command_line = format!("{cmd} {arg} {hazard}");
+        prop_assert!(
+            parse_simple_command(&command_line, runtime).is_none(),
+            "unexpectedly accepted metacharacter/unclosed quote for {:?}: {:?}",
+            runtime,
+            command_line
+        );
     }
 
     #[test]

@@ -70,6 +70,9 @@ pub fn rel_posix_under(root: &Path, target: &Path) -> Option<String> {
 /// Normalizes a relative POSIX path, collapsing `.` and `..`.
 /// Returns `None` if `..` would escape above the repository root.
 pub fn normalize_rel_posix(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
     let normalized_slashes = raw.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
     for seg in normalized_slashes.split('/') {
@@ -1031,6 +1034,77 @@ mod tests {
                 "unexpected reason for {}: {reason}",
                 blocked.display()
             );
+        }
+    }
+
+    use proptest::prelude::*;
+
+    fn paths_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn rel_segment_strategy() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(
+            &[
+                "a", "src", ".", "..", "..hidden", "中文", "测试", "🚀", "", "\\", "/", "\0",
+            ][..],
+        )
+    }
+
+    fn unicode_abs_or_rel_path_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just(r"D:\".to_string()),
+                Just("d:/".to_string()),
+                Just("/".to_string()),
+                Just("repo".to_string()),
+                Just("中文a".to_string()),
+                Just("测试".to_string()),
+                Just("🚀".to_string()),
+                Just(r"\".to_string()),
+                Just("/".to_string()),
+                any::<String>(),
+            ],
+            0..6,
+        )
+        .prop_map(|v| v.concat())
+    }
+
+    proptest! {
+        #![proptest_config(paths_prop_cfg())]
+
+        #[test]
+        fn prop_normalize_rel_posix_invariants_and_rel_posix_under_utf8_safety(
+            segs in prop::collection::vec(rel_segment_strategy(), 0..10),
+            sep in prop::sample::select(&["/", "\\"][..]),
+            arb_rel in any::<String>(),
+            root in unicode_abs_or_rel_path_strategy(),
+            target in unicode_abs_or_rel_path_strategy(),
+            bad_sep in prop::sample::select(&["%2f", "%2F", "%5c", "%5C", "%00", "\0"][..]),
+            uri_seg in prop::sample::select(&["repo", "中文", "sub%20dir"][..]),
+            use_unc in any::<bool>(),
+        ) {
+            for candidate in [segs.join(sep), arb_rel] {
+                if let Some(norm) = normalize_rel_posix(&candidate) {
+                    prop_assert_eq!(normalize_rel_posix(&norm), Some(norm.clone()));
+                    prop_assert!(norm.split('/').all(|s| s != ".."));
+                    prop_assert!(!norm.contains('\0'));
+                    prop_assert!(!norm.contains('\\'));
+                }
+            }
+
+            let _ = rel_posix_under(Path::new(&root), Path::new(&target));
+
+            let bad_uri = if use_unc {
+                format!("file://server/share/{uri_seg}{bad_sep}file.rs")
+            } else {
+                format!("file:///D:/{uri_seg}{bad_sep}file.rs")
+            };
+            prop_assert_eq!(file_uri_to_path(&bad_uri), None);
         }
     }
 }
