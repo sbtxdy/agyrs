@@ -1156,3 +1156,338 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         );
     }
 }
+
+#[test]
+fn cli_help_numeric_bounds_match_domain_ssot() {
+    use agyrs_analyze::{
+        DEFAULT_CALLERS_PER_SYMBOL, DEFAULT_DEP_GRAPH_DEPTH, DEFAULT_PACK_FILES,
+        DEFAULT_REFS_RESULTS, DEFAULT_REPO_MAP_FILES, MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH,
+        MAX_PACK_FILES, MAX_REFS_RESULTS, MAX_REPO_MAP_FILES, MIN_CALLERS_PER_SYMBOL,
+        MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES, MIN_REFS_RESULTS, MIN_REPO_MAP_FILES,
+    };
+    use agyrs_core::limits::{
+        DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS,
+        DEFAULT_VERIFY_TIMEOUT_SEC, MAX_INLINE_MAX_BYTES, MAX_SNAPSHOT_BYTES, MCP_CALL_BUDGET_SEC,
+        MIN_INLINE_MAX_BYTES, MIN_VERIFY_MAX_CHARS,
+    };
+    use agyrs_outline::{MAX_DIR_OUTLINE_FILES, MAX_SLICE_CONTEXT_LINES};
+    use agyrs_search::DEFAULT_MAX_RESULTS;
+    use agyrs_verify::VERIFY_MAX_CAPTURE_BYTES;
+
+    fn find_help_line<'a>(help: &'a str, subcmd: &str, needle: &str) -> &'a str {
+        help.lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| {
+                panic!("help for '{subcmd}' missing line containing '{needle}':\n{help}")
+            })
+    }
+
+    fn parse_leading_uint(s: &str, ctx: &str) -> u64 {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        assert!(
+            !digits.is_empty(),
+            "expected leading integer in {ctx}, got: {s:?}"
+        );
+        digits
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("invalid integer in {ctx} ({digits:?}): {e}"))
+    }
+
+    fn parse_range_bounds_on_line(line: &str, ctx: &str) -> (u64, u64) {
+        let idx = line
+            .find("..=")
+            .unwrap_or_else(|| panic!("expected '..=' range in {ctx}, line={line:?}"));
+        let left_rev: String = line[..idx]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let left: String = left_rev.chars().rev().collect();
+        assert!(
+            !left.is_empty(),
+            "expected lower bound before '..=' in {ctx}, line={line:?}"
+        );
+        let min = left.parse::<u64>().expect("valid min u64");
+        let max = parse_leading_uint(&line[idx + 3..], ctx);
+        (min, max)
+    }
+
+    fn parse_default_uint_on_line(line: &str, ctx: &str) -> u64 {
+        let idx = line
+            .find("default:")
+            .unwrap_or_else(|| panic!("expected 'default:' in {ctx}, line={line:?}"));
+        let rest = line[idx + "default:".len()..].trim_start();
+        parse_leading_uint(rest, ctx)
+    }
+
+    fn parse_uint_after(text: &str, prefix: &str, ctx: &str) -> u64 {
+        let idx = text
+            .find(prefix)
+            .unwrap_or_else(|| panic!("expected '{prefix}' in {ctx}, text={text:?}"));
+        let rest = text[idx + prefix.len()..].trim_start();
+        parse_leading_uint(rest, ctx)
+    }
+
+    let assert_max_bytes_bounds = |help: &str, subcmd: &str| {
+        let line = find_help_line(help, subcmd, "--max-bytes <N>");
+        assert_eq!(
+            parse_range_bounds_on_line(line, &format!("{subcmd} --max-bytes")),
+            (
+                MIN_INLINE_MAX_BYTES as u64,
+                crate::cli::CLI_MAX_BYTES_CEILING as u64
+            ),
+            "{subcmd} --max-bytes bounds drifted"
+        );
+        assert_eq!(
+            parse_default_uint_on_line(line, &format!("{subcmd} --max-bytes")),
+            DEFAULT_INLINE_MAX_BYTES as u64,
+            "{subcmd} --max-bytes default drifted"
+        );
+    };
+
+    let assert_timeout_bounds = |help: &str, subcmd: &str| {
+        let line = find_help_line(help, subcmd, "--timeout <SEC>");
+        assert_eq!(
+            parse_range_bounds_on_line(line, &format!("{subcmd} --timeout")),
+            (1, 600),
+            "{subcmd} --timeout bounds drifted"
+        );
+        assert_eq!(
+            parse_default_uint_on_line(line, &format!("{subcmd} --timeout")),
+            MCP_CALL_BUDGET_SEC,
+            "{subcmd} --timeout default drifted"
+        );
+    };
+
+    // snapshot
+    let snapshot = subcommand_help_text("snapshot").expect("snapshot help");
+    let snap_bytes = find_help_line(snapshot, "snapshot", "--max-bytes <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(snap_bytes, "snapshot --max-bytes"),
+        (128, MAX_INLINE_MAX_BYTES as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(snap_bytes, "snapshot --max-bytes"),
+        MAX_SNAPSHOT_BYTES as u64
+    );
+    let snap_git = find_help_line(snapshot, "snapshot", "--git-timeout-ms <MS>");
+    assert_eq!(
+        parse_range_bounds_on_line(snap_git, "snapshot --git-timeout-ms"),
+        (50, 30_000)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(snap_git, "snapshot --git-timeout-ms"),
+        DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS
+    );
+
+    // outline
+    let outline = subcommand_help_text("outline").expect("outline help");
+    let outline_head = find_help_line(outline, "outline", "dirs auto-expand up to ");
+    assert_eq!(
+        parse_range_bounds_on_line(outline_head, "outline paths"),
+        (1, MAX_OUTLINES as u64)
+    );
+    assert_eq!(
+        parse_uint_after(outline_head, "dirs auto-expand up to ", "outline dirs"),
+        MAX_DIR_OUTLINE_FILES as u64
+    );
+    assert_max_bytes_bounds(outline, "outline");
+
+    // checkpoint
+    let checkpoint = subcommand_help_text("checkpoint").expect("checkpoint help");
+    assert_max_bytes_bounds(checkpoint, "checkpoint");
+
+    // affected-tests
+    let affected = subcommand_help_text("affected-tests").expect("affected-tests help");
+    assert_max_bytes_bounds(affected, "affected-tests");
+    assert_timeout_bounds(affected, "affected-tests");
+
+    // read
+    let read = subcommand_help_text("read").expect("read help");
+    let read_radius = find_help_line(read, "read", "default radius ");
+    assert_eq!(
+        parse_uint_after(read_radius, "default radius ", "read radius"),
+        8
+    );
+    let read_ctx = find_help_line(read, "read", "-C, --context <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(read_ctx, "read --context"),
+        (0, MAX_SLICE_CONTEXT_LINES as u64)
+    );
+    assert_max_bytes_bounds(read, "read");
+    assert_timeout_bounds(read, "read");
+
+    // search
+    let search = subcommand_help_text("search").expect("search help");
+    let search_queries = find_help_line(search, "search", "parallel queries via JSON");
+    assert_eq!(
+        parse_range_bounds_on_line(search_queries, "search queries"),
+        (1, MAX_QUERIES_PER_CALL as u64)
+    );
+    let search_depth = find_help_line(search, "search", "--max-depth <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(search_depth, "search --max-depth"),
+        (MIN_MAX_DEPTH as u64, MAX_MAX_DEPTH as u64)
+    );
+    let search_ctx = find_help_line(search, "search", "-C, --context <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(search_ctx, "search --context"),
+        (0, MAX_CONTEXT_LINES as u64)
+    );
+    let search_res = find_help_line(search, "search", "--max-results <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(search_res, "search --max-results"),
+        (MIN_MAX_RESULTS as u64, MAX_MAX_RESULTS as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(search_res, "search --max-results"),
+        DEFAULT_MAX_RESULTS as u64
+    );
+    let search_line_chars = find_help_line(search, "search", "--max-line-chars <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(search_line_chars, "search --max-line-chars"),
+        (MIN_MAX_LINE_CHARS as u64, MAX_MAX_LINE_CHARS as u64)
+    );
+    assert_max_bytes_bounds(search, "search");
+    assert_timeout_bounds(search, "search");
+
+    // apply
+    let apply = subcommand_help_text("apply").expect("apply help");
+    let apply_edits = find_help_line(apply, "apply", "file edits in a two-phase");
+    assert_eq!(
+        parse_range_bounds_on_line(apply_edits, "apply edits"),
+        (1, MAX_EDITS_PER_CALL as u64)
+    );
+    let apply_verify_ms = find_help_line(apply, "apply", "--verify-timeout-ms <MS>");
+    assert_eq!(
+        parse_range_bounds_on_line(apply_verify_ms, "apply --verify-timeout-ms"),
+        (MIN_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(apply_verify_ms, "apply --verify-timeout-ms"),
+        DEFAULT_VERIFY_TIMEOUT_MS
+    );
+    assert_max_bytes_bounds(apply, "apply");
+
+    // verify
+    let verify = subcommand_help_text("verify").expect("verify help");
+    let verify_cap = find_help_line(verify, "verify", "captures up to ");
+    assert_eq!(
+        parse_uint_after(verify_cap, "captures up to ", "verify capture"),
+        (VERIFY_MAX_CAPTURE_BYTES / (1024 * 1024)) as u64
+    );
+    let verify_t = find_help_line(verify, "verify", "-t, --timeout <SEC>");
+    assert_eq!(
+        parse_range_bounds_on_line(verify_t, "verify --timeout"),
+        (1, 3_600)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(verify_t, "verify --timeout"),
+        DEFAULT_VERIFY_TIMEOUT_SEC
+    );
+    let verify_chars = find_help_line(verify, "verify", "--max-chars <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(verify_chars, "verify --max-chars"),
+        (
+            MIN_VERIFY_MAX_CHARS as u64,
+            crate::cli::CLI_MAX_BYTES_CEILING as u64
+        )
+    );
+    assert_eq!(
+        parse_default_uint_on_line(verify_chars, "verify --max-chars"),
+        DEFAULT_VERIFY_MAX_CHARS as u64
+    );
+    let verify_bytes = find_help_line(verify, "verify", "--max-bytes <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(verify_bytes, "verify --max-bytes"),
+        (256, crate::cli::CLI_MAX_BYTES_CEILING as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(verify_bytes, "verify --max-bytes"),
+        DEFAULT_INLINE_MAX_BYTES as u64
+    );
+
+    // diff-impact
+    let diff = subcommand_help_text("diff-impact").expect("diff-impact help");
+    let diff_callers = find_help_line(diff, "diff-impact", "--max-callers <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(diff_callers, "diff-impact --max-callers"),
+        (MIN_CALLERS_PER_SYMBOL as u64, MAX_CALLERS_PER_SYMBOL as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(diff_callers, "diff-impact --max-callers"),
+        DEFAULT_CALLERS_PER_SYMBOL as u64
+    );
+    assert_max_bytes_bounds(diff, "diff-impact");
+    assert_timeout_bounds(diff, "diff-impact");
+
+    // dep-graph
+    let dg = subcommand_help_text("dep-graph").expect("dep-graph help");
+    let dg_depth = find_help_line(dg, "dep-graph", "--depth <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(dg_depth, "dep-graph --depth"),
+        (MIN_DEP_GRAPH_DEPTH as u64, MAX_DEP_GRAPH_DEPTH as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(dg_depth, "dep-graph --depth"),
+        DEFAULT_DEP_GRAPH_DEPTH as u64
+    );
+    assert_max_bytes_bounds(dg, "dep-graph");
+    assert_timeout_bounds(dg, "dep-graph");
+
+    // refs
+    let refs = subcommand_help_text("refs").expect("refs help");
+    let refs_res = find_help_line(refs, "refs", "--max-results <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(refs_res, "refs --max-results"),
+        (MIN_REFS_RESULTS as u64, MAX_REFS_RESULTS as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(refs_res, "refs --max-results"),
+        DEFAULT_REFS_RESULTS as u64
+    );
+    assert_max_bytes_bounds(refs, "refs");
+    assert_timeout_bounds(refs, "refs");
+
+    // repo-map
+    let repo_map = subcommand_help_text("repo-map").expect("repo-map help");
+    let rm_files = find_help_line(repo_map, "repo-map", "--max-files <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(rm_files, "repo-map --max-files"),
+        (MIN_REPO_MAP_FILES as u64, MAX_REPO_MAP_FILES as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(rm_files, "repo-map --max-files"),
+        DEFAULT_REPO_MAP_FILES as u64
+    );
+    assert_max_bytes_bounds(repo_map, "repo-map");
+    assert_timeout_bounds(repo_map, "repo-map");
+
+    // pack
+    let pack = subcommand_help_text("pack").expect("pack help");
+    let pack_deps = find_help_line(pack, "pack", "--from-deps[=<N>]");
+    assert_eq!(
+        parse_range_bounds_on_line(pack_deps, "pack --from-deps"),
+        (MIN_DEP_GRAPH_DEPTH as u64, MAX_DEP_GRAPH_DEPTH as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(pack_deps, "pack --from-deps"),
+        DEFAULT_DEP_GRAPH_DEPTH as u64
+    );
+    let pack_files = find_help_line(pack, "pack", "--max-files <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(pack_files, "pack --max-files"),
+        (MIN_PACK_FILES as u64, MAX_PACK_FILES as u64)
+    );
+    assert_eq!(
+        parse_default_uint_on_line(pack_files, "pack --max-files"),
+        DEFAULT_PACK_FILES as u64
+    );
+    let pack_out = find_help_line(pack, "pack", "-o, --out <FILE>");
+    assert_eq!(
+        parse_uint_after(pack_out, "default budget to ", "pack --out"),
+        (crate::cli::DEFAULT_PACK_OUT_BYTES / 1024) as u64
+    );
+    assert_max_bytes_bounds(pack, "pack");
+    assert_timeout_bounds(pack, "pack");
+}

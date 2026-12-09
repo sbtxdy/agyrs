@@ -28,7 +28,11 @@ mod verify;
 pub use help::{
     mcp_help_text_for_tools, root_help_text, root_help_text_for_tools, subcommand_help_text,
 };
+#[cfg(test)]
+pub(crate) use options::CLI_MAX_BYTES_CEILING;
 pub use options::{CliOutcome, split_flag};
+#[cfg(test)]
+pub(crate) use pack::DEFAULT_PACK_OUT_BYTES;
 
 use crate::tools::TOOL_SPECS;
 

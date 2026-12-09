@@ -287,7 +287,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (1-200, default 40)."),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per line (80-2000, default 240)."),
         "include_ignored": s_bool("Include gitignored and hidden files."),
-        "with_stats": s_bool("Include file/match summary stats."),
+        "with_stats": s_bool("Include line/size stats (type: \"glob\" only)."),
         "encoding": s_str("Decoder: auto (default), utf-8, utf-16le, utf-16be, gb18030, or gbk."),
         "word_boundary": s_bool("Match whole ASCII identifier words only."),
         "enclosing": s_bool("Annotate matches with enclosing AST symbol."),

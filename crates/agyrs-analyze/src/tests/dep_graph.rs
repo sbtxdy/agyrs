@@ -1,8 +1,8 @@
 use super::TempDirGuard;
+use crate::dep_graph::MAX_DEP_GRAPH_PATHS;
 use crate::dep_graph::graph::tarjan_scc;
 use crate::{
-    DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, run_dep_graph,
-    run_dep_graph_request,
+    DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH, run_dep_graph, run_dep_graph_request,
 };
 use agyrs_core::ToolRuntimeConfig;
 use agyrs_outline::TreeSitterAstAnalyzer;

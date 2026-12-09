@@ -88,23 +88,44 @@ fn path_has_default_ignored_segment(rel: &str) -> bool {
         .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg))
 }
 
-fn dir_targets_explicit_hidden(dir_abs: &Path, canon_dir: &Path, base_cwd: &Path) -> bool {
-    if let Some(rel) = rel_posix_under(base_cwd, dir_abs)
-        && !rel.is_empty()
-        && path_has_hidden_segment(&rel)
+fn dir_targets_segment_or_external_leaf(
+    dir_abs: &Path,
+    canon_dir: &Path,
+    base_cwd: &Path,
+    segment_pred: fn(&str) -> bool,
+    leaf_pred: fn(&str) -> bool,
+) -> bool {
+    let lex_rel = rel_posix_under(base_cwd, dir_abs);
+    if lex_rel
+        .as_deref()
+        .is_some_and(|rel| !rel.is_empty() && segment_pred(rel))
     {
         return true;
     }
     let canon_base = canonicalize_best_effort(base_cwd);
-    if let Some(rel) = rel_posix_under(&canon_base, canon_dir)
-        && !rel.is_empty()
-        && path_has_hidden_segment(&rel)
+    let canon_rel = rel_posix_under(&canon_base, canon_dir);
+    if canon_rel
+        .as_deref()
+        .is_some_and(|rel| !rel.is_empty() && segment_pred(rel))
     {
         return true;
     }
+    if lex_rel.is_some() || canon_rel.is_some() {
+        return false;
+    }
     dir_abs
         .file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        .is_some_and(|name| leaf_pred(name.to_string_lossy().as_ref()))
+}
+
+fn dir_targets_explicit_hidden(dir_abs: &Path, canon_dir: &Path, base_cwd: &Path) -> bool {
+    dir_targets_segment_or_external_leaf(
+        dir_abs,
+        canon_dir,
+        base_cwd,
+        path_has_hidden_segment,
+        |name| name.starts_with('.'),
+    )
 }
 
 fn dir_penetrates_ignored(
@@ -113,25 +134,14 @@ fn dir_penetrates_ignored(
     base_cwd: &Path,
     explicit_hidden: bool,
 ) -> bool {
-    if explicit_hidden {
-        return true;
-    }
-    if let Some(rel) = rel_posix_under(base_cwd, dir_abs)
-        && !rel.is_empty()
-        && path_has_default_ignored_segment(&rel)
-    {
-        return true;
-    }
-    let canon_base = canonicalize_best_effort(base_cwd);
-    if let Some(rel) = rel_posix_under(&canon_base, canon_dir)
-        && !rel.is_empty()
-        && path_has_default_ignored_segment(&rel)
-    {
-        return true;
-    }
-    dir_abs
-        .file_name()
-        .is_some_and(|name| DEFAULT_IGNORE_DIRS.contains(&name.to_string_lossy().as_ref()))
+    explicit_hidden
+        || dir_targets_segment_or_external_leaf(
+            dir_abs,
+            canon_dir,
+            base_cwd,
+            path_has_default_ignored_segment,
+            |name| DEFAULT_IGNORE_DIRS.contains(&name),
+        )
 }
 
 fn try_walk_dir_from_workspace(
@@ -175,8 +185,11 @@ fn try_walk_dir_from_workspace(
     } else {
         format!("{dir_rel}/")
     };
+    let canon_base = canonicalize_best_effort(base_cwd);
     let same_base_as_dir = canon_dir == base_cwd
-        || rel_posix_under(base_cwd, repo.root()).is_some_and(|r| r.is_empty());
+        || canon_dir == canon_base
+        || rel_posix_under(base_cwd, repo.root()).is_some_and(|r| r.is_empty())
+        || rel_posix_under(&canon_base, repo.root()).is_some_and(|r| r.is_empty());
 
     let mut files: Vec<WalkedOutlineFile> = Vec::with_capacity(MAX_DIR_OUTLINE_FILES.min(256));
     let mut file_count = 0usize;
@@ -204,10 +217,10 @@ fn try_walk_dir_from_workspace(
         }
         let rel_display = if same_base_as_dir && dir_prefix.is_empty() {
             f.rel_posix.clone()
-        } else if canon_dir == base_cwd {
+        } else if canon_dir == base_cwd || canon_dir == canon_base {
             rel_under_dir.to_string()
         } else {
-            display_path_for_walked_file(base_cwd, &f.abs_path)
+            display_path_for_walked_file(base_cwd, &canon_base, &f.abs_path)
         };
         let abs_for_target = if dir_abs == canon_dir {
             f.abs_path.clone()
@@ -241,8 +254,10 @@ fn try_walk_dir_from_workspace(
     })
 }
 
-fn display_path_for_walked_file(base_cwd: &Path, path: &Path) -> String {
-    rel_posix_under(base_cwd, path).unwrap_or_else(|| to_posix_path(&path.to_string_lossy()))
+fn display_path_for_walked_file(base_cwd: &Path, canon_base: &Path, path: &Path) -> String {
+    rel_posix_under(base_cwd, path)
+        .or_else(|| rel_posix_under(canon_base, path))
+        .unwrap_or_else(|| to_posix_path(&path.to_string_lossy()))
 }
 
 fn walk_supported_dir_with_candidate_cap(
@@ -252,6 +267,7 @@ fn walk_supported_dir_with_candidate_cap(
     analyzer: &dyn AstAnalyzer,
     max_scan_candidates: usize,
 ) -> DirWalkOutcome {
+    let canon_base = canonicalize_best_effort(base_cwd);
     let in_git_repo = find_git_root(dir_abs).is_some();
     let explicit_hidden = dir_targets_explicit_hidden(dir_abs, canon_dir, base_cwd);
     let penetrate_ignored = dir_penetrates_ignored(dir_abs, canon_dir, base_cwd, explicit_hidden);
@@ -372,7 +388,7 @@ fn walk_supported_dir_with_candidate_cap(
             break;
         }
 
-        let display_rel = display_path_for_walked_file(base_cwd, path);
+        let display_rel = display_path_for_walked_file(base_cwd, &canon_base, path);
         // `follow_links(false)` + skipping symlinks means `canon_dir.join(rel)` is already canonical,
         // avoiding up to 4,000 per-file `canonicalize` syscalls during directory expansion.
         let canonical_path = path

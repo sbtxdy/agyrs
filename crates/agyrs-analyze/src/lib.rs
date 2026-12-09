@@ -12,28 +12,24 @@ mod workspace_io;
 mod tests;
 
 pub use dep_graph::{
-    DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, EXAMPLE_DEP_GRAPH, MAX_DEP_GRAPH_DEPTH,
-    MAX_DEP_GRAPH_PATHS, MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph,
-    run_dep_graph_request,
+    DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH,
+    MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph, run_dep_graph_request,
 };
 pub use diff_impact::{
-    DEFAULT_CALLERS_PER_SYMBOL, DiffImpactRequest, EXAMPLE_DIFF_IMPACT, MAX_CALLERS_PER_SYMBOL,
-    MAX_DIFF_IMPACT_PATHS, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json, run_diff_impact,
-    run_diff_impact_request,
+    DEFAULT_CALLERS_PER_SYMBOL, DiffImpactRequest, MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL,
+    parse_diff_impact_from_json, run_diff_impact, run_diff_impact_request,
 };
 pub use pack::{
-    DEFAULT_PACK_FILES, EXAMPLE_PACK_CONTEXT, MAX_PACK_FILES, MAX_PACK_GLOBS, MAX_PACK_PATHS,
-    MIN_PACK_FILES, PackCompressMode, PackRequest, parse_pack_compress_mode, parse_pack_from_json,
-    run_pack_context, run_pack_context_request,
+    DEFAULT_PACK_FILES, MAX_PACK_FILES, MIN_PACK_FILES, PackCompressMode, PackRequest,
+    parse_pack_compress_mode, parse_pack_from_json, run_pack_context, run_pack_context_request,
 };
 pub use refs::{
-    DEFAULT_REFS_RESULTS, EXAMPLE_SYMBOL_REFS, MAX_REFS_PATHS, MAX_REFS_RESULTS, MIN_REFS_RESULTS,
-    SymbolRefsRequest, parse_symbol_refs_from_json, run_symbol_refs, run_symbol_refs_request,
+    DEFAULT_REFS_RESULTS, MAX_REFS_RESULTS, MIN_REFS_RESULTS, SymbolRefsRequest,
+    parse_symbol_refs_from_json, run_symbol_refs, run_symbol_refs_request,
 };
 pub use repo_map::{
-    DEFAULT_REPO_MAP_FILES, EXAMPLE_REPO_MAP, MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS,
-    MIN_REPO_MAP_FILES, RepoMapMode, RepoMapRequest, parse_repo_map_from_json, parse_repo_map_mode,
-    run_repo_map, run_repo_map_request,
+    DEFAULT_REPO_MAP_FILES, MAX_REPO_MAP_FILES, MIN_REPO_MAP_FILES, RepoMapMode, RepoMapRequest,
+    parse_repo_map_from_json, parse_repo_map_mode, run_repo_map, run_repo_map_request,
 };
 
 /// Typed parameters for `affected_tests` (`agyrs affected-tests`).
@@ -86,7 +82,7 @@ pub fn parse_affected_tests_from_json(
                 tool_name: "affected_tests",
                 example_json: r#"{"paths":["src/lib.rs"]}"#,
                 fallback_advice: "supply file paths or a valid git diff scope.",
-                max_items: MAX_DIFF_IMPACT_PATHS,
+                max_items: diff_impact::MAX_DIFF_IMPACT_PATHS,
                 item_label: "path string",
             };
             agyrs_core::args::parse_path_list(raw, &opts).map_err(agyrs_core::ToolOutput::err)?
@@ -198,7 +194,7 @@ async fn run_affected_tests_inner(
     }
     affected_tests::for_paths(
         paths,
-        MAX_DIFF_IMPACT_PATHS,
+        diff_impact::MAX_DIFF_IMPACT_PATHS,
         max_chars,
         cwd,
         config,

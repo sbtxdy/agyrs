@@ -1416,3 +1416,297 @@ fn standard_and_signatures_dir_exported_only_emits_footer_hint() {
         );
     }
 }
+
+#[test]
+fn dot_and_default_ignored_workspace_roots_preserve_filters_and_hit_workspace_cache() {
+    use crate::dir_scan::{MAX_DIR_OUTLINE_FILES, expand_outline_paths_with_caps_and_engine};
+    use agyrs_core::paths::canonicalize_best_effort;
+    use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    // 1. Cold disk scan with `.dotroot` and `build` as workspace root (paths: ["."]):
+    //    must preserve hidden filtering, DEFAULT_IGNORE_DIRS, parent .gitignore, and .git/info/exclude,
+    //    while explicit penetration into `.hidden` / ignored subdirectories still works.
+    let ws = TempWorkspace::new("dot_build_roots");
+    ws.write(".git/HEAD", "ref: refs/heads/main\n");
+    ws.write(".gitignore", "git_ignored.rs\n");
+    ws.write(".git/info/exclude", "info_excluded.rs\n");
+
+    let cfg = ToolRuntimeConfig::default();
+    for root_name in [".dotroot", "build"] {
+        let sym_suffix = root_name.trim_start_matches('.');
+        ws.write(
+            &format!("{root_name}/src/visible.rs"),
+            &format!("pub fn visible_{sym_suffix}() {{}}\n"),
+        );
+        ws.write(
+            &format!("{root_name}/.hidden/secret.rs"),
+            "pub fn hidden_leak() {}\n",
+        );
+        ws.write(
+            &format!("{root_name}/.dotfile.rs"),
+            "pub fn dotfile_leak() {}\n",
+        );
+        ws.write(
+            &format!("{root_name}/target/ignored.rs"),
+            "pub fn default_ignore_leak() {}\n",
+        );
+        ws.write(
+            &format!("{root_name}/git_ignored.rs"),
+            "pub fn parent_gitignore_leak() {}\n",
+        );
+        ws.write(
+            &format!("{root_name}/info_excluded.rs"),
+            "pub fn git_exclude_leak() {}\n",
+        );
+
+        let root_dir = ws.dir.join(root_name);
+        let root_out = block_on(run_quick_outline(json!({ "paths": ["."] }), &root_dir, cfg));
+        assert!(!root_out.is_error, "{root_name}: {}", root_out.text);
+        let expected_sym = format!("visible_{sym_suffix}");
+        assert!(
+            root_out.text.contains(&expected_sym),
+            "{root_name}: missing {expected_sym}:\n{}",
+            root_out.text
+        );
+        for leaked in [
+            "hidden_leak",
+            "dotfile_leak",
+            "default_ignore_leak",
+            "parent_gitignore_leak",
+            "git_exclude_leak",
+        ] {
+            assert!(
+                !root_out.text.contains(leaked),
+                "{root_name} root scan leaked {leaked}:\n{}",
+                root_out.text
+            );
+        }
+
+        let pen_hidden = block_on(run_quick_outline(
+            json!({ "paths": [".hidden"] }),
+            &root_dir,
+            cfg,
+        ));
+        assert!(!pen_hidden.is_error, "{root_name}: {}", pen_hidden.text);
+        assert!(
+            pen_hidden.text.contains("hidden_leak"),
+            "{root_name}: explicit .hidden must penetrate:\n{}",
+            pen_hidden.text
+        );
+
+        let pen_ignored = block_on(run_quick_outline(
+            json!({ "paths": ["target"] }),
+            &root_dir,
+            cfg,
+        ));
+        assert!(!pen_ignored.is_error, "{root_name}: {}", pen_ignored.text);
+        assert!(
+            pen_ignored.text.contains("default_ignore_leak"),
+            "{root_name}: explicit target must penetrate:\n{}",
+            pen_ignored.text
+        );
+    }
+
+    // Explicit penetration from enclosing workspace into `.dotroot` and `build` subdirs still works.
+    let sub_dot = block_on(run_quick_outline(
+        json!({ "paths": [".dotroot"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!sub_dot.is_error, "{}", sub_dot.text);
+    assert!(sub_dot.text.contains("visible_dotroot"), "{}", sub_dot.text);
+    assert!(
+        !sub_dot.text.contains("hidden_leak") && !sub_dot.text.contains("default_ignore_leak"),
+        "{}",
+        sub_dot.text
+    );
+
+    let sub_build = block_on(run_quick_outline(
+        json!({ "paths": ["build"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(!sub_build.is_error, "{}", sub_build.text);
+    assert!(
+        sub_build.text.contains("visible_build"),
+        "{}",
+        sub_build.text
+    );
+    assert!(
+        !sub_build.text.contains("hidden_leak") && !sub_build.text.contains("default_ignore_leak"),
+        "{}",
+        sub_build.text
+    );
+
+    // 2. Warm WorkspaceEngine cache hit for `.dotroot` and `build` workspace roots (`paths: ["."]`).
+    struct RootCacheGuard {
+        base: PathBuf,
+        repos: Vec<Arc<RepoHandle>>,
+    }
+    impl Drop for RootCacheGuard {
+        fn drop(&mut self) {
+            for repo in self.repos.drain(..) {
+                repo.stop_watcher();
+            }
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    static ROOT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!(
+            "agyrs-outline-dot-build-cache-{}-{id}",
+            std::process::id()
+        ));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut guard = RootCacheGuard {
+        base: base.clone(),
+        repos: Vec::new(),
+    };
+    let engine = ROOT_ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let analyzer = TreeSitterAstAnalyzer;
+
+    for root_name in [".dotroot", "build"] {
+        let root = base.join(root_name);
+        std::fs::create_dir_all(root.join(".git/info")).expect("mkdir .git/info");
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(root.join(".hidden")).expect("mkdir .hidden");
+        std::fs::create_dir_all(root.join("target")).expect("mkdir target");
+        std::fs::write(root.join(".gitignore"), "git_ignored.rs\n").expect("write .gitignore");
+        std::fs::write(root.join(".git/info/exclude"), "info_excluded.rs\n")
+            .expect("write exclude");
+        std::fs::write(
+            root.join("src/visible.rs"),
+            "pub fn warm_visible_sym() -> usize { 1 }\n",
+        )
+        .expect("write visible.rs");
+        std::fs::write(
+            root.join(".hidden/secret.rs"),
+            "pub fn warm_hidden_sym() -> usize { 2 }\n",
+        )
+        .expect("write secret.rs");
+        std::fs::write(
+            root.join("target/ignored.rs"),
+            "pub fn warm_ignored_sym() -> usize { 3 }\n",
+        )
+        .expect("write ignored.rs");
+        std::fs::write(
+            root.join("git_ignored.rs"),
+            "pub fn warm_git_ignored() -> usize { 4 }\n",
+        )
+        .expect("write git_ignored.rs");
+        std::fs::write(
+            root.join("info_excluded.rs"),
+            "pub fn warm_info_excluded() -> usize { 5 }\n",
+        )
+        .expect("write info_excluded.rs");
+
+        let canon_root = canonicalize_best_effort(&root);
+        let repo = engine.get_or_create_repo(&canon_root);
+        repo.sync_if_needed(true);
+        guard.repos.push(Arc::clone(&repo));
+        {
+            let st = repo.read_state();
+            assert!(!repo.is_ephemeral(), "{root_name}: must not be ephemeral");
+            assert!(st.initialized, "{root_name}: repo must be initialized");
+            assert!(st.watcher_active, "{root_name}: watcher must be active");
+        }
+
+        let expanded = expand_outline_paths_with_caps_and_engine(
+            &[".".to_string()],
+            &root,
+            &analyzer,
+            MAX_DIR_OUTLINE_FILES,
+            4_000,
+            Some(engine),
+        );
+        let files: Vec<(String, bool)> = expanded
+            .targets
+            .iter()
+            .filter_map(|t| match t {
+                OutlineTarget::File {
+                    rel_display,
+                    fingerprint,
+                    ram_text,
+                    ..
+                } => Some((
+                    rel_display.clone(),
+                    fingerprint.is_some() && ram_text.is_some(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            files,
+            vec![("src/visible.rs".to_string(), true)],
+            "{root_name}: `paths: [\".\"]` must hit WorkspaceEngine cache and preserve filters"
+        );
+
+        let warm_out = block_on(run_quick_outline(
+            json!({ "paths": ["."] }),
+            &root,
+            ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        ));
+        assert!(!warm_out.is_error, "{root_name}: {}", warm_out.text);
+        assert!(
+            warm_out.text.contains("warm_visible_sym"),
+            "{}",
+            warm_out.text
+        );
+        for leaked in [
+            "warm_hidden_sym",
+            "warm_ignored_sym",
+            "warm_git_ignored",
+            "warm_info_excluded",
+        ] {
+            assert!(
+                !warm_out.text.contains(leaked),
+                "{root_name}: warm outline leaked {leaked}:\n{}",
+                warm_out.text
+            );
+        }
+
+        let pen_hidden = expand_outline_paths_with_caps_and_engine(
+            &[".hidden".to_string()],
+            &root,
+            &analyzer,
+            MAX_DIR_OUTLINE_FILES,
+            4_000,
+            Some(engine),
+        );
+        assert!(
+            pen_hidden.targets.iter().any(|t| matches!(
+                t,
+                OutlineTarget::File { rel_display, fingerprint, .. }
+                if rel_display == ".hidden/secret.rs" && fingerprint.is_none()
+            )),
+            "{root_name}: explicit `.hidden` must penetrate via disk fallback: {:?}",
+            pen_hidden.targets
+        );
+
+        let pen_target = expand_outline_paths_with_caps_and_engine(
+            &["target".to_string()],
+            &root,
+            &analyzer,
+            MAX_DIR_OUTLINE_FILES,
+            4_000,
+            Some(engine),
+        );
+        assert!(
+            pen_target.targets.iter().any(|t| matches!(
+                t,
+                OutlineTarget::File { rel_display, fingerprint, .. }
+                if rel_display == "target/ignored.rs" && fingerprint.is_none()
+            )),
+            "{root_name}: explicit `target` must penetrate via disk fallback: {:?}",
+            pen_target.targets
+        );
+    }
+}

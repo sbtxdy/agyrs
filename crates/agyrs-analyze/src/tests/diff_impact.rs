@@ -1,11 +1,12 @@
 use super::{TempDirGuard, run_git_sync};
+use crate::diff_impact::MAX_DIFF_IMPACT_PATHS;
 use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
 use crate::diff_impact::diff_parse::{FileDiffStatus, parse_unified_diff};
 use crate::diff_impact::git::{
     BaseRefSpec, ContentSource, fetch_file_content, validate_git_base_ref,
 };
 use crate::diff_impact::signature::extract_signature_fingerprint;
-use crate::{DiffImpactRequest, MAX_DIFF_IMPACT_PATHS, run_diff_impact, run_diff_impact_request};
+use crate::{DiffImpactRequest, run_diff_impact, run_diff_impact_request};
 use agyrs_core::{AstAnalyzer, NoiseSpan, NoopAstAnalyzer, OutlineSymbol, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;

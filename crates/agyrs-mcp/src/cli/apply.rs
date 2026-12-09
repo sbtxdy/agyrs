@@ -183,8 +183,10 @@ async fn prepare_apply_cli(
             .any(|key| ipc_payload.get(*key).is_some_and(|v| !v.is_null()));
     if let Some(out) = agyrs_edits::check_verify_permission(
         command_execution_allowed,
-        dry_run
-            .unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true)),
+        dry_run.unwrap_or_else(|| {
+            agyrs_core::args::parse_strict_optional_bool(ipc_payload.get("dry_run"), "dry_run")
+                == Ok(Some(true))
+        }),
         verify_present,
     ) {
         return Ok(PrepareApplyOutcome::Immediate(
@@ -617,8 +619,7 @@ mod tests {
         );
 
         // 4. F3: JSON max_verify_chars raises default max_bytes unless --max-bytes is explicit.
-        let big_mvc_stdin =
-            r#"{"max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#;
+        let big_mvc_stdin = r#"{"verify":"echo ok","max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#;
         let PrepareApplyOutcome::Ready(raised) =
             prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(big_mvc_stdin), true)
                 .await
@@ -1035,6 +1036,8 @@ mod tests {
                 "--dry-run=true",
                 "--best-effort=1",
                 "--show-diff",
+                "--verify",
+                "echo ok",
                 "--rollback-on-verify-fail=TRUE",
                 "--strict-rev=1",
                 "--no-syntax-check",
@@ -1136,6 +1139,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_cli_string_dry_run_bypasses_verify_permission_denial_under_code_profile() {
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-apply-cli-str-dry-run-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir base");
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // Boolean `true` under `--profile code` (`command_execution_allowed = false`) passes permission check.
+        let bool_dry =
+            r#"{"dry_run":true,"verify":"echo ok","edits":[{"path":"a.txt","create":"hi"}]}"#;
+        let PrepareApplyOutcome::Ready(bool_ready) =
+            prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(bool_dry), false)
+                .await
+                .expect("bool dry_run=true prepare ok")
+        else {
+            panic!("expected Ready for bool dry_run=true");
+        };
+        assert!(bool_ready.request.dry_run);
+
+        // String `"true"` (trimmed, case-insensitive) must also bypass verify permission denial
+        // under `--profile code` (`command_execution_allowed = false`) and never modify disk.
+        let code_services = EditServices::default().with_command_execution(false);
+        for raw_dry in [r#""true""#, r#"" TRUE ""#] {
+            let payload = format!(
+                r#"{{"dry_run":{raw_dry},"verify":"echo ok","edits":[{{"path":"a.txt","create":"hi"}}]}}"#
+            );
+            let outcome = prepare_apply_cli(&vec_s(&["--cwd", &cwd_str]), Some(&payload), false)
+                .await
+                .expect("prepare_apply_cli outcome");
+            match outcome {
+                PrepareApplyOutcome::Ready(ready) => assert!(ready.request.dry_run),
+                PrepareApplyOutcome::Immediate(imm) => {
+                    assert!(
+                        !imm.stderr.contains("Command execution is disabled"),
+                        "dry_run={raw_dry} must bypass verify permission denial, stderr={}",
+                        imm.stderr
+                    );
+                }
+            }
+
+            let cli_out = run_apply_cli_with_services_and_ipc_dir(
+                &vec_s(&["--cwd", &cwd_str, "--no-ipc"]),
+                Some(&payload),
+                &code_services,
+                None,
+                false,
+            )
+            .await
+            .expect("cli outcome");
+            assert!(
+                !cli_out.stderr.contains("Command execution is disabled"),
+                "dry_run={raw_dry} CLI must bypass verify permission denial, stderr={}",
+                cli_out.stderr
+            );
+            assert!(!base.join("a.txt").exists());
+        }
+
+        // Negative cases (`"false"`, `"yes"`, and `--dry-run=false` override) must still hit verify denial.
+        for (args, raw_dry) in [
+            (vec_s(&["--cwd", &cwd_str]), r#""false""#),
+            (vec_s(&["--cwd", &cwd_str]), r#""yes""#),
+            (vec_s(&["--cwd", &cwd_str, "--dry-run=false"]), r#""true""#),
+        ] {
+            let payload = format!(
+                r#"{{"dry_run":{raw_dry},"verify":"echo ok","edits":[{{"path":"a.txt","create":"hi"}}]}}"#
+            );
+            let PrepareApplyOutcome::Immediate(blocked) =
+                prepare_apply_cli(&args, Some(&payload), false)
+                    .await
+                    .expect("immediate permission denial expected")
+            else {
+                panic!("expected Immediate for args={args:?}, dry_run={raw_dry}");
+            };
+            assert_eq!(blocked.exit_code, 1);
+            assert!(
+                blocked.stderr.contains("Command execution is disabled"),
+                "args={args:?}, dry_run={raw_dry}, stderr={}",
+                blocked.stderr
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn apply_cli_merges_overrides_before_json_validation_and_budgeting() {
         let base = std::env::temp_dir().join(format!(
             "agyrs-apply-cli-merge-order-{}",
@@ -1176,7 +1266,7 @@ mod tests {
                 "30000",
             ]),
             Some(
-                r#"{"syntax_check":"bogus","verify_timeout_ms":9999999,"edits":[{"path":"a.txt","create":"hi"}]}"#,
+                r#"{"verify":"echo ok","syntax_check":"bogus","verify_timeout_ms":9999999,"edits":[{"path":"a.txt","create":"hi"}]}"#,
             ),
             true,
         )
@@ -1194,7 +1284,7 @@ mod tests {
         let baseline_max_bytes = CommonCliFlags::new().runtime_config().inline_max_bytes;
         let PrepareApplyOutcome::Ready(shrunk_mvc) = prepare_apply_cli(
             &vec_s(&["--cwd", &cwd_str, "--max-verify-chars", "3000"]),
-            Some(r#"{"max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#),
+            Some(r#"{"verify":"echo ok","max_verify_chars":20000,"edits":[{"path":"a.txt","create":"hi"}]}"#),
             true,
         )
         .await

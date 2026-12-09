@@ -354,6 +354,9 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
             Some("Hint: use '-w' / '--word'.")
         }
         "--enclosingRole" | "--enclosing_role" if subcmd == "search" => Some("Hint: use '--role'."),
+        "--definitionBody" | "--definition_body" if subcmd == "search" => {
+            Some("Hint: use '--definition-body'.")
+        }
         "--excludeComments" | "--exclude_comments" if subcmd == "search" => {
             Some("Hint: use '--no-comments' (or '--code-only').")
         }
@@ -995,6 +998,8 @@ mod tests {
                 "'--verify-foreground-wait-ms <MS>'",
             ),
             ("search", "--excludeTests", "'--exclude-tests'"),
+            ("search", "--definitionBody", "'--definition-body'"),
+            ("search", "--definition_body", "'--definition-body'"),
         ] {
             let outcome = unknown_option_error(subcmd, flag);
             assert_eq!(outcome.exit_code, 2, "subcmd={subcmd}, flag={flag}");
@@ -1004,6 +1009,14 @@ mod tests {
                 outcome.stderr
             );
         }
+
+        let non_search = unknown_option_error("outline", "--definitionBody");
+        assert_eq!(non_search.exit_code, 2);
+        assert!(
+            !non_search.stderr.contains("Hint:"),
+            "non-search subcommand must not emit --definition-body hint: {}",
+            non_search.stderr
+        );
     }
 
     #[test]

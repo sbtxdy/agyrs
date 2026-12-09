@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_PACK_OUT_BYTES: usize = 512 * 1024;
+pub(crate) const DEFAULT_PACK_OUT_BYTES: usize = 512 * 1024;
 const MAX_DEP_HOP_FLAG: usize = 5;
 
 struct PreparedPackCli {
