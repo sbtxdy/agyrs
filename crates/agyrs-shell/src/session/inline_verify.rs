@@ -307,7 +307,30 @@ impl ExecutionService {
                 Err(failure) => return failure,
             }
         };
-        let mut env = build_child_env(bash.as_ref(), None, bash.is_some()).vars;
+        let known_python_dir = match runtime {
+            Runtime::Python => executable.parent().map(std::path::Path::to_path_buf),
+            Runtime::Bash | Runtime::Pwsh => {
+                let probe_budget = req
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500));
+                super::admission::probe_real_python_dir_for_env(
+                    probe_budget,
+                    &cancel,
+                    &self.shutdown,
+                )
+                .await
+            }
+            Runtime::Wsl => None,
+        };
+        if self.shutdown.is_cancelled() {
+            return InlineVerifyOutput::stopped(KillReason::Shutdown);
+        }
+        if cancel.is_cancelled() {
+            return InlineVerifyOutput::stopped(KillReason::Kill);
+        }
+        let mut env =
+            build_child_env(bash.as_ref(), known_python_dir.as_deref(), bash.is_some()).vars;
         sanitize_inline_verify_env(&mut env);
         let cap = req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES);
         let stdout = preview_channel(cap);

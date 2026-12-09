@@ -2,11 +2,12 @@
 
 use super::doctor::{DoctorReport, WhichLookup, WhichShell};
 use super::doctor_probes::{
-    ProbeRunError, ProbeRunOutput, check_post_probe_cwd_error, run_probe_process,
+    ProbeRunError, ProbeRunOutput, check_post_probe_cwd_error, probe_windowsapps_python_dir,
+    run_probe_process,
 };
 use super::system_checks::host_error_hint;
 use crate::audit::redact_text;
-use crate::env::{DetectError, build_child_env, detect_pwsh};
+use crate::env::{DetectError, build_child_env, detect_pwsh, effective_process_path};
 use crate::exec::{ExecOptions, LaunchRequest, Runtime};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::DEFAULT_PROBE_TIMEOUT_MS;
@@ -155,7 +156,15 @@ pub(super) async fn diagnose_pwsh_command(
     ]
     .join("\n");
 
-    let child_env = build_child_env(None, None, false);
+    let effective_path_env = effective_process_path(false);
+    let real_python_dir = match probe_windowsapps_python_dir(&effective_path_env, cancel).await {
+        Ok(dir) => dir,
+        Err(DetectError::Cancelled) => {
+            return DoctorReport::cancelled(cwd_display, warnings, PWSH_CANCEL_MSG);
+        }
+        Err(_) => None,
+    };
+    let child_env = build_child_env(None, real_python_dir.as_deref(), false);
     let req = LaunchRequest {
         runtime: Runtime::Pwsh,
         executable: pwsh_path,
