@@ -31,9 +31,17 @@ impl MatchText {
         let mut word_starts = Vec::new();
         let mut initials = String::new();
         let mut previous = ' ';
-        for ch in text.chars() {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let next = chars.peek().copied();
             let starts_word = ch.is_alphanumeric()
-                && (!previous.is_alphanumeric() || (previous.is_lowercase() && ch.is_uppercase()));
+                && (!previous.is_alphanumeric()
+                    || (previous.is_lowercase() && ch.is_uppercase())
+                    || (previous.is_uppercase()
+                        && ch.is_uppercase()
+                        && next.is_some_and(char::is_lowercase))
+                    || (previous.is_ascii_digit() && ch.is_alphabetic())
+                    || (previous.is_alphabetic() && ch.is_ascii_digit()));
             if starts_word {
                 word_starts.push(folded.len());
                 initials.extend(ch.to_lowercase());
@@ -164,5 +172,47 @@ impl FuzzyFileSearch<'_> {
         };
         let discovery_capped = walked.truncated && !walked.timed_out && !walked.dirs_truncated;
         Ok(prepend_scan_banner(body, &walked, discovery_capped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_acronym_and_digit_word_boundaries() {
+        let http = MatchText::new("HTTPServer.rs");
+        assert_eq!(http.quality("server"), Some(4));
+        assert_eq!(http.quality("hs"), Some(3));
+
+        let iocp = MatchText::new("IOCPReactor.rs");
+        assert_eq!(iocp.quality("reactor"), Some(4));
+        assert_eq!(iocp.quality("ir"), Some(3));
+
+        let win32 = MatchText::new("win32Api.rs");
+        assert_eq!(win32.quality("api"), Some(4));
+        assert_eq!(win32.quality("32"), Some(4));
+
+        let sha = MatchText::new("sha256Check.rs");
+        assert_eq!(sha.quality("check"), Some(4));
+        assert_eq!(sha.quality("256"), Some(4));
+    }
+
+    #[test]
+    fn preserves_camel_and_snake_case_ranking() {
+        let up = MatchText::new("UP.rs");
+        let camel = MatchText::new("UserProfile.rs");
+        let snake = MatchText::new("user_profile.rs");
+        let sub = MatchText::new("makeup.rs");
+
+        assert_eq!(up.quality("up"), Some(5));
+        assert_eq!(camel.quality("up"), Some(3));
+        assert_eq!(snake.quality("up"), Some(3));
+        assert_eq!(camel.quality("profile"), Some(4));
+        assert_eq!(snake.quality("profile"), Some(4));
+        assert_eq!(sub.quality("up"), Some(2));
+
+        assert!(rank("src/a/UP.rs", &["up".into()]) > rank("src/UserProfile.rs", &["up".into()]));
+        assert!(rank("src/UserProfile.rs", &["up".into()]) > rank("src/makeup.rs", &["up".into()]));
     }
 }
