@@ -28,11 +28,11 @@ pub const DEFAULT_SEARCH_MIN_MAX_CHARS: usize = 500;
 pub const DEFAULT_OUTLINE_MIN_MAX_CHARS: usize = 1_000;
 pub const DEFAULT_ANALYZE_MIN_MAX_CHARS: usize = 1_000;
 
-pub fn clamp_inline_max_bytes(raw: usize) -> usize {
+fn clamp_inline_max_bytes(raw: usize) -> usize {
     raw.clamp(MIN_INLINE_MAX_BYTES, MAX_INLINE_MAX_BYTES)
 }
 
-pub fn read_env_inline_max_bytes() -> Option<usize> {
+fn read_env_inline_max_bytes() -> Option<usize> {
     let raw = std::env::vars()
         .find(|(k, _)| k.eq_ignore_ascii_case("AGYRS_MAX_INLINE_BYTES"))
         .map(|(_, v)| v)?;

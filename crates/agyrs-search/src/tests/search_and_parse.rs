@@ -443,3 +443,82 @@ async fn context_lines_accepts_up_to_20_and_clamps_above() {
     assert!(!r99.contains("L09_PAD"), "r99:\n{r99}");
     assert!(!r99.contains("L51_PAD"), "r99:\n{r99}");
 }
+
+#[tokio::test]
+async fn with_stats_rejected_for_text_and_regex_on_json_and_typed_paths() {
+    let ws = TempWorkspace::new("with-stats-invalid");
+    ws.write_file("src/a.txt", "hello world\n");
+    let analyzer = Arc::new(NoopAstAnalyzer);
+
+    let json_err = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "hello", "with_stats": true },
+                { "type": "regex", "pattern": "hel+o", "with_stats": true }
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+    assert!(
+        json_err.is_error,
+        "expected JSON with_stats on text/regex to fail:\n{}",
+        json_err.text
+    );
+    for section in json_err.text.split("## Query ").skip(1) {
+        assert!(
+            section.contains("with_stats is only supported for type: \"glob\" queries"),
+            "missing explicit with_stats error:\n{section}"
+        );
+    }
+
+    let mut typed_text = SearchQuery::new(SearchQueryType::Text, "hello");
+    typed_text.with_stats = true;
+    let mut typed_regex = SearchQuery::new(SearchQueryType::Regex, "hel+o");
+    typed_regex.with_stats = true;
+    let typed_err = run_batch_search_request(
+        BatchSearchRequest {
+            queries: vec![typed_text, typed_regex],
+            max_chars: None,
+        },
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+    assert!(
+        typed_err.is_error,
+        "expected typed with_stats on text/regex to fail:\n{}",
+        typed_err.text
+    );
+    for section in typed_err.text.split("## Query ").skip(1) {
+        assert!(
+            section.contains("with_stats is only supported for type: \"glob\" queries"),
+            "missing explicit typed with_stats error:\n{section}"
+        );
+    }
+
+    let ok_glob = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "pattern": "**/*.txt", "with_stats": true }
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        !ok_glob.is_error,
+        "unexpected glob error:\n{}",
+        ok_glob.text
+    );
+    assert!(
+        ok_glob.text.contains("src/a.txt (1 line, "),
+        "{}",
+        ok_glob.text
+    );
+}

@@ -296,7 +296,7 @@ pub fn is_windows_reserved_device_path(file_path: &str) -> bool {
     false
 }
 
-pub fn expand_tilde(raw: &str) -> PathBuf {
+fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
         return get_home_dir().unwrap_or_else(|| PathBuf::from("~"));

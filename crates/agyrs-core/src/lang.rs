@@ -346,9 +346,9 @@ pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<Str
         "cs" | "csharp" => Some(&["*.cs"]),
         "swift" => Some(&["*.swift"]),
         "dart" => Some(&["*.dart"]),
-        "rb" | "ruby" => Some(&["*.rb"]),
+        "rb" | "ruby" => Some(&["*.rb", "*.rake"]),
         "php" => Some(&["*.php"]),
-        "css" => Some(&["*.css", "*.scss", "*.sass", "*.less"]),
+        "css" => Some(&["*.css", "*.scss", "*.sass", "*.less", "*.pcss"]),
         "html" | "htm" => Some(&["*.html", "*.htm"]),
         "vue" => Some(&["*.vue"]),
         "svelte" => Some(&["*.svelte"]),
@@ -408,6 +408,22 @@ mod tests {
             resolve_file_type_globs(Some("rs")).expect("rs globs"),
             Some(vec!["*.rs".to_string()])
         );
+        assert_eq!(
+            resolve_file_type_globs(Some("css")).expect("css globs"),
+            Some(vec![
+                "*.css".to_string(),
+                "*.scss".to_string(),
+                "*.sass".to_string(),
+                "*.less".to_string(),
+                "*.pcss".to_string(),
+            ])
+        );
+        for key in ["rb", "ruby"] {
+            assert_eq!(
+                resolve_file_type_globs(Some(key)).expect("ruby globs"),
+                Some(vec!["*.rb".to_string(), "*.rake".to_string()])
+            );
+        }
         assert!(resolve_file_type_globs(Some("bad/type")).is_err());
         assert!(is_rust_cfg_test_attr("#[cfg(test)]"));
         assert!(is_rust_cfg_test_attr(

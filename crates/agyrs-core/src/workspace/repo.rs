@@ -1,28 +1,29 @@
 //! Per-repository live file catalog, in-memory content store, trigram index, and OS file watcher.
 
 use super::ast_cache::{FileAstCache, FileFingerprint};
+use super::repo_watch::RepoWatcher;
+pub use super::repo_watch::is_agy_transient_file;
+#[cfg(test)]
+pub(super) use super::repo_watch::{DirtyState, handle_notify_event};
+pub(super) use super::repo_watch::{
+    abs_lookup_key, is_ephemeral_temp_dir, is_manifest_rel_path, normalize_event_path,
+    path_is_under_dir, platform_path_key,
+};
 use super::trigram::TrigramIndex;
 use super::{RepoRegistry, SearchContentScope};
-use crate::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
-    rel_posix_under, strip_windows_verbatim,
-};
-use notify::event::{CreateKind, ModifyKind, RemoveKind};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use crate::paths::{canonicalize_best_effort, find_git_root};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Maximum single file size loaded into the in-memory content/trigram store (8 MiB, matching `agyrs-search`).
 pub const MAX_INDEXED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum number of files tracked in a single workspace snapshot.
-pub const MAX_INDEXED_FILES: usize = 100_000;
-/// If dirty paths exceed this threshold between syncs, promote to a full catalog rescan (`full_rescan`).
-const DIRTY_PATH_PROMOTE_THRESHOLD: usize = 256;
+pub(super) const MAX_INDEXED_FILES: usize = 100_000;
 
 /// How a tracked file decoded under `RequestedEncoding::Auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +146,7 @@ impl RepoState {
         }
     }
 
-    pub fn approx_memory_bytes(&self) -> usize {
+    fn approx_memory_bytes(&self) -> usize {
         let tri_bytes = self.trigrams.as_ref().map_or(0, TrigramIndex::approx_bytes);
         let meta_bytes = self.files.len() * 192 + self.dirs.len() * 128;
         self.content_bytes + tri_bytes + meta_bytes
@@ -228,34 +229,6 @@ impl RepoState {
     }
 }
 
-#[derive(Default)]
-pub(super) struct DirtyState {
-    pub(super) full_rescan: bool,
-    pub(super) dirty_paths: HashSet<PathBuf>,
-    /// Dirty paths from create/remove/rename or write-through events; a tracked directory in this
-    /// set promotes to `full_rescan` so same-name recreation/rename never leaves ghost files.
-    pub(super) structural_dirty_paths: HashSet<PathBuf>,
-    pub(super) pending_unreadable: HashMap<PathBuf, (PathBuf, Instant, u8)>,
-    pub(super) git_meta_dirty: bool,
-    pub(super) worktree_event_dirty: bool,
-    pub(super) root_removed: bool,
-    restart_watcher: bool,
-}
-
-const MAX_UNREADABLE_RETRY_ATTEMPTS: u8 = 8;
-
-fn unreadable_retry_delay(prev_attempts: u8) -> Duration {
-    match prev_attempts {
-        0 => Duration::ZERO,
-        1 => Duration::from_millis(50),
-        2 => Duration::from_millis(200),
-        3 => Duration::from_millis(500),
-        4 => Duration::from_secs(1),
-        5 => Duration::from_secs(2),
-        _ => Duration::from_secs(5),
-    }
-}
-
 /// RAII guard ensuring `RepoHandle::sync_in_flight` resets to `false` even on panic.
 struct SyncInFlightGuard<'a> {
     flag: &'a AtomicBool,
@@ -274,9 +247,6 @@ impl Drop for SyncInFlightGuard<'_> {
     }
 }
 
-/// Live repository watcher handle (`ReadDirectoryChangesW` on Windows).
-pub(super) type RepoWatcher = RecommendedWatcher;
-
 /// Live handle to one tracked repository inside `WorkspaceEngine`.
 pub struct RepoHandle {
     pub(super) root: PathBuf,
@@ -290,11 +260,11 @@ pub struct RepoHandle {
     /// True while a thread holds `sync_lock` and has drained dirty flags or is mutating state.
     sync_in_flight: AtomicBool,
     pub(super) state: RwLock<RepoState>,
-    dirty: Arc<Mutex<DirtyState>>,
-    watcher: Mutex<Option<RepoWatcher>>,
+    pub(super) dirty: Arc<Mutex<super::repo_watch::DirtyState>>,
+    pub(super) watcher: Mutex<Option<RepoWatcher>>,
     dep_graph_ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     last_access_tick: AtomicU64,
-    last_watcher_access: Mutex<Instant>,
+    pub(super) last_watcher_access: Mutex<Instant>,
     pub(super) full_sync_count: AtomicU64,
     pub(super) incremental_sync_count: AtomicU64,
     pub(super) content_read_count: AtomicU64,
@@ -319,7 +289,7 @@ impl RepoHandle {
             sync_lock: Mutex::new(()),
             sync_in_flight: AtomicBool::new(false),
             state: RwLock::new(RepoState::new(root, in_git_repo)),
-            dirty: Arc::new(Mutex::new(DirtyState::default())),
+            dirty: Arc::new(Mutex::new(super::repo_watch::DirtyState::default())),
             watcher: Mutex::new(None),
             dep_graph_ext: Mutex::new(None),
             last_access_tick: AtomicU64::new(access_tick),
@@ -334,16 +304,17 @@ impl RepoHandle {
         &self.root
     }
 
-    pub fn touch(&self, tick: u64) {
+    pub(super) fn touch(&self, tick: u64) {
         self.last_access_tick.store(tick, Ordering::Relaxed);
         *self.last_watcher_access.lock() = Instant::now();
     }
 
-    pub fn last_access_tick(&self) -> u64 {
+    pub(super) fn last_access_tick(&self) -> u64 {
         self.last_access_tick.load(Ordering::Relaxed)
     }
 
-    pub fn approx_memory_bytes(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn approx_memory_bytes(&self) -> usize {
         self.state.read().approx_memory_bytes()
     }
 
@@ -401,43 +372,6 @@ impl RepoHandle {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral_temp
-    }
-
-    pub(super) fn has_watcher_or_needs_restart(&self) -> bool {
-        self.state.read().watcher_active || self.dirty.lock().restart_watcher
-    }
-
-    pub(super) fn take_idle_watcher(&self, idle: Duration) -> Option<RepoWatcher> {
-        if self.last_watcher_access.lock().elapsed() < idle {
-            return None;
-        }
-        let watcher = self.watcher.lock().take()?;
-        let mut state = self.state.write();
-        state.watcher_active = false;
-        // Files may be replaced with the same size and mtime while nobody is listening.
-        for file in &mut state.files {
-            file.fingerprint = FileFingerprint::INVALID;
-        }
-        drop(state);
-        self.ast_cache.invalidate_root(&self.root);
-        let mut dirty = self.dirty.lock();
-        dirty.full_rescan = true;
-        dirty.restart_watcher = true;
-        dirty.worktree_event_dirty = true;
-        dirty.git_meta_dirty = true;
-        Some(watcher)
-    }
-
-    /// Drops the OS watcher handle (used on eviction or when root disappears).
-    pub fn stop_watcher(&self) {
-        let mut w = self.watcher.lock();
-        *w = None;
-        self.state.write().watcher_active = false;
-    }
-
-    /// Returns true if the watched root directory was removed on disk.
-    pub fn is_root_removed(&self) -> bool {
-        self.dirty.lock().root_removed
     }
 
     /// Synchronizes the repository catalog (and optionally RAM content + trigram index) with disk.
@@ -544,8 +478,8 @@ impl RepoHandle {
             } else {
                 struct DrainedDirty {
                     full_rescan: bool,
-                    dirty_paths: HashSet<PathBuf>,
-                    structural_dirty_paths: HashSet<PathBuf>,
+                    dirty_paths: std::collections::HashSet<PathBuf>,
+                    structural_dirty_paths: std::collections::HashSet<PathBuf>,
                     git_meta_dirty: bool,
                     worktree_event_dirty: bool,
                     restart_watcher: bool,
@@ -677,119 +611,6 @@ impl RepoHandle {
         }
     }
 
-    /// Synchronously records write-through dirty paths right after `apply_edits` commits on disk.
-    ///
-    /// Invalidating AST cache and enqueueing dirty paths synchronously takes ~0.01 ms (zero disk
-    /// re-read or trigram churn inside `apply_edits`) while guaranteeing zero race window for the
-    /// immediately following read/search/graph call, which drains these paths before serving.
-    pub fn apply_write_through(&self, committed_paths: &[PathBuf]) {
-        if committed_paths.is_empty() {
-            return;
-        }
-        let normalized: Vec<PathBuf> = committed_paths
-            .iter()
-            .map(|p| {
-                let norm = normalize_event_path(p, &self.root);
-                self.ast_cache.invalidate_canonical_path(&norm);
-                norm
-            })
-            .collect();
-        self.enqueue_write_through_normalized(normalized);
-    }
-
-    pub(super) fn apply_write_through_pre_normalized(&self, normalized: Vec<PathBuf>) {
-        if normalized.is_empty() {
-            return;
-        }
-        self.enqueue_write_through_normalized(normalized);
-    }
-
-    fn enqueue_write_through_normalized(&self, normalized: Vec<PathBuf>) {
-        let mut d = self.dirty.lock();
-        d.worktree_event_dirty = true;
-        if d.full_rescan {
-            return;
-        }
-        for norm in normalized {
-            if norm
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| crate::ignore_rules::STANDARD_IGNORE_FILENAMES.contains(&name))
-            {
-                d.full_rescan = true;
-                d.dirty_paths.clear();
-                d.structural_dirty_paths.clear();
-                return;
-            }
-            d.structural_dirty_paths.insert(norm.clone());
-            d.dirty_paths.insert(norm);
-        }
-        if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
-            d.full_rescan = true;
-            d.dirty_paths.clear();
-            d.structural_dirty_paths.clear();
-        }
-    }
-
-    pub(super) fn sync_unreadable_retries(
-        &self,
-        schedule_retries: bool,
-        resolved_paths: &[PathBuf],
-        still_unreadable: &[PathBuf],
-        due_attempts: &HashMap<PathBuf, u8>,
-    ) {
-        if resolved_paths.is_empty() && still_unreadable.is_empty() {
-            return;
-        }
-        let existing_unreadable: Vec<(PathBuf, PathBuf)> = if schedule_retries {
-            still_unreadable
-                .iter()
-                .filter(|p| p.symlink_metadata().is_ok())
-                .map(|p| (abs_lookup_key(p), p.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let mut d = self.dirty.lock();
-        for p in resolved_paths {
-            d.pending_unreadable.remove(&abs_lookup_key(p));
-        }
-        if !schedule_retries {
-            for p in still_unreadable {
-                d.pending_unreadable.remove(&abs_lookup_key(p));
-            }
-            return;
-        }
-        let now = Instant::now();
-        for (key, abs_path) in existing_unreadable {
-            let prev = due_attempts
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| d.pending_unreadable.get(&key).map_or(0, |(_, _, n)| *n));
-            if prev >= MAX_UNREADABLE_RETRY_ATTEMPTS {
-                d.pending_unreadable.remove(&key);
-                continue;
-            }
-            let delay = unreadable_retry_delay(prev);
-            d.pending_unreadable
-                .insert(key, (abs_path, now + delay, prev.saturating_add(1)));
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_unreadable_count(&self) -> usize {
-        self.dirty.lock().pending_unreadable.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn expire_pending_unreadable_for_test(&self) {
-        let past = Instant::now() - Duration::from_secs(1);
-        for (_, retry_after, _) in self.dirty.lock().pending_unreadable.values_mut() {
-            *retry_after = past;
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn full_sync_count(&self) -> u64 {
         self.full_sync_count.load(Ordering::Relaxed)
@@ -820,218 +641,12 @@ impl RepoHandle {
     #[cfg(test)]
     pub(super) fn apply_incremental_dirty_under_sync_lock_for_test(
         &self,
-        dirty_paths: &HashSet<PathBuf>,
+        dirty_paths: &std::collections::HashSet<PathBuf>,
     ) -> bool {
         let _sync = self.sync_lock.lock();
         let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
         self.apply_incremental_dirty_paths(dirty_paths)
     }
-
-    #[cfg(test)]
-    pub(super) fn deliver_notify_event_for_test(&self, event: Event) {
-        handle_notify_event(Ok(event), &self.root, &self.dirty);
-    }
-
-    fn start_watcher(&self) -> bool {
-        let dirty = Arc::clone(&self.dirty);
-        let root_for_cb = self.root.clone();
-        let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            handle_notify_event(res, &root_for_cb, &dirty);
-        });
-        let Ok(mut watcher) = watcher_res else {
-            return false;
-        };
-        if watcher.watch(&self.root, RecursiveMode::Recursive).is_err() {
-            return false;
-        }
-        *self.watcher.lock() = Some(watcher);
-        true
-    }
-}
-
-pub(super) fn handle_notify_event(
-    res: notify::Result<Event>,
-    root: &Path,
-    dirty: &Arc<Mutex<DirtyState>>,
-) {
-    let Ok(event) = res else {
-        let mut d = dirty.lock();
-        d.full_rescan = true;
-        d.git_meta_dirty = true;
-        d.worktree_event_dirty = true;
-        return;
-    };
-
-    if event.need_rescan() {
-        let mut d = dirty.lock();
-        d.full_rescan = true;
-        d.git_meta_dirty = true;
-        d.worktree_event_dirty = true;
-        return;
-    }
-
-    let is_structural = matches!(
-        event.kind,
-        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
-    );
-    let is_lifecycle_or_rename = matches!(
-        event.kind,
-        EventKind::Any
-            | EventKind::Create(_)
-            | EventKind::Remove(_)
-            | EventKind::Modify(ModifyKind::Name(_))
-            | EventKind::Other
-    );
-
-    let mut d = dirty.lock();
-    for raw_path in event.paths {
-        let path = strip_windows_verbatim(raw_path);
-        let Some(rel_posix) = rel_posix_under(root, &path) else {
-            continue;
-        };
-        if rel_posix.is_empty() {
-            if matches!(event.kind, EventKind::Remove(_)) {
-                d.root_removed = true;
-                d.full_rescan = true;
-            }
-            continue;
-        }
-
-        let first_seg = rel_posix.split('/').next().unwrap_or("");
-        if first_seg.eq_ignore_ascii_case(".git") {
-            let rel_cmp = rel_posix.to_ascii_lowercase();
-            if rel_cmp.starts_with(".git/objects") || rel_cmp.starts_with(".git/logs") {
-                continue;
-            }
-            if rel_cmp == ".git/info/exclude" {
-                d.full_rescan = true;
-            }
-            d.git_meta_dirty = true;
-            continue;
-        }
-
-        let file_name = rel_posix.rsplit('/').next().unwrap_or(&rel_posix);
-        if is_agy_transient_file(file_name) {
-            continue;
-        }
-
-        // Any non-`.git` non-transient path change (including tracked files inside `vendor/`,
-        // `dist/`, `.github/`, or force-added gitignored files) invalidates worktree diff caches
-        // without triggering unnecessary catalog rescans.
-        d.worktree_event_dirty = true;
-
-        // Ignore catalog churn under DEFAULT_IGNORE_DIRS (node_modules, target, dist, etc.).
-        let ignored_dir_hit = rel_posix
-            .split('/')
-            .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg));
-        if ignored_dir_hit {
-            continue;
-        }
-
-        if crate::ignore_rules::STANDARD_IGNORE_FILENAMES.contains(&file_name) {
-            d.full_rescan = true;
-            continue;
-        }
-
-        if is_structural {
-            d.full_rescan = true;
-            continue;
-        }
-
-        if !d.full_rescan {
-            if is_lifecycle_or_rename {
-                d.structural_dirty_paths.insert(path.clone());
-            }
-            d.dirty_paths.insert(path);
-            if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
-                d.full_rescan = true;
-                d.dirty_paths.clear();
-                d.structural_dirty_paths.clear();
-            }
-        }
-    }
-}
-
-pub(super) fn abs_lookup_key(path: &Path) -> PathBuf {
-    platform_path_key(normalize_lexical(&strip_windows_verbatim(
-        path.to_path_buf(),
-    )))
-}
-
-pub(super) fn platform_path_key(path: PathBuf) -> PathBuf {
-    PathBuf::from(crate::paths::to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
-}
-
-pub(super) fn path_is_under_dir(path: &Path, dir: &Path) -> bool {
-    let p_lossy = path.to_string_lossy();
-    let d_lossy = dir.to_string_lossy();
-    let pb = p_lossy.as_bytes();
-    let db = d_lossy.as_bytes();
-    let mut d_len = db.len();
-    while d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/') {
-        if d_len == 3 && db[1] == b':' {
-            break;
-        }
-        d_len -= 1;
-    }
-    if pb.len() < d_len {
-        return false;
-    }
-    for i in 0..d_len {
-        let a = if pb[i] == b'/' {
-            b'\\'
-        } else {
-            pb[i].to_ascii_lowercase()
-        };
-        let b = if db[i] == b'/' {
-            b'\\'
-        } else {
-            db[i].to_ascii_lowercase()
-        };
-        if a != b {
-            return false;
-        }
-    }
-    pb.len() == d_len
-        || pb[d_len] == b'\\'
-        || pb[d_len] == b'/'
-        || (d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/'))
-}
-
-pub(super) fn normalize_event_path(path: &Path, root: &Path) -> PathBuf {
-    let lex = normalize_lexical(&strip_windows_verbatim(path.to_path_buf()));
-    if rel_posix_under(root, &lex).is_some() {
-        return lex;
-    }
-    canonicalize_best_effort(&lex)
-}
-
-/// Checks whether `root` resides inside the OS temporary directory.
-/// On Windows, holding an OS `ReadDirectoryChangesW` handle on short-lived temp dirs
-/// can cause `fs.rmSync` in test harnesses to hit `EBUSY`; those directories use fast
-/// stat-diff sync instead of an open watcher handle.
-pub(super) fn is_ephemeral_temp_dir(root: &Path) -> bool {
-    let temp_root = canonicalize_best_effort(&std::env::temp_dir());
-    let norm_root = canonicalize_best_effort(root);
-    path_is_under_dir(&norm_root, &temp_root)
-}
-
-pub fn is_agy_transient_file(name: &str) -> bool {
-    name.starts_with(".agy-lock-")
-        || (name.starts_with('.')
-            && (name.contains(".agy-tmp-")
-                || name.contains(".agy-bak-")
-                || name.contains(".agy-rb-")
-                || name.contains(".agy-link-")))
-}
-
-pub(super) fn is_manifest_rel_path(rel_posix: &str) -> bool {
-    let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
-    matches!(
-        file_name,
-        "Cargo.toml" | "package.json" | "pnpm-workspace.yaml" | "go.mod"
-    ) || (file_name.ends_with(".json")
-        && (file_name.starts_with("tsconfig") || file_name.starts_with("jsconfig")))
 }
 
 /// Orders relative paths by depth-first traversal of path segments.

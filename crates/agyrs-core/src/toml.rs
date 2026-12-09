@@ -55,7 +55,7 @@ pub fn parse_toml_string(raw: &str) -> Option<String> {
 }
 
 /// Extracts non-empty quoted string literals up to the first closing `]` in a TOML array fragment.
-pub fn extract_toml_string_array(raw: &str) -> Vec<String> {
+fn extract_toml_string_array(raw: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {

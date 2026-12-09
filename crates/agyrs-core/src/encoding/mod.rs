@@ -3,13 +3,11 @@
 mod probe;
 
 use probe::{
-    candidate_encodings_for_buffer, first_invalid_gb18030_offset, format_auto_gb_decode_error,
-    format_binary_file_label, format_utf8_decode_error,
+    candidate_encodings_for_buffer, diagnose_explicit_encoding_ambiguity,
+    first_invalid_gb18030_offset, format_auto_gb_decode_error, format_binary_file_label,
+    format_utf8_decode_error,
 };
-pub use probe::{
-    detect_binary_magic_label, detect_bomless_utf16, detect_bomless_utf16_sample,
-    diagnose_explicit_encoding_ambiguity,
-};
+pub use probe::{detect_bomless_utf16, detect_bomless_utf16_sample};
 
 use std::borrow::Cow;
 use std::io::Read;

@@ -1,8 +1,8 @@
 //! Tolerant JSON argument parsing, host-corruption detection, and query decoding.
 
 use super::types::{
-    DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_MAX_DEPTH,
-    MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, OutputMode, SearchQuery, SearchQueryType, SortBy,
+    DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_QUERIES_PER_CALL,
+    OutputMode, SearchQuery, SearchQueryType, SortBy,
 };
 use super::{EXAMPLE_BATCH_SEARCH, validate_and_normalize_query};
 use agyrs_core::args::{
@@ -221,19 +221,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         }
     };
 
-    let max_depth = match raw.get("max_depth") {
-        None | Some(Value::Null) => None,
-        Some(other) => Some(
-            other
-                .as_u64()
-                .and_then(|u| usize::try_from(u).ok())
-                .ok_or_else(|| {
-                    example_err(&format!(
-                        "max_depth must be an integer between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH}"
-                    ))
-                })?,
-        ),
-    };
+    let max_depth = parse_strict_optional_usize(raw.get("max_depth"), "max_depth")?;
 
     let default_case_sensitive = query_type != SearchQueryType::Glob;
     let case_sensitive_explicit = matches!(raw.get("case_sensitive"), Some(Value::Bool(_)));

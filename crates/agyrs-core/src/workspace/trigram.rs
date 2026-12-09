@@ -75,7 +75,7 @@ fn apply_byte_delta(base: usize, delta: isize) -> usize {
 /// Returns `None` if the file exceeds `MAX_TRIGRAMS_PER_FILE` unique trigrams or contains
 /// rare Unicode codepoints that fold to ASCII under Rust `regex` case-insensitive matching
 /// (`U+017F` 'ſ' -> 's', `U+212A` 'K' -> 'k'), ensuring those files stay in `overflow_files`.
-pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
+pub(super) fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() < 3 {
         return Some(Vec::new());
     }
@@ -121,7 +121,7 @@ impl TrigramIndex {
     pub(super) const PARALLEL_BATCH_THRESHOLD: usize = 4;
 
     /// Bulk-builds a trigram index via two-phase parallel partitioning (1x scan instead of 16x).
-    pub fn build_from_files(mut entries: Vec<(u32, Option<Vec<u32>>)>) -> Self {
+    pub(super) fn build_from_files(mut entries: Vec<(u32, Option<Vec<u32>>)>) -> Self {
         entries.sort_unstable_by_key(|(id, _)| *id);
         let mut overflow_files = Vec::new();
         let mut indexed: Vec<(u32, Vec<u32>)> = Vec::with_capacity(entries.len());
@@ -231,7 +231,7 @@ impl TrigramIndex {
     }
 
     /// Incrementally removes `file_id` from all posting lists.
-    pub fn remove_file(&mut self, file_id: u32) {
+    fn remove_file(&mut self, file_id: u32) {
         let mut delta: isize = 0;
         if let Some(old_tris) = self.file_trigrams.remove(&file_id) {
             delta -= vec_entry_bytes(&old_tris) as isize;
@@ -260,7 +260,7 @@ impl TrigramIndex {
     }
 
     /// Incrementally replaces or inserts `file_id`'s trigrams.
-    pub fn upsert_file(&mut self, file_id: u32, maybe_tris: Option<Vec<u32>>) {
+    fn upsert_file(&mut self, file_id: u32, maybe_tris: Option<Vec<u32>>) {
         self.remove_file(file_id);
         let mut delta: isize = 0;
         match maybe_tris {
@@ -296,7 +296,7 @@ impl TrigramIndex {
     }
 
     /// Batch-applies removals and upserts across all 16 posting shards in parallel when beneficial.
-    pub fn batch_update_files(
+    pub(super) fn batch_update_files(
         &mut self,
         remove_ids: &[u32],
         upserts: Vec<(u32, Option<Vec<u32>>)>,
@@ -432,7 +432,7 @@ impl TrigramIndex {
 
     /// Approximate memory footprint of the trigram index in bytes in O(1) time.
     #[inline]
-    pub fn approx_bytes(&self) -> usize {
+    pub(super) fn approx_bytes(&self) -> usize {
         self.cached_approx_bytes
     }
 

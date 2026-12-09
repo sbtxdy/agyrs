@@ -406,6 +406,33 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
         "null max_depth should behave as unset:\n{q5}"
     );
 
+    let string_depth = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "glob", "pattern": "**", "kind": "all", "max_depth": "2" },
+                { "type": "glob", "pattern": "**", "kind": "all", "max_depth": 2.0 }
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
+    )
+    .await;
+    assert!(!string_depth.is_error, "{}", string_depth.text);
+    for section in string_depth.text.split("## Query ").skip(1) {
+        assert!(
+            section.contains("root.rs")
+                && section.contains("lvl1/a.rs")
+                && section.contains("lvl1/lvl2/")
+                && section.contains("other/x.rs"),
+            "string/int-float max_depth=2 missed expected depth-2 entries:\n{section}"
+        );
+        assert!(
+            !section.contains("lvl1/lvl2/b.rs") && !section.contains("lvl1/lvl2/lvl3"),
+            "string/int-float max_depth=2 exceeded depth 2:\n{section}"
+        );
+    }
+
     let bad_json = run_batch_search(
         json!({
             "queries": [
@@ -413,7 +440,7 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
                 { "type": "glob", "pattern": "**", "max_depth": 33 },
                 { "type": "glob", "pattern": "**", "max_depth": -1 },
                 { "type": "glob", "pattern": "**", "max_depth": 1.5 },
-                { "type": "glob", "pattern": "**", "max_depth": "2" },
+                { "type": "glob", "pattern": "**", "max_depth": "abc" },
                 { "type": "git", "pattern": "status --short", "max_depth": 1 }
             ]
         }),
@@ -440,6 +467,26 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
             .contains("max_depth must be between 1 and 32 (got 33)"),
         "{}",
         bad_json.text
+    );
+    let bad_sections: Vec<&str> = bad_json.text.split("## Query ").skip(1).collect();
+    assert_eq!(bad_sections.len(), 6, "{}", bad_json.text);
+    assert!(
+        bad_sections[2]
+            .contains("Error: 'max_depth' must be a non-negative integer (got number (-1))."),
+        "{}",
+        bad_sections[2]
+    );
+    assert!(
+        bad_sections[3]
+            .contains("Error: 'max_depth' must be a non-negative integer (got number (1.5))."),
+        "{}",
+        bad_sections[3]
+    );
+    assert!(
+        bad_sections[4]
+            .contains("Error: 'max_depth' must be a non-negative integer (got string (len=3))."),
+        "{}",
+        bad_sections[4]
     );
     assert!(
         bad_json

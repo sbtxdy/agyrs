@@ -187,8 +187,9 @@ pub struct SearchQuery {
     pub max_depth: Option<usize>,
 }
 
+#[cfg(test)]
 impl SearchQuery {
-    pub fn new(query_type: SearchQueryType, pattern: impl Into<String>) -> Self {
+    pub(crate) fn new(query_type: SearchQueryType, pattern: impl Into<String>) -> Self {
         Self {
             query_type,
             pattern: pattern.into(),
@@ -219,7 +220,9 @@ impl SearchQuery {
             max_depth: None,
         }
     }
+}
 
+impl SearchQuery {
     /// Path-only classification; inline test modules remain in ordinary source files.
     pub(crate) fn includes_test_path(&self, root: &Path, relative: &str) -> bool {
         !self.exclude_tests || agyrs_core::lang::test_base(&root.join(relative)).is_none()

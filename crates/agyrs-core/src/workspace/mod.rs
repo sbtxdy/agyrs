@@ -1,13 +1,14 @@
 //! Persistent MCP workspace engine: OS-watched repository snapshots, trigram index,
 //! fingerprint-verified AST cache, and bounded verified-result cache (512 MiB default ceiling).
 
-pub mod ast_cache;
+mod ast_cache;
 mod catalog;
 mod content_scope;
 mod dirty;
 pub mod repo;
+mod repo_watch;
 mod sync;
-pub mod trigram;
+mod trigram;
 mod trigram_hash;
 mod watcher_idle;
 
@@ -32,11 +33,11 @@ use std::sync::{Arc, OnceLock};
 /// Default total memory cap across all tracked workspaces + AST cache (512 MiB).
 pub const DEFAULT_MAX_ENGINE_BYTES: usize = 512 * 1024 * 1024;
 /// Minimum configurable total engine memory cap (16 MiB).
-pub const MIN_MAX_ENGINE_BYTES: usize = 16 * 1024 * 1024;
+const MIN_MAX_ENGINE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum configurable total engine memory cap (4 GiB on 64-bit, `usize::MAX` clamped on 32-bit).
-pub const MAX_ENGINE_BYTES_U64: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ENGINE_BYTES_U64: u64 = 4 * 1024 * 1024 * 1024;
 /// Environment variable overriding [`DEFAULT_MAX_ENGINE_BYTES`] in bytes.
-pub const ENV_MAX_ENGINE_BYTES: &str = "AGYRS_MAX_ENGINE_BYTES";
+const ENV_MAX_ENGINE_BYTES: &str = "AGYRS_MAX_ENGINE_BYTES";
 /// Portion of total memory cap reserved for per-file AST/outline cache (128 MiB).
 const AST_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
@@ -46,7 +47,7 @@ pub(crate) fn clamp_max_engine_bytes(raw: u64) -> usize {
     clamped.clamp(MIN_MAX_ENGINE_BYTES, max_bytes)
 }
 
-pub fn resolve_max_engine_bytes() -> usize {
+fn resolve_max_engine_bytes() -> usize {
     std::env::vars()
         .find(|(k, _)| k.eq_ignore_ascii_case(ENV_MAX_ENGINE_BYTES))
         .and_then(|(_, v)| v.trim().parse::<u64>().ok())
@@ -150,12 +151,12 @@ impl WorkspaceEngine {
         Self::with_max_memory_bytes(resolve_max_engine_bytes())
     }
 
-    pub fn with_max_memory_bytes(total_max_bytes: usize) -> Self {
+    fn with_max_memory_bytes(total_max_bytes: usize) -> Self {
         Self::with_watcher_idle_timeout(total_max_bytes, watcher_idle::configured_timeout())
     }
 
     /// Customize the idle time before releasing an OS directory watcher.
-    pub fn with_watcher_idle_timeout(
+    pub(super) fn with_watcher_idle_timeout(
         total_max_bytes: usize,
         idle_timeout: std::time::Duration,
     ) -> Self {

@@ -7,14 +7,14 @@ pub use json::{format_query_header, parse_batch_queries, parse_single_query};
 #[cfg(test)]
 pub(crate) use types::BatchSearchRequest;
 pub use types::{
-    DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_CONTEXT_LINES,
-    MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH,
-    MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, SortBy,
+    DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_CONTEXT_LINES, MAX_MAX_DEPTH,
+    MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS,
+    MIN_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, SortBy,
 };
 
 use agyrs_core::args::with_validation_example;
 use agyrs_core::encoding::RequestedEncoding;
-use types::encoding_cache_key;
+use types::{DEFAULT_MAX_LINE_CHARS, encoding_cache_key};
 
 pub const EXAMPLE_BATCH_SEARCH: &str =
     r#"{"cwd":"C:\\path\\to\\repo","queries":[{"type":"text","pattern":"foo"}]}"#;
@@ -115,7 +115,11 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
                 bad.push("max_line_chars");
             }
         }
-        SearchQueryType::Text | SearchQueryType::Regex => {}
+        SearchQueryType::Text | SearchQueryType::Regex => {
+            if query.with_stats {
+                bad.push("with_stats");
+            }
+        }
     }
     bad
 }
@@ -170,7 +174,9 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
             SearchQueryType::Glob => {
                 "these are content-search parameters for type: \"text\" / \"regex\""
             }
-            SearchQueryType::Text | SearchQueryType::Regex => "",
+            SearchQueryType::Text | SearchQueryType::Regex => {
+                "with_stats is only supported for type: \"glob\" queries"
+            }
         };
         return Err(format!(
             "Parameter(s) not supported for type: \"{type_name}\" queries: {list} ({hint})"

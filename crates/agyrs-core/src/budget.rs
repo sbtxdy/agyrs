@@ -332,7 +332,7 @@ fn fit_sections_by_unit(
     (fitted_sections, final_str)
 }
 
-pub fn fit_sections_to_budget(
+fn fit_sections_to_budget(
     sections: &[String],
     max_chars: usize,
     separator: &str,

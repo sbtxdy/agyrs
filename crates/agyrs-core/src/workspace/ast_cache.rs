@@ -24,7 +24,7 @@ pub struct FileFingerprint {
 impl FileFingerprint {
     /// Sentinel fingerprint guaranteed never to match real filesystem metadata
     /// (used to force a re-read after a transient unreadable file lock error).
-    pub const INVALID: Self = Self {
+    pub(super) const INVALID: Self = Self {
         len: u64::MAX,
         mtime_ns: i128::MIN,
     };
@@ -90,7 +90,7 @@ pub struct FileAstCache {
 }
 
 impl FileAstCache {
-    pub fn new(max_bytes: usize) -> Self {
+    pub(super) fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             shards: std::array::from_fn(|_| {
@@ -471,7 +471,7 @@ impl FileAstCache {
     }
 
     /// Zero-syscall invalidation for callers holding an already-canonical path.
-    pub fn invalidate_canonical_path(&self, abs_path: &Path) {
+    pub(super) fn invalidate_canonical_path(&self, abs_path: &Path) {
         let cache_key = lexical_ast_cache_key(abs_path);
         self.remove_by_key(&cache_key);
     }

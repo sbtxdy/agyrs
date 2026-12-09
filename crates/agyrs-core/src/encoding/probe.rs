@@ -3,7 +3,7 @@
 use super::{RequestedEncoding, Utf16BomKind, detect_utf16_bom, has_utf8_bom, is_likely_binary};
 
 /// Identifies common binary container/executable magic signatures for clearer diagnostics.
-pub fn detect_binary_magic_label(buf: &[u8]) -> Option<&'static str> {
+fn detect_binary_magic_label(buf: &[u8]) -> Option<&'static str> {
     if buf.starts_with(b"%PDF-") {
         return Some("PDF");
     }
@@ -211,7 +211,7 @@ pub(super) fn candidate_encodings_for_buffer(
 
 /// Returns a confirmation hint when a caller explicitly selects a non-UTF-8 encoding for
 /// non-ASCII bytes that are also strictly valid UTF-8 (without a matching BOM).
-pub fn diagnose_explicit_encoding_ambiguity(
+pub(super) fn diagnose_explicit_encoding_ambiguity(
     buf: &[u8],
     requested: RequestedEncoding,
 ) -> Option<String> {

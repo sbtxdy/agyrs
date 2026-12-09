@@ -54,7 +54,7 @@ pub fn parse_clamped_usize(val: Option<&Value>, min: usize, max: usize, default:
     parse_clamped_u64(val, min as u64, max as u64, default as u64) as usize
 }
 
-pub fn parse_clamped_u64(val: Option<&Value>, min: u64, max: u64, default: u64) -> u64 {
+fn parse_clamped_u64(val: Option<&Value>, min: u64, max: u64, default: u64) -> u64 {
     match parse_finite_f64(val) {
         Some(f) if f <= min as f64 => min,
         Some(f) if f >= max as f64 => max,
