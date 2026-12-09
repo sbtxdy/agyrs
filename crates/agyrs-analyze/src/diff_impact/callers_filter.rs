@@ -2,11 +2,11 @@
 
 use super::callers::{CallerTarget, MAX_CALLER_FILE_BYTES, is_ident_char, is_valid_ident_chars};
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
-use crate::workspace_io::{push_unique_str, read_bounded_text};
+use crate::workspace_io::{push_unique_str, read_bounded_text_with_fp};
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::FileLang;
 use agyrs_core::paths::canonicalize_best_effort;
-use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,7 +48,7 @@ fn trailing_ident(s: &str) -> Option<&str> {
     is_valid_ident_chars(ident).then_some(ident)
 }
 
-pub(super) fn is_qualified_match_rejected(
+pub(crate) fn is_qualified_match_rejected(
     line: &str,
     match_start: usize,
     match_end: usize,
@@ -67,7 +67,8 @@ pub(super) fn is_qualified_match_rejected(
         if let Some(prev_ident) = trailing_ident(base) {
             return prev_ident != expected_owner && prev_ident != "Self";
         }
-    } else if let Some(prefix) = before.strip_suffix('.')
+    } else if file_lang != Some(FileLang::Rust)
+        && let Some(prefix) = before.strip_suffix('.')
         && expected_owner
             .chars()
             .next()
@@ -79,6 +80,7 @@ pub(super) fn is_qualified_match_rejected(
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_uppercase())
+            && prev_ident.chars().any(|c| c.is_ascii_lowercase())
         {
             return prev_ident != expected_owner && prev_ident != "Self" && prev_ident != "Super";
         }
@@ -291,17 +293,17 @@ pub(super) fn expand_one_hop_barrels(
         if Instant::now() >= deadline {
             break;
         }
-        let (abs_path, fp, text_cow) =
-            if let Some((abs, fp, arc)) = ram_lookup.as_ref().and_then(|m| m.get(&barrel_rel)) {
-                (abs.clone(), *fp, Cow::Owned(arc.to_string()))
-            } else {
-                let abs = repo_root.join(&barrel_rel);
-                let Some(text) = read_bounded_text(&abs, MAX_CALLER_FILE_BYTES) else {
-                    continue;
-                };
-                let fp = FileFingerprint::from_path(&abs);
-                (abs, fp, Cow::Owned(text))
+        let (abs_path, fp, text_cow) = if let Some((abs, fp, arc)) =
+            ram_lookup.as_ref().and_then(|m| m.get(&barrel_rel))
+        {
+            (abs.clone(), *fp, Cow::Owned(arc.to_string()))
+        } else {
+            let abs = canonicalize_best_effort(&repo_root.join(&barrel_rel));
+            let Some((text, fp)) = read_bounded_text_with_fp(&abs, MAX_CALLER_FILE_BYTES) else {
+                continue;
             };
+            (abs, Some(fp), Cow::Owned(text))
+        };
         if !ast_analyzer.is_supported_path(&abs_path) {
             continue;
         }

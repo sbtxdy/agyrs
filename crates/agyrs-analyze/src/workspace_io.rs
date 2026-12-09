@@ -5,7 +5,10 @@ use agyrs_core::args::{
     with_validation_example,
 };
 use agyrs_core::budget::enforce_char_and_byte_budget;
-use agyrs_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_bounded};
+use agyrs_core::encoding::{
+    BoundedTextRead, BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded,
+    read_text_file_bounded_auto_gb_with_meta,
+};
 use agyrs_core::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME;
 use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agyrs_core::paths::{
@@ -13,6 +16,7 @@ use agyrs_core::paths::{
     is_windows_reserved_device_path, join_posix, parent_posix, rel_posix_under,
     resolve_checked_path, validate_existing_dir,
 };
+use agyrs_core::workspace::FileFingerprint;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use ignore::{WalkBuilder, WalkState};
 use parking_lot::Mutex;
@@ -126,6 +130,20 @@ impl DualBudget {
 pub(crate) fn read_bounded_text(path: &Path, max_bytes: u64) -> Option<String> {
     match read_text_file_bounded(path, max_bytes, RequestedEncoding::Auto, false) {
         Ok(BoundedTextRead::Ok(d)) => Some(d.raw_content),
+        _ => None,
+    }
+}
+
+/// Opens `path` once and returns decoded text alongside its handle-bound [`FileFingerprint`].
+pub(crate) fn read_bounded_text_with_fp(
+    path: &Path,
+    max_bytes: u64,
+) -> Option<(String, FileFingerprint)> {
+    match read_text_file_bounded_auto_gb_with_meta(path, max_bytes, RequestedEncoding::Auto, false)
+    {
+        Ok(BoundedTextReadWithMeta::Ok(d, meta)) => {
+            Some((d.raw_content, FileFingerprint::from_metadata(&meta)))
+        }
         _ => None,
     }
 }

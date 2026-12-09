@@ -830,3 +830,102 @@ fn target_multi_attr_test() {
         prod_def_out.text
     );
 }
+
+#[test]
+fn refs_disk_walk_with_paths_includes_discovered_barrels_in_resolver() {
+    // 1. TS monorepo barrel re-export outside scoped `paths` (`apps/web`).
+    let ts_dir = TempDirGuard::new("refs-disk-scope-ts-barrel");
+    ts_dir.write(
+        "package.json",
+        "{\n  \"name\": \"mono\",\n  \"private\": true,\n  \"workspaces\": [\"packages/*\", \"apps/*\"]\n}\n",
+    );
+    ts_dir.write(
+        "packages/shared/package.json",
+        "{\n  \"name\": \"@acme/shared\",\n  \"main\": \"./src/index.ts\"\n}\n",
+    );
+    ts_dir.write(
+        "packages/shared/src/def.ts",
+        "export function targetApi(): number {\n  return 42;\n}\n",
+    );
+    ts_dir.write(
+        "packages/shared/src/index.ts",
+        "export { targetApi } from './def';\n",
+    );
+    ts_dir.write(
+        "apps/web/src/page.ts",
+        "import { targetApi } from '@acme/shared';\nexport const x = targetApi();\n",
+    );
+
+    let ts_out = block_on(run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "targetApi".to_string(),
+            paths: vec!["apps/web".to_string()],
+            ..SymbolRefsRequest::default()
+        },
+        ts_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!ts_out.is_error, "{}", ts_out.text);
+    assert!(
+        ts_out.text.contains("## Confirmed Importers (1)")
+            && ts_out.text.contains("apps/web/src/page.ts:2"),
+        "scoped disk-walk refs must classify TS barrel consumer as Confirmed Importer:\n{}",
+        ts_out.text
+    );
+    assert!(
+        !ts_out.text.contains("## Other Usages"),
+        "TS barrel consumer must not be demoted to Other Usages:\n{}",
+        ts_out.text
+    );
+
+    // 2. Rust workspace crate root `lib.rs` re-export outside scoped `paths` (`crates/app`).
+    let rs_dir = TempDirGuard::new("refs-disk-scope-rust-barrel");
+    rs_dir.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\", \"crates/app\"]\n",
+    );
+    rs_dir.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    rs_dir.write(
+        "crates/core/src/def.rs",
+        "pub fn rust_target_api() -> usize {\n    7\n}\n",
+    );
+    rs_dir.write(
+        "crates/core/src/lib.rs",
+        "pub mod def;\npub use def::rust_target_api;\n",
+    );
+    rs_dir.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncore_crate = { path = \"../core\" }\n",
+    );
+    rs_dir.write(
+        "crates/app/src/main.rs",
+        "use core_crate::rust_target_api;\npub fn run() -> usize {\n    rust_target_api()\n}\n",
+    );
+
+    let rs_out = block_on(run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "rust_target_api".to_string(),
+            paths: vec!["crates/app".to_string()],
+            ..SymbolRefsRequest::default()
+        },
+        rs_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!rs_out.is_error, "{}", rs_out.text);
+    assert!(
+        rs_out.text.contains("## Confirmed Importers (1)")
+            && rs_out.text.contains("crates/app/src/main.rs:3"),
+        "scoped disk-walk refs must classify Rust crate-root consumer as Confirmed Importer:\n{}",
+        rs_out.text
+    );
+    assert!(
+        !rs_out.text.contains("## Other Usages"),
+        "Rust crate-root consumer must not be demoted to Other Usages:\n{}",
+        rs_out.text
+    );
+}

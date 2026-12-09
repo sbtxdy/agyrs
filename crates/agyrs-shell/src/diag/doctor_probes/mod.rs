@@ -246,6 +246,21 @@ pub(super) struct PreparedChildEnvInfo {
     pub(super) path_conversion: PathConversionInfo,
 }
 
+pub(super) async fn probe_windowsapps_python_dir(
+    effective_path_env: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<PathBuf>, DetectError> {
+    if !is_windowsapps_order_kept() && has_windowsapps_on_path(effective_path_env) {
+        match detect_python(false, PYTHON_ORDER_PROBE_TIMEOUT, cancel.clone()).await {
+            Ok(p) => Ok(p.parent().map(Path::to_path_buf)),
+            Err(DetectError::Cancelled) => Err(DetectError::Cancelled),
+            Err(_) => Ok(None),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
 pub(super) async fn prepare_child_env(
     detect: &BashDetectOutcome,
     missing_registry_paths: &[String],
@@ -256,28 +271,17 @@ pub(super) async fn prepare_child_env(
     let host_path_env = collect_process_path_entries().join(";");
     let mut effective_path_env = host_path_env.clone();
     append_path_entries(&mut effective_path_env, missing_registry_paths);
-    let real_python_path =
-        if !is_windowsapps_order_kept() && has_windowsapps_on_path(&effective_path_env) {
-            match detect_python(false, PYTHON_ORDER_PROBE_TIMEOUT, cancel.clone()).await {
-                Ok(p) => Some(p),
-                Err(DetectError::Cancelled) => {
-                    return Err(Box::new(DoctorReport::cancelled(
-                        cwd_display.to_string(),
-                        Vec::new(),
-                        "Bash diagnosis cancelled.",
-                    )));
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+    let real_python_dir = probe_windowsapps_python_dir(&effective_path_env, cancel)
+        .await
+        .map_err(|_| {
+            Box::new(DoctorReport::cancelled(
+                cwd_display.to_string(),
+                Vec::new(),
+                "Bash diagnosis cancelled.",
+            ))
+        })?;
 
-    let built_env = build_child_env(
-        detect.detection(),
-        real_python_path.as_deref().and_then(Path::parent),
-        true,
-    );
+    let built_env = build_child_env(detect.detection(), real_python_dir.as_deref(), true);
     let mut scrubbed_credentials = built_env.scrubbed_credentials.clone();
     scrubbed_credentials.sort();
 

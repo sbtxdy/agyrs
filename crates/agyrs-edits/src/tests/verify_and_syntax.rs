@@ -747,3 +747,182 @@ async fn best_effort_strict_syntax_drops_descendant_create_of_failed_rename() {
         "pub fn good() -> i32 { 2 }\n"
     );
 }
+
+#[tokio::test]
+async fn dropped_inline_verify_rollback_still_notifies_workspace_engine_cache() {
+    use crate::commit::file_lock::acquire_for_paths_with_timeout;
+    use crate::{
+        EditServices, VerifyRequest, VerifyResult, VerifyRunner, run_apply_edits_with_services,
+    };
+    use agyrs_core::paths::canonicalize_best_effort;
+    use agyrs_core::process::ExecOutput;
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+    use agyrs_verify::prepare_executed_verify;
+    use parking_lot::Mutex;
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::sync::OnceLock;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ContendedFailVerifyRunner {
+        target: PathBuf,
+        failing_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl VerifyRunner for ContendedFailVerifyRunner {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            let target = self.target.clone();
+            let failing_tx = self.failing_tx.lock().take();
+            let release_rx = self.release_rx.lock().take();
+            Box::pin(async move {
+                let (locked_tx, locked_rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _guard =
+                        acquire_for_paths_with_timeout(&[target.as_path()], Duration::from_secs(5))
+                            .expect("acquire contended file lock for rollback");
+                    let _ = locked_tx.send(());
+                    if let Some(rx) = release_rx {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                });
+                locked_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("lock thread must hold file lock before verify returns");
+                if let Some(tx) = failing_tx {
+                    let _ = tx.send(());
+                }
+                let output = ExecOutput {
+                    stdout: String::new(),
+                    stderr: "verify failed".to_owned(),
+                    exit_code: Some(1),
+                    error: None,
+                    timed_out: false,
+                };
+                VerifyResult {
+                    executed: prepare_executed_verify(
+                        request.command,
+                        output,
+                        5,
+                        request.max_bytes,
+                    ),
+                    job_id: None,
+                    log_id: None,
+                    pending_log: None,
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    static DROPPED_VERIFY_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = DROPPED_VERIFY_ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let dir = TestDir::new("dropped-verify-rollback-cache");
+    let file = canonicalize_best_effort(dir.path()).join("lib.rs");
+    let orig_src = "pub fn value() -> i32 {\n    1\n}\n";
+    let edited_src = "pub fn value() -> i32 {\n    2\n}\n";
+    fs::write(&file, orig_src).expect("seed lib.rs");
+
+    let repo = engine.get_or_create_repo(dir.path());
+    repo.sync_if_needed(true);
+    let orig_fp = FileFingerprint::from_path(&file).expect("orig fp");
+    engine.ast_cache().put_outline_canonical(
+        &file,
+        orig_fp,
+        Arc::from(orig_src),
+        Arc::new(Vec::new()),
+    );
+
+    let (failing_tx, failing_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let runner = ContendedFailVerifyRunner {
+        target: file.clone(),
+        failing_tx: Mutex::new(Some(failing_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    };
+
+    let dir_path = dir.path().to_path_buf();
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let mut apply_fut = Box::pin(run_apply_edits_with_services(
+        json!({
+            "edits": [{ "path": "lib.rs", "hunks": [{ "target": "1", "replacement": "2" }] }],
+            "verify": "dummy-fail",
+            "rollback_on_verify_fail": true
+        }),
+        &dir_path,
+        cfg,
+        None,
+        EditServices {
+            verify_runner: Some(&runner),
+            ..Default::default()
+        },
+    ));
+
+    // Poll `apply_fut` until commit + initial `notify_paths_mutated` + verify failure occur,
+    // and let `spawn_blocking` enter the contended rollback lock wait before dropping `apply_fut`.
+    tokio::select! {
+        _ = &mut apply_fut => panic!("apply_edits should still be blocked on rollback file lock"),
+        _ = async {
+            while failing_rx.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        } => {}
+    }
+
+    // Confirm phase 2 committed `edited_src` on disk and marked the repo dirty; sync the index
+    // and populate AST/diff caches for `edited_src` before dropping `apply_fut` mid-rollback.
+    repo.sync_if_needed(true);
+    let edited_fp = FileFingerprint::from_path(&file).expect("edited fp");
+    engine.ast_cache().put_outline_canonical(
+        &file,
+        edited_fp,
+        Arc::from(edited_src),
+        Arc::new(Vec::new()),
+    );
+    let diff_key = "dropped-verify-rollback-cache-k".to_string();
+    engine.put_diff_cache(diff_key.clone(), "stale-diff".to_string());
+    {
+        let st = repo.read_state();
+        let idx = st.lookup_abs_idx(&file).expect("tracked file in repo");
+        assert_eq!(st.files[idx].text.as_deref(), Some(edited_src));
+    }
+
+    // Simulate outer MCP deadline dropping the `apply_edits` future mid-rollback.
+    drop(apply_fut);
+    let _ = release_tx.send(());
+
+    // Poll until background `spawn_blocking` finishes disk rollback AND calls `notify_paths_mutated`
+    // (evicting the stale `edited_fp` AST entry and `diff_cache`, and enqueueing `dirty_paths`).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let disk_ok = fs::read_to_string(&file).ok().as_deref() == Some(orig_src);
+        let ast_evicted = engine
+            .ast_cache()
+            .get_outline_canonical(&file, edited_fp)
+            .is_none();
+        let diff_evicted = engine.get_diff_cache(&diff_key).is_none();
+        if disk_ok && ast_evicted && diff_evicted {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for detached spawn_blocking rollback to sync WorkspaceEngine (disk_ok={disk_ok}, ast_evicted={ast_evicted}, diff_evicted={diff_evicted})"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Subsequent WorkspaceEngine sync drains the write-through dirty path back to `orig_src`.
+    repo.sync_if_needed(true);
+    {
+        let st = repo.read_state();
+        let idx = st.lookup_abs_idx(&file).expect("tracked file in repo");
+        assert_eq!(st.files[idx].text.as_deref(), Some(orig_src));
+    }
+}

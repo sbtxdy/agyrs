@@ -324,3 +324,130 @@ async fn verify_in_flight_count_tracks_active_and_queued_verify_runs() {
     svc.close().await;
     std::fs::remove_dir_all(dir).expect("remove test directory");
 }
+
+#[tokio::test]
+async fn inline_verify_and_pwsh_which_demote_windowsapps_like_exec() {
+    use crate::diag::{DoctorQuery, WhichShell, diagnose_host};
+    use crate::env::{effective_process_path, has_windowsapps_on_path};
+
+    let host_path = effective_process_path(false);
+    if !has_windowsapps_on_path(&host_path) {
+        let _ = crate::shared::require_env_test(
+            "inline_verify_and_pwsh_which_demote_windowsapps_like_exec: Microsoft\\WindowsApps not on host PATH",
+        );
+        return;
+    }
+    let Ok(expected_py) =
+        detect_python(false, Duration::from_secs(3), CancellationToken::new()).await
+    else {
+        let _ = crate::shared::require_env_test(
+            "inline_verify_and_pwsh_which_demote_windowsapps_like_exec: real Python unavailable",
+        );
+        return;
+    };
+    if detect_pwsh(true, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test(
+            "inline_verify_and_pwsh_which_demote_windowsapps_like_exec: PowerShell 7 unavailable",
+        );
+        return;
+    }
+
+    let expected_py_dir = expected_py.parent().expect("python exe has parent dir");
+    let norm = |s: &str| {
+        s.trim()
+            .trim_matches('"')
+            .trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let expected_norm = norm(&expected_py_dir.to_string_lossy());
+    let assert_demoted = |label: &str, path_val: &str| {
+        let entries: Vec<&str> = path_val
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let py_pos = entries
+            .iter()
+            .position(|e| norm(e) == expected_norm)
+            .unwrap_or_else(|| {
+                panic!("{label}: real Python dir ({expected_norm}) missing in PATH: {path_val}")
+            });
+        let wa_pos = entries
+            .iter()
+            .position(|e| has_windowsapps_on_path(e))
+            .unwrap_or_else(|| panic!("{label}: WindowsApps missing in PATH: {path_val}"));
+        assert!(
+            py_pos < wa_pos,
+            "{label}: expected real Python dir before WindowsApps in PATH: {path_val}"
+        );
+    };
+
+    struct TempDirCleanup(std::path::PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("agyrs-verify-winapps-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    let _cleanup = TempDirCleanup(dir.clone());
+    let svc = test_service(&dir);
+
+    for (runtime, cmd, label) in [
+        (Runtime::Pwsh, "$env:PATH", "inline_verify(pwsh)"),
+        (
+            Runtime::Python,
+            "import os; print(os.environ.get('PATH', ''))",
+            "inline_verify(python)",
+        ),
+    ] {
+        let mut req = request(&dir, cmd, Duration::from_secs(15));
+        req.runtime = Some(runtime);
+        req.capture_bytes = 16_384;
+        req.retain_log = false;
+        let out = svc
+            .execute_inline_verify(req, CancellationToken::new())
+            .await;
+        assert_eq!(out.exit_code, Some(0), "{label} failed: {out:?}");
+        assert_demoted(label, out.stdout.trim());
+    }
+
+    let report = diagnose_host(
+        DoctorQuery {
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            which: Some("python".to_string()),
+            which_shell: Some(WhichShell::Pwsh),
+            one_shot: false,
+        },
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(report.ok, "pwsh which python failed: {report:?}");
+    let lookup = report.which.expect("which lookup");
+    let selected = lookup
+        .selected_path
+        .as_deref()
+        .expect("selected python path");
+    assert!(
+        !has_windowsapps_on_path(selected),
+        "pwsh --which python must not pick WindowsApps placeholder/alias: {selected:?} (paths={:?})",
+        lookup.paths
+    );
+    assert_eq!(
+        Path::new(selected)
+            .parent()
+            .map(|p| norm(&p.to_string_lossy()))
+            .as_deref(),
+        Some(expected_norm.as_str()),
+        "pwsh --which python should match real Python dir: {selected:?}"
+    );
+
+    svc.close().await;
+}

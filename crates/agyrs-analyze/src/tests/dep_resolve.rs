@@ -1093,3 +1093,80 @@ mod plat;
         ResolvedImport::External("outer/missing".to_string())
     );
 }
+
+#[test]
+fn root_tsconfig_base_url_dot_resolves_bare_imports_without_paths() {
+    let imp = |spec: &str| ImportedModule {
+        specifier: spec.to_string(),
+        kind: "import".to_string(),
+        line: 1,
+        end_line: 1,
+        is_reexport: false,
+    };
+
+    // 1. Root tsconfig.json with `"baseUrl": "."` and NO `"paths"` resolves root-relative bare imports.
+    let ts_dir = TempDirGuard::new("resolve-root-baseurl-dot");
+    ts_dir.write(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": "." } }"#,
+    );
+    let known: HashSet<String> = [
+        "src/app.ts",
+        "src/db.ts",
+        "components/Button.tsx",
+        "packages/app/src/page.ts",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    let ts_ctx = ImportResolver::build(ts_dir.path(), known.clone());
+    assert_eq!(
+        ts_ctx.resolve("src/app.ts", &imp("src/db")),
+        ResolvedImport::Local(vec!["src/db.ts".to_string()])
+    );
+    assert_eq!(
+        ts_ctx.resolve("packages/app/src/page.ts", &imp("components/Button")),
+        ResolvedImport::Local(vec!["components/Button.tsx".to_string()])
+    );
+    assert_eq!(
+        ts_ctx.resolve("src/app.ts", &imp("react")),
+        ResolvedImport::External("react".to_string())
+    );
+
+    // 2. Root jsconfig.json with `"baseUrl": "./"` and subpackage extending a root base config.
+    let js_dir = TempDirGuard::new("resolve-root-jsconfig-extends");
+    js_dir.write(
+        "jsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": "./" } }"#,
+    );
+    js_dir.write(
+        "tsconfig.base.json",
+        r#"{ "compilerOptions": { "baseUrl": "." } }"#,
+    );
+    js_dir.write(
+        "packages/app/tsconfig.json",
+        r#"{ "extends": "../../tsconfig.base.json" }"#,
+    );
+    let js_ctx = ImportResolver::build(js_dir.path(), known.clone());
+    assert_eq!(
+        js_ctx.resolve("packages/app/src/page.ts", &imp("src/db")),
+        ResolvedImport::Local(vec!["src/db.ts".to_string()])
+    );
+    assert_eq!(
+        js_ctx.resolve("src/app.ts", &imp("lodash")),
+        ResolvedImport::External("lodash".to_string())
+    );
+
+    // 3. Literal empty `"baseUrl": ""` must STILL be ignored.
+    let empty_dir = TempDirGuard::new("resolve-root-baseurl-empty");
+    empty_dir.write(
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": "" } }"#,
+    );
+    let empty_ctx = ImportResolver::build(empty_dir.path(), known);
+    assert_eq!(
+        empty_ctx.resolve("src/app.ts", &imp("src/db")),
+        ResolvedImport::External("src/db".to_string())
+    );
+}

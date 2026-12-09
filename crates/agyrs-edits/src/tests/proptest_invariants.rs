@@ -1,21 +1,33 @@
 //! Lightweight `proptest!` property-based invariants for `eol_splice`, `patch_parse`,
 //! `reindent`, and `regex_match`.
 
+use crate::commit::fs_ops::DirCaseCache;
+use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
+use crate::lock_diagnostics::LockConflicts;
 use crate::parse::patch_parse::parse_patch;
+use crate::plan::anchored::{convert_spans_to_line_insertions, match_anchored_range_hunk};
 use crate::plan::diagnostics::compute_line_starts;
 use crate::plan::eol_splice::apply_spans_lossless_bytes;
 use crate::plan::hunk_plan::plan_hunks_for_content;
-use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome, match_trailing_ws_fallback};
+use crate::plan::matcher::{
+    HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, match_ignore_indent_fallback,
+    match_trailing_ws_fallback,
+};
+use crate::plan::planner::HunkOptions;
 use crate::plan::regex_match::match_regex_hunk;
 use crate::plan::reindent::{
     FileIndentStyle, detect_file_indent_step, get_leading_whitespace, reindent_replacement,
 };
-use crate::types::{EditHunk, MatchSpan};
+use crate::plan::rename_plan::plan_rename_batch;
+use crate::tests::TestDir;
+use crate::types::{EditHunk, InsertMode, MatchSpan, MergedEditEntry};
 use agyrs_core::encoding::{
     DetectedEncoding, RequestedEncoding, decode_text_buffer, encode_text_buffer_strict,
 };
 use proptest::prelude::*;
 use similar::TextDiff;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 
 fn lite_cfg() -> ProptestConfig {
     ProptestConfig {
@@ -590,5 +602,359 @@ proptest! {
                 "expected None for content={content:?}, target={target:?}"
             );
         }
+    }
+
+    #[test]
+    fn anchored_range_and_line_insertion_preserve_boundaries_and_lines(
+        prefix_bodies in prop::collection::vec("[a-z0-9_]{2,8}", 0..4),
+        mid_bodies in prop::collection::vec("[a-z0-9_]{2,8}", 0..4),
+        tail_bodies in prop::collection::vec("[a-z0-9_]{2,8}", 0..4),
+        rep_bodies in prop::collection::vec("[a-z0-9_]{2,8}", 1..4),
+        anchor_indent in indent_prefix_strategy(),
+        target_indent in indent_prefix_strategy(),
+        ignore_indentation in any::<bool>(),
+        trailing_nl in any::<bool>(),
+        insert_after in any::<bool>(),
+    ) {
+        let prefix_lines: Vec<String> = prefix_bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("PRE_{i}_{b}"))
+            .collect();
+        let start_line = format!("{anchor_indent}START_ANCHOR");
+        let mid_lines: Vec<String> = mid_bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("{anchor_indent}MID_{i}_{b}"))
+            .collect();
+        let end_line = format!("{anchor_indent}END_ANCHOR");
+        let tail_lines: Vec<String> = tail_bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("TAIL_{i}_{b}"))
+            .collect();
+
+        let mut all_lines = Vec::new();
+        all_lines.extend(prefix_lines.iter().cloned());
+        all_lines.push(start_line.clone());
+        all_lines.extend(mid_lines.iter().cloned());
+        all_lines.push(end_line.clone());
+        all_lines.extend(tail_lines.iter().cloned());
+
+        let mut content = all_lines.join("\n");
+        if trailing_nl {
+            content.push('\n');
+        }
+        let line_starts = compute_line_starts(&content);
+
+        // 1. Anchored range replacement (`target` + `end_target`) preserves untouched lines verbatim.
+        let target_start = if ignore_indentation {
+            format!("{target_indent}START_ANCHOR")
+        } else {
+            start_line.clone()
+        };
+        let target_end = if ignore_indentation {
+            format!("{target_indent}END_ANCHOR")
+        } else {
+            end_line.clone()
+        };
+        let rep_raw = rep_bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| format!("REP_{i}_{b}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hunk = EditHunk {
+            target: target_start.clone(),
+            end_target: Some(target_end),
+            replacement: rep_raw.clone(),
+            ignore_indentation,
+            ..Default::default()
+        };
+        let ctx = HunkMatchContext {
+            normalized_content: &content,
+            line_starts: &line_starts,
+            window_start: 0,
+            window_end: content.len(),
+            norm_target: &target_start,
+            norm_replacement: &rep_raw,
+            hunk: &hunk,
+            idx: 0,
+            display_path: "prop.txt",
+            has_range: false,
+            range_note: "",
+        };
+        match match_anchored_range_hunk(&ctx, hunk.end_target.as_deref().unwrap()) {
+            SingleHunkOutcome::Matched { spans, .. } => {
+                prop_assert_eq!(spans.len(), 1);
+                let sp = &spans[0];
+                let out_bytes = apply_spans_lossless_bytes(
+                    content.as_bytes(),
+                    &content,
+                    &content,
+                    &spans,
+                    DetectedEncoding::Utf8,
+                    false,
+                    "prop.txt",
+                )
+                .expect("splice anchored range");
+                let out_str = String::from_utf8(out_bytes).expect("utf8");
+                let mut expected_lines = Vec::new();
+                expected_lines.extend(prefix_lines.iter().cloned());
+                for line in sp.replacement.lines() {
+                    expected_lines.push(line.to_string());
+                }
+                expected_lines.extend(tail_lines.iter().cloned());
+                let mut expected = expected_lines.join("\n");
+                if trailing_nl {
+                    expected.push('\n');
+                }
+                prop_assert_eq!(out_str, expected);
+            }
+            SingleHunkOutcome::Error(err) => {
+                prop_assert!(false, "anchored range failed unexpectedly: {err}");
+            }
+        }
+
+        // 2. Line insertion (`Before` / `After`) preserves all original lines verbatim.
+        let mode = if insert_after {
+            InsertMode::After
+        } else {
+            InsertMode::Before
+        };
+        let anchor_offset = content.find("START_ANCHOR").expect("start anchor");
+        let ins_spans = convert_spans_to_line_insertions(
+            vec![MatchSpan {
+                start: anchor_offset,
+                end: anchor_offset + "START_ANCHOR".len(),
+                replacement: rep_raw.clone(),
+                hunk_index: 0,
+            }],
+            &content,
+            &line_starts,
+            mode,
+        );
+        let ins_bytes = apply_spans_lossless_bytes(
+            content.as_bytes(),
+            &content,
+            &content,
+            &ins_spans,
+            DetectedEncoding::Utf8,
+            false,
+            "prop.txt",
+        )
+        .expect("splice line insertion");
+        let ins_str = String::from_utf8(ins_bytes).expect("utf8");
+        let start_pos = prefix_lines.len();
+        let insert_at = if insert_after { start_pos + 1 } else { start_pos };
+        let mut expected_ins = Vec::new();
+        expected_ins.extend(all_lines[..insert_at].iter().cloned());
+        expected_ins.extend(rep_raw.lines().map(str::to_string));
+        expected_ins.extend(all_lines[insert_at..].iter().cloned());
+        let mut expected_ins_str = expected_ins.join("\n");
+        if trailing_nl {
+            expected_ins_str.push('\n');
+        }
+        prop_assert_eq!(ins_str, expected_ins_str);
+    }
+
+    #[test]
+    fn ignore_indent_fallback_recovers_arbitrary_reindented_blocks_and_rejects_ambiguous(
+        block_bodies in prop::collection::vec("[a-z]{2,6}_[0-9]{1,3}", 2..5),
+        file_indent in indent_prefix_strategy(),
+        target_indent in indent_prefix_strategy(),
+        rel_nested in prop::collection::vec(0usize..=2, 2..5),
+        trailing_nl in any::<bool>(),
+    ) {
+        let render_block = |base: &str| -> Vec<String> {
+            block_bodies
+                .iter()
+                .enumerate()
+                .map(|(i, body)| {
+                    let extra = "  ".repeat(rel_nested[i % rel_nested.len()]);
+                    format!("{base}{extra}BLK_{i}_{body}")
+                })
+                .collect()
+        };
+        let file_block = render_block(&file_indent);
+        let target_block = render_block(&target_indent);
+
+        let mut unique_lines = vec!["HEADER_LINE".to_string()];
+        unique_lines.extend(file_block.iter().cloned());
+        unique_lines.push("FOOTER_LINE".to_string());
+        let mut unique_content = unique_lines.join("\n");
+        if trailing_nl {
+            unique_content.push('\n');
+        }
+
+        let target_str = target_block.join("\n");
+        let unique_starts = compute_line_starts(&unique_content);
+        let hunk = EditHunk {
+            target: target_str.clone(),
+            replacement: target_str.clone(),
+            ignore_indentation: true,
+            ..Default::default()
+        };
+        let ctx_unique = HunkMatchContext {
+            normalized_content: &unique_content,
+            line_starts: &unique_starts,
+            window_start: 0,
+            window_end: unique_content.len(),
+            norm_target: &target_str,
+            norm_replacement: &target_str,
+            hunk: &hunk,
+            idx: 0,
+            display_path: "prop.txt",
+            has_range: false,
+            range_note: "",
+        };
+        match match_ignore_indent_fallback(&ctx_unique) {
+            IgnoreIndentOutcome::Matched { spans, .. } => {
+                prop_assert_eq!(spans.len(), 1);
+                let sp = &spans[0];
+                prop_assert_eq!(&unique_content[sp.start..sp.end], file_block.join("\n"));
+            }
+            other => {
+                prop_assert!(
+                    false,
+                    "expected unique ignore_indentation match, got {:?}",
+                    match other {
+                        IgnoreIndentOutcome::Error(e) => e,
+                        IgnoreIndentOutcome::None => "None".to_string(),
+                        IgnoreIndentOutcome::Matched { .. } => unreachable!(),
+                    }
+                );
+            }
+        }
+
+        // Duplicate block with differing indentation must return ambiguity Error (not silent pick).
+        let mut dup_lines = vec!["HEADER".to_string()];
+        dup_lines.extend(file_block);
+        dup_lines.push("SEP".to_string());
+        dup_lines.extend(render_block("    \t"));
+        let dup_content = format!("{}\n", dup_lines.join("\n"));
+        let dup_starts = compute_line_starts(&dup_content);
+        let ctx_dup = HunkMatchContext {
+            normalized_content: &dup_content,
+            line_starts: &dup_starts,
+            window_start: 0,
+            window_end: dup_content.len(),
+            norm_target: &target_str,
+            norm_replacement: &target_str,
+            hunk: &hunk,
+            idx: 0,
+            display_path: "prop.txt",
+            has_range: false,
+            range_note: "",
+        };
+        prop_assert!(
+            matches!(match_ignore_indent_fallback(&ctx_dup), IgnoreIndentOutcome::Error(_)),
+            "duplicate blocks under ignore_indentation must error as ambiguous"
+        );
+    }
+
+    #[test]
+    fn plan_rename_batch_cycles_and_chains_commit_and_rollback_losslessly(
+        perm_seed in prop::collection::vec(0usize..16, 2..6),
+        chain_tail in any::<bool>(),
+    ) {
+        let n = perm_seed.len();
+        let dir = TestDir::new("prop-rename-batch");
+        let mut initial_state: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let names: Vec<String> = (0..n).map(|i| format!("f_{i}.txt")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let bytes = format!("payload-{i}-unique\n").into_bytes();
+            fs::write(dir.path().join(name), &bytes).expect("seed file");
+            initial_state.insert(name.clone(), bytes);
+        }
+
+        // Build a valid permutation of 0..n via Fisher-Yates using `perm_seed`.
+        let mut perm: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = perm_seed[i] % (i + 1);
+            perm.swap(i, j);
+        }
+
+        let mut entries: Vec<MergedEditEntry> = Vec::new();
+        let mut expected_after: BTreeMap<String, Vec<u8>> = initial_state.clone();
+        for (src_idx, &dst_idx) in perm.iter().enumerate() {
+            if src_idx == dst_idx {
+                continue;
+            }
+            let src_rel = &names[src_idx];
+            let dst_rel = if chain_tail && dst_idx == 0 {
+                // Redirect the target of whoever maps to 0 out to a fresh `chain_dst.txt`
+                // so we cover acyclic chains simultaneously with cycles on remaining nodes.
+                "chain_dst.txt".to_string()
+            } else {
+                names[dst_idx].clone()
+            };
+            let src_abs = dir.path().join(src_rel);
+            let dst_abs = dir.path().join(&dst_rel);
+            entries.push(MergedEditEntry {
+                request_indices: vec![entries.len()],
+                expected_rev: None,
+                abs_path: src_abs.clone(),
+                write_target_path: src_abs,
+                rel_path: src_rel.clone(),
+                create: None,
+                overwrite: false,
+                delete: false,
+                rename_to_abs: Some(dst_abs.clone()),
+                rename_target_path: Some(dst_abs),
+                rename_rel_path: Some(dst_rel.clone()),
+                hunks: Vec::new(),
+            });
+        }
+        prop_assume!(!entries.is_empty());
+
+        for e in &entries {
+            expected_after.remove(&e.rel_path);
+        }
+        for e in &entries {
+            let dst_rel = e.rename_rel_path.as_ref().unwrap().clone();
+            expected_after.insert(dst_rel, initial_state[&e.rel_path].clone());
+        }
+
+        let refs: Vec<&MergedEditEntry> = entries.iter().collect();
+        let mut plans = Vec::new();
+        let mut vacated = HashSet::new();
+        let mut errors = Vec::new();
+        let conflicts = LockConflicts::default();
+        let dir_cache = DirCaseCache::default();
+        plan_rename_batch(
+            &refs,
+            &mut plans,
+            &mut vacated,
+            &mut errors,
+            HunkOptions::default(),
+            &conflicts,
+            &dir_cache,
+        );
+        prop_assert!(errors.is_empty(), "plan_rename_batch errors: {errors:?}");
+        prop_assert_eq!(plans.len(), entries.len());
+
+        let receipt = commit_planned_writes(&plans, &conflicts).expect("commit rename batch");
+        for (rel, expected_bytes) in &expected_after {
+            prop_assert_eq!(
+                fs::read(dir.path().join(rel)).expect("read post-commit"),
+                expected_bytes.as_slice()
+            );
+        }
+        for src_name in initial_state.keys() {
+            if !expected_after.contains_key(src_name) {
+                prop_assert!(!dir.path().join(src_name).exists());
+            }
+        }
+
+        let rb_failures = rollback_committed_receipt(&receipt, &plans, &conflicts);
+        prop_assert!(rb_failures.is_empty(), "rollback failures: {rb_failures:?}");
+        for (rel, orig_bytes) in &initial_state {
+            prop_assert_eq!(
+                fs::read(dir.path().join(rel)).expect("read post-rollback"),
+                orig_bytes.as_slice()
+            );
+        }
+        prop_assert!(!dir.path().join("chain_dst.txt").exists());
     }
 }

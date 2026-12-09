@@ -85,6 +85,10 @@ impl ImportResolver {
         self.known_files.contains(rel)
     }
 
+    pub(crate) fn known_files(&self) -> &HashSet<String> {
+        &self.known_files
+    }
+
     pub(crate) fn extra_config_files_stale(&self) -> bool {
         self.ts_config.as_ref().is_some_and(TsConfigPaths::is_stale)
     }

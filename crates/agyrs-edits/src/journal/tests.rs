@@ -2461,3 +2461,363 @@ async fn checkpoint_accepts_json_null_for_optional_booleans_and_strings() {
     }));
     assert!(bad.is_err(), "non-boolean string must still be rejected");
 }
+
+fn read_workspace_tree(root: &Path) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        files: &mut BTreeMap<String, Vec<u8>>,
+        dirs: &mut BTreeSet<String>,
+    ) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = agyrs_core::paths::rel_posix_under(base, &path).expect("rel path");
+            let meta = fs::symlink_metadata(&path).expect("meta");
+            if meta.is_dir() {
+                dirs.insert(rel);
+                walk(base, &path, files, dirs);
+            } else {
+                files.insert(rel, fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    let mut dirs = BTreeSet::new();
+    walk(root, root, &mut files, &mut dirs);
+    (files, dirs)
+}
+
+fn expected_parent_dirs(files: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    for rel in files.keys() {
+        let mut cur = rel.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            dirs.insert(parent.to_string());
+            cur = parent;
+        }
+    }
+    dirs
+}
+
+fn tree_fold_key(rel: &str) -> String {
+    if cfg!(windows) {
+        rel.to_ascii_lowercase()
+    } else {
+        rel.to_string()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DetachedNestedStep {
+    Create { slot: usize, len: usize, fill: u8 },
+    Modify { slot: usize, len: usize, fill: u8 },
+    Delete { slot: usize },
+    CaseFlip,
+    Mark,
+    Rollback { target_pick: usize },
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn checkpoint_execute_detached_matches_model_with_nested_dirs_and_case_renames(
+        seed_mask in 0u8..16u8,
+        steps in prop::collection::vec(
+            prop_oneof![
+                (0usize..4usize, 16usize..120usize, b'a'..=b'z')
+                    .prop_map(|(slot, len, fill)| DetachedNestedStep::Create { slot, len, fill }),
+                (0usize..4usize, 16usize..120usize, b'a'..=b'z')
+                    .prop_map(|(slot, len, fill)| DetachedNestedStep::Modify { slot, len, fill }),
+                (0usize..4usize).prop_map(|slot| DetachedNestedStep::Delete { slot }),
+                Just(DetachedNestedStep::CaseFlip),
+                Just(DetachedNestedStep::Mark),
+                (0usize..16usize).prop_map(|target_pick| DetachedNestedStep::Rollback { target_pick }),
+            ],
+            4..=10,
+        )
+    ) {
+        use std::sync::OnceLock;
+
+        let local_session: super::Mutex<Option<super::Session>> = super::Mutex::new(None);
+
+        static DETACHED_PROP_ENGINE: OnceLock<agyrs_core::workspace::WorkspaceEngine> =
+            OnceLock::new();
+        let engine = DETACHED_PROP_ENGINE.get_or_init(agyrs_core::workspace::WorkspaceEngine::new_default);
+        let prop_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+        let dir = TestDir::new("journal-detached-nested");
+        let root = dir.path().join("ws");
+        fs::create_dir_all(&root).expect("mkdir ws");
+        let canon_root = agyrs_core::paths::canonicalize_best_effort(&root);
+        let scope = restore::RestoreScope {
+            norm_root: &root,
+            canon_root: &canon_root,
+            allow_outside_cwd: false,
+            extra_writable_dirs: &[],
+        };
+        let locks = LockConflicts::default();
+
+        let slots = [
+            "top.txt",
+            "sub/a.txt",
+            "sub/deep/b.txt",
+            "sub/Case.txt",
+        ];
+        let mut current_mem: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+        for (idx, rel) in slots.iter().enumerate() {
+            if (seed_mask & (1 << idx)) != 0 {
+                let p = root.join(rel);
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).expect("mkdir seed parent");
+                }
+                let bytes = vec![b'0' + idx as u8; 24];
+                fs::write(&p, &bytes).expect("seed file");
+                current_mem.insert(tree_fold_key(rel), ((*rel).to_string(), bytes));
+            }
+        }
+
+        let to_flat = |m: &BTreeMap<String, (String, Vec<u8>)>| -> BTreeMap<String, Vec<u8>> {
+            m.values().map(|(rel, b)| (rel.clone(), b.clone())).collect()
+        };
+        let initial_flat = to_flat(&current_mem);
+        let mut model_dirs: BTreeSet<String> = expected_parent_dirs(&initial_flat);
+        let mut snapshots: Vec<BTreeMap<String, Vec<u8>>> = vec![initial_flat];
+        let mut dir_snapshots: Vec<BTreeSet<String>> = vec![model_dirs.clone()];
+        let mut labels: Vec<String> = Vec::new();
+        let mut next_tx: u64 = 0;
+
+        for (step_idx, step) in steps.into_iter().enumerate() {
+            match step {
+                DetachedNestedStep::Create { slot, len, fill } => {
+                    let rel = slots[slot % slots.len()];
+                    let fk = tree_fold_key(rel);
+                    if current_mem.contains_key(&fk) {
+                        continue;
+                    }
+                    let path = canon_root.join(rel);
+                    let bytes = vec![fill; len];
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, rel.into());
+                    p.existed = false;
+                    p.created = true;
+                    p.new_bytes = bytes.clone();
+                    let rec = crate::commit::transaction::commit_planned_writes(
+                        std::slice::from_ref(&p),
+                        &locks,
+                    )
+                    .expect("commit nested create");
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
+                    next_tx = recorded.id().expect("recorded create tx");
+                    current_mem.insert(fk, (rel.to_string(), bytes));
+                    let flat = to_flat(&current_mem);
+                    model_dirs.extend(expected_parent_dirs(&flat));
+                    snapshots.push(flat);
+                    dir_snapshots.push(model_dirs.clone());
+                    prop_assert_eq!(next_tx as usize, snapshots.len() - 1);
+                }
+                DetachedNestedStep::Modify { slot, len, fill } => {
+                    let rel_default = slots[slot % slots.len()];
+                    let fk = tree_fold_key(rel_default);
+                    let Some((exact_rel, orig)) = current_mem.get(&fk).cloned() else {
+                        continue;
+                    };
+                    let path = canon_root.join(&exact_rel);
+                    let mut bytes = vec![fill; len];
+                    if bytes == orig {
+                        bytes.push(b'!');
+                    }
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, exact_rel.clone());
+                    p.existed = true;
+                    p.original_bytes = Some(orig);
+                    p.new_bytes = bytes.clone();
+                    let rec = crate::commit::transaction::commit_planned_writes(
+                        std::slice::from_ref(&p),
+                        &locks,
+                    )
+                    .expect("commit nested modify");
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
+                    next_tx = recorded.id().expect("recorded modify tx");
+                    current_mem.insert(fk, (exact_rel, bytes));
+                    snapshots.push(to_flat(&current_mem));
+                    dir_snapshots.push(model_dirs.clone());
+                    prop_assert_eq!(next_tx as usize, snapshots.len() - 1);
+                }
+                DetachedNestedStep::Delete { slot } => {
+                    let rel_default = slots[slot % slots.len()];
+                    let fk = tree_fold_key(rel_default);
+                    let Some((exact_rel, orig)) = current_mem.get(&fk).cloned() else {
+                        continue;
+                    };
+                    let path = canon_root.join(&exact_rel);
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Delete, path, exact_rel);
+                    p.existed = true;
+                    p.original_bytes = Some(orig);
+                    let rec = crate::commit::transaction::commit_planned_writes(
+                        std::slice::from_ref(&p),
+                        &locks,
+                    )
+                    .expect("commit nested delete");
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
+                    next_tx = recorded.id().expect("recorded delete tx");
+                    current_mem.remove(&fk);
+                    snapshots.push(to_flat(&current_mem));
+                    dir_snapshots.push(model_dirs.clone());
+                    prop_assert_eq!(next_tx as usize, snapshots.len() - 1);
+                }
+                DetachedNestedStep::CaseFlip => {
+                    let fk = tree_fold_key("sub/Case.txt");
+                    let Some((exact_rel, orig)) = current_mem.get(&fk).cloned() else {
+                        continue;
+                    };
+                    let new_rel = if exact_rel == "sub/Case.txt" {
+                        "sub/case.txt"
+                    } else {
+                        "sub/Case.txt"
+                    };
+                    let src_path = canon_root.join(&exact_rel);
+                    let dst_path = canon_root.join(new_rel);
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Rename, src_path, exact_rel);
+                    p.rename_target_path = Some(dst_path);
+                    p.rename_rel_path = Some(new_rel.to_string());
+                    p.is_case_only_rename = true;
+                    p.existed = true;
+                    p.original_bytes = Some(orig.clone());
+                    p.original_meta = Some(crate::plan::planner::cas_meta_from_fs(
+                        &fs::metadata(canon_root.join(if new_rel == "sub/case.txt" {
+                            "sub/Case.txt"
+                        } else {
+                            "sub/case.txt"
+                        }))
+                        .expect("case flip meta"),
+                    ));
+                    p.new_bytes = orig.clone();
+                    let rec = crate::commit::transaction::commit_planned_writes(
+                        std::slice::from_ref(&p),
+                        &locks,
+                    )
+                    .expect("commit nested case flip");
+                    let recorded = Recorded::capture_in(
+                        &local_session,
+                        &[p],
+                        &rec.created_dirs(),
+                        &canon_root,
+                        true,
+                        false,
+                    );
+                    next_tx = recorded.id().expect("recorded case flip tx");
+                    current_mem.insert(fk, (new_rel.to_string(), orig));
+                    snapshots.push(to_flat(&current_mem));
+                    dir_snapshots.push(model_dirs.clone());
+                    prop_assert_eq!(next_tx as usize, snapshots.len() - 1);
+                }
+                DetachedNestedStep::Mark => {
+                    let lbl = format!("m_{step_idx}");
+                    let msg = Request {
+                        action: Action::Mark,
+                        _cwd: None,
+                        label: Some(lbl.clone()),
+                        target: None,
+                        paths: None,
+                        dry_run: false,
+                        force: false,
+                    }
+                    .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks)
+                    .expect("detached mark succeeds");
+                    prop_assert!(msg.contains(&lbl));
+                    labels.push(lbl);
+                }
+                DetachedNestedStep::Rollback { target_pick } => {
+                    let mut targets: Vec<String> = vec!["last".into(), "initial".into()];
+                    for id in 0..=next_tx {
+                        targets.push(format!("t{id:03}"));
+                    }
+                    targets.extend(labels.iter().cloned());
+                    let target = targets[target_pick % targets.len()].clone();
+
+                    let resolved_id =
+                        with_session_in(&local_session, Some(&canon_root), |s| s.resolve(&canon_root, &target));
+                    let rb_res = Request {
+                        action: Action::Rollback,
+                        _cwd: None,
+                        label: None,
+                        target: Some(target.clone()),
+                        paths: None,
+                        dry_run: false,
+                        force: false,
+                    }
+                    .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks);
+
+                    match resolved_id {
+                        Err(_) => {
+                            prop_assert!(rb_res.is_err());
+                        }
+                        Ok(target_id) => {
+                            let expected = &snapshots[target_id as usize];
+                            let expected_dirs = &dir_snapshots[target_id as usize];
+                            let _msg = rb_res.unwrap_or_else(|e| {
+                                panic!("execute_detached rollback to {target} (id={target_id}) failed: {e}")
+                            });
+                            let (disk_files, disk_dirs) = read_workspace_tree(&root);
+                            prop_assert_eq!(&disk_files, expected, "target={}", target);
+                            prop_assert_eq!(
+                                &disk_dirs,
+                                expected_dirs,
+                                "directory mismatch after rollback to {}",
+                                target
+                            );
+                            current_mem = expected
+                                .iter()
+                                .map(|(rel, b)| (tree_fold_key(rel), (rel.clone(), b.clone())))
+                                .collect();
+                            model_dirs = expected_dirs.clone();
+                            let latest_now =
+                                with_session_in(&local_session, Some(&canon_root), |s| Ok(s.latest))
+                                    .expect("read latest");
+                            while (snapshots.len() as u64) <= latest_now {
+                                snapshots.push(to_flat(&current_mem));
+                                dir_snapshots.push(model_dirs.clone());
+                            }
+                            next_tx = latest_now;
+                        }
+                    }
+                }
+            }
+
+            let expected_now = to_flat(&current_mem);
+            let (disk_files, disk_dirs) = read_workspace_tree(&root);
+            prop_assert_eq!(&disk_files, &expected_now);
+            prop_assert_eq!(&disk_dirs, &model_dirs);
+        }
+    }
+}

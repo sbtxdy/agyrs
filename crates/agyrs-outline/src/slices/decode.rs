@@ -7,7 +7,7 @@ use encoding_rs::{DecoderResult, Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
-enum DecodeError {
+pub(super) enum DecodeError {
     Malformed,
     Other(String),
 }
@@ -62,7 +62,7 @@ pub(super) fn read_normalized<T>(
     }
 }
 
-fn decode_chunks<R: BufRead>(
+pub(super) fn decode_chunks<R: BufRead>(
     input: &mut R,
     encoding: &'static Encoding,
     mut accept: impl FnMut(&str) -> Result<(), String>,

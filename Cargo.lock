@@ -105,6 +105,7 @@ dependencies = [
  "agyrs-core",
  "encoding_rs",
  "ignore",
+ "proptest",
  "rayon",
  "regex",
  "serde_json",

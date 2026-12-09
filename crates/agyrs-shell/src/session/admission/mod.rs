@@ -547,12 +547,16 @@ async fn resolve_runtime_stage(
     })
 }
 
-async fn probe_real_python_dir_for_env(
+pub(crate) async fn probe_real_python_dir_for_env(
     budget: Duration,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
 ) -> Option<PathBuf> {
-    if budget.is_zero() || cancel.is_cancelled() || shutdown.is_cancelled() {
+    if budget.is_zero()
+        || cancel.is_cancelled()
+        || shutdown.is_cancelled()
+        || crate::shared::settings::is_windowsapps_order_kept()
+    {
         return None;
     }
     let path_env = effective_process_path(false);

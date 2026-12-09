@@ -600,7 +600,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         }
     };
 
-    let resolver: Option<Arc<ImportResolver>> =
+    let mut resolver: Option<Arc<ImportResolver>> =
         if historical || !has_source_paths || Instant::now() >= deadline {
             None
         } else if let Some(cached) = reused_resolver {
@@ -621,6 +621,19 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         workspace_engine,
         deadline,
     );
+    if let Some(ref res) = resolver {
+        let missing_barrels: Vec<String> = effective_source_paths
+            .iter()
+            .flat_map(|set| set.iter())
+            .filter(|p| !res.contains_known_file(p))
+            .cloned()
+            .collect();
+        if !missing_barrels.is_empty() {
+            let mut expanded_known = res.known_files().clone();
+            expanded_known.extend(missing_barrels);
+            resolver = Some(Arc::new(res.with_updated_known_files(expanded_known)));
+        }
+    }
 
     let exclude_inline_tests = scope.exclude_inline_tests;
     let deadline_hit = AtomicBool::new(false);

@@ -1,5 +1,7 @@
 //! Mixed exact-line, hit-context, and qualified-symbol reads.
 mod decode;
+#[cfg(test)]
+mod proptest_tests;
 mod render;
 mod request;
 mod window;

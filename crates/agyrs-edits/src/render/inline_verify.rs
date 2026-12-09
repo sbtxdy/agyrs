@@ -19,6 +19,7 @@ use crate::{VerifyRequest, VerifyResult, VerifyRunner};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
 use agyrs_core::process::ExecOutput;
+use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_verify::{ExecutedVerify, prepare_executed_verify, render_prepared_to_bytes};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -45,11 +46,8 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) sig_deltas: &'a [ExportedSigDelta],
     pub(crate) conflicts: &'a LockConflicts,
     pub(crate) max_bytes: usize,
-}
-
-pub(crate) struct InlineVerifyOutcome {
-    pub(crate) output: ToolOutput,
-    pub(crate) rolled_back: bool,
+    pub(crate) workspace_engine: Option<&'static WorkspaceEngine>,
+    pub(crate) mutated_paths: Vec<PathBuf>,
 }
 
 fn format_incomplete_verify_rollback_header(
@@ -73,7 +71,7 @@ fn format_incomplete_verify_rollback_header(
     truncate_with_byte_notice(&full, max_bytes)
 }
 
-pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> InlineVerifyOutcome {
+pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolOutput {
     let verify_cwd_result = match ctx.spec.cwd.as_deref() {
         Some(raw_cwd) => resolve_and_validate_verify_cwd(
             raw_cwd,
@@ -142,10 +140,7 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         if let Some(obj) = output.structured_content.as_mut() {
             obj["job_id"] = serde_json::json!(job_id);
         }
-        return InlineVerifyOutcome {
-            output,
-            rolled_back: false,
-        };
+        return output;
     }
     let passed = result.executed.passed;
     let failed = !passed;
@@ -184,11 +179,13 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         && ctx.rollback_on_verify_fail
         && let Some(receipt) = ctx.commit_receipt.take()
     {
-        let (rollback_failures, did_rollback) = {
+        let rollback_failures = {
             let tx_id = ctx.tx_id;
             let lock_paths = collect_plan_lock_paths(ctx.plans);
             let plans_bg = ctx.plans.to_vec();
             let conflicts_bg = ctx.conflicts.clone();
+            let workspace_engine_bg = ctx.workspace_engine;
+            let mutated_paths_bg = std::mem::take(&mut ctx.mutated_paths);
             tokio::task::spawn_blocking(move || {
                 let _guard = commit_mutex().blocking_lock();
                 let refs: Vec<&Path> = lock_paths.iter().map(PathBuf::as_path).collect();
@@ -198,39 +195,35 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
                             &plans_bg,
                             &receipt.created_dirs(),
                         ) {
-                            return (
-                                vec![RollbackFailure {
-                                    path: "checkpoint".into(),
-                                    reason: e,
-                                }],
-                                false,
-                            );
+                            return vec![RollbackFailure {
+                                path: "checkpoint".into(),
+                                reason: e,
+                            }];
                         }
                         let failures =
                             rollback_committed_receipt(&receipt, &plans_bg, &conflicts_bg);
                         if failures.is_empty() {
                             crate::journal::Recorded::discard(tx_id);
                         }
-                        (failures, true)
+                        if let Some(engine) = workspace_engine_bg
+                            && !mutated_paths_bg.is_empty()
+                        {
+                            engine.notify_paths_mutated(&mutated_paths_bg);
+                        }
+                        failures
                     }
-                    Err(lock_err) => (
-                        vec![RollbackFailure {
-                            path: "edit-lock".to_string(),
-                            reason: lock_err,
-                        }],
-                        false,
-                    ),
+                    Err(lock_err) => vec![RollbackFailure {
+                        path: "edit-lock".to_string(),
+                        reason: lock_err,
+                    }],
                 }
             })
             .await
             .unwrap_or_else(|join_err| {
-                (
-                    vec![RollbackFailure {
-                        path: "edit-lock".to_string(),
-                        reason: format!("Failed to join edit lock task: {join_err}"),
-                    }],
-                    false,
-                )
+                vec![RollbackFailure {
+                    path: "edit-lock".to_string(),
+                    reason: format!("Failed to join edit lock task: {join_err}"),
+                }]
             })
         };
         let written_count = ctx.plans.len().saturating_sub(ctx.no_op_count);
@@ -264,18 +257,15 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
                 )
             },
         );
-        return InlineVerifyOutcome {
-            output: with_edit_state(
-                output,
-                if rollback_failures.is_empty() {
-                    EditEffects::None
-                } else {
-                    EditEffects::Unknown
-                },
-                verify_status,
-            ),
-            rolled_back: did_rollback,
-        };
+        return with_edit_state(
+            output,
+            if rollback_failures.is_empty() {
+                EditEffects::None
+            } else {
+                EditEffects::Unknown
+            },
+            verify_status,
+        );
     }
 
     let output = with_log_reference(
@@ -284,18 +274,15 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> Inlin
         ctx.max_bytes,
         |executed, budget| render_forward_result(&ctx, executed, &verify_prefix, budget),
     );
-    InlineVerifyOutcome {
-        output: with_edit_state(
-            output,
-            if changed_files == 0 {
-                EditEffects::None
-            } else {
-                EditEffects::Applied
-            },
-            verify_status,
-        ),
-        rolled_back: false,
-    }
+    with_edit_state(
+        output,
+        if changed_files == 0 {
+            EditEffects::None
+        } else {
+            EditEffects::Applied
+        },
+        verify_status,
+    )
 }
 
 fn with_log_reference(

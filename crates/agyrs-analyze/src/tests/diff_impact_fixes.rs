@@ -1229,3 +1229,216 @@ async fn diff_impact_uses_single_line_header_fingerprint_for_markdown_toml_yaml(
         out.text
     );
 }
+
+#[tokio::test]
+async fn qualified_caller_filter_keeps_uppercase_const_and_rust_value_receivers() {
+    use crate::diff_impact::callers_filter::is_qualified_match_rejected;
+
+    // Non-Rust languages: SCREAMING_SNAKE_CASE / all-caps constants and single-letter receivers
+    // must NOT be filtered as rival PascalCase classes, while rival PascalCase types still are.
+    for (line, owner, lang, expected_rejected) in [
+        (
+            "API_CLIENT.send(req)",
+            "Client",
+            Some(FileLang::TypeScript),
+            false,
+        ),
+        (
+            "DB_POOL.send(req)",
+            "Client",
+            Some(FileLang::JavaScript),
+            false,
+        ),
+        ("DB.send(req)", "Client", Some(FileLang::Python), false),
+        ("T.send(req)", "Client", Some(FileLang::TypeScript), false),
+        (
+            "OtherClient.send(req)",
+            "Client",
+            Some(FileLang::TypeScript),
+            true,
+        ),
+        (
+            "Client.send(req)",
+            "Client",
+            Some(FileLang::TypeScript),
+            false,
+        ),
+        // Rust `.` is always instance/value access (never a static qualifier), while `::` still filters.
+        ("SESSION.list()", "Session", Some(FileLang::Rust), false),
+        ("GlobalState.list()", "Session", Some(FileLang::Rust), false),
+        ("OtherStruct::list()", "Session", Some(FileLang::Rust), true),
+        ("Session::list()", "Session", Some(FileLang::Rust), false),
+        ("Self::list()", "Session", Some(FileLang::Rust), false),
+    ] {
+        let method = if line.contains("send") {
+            "send"
+        } else {
+            "list"
+        };
+        let start = line.find(method).expect("method token");
+        let end = start + method.len();
+        assert_eq!(
+            is_qualified_match_rejected(line, start, end, owner, lang),
+            expected_rejected,
+            "mismatch for line={line:?}, owner={owner:?}, lang={lang:?}"
+        );
+    }
+
+    // End-to-end check via `run_symbol_refs_request` with qualified owner (`Client::send` & `Session::list`).
+    let dir = TempDirGuard::new("refs-uppercase-receivers");
+    dir.write(
+        "src/client.ts",
+        "export class Client {\n  send(v: string, retry: boolean): void {}\n}\nexport const API_CLIENT = new Client();\n",
+    );
+    dir.write(
+        "src/other.ts",
+        "class OtherClient {\n  send(v: string): void {}\n}\n",
+    );
+    dir.write(
+        "src/use_ts.ts",
+        "import { API_CLIENT } from './client';\nAPI_CLIENT.send('ok');\nOtherClient.send('static-skip');\n",
+    );
+    dir.write(
+        "src/session.rs",
+        "pub struct Session;\nimpl Session {\n    pub fn list(&self, limit: usize) -> usize { limit }\n}\n",
+    );
+    dir.write(
+        "src/use_rs.rs",
+        "use crate::session::Session;\npub struct GlobalState;\nimpl GlobalState { pub fn list(&self) -> usize { 1 } }\npub fn call_it(SESSION: &Session, gs: &GlobalState) {\n    let _ = SESSION.list();\n    let _ = GlobalState.list();\n    let _ = OtherStruct::list();\n}\n",
+    );
+
+    let ts_refs = crate::run_symbol_refs_request(
+        crate::SymbolRefsRequest {
+            symbol: "Client::send".to_string(),
+            ..crate::SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!ts_refs.is_error, "{}", ts_refs.text);
+    assert!(
+        ts_refs.text.contains("src/use_ts.ts:2"),
+        "SCREAMING_SNAKE_CASE receiver must remain in refs:\n{}",
+        ts_refs.text
+    );
+    assert!(
+        !ts_refs.text.contains("OtherClient.send('static-skip')"),
+        "rival PascalCase static call must still be rejected:\n{}",
+        ts_refs.text
+    );
+
+    let rs_refs = crate::run_symbol_refs_request(
+        crate::SymbolRefsRequest {
+            symbol: "Session::list".to_string(),
+            ..crate::SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!rs_refs.is_error, "{}", rs_refs.text);
+    assert!(
+        rs_refs.text.contains("src/use_rs.rs:5") && rs_refs.text.contains("src/use_rs.rs:6"),
+        "Rust dot-receiver calls must be preserved:\n{}",
+        rs_refs.text
+    );
+    assert!(
+        !rs_refs.text.contains("OtherStruct::list()"),
+        "Rust rival :: static call must still be rejected:\n{}",
+        rs_refs.text
+    );
+}
+
+#[tokio::test]
+async fn barrel_expansion_binds_ast_cache_to_handle_fingerprint() {
+    use agyrs_core::AstBundleRequest;
+    use agyrs_core::paths::canonicalize_best_effort;
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+    use std::sync::OnceLock;
+
+    static BARREL_TEST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = BARREL_TEST_ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let dir = TempDirGuard::new("barrel-handle-fp");
+    dir.write(
+        "package.json",
+        r#"{ "name": "barrel-fp", "private": true }"#,
+    );
+    dir.write(
+        "src/def.ts",
+        "export function targetApi(): number {\n  return 1;\n}\n",
+    );
+    dir.write("src/index.ts", "export { targetApi } from './def';\n");
+    dir.write(
+        "src/consumer.ts",
+        "import { targetApi } from './index';\nexport const val = targetApi();\n",
+    );
+
+    let barrel_abs = canonicalize_best_effort(&dir.path().join("src/index.ts"));
+    let fp_v1 = FileFingerprint::from_path(&barrel_abs).expect("fp v1");
+
+    let out1 = crate::run_symbol_refs_request(
+        crate::SymbolRefsRequest {
+            symbol: "targetApi".to_string(),
+            def_file: Some("src/def.ts".to_string()),
+            ..crate::SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out1.is_error, "{}", out1.text);
+    assert!(
+        out1.text.contains("## Confirmed Importers (1)") && out1.text.contains("src/consumer.ts:2"),
+        "expected confirmed importer via barrel:\n{}",
+        out1.text
+    );
+    let want = AstBundleRequest {
+        symbols: true,
+        noise_spans: false,
+        imports: true,
+    };
+    let cached_v1 = engine
+        .ast_cache()
+        .get_cached_bundle_canonical(&barrel_abs, fp_v1, want)
+        .expect("cold barrel read must populate ast_cache under handle fp_v1");
+    assert!(cached_v1.imports.is_some());
+
+    // Update the barrel file on disk with a different length; subsequent run must miss stale fp_v1
+    // and reflect the removed re-export cleanly.
+    dir.write(
+        "src/index.ts",
+        "// re-export removed from barrel\nexport const unrelated = 1;\n",
+    );
+    let fp_v2 = FileFingerprint::from_path(&barrel_abs).expect("fp v2");
+    assert_ne!(fp_v1, fp_v2);
+
+    let out2 = crate::run_symbol_refs_request(
+        crate::SymbolRefsRequest {
+            symbol: "targetApi".to_string(),
+            def_file: Some("src/def.ts".to_string()),
+            ..crate::SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out2.is_error, "{}", out2.text);
+    assert!(
+        !out2.text.contains("## Confirmed Importers"),
+        "updated barrel must not serve stale cached re-export:\n{}",
+        out2.text
+    );
+    assert!(
+        engine
+            .ast_cache()
+            .get_cached_bundle_canonical(&barrel_abs, fp_v2, want)
+            .is_some(),
+        "re-read barrel must be cached under updated fp_v2"
+    );
+}

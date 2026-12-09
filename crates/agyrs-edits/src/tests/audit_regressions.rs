@@ -1663,3 +1663,279 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
     #[cfg(windows)]
     assert_eq!(resolve_actual_disk_path(&sym_src), Some(sym_src.clone()));
 }
+
+#[test]
+fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservation() {
+    use crate::commit::CommitWriteError;
+    use crate::commit::fs_ops::resolve_actual_disk_path;
+    use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
+    use crate::plan::planner::cas_meta_from_fs;
+    use crate::types::{PlanKind, PlannedWrite};
+    use std::path::PathBuf;
+
+    let dir = TestDir::new("rollback-mutants-hardening");
+
+    // 1. Case-only rename WITH hunk_count > 0 must restore BOTH original casing and original bytes
+    //    (guards `plan.hunk_count == 0` in `rollback.rs` CaseRenamed branch).
+    let case_src = dir.path().join("foo.rs");
+    let case_dest = dir.path().join("Foo.rs");
+    let orig_bytes = b"orig\n";
+    let edited_bytes = b"edited\n";
+    fs::write(&case_src, orig_bytes).expect("seed foo.rs");
+
+    let mut case_plan = PlannedWrite::new(PlanKind::Rename, case_src.clone(), "foo.rs".to_string());
+    case_plan.rename_target_path = Some(case_dest.clone());
+    case_plan.rename_rel_path = Some("Foo.rs".to_string());
+    case_plan.is_case_only_rename = true;
+    case_plan.existed = true;
+    case_plan.original_bytes = Some(orig_bytes.to_vec());
+    case_plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&case_src).expect("meta")));
+    case_plan.new_bytes = edited_bytes.to_vec();
+    case_plan.hunk_count = 1;
+
+    let receipt = commit_planned_writes(std::slice::from_ref(&case_plan), &Default::default())
+        .expect("case rename + edit commit succeeds");
+    assert_eq!(
+        fs::read(&case_dest).expect("read edited dest"),
+        edited_bytes
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        resolve_actual_disk_path(&case_dest),
+        Some(case_dest.clone())
+    );
+
+    let failures = rollback_committed_receipt(&receipt, &[case_plan], &Default::default());
+    assert!(
+        failures.is_empty(),
+        "case rename + edit rollback failed: {failures:?}"
+    );
+    assert_eq!(
+        fs::read(&case_src).expect("read restored src"),
+        orig_bytes,
+        "rollback must restore original_bytes instead of keeping edited backup"
+    );
+    #[cfg(windows)]
+    assert_eq!(resolve_actual_disk_path(&case_src), Some(case_src.clone()));
+
+    // 2. Mid-tx rollback via hook where CaseRenamed (hunk_count = 1) holds a `.agy-bak` hop path
+    //    must exercise `try_restore_backup` cleanly with 0 rollback_failures.
+    let mid_src = dir.path().join("mid.rs");
+    let mid_dest = dir.path().join("Mid.rs");
+    let fail_target = dir.path().join("fail_step.rs");
+    fs::write(&mid_src, orig_bytes).expect("seed mid.rs");
+
+    let mut mid_case = PlannedWrite::new(PlanKind::Rename, mid_src.clone(), "mid.rs".to_string());
+    mid_case.rename_target_path = Some(mid_dest.clone());
+    mid_case.rename_rel_path = Some("Mid.rs".to_string());
+    mid_case.is_case_only_rename = true;
+    mid_case.existed = true;
+    mid_case.original_bytes = Some(orig_bytes.to_vec());
+    mid_case.original_meta = Some(cas_meta_from_fs(&fs::metadata(&mid_src).expect("meta")));
+    mid_case.new_bytes = edited_bytes.to_vec();
+    mid_case.hunk_count = 1;
+
+    let mut fail_write = PlannedWrite::new(
+        PlanKind::Write,
+        fail_target.clone(),
+        "fail_step.rs".to_string(),
+    );
+    fail_write.existed = false;
+    fail_write.created = true;
+    fail_write.new_bytes = b"never\n".to_vec();
+
+    let err = commit_planned_writes_with_hook(&[mid_case, fail_write], |path| {
+        if path == fail_target {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected fail",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .expect_err("second step hook failure must abort tx");
+    let CommitWriteError {
+        rollback_failures, ..
+    } = err;
+    assert!(
+        rollback_failures.is_empty(),
+        "mid-tx CaseRenamed backup restore must succeed cleanly: {rollback_failures:?}"
+    );
+    assert_eq!(fs::read(&mid_src).expect("restored mid.rs"), orig_bytes);
+    #[cfg(windows)]
+    assert_eq!(resolve_actual_disk_path(&mid_src), Some(mid_src.clone()));
+    assert!(!fail_target.exists());
+
+    let count_bak_files = |root: &std::path::Path| -> Vec<PathBuf> {
+        fs::read_dir(root)
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".agy-bak-"))
+            .collect()
+    };
+    assert!(
+        count_bak_files(dir.path()).is_empty(),
+        "unexpected leftover backup files after clean rollbacks"
+    );
+
+    // 3A. Failed rollback of existing `Written` and overwritten `RenameWritten` must preserve `.agy-bak`.
+    let w_dir = dir.path().join("preserve_ok");
+    fs::create_dir_all(&w_dir).expect("mkdir preserve_ok");
+    let w_file = w_dir.join("w.txt");
+    fs::write(&w_file, b"orig_w\n").expect("seed w.txt");
+    let mut w_plan = PlannedWrite::new(PlanKind::Write, w_file.clone(), "w.txt".to_string());
+    w_plan.existed = true;
+    w_plan.original_bytes = Some(b"orig_w\n".to_vec());
+    w_plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&w_file).expect("meta")));
+    w_plan.new_bytes = b"new_w\n".to_vec();
+    let w_receipt = commit_planned_writes(std::slice::from_ref(&w_plan), &Default::default())
+        .expect("commit w_plan");
+    fs::remove_file(&w_file).expect("remove w.txt");
+    fs::create_dir_all(w_file.join("blocker")).expect("replace w.txt with non-empty dir");
+    let w_failures = rollback_committed_receipt(&w_receipt, &[w_plan], &Default::default());
+    assert_eq!(w_failures.len(), 1);
+    assert!(
+        w_failures[0].reason.contains("(backup preserved at "),
+        "expected preserved backup hint: {:?}",
+        w_failures
+    );
+    let w_baks = count_bak_files(&w_dir);
+    assert_eq!(
+        w_baks.len(),
+        1,
+        "expected 1 preserved Written backup: {w_baks:?}"
+    );
+    assert_eq!(fs::read(&w_baks[0]).expect("read w bak"), b"orig_w\n");
+
+    let rw_dir = dir.path().join("preserve_rw");
+    fs::create_dir_all(&rw_dir).expect("mkdir preserve_rw");
+    let rw_src = rw_dir.join("src.txt");
+    let rw_dst = rw_dir.join("dst.txt");
+    fs::write(&rw_src, b"orig_src\n").expect("seed src");
+    fs::write(&rw_dst, b"orig_dst\n").expect("seed dst");
+    let mut rw_plan = PlannedWrite::new(PlanKind::Rename, rw_src.clone(), "src.txt".to_string());
+    rw_plan.rename_target_path = Some(rw_dst.clone());
+    rw_plan.rename_rel_path = Some("dst.txt".to_string());
+    rw_plan.existed = true;
+    rw_plan.original_bytes = Some(b"orig_src\n".to_vec());
+    rw_plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&rw_src).expect("src meta")));
+    rw_plan.dest_existed = true;
+    rw_plan.dest_original_bytes = Some(b"orig_dst\n".to_vec());
+    rw_plan.dest_original_meta = Some(cas_meta_from_fs(&fs::metadata(&rw_dst).expect("dst meta")));
+    rw_plan.new_bytes = b"orig_src\n".to_vec();
+    let rw_receipt = commit_planned_writes(std::slice::from_ref(&rw_plan), &Default::default())
+        .expect("commit rw_plan");
+    fs::remove_file(&rw_dst).expect("remove dst");
+    fs::create_dir_all(rw_dst.join("blocker")).expect("replace dst with non-empty dir");
+    let rw_failures = rollback_committed_receipt(&rw_receipt, &[rw_plan], &Default::default());
+    assert_eq!(rw_failures.len(), 1);
+    assert!(
+        rw_failures[0].reason.contains("(backup preserved at "),
+        "expected preserved backup hint on RenameWritten: {:?}",
+        rw_failures
+    );
+    let rw_baks = count_bak_files(&rw_dir);
+    assert_eq!(
+        rw_baks.len(),
+        1,
+        "expected 1 preserved RenameWritten backup: {rw_baks:?}"
+    );
+    assert_eq!(fs::read(&rw_baks[0]).expect("read rw bak"), b"orig_dst\n");
+
+    // 3B. Negative exclusion matrix: when `!existed`, `dest_was_vacated_in_batch`, or
+    //     `original_symlink_target.is_some()` (for Written / RenameWritten), failed rollback must NOT
+    //     write bogus `.agy-bak` recovery files even if original_bytes is populated.
+    let no_bak_w_dir = dir.path().join("no_bak_w");
+    fs::create_dir_all(&no_bak_w_dir).expect("mkdir no_bak_w");
+    for (idx, (existed, vacated, sym)) in [
+        (false, false, None),
+        (true, true, None),
+        (true, false, Some(PathBuf::from("dummy_target"))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p_path = no_bak_w_dir.join(format!("f_{idx}.txt"));
+        if existed && !vacated {
+            fs::write(&p_path, b"seed\n").expect("seed");
+        }
+        let mut plan = PlannedWrite::new(PlanKind::Write, p_path.clone(), format!("f_{idx}.txt"));
+        plan.existed = existed;
+        plan.dest_was_vacated_in_batch = vacated;
+        plan.original_symlink_target = sym;
+        plan.original_bytes = Some(b"bogus_orig\n".to_vec());
+        plan.created = !existed;
+        plan.replace_symlink_entry = plan.original_symlink_target.is_some();
+        plan.new_bytes = b"written\n".to_vec();
+        let rec = commit_planned_writes(std::slice::from_ref(&plan), &Default::default())
+            .expect("commit no_bak_w plan");
+        fs::remove_file(&p_path).expect("remove file");
+        fs::create_dir_all(p_path.join("blocker")).expect("replace with non-empty dir");
+        let errs = rollback_committed_receipt(&rec, &[plan], &Default::default());
+        assert!(
+            !errs.is_empty(),
+            "case {idx} rollback must fail on blocker dir"
+        );
+        assert!(
+            !errs[0].reason.contains("(backup preserved at "),
+            "case {idx} must NOT preserve recovery backup: {:?}",
+            errs
+        );
+        assert!(
+            count_bak_files(&no_bak_w_dir).is_empty(),
+            "case {idx} created unexpected .agy-bak"
+        );
+    }
+
+    let no_bak_rw_dir = dir.path().join("no_bak_rw");
+    fs::create_dir_all(&no_bak_rw_dir).expect("mkdir no_bak_rw");
+    for (idx, (dest_existed, vacated, sym)) in [
+        (false, false, None),
+        (true, true, None),
+        (true, false, Some(PathBuf::from("dummy_target"))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s_path = no_bak_rw_dir.join(format!("src_{idx}.txt"));
+        let d_path = no_bak_rw_dir.join(format!("dst_{idx}.txt"));
+        fs::write(&s_path, b"src_bytes\n").expect("seed s_path");
+        if dest_existed && !vacated {
+            fs::write(&d_path, b"seed_dst\n").expect("seed d_path");
+        }
+        let mut plan =
+            PlannedWrite::new(PlanKind::Rename, s_path.clone(), format!("src_{idx}.txt"));
+        plan.rename_target_path = Some(d_path.clone());
+        plan.rename_rel_path = Some(format!("dst_{idx}.txt"));
+        plan.existed = true;
+        plan.original_bytes = Some(b"src_bytes\n".to_vec());
+        plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&s_path).expect("src meta")));
+        plan.dest_existed = dest_existed;
+        plan.dest_was_vacated_in_batch = vacated;
+        plan.dest_original_symlink_target = sym;
+        plan.dest_original_bytes = Some(b"bogus_dst\n".to_vec());
+        plan.new_bytes = b"src_bytes\n".to_vec();
+        let rec = commit_planned_writes(std::slice::from_ref(&plan), &Default::default())
+            .expect("commit no_bak_rw plan");
+        fs::remove_file(&d_path).expect("remove d_path");
+        fs::create_dir_all(d_path.join("blocker")).expect("replace d_path with non-empty dir");
+        let errs = rollback_committed_receipt(&rec, &[plan], &Default::default());
+        assert!(
+            !errs.is_empty(),
+            "rw case {idx} rollback must fail on blocker dir"
+        );
+        assert!(
+            !errs
+                .iter()
+                .any(|e| e.reason.contains("(backup preserved at ")),
+            "rw case {idx} must NOT preserve recovery backup: {:?}",
+            errs
+        );
+        assert!(
+            count_bak_files(&no_bak_rw_dir).is_empty(),
+            "rw case {idx} created unexpected .agy-bak"
+        );
+    }
+}

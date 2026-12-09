@@ -724,6 +724,14 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#81", name: "inline_verify_sets_no_ipc_preventing_nested_apply_verify_deadlock" },
   { id: "#82", name: "supervisor_keeps_cancelled_mutating_tool_in_flight_until_worker_reply_or_crash" },
   { id: "#83", name: "utf16le_min_offset_mid_surrogate_skips_orphaned_low_surrogate_without_replacement" },
+  { id: "#84", name: "root_tsconfig_base_url_dot_resolves_bare_imports_without_paths" },
+  { id: "#85", name: "qualified_caller_filter_keeps_uppercase_const_and_rust_value_receivers" },
+  { id: "#86", name: "barrel_expansion_binds_ast_cache_to_handle_fingerprint" },
+  { id: "#87", name: "dropped_inline_verify_rollback_still_notifies_workspace_engine_cache" },
+  { id: "#88", name: "inline_verify_and_pwsh_which_demote_windowsapps_like_exec" },
+  { id: "#89", name: "refs_disk_walk_with_paths_includes_discovered_barrels_in_resolver" },
+  { id: "#90", name: "quick_outline_warm_index_falls_back_when_workspace_has_unreadable_entries" },
+  { id: "#91", name: "rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservation" },
 ];
 
 function checkRequiredRegressionTests() {

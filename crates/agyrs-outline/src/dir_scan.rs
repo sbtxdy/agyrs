@@ -149,6 +149,8 @@ fn try_walk_dir_from_workspace(
     if !state.initialized
         || state.has_symlinks
         || state.catalog_truncated
+        || state.unreachable_dirs > 0
+        || state.skipped_errors > 0
         || (repo.is_ephemeral() && !state.watcher_active)
     {
         return None;
