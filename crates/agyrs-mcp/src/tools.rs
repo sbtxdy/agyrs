@@ -279,11 +279,11 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "kind": s_enum(&["file", "directory", "all"], "Entry kind for glob queries (default file)."),
         "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Max dir depth (1-32)."),
         "multiline": s_bool("Allow regex matches across newlines."),
-        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Output shape (default content); summary/count for wide scans."),
+        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Default content; summary/count for wide scans."),
         "file_type": s_str("Language/extension filter (e.g. rs, ts, py)."),
         "sort_by": s_enum(&["path", "mtime"], "Ordering (default path; mtime newest first)."),
         "case_sensitive": s_bool("Case sensitivity (text/regex default true; glob default false)."),
-        "context_lines": s_int(0, Some(MAX_CONTEXT_LINES), "Context lines (0-20, default 0)."),
+        "context_lines": s_int(0, None, format!("Context lines (default 0; clamped to {MAX_CONTEXT_LINES}).")),
         "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (1-200, default 40)."),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per line (80-2000, default 240)."),
         "include_ignored": s_bool("Include gitignored and hidden files."),
@@ -301,7 +301,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Parallel text/regex/glob/git search; max_depth bounds traversal. Default: content, max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B; abs cwd."
+            "Parallel text/regex/glob/git. queries[].output_mode: content, summary, count, files_with_matches. max_depth limits traversal; max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B; abs cwd."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -416,7 +416,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "show_diff": s_bool("Include unified diff in response."),
                 "syntax_check": s_enum(&["off", "warn", "strict"], "Net-new Tree-sitter syntax gate (default warn)."),
                 "rollback_on_verify_fail": s_bool("Restore edits if verify fails."),
-                "strict_rev": s_bool("Reject stale expected_rev."),
+                "strict_rev": s_bool("Reject stale revs and out-of-window edits."),
                 "verify": s_str("Post-commit check (log_id if clipped)."),
                 "verify_cwd": s_str("Working directory for verify (defaults to cwd)."),
                 "verify_shell": s_enum(&["bash", "pwsh", "python"], "Verify interpreter (default Bash with cmd fallback)."),

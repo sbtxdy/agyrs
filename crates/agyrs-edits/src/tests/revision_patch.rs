@@ -1110,9 +1110,10 @@ async fn symbol_scope_outside_match_diagnostics_omit_start_end_line_advice() {
         anchored_sym_miss.text
     );
 
-    // 4. Manual start_line/end_line (without symbol) retains the original start_line/end_line guidance.
+    // 4. A strict manual range retains the original start_line/end_line guidance.
     let manual_range_miss = crate::run_apply_edits_with_provider(
         json!({
+            "strict_rev": true,
             "edits": [{
                 "path": "lib.rs",
                 "start_line": 1,

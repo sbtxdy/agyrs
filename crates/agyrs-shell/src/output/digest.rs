@@ -5,8 +5,8 @@
 use super::ansi::strip_ansi;
 use super::channel::OutputChannel;
 use super::compact::{
-    DEFAULT_VERIFY_SUMMARY_BYTES, MIN_VERIFY_SUMMARY_BYTES,
-    capture_channel_for_compact_with_encoding, shrink_verify_summary_with,
+    CapturedStream, DEFAULT_VERIFY_SUMMARY_BYTES, MIN_VERIFY_SUMMARY_BYTES, capture_stream,
+    coverage_note, shrink_verify_summary_with,
 };
 use super::digest_outline::{clip_row, render_text_digest, try_render_outline};
 use super::encoding::StreamEncoding;
@@ -66,16 +66,16 @@ pub fn digest_channels_to_budget(
     mut measure_wire_len: impl FnMut(&str) -> usize,
 ) -> Option<String> {
     let stdout_raw = if args.include_stdout {
-        capture_stream(args.stdout, args.encoding, args.strip_ansi)
+        capture_digest_stream(args.stdout, args.encoding, args.strip_ansi)
     } else {
-        String::new()
+        CapturedStream::default()
     };
     let stderr_raw = if args.merge_stderr || !args.include_stderr {
-        String::new()
+        CapturedStream::default()
     } else {
-        capture_stream(args.stderr, args.encoding, args.strip_ansi)
+        capture_digest_stream(args.stderr, args.encoding, args.strip_ansi)
     };
-    if stdout_raw.is_empty() && stderr_raw.is_empty() {
+    if stdout_raw.text.is_empty() && stderr_raw.text.is_empty() {
         return None;
     }
 
@@ -87,8 +87,16 @@ pub fn digest_channels_to_budget(
         None => DEFAULT_VERIFY_SUMMARY_BYTES,
     };
 
-    let render =
-        |max_bytes: usize| -> String { render_dual_digest(&stdout_raw, &stderr_raw, max_bytes) };
+    let coverage = coverage_note(&stdout_raw, &stderr_raw);
+    let render = |max_bytes: usize| -> String {
+        let mut body = render_dual_digest(
+            &stdout_raw.text,
+            &stderr_raw.text,
+            max_bytes.saturating_sub(coverage.len()),
+        );
+        body.insert_str(0, &coverage);
+        body
+    };
 
     let mut summary = render(initial_cap);
     if let Some(budget) = args.screen_budget {
@@ -118,9 +126,16 @@ pub fn shrink_digest_with(
     shrink_verify_summary_with(digest, budget, measure_wire_len)
 }
 
-fn capture_stream(ch: &OutputChannel, encoding: Option<StreamEncoding>, strip: bool) -> String {
-    let text = capture_channel_for_compact_with_encoding(ch, encoding);
-    if strip { strip_ansi(&text) } else { text }
+fn capture_digest_stream(
+    ch: &OutputChannel,
+    encoding: Option<StreamEncoding>,
+    strip: bool,
+) -> CapturedStream {
+    let mut captured = capture_stream(ch, encoding);
+    if strip {
+        captured.text = strip_ansi(&captured.text);
+    }
+    captured
 }
 
 fn render_dual_digest(stdout_raw: &str, stderr_raw: &str, max_bytes: usize) -> String {

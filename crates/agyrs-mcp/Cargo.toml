@@ -21,6 +21,7 @@ agyrs-outline.workspace = true
 agyrs-search.workspace = true
 agyrs-snapshot.workspace = true
 agyrs-verify.workspace = true
+base64 = "0.22"
 gix-hash.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

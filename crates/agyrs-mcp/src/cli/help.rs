@@ -23,7 +23,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
            agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
-           agyrs apply [OPTIONS]                                    Atomic multi-file CAS edits (JSON)\n\
+           agyrs apply [OPTIONS]                                    Atomic single- or multi-file CAS edits\n\
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
@@ -251,6 +251,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "apply" => Some(
             "Usage: agyrs apply --json-file <FILE> [OPTIONS]\n\
                     agyrs apply --json-stdin [OPTIONS] < patch.json\n\
+                    agyrs apply --json-b64 <BASE64> [OPTIONS]\n\
+                    agyrs apply --path <FILE> --target <TEXT> --replacement <TEXT> [OPTIONS]\n\
              \n\
              Applies 1..=100 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
@@ -258,11 +260,17 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\
+             A unique exact literal replacement may auto-shift a missed line window by up to 50 lines.\n\
+             For literal option names use the equals form, e.g. --target=--help or --replacement=--dry-run.\n\
              Writes and verify_cwd default to the workspace and configured writable directories.\n\
              \n\
              Options:\n\
                --json-file <FILE>       Read edit payload JSON from file\n\
                --json-stdin             Read edit payload JSON from stdin (auto-used when stdin is piped)\n\
+               --json-b64 <BASE64>      Read UTF-8 JSON from standard padded base64\n\
+               --path <FILE>            File for a single literal edit\n\
+               --target <TEXT>          Literal text to locate in the file\n\
+               --replacement <TEXT>     Replacement text (use --replacement= for empty)\n\
                --cwd <DIR>              Override workspace root (default: JSON cwd or current dir)\n\
                --dry-run                Validate and plan without modifying disk\n\
                --best-effort            Commit valid files even if others fail\n\
@@ -270,7 +278,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --syntax-check <MODE>    Pre-commit AST syntax check: warn (default) | strict | off\n\
                --no-syntax-check        Shorthand for --syntax-check off\n\
                --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\
-               --strict-rev             Fail on stale expected_rev instead of auto-rebasing unique hunks\n\
+               --strict-rev             Reject stale expected_rev and keep literal edits inside the requested line range\n\
                --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
                --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd / writable dirs)\n\
                --verify-shell <SHELL>   Verify using bash, pwsh, or python\n\

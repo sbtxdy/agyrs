@@ -57,7 +57,57 @@ pub(crate) fn count_lines(text: &str) -> usize {
     }
 }
 
-fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
+// Include overlapping occurrences ("aaa" in "aaaa") when proving uniqueness.
+fn global_literal_hits(ctx: &HunkMatchContext<'_>) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    if ctx.has_range {
+        let mut pos = 0;
+        while let Some(rel) = ctx.normalized_content[pos..].find(ctx.norm_target) {
+            let start = pos + rel;
+            offsets.push(start);
+            if offsets.len() == 5 {
+                break;
+            }
+            pos = start + next_char_step(ctx.normalized_content, start);
+        }
+    }
+    offsets
+}
+
+fn shifted_literal(ctx: &HunkMatchContext<'_>, hits: &[usize]) -> Option<SingleHunkOutcome> {
+    const MAX_SHIFT_LINES: usize = 50;
+    let [start] = *hits else { return None };
+    let hunk = ctx.hunk;
+    if hunk.symbol.is_some() || hunk.replace_all || hunk.ignore_indentation || hunk.insert.is_some()
+    {
+        return None;
+    }
+    let end = start + ctx.norm_target.len();
+    let first = offset_to_line(ctx.line_starts, start);
+    let last = offset_to_line(ctx.line_starts, end - 1);
+    // The translated window must contain the entire match, even for multiline targets.
+    if let (Some(lo), Some(hi)) = (hunk.start_line, hunk.end_line)
+        && last - first > hi - lo
+    {
+        return None;
+    }
+    let (old, new) = if let Some(lo) = hunk.start_line.filter(|&lo| first < lo) {
+        (lo, first)
+    } else {
+        (hunk.end_line.filter(|&hi| last > hi)?, last)
+    };
+    (old.abs_diff(new) <= MAX_SHIFT_LINES).then(|| SingleHunkOutcome::Matched {
+        spans: vec![MatchSpan {
+            start,
+            end,
+            replacement: ctx.norm_replacement.to_string(),
+            hunk_index: ctx.idx,
+        }],
+        notes: vec![format!("auto-shifted L{old}->L{new}")],
+    })
+}
+
+fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>, global_offsets: &[usize]) -> String {
     let ws_match = if !ctx.hunk.ignore_indentation {
         detect_whitespace_mismatch(
             ctx.normalized_content,
@@ -90,17 +140,6 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>) -> String {
         return format!("{ws_hint}{snippet}{eof_nl_hint}");
     }
 
-    let mut global_offsets = Vec::new();
-    let mut g_pos = 0usize;
-    while g_pos + ctx.norm_target.len() <= ctx.normalized_content.len() && global_offsets.len() < 5
-    {
-        let Some(rel) = ctx.normalized_content[g_pos..].find(ctx.norm_target) else {
-            break;
-        };
-        let found = g_pos + rel;
-        global_offsets.push(found);
-        g_pos = found + ctx.norm_target.len().max(1);
-    }
     if !global_offsets.is_empty() {
         let hit_lines = global_offsets
             .iter()
@@ -225,7 +264,7 @@ fn build_exact_not_found_hints(ctx: &HunkMatchContext<'_>) -> String {
     format!("{ws_hint}{diff_hint}{eof_nl_hint}")
 }
 
-fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
+fn match_literal_hunk(ctx: &HunkMatchContext<'_>, strict_rev: bool) -> SingleHunkOutcome {
     if ctx.hunk.ignore_indentation {
         match match_ignore_indent_fallback(ctx) {
             IgnoreIndentOutcome::Matched {
@@ -280,7 +319,11 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
                 notes,
             };
         }
-        let hint = build_not_found_diagnostic_hint(ctx);
+        let hits = global_literal_hits(ctx);
+        if !strict_rev && let Some(shifted) = shifted_literal(ctx, &hits) {
+            return shifted;
+        }
+        let hint = build_not_found_diagnostic_hint(ctx, &hits);
         return SingleHunkOutcome::Error(format!(
             "{} hunk #{}: target text not found{}.{hint}",
             ctx.display_path,
@@ -356,7 +399,11 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome {
     }
 }
 
-fn resolve_single_hunk(ctx: &HunkMatchContext<'_>, stale: bool) -> SingleHunkOutcome {
+fn resolve_single_hunk(
+    ctx: &HunkMatchContext<'_>,
+    stale: bool,
+    strict_rev: bool,
+) -> SingleHunkOutcome {
     if !stale && let Some(raw_end_target) = ctx.hunk.end_target.as_deref() {
         return match_anchored_range_hunk(ctx, raw_end_target);
     }
@@ -365,7 +412,7 @@ fn resolve_single_hunk(ctx: &HunkMatchContext<'_>, stale: bool) -> SingleHunkOut
     } else if ctx.hunk.regex {
         match_regex_hunk(ctx)
     } else {
-        match_literal_hunk(ctx)
+        match_literal_hunk(ctx, strict_rev)
     };
     let SingleHunkOutcome::Matched { spans, mut notes } = outcome else {
         return outcome;
@@ -519,6 +566,7 @@ pub(crate) fn plan_hunks_for_content(
     hunks: &[EditHunk],
     display_path: &str,
     stale_rev: Option<&str>,
+    strict_rev: bool,
 ) -> HunkPlanResult {
     let line_starts = compute_line_starts(normalized_content);
     let mut spans = Vec::new();
@@ -608,7 +656,7 @@ pub(crate) fn plan_hunks_for_content(
             has_range,
             range_note: &range_note,
         };
-        match resolve_single_hunk(&ctx, stale_rev.is_some()) {
+        match resolve_single_hunk(&ctx, stale_rev.is_some(), strict_rev) {
             SingleHunkOutcome::Matched {
                 spans: matched,
                 notes,

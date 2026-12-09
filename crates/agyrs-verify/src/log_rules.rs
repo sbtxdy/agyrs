@@ -479,6 +479,28 @@ pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
     })
 }
 
+/// Explicit runner totals supplement cargo's per-target result lines in mixed logs.
+pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
+    if let Some(count) = line
+        .strip_prefix("# tests ")
+        .or_else(|| line.strip_prefix("ℹ tests "))
+    {
+        return count.parse().ok();
+    }
+    if let Some(rest) = line.strip_prefix("collected ") {
+        let (count, rest) = rest.split_once(' ')?;
+        if matches!(rest.split_whitespace().next(), Some("item" | "items")) {
+            return count.parse().ok();
+        }
+    }
+    // Quiet pytest runs omit the collection line and report only a result summary.
+    let summary = line.trim_matches('=').trim();
+    if !summary.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return None;
+    }
+    let captures = static_re!(r"^([1-9][0-9]*) passed(?:,| in |$)").captures(summary)?;
+    captures[1].parse().ok()
+}
 fn has_ws_then_non_ws(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
@@ -602,7 +624,7 @@ fn strip_monorepo_prefix(trimmed: &str) -> Option<(&str, &str)> {
     (!inner.is_empty()).then_some((m.as_str(), inner))
 }
 
-fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
+pub(crate) fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
     !trimmed.is_empty()
         && (trimmed.is_ascii() || !trimmed.contains(['✖', '✕', '✘', '✗', '×']))
         && (is_test_pass_item_line(trimmed)

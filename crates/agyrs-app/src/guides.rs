@@ -208,8 +208,20 @@ pub fn read_resource(registry: &Registry, uri: &str) -> Result<Value, RpcError> 
         .iter()
         .find(|spec| spec.uri == uri && is_enabled(**spec, registry))
     else {
+        let hint = if uri
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+        {
+            if registry.find("read_slices").is_some() {
+                ". Read local files with read_slices using a filesystem path or with the host file reader."
+            } else {
+                ". Read local files with the host file reader."
+            }
+        } else {
+            ""
+        };
         return Err(RpcError::resource_not_found(format!(
-            "Resource not found: {uri}"
+            "Resource not found: {uri}{hint}"
         )));
     };
     let text = resource_text_for(*spec, registry);

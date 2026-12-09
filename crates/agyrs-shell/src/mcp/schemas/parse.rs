@@ -209,8 +209,14 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
 }
 
 pub fn parse_exec_batch_args(args: Value) -> Result<BatchRequest, String> {
-    let req: BatchRequest = parse_strict(args)?;
-    Ok(req)
+    if let Some(items) = args.get("commands").and_then(Value::as_array)
+        && let Some(index) = items.iter().position(Value::is_string)
+    {
+        return Err(format!(
+            "commands[{index}] must be an object. Pass the command object directly without serializing it to a JSON string."
+        ));
+    }
+    parse_strict(args)
 }
 
 pub fn parse_log_read_args(args: Value) -> Result<ReadJobRequest, String> {

@@ -189,6 +189,7 @@ pub(crate) fn read_and_plan_text_hunks(
         &hunks,
         &item.rel_path,
         stale.as_ref().map(|(_, rev)| rev.as_str()),
+        options.strict_rev,
     );
     if let Some((old, current)) = &stale {
         planned

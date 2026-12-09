@@ -91,6 +91,7 @@ dependencies = [
  "agyrs-search",
  "agyrs-snapshot",
  "agyrs-verify",
+ "base64",
  "gix-hash",
  "parking_lot 0.13.0",
  "serde",

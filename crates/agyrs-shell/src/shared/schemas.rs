@@ -41,10 +41,7 @@ impl Obj {
     }
 
     fn verify_compact(self, desc: &str) -> Self {
-        self.p(
-            "verify_compact",
-            json!({"enum": [true, false, "on_fail"], "description": desc}),
-        )
+        self.enm("verify_compact", &["always", "off", "on_fail"], desc)
     }
 
     fn bool(self, name: &str, desc: &str) -> Self {
@@ -171,24 +168,9 @@ fn prop_arr(min: usize, max: usize, items: Value, desc: &str) -> Value {
 
 fn exec_options_schema() -> Value {
     Obj::new()
-        .int(
-            "tail_bytes",
-            1,
-            OUTPUT_CAP_BYTES as u64,
-            "Tail bytes.",
-        )
-        .int(
-            "tail_lines",
-            1,
-            MAX_TAIL_LINES as u64,
-            DESC_TAIL_LINES,
-        )
-        .str_len(
-            "filter_regex",
-            1,
-            MAX_PATTERN_LENGTH,
-            DESC_FILTER_REGEX,
-        )
+        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, "Tail bytes.")
+        .int("tail_lines", 1, MAX_TAIL_LINES as u64, DESC_TAIL_LINES)
+        .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, DESC_FILTER_REGEX)
         .int(
             "context_lines",
             0,
@@ -204,12 +186,18 @@ fn exec_options_schema() -> Value {
             "Head bytes.",
         )
         .bool("merge_stderr", DESC_MERGE_STDERR)
-        .verify_compact("Compact build/test logs + first-error context (keeps log_id; excludes filter_regex/tail_*).")
+        .verify_compact(
+            "Build/test summary + first error; keeps log_id. Excludes filter_regex/tail_*.",
+        )
         .bool(
             "digest",
-            "Structure digest for JSON/CSV/text (keeps log_id; excludes verify_compact/filter_regex/tail_*).",
+            "JSON/CSV/text digest; keeps log_id. Excludes verify_compact/filter_regex/tail_*.",
         )
-        .enm("encoding", &["auto", "utf-16le", "gb18030"], DESC_OUTPUT_ENC)
+        .enm(
+            "encoding",
+            &["auto", "utf-16le", "gb18030"],
+            DESC_OUTPUT_ENC,
+        )
         .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
 }
 
@@ -272,12 +260,10 @@ fn log_options_schema() -> Value {
             MAX_MATCHES_CAP as u64,
             "Max matches (default 100).",
         )
-        .verify_compact(
-            "Compact build/test logs + first-error context (excludes filter_regex/tail_*).",
-        )
+        .verify_compact("Build/test summary + first error. Excludes filter_regex/tail_*.")
         .bool(
             "digest",
-            "Structure digest for JSON/CSV/text (excludes verify_compact/filter_regex/tail_*/offsets).",
+            "JSON/CSV/text digest. Excludes verify_compact/filter_regex/tail_*/offsets.",
         )
         .build_desc("Byte page, tail, or RE2 filter.")
 }

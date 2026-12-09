@@ -300,7 +300,7 @@ proptest! {
             .header("a/prop.txt", "b/prop.txt")
             .to_string();
         let hunks = parse_patch(&diff).expect("valid unified diff must parse");
-        let planned = plan_hunks_for_content(&old_text, &hunks, "prop.txt", None);
+        let planned = plan_hunks_for_content(&old_text, &hunks, "prop.txt", None, false);
         prop_assert!(
             planned.errors.is_empty(),
             "patch roundtrip failed: {:?}\ndiff:\n{diff}",

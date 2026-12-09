@@ -94,7 +94,7 @@ function workflowRequests() {
     exec_batch: {
       inputs: { commands: [
         { command: 'echo batch-first', options: { verify_compact: 'on_fail' } },
-        { command: 'echo batch-second', options: { verify_compact: false } },
+        { command: 'echo batch-second', options: { verify_compact: 'off' } },
       ] },
       validate(output) {
         const batch = JSON.parse(output)

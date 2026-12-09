@@ -118,8 +118,36 @@ pub fn capture_channel_for_compact_with_encoding(
     ch: &OutputChannel,
     encoding_override: Option<StreamEncoding>,
 ) -> String {
+    capture_stream(ch, encoding_override).text
+}
+
+#[derive(Default)]
+pub(super) struct CapturedStream {
+    pub(super) text: String,
+    gap: Option<std::ops::Range<u64>>,
+}
+
+pub(super) fn coverage_note(stdout: &CapturedStream, stderr: &CapturedStream) -> String {
+    let mut coverage = String::new();
+    for (name, stream) in [("stdout", stdout), ("stderr", stderr)] {
+        if let Some(gap) = &stream.gap {
+            use std::fmt::Write;
+            let _ = writeln!(
+                coverage,
+                "[{name} bytes {}..{} not scanned]",
+                gap.start, gap.end
+            );
+        }
+    }
+    coverage
+}
+
+pub(super) fn capture_stream(
+    ch: &OutputChannel,
+    encoding_override: Option<StreamEncoding>,
+) -> CapturedStream {
     if ch.total_bytes() == 0 {
-        return String::new();
+        return CapturedStream::default();
     }
     let total = ch.total_bytes();
     // A retained spill can contain the first diagnostic between the in-memory head and tail.
@@ -134,23 +162,29 @@ pub fn capture_channel_for_compact_with_encoding(
     crate::output::RawReader::new(ch).read_into(0, limit, &mut head);
     let enc = encoding_override.unwrap_or_else(|| ch.encoding());
     if ch.total_bytes() <= head.len() as u64 {
-        return decode_bytes(&head, enc, true);
+        return CapturedStream {
+            text: decode_bytes(&head, enc, true),
+            gap: None,
+        };
     }
     let (start, tail) = ch.tail_raw_with_offset(MAX_COMPACT_TAIL_BYTES);
     if start <= head.len() as u64 {
         let overlap = head.len() - start as usize;
         head.extend_from_slice(&tail[overlap..]);
-        return decode_bytes(&head, enc, true);
+        return CapturedStream {
+            text: decode_bytes(&head, enc, true),
+            gap: None,
+        };
     }
     let skipped = start - head.len() as u64;
     let head_txt = decode_bytes(&head, enc, true);
-    let tail_slice = if enc == StreamEncoding::Utf16Le && start % 2 == 1 && !tail.is_empty() {
-        &tail[1..]
-    } else {
-        &tail
-    };
-    let tail_txt = decode_bytes(tail_slice, enc, false);
-    format!("{head_txt}\n...[truncated {skipped} bytes]...\n{tail_txt}")
+    let skip_tail_byte =
+        usize::from(enc == StreamEncoding::Utf16Le && start % 2 == 1 && !tail.is_empty());
+    let tail_txt = decode_bytes(&tail[skip_tail_byte..], enc, false);
+    CapturedStream {
+        text: format!("{head_txt}\n...[truncated {skipped} bytes]...\n{tail_txt}"),
+        gap: Some(head.len() as u64..start + skip_tail_byte as u64),
+    }
 }
 
 /// Invoke `args.compactor` on captured streams and shrink `max_bytes` up to 3 times if
@@ -160,15 +194,16 @@ pub fn compact_channels_to_budget(
     mut measure_wire_len: impl FnMut(&str) -> usize,
 ) -> Option<String> {
     let stdout_raw = if args.include_stdout {
-        capture_channel_for_compact_with_encoding(args.stdout, args.encoding)
+        capture_stream(args.stdout, args.encoding)
     } else {
-        String::new()
+        CapturedStream::default()
     };
     let stderr_raw = if args.merge_stderr || !args.include_stderr {
-        String::new()
+        CapturedStream::default()
     } else {
-        capture_channel_for_compact_with_encoding(args.stderr, args.encoding)
+        capture_stream(args.stderr, args.encoding)
     };
+    let coverage = coverage_note(&stdout_raw, &stderr_raw);
     let initial_cap = match args.screen_budget {
         Some(budget) => {
             let upper = budget.saturating_sub(384).max(MIN_VERIFY_SUMMARY_BYTES);
@@ -178,14 +213,16 @@ pub fn compact_channels_to_budget(
     };
 
     let call = |max_bytes: usize| {
-        args.compactor.compact(&CompactCommandInput {
-            stdout: &stdout_raw,
-            stderr: &stderr_raw,
+        let mut body = args.compactor.compact(&CompactCommandInput {
+            stdout: &stdout_raw.text,
+            stderr: &stderr_raw.text,
             exit_code: args.exit_code,
             timed_out: args.timed_out,
             cwd: args.cwd,
-            max_bytes,
-        })
+            max_bytes: max_bytes.saturating_sub(coverage.len()),
+        })?;
+        body.insert_str(0, &coverage);
+        Some(body)
     };
 
     let mut summary = call(initial_cap)?;
@@ -357,6 +394,58 @@ mod compact_capture_tests {
     use super::*;
     use crate::output::ChannelConfig;
 
+    #[test]
+    fn compact_and_digest_disclose_only_actual_gaps() {
+        struct Compactor;
+        impl BuildOutputCompactor for Compactor {
+            fn compact(&self, _input: &CompactCommandInput<'_>) -> Option<String> {
+                Some("test summary".to_string())
+            }
+        }
+        let ch = OutputChannel::with_config(ChannelConfig {
+            memory_cap: 16,
+            tail_capacity: 8,
+            spill_cap: 16,
+            ..ChannelConfig::default()
+        });
+        let empty = OutputChannel::with_config(ChannelConfig::default());
+        let digest_args = super::super::DigestChannelsArgs {
+            stdout: &ch,
+            stderr: &empty,
+            include_stdout: true,
+            include_stderr: true,
+            merge_stderr: false,
+            screen_budget: Some(1200),
+            encoding: None,
+            strip_ansi: false,
+        };
+        assert!(super::super::digest_channels_to_budget(&digest_args, str::len).is_none());
+        assert!(capture_channel_for_compact(&empty).is_empty());
+        ch.push(&[b'x'; 128]);
+        ch.finish();
+        let args = CompactChannelsArgs {
+            stdout: &ch,
+            stderr: &empty,
+            merge_stderr: false,
+            include_stdout: true,
+            include_stderr: true,
+            exit_code: Some(0),
+            timed_out: false,
+            cwd: Path::new("."),
+            compactor: &Compactor,
+            screen_budget: Some(1200),
+            encoding: None,
+        };
+        let summary = compact_channels_to_budget(&args, str::len).unwrap();
+        let digest = super::super::digest_channels_to_budget(&digest_args, str::len).unwrap();
+        for result in [summary, digest] {
+            assert!(
+                result.starts_with("[stdout bytes 16..120 not scanned]\n"),
+                "{result}"
+            );
+        }
+        ch.remove_spill_file();
+    }
     #[test]
     fn bounded_spill_capture_retains_middle_diagnostic() {
         let ch = OutputChannel::with_config(ChannelConfig::default());

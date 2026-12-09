@@ -37,6 +37,10 @@ fn schema_property_keys(schema: &Value) -> BTreeSet<String> {
 fn assert_schema_forbids_composite_keywords(tool_name: &str, path: &str, value: &Value) {
     match value {
         Value::Object(map) => {
+            assert!(
+                map.get("type").is_some_and(Value::is_string),
+                "{tool_name} schema at {path} must declare a single type (including enum nodes)"
+            );
             for forbidden in ["oneOf", "anyOf", "$ref"] {
                 assert!(
                     !map.contains_key(forbidden),
@@ -51,16 +55,26 @@ fn assert_schema_forbids_composite_keywords(tool_name: &str, path: &str, value: 
                 );
             }
             if let Some(props) = map.get("properties").and_then(Value::as_object) {
-                for key in props.keys() {
+                for (key, prop) in props {
+                    assert_schema_forbids_composite_keywords(
+                        tool_name,
+                        &format!("{path}.{key}"),
+                        prop,
+                    );
                     assert!(
                         !key.bytes().any(|b| b.is_ascii_uppercase()),
                         "MCP tool '{tool_name}' schema property '{path}.{key}' must be snake_case"
                     );
                 }
             }
-            for (k, v) in map {
-                let next_path = format!("{path}.{k}");
-                assert_schema_forbids_composite_keywords(tool_name, &next_path, v);
+            for (key, child) in map {
+                if key != "properties" {
+                    assert_schema_forbids_composite_keywords(
+                        tool_name,
+                        &format!("{path}.{key}"),
+                        child,
+                    );
+                }
             }
         }
         Value::Array(items) => {
@@ -139,7 +153,8 @@ fn mcp_schema_bounds_match_domain_ssot_constants() {
         MAX_QUERIES_PER_CALL
     );
     let q_props = &search["properties"]["queries"]["items"]["properties"];
-    assert_eq!(q_props["context_lines"]["maximum"], MAX_CONTEXT_LINES);
+    assert!(q_props["context_lines"].get("maximum").is_none());
+    assert_eq!(q_props["context_lines"]["minimum"], 0);
     assert_eq!(q_props["max_results"]["minimum"], MIN_MAX_RESULTS);
     assert_eq!(q_props["max_results"]["maximum"], MAX_MAX_RESULTS);
     assert_eq!(q_props["max_line_chars"]["minimum"], MIN_MAX_LINE_CHARS);
@@ -630,7 +645,9 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
             .to_string()
     };
 
-    assert!(desc_of("batch_search").contains("max_depth"));
+    let search_desc = desc_of("batch_search");
+    assert!(search_desc.contains("max_depth"));
+    assert!(search_desc.contains("queries[].output_mode"));
 
     let apply_desc = desc_of("apply_edits");
     assert!(apply_desc.contains("end_target=whole-line range"));

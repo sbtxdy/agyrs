@@ -32,6 +32,74 @@ async fn literal_replacement_never_interprets_dollar_sequences() {
 }
 
 #[tokio::test]
+async fn shifted_literal_accepts_exact_boundary_in_both_directions() {
+    let dir = TestDir::new("literal-shift");
+    let path = dir.path().join("file.txt");
+    let text = format!(
+        "{}unique first\r\nunique last\r\n{}",
+        "pad\r\n".repeat(50),
+        "pad\r\n".repeat(50)
+    );
+    for (start, end, note) in [(1, 2, "L2->L52"), (101, 102, "L101->L51")] {
+        fs::write(&path, &text).unwrap();
+        let out = run_apply_edits(
+            json!({"edits": [{
+                "path": "file.txt", "start_line": start, "end_line": end,
+                "target": "unique first\nunique last", "replacement": "changed"
+            }]}),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            !out.is_error && out.text.contains(&format!("auto-shifted {note}")),
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text.replace("unique first\r\nunique last", "changed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn shifted_literal_rejects_ambiguous_distant_or_nonliteral_edits() {
+    let dir = TestDir::new("literal-shift-rejected");
+    let path = dir.path().join("file.txt");
+    let text = format!("{}unique\n结束结束结束\nunique_end\n", "pad\n".repeat(51));
+    fs::write(&path, &text).unwrap();
+    for (target, extra) in [
+        ("unique_end", json!({"end_line": 3})), // 51 lines away
+        ("结束结束", json!({"end_line": 51})),  // overlapping UTF-8 occurrences
+        ("unique", json!({"end_line": 51})),    // two disjoint occurrences
+        ("unique_end", json!({"end_line": 51, "regex": true})),
+        ("unique_end", json!({"end_line": 51, "replace_all": true})),
+        (
+            "unique_end",
+            json!({"end_line": 51, "ignore_indentation": true}),
+        ),
+        ("unique_end", json!({"end_line": 51, "insert": "after"})),
+        (
+            "unique",
+            json!({"end_line": 51, "end_target": "unique_end"}),
+        ),
+        (
+            "unique\n结束结束结束",
+            json!({"start_line": 51, "end_line": 51}),
+        ), // span cannot fit
+    ] {
+        let mut edit = json!({"path": "file.txt", "target": target, "replacement": "changed"});
+        edit.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let out = run_apply_edits(json!({"edits": [edit]}), dir.path(), default_cfg()).await;
+        assert!(out.is_error, "{target:?} {extra}: {}", out.text);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[tokio::test]
 async fn overlap_guard_rejects_overlapping_hunks_atomically() {
     let dir = TestDir::new("overlap");
     let file = dir.path().join("code.rs");

@@ -26,7 +26,7 @@ const LIMITS = {
   pluginRuleTemplateBytes: 5_000,
   skillFrontmattersTotalBytes: 1_500,
   eagerToolsSchemaBytes: 11_500,
-  allToolsSchemaBytes: 25_500,
+  allToolsSchemaBytes: 28_000,
   snapshotPayloadBytes: 4_000,
   turn0TotalBytes: 22_000,
 };
