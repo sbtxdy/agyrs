@@ -1,6 +1,5 @@
 //! Lists all matching jobs and retained logs from a single registry snapshot.
 
-use crate::exec::Runtime;
 use crate::jobs::registry::{JobRecord, JobRegistry, JobStatus, RetainedLogRecord};
 use crate::jobs::service::{
     PayloadRenderOptions, attach_silence_report, directory_key, job_payload,
@@ -53,13 +52,6 @@ impl ListEntry {
         match self {
             Self::Job(j) => &j.cwd,
             Self::Log(l) => &l.cwd,
-        }
-    }
-
-    fn runtime(&self) -> Runtime {
-        match self {
-            Self::Job(j) => j.runtime,
-            Self::Log(l) => l.runtime,
         }
     }
 
@@ -144,8 +136,7 @@ pub fn list_job_summaries(
         }
         if let Some(ref target_cwd) = req.cwd
             && entry.cwd() != target_cwd.as_str()
-            && directory_key(entry.cwd(), entry.runtime())
-                != directory_key(target_cwd, entry.runtime())
+            && directory_key(entry.cwd()) != directory_key(target_cwd)
         {
             continue;
         }
@@ -207,6 +198,7 @@ pub fn list_job_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::Runtime;
     use crate::jobs::registry::{JobMode, JobRegistration, RetainedLogRegistration};
     use crate::jobs::service::test_support::{spawn_test_handle, system_exe, test_registry};
     use crate::output::{OutputChannel, StreamEncoding};

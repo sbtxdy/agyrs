@@ -13,7 +13,6 @@ use crate::jobs::{
 use crate::output::{
     ReadHintArgs, ReadHintHandle, build_read_hint, preview_head_and_tail, read_window,
 };
-use crate::session::admission::AdmittedLaunch;
 use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
 use crate::session::validate::ExecuteRequest;
 use crate::shared::present::{
@@ -294,11 +293,7 @@ pub(in crate::session) fn render_head_tail_streams(
     render
 }
 
-fn outcome_measure_value(
-    outcome: &ExecOutcome,
-    overlap: Option<&PreviewOverlap>,
-    _admitted: &AdmittedLaunch,
-) -> Value {
+fn outcome_measure_value(outcome: &ExecOutcome, overlap: Option<&PreviewOverlap>) -> Value {
     let mut val = serde_json::to_value(outcome).expect("ExecOutcome serialization is infallible");
     if let Some(obj) = val.as_object_mut()
         && let Some(ov) = overlap.and_then(|o| o.clone().into_option())
@@ -308,25 +303,17 @@ fn outcome_measure_value(
     val
 }
 
-fn compact_screen_outcome_len(
-    outcome: &ExecOutcome,
-    overlap: &PreviewOverlap,
-    ctx: &CompletedResultContext<'_>,
-) -> usize {
-    compact_wire_len(
-        &outcome_measure_value(outcome, Some(overlap), ctx.admitted),
-        false,
-    )
+fn compact_screen_outcome_len(outcome: &ExecOutcome, overlap: &PreviewOverlap) -> usize {
+    compact_wire_len(&outcome_measure_value(outcome, Some(overlap)), false)
 }
 
 pub(super) fn exceeds_compact_screen_outcome(
     outcome: &ExecOutcome,
     overlap: &PreviewOverlap,
-    ctx: &CompletedResultContext<'_>,
     budget: usize,
 ) -> bool {
     exceeds_screen_budget(
-        &outcome_measure_value(outcome, Some(overlap), ctx.admitted),
+        &outcome_measure_value(outcome, Some(overlap)),
         budget,
         false,
     )
@@ -459,7 +446,7 @@ fn try_fit_candidate(
         )
     });
 
-    let wire_len = compact_screen_outcome_len(&candidate, &rendered.overlap, ctx);
+    let wire_len = compact_screen_outcome_len(&candidate, &rendered.overlap);
     if wire_len > budget {
         return None;
     }
@@ -528,22 +515,21 @@ pub(super) fn fit_outcome_to_compact_screen(
     Some(best.gap_unread_streams)
 }
 
-fn compact_handoff_len(outcome: &ExecOutcome, admitted: &AdmittedLaunch) -> usize {
-    compact_wire_len(&outcome_measure_value(outcome, None, admitted), false)
+fn compact_handoff_len(outcome: &ExecOutcome) -> usize {
+    compact_wire_len(&outcome_measure_value(outcome, None), false)
 }
 
 /// Safety-tighten a handoff preview if extreme JSON escaping or an explicit `tail_bytes` pushed
 /// the serialized compact payload above `screen_budget`.
 pub(super) fn tighten_handoff_to_compact_screen(
     handle: &Arc<ProcessHandle>,
-    admitted: &AdmittedLaunch,
     req: &ExecuteRequest,
     outcome: &mut ExecOutcome,
     budget_streams: &[&'static str],
     initial_budget: usize,
     screen_budget: usize,
 ) {
-    let wire_len = compact_handoff_len(outcome, admitted);
+    let wire_len = compact_handoff_len(outcome);
     if wire_len <= screen_budget || budget_streams.is_empty() {
         return;
     }
@@ -575,7 +561,7 @@ pub(super) fn tighten_handoff_to_compact_screen(
             }
         }
         cand.truncated = truncated;
-        (compact_handoff_len(&cand, admitted) <= screen_budget).then_some(cand)
+        (compact_handoff_len(&cand) <= screen_budget).then_some(cand)
     };
 
     let Some(best_zero) = try_budget(0) else {
@@ -634,7 +620,7 @@ pub(super) fn shrink_non_head_outcome_to_budget(
     budget: usize,
 ) {
     let empty_ov = PreviewOverlap::default();
-    if compact_screen_outcome_len(outcome, &empty_ov, ctx) <= budget {
+    if compact_screen_outcome_len(outcome, &empty_ov) <= budget {
         return;
     }
     let keep_tail = ctx.req.options.tail_lines.is_some() || ctx.req.options.tail_bytes.is_some();
@@ -657,7 +643,7 @@ pub(super) fn shrink_non_head_outcome_to_budget(
         clip_opt_field(&mut cand.stdout_tail, cap, true, &mut trunc);
         clip_str_field(&mut cand.stdout, cap, keep_tail, &mut trunc);
         cand.truncated = trunc;
-        (compact_screen_outcome_len(&cand, &empty_ov, ctx) <= budget).then_some(cand)
+        (compact_screen_outcome_len(&cand, &empty_ov) <= budget).then_some(cand)
     };
 
     let Some(best_zero) = try_cap(0) else {

@@ -1,7 +1,7 @@
 //! Shared job/log service types, payload rendering helpers, working-directory
 //! normalization, and re-exports for the read, wait, list, and kill services.
 
-use crate::exec::{ProcessHandle, Runtime};
+use crate::exec::ProcessHandle;
 use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
 use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
 use crate::output::{
@@ -570,7 +570,7 @@ pub fn suggested_log_page_bytes_with_encoding(
 ///
 /// Normalizes `/` and `\`, resolves `.` / `..`, lowercases, and trims a trailing `\`
 /// unless the path is a drive/UNC root.
-pub fn directory_key(path: &str, _runtime: Runtime) -> String {
+pub fn directory_key(path: &str) -> String {
     if path.is_empty() {
         return String::new();
     }

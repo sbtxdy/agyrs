@@ -420,7 +420,7 @@ pub(crate) fn assemble_completed_result(
         if allow_in_place_screen_fit
             && !captured.is_empty()
             && let Some(budget) = ctx.compact_screen_budget()
-            && exceeds_compact_screen_outcome(&outcome, &overlap, ctx, budget)
+            && exceeds_compact_screen_outcome(&outcome, &overlap, budget)
         {
             // Non-head-offset modes have no continuous raw head prefix and fall straight through to offset 0.
             if use_head_offsets
@@ -647,7 +647,6 @@ pub(crate) fn assemble_handoff_result(
     {
         tighten_handoff_to_compact_screen(
             handle,
-            admitted,
             req,
             &mut outcome,
             budget_streams,
