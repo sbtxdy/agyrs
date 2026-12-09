@@ -298,26 +298,12 @@ fn rust_is_pub(node: Node<'_>) -> bool {
         .any(|ch| ch.kind() == "visibility_modifier")
 }
 
-fn rust_attr_is_cfg_test(raw: &str) -> bool {
-    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact == "#[cfg(test)]" {
-        return true;
-    }
-    if !compact.starts_with("#[cfg(") || compact.contains("not(test)") {
-        return false;
-    }
-    compact.contains("(test)")
-        || compact.contains("(test,")
-        || compact.contains(",test)")
-        || compact.contains(",test,")
-}
-
 fn rust_has_cfg_test(node: Node<'_>, ctx: &TsCtx<'_>) -> bool {
     let mut prev = node.prev_named_sibling();
     while let Some(sib) = prev {
         match sib.kind() {
             "attribute_item" => {
-                if rust_attr_is_cfg_test(ctx.text(sib)) {
+                if agyrs_core::lang::is_rust_cfg_test_attr(ctx.text(sib)) {
                     return true;
                 }
             }

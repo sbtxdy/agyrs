@@ -87,19 +87,10 @@ pub(super) fn is_qualified_match_rejected(
 }
 
 pub(crate) fn is_rust_inline_test_attr(raw: &str) -> bool {
-    if raw.contains("not(test)") {
-        return false;
-    }
-    if raw.contains("#[test]") || raw.contains("#[tokio::test") || raw.contains("#[rstest") {
-        return true;
-    }
-    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    compact.contains("#[cfg(test)]")
-        || (compact.contains("#[cfg(")
-            && (compact.contains("(test)")
-                || compact.contains("(test,")
-                || compact.contains(",test)")
-                || compact.contains(",test,")))
+    raw.contains("#[test]")
+        || raw.contains("#[tokio::test")
+        || raw.contains("#[rstest")
+        || agyrs_core::lang::is_rust_cfg_test_attr(raw)
 }
 
 pub(crate) fn collect_rust_inline_test_ranges(
@@ -110,11 +101,20 @@ pub(crate) fn collect_rust_inline_test_ranges(
         for sym in syms {
             let start = sym.start_line.max(1);
             let end = sym.end_line.max(start);
+            let header_end = sym.decl_line_or_start().clamp(start, end).min(lines.len());
             let detail_is_test = sym.detail.as_deref().is_some_and(is_rust_inline_test_attr);
             let header_is_test = !detail_is_test && {
                 let lo = start.saturating_sub(1);
-                let hi = (start + 3).min(end).min(lines.len());
-                lo < hi && lines[lo..hi].iter().any(|l| is_rust_inline_test_attr(l))
+                lo < header_end
+                    && lines[lo..header_end].iter().enumerate().any(|(idx, l)| {
+                        let line_1based = lo + 1 + idx;
+                        let prefix = if line_1based == header_end {
+                            l.split('{').next().unwrap_or(l)
+                        } else {
+                            l
+                        };
+                        is_rust_inline_test_attr(prefix)
+                    })
             };
             if detail_is_test || header_is_test {
                 out.push((start, end));
@@ -201,6 +201,29 @@ fn collect_candidate_barrel_paths(
         _ => {}
     }
     cands
+}
+
+fn contains_ascii_ident(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let idx = start + rel;
+        let end = idx + ident.len();
+        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < bytes.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
 }
 
 pub(super) fn expand_one_hop_barrels(
@@ -338,22 +361,29 @@ pub(super) fn expand_one_hop_barrels(
             };
             for &t_idx in &target_indices {
                 let target = &targets[t_idx];
+                let rust_reexport_matches = || {
+                    mod_exported
+                        || imp.specifier.contains('*')
+                        || !imp.specifier.contains("::")
+                        || contains_ascii_ident(&imp.specifier, "self")
+                        || contains_ascii_ident(&imp.specifier, &target.bare_name)
+                        || target
+                            .qualified_owner
+                            .as_deref()
+                            .is_some_and(|o| contains_ascii_ident(&imp.specifier, o))
+                };
+                if is_rust && !rust_reexport_matches() {
+                    continue;
+                }
                 let matches_source = target.source_paths.iter().any(|sp| {
-                    if resolved_paths.iter().any(|rp| rp == sp) {
-                        return true;
-                    }
-                    is_rust
-                        && resolved_paths.iter().any(|rp| {
-                            let dir = rp
-                                .strip_suffix("/mod.rs")
-                                .or_else(|| rp.strip_suffix(".rs"));
-                            dir.is_some_and(|d| {
-                                sp.starts_with(&format!("{d}/"))
-                                    && (imp.specifier.contains(&target.bare_name)
-                                        || imp.specifier.ends_with("::*")
-                                        || mod_exported)
-                            })
-                        })
+                    resolved_paths.iter().any(|rp| {
+                        rp == sp
+                            || (is_rust
+                                && rp
+                                    .strip_suffix("/mod.rs")
+                                    .or_else(|| rp.strip_suffix(".rs"))
+                                    .is_some_and(|d| sp.starts_with(&format!("{d}/"))))
+                    })
                 });
                 if matches_source {
                     effective[t_idx].insert(barrel_rel.clone());

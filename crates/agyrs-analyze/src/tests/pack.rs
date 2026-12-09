@@ -547,4 +547,78 @@ fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
         !omitted_skel.contains("--compress deps|skeleton"),
         "skeleton omission footer must not suggest --compress deps|skeleton:\n{omitted_skel}"
     );
+
+    // Regression: when middle huge file is skipped and final file fills right up to budget,
+    // reserve must account for the already-skipped file so omission footer is never dropped.
+    let small_a = "pub fn a() {}\n".repeat(4);
+    let huge_b = "pub fn b() {}\n".repeat(90);
+    let small_c = "pub fn c() {}\n".repeat(4);
+    let skipped_mid_res = CollectResult {
+        files: vec![
+            PackedFile {
+                rel_path: "src/a.rs".into(),
+                origin: PackOrigin::Seed,
+                lang_fence: "rust",
+                skeletonized: false,
+                body: small_a.clone(),
+                fallback_skeleton: None,
+                lines: 4,
+                bytes: small_a.len(),
+                tokens_est: 14,
+            },
+            PackedFile {
+                rel_path: "src/b.rs".into(),
+                origin: PackOrigin::Seed,
+                lang_fence: "rust",
+                skeletonized: false,
+                body: huge_b.clone(),
+                fallback_skeleton: None,
+                lines: 90,
+                bytes: huge_b.len(),
+                tokens_est: 315,
+            },
+            PackedFile {
+                rel_path: "src/c.rs".into(),
+                origin: PackOrigin::Seed,
+                lang_fence: "rust",
+                skeletonized: false,
+                body: small_c.clone(),
+                fallback_skeleton: None,
+                lines: 4,
+                bytes: small_c.len(),
+                tokens_est: 14,
+            },
+        ],
+        skipped: Vec::new(),
+        total_candidates: 3,
+        graph_scanned_files: None,
+        scan_truncated: false,
+        files_capped: false,
+    };
+    let mut saw_one = false;
+    let mut saw_two = false;
+    for cap in (260..=560).step_by(8) {
+        let mid_out = render_pack_context(
+            &skipped_mid_res,
+            PackCompressMode::None,
+            DualBudget::new(cap, cap),
+        );
+        if mid_out.contains("Pack Context: 1/3 files") {
+            saw_one = true;
+            assert!(
+                mid_out.contains("more file(s) omitted"),
+                "cap={cap}: omission footer dropped on 1/3 files:\n{mid_out}"
+            );
+        } else if mid_out.contains("Pack Context: 2/3 files") {
+            saw_two = true;
+            assert!(
+                mid_out.contains("more file(s) omitted"),
+                "cap={cap}: omission footer dropped on 2/3 files:\n{mid_out}"
+            );
+        }
+    }
+    assert!(
+        saw_one && saw_two,
+        "expected cap sweep to hit both 1/3 and 2/3 files (saw_one={saw_one}, saw_two={saw_two})"
+    );
 }

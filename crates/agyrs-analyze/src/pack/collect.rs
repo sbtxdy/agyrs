@@ -474,21 +474,22 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                     } else {
                         normalized.clone().into_owned()
                     };
-                    let fallback_skeleton =
-                        if body.len() > 2048 && args.ast_analyzer.is_supported_path(&abs) {
-                            let symbols_arc = extract_pack_symbols();
-                            args.ast_analyzer
-                                .render_file_skeleton(
-                                    &abs,
-                                    &normalized,
-                                    &symbols_arc,
-                                    true,
-                                    SkeletonMode::Signatures,
-                                )
-                                .filter(|skel| !skel.is_empty() && skel.len() < body.len())
-                        } else {
-                            None
-                        };
+                    let fallback_skeleton = if body.len() > agyrs_core::limits::MIN_INLINE_MAX_BYTES
+                        && args.ast_analyzer.is_supported_path(&abs)
+                    {
+                        let symbols_arc = extract_pack_symbols();
+                        args.ast_analyzer
+                            .render_file_skeleton(
+                                &abs,
+                                &normalized,
+                                &symbols_arc,
+                                true,
+                                SkeletonMode::Signatures,
+                            )
+                            .filter(|skel| !skel.is_empty() && skel.len() < body.len())
+                    } else {
+                        None
+                    };
                     (body, false, fallback_skeleton)
                 };
 

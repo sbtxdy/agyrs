@@ -737,4 +737,96 @@ pub fn noisy_and_real(reg: &crate::Registry) {
         "TS consumer importing via barrel index.ts must rank under Confirmed Importers:\n{}",
         ts_out.text
     );
+
+    // 4. Non-test `impl` starting with an inline `#[cfg(test)]` child method must NOT swallow
+    //    subsequent production methods/callers, and multi-attribute (>3 lines) `#[test]` fns still get excluded.
+    let mixed_dir = TempDirGuard::new("refs_mixed_impl_and_multi_attr");
+    mixed_dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"mixed-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    mixed_dir.write(
+        "src/lib.rs",
+        "\
+mod sub;
+pub use sub::target_item;
+",
+    );
+    mixed_dir.write(
+        "src/sub.rs",
+        "\
+pub fn target() {}
+pub fn target_item() {}
+pub struct Mixed;
+impl Mixed {
+    #[cfg(test)]
+    fn test_helper() {
+        target();
+    }
+    pub fn prod_method(&self) {
+        target();
+    }
+}
+#[allow(dead_code)]
+#[allow(unused_variables)]
+#[allow(clippy::all)]
+#[allow(clippy::pedantic)]
+#[test]
+fn target_multi_attr_test() {
+    target();
+}
+",
+    );
+    mixed_dir.write(
+        "src/caller_other.rs",
+        "use crate::target_item;\npub fn unrelated() { target_item(); }\npub fn bare_call() { target(); }\n",
+    );
+    let mixed_out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "target".to_string(),
+            exclude_tests: true,
+            ..SymbolRefsRequest::default()
+        },
+        mixed_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!mixed_out.is_error, "{}", mixed_out.text);
+    assert!(
+        mixed_out.text.contains("src/sub.rs:10"),
+        "prod_method call inside impl starting with #[cfg(test)] child must remain visible:\n{}",
+        mixed_out.text
+    );
+    assert!(
+        !mixed_out.text.contains("src/sub.rs:7") && !mixed_out.text.contains("src/sub.rs:19"),
+        "inline test helper and >3-attr #[test] fn must still be excluded:\n{}",
+        mixed_out.text
+    );
+    assert!(
+        mixed_out.text.contains("## Confirmed Importers (1)")
+            && mixed_out.text.contains("## Other Usages (1)")
+            && mixed_out.text.contains("src/caller_other.rs:3"),
+        "pub use sub::target_item must NOT falsely promote barrel for `target`:\n{}",
+        mixed_out.text
+    );
+
+    let prod_def_out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "prod_method".to_string(),
+            exclude_tests: true,
+            ..SymbolRefsRequest::default()
+        },
+        mixed_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!prod_def_out.is_error, "{}", prod_def_out.text);
+    assert!(
+        prod_def_out.text.contains("Definitions (1):")
+            && prod_def_out.text.contains("Mixed::prod_method"),
+        "prod_method definition must remain visible under exclude_tests:\n{}",
+        prod_def_out.text
+    );
 }

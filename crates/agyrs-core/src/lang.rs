@@ -261,6 +261,60 @@ pub fn is_sourcemap_path(path: &Path) -> bool {
     has_ascii_suffix_with_stem(path, ".map")
 }
 
+/// Returns `true` only when a Rust attribute snippet strictly gates an item to test builds
+/// (`#[cfg(test)]` or `#[cfg(all(..., test, ...))]`), excluding `not(test)` and `any(test, ...)`.
+pub fn is_rust_cfg_test_attr(raw: &str) -> bool {
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut rest = compact.as_str();
+    while let Some(pos) = rest.find("#[cfg(") {
+        let after = &rest[pos + "#[cfg(".len()..];
+        let mut depth = 1usize;
+        let mut inner_end = None;
+        for (idx, ch) in after.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        inner_end = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = inner_end else {
+            break;
+        };
+        let inner = &after[..end];
+        if inner == "test" {
+            return true;
+        }
+        if let Some(all_args) = inner.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+            let mut arg_depth = 0usize;
+            let mut arg_start = 0usize;
+            for (idx, ch) in all_args.char_indices() {
+                match ch {
+                    '(' => arg_depth += 1,
+                    ')' => arg_depth = arg_depth.saturating_sub(1),
+                    ',' if arg_depth == 0 => {
+                        if &all_args[arg_start..idx] == "test" {
+                            return true;
+                        }
+                        arg_start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if &all_args[arg_start..] == "test" {
+                return true;
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
 /// Returns true only for executable source code files that can define or invoke code symbols.
 pub fn is_code_file_for_callers(path: &Path) -> bool {
     !is_lockfile_path(path) && detect_file_lang(path).is_some_and(FileLang::is_executable_code)
@@ -355,5 +409,12 @@ mod tests {
             Some(vec!["*.rs".to_string()])
         );
         assert!(resolve_file_type_globs(Some("bad/type")).is_err());
+        assert!(is_rust_cfg_test_attr("#[cfg(test)]"));
+        assert!(is_rust_cfg_test_attr(
+            "  #[ cfg( all( unix , test ) ) ] pub fn x() {}"
+        ));
+        assert!(!is_rust_cfg_test_attr("#[cfg(not(test))]"));
+        assert!(!is_rust_cfg_test_attr("#[cfg(any(test, doctest))]"));
+        assert!(!is_rust_cfg_test_attr("#[cfg(all(not(test), unix))]"));
     }
 }

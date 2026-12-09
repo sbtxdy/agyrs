@@ -224,8 +224,8 @@ pub(crate) fn render_pack_context(
     let mut rendered_lines = 0usize;
     let mut rendered_bytes = 0usize;
 
-    for (idx, file) in result.files.iter().enumerate() {
-        let rem = total_files.saturating_sub(idx + 1);
+    for file in &result.files {
+        let rem = total_files.saturating_sub(rendered + 1);
         let reserve = if rem > 0 {
             omission_footer(rem, compress)
         } else {

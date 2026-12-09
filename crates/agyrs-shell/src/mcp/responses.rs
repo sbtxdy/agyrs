@@ -4,6 +4,7 @@
 //! canonical key ordering, and compact screen checks (1024..=9800 B, plugin default 9216 B) live in [`crate::shared::present`].
 
 use crate::jobs::StreamSelection;
+use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_COMPACT_SCREEN_BYTES;
 use crate::shared::present::{PresentOptions, present_value};
 use crate::shared::settings::{
@@ -155,38 +156,7 @@ pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
         return false;
     };
     if let Some(code) = obj.get("error_code").and_then(Value::as_str) {
-        return matches!(
-            code,
-            "JOB_NOT_FOUND"
-                | "LOG_NOT_FOUND"
-                | "CWD_REQUIRED"
-                | "INVALID_CWD"
-                | "CWD_PROBE_TIMEOUT"
-                | "BASH_NOT_FOUND"
-                | "PWSH_NOT_FOUND"
-                | "PYTHON_NOT_FOUND"
-                | "PWSH_PROBE_FAILED"
-                | "BASH_PROBE_FAILED"
-                | "PROGRAM_NOT_FOUND"
-                | "PWSH_DETECTION_TIMEOUT"
-                | "PYTHON_DETECTION_TIMEOUT"
-                | "BASH_DETECTION_TIMEOUT"
-                | "WSL_NOT_FOUND"
-                | "WSL_DISTRO_NOT_FOUND"
-                | "WSL_VERSION_UNSUPPORTED"
-                | "WSL_BASH_NOT_FOUND"
-                | "WSL_PYTHON_NOT_FOUND"
-                | "WSL_JOB_CONTROL_UNAVAILABLE"
-                | "WSL_UNAVAILABLE"
-                | "WSL_DETECTION_TIMEOUT"
-                | "SPAWN_FAILED"
-                | "EXEC_FAILED"
-                | "EXEC_QUEUE_TIMEOUT"
-                | "EXEC_CANCELLED"
-                | "TOO_MANY_JOBS"
-                | "SERVER_CLOSED"
-                | "PATHCONV_PRECHECK_LIMIT"
-        );
+        return ErrorCode::from_code_str(code).is_some_and(ErrorCode::is_tool_level_error);
     }
     if obj.get("ok") == Some(&Value::Bool(false))
         && let Some(results) = obj.get("results").and_then(Value::as_array)

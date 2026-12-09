@@ -769,4 +769,16 @@ mod tests {
         "cfg(test) items must be omitted by exported_only:\n{}",
         out.text
     );
+
+    let any_src = "\
+#[cfg(any(test, doctest))]
+pub fn doctest_or_test_api() {}
+";
+    let any_syms = extract("any_cfg.rs", any_src);
+    assert!(
+        any_syms
+            .iter()
+            .any(|s| s.name == "doctest_or_test_api" && s.exported),
+        "cfg(any(test, doctest)) item remains exported outside test builds: {any_syms:?}"
+    );
 }
