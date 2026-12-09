@@ -15,6 +15,7 @@ use std::time::Instant;
 
 pub(crate) const MAX_PACK_FILE_BYTES: u64 = 256 * 1024;
 const MAX_PACK_WALK_FILES: usize = 20_000;
+const MIN_FALLBACK_SKELETON_BODY_BYTES: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -474,7 +475,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                     } else {
                         normalized.clone().into_owned()
                     };
-                    let fallback_skeleton = if body.len() > agyrs_core::limits::MIN_INLINE_MAX_BYTES
+                    let fallback_skeleton = if body.len() > MIN_FALLBACK_SKELETON_BODY_BYTES
                         && args.ast_analyzer.is_supported_path(&abs)
                     {
                         let symbols_arc = extract_pack_symbols();
@@ -486,7 +487,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                                 true,
                                 SkeletonMode::Signatures,
                             )
-                            .filter(|skel| !skel.is_empty() && skel.len() < body.len())
+                            .filter(|skel| !skel.is_empty() && skel.len() + 32 < body.len())
                     } else {
                         None
                     };

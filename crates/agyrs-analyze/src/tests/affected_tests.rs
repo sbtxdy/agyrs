@@ -1021,3 +1021,105 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
         "warm second checks_only run must not re-parse files"
     );
 }
+
+#[tokio::test]
+async fn rust_has_tests_recognizes_whitespace_and_macro_attrs_without_false_positives() {
+    use crate::affected_tests::rust_source_has_tests;
+
+    for positive in [
+        "#[test]\nfn t() {}\n",
+        "#[ test ]\nfn t() {}\n",
+        "# [ test ]\nfn t() {}\n",
+        "#[tokio::test]\nasync fn t() {}\n",
+        "#[ tokio :: test ( flavor = \"multi_thread\" , worker_threads = 2 ) ]\nasync fn t() {}\n",
+        "#[rstest]\nfn t() {}\n",
+        "#[ rstest ( case ( 1 , 2 ) ) ]\nfn t(a: i32, b: i32) {}\n",
+        "#[rstest::rstest]\nfn t() {}\n",
+        "#[ rstest :: rstest ( case ( 1 ) ) ]\nfn t(a: i32) {}\n",
+        "#[async_std::test]\nasync fn t() {}\n",
+        "#[ async_std :: test ]\nasync fn t() {}\n",
+        "#[cfg(test)]\nmod tests {}\n",
+        "#[ cfg ( all ( test , not ( miri ) ) ) ]\nmod tests {}\n",
+        "#[allow(dead_code)] #[test]\nfn t() {}\n",
+    ] {
+        assert!(
+            rust_source_has_tests(positive),
+            "expected test detection for:\n{positive}"
+        );
+    }
+
+    for negative in [
+        "pub fn plain() -> i32 { 1 }\n",
+        "// #[test]\npub fn commented() {}\n",
+        "/// Example: #[tokio::test]\npub fn doc_commented() {}\n",
+        "/* #[rstest] #[cfg(test)] */\npub fn block_commented() {}\n",
+        "pub const SNIPPET: &str = \"#[test]\";\n",
+        r##"pub const RAW: &str = r#"#[tokio::test] #[cfg(test)]"#;"##,
+        "#[doc = \"#[test]\"]\npub fn doc_attr() {}\n",
+        "#[doc = \"#[cfg(test)]\"]\npub fn doc_cfg_attr() {}\n",
+        "#[cfg(not(test))]\npub fn non_test_only() {}\n",
+        "#[cfg(any(test, doctest))]\npub fn doctest_shared() {}\n",
+        "#[test_case(1)]\npub fn custom_attr() {}\n",
+        "#[tokio::test_helper]\npub fn custom_tokio_attr() {}\n",
+        "#[rstest_custom]\npub fn custom_rstest_attr() {}\n",
+    ] {
+        assert!(
+            !rust_source_has_tests(negative),
+            "unexpected false positive for:\n{negative}"
+        );
+    }
+
+    let ws_pos = TempDirGuard::new("affected-rust-attr-pos");
+    ws_pos.write(
+        "Cargo.toml",
+        "[package]\nname=\"attr-pos\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    ws_pos.write("src/lib.rs", "pub mod core;\npub mod async_mod;\n");
+    ws_pos.write("src/core.rs", "pub fn core_api() -> i32 { 1 }\n");
+    ws_pos.write(
+        "src/async_mod.rs",
+        "use crate::core::core_api;\n#[ tokio :: test ( flavor = \"multi_thread\" ) ]\nasync fn async_case() { assert_eq!(core_api(), 1); }\n",
+    );
+    let out_pos = run_affected_tests(
+        vec!["src/core.rs".into()],
+        None,
+        ws_pos.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out_pos.is_error, "{}", out_pos.text);
+    assert!(
+        out_pos
+            .text
+            .contains("[dep-graph] cargo test -p attr-pos --lib"),
+        "expected reverse-dependent file with whitespace-tolerant tokio::test to emit [dep-graph]:\n{}",
+        out_pos.text
+    );
+
+    let ws_neg = TempDirGuard::new("affected-rust-attr-neg");
+    ws_neg.write(
+        "Cargo.toml",
+        "[package]\nname=\"attr-neg\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    ws_neg.write("src/lib.rs", "pub mod core;\npub mod comment_only;\n");
+    ws_neg.write("src/core.rs", "pub fn core_api() -> i32 { 1 }\n");
+    ws_neg.write(
+        "src/comment_only.rs",
+        "use crate::core::core_api;\n// #[test]\nconst S: &str = \"#[tokio::test]\";\n#[cfg(not(test))]\npub fn helper() -> i32 { core_api() }\n",
+    );
+    let out_neg = run_affected_tests(
+        vec!["src/core.rs".into()],
+        None,
+        ws_neg.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out_neg.is_error, "{}", out_neg.text);
+    assert!(
+        !out_neg.text.contains("[dep-graph]"),
+        "comments/strings/cfg(not(test)) must not produce [dep-graph] test evidence:\n{}",
+        out_neg.text
+    );
+}

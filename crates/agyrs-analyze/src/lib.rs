@@ -1,4 +1,4 @@
-//! High-level static code analysis tools (`diff_impact`, `dep_graph`, and `affected_tests`).
+//! High-level static code analysis tools (`diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, and `pack_context`).
 
 mod affected_tests;
 mod dep_graph;
@@ -100,8 +100,9 @@ pub fn parse_affected_tests_from_json(
     })
 }
 
+#[cfg(test)]
 /// Query explicit paths without Git, or reuse diff analysis to select the changed paths.
-pub async fn run_affected_tests(
+pub(crate) async fn run_affected_tests(
     paths: Vec<String>,
     base: Option<String>,
     cwd: &std::path::Path,
@@ -111,8 +112,9 @@ pub async fn run_affected_tests(
     run_affected_tests_request(paths, base, false, cwd, config, analyzer).await
 }
 
+#[cfg(test)]
 /// Query explicit paths without Git, or reuse diff analysis (including `staged`) to select changed paths.
-pub async fn run_affected_tests_request(
+pub(crate) async fn run_affected_tests_request(
     paths: Vec<String>,
     base: Option<String>,
     staged: bool,

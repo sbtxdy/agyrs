@@ -14,6 +14,7 @@ use crate::parse::types::{
 use agyrs_core::paths::rel_posix_under;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const DIR_DISCOVERY_MAX_FILES: usize = 50_000;
 
@@ -42,6 +43,7 @@ pub(crate) struct DiscoveryOutcome {
     pub(crate) skipped_samples: Vec<String>,
     pub(crate) external_base: Option<String>,
     pub(crate) empty_hint: Option<String>,
+    pub(crate) skipped_default_noise: usize,
 }
 
 pub(crate) enum SingleFileDiscovery {
@@ -149,10 +151,18 @@ pub(crate) fn prepare_single_file_target(
         skipped_samples: Vec::new(),
         external_base: None,
         empty_hint: None,
+        skipped_default_noise: 0,
     }))
 }
 
-pub(crate) fn matches_text_file(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextFileMatch {
+    Included,
+    SkippedDefaultNoise,
+    Excluded,
+}
+
+pub(crate) fn classify_text_file(
     query: &SearchQuery,
     type_matcher: &FileTypeMatcher,
     glob_filter: Option<&ParsedGlobFilter>,
@@ -160,34 +170,45 @@ pub(crate) fn matches_text_file(
     search_root: &Path,
     rel_posix: &str,
     is_dir: bool,
-) -> bool {
+) -> TextFileMatch {
     if !is_dir && should_skip_default_noise_file(query, rel_posix) {
-        return false;
+        return TextFileMatch::SkippedDefaultNoise;
     }
     if !type_matcher.matches(rel_posix) {
-        return false;
+        return TextFileMatch::Excluded;
     }
     if glob_filter.is_none() && !query.exclude_tests {
-        return true;
+        return TextFileMatch::Included;
     }
     let display_rel = display_prefix.map(|prefix| format!("{prefix}/{rel_posix}"));
-    (is_dir || query.includes_test_path(search_root, rel_posix))
+    if (is_dir || query.includes_test_path(search_root, rel_posix))
         && glob_filter.is_none_or(|gf| gf.matches_paths(rel_posix, display_rel.as_deref(), is_dir))
+    {
+        TextFileMatch::Included
+    } else {
+        TextFileMatch::Excluded
+    }
 }
 
 pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome {
     let rel_prefix = relative_prefix(p.base_cwd, p.search_root);
     let display_prefix = rel_prefix.as_deref().filter(|s| !s.is_empty());
-    let matches_file = |rel_posix: &str, is_dir: bool| {
-        matches_text_file(
-            p.query,
-            p.type_matcher,
-            p.glob_filter,
-            display_prefix,
-            p.search_root,
-            rel_posix,
-            is_dir,
-        )
+    let skipped_default_noise = AtomicUsize::new(0);
+    let matches_file = |rel_posix: &str, is_dir: bool| match classify_text_file(
+        p.query,
+        p.type_matcher,
+        p.glob_filter,
+        display_prefix,
+        p.search_root,
+        rel_posix,
+        is_dir,
+    ) {
+        TextFileMatch::Included => true,
+        TextFileMatch::SkippedDefaultNoise => {
+            skipped_default_noise.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        TextFileMatch::Excluded => false,
     };
 
     let walk_opts = build_walk_options(
@@ -212,6 +233,7 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
             skipped_samples: walked.skipped_samples,
             external_base: None,
             empty_hint: None,
+            skipped_default_noise: skipped_default_noise.load(Ordering::Relaxed),
         };
     }
 
@@ -282,5 +304,6 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
         skipped_samples: walked.skipped_samples,
         external_base,
         empty_hint,
+        skipped_default_noise: skipped_default_noise.load(Ordering::Relaxed),
     }
 }

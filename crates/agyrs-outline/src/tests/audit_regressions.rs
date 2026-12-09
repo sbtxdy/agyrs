@@ -47,7 +47,7 @@ fn rust_cfg_attr_before_long_doc_block_preserves_signature_and_doc_summary() {
 #[test]
 fn nested_containers_extract_items_in_rust_mod_ts_namespace_and_python_classes() {
     let rs_src = "\
-mod inner {
+pub mod inner {
     pub struct S {
         pub id: u32,
     }

@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 const MAX_DISPLAY_SKIPPED: usize = 10;
 const MAX_TREE_LINES: usize = 120;
+const MIN_BODY_RESERVE: usize = 360;
 
 #[derive(Default)]
 struct TreeNode {
@@ -192,10 +193,30 @@ pub(crate) fn render_pack_context(
     let all_lines: usize = result.files.iter().map(|f| f.lines).sum();
     let all_bytes: usize = result.files.iter().map(|f| f.bytes).sum();
     let probe_header = make_header(result.files.len(), all_lines, all_bytes);
+    let probe_header_chars = probe_header.chars().count();
+    let body_reserve = if result.files.is_empty() {
+        0
+    } else {
+        MIN_BODY_RESERVE
+    };
+    let tree_max_bytes = (budget.bytes.saturating_mul(45) / 100).min(
+        budget
+            .bytes
+            .saturating_sub(probe_header.len().saturating_add(body_reserve)),
+    );
+    let tree_max_chars = (budget.chars.saturating_mul(45) / 100).min(
+        budget
+            .chars
+            .saturating_sub(probe_header_chars.saturating_add(body_reserve)),
+    );
+
     let mut prefix = String::with_capacity(probe_header.len() + 512);
     let tree = render_ascii_tree(&result.files);
     let tree_block = format!("\nTree:\n```text\n{tree}\n```\n");
-    if budget.fits_joined(&probe_header, &tree_block, "") {
+    if tree_block.len() <= tree_max_bytes
+        && tree_block.chars().count() <= tree_max_chars
+        && budget.fits_joined(&probe_header, &tree_block, "")
+    {
         prefix.push_str(&tree_block);
     } else {
         let compact_tree = format!(
@@ -208,14 +229,24 @@ pub(crate) fn render_pack_context(
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
         );
-        if budget.fits_joined(&probe_header, &compact_tree, "") {
+        let rem_after_compact = budget.sub(&probe_header).sub(&compact_tree);
+        if budget.fits_joined(&probe_header, &compact_tree, "")
+            && rem_after_compact.bytes >= body_reserve
+            && rem_after_compact.chars >= body_reserve
+        {
             prefix.push_str(&compact_tree);
         }
     }
 
     let skipped_sec = format_skipped_section(&result.skipped);
     if !skipped_sec.is_empty() && budget.fits_joined(&probe_header, &prefix, &skipped_sec) {
-        prefix.push_str(&skipped_sec);
+        let rem_after_skipped = budget.sub(&probe_header).sub(&prefix).sub(&skipped_sec);
+        if result.files.is_empty()
+            || (rem_after_skipped.bytes >= MIN_BODY_RESERVE
+                && rem_after_skipped.chars >= MIN_BODY_RESERVE)
+        {
+            prefix.push_str(&skipped_sec);
+        }
     }
 
     let total_files = result.files.len();

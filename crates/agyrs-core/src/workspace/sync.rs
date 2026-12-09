@@ -96,6 +96,34 @@ fn estimate_file_index_bytes(text_len: usize, trigram_count: Option<usize>) -> u
 
 pub(super) type LoadTarget = (usize, PathBuf, String, u64);
 
+const LOAD_BATCH_MAX_FILES: usize = 512;
+const LOAD_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+fn split_load_batches(targets: Vec<LoadTarget>) -> Vec<Vec<LoadTarget>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0u64;
+    for target in targets {
+        let len = target.3;
+        if !current.is_empty()
+            && (current.len() >= LOAD_BATCH_MAX_FILES
+                || current_bytes.saturating_add(len) > LOAD_BATCH_MAX_BYTES)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(len);
+        current.push(target);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 pub(super) fn load_targets_on_sync_pool(
     targets: Vec<LoadTarget>,
 ) -> Vec<(usize, LoadedFileContent)> {
@@ -289,7 +317,7 @@ impl RepoHandle {
             if estimated_budget_bytes > self.max_content_bytes {
                 content_partial = true;
             } else {
-                let load_targets: Vec<(usize, PathBuf, String, u64)> = to_load_indices
+                let load_targets: Vec<LoadTarget> = to_load_indices
                     .iter()
                     .filter(|&&idx| {
                         scopes.is_empty()
@@ -305,41 +333,44 @@ impl RepoHandle {
                         )
                     })
                     .collect();
-                let loaded = load_targets_on_sync_pool(load_targets);
 
                 let mut fresh_tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::new();
-                for (idx, item) in loaded {
-                    let f = &mut new_files[idx];
-                    if item.decode_kind == IndexedDecodeKind::Unreadable {
-                        f.fingerprint = FileFingerprint::INVALID;
-                        f.decode_kind = IndexedDecodeKind::Unreadable;
-                        f.text = None;
-                        still_unreadable.push(f.abs_path.clone());
-                        continue;
+                for batch in split_load_batches(load_targets) {
+                    if content_partial {
+                        break;
                     }
-                    resolved_paths.push(f.abs_path.clone());
-                    f.decode_kind = item.decode_kind;
-                    if let Some(text) = item.text {
-                        if content_partial {
+                    self.content_read_count
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    let loaded = load_targets_on_sync_pool(batch);
+                    for (idx, item) in loaded {
+                        let f = &mut new_files[idx];
+                        if item.decode_kind == IndexedDecodeKind::Unreadable {
+                            f.fingerprint = FileFingerprint::INVALID;
+                            f.decode_kind = IndexedDecodeKind::Unreadable;
                             f.text = None;
-                            f.decode_kind = IndexedDecodeKind::Unloaded;
+                            still_unreadable.push(f.abs_path.clone());
                             continue;
                         }
-                        let file_budget = estimate_file_index_bytes(
-                            text.len(),
-                            item.trigrams.as_ref().map(Vec::len),
-                        );
-                        if estimated_budget_bytes.saturating_add(file_budget)
-                            <= self.max_content_bytes
-                        {
-                            estimated_budget_bytes += file_budget;
-                            total_content_bytes += text.len();
-                            f.text = Some(text);
-                            fresh_tri_entries.push((f.id, item.trigrams));
-                        } else {
-                            content_partial = true;
-                            f.text = None;
-                            f.decode_kind = IndexedDecodeKind::Unloaded;
+                        resolved_paths.push(f.abs_path.clone());
+                        f.decode_kind = item.decode_kind;
+                        if let Some(text) = item.text {
+                            let file_budget = estimate_file_index_bytes(
+                                text.len(),
+                                item.trigrams.as_ref().map(Vec::len),
+                            );
+                            if estimated_budget_bytes.saturating_add(file_budget)
+                                <= self.max_content_bytes
+                            {
+                                estimated_budget_bytes += file_budget;
+                                total_content_bytes += text.len();
+                                f.text = Some(text);
+                                fresh_tri_entries.push((f.id, item.trigrams));
+                            } else {
+                                content_partial = true;
+                                f.text = None;
+                                f.decode_kind = IndexedDecodeKind::Unloaded;
+                                break;
+                            }
                         }
                     }
                 }
@@ -507,7 +538,7 @@ impl RepoHandle {
             if state.content_loaded || state.content_partial {
                 return;
             }
-            let targets = state
+            let targets: Vec<_> = state
                 .files
                 .iter()
                 .enumerate()
@@ -535,47 +566,51 @@ impl RepoHandle {
             )
         };
 
-        let loaded = load_targets_on_sync_pool(targets);
-
+        let target_count = targets.len();
         let mut total_bytes = previous_bytes;
         let mut estimated_budget_bytes =
             previous_bytes.saturating_add(previous_index_bytes.unwrap_or(0));
         let mut partial = false;
         let mut loaded_updates: Vec<(usize, u32, IndexedDecodeKind, Option<Arc<str>>)> =
-            Vec::with_capacity(loaded.len());
-        let mut tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(loaded.len());
+            Vec::with_capacity(target_count);
+        let mut tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(target_count);
         let mut resolved_paths: Vec<PathBuf> = Vec::new();
         let mut still_unreadable: Vec<PathBuf> = Vec::new();
 
-        for (idx, item) in loaded {
-            let id = ids_by_idx[idx];
-            if item.decode_kind == IndexedDecodeKind::Unreadable {
-                if !partial {
+        for batch in split_load_batches(targets) {
+            if partial {
+                break;
+            }
+            self.content_read_count
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            let loaded = load_targets_on_sync_pool(batch);
+            for (idx, item) in loaded {
+                let id = ids_by_idx[idx];
+                if item.decode_kind == IndexedDecodeKind::Unreadable {
                     loaded_updates.push((idx, id, IndexedDecodeKind::Unreadable, None));
                     still_unreadable.push(paths_by_idx[idx].clone());
-                }
-                continue;
-            }
-            resolved_paths.push(paths_by_idx[idx].clone());
-            if let Some(text) = item.text {
-                if partial {
                     continue;
                 }
-                let file_budget =
-                    estimate_file_index_bytes(text.len(), item.trigrams.as_ref().map(Vec::len));
-                if estimated_budget_bytes.saturating_add(file_budget) <= self.max_content_bytes {
-                    estimated_budget_bytes += file_budget;
-                    total_bytes += text.len();
-                    loaded_updates.push((idx, id, item.decode_kind, Some(text)));
-                    tri_entries.push((id, item.trigrams));
+                resolved_paths.push(paths_by_idx[idx].clone());
+                if let Some(text) = item.text {
+                    let file_budget =
+                        estimate_file_index_bytes(text.len(), item.trigrams.as_ref().map(Vec::len));
+                    if estimated_budget_bytes.saturating_add(file_budget) <= self.max_content_bytes
+                    {
+                        estimated_budget_bytes += file_budget;
+                        total_bytes += text.len();
+                        loaded_updates.push((idx, id, item.decode_kind, Some(text)));
+                        tri_entries.push((id, item.trigrams));
+                    } else {
+                        partial = true;
+                        loaded_updates.clear();
+                        tri_entries.clear();
+                        total_bytes = 0;
+                        break;
+                    }
                 } else {
-                    partial = true;
-                    loaded_updates.clear();
-                    tri_entries.clear();
-                    total_bytes = 0;
+                    loaded_updates.push((idx, id, item.decode_kind, None));
                 }
-            } else if !partial {
-                loaded_updates.push((idx, id, item.decode_kind, None));
             }
         }
 
@@ -642,5 +677,53 @@ impl RepoHandle {
             &still_unreadable,
             &HashMap::new(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_target(idx: usize, len: u64) -> LoadTarget {
+        (
+            idx,
+            PathBuf::from(format!("f_{idx}.rs")),
+            format!("f_{idx}.rs"),
+            len,
+        )
+    }
+
+    #[test]
+    fn split_load_batches_respects_file_count_and_byte_ceilings() {
+        assert!(split_load_batches(Vec::new()).is_empty());
+
+        let many: Vec<LoadTarget> = (0..(LOAD_BATCH_MAX_FILES + 5))
+            .map(|i| dummy_target(i, 64))
+            .collect();
+        let many_batches = split_load_batches(many);
+        assert_eq!(many_batches.len(), 2);
+        assert_eq!(many_batches[0].len(), LOAD_BATCH_MAX_FILES);
+        assert_eq!(many_batches[1].len(), 5);
+
+        let ten_mib = 10 * 1024 * 1024;
+        let heavy = vec![
+            dummy_target(0, ten_mib),
+            dummy_target(1, ten_mib),
+            dummy_target(2, ten_mib),
+            dummy_target(3, ten_mib),
+        ];
+        let heavy_batches = split_load_batches(heavy);
+        assert_eq!(heavy_batches.len(), 2);
+        assert_eq!(heavy_batches[0].len(), 3);
+        assert_eq!(heavy_batches[1].len(), 1);
+
+        let single_oversized = vec![
+            dummy_target(0, LOAD_BATCH_MAX_BYTES + 1024),
+            dummy_target(1, 128),
+        ];
+        let single_batches = split_load_batches(single_oversized);
+        assert_eq!(single_batches.len(), 2);
+        assert_eq!(single_batches[0].len(), 1);
+        assert_eq!(single_batches[1].len(), 1);
     }
 }

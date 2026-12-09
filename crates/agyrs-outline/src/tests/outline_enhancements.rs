@@ -782,3 +782,108 @@ pub fn doctest_or_test_api() {}
         "cfg(any(test, doctest)) item remains exported outside test builds: {any_syms:?}"
     );
 }
+
+#[test]
+fn rust_private_mod_suppresses_inner_exports_while_keeping_macro_export() {
+    let rs_src = "\
+trait Trait {
+    fn run(&self);
+}
+
+mod detail {
+    pub struct Helper;
+    pub fn step() {}
+    impl Trait for Helper {
+        fn run(&self) {}
+    }
+    #[macro_export]
+    macro_rules! m { () => {} }
+}
+pub use detail::Helper;
+";
+    let syms = extract("lib.rs", rs_src);
+
+    let detail_mod = syms
+        .iter()
+        .find(|s| s.kind == "mod" && s.name == "detail")
+        .expect("mod detail");
+    assert!(!detail_mod.exported, "private mod must not be exported");
+
+    let helper = detail_mod
+        .children
+        .iter()
+        .find(|s| s.kind == "struct" && s.name == "Helper")
+        .expect("struct Helper");
+    assert!(
+        !helper.exported,
+        "pub struct inside private mod must not be exported"
+    );
+
+    let step = detail_mod
+        .children
+        .iter()
+        .find(|s| s.kind == "fn" && s.name == "step")
+        .expect("fn step");
+    assert!(
+        !step.exported,
+        "pub fn inside private mod must not be exported"
+    );
+
+    let trait_impl = detail_mod
+        .children
+        .iter()
+        .find(|s| s.kind == "impl" && s.name == "Trait for Helper")
+        .expect("impl Trait for Helper");
+    assert!(
+        !trait_impl.exported,
+        "trait impl inside private mod must not be exported"
+    );
+    let run_method = trait_impl
+        .children
+        .iter()
+        .find(|s| s.kind == "fn" && s.name == "run")
+        .expect("fn run");
+    assert!(
+        !run_method.exported,
+        "trait impl method inside private mod must not be exported"
+    );
+
+    let macro_m = detail_mod
+        .children
+        .iter()
+        .find(|s| s.kind == "macro" && s.name == "m")
+        .expect("macro m");
+    assert!(
+        macro_m.exported,
+        "#[macro_export] inside private mod remains crate-exported"
+    );
+
+    let reexport = syms
+        .iter()
+        .find(|s| s.kind == "reexport" && s.name == "detail::Helper")
+        .expect("pub use detail::Helper");
+    assert!(reexport.exported, "outer pub use must remain exported");
+
+    let ws = TempWorkspace::new("private_mod_exported_only");
+    ws.write("lib.rs", rs_src);
+    let out = block_on(run_quick_outline(
+        json!({ "paths": ["lib.rs"], "exported_only": true }),
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("[macro] m"), "{}", out.text);
+    assert!(
+        out.text.contains("[reexport] detail::Helper"),
+        "{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("[struct] Helper")
+            && !out.text.contains("[fn] step")
+            && !out.text.contains("Trait for Helper")
+            && !out.text.contains("[fn] run"),
+        "private mod inner items must be excluded by exported_only:\n{}",
+        out.text
+    );
+}

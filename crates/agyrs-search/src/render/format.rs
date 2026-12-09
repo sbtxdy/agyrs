@@ -349,7 +349,7 @@ fn format_file_matches(res: &TextSearchResult, max_line_chars: usize) -> String 
     format!("{base_header}{}{footer}", blocks.join("\n"))
 }
 
-fn build_actionable_empty_hint(query: &SearchQuery) -> Option<String> {
+fn build_actionable_empty_hint(query: &SearchQuery, res: &TextSearchResult) -> Option<String> {
     let mut tips: Vec<&'static str> = Vec::with_capacity(3);
     let push_tip = |tips: &mut Vec<&'static str>, tip: &'static str| {
         if tips.len() < 3 {
@@ -367,6 +367,9 @@ fn build_actionable_empty_hint(query: &SearchQuery) -> Option<String> {
         (true, false) => push_tip(&mut tips, "disable exclude_comments"),
         (false, true) => push_tip(&mut tips, "disable exclude_strings"),
         (false, false) => {}
+    }
+    if query.exclude_tests {
+        push_tip(&mut tips, "disable exclude_tests");
     }
     if query.enclosing_role != EnclosingRole::All {
         push_tip(&mut tips, "set enclosing_role: \"all\"");
@@ -387,6 +390,16 @@ fn build_actionable_empty_hint(query: &SearchQuery) -> Option<String> {
     // Tier 2: default-value tips only fill remaining slots.
     if query.case_sensitive && !query.case_sensitive_explicit && has_ascii_alpha {
         push_tip(&mut tips, "try case_sensitive: false");
+    }
+    if res.skipped_default_noise > 0
+        && query.glob.is_none()
+        && query.file_type.is_none()
+        && !query.include_ignored
+    {
+        push_tip(
+            &mut tips,
+            "pass glob (e.g. \"*.lock\", \"*.min.*\", \"*.map\") to search default-skipped artifacts",
+        );
     }
     if !query.include_ignored {
         push_tip(
@@ -417,7 +430,7 @@ pub(crate) fn format_empty_body(query: &SearchQuery, res: &TextSearchResult) -> 
         if let Some(hint) = res.empty_hint.as_deref() {
             return format!("{base}\n{hint}");
         }
-        if let Some(hint) = build_actionable_empty_hint(query) {
+        if let Some(hint) = build_actionable_empty_hint(query, res) {
             return format!("{base}\n{hint}");
         }
     }

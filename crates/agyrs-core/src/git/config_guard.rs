@@ -79,7 +79,7 @@ fn stat_file_stamp(path: &Path) -> FileStamp {
 /// Static Git config overrides applied via `GIT_CONFIG_COUNT` (Git 2.31+ child-process inheritance).
 /// Intentionally omits `diff.external` (setting `diff.external=` breaks `git diff` on changed
 /// trees; callers disable external diffs with `--no-ext-diff --no-textconv` instead).
-pub const HARDENED_GIT_CONFIG_ENTRIES: &[(&str, &str)] = &[
+const HARDENED_GIT_CONFIG_ENTRIES: &[(&str, &str)] = &[
     ("core.quotePath", "false"),
     ("core.fsmonitor", "false"),
     ("core.hooksPath", NULL_DEVICE),
@@ -706,7 +706,7 @@ fn store_cached_config_keys(
 /// Scans repository-scoped Git config files under `cwd` (including worktree/commondir configs
 /// and bounded local `[include]` targets) and returns exact config keys that could execute
 /// external programs (filter/merge/diff drivers, LFS extensions/custom transfers, GPG programs).
-pub fn collect_dangerous_repo_git_config_keys(cwd: &Path) -> Vec<String> {
+fn collect_dangerous_repo_git_config_keys(cwd: &Path) -> Vec<String> {
     let root_configs = resolve_git_config_files(cwd);
     if root_configs.is_empty() {
         return Vec::new();
@@ -1112,5 +1112,22 @@ mod tests {
         assert!(keys_after_cfg.contains(&"diff.pdf.textconv".to_string()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardened_git_config_entries_and_base_args_stay_in_lockstep() {
+        assert_eq!(HARDENED_GIT_CONFIG_ENTRIES.len(), 20);
+        let mut base_pairs = Vec::new();
+        let mut iter = HARDENED_GIT_BASE_ARGS.iter().copied();
+        while let Some(arg) = iter.next() {
+            if arg == "-c" {
+                let kv = iter
+                    .next()
+                    .expect("'-c' in HARDENED_GIT_BASE_ARGS must be followed by k=v");
+                let (k, v) = kv.split_once('=').expect("'-c' operand must contain '='");
+                base_pairs.push((k, v));
+            }
+        }
+        assert_eq!(base_pairs, HARDENED_GIT_CONFIG_ENTRIES);
     }
 }

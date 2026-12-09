@@ -297,6 +297,7 @@ pub struct RepoHandle {
     last_watcher_access: Mutex<Instant>,
     pub(super) full_sync_count: AtomicU64,
     pub(super) incremental_sync_count: AtomicU64,
+    pub(super) content_read_count: AtomicU64,
 }
 
 impl RepoHandle {
@@ -325,6 +326,7 @@ impl RepoHandle {
             last_watcher_access: Mutex::new(Instant::now()),
             full_sync_count: AtomicU64::new(0),
             incremental_sync_count: AtomicU64::new(0),
+            content_read_count: AtomicU64::new(0),
         }
     }
 
@@ -484,15 +486,22 @@ impl RepoHandle {
             }
 
             // Double-check after acquiring singleflight sync lock.
-            let (initialized, watcher_active, has_content, scopes) = {
+            let (initialized, watcher_active, has_content, content_partial, scopes) = {
                 let state = self.state.read();
                 let has_content = state.trigrams.is_some();
+                let content_partial = state.content_partial;
                 let scopes = if !want_content {
                     state.search_scopes.clone()
                 } else {
                     state.extended_search_scopes(requested)
                 };
-                (state.initialized, state.watcher_active, has_content, scopes)
+                (
+                    state.initialized,
+                    state.watcher_active,
+                    has_content,
+                    content_partial,
+                    scopes,
+                )
             };
 
             if !initialized {
@@ -602,7 +611,7 @@ impl RepoHandle {
                 let watcher_active = watcher_active || watcher_restarted;
                 if !watcher_active {
                     // A directory without a watcher uses a parallel diff walk on every access.
-                    let load = want_content || has_content;
+                    let load = (want_content && !content_partial) || has_content;
                     self.full_catalog_sync_with_retries(
                         false,
                         load,
@@ -611,7 +620,7 @@ impl RepoHandle {
                     );
                     load
                 } else if drained.full_rescan || watcher_restarted {
-                    let load = want_content || has_content;
+                    let load = (want_content && !content_partial) || has_content;
                     self.full_catalog_sync_with_retries(
                         true,
                         load,
@@ -629,7 +638,7 @@ impl RepoHandle {
                             &drained.due_unreadable_attempts,
                         );
                         if need_full {
-                            let load = want_content || has_content;
+                            let load = (want_content && !content_partial) || has_content;
                             self.full_catalog_sync_with_retries(
                                 true,
                                 load,
@@ -789,6 +798,11 @@ impl RepoHandle {
     #[cfg(test)]
     pub(super) fn incremental_sync_count(&self) -> u64 {
         self.incremental_sync_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn content_read_count(&self) -> u64 {
+        self.content_read_count.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

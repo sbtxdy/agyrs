@@ -37,8 +37,8 @@ use crate::tool_notes::{
 };
 
 pub use crate::parse::{
-    EXAMPLE_QUICK_OUTLINE, MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode,
-    QuickOutlineRequest, parse_quick_outline_from_json,
+    MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode, QuickOutlineRequest,
+    parse_quick_outline_from_json,
 };
 
 pub(crate) const MAX_OUTLINE_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -659,9 +659,12 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
     } else {
         let is_filtered =
             opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
+        let has_query_filters = opts.raw_filter.is_some() || opts.kind_filter.is_some();
         let mut sections: Vec<RenderedSection> = Vec::with_capacity(loaded.len());
         let mut matched_dir_files = 0usize;
         let mut omitted_dir_files = 0usize;
+        let mut omitted_private_in_shown = 0usize;
+        let mut omitted_private_in_omitted = 0usize;
         let mut omitted_dir_kinds: BTreeSet<String> = BTreeSet::new();
         for (idx, (item, flat_opt)) in loaded.into_iter().zip(filtered).enumerate() {
             match item {
@@ -675,8 +678,22 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                         p.rel_display.as_str(),
                     );
                     let flat = flat_opt.unwrap_or_default();
+                    let omitted_here = if implicit_dir_exported_only && p.from_dir {
+                        let all_flat = filter_and_flatten_symbols(
+                            &p.symbols,
+                            false,
+                            opts.filter_matcher.as_ref(),
+                            opts.kind_filter.as_ref(),
+                        );
+                        let shown_matches = flat.iter().filter(|s| s.is_match).count();
+                        let all_matches = all_flat.iter().filter(|s| s.is_match).count();
+                        all_matches.saturating_sub(shown_matches)
+                    } else {
+                        0
+                    };
                     if p.from_dir && is_filtered && flat.is_empty() {
                         omitted_dir_files += 1;
+                        omitted_private_in_omitted += omitted_here;
                         if matched_dir_files == 0 && opts.kind_filter.is_some() {
                             collect_available_kinds_into(
                                 &p.symbols,
@@ -689,6 +706,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                     }
                     if p.from_dir && !flat.is_empty() {
                         matched_dir_files += 1;
+                        omitted_private_in_shown += omitted_here;
                     }
                     sections.push(render_detailed_section(
                         &p,
@@ -702,14 +720,15 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                 }
             }
         }
+        let omitted_private_symbols = omitted_private_in_shown + omitted_private_in_omitted;
         if let Some(note) = format_dir_omitted_note(&DirOmittedNote {
             omitted_dir_files,
-            omitted_private_symbols: 0,
-            omitted_private_in_shown: 0,
+            omitted_private_symbols,
+            omitted_private_in_shown,
             sections_empty: sections.is_empty(),
-            effective_exported_only: false,
-            implicit_dir_exported_only: false,
-            has_query_filters: true,
+            effective_exported_only,
+            implicit_dir_exported_only,
+            has_query_filters,
             include_avail_kinds: matched_dir_files == 0 && opts.kind_filter.is_some(),
             omitted_dir_kinds: &omitted_dir_kinds,
         }) {

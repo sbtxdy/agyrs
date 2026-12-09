@@ -140,24 +140,10 @@ async fn collect_project_and_tree(
     }
 }
 
-/// Builds a bounded UTF-8 workspace snapshot by concurrently collecting project manifests /
-/// key docs, oversized rule-file warnings, a 2-level directory tree, and (unless omitted) Git
-/// summary. Static sections are always emitted before volatile Git state for KV-cache prefix reuse.
-pub async fn build_workspace_snapshot(
-    workspace_dir: &Path,
-    max_bytes: usize,
-    git_timeout_ms: u64,
-) -> Option<String> {
-    build_workspace_snapshot_with_options(
-        workspace_dir,
-        max_bytes,
-        git_timeout_ms,
-        SnapshotOptions::default(),
-    )
-    .await
-}
-
-/// Builds a bounded UTF-8 workspace snapshot with explicit [`SnapshotOptions`].
+/// Builds a bounded UTF-8 workspace snapshot with explicit [`SnapshotOptions`] by concurrently
+/// collecting project manifests / key docs, oversized rule-file warnings, a 2-level directory
+/// tree, and (unless omitted) Git summary. Static sections are always emitted before volatile Git
+/// state for KV-cache prefix reuse.
 pub async fn build_workspace_snapshot_with_options(
     workspace_dir: &Path,
     max_bytes: usize,
@@ -165,6 +151,101 @@ pub async fn build_workspace_snapshot_with_options(
     options: SnapshotOptions,
 ) -> Option<String> {
     build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options).await
+}
+
+fn build_static_snapshot_prefix(
+    header: &str,
+    rule_warning: Option<&str>,
+    project_summary: Option<&str>,
+    tree_summary: Option<&str>,
+    static_cap: usize,
+) -> String {
+    let mut sections: Vec<&str> = vec![header];
+    if let Some(warn) = rule_warning {
+        sections.push(warn);
+    }
+    if let Some(project) = project_summary {
+        sections.push(project);
+    }
+    if let Some(layout) = tree_summary {
+        sections.push(layout);
+    }
+
+    let static_raw = sections.join("\n");
+    if static_raw.len() <= static_cap {
+        return static_raw;
+    }
+
+    let suffix = "... [snapshot capped]";
+    if static_cap <= header.len().saturating_add(suffix.len()).saturating_add(4) {
+        return truncate_with_byte_notice(&static_raw, static_cap);
+    }
+
+    let remaining_after_header = static_cap - header.len();
+    let non_empty_count = usize::from(rule_warning.is_some())
+        + usize::from(project_summary.is_some())
+        + usize::from(tree_summary.is_some());
+    let available_for_bodies = remaining_after_header.saturating_sub(non_empty_count);
+
+    let mut warn_part = String::new();
+    let mut project_part = String::new();
+    let mut tree_part = String::new();
+    let mut budget_left = available_for_bodies;
+
+    if let Some(warn) = rule_warning {
+        let other_present = project_summary.is_some() || tree_summary.is_some();
+        let warn_cap = if other_present {
+            warn.len().min((available_for_bodies / 4).max(120))
+        } else {
+            budget_left
+        };
+        warn_part = truncate_with_byte_marker(warn, budget_left.min(warn_cap), "...");
+        budget_left = budget_left.saturating_sub(warn_part.len());
+    }
+
+    if let Some(project) = project_summary
+        && budget_left > 0
+    {
+        let other_present = tree_summary.is_some();
+        let project_cap = if other_present {
+            project.len().min((available_for_bodies / 4).max(80))
+        } else {
+            budget_left
+        };
+        project_part = truncate_with_byte_marker(
+            project,
+            budget_left.min(project_cap),
+            "  ... [project capped]",
+        );
+        budget_left = budget_left.saturating_sub(project_part.len());
+    }
+
+    if let Some(layout) = tree_summary
+        && budget_left > 0
+    {
+        let tree_cap = budget_left;
+        tree_part = truncate_with_byte_marker(layout, budget_left.min(tree_cap), suffix);
+    }
+
+    let mut assembled_parts: Vec<&str> = vec![header];
+    if !warn_part.is_empty() {
+        assembled_parts.push(warn_part.as_str());
+    }
+    if !project_part.is_empty() {
+        assembled_parts.push(project_part.as_str());
+    }
+    if !tree_part.is_empty() {
+        assembled_parts.push(tree_part.as_str());
+    }
+
+    let mut assembled = assembled_parts.join("\n");
+    if assembled.len() > static_cap {
+        assembled = truncate_with_byte_marker(&assembled, static_cap, suffix);
+    }
+    if assembled.len() > static_cap {
+        assembled = slice_utf8_bytes(&assembled, static_cap).to_string();
+    }
+    assembled
 }
 
 async fn build_workspace_snapshot_inner(
@@ -230,115 +311,42 @@ async fn build_workspace_snapshot_inner(
     };
 
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
-    let mut sections: Vec<&str> = vec![header.as_str()];
-    if let Some(ref warn) = rule_warning {
-        sections.push(warn.as_str());
-    }
-    if let Some(ref project) = project_summary {
-        sections.push(project.as_str());
-    }
-    if let Some(ref layout) = tree_summary {
-        sections.push(layout.as_str());
-    }
-    if let Some(ref git) = git_summary {
-        sections.push(git.as_str());
-    }
-
-    let full = sections.join("\n");
-    if full.len() <= max_bytes {
-        return Some(full);
-    }
-
+    // Size the static prefix strictly from `max_bytes` alone (never inspecting `git_summary`) so
+    // `full.starts_with(&stable)` always holds for any budget ceiling.
     let suffix = "... [snapshot capped]";
-    if max_bytes <= header.len().saturating_add(suffix.len()).saturating_add(4) {
-        return Some(truncate_with_byte_notice(&full, max_bytes));
-    }
+    let static_cap = if max_bytes > header.len().saturating_add(suffix.len()).saturating_add(64) {
+        let git_reserve = ((max_bytes as u128 * 28 / 100).min(760)) as usize;
+        max_bytes.saturating_sub(git_reserve)
+    } else {
+        max_bytes
+    };
 
-    let remaining_after_header = max_bytes - header.len();
-    let non_empty_count = usize::from(rule_warning.is_some())
-        + usize::from(git_summary.is_some())
-        + usize::from(project_summary.is_some())
-        + usize::from(tree_summary.is_some());
-    let available_for_bodies = remaining_after_header.saturating_sub(non_empty_count);
-
-    let mut warn_part = String::new();
-    let mut project_part = String::new();
-    let mut git_part = String::new();
-    let mut tree_part = String::new();
-    let mut budget_left = available_for_bodies;
-
-    if let Some(ref warn) = rule_warning {
-        let other_present =
-            git_summary.is_some() || project_summary.is_some() || tree_summary.is_some();
-        let warn_cap = if other_present {
-            warn.len().min((available_for_bodies / 4).max(120))
-        } else {
-            budget_left
-        };
-        warn_part = truncate_with_byte_marker(warn, budget_left.min(warn_cap), "...");
-        budget_left = budget_left.saturating_sub(warn_part.len());
-    }
-
-    if let Some(ref project) = project_summary
-        && budget_left > 0
-    {
-        let other_present = git_summary.is_some() || tree_summary.is_some();
-        let project_cap = if other_present {
-            project.len().min((available_for_bodies / 4).max(80))
-        } else {
-            budget_left
-        };
-        project_part = truncate_with_byte_marker(
-            project,
-            budget_left.min(project_cap),
-            "  ... [project capped]",
-        );
-        budget_left = budget_left.saturating_sub(project_part.len());
-    }
-
-    // Size static `Layout` BEFORE volatile `Git` using a deterministic cap independent of
-    // `git.len()`, so Git mutations never shift the static prefix truncation cutoff and any
-    // unused layout space flows naturally into the trailing Git section.
-    if let Some(ref layout) = tree_summary
-        && budget_left > 0
-    {
-        let tree_cap = if git_summary.is_some() {
-            layout.len().min(((budget_left * 55) / 100).max(120))
-        } else {
-            budget_left
-        };
-        tree_part = truncate_with_byte_marker(layout, budget_left.min(tree_cap), suffix);
-        budget_left = budget_left.saturating_sub(tree_part.len());
-    }
+    let mut snapshot = build_static_snapshot_prefix(
+        &header,
+        rule_warning.as_deref(),
+        project_summary.as_deref(),
+        tree_summary.as_deref(),
+        static_cap,
+    );
 
     if let Some(ref git) = git_summary
-        && budget_left > 0
+        && max_bytes > snapshot.len().saturating_add(1)
     {
-        git_part = truncate_with_byte_marker(git, budget_left, "  ... [git capped]");
+        let rem = max_bytes - snapshot.len() - 1;
+        if rem >= 32 {
+            let git_part = if git.len() <= rem {
+                git.as_str().to_string()
+            } else {
+                truncate_with_byte_marker(git, rem, "  ... [git capped]")
+            };
+            if !git_part.is_empty() {
+                snapshot.push('\n');
+                snapshot.push_str(&git_part);
+            }
+        }
     }
 
-    let mut assembled_parts: Vec<&str> = vec![header.as_str()];
-    if !warn_part.is_empty() {
-        assembled_parts.push(warn_part.as_str());
-    }
-    if !project_part.is_empty() {
-        assembled_parts.push(project_part.as_str());
-    }
-    if !tree_part.is_empty() {
-        assembled_parts.push(tree_part.as_str());
-    }
-    if !git_part.is_empty() {
-        assembled_parts.push(git_part.as_str());
-    }
-
-    let mut assembled = assembled_parts.join("\n");
-    if assembled.len() > max_bytes {
-        assembled = truncate_with_byte_marker(&assembled, max_bytes, suffix);
-    }
-    if assembled.len() > max_bytes {
-        assembled = slice_utf8_bytes(&assembled, max_bytes).to_string();
-    }
-    Some(assembled)
+    Some(snapshot)
 }
 
 async fn run_session_start_with_env(
@@ -686,20 +694,35 @@ mod tests {
         );
 
         // Small and zero byte ceilings must also stay strictly within budget.
-        let small = build_workspace_snapshot(root, 120, DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS)
-            .await
-            .expect("small budget snapshot");
+        let small = build_workspace_snapshot_with_options(
+            root,
+            120,
+            DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("small budget snapshot");
         assert!(small.len() <= 120, "small len={}", small.len());
 
-        let tiny = build_workspace_snapshot(root, 40, DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS)
-            .await
-            .expect("tiny budget snapshot");
+        let tiny = build_workspace_snapshot_with_options(
+            root,
+            40,
+            DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("tiny budget snapshot");
         assert!(tiny.len() <= 40, "tiny len={}", tiny.len());
 
         assert!(
-            build_workspace_snapshot(root, 0, DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS)
-                .await
-                .is_none()
+            build_workspace_snapshot_with_options(
+                root,
+                0,
+                DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
+                SnapshotOptions::default(),
+            )
+            .await
+            .is_none()
         );
     }
 
@@ -731,9 +754,14 @@ mod tests {
 
         std::fs::write(root.join("中文改动.rs"), "pub fn zh() {}\n").expect("write cjk dirty");
 
-        let snap_untracked = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 2_000)
-            .await
-            .expect("git repo snapshot");
+        let snap_untracked = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            2_000,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("git repo snapshot");
         assert!(
             snap_untracked.contains("Git: branch `main`"),
             "snap: {snap_untracked}"
@@ -753,9 +781,14 @@ mod tests {
 
         std::fs::write(root.join("init.rs"), "fn main() { let _ = 1; }\n")
             .expect("modify tracked init.rs");
-        let snap_both = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 2_000)
-            .await
-            .expect("git repo snapshot with modified and untracked");
+        let snap_both = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            2_000,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("git repo snapshot with modified and untracked");
         assert!(
             snap_both.contains("Modified (1): M init.rs | Untracked (1): 中文改动.rs"),
             "expected separated Modified and Untracked: {snap_both}"
@@ -773,9 +806,14 @@ mod tests {
         std::fs::write(root.join("AGENTS.md"), "a".repeat(24_000)).expect("write AGENTS.md");
         std::fs::write(root.join(".agent/rules/style.md"), "b".repeat(24_000))
             .expect("write style.md");
-        let under = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 500)
-            .await
-            .expect("snapshot at exact cap");
+        let under = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            500,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("snapshot at exact cap");
         assert!(
             !under.contains("Warning: rule file exceeds"),
             "must not warn at or below 24,000 B: {under}"
@@ -785,9 +823,14 @@ mod tests {
         std::fs::write(root.join("AGENTS.md"), "a".repeat(24_001)).expect("write oversized AGENTS");
         std::fs::write(root.join(".gemini/rules/big.md"), "c".repeat(30_000))
             .expect("write oversized big.md");
-        let over = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 500)
-            .await
-            .expect("snapshot above cap");
+        let over = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            500,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("snapshot above cap");
         assert!(over.len() <= MAX_SNAPSHOT_BYTES);
         assert!(
             over.contains(
@@ -829,9 +872,14 @@ mod tests {
             assert!(ok, "git {args:?} failed");
         }
 
-        let full = build_workspace_snapshot(root, MAX_SNAPSHOT_BYTES, 2_000)
-            .await
-            .expect("full snapshot");
+        let full = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            2_000,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("full snapshot");
         let proj_pos = full.find("Project:").expect("Project section");
         let layout_pos = full.find("Layout (2 levels):").expect("Layout section");
         let git_pos = full.find("Git: branch").expect("Git section");
@@ -870,6 +918,139 @@ mod tests {
             !sub_msg.contains("Git: branch"),
             "subagent payload must skip volatile Git:\n{sub_msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_full_starts_with_stable_prefix_when_capped() {
+        if !require_git_or_skip("snapshot_full_starts_with_stable_prefix_when_capped") {
+            return;
+        }
+
+        let ws = TempDirGuard::new("capped-prefix");
+        let root = ws.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"capped-prefix-demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(root.join("README.md"), "# Capped Prefix Demo\n").expect("write README.md");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        for i in 0..16 {
+            std::fs::write(
+                root.join("src").join(format!("module_component_{i:02}.rs")),
+                format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+            )
+            .expect("write module file");
+        }
+        std::fs::create_dir_all(root.join("crates/core")).expect("mkdir crates/core");
+        std::fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"demo-core\"\n",
+        )
+        .expect("write crates/core/Cargo.toml");
+
+        let run_git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "T"]);
+        run_git(&["add", "."]);
+        run_git(&[
+            "commit",
+            "-q",
+            "-m",
+            "feat: initial commit with sufficiently detailed message for git summary length",
+        ]);
+
+        // Create multiple dirty/untracked paths so git summary is substantial.
+        std::fs::write(root.join("README.md"), "# Modified Demo\n").expect("modify README");
+        for i in 0..6 {
+            std::fs::write(
+                root.join(format!("untracked_extra_file_for_git_status_{i}.txt")),
+                "dirty\n",
+            )
+            .expect("write untracked");
+        }
+
+        let stable_unbounded = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            2_000,
+            SnapshotOptions {
+                stable_prefix_only: true,
+            },
+        )
+        .await
+        .expect("unbounded stable snapshot");
+        let full_unbounded = build_workspace_snapshot_with_options(
+            root,
+            MAX_SNAPSHOT_BYTES,
+            2_000,
+            SnapshotOptions::default(),
+        )
+        .await
+        .expect("unbounded full snapshot");
+
+        let static_only = stable_unbounded.len();
+        let static_plus_git = full_unbounded.len();
+        assert!(
+            static_plus_git > static_only + 80,
+            "expected sizable git section: static_only={static_only}, full={static_plus_git}"
+        );
+
+        let mid_budget = static_only + (static_plus_git - static_only) / 2;
+        let test_caps = [
+            // static_only <= max_bytes < static_only + git
+            static_only,
+            mid_budget,
+            static_plus_git - 1,
+            // static_only > max_bytes (both section-capped and tiny notice-capped regimes)
+            static_only.saturating_sub(24),
+            static_only.saturating_sub(140),
+            120,
+        ];
+
+        for cap in test_caps {
+            let full =
+                build_workspace_snapshot_with_options(root, cap, 2_000, SnapshotOptions::default())
+                    .await
+                    .expect("capped full snapshot");
+            let stable = build_workspace_snapshot_with_options(
+                root,
+                cap,
+                2_000,
+                SnapshotOptions {
+                    stable_prefix_only: true,
+                },
+            )
+            .await
+            .expect("capped stable snapshot");
+
+            assert!(
+                full.len() <= cap,
+                "cap={cap}: full exceeded budget ({} B)",
+                full.len()
+            );
+            assert!(
+                stable.len() <= cap,
+                "cap={cap}: stable exceeded budget ({} B)",
+                stable.len()
+            );
+            assert!(
+                full.starts_with(&stable),
+                "cap={cap}: full must start with stable!\n--- stable ({} B) ---\n{stable}\n--- full ({} B) ---\n{full}",
+                stable.len(),
+                full.len()
+            );
+        }
     }
 
     #[tokio::test]

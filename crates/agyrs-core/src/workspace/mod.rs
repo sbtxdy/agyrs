@@ -709,6 +709,108 @@ mod tests {
     }
 
     #[test]
+    fn content_partial_repo_skips_content_reload_on_full_rescan() {
+        let root = make_local_test_dir("partial-rescan-skip");
+        for i in 0..600 {
+            fs::write(
+                root.join(format!("file_{i:03}.rs")),
+                format!("pub fn partial_sym_{i:03}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+
+        // 1) Initial `sync_if_needed(true)` exceeds the tiny 1 KiB cap during the first 512-file
+        //    batch and stops immediately without reading the remaining 88 files.
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            1_024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            assert!(st.content_partial);
+            assert!(!st.content_loaded);
+            assert!(st.trigrams.is_none());
+            assert_eq!(st.files.len(), 600);
+            assert!(
+                st.files
+                    .iter()
+                    .all(|f| f.decode_kind == IndexedDecodeKind::Unloaded && f.text.is_none()),
+                "unread and evicted files must remain Unloaded with no retained text"
+            );
+        }
+        assert_eq!(
+            repo.content_read_count(),
+            512,
+            "chunked loading must stop after the first 512-file batch once content_partial is set"
+        );
+        let syncs_after_init = repo.full_sync_count();
+
+        // 2) Full catalog rescan (`mark_full_rescan_for_test` + `sync_if_needed(true)`) updates the
+        //    catalog for newly added files while skipping content reload completely.
+        fs::write(
+            root.join("file_600.rs"),
+            "pub fn partial_sym_600() -> usize { 600 }\n",
+        )
+        .unwrap();
+        repo.mark_full_rescan_for_test();
+        repo.sync_if_needed(true);
+        {
+            let st = repo.read_state();
+            assert!(st.content_partial);
+            assert!(!st.content_loaded);
+            assert!(st.trigrams.is_none());
+            assert_eq!(st.files.len(), 601);
+            assert!(st.path_to_idx.contains_key("file_600.rs"));
+            assert!(
+                st.files
+                    .iter()
+                    .all(|f| f.decode_kind == IndexedDecodeKind::Unloaded && f.text.is_none())
+            );
+        }
+        assert_eq!(repo.full_sync_count(), syncs_after_init + 1);
+        assert_eq!(
+            repo.content_read_count(),
+            512,
+            "full rescan on content_partial repo must not reload file contents"
+        );
+
+        // 3) Watched full rescan (`watcher_active = true`) also skips content reload and preserves
+        //    `content_partial = true` across both `sync_if_needed(true)` and `sync_if_needed(false)`.
+        let watched_repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            1_024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        watched_repo.full_catalog_sync(true, true);
+        assert!(watched_repo.read_state().watcher_active);
+        assert!(watched_repo.read_state().content_partial);
+        assert_eq!(watched_repo.content_read_count(), 512);
+
+        watched_repo.mark_full_rescan_for_test();
+        watched_repo.sync_if_needed(true);
+        assert!(watched_repo.read_state().content_partial);
+        assert!(!watched_repo.read_state().content_loaded);
+        assert!(watched_repo.read_state().trigrams.is_none());
+        assert_eq!(watched_repo.content_read_count(), 512);
+
+        watched_repo.mark_full_rescan_for_test();
+        watched_repo.sync_if_needed(false);
+        watched_repo.sync_if_needed(true);
+        assert!(watched_repo.read_state().content_partial);
+        assert!(!watched_repo.read_state().content_loaded);
+        assert!(watched_repo.read_state().trigrams.is_none());
+        assert_eq!(watched_repo.content_read_count(), 512);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn concurrent_sync_if_needed_inside_global_rayon_pool_never_deadlocks() {
         use rayon::prelude::*;
         let root = make_local_test_dir("rayon-sync");

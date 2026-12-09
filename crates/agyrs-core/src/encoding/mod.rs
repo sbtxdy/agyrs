@@ -48,12 +48,6 @@ pub struct DecodedText {
     pub raw_content: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EolInfo {
-    pub eol: &'static str,
-    pub mixed_eol: bool,
-}
-
 #[derive(Debug, Error)]
 pub enum TextEncodingError {
     #[error("Binary file cannot be read as text: {0}")]
@@ -433,8 +427,8 @@ pub fn normalize_crlf_cow(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Unified owned-buffer decoder used by `decode_text_vec`, `decode_text_vec_with_gb_fallback`,
-/// and workspace index loading. Returns `(decoded, used_non_utf8_auto_fallback)`.
+/// Unified owned-buffer decoder used by `decode_text_vec` and workspace index loading.
+/// Returns `(decoded, used_non_utf8_auto_fallback)`.
 pub(crate) fn decode_text_vec_core(
     buf: Vec<u8>,
     file_path: &str,
@@ -539,11 +533,8 @@ pub fn decode_text_vec(
     decode_text_vec_core(buf, file_path, requested, false, fatal_non_utf8).map(|(d, _)| d)
 }
 
-/// Decodes raw bytes with `Auto` GB18030 fallback matching `agyrs-search` and `workspace/sync`:
-/// under `RequestedEncoding::Auto`, honors UTF-16/UTF-8 BOMs first, rejects binary NUL buffers,
-/// tries strict UTF-8, then strict GB18030, and finally either returns an encoding error
-/// (`fatal_non_utf8 == true`) or falls back to lossy UTF-8 (`fatal_non_utf8 == false`).
-pub fn decode_text_vec_with_gb_fallback(
+#[cfg(test)]
+fn decode_text_vec_with_gb_fallback(
     buf: Vec<u8>,
     file_path: &str,
     requested: RequestedEncoding,
@@ -552,8 +543,9 @@ pub fn decode_text_vec_with_gb_fallback(
     decode_text_vec_core(buf, file_path, requested, true, fatal_non_utf8).map(|(d, _)| d)
 }
 
-/// Borrowed-slice variant of [`decode_text_vec_with_gb_fallback`] for callers that retain the
-/// original raw byte buffer (such as `agyrs-edits` CAS planning and syntax preflight).
+/// Decodes a borrowed slice with `Auto` GB18030 fallback (matching `agyrs-search` and
+/// `workspace/sync`) for callers that retain the original raw byte buffer (such as `agyrs-edits`
+/// CAS planning and syntax preflight).
 pub fn decode_text_buffer_with_gb_fallback(
     buf: &[u8],
     file_path: &str,
@@ -754,9 +746,8 @@ pub fn read_text_file_bounded(
     read_text_file_bounded_inner(path, max_bytes, requested, false, fatal_non_utf8)
 }
 
-/// Opens `path` once, checks regular-file type and byte limit on the open handle, and decodes
-/// with `RequestedEncoding::Auto` falling back from UTF-8 to strict GB18030 before lossy/error.
-pub fn read_text_file_bounded_auto_gb(
+#[cfg(test)]
+fn read_text_file_bounded_auto_gb(
     path: &Path,
     max_bytes: u64,
     requested: RequestedEncoding,
@@ -765,7 +756,9 @@ pub fn read_text_file_bounded_auto_gb(
     read_text_file_bounded_inner(path, max_bytes, requested, true, fatal_non_utf8)
 }
 
-/// Same as [`read_text_file_bounded_auto_gb`], also returning the opened file handle's metadata.
+/// Opens `path` once, checks regular-file type and byte limit on the open handle, decodes with
+/// `RequestedEncoding::Auto` falling back from UTF-8 to strict GB18030 before lossy/error, and
+/// also returns the opened file handle's metadata.
 pub fn read_text_file_bounded_auto_gb_with_meta(
     path: &Path,
     max_bytes: u64,
@@ -773,29 +766,6 @@ pub fn read_text_file_bounded_auto_gb_with_meta(
     fatal_non_utf8: bool,
 ) -> Result<BoundedTextReadWithMeta, TextEncodingError> {
     read_text_file_bounded_with_meta_inner(path, max_bytes, requested, true, fatal_non_utf8)
-}
-
-pub fn detect_eol_info(raw_content: &str) -> EolInfo {
-    let bytes = raw_content.as_bytes();
-    let mut crlf_count = 0usize;
-    let mut lf_only_count = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            if i > 0 && bytes[i - 1] == b'\r' {
-                crlf_count += 1;
-            } else {
-                lf_only_count += 1;
-            }
-        }
-    }
-    EolInfo {
-        eol: if crlf_count > lf_only_count {
-            "\r\n"
-        } else {
-            "\n"
-        },
-        mixed_eol: crlf_count > 0 && lf_only_count > 0,
-    }
 }
 
 #[cfg(test)]

@@ -2,11 +2,12 @@
 //!
 //! Strictly conservative: any query using options outside the default workspace snapshot
 //! (`include_ignored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
-//! repos, or repos exceeding the 384 MiB content / 100_000-file engine cap (`catalog_truncated`))
+//! repos, or repos exceeding the 512 MiB default content ceiling (overridable via
+//! `AGYRS_MAX_ENGINE_BYTES`, `content_partial`) / 100_000-file engine cap (`catalog_truncated`))
 //! returns `None` and transparently falls back to the parallel disk scanner with zero
 //! behavioral change.
 
-use super::discover::{TargetFile, map_walked_display_path, matches_text_file};
+use super::discover::{TargetFile, TextFileMatch, classify_text_file, map_walked_display_path};
 use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
     MatchedFileOutcome, QueryAccumulator, SCAN_BATCH_SIZE, ScanContext,
@@ -572,19 +573,6 @@ pub(crate) fn try_run_indexed_text_or_regex(
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
     let rel_prefix_non_empty = rel_prefix.as_deref().filter(|p| !p.is_empty());
 
-    let matches_path_filters = |rel_sub: &str| -> bool {
-        within_max_depth(rel_sub, query.max_depth)
-            && matches_text_file(
-                query,
-                &type_matcher,
-                glob_filter.as_ref(),
-                rel_prefix_non_empty,
-                search_root,
-                rel_sub,
-                false,
-            )
-    };
-
     let tri_res = match query.query_type {
         SearchQueryType::Text => trigrams.query_literal(&query.pattern, query.case_sensitive),
         SearchQueryType::Regex => trigrams.query_regex(&query.pattern, query.case_sensitive),
@@ -659,16 +647,29 @@ pub(crate) fn try_run_indexed_text_or_regex(
     // First collect filtered indices without cloning `rel_sub: String` or `Arc<str>`.
     // On `TrigramQueryResult::All` (e.g. short `<3B` queries hitting on the first 64 files),
     // lazy batch materialization avoids thousands of wasted heap clones.
+    let mut skipped_default_noise = 0usize;
     let mut filtered_indices: Vec<usize> = Vec::with_capacity(ordered_indices.len().min(256));
     for idx in ordered_indices {
         let f = &state.files[idx];
         let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
             continue;
         };
-        if !matches_path_filters(rel_sub) {
+        if !within_max_depth(rel_sub, query.max_depth) {
             continue;
         }
-        filtered_indices.push(idx);
+        match classify_text_file(
+            query,
+            &type_matcher,
+            glob_filter.as_ref(),
+            rel_prefix_non_empty,
+            search_root,
+            rel_sub,
+            false,
+        ) {
+            TextFileMatch::Included => filtered_indices.push(idx),
+            TextFileMatch::SkippedDefaultNoise => skipped_default_noise += 1,
+            TextFileMatch::Excluded => {}
+        }
     }
 
     let mut skips = SkipTracker::new(query.encoding_label.as_deref());
@@ -702,6 +703,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 external_base,
                 empty_hint,
                 skip_notes: skips.to_info(),
+                skipped_default_noise,
                 ..TextSearchResult::default()
             },
             AstPostprocessStats::default(),
@@ -987,6 +989,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         false,
         external_base,
         empty_hint,
+        skipped_default_noise,
     )))
 }
 

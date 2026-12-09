@@ -929,3 +929,79 @@ fn refs_disk_walk_with_paths_includes_discovered_barrels_in_resolver() {
         rs_out.text
     );
 }
+
+#[test]
+fn rust_pub_mod_only_barrel_promotes_importers_with_real_ts_analyzer() {
+    let dir = TempDirGuard::new("refs_pub_mod_only_barrel");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"pub-mod-barrel\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("src/lib.rs", "pub mod a;\npub mod consumer;\n");
+    dir.write("src/a/mod.rs", "pub mod leaf;\n");
+    dir.write(
+        "src/a/leaf.rs",
+        "pub fn leaf_only_api() -> i32 {\n    42\n}\n",
+    );
+    dir.write(
+        "src/consumer.rs",
+        "use crate::a;\n\npub fn run() -> i32 {\n    a::leaf::leaf_only_api()\n}\n",
+    );
+
+    let out = block_on(run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "leaf_only_api".to_string(),
+            ..SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("## Confirmed Importers (1)") && out.text.contains("src/consumer.rs:4"),
+        "consumer importing crate::a with `pub mod leaf;` barrel must rank in Confirmed Importers:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("## Other Usages"),
+        "promoted consumer must not fall back to Other Usages:\n{}",
+        out.text
+    );
+
+    let path_dir = TempDirGuard::new("refs_pub_mod_path_attr_barrel");
+    path_dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"pub-mod-path-barrel\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    path_dir.write("src/lib.rs", "pub mod b;\npub mod b_consumer;\n");
+    path_dir.write(
+        "src/b/mod.rs",
+        "#[path = \"custom_leaf_impl.rs\"]\npub mod custom_leaf;\n",
+    );
+    path_dir.write(
+        "src/b/custom_leaf_impl.rs",
+        "pub fn custom_leaf_api() -> i32 {\n    9\n}\n",
+    );
+    path_dir.write(
+        "src/b_consumer.rs",
+        "use crate::b;\n\npub fn call_custom() -> i32 {\n    b::custom_leaf::custom_leaf_api()\n}\n",
+    );
+
+    let path_out = block_on(run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "custom_leaf_api".to_string(),
+            ..SymbolRefsRequest::default()
+        },
+        path_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!path_out.is_error, "{}", path_out.text);
+    assert!(
+        path_out.text.contains("## Confirmed Importers (1)")
+            && path_out.text.contains("src/b_consumer.rs:4"),
+        "#[path = ...] pub mod barrel must promote importer via decl line match:\n{}",
+        path_out.text
+    );
+}

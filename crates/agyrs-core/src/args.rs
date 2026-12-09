@@ -4,7 +4,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
 
-pub fn parse_optional_bool(val: Option<&Value>) -> Option<bool> {
+fn parse_optional_bool(val: Option<&Value>) -> Option<bool> {
     match val? {
         Value::Bool(b) => Some(*b),
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -16,15 +16,18 @@ pub fn parse_optional_bool(val: Option<&Value>) -> Option<bool> {
     }
 }
 
-pub fn parse_optional_usize(val: Option<&Value>) -> Option<usize> {
+fn parse_optional_usize(val: Option<&Value>) -> Option<usize> {
+    const U64_UPPER_BOUND_F64: f64 = (1u128 << 64) as f64;
     match val? {
         Value::Number(n) => n
             .as_u64()
             .and_then(|v| usize::try_from(v).ok())
             .or_else(|| {
                 n.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0)
-                    .map(|f| f.trunc() as usize)
+                    .filter(|f| {
+                        f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f < U64_UPPER_BOUND_F64
+                    })
+                    .and_then(|f| usize::try_from(f as u64).ok())
             }),
         Value::String(s) => s.trim().parse::<usize>().ok(),
         _ => None,
@@ -484,5 +487,48 @@ mod tests {
                 .unwrap_err()
                 .contains("serialization corruption")
         );
+    }
+
+    #[test]
+    fn strict_optional_bool_and_usize_reject_fractional_and_out_of_range_floats() {
+        assert_eq!(parse_strict_optional_bool(None, "flag"), Ok(None));
+        assert_eq!(
+            parse_strict_optional_bool(Some(&json!(null)), "flag"),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_strict_optional_bool(Some(&json!(true)), "flag"),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            parse_strict_optional_bool(Some(&json!(" FALSE ")), "flag"),
+            Ok(Some(false))
+        );
+        assert!(parse_strict_optional_bool(Some(&json!("yes")), "flag").is_err());
+        assert!(parse_strict_optional_bool(Some(&json!(1)), "flag").is_err());
+
+        assert_eq!(parse_strict_optional_usize(None, "limit"), Ok(None));
+        assert_eq!(
+            parse_strict_optional_usize(Some(&json!(null)), "limit"),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_strict_optional_usize(Some(&json!(12.0)), "limit"),
+            Ok(Some(12))
+        );
+        assert_eq!(
+            parse_strict_optional_usize(Some(&json!(0.0)), "limit"),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            parse_strict_optional_usize(Some(&json!(" 42 ")), "limit"),
+            Ok(Some(42))
+        );
+
+        assert!(parse_strict_optional_usize(Some(&json!(12.9)), "limit").is_err());
+        assert!(parse_strict_optional_usize(Some(&json!(1e30)), "limit").is_err());
+        assert!(parse_strict_optional_usize(Some(&json!((1u128 << 64) as f64)), "limit").is_err());
+        assert!(parse_strict_optional_usize(Some(&json!(-1.0)), "limit").is_err());
+        assert!(parse_strict_optional_usize(Some(&json!("12.5")), "limit").is_err());
     }
 }

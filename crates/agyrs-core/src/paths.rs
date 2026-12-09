@@ -1,4 +1,4 @@
-//! Cross-platform path helpers, Windows safety checks, and MCP `cwd` guard.
+//! Path helpers, Windows safety checks, and MCP `cwd` guard.
 
 use serde_json::Value;
 use std::borrow::Cow;

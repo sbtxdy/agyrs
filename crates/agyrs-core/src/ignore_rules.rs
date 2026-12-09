@@ -21,8 +21,8 @@ pub struct RootIgnore {
     matcher: Option<Gitignore>,
 }
 
-/// Compatibility name for the custom ignore-file matcher.
-pub type AntigravityIgnore = RootIgnore;
+#[cfg(test)]
+type AntigravityIgnore = RootIgnore;
 
 impl RootIgnore {
     /// Loads only the root `.antigravityignore`.

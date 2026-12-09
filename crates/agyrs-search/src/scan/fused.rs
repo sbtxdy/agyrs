@@ -1,8 +1,8 @@
 //! Shared per-batch directory walk cache and fused single-pass multi-query text/regex scanner.
 
 use super::discover::{
-    DIR_DISCOVERY_MAX_FILES, TargetFile, build_walk_options, map_walked_display_path,
-    matches_text_file,
+    DIR_DISCOVERY_MAX_FILES, TargetFile, TextFileMatch, build_walk_options, classify_text_file,
+    map_walked_display_path,
 };
 use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
@@ -319,12 +319,13 @@ pub(crate) fn run_fused_text_group(
     // avoiding unnecessary allocations and `fs::metadata` syscalls on excluded files.
     let query_count = active_items.len();
     let mut per_query_totals = vec![0usize; query_count];
+    let mut skipped_default_noise = vec![0usize; query_count];
     let mut filtered_entries: Vec<(u32, TargetFile)> = Vec::with_capacity(walked.files.len());
 
     for raw_rel in &walked.files {
         let mut mask = 0u32;
         for (q_idx, item) in active_items.iter().enumerate() {
-            if !matches_text_file(
+            match classify_text_file(
                 &item.query,
                 &item.type_matcher,
                 item.glob_filter.as_ref(),
@@ -333,10 +334,15 @@ pub(crate) fn run_fused_text_group(
                 raw_rel,
                 false,
             ) {
-                continue;
+                TextFileMatch::Included => {
+                    mask |= 1u32 << q_idx;
+                    per_query_totals[q_idx] += 1;
+                }
+                TextFileMatch::SkippedDefaultNoise => {
+                    skipped_default_noise[q_idx] += 1;
+                }
+                TextFileMatch::Excluded => {}
             }
-            mask |= 1u32 << q_idx;
-            per_query_totals[q_idx] += 1;
         }
         if mask != 0 {
             let (display_rel, abs) =
@@ -727,6 +733,7 @@ pub(crate) fn run_fused_text_group(
             walked.timed_out || walked.dirs_truncated,
             external_base.clone(),
             empty_hint,
+            skipped_default_noise[q_idx],
         );
         results.push((
             item.slot_idx,

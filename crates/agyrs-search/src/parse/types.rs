@@ -234,6 +234,7 @@ impl SearchQuery {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct BatchSearchRequest {
     pub queries: Vec<SearchQuery>,
@@ -556,6 +557,7 @@ pub struct TextSearchResult {
     pub external_base: Option<String>,
     pub empty_hint: Option<String>,
     pub skip_notes: SkipNotesInfo,
+    pub skipped_default_noise: usize,
 }
 
 #[derive(Debug, Clone)]

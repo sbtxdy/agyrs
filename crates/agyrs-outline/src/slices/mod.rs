@@ -31,10 +31,8 @@ use std::{
 pub(crate) use window::resolve_edit_symbol;
 use window::{Scan, Window, merge_members, merge_selectors};
 
-pub use request::{
-    MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, ReadSlice, ReadSlicesRequest,
-    parse_read_slices_from_json,
-};
+pub use request::{MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS};
+pub(crate) use request::{ReadSlicesRequest, parse_read_slices_from_json};
 
 struct Group {
     path: PathBuf,
@@ -376,7 +374,7 @@ fn execute(
     ))
 }
 
-pub async fn run_read_slices_request(
+pub(crate) async fn run_read_slices_request(
     request: ReadSlicesRequest,
     cwd: &Path,
     cfg: ToolRuntimeConfig,
