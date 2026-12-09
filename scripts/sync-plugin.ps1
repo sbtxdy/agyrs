@@ -4,6 +4,7 @@
 .DESCRIPTION
     Hot-swap bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
     -SkipShell selects the code profile. -Verify checks an existing install.
+    -ToolLoading lazy removes per-tool eager settings; -ToolLoading eager enables preloading.
 #>
 [CmdletBinding()]
 param(
@@ -11,6 +12,8 @@ param(
     [string]$BinaryPath = "",
     [string]$ShellTools = "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
     [string]$ShellEagerTools = "exec",
+    [ValidateSet("eager", "lazy")]
+    [string]$ToolLoading,
     [string]$ShellBashPath = "",
     [switch]$ScrubEnv,
     [string]$PreserveEnv = "",
@@ -801,6 +804,56 @@ function Render-McpConfigJson {
     return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
 }
 
+# Reconfigure only tool loading. Keep profile, access restrictions, other servers and custom arguments.
+function Set-ToolLoading {
+    param($Server, $Selection, [string]$Mode)
+    $settings = Get-ConfigField $Server tools
+    $argsList = @((Get-ConfigField $Server args) | Where-Object { $null -ne $_ })
+    $keptArgs = for ($i = 0; $i -lt $argsList.Count; $i++) {
+        if ($argsList[$i] -eq "--eager-tools") { $i++; continue }
+        if ($argsList[$i] -like "--eager-tools=*") { continue }
+        $argsList[$i]
+    }
+    if ($Mode -eq "lazy") {
+        if ($null -ne $settings) {
+            foreach ($tool in $settings.PSObject.Properties) {
+                if (@($tool.Value.PSObject.Properties | Where-Object Name -ne "eager").Count) {
+                    throw "Lazy loading omits the tools block. Review custom settings for '$($tool.Name)' in mcp_config.json before switching."
+                }
+            }
+        }
+        $Server.PSObject.Properties.Remove("tools")
+        $eagerNames = @()
+    } else {
+        $eagerNames = @($Selection.Eager | Where-Object { $_ })
+        if (-not $eagerNames.Count) {
+            $eagerNames = @($DefaultCodeEagerTools + $ShellEagerList | Where-Object { $_ -in $Selection.Enabled })
+        }
+        if ($null -eq $settings) { $settings = [pscustomobject]@{} }
+        foreach ($tool in @($settings.PSObject.Properties)) {
+            if ($tool.Name -notin $eagerNames -and $null -ne $tool.Value) {
+                $tool.Value.PSObject.Properties.Remove("eager")
+                if (-not @($tool.Value.PSObject.Properties).Count) { $settings.PSObject.Properties.Remove($tool.Name) }
+            }
+        }
+        foreach ($name in $eagerNames) {
+            $entry = Get-ConfigField $settings $name
+            if ($null -eq $entry) {
+                $entry = [pscustomobject]@{}
+                $settings | Add-Member -NotePropertyName $name -NotePropertyValue $entry -Force
+            }
+            $entry | Add-Member -NotePropertyName eager -NotePropertyValue $true -Force
+        }
+        if (@($settings.PSObject.Properties).Count) {
+            $Server | Add-Member -NotePropertyName tools -NotePropertyValue $settings -Force
+        } else {
+            $Server.PSObject.Properties.Remove("tools")
+        }
+    }
+    $value = if ($eagerNames.Count) { $eagerNames -join "," } else { "none" }
+    $Server | Add-Member -NotePropertyName args -NotePropertyValue (@($keptArgs | Where-Object { $null -ne $_ }) + @("--eager-tools", $value)) -Force
+}
+
 function Get-PreservedMcpUpgradeHints {
     param($ConfigDoc, [bool]$ShellEnabled)
     $hints = @()
@@ -853,6 +906,11 @@ $existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
 $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
 $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
 $templateDefaults = Read-ToolSelection $template.mcpServers.agyrs ($DefaultCodeTools + $ValidShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
+if ($PSBoundParameters.ContainsKey("ToolLoading")) {
+    $selection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
+    Set-ToolLoading $configDoc.mcpServers.agyrs $selection $ToolLoading
+    $renderedConfig = ($configDoc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
+}
 $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
 $HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
 

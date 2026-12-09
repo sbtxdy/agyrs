@@ -66,6 +66,8 @@ pwsh -File scripts/sync-plugin.ps1
 
 #### 标准 MCP 客户端最简配置（Windows 统一双引擎）
 
+如果 Antigravity ACP 提示 eager 工具未启用，运行 `pwsh -File scripts/sync-plugin.ps1 -ToolLoading lazy` 并新开宿主会话。脚本会移除 `tools` 配置块，并传入 `--eager-tools none`。用 `-ToolLoading eager` 可恢复预加载。上游在 ACP 1.5.25 和 1.5.26 遇到过这个问题。[上游记录](https://github.com/INK-Q/agy-fast/issues/185)
+
 完整模板（含默认 `"--hot-reload"` 与预算环境变量）见 [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json)：
 
 ```json
@@ -175,6 +177,7 @@ agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
 agyrs read crates/agyrs-core/src/lib.rs:1-40
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
+agyrs apply --path notes.txt --target old --replacement new
 agyrs checkpoint mark before-refactor
 agyrs diff-impact --base main...WORKTREE --with-tests
 agyrs affected-tests crates/agyrs-core/src/lib.rs
@@ -230,6 +233,8 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 ```bash
 # L3 全量门禁校验（日常按 crate 迭代可用 `l1 <crate>` / `l2 <crate>`）
 pwsh -File scripts/check.ps1 l3 -WithE2e
+# 本地验收可选 drill 构建，关闭 E2E 二进制的 LTO
+pwsh -File scripts/check.ps1 l3 -WithE2e -E2eProfile drill
 ```
 
 安全边界与凭据脱敏说明见 [`SECURITY.md`](SECURITY.md)，贡献门禁见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。

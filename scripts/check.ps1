@@ -9,6 +9,9 @@ param(
 
     [switch]$WithE2e,
 
+    [ValidateSet("release", "drill")]
+    [string]$E2eProfile = "release",
+
     [switch]$StrictTools,
 
     [switch]$RequireCargoDeny,
@@ -331,17 +334,21 @@ try {
                     -InstallHint "cargo install cargo-deny --locked"
             }
             if ($WithE2e) {
-                Invoke-Step "L3 release build (--locked -p agyrs-app)" { cargo build --locked --release -p agyrs-app } "cargo build --locked --release -p agyrs-app"
-                Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe" } 'node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"'
-                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs } "node tests/run-blackbox-stress.mjs" -RequirePattern '(?m)^PASS:\s+all\s+\d+'
-                Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
-                Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
+                $e2eBin = Join-Path $RepoRoot "target/$E2eProfile/agyrs.exe"
+                Invoke-Step "L3 $E2eProfile build (--locked -p agyrs-app)" { cargo build --locked --profile $E2eProfile -p agyrs-app } "cargo build --locked --profile $E2eProfile -p agyrs-app"
+                Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin $e2eBin } "node scripts/prefix-budget.mjs --bin $e2eBin"
+                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs --bin $e2eBin } "node tests/run-blackbox-stress.mjs --bin $e2eBin" -RequirePattern '(?m)^PASS:\s+all\s+\d+'
+                $prevUnifiedBin = $env:AGYRS_UNIFIED_BIN
                 $prevShellBin = $env:AGYRS_SHELL_BIN
                 try {
-                    $env:AGYRS_SHELL_BIN = "./target/release/agyrs.exe"
+                    $env:AGYRS_UNIFIED_BIN = $e2eBin
+                    $env:AGYRS_SHELL_BIN = $e2eBin
+                    Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
+                    Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
                     Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs"
                 } finally {
-                    if ($null -eq $prevShellBin) { Remove-Item Env:AGYRS_SHELL_BIN -ErrorAction SilentlyContinue } else { $env:AGYRS_SHELL_BIN = $prevShellBin }
+                    $env:AGYRS_UNIFIED_BIN = $prevUnifiedBin
+                    $env:AGYRS_SHELL_BIN = $prevShellBin
                 }
             }
             if ($DegradedSteps.Count -gt 0) {

@@ -104,6 +104,9 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.drill]
+inherits = "release"
+lto = "off"
 [profile.release.package.agyrs-search]
 opt-level = 3
 [profile.release.package.grep-searcher]
