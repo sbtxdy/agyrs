@@ -21,6 +21,7 @@ use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use worker::{
     ProcessWorkerSpawner, WorkerFrame, WorkerIo, WorkerReadEvent, WorkerSpawner,
     spawn_worker_reader,
@@ -34,6 +35,7 @@ enum HostReadEvent {
 
 /// Runs the production stdio hot-reload supervisor around `agyrs mcp --hot-reload-worker`.
 pub async fn run_supervisor(target_exe: PathBuf, worker_args: Vec<String>) -> io::Result<()> {
+    let (_watch, host_exit) = crate::session::observe_host_exit(true);
     let spawner = Arc::new(ProcessWorkerSpawner::new(target_exe.clone(), worker_args));
     let initial_worker = spawner.spawn_worker().await?;
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -58,6 +60,7 @@ pub async fn run_supervisor(target_exe: PathBuf, worker_args: Vec<String>) -> io
         initial_worker,
         control,
         cmd_rx,
+        host_exit,
     )
     .await
 }
@@ -70,6 +73,7 @@ pub async fn run_proxy<R, W>(
     initial_worker: WorkerIo,
     control: Option<SupervisorControl>,
     mut cmd_rx: mpsc::Receiver<ControlCommand>,
+    host_exit: CancellationToken,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
@@ -149,74 +153,81 @@ where
         crash_times: VecDeque::new(),
     };
 
-    let loop_res: io::Result<()> = loop {
-        let deadline = ctx.state.deadline();
-        let has_swap = ctx.swap_in_flight.is_some();
-        let has_teardowns = !ctx.teardown_tasks.is_empty();
+    let proxy = async {
+        loop {
+            let deadline = ctx.state.deadline();
+            let has_swap = ctx.swap_in_flight.is_some();
+            let has_teardowns = !ctx.teardown_tasks.is_empty();
 
-        tokio::select! {
-            ev = host_rx.recv() => {
-                match ev {
-                    None | Some(HostReadEvent::Eof) => break Ok(()),
-                    Some(HostReadEvent::Invalid(fmt, rpc_err)) => {
-                        ctx.host_format = Some(fmt);
-                        let err_json = json!({
-                            "jsonrpc": "2.0",
-                            "id": Value::Null,
-                            "error": rpc_err.to_json_error(),
-                        })
-                        .to_string();
-                        if let Err(err) = ctx.send_to_host(err_json).await {
-                            break Err(err);
-                        }
-                    }
-                    Some(HostReadEvent::Message(fmt, bytes)) => {
-                        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            tokio::select! {
+                ev = host_rx.recv() => {
+                    match ev {
+                        None | Some(HostReadEvent::Eof) => break Ok(()),
+                        Some(HostReadEvent::Invalid(fmt, rpc_err)) => {
                             ctx.host_format = Some(fmt);
+                            let err_json = json!({
+                                "jsonrpc": "2.0",
+                                "id": Value::Null,
+                                "error": rpc_err.to_json_error(),
+                            })
+                            .to_string();
+                            if let Err(err) = ctx.send_to_host(err_json).await {
+                                break Err(err);
+                            }
                         }
-                        if let Err(err) = ctx.handle_host_bytes(&bytes).await {
-                            break Err(err);
-                        }
-                    }
-                }
-            }
-            Some(ev) = worker_rx.recv() => {
-                if ev.generation != ctx.active.generation {
-                    continue;
-                }
-                match ev.frame {
-                    WorkerFrame::Eof => {
-                        if ctx.swap_in_flight.is_some() {
-                            ctx.active_exited_during_swap = true;
-                        } else if let Err(err) = ctx.recover_unexpected_worker_exit().await {
-                            break Err(err);
-                        }
-                    }
-                    WorkerFrame::Invalid => {}
-                    WorkerFrame::Message(bytes) => {
-                        if let Err(err) = ctx.handle_worker_bytes(&bytes).await {
-                            break Err(err);
+                        Some(HostReadEvent::Message(fmt, bytes)) => {
+                            if !bytes.iter().all(u8::is_ascii_whitespace) {
+                                ctx.host_format = Some(fmt);
+                            }
+                            if let Err(err) = ctx.handle_host_bytes(&bytes).await {
+                                break Err(err);
+                            }
                         }
                     }
                 }
-            }
-            join_res = await_opt_swap(&mut ctx.swap_in_flight), if has_swap => {
-                if let Err(err) = ctx.handle_swap_finished(join_res).await {
-                    break Err(err);
+                Some(ev) = worker_rx.recv() => {
+                    if ev.generation != ctx.active.generation {
+                        continue;
+                    }
+                    match ev.frame {
+                        WorkerFrame::Eof => {
+                            if ctx.swap_in_flight.is_some() {
+                                ctx.active_exited_during_swap = true;
+                            } else if let Err(err) = ctx.recover_unexpected_worker_exit().await {
+                                break Err(err);
+                            }
+                        }
+                        WorkerFrame::Invalid => {}
+                        WorkerFrame::Message(bytes) => {
+                            if let Err(err) = ctx.handle_worker_bytes(&bytes).await {
+                                break Err(err);
+                            }
+                        }
+                    }
                 }
-            }
-            Some(cmd) = cmd_rx.recv() => {
-                if let Err(err) = ctx.handle_control_command(cmd).await {
-                    break Err(err);
+                join_res = await_opt_swap(&mut ctx.swap_in_flight), if has_swap => {
+                    if let Err(err) = ctx.handle_swap_finished(join_res).await {
+                        break Err(err);
+                    }
                 }
-            }
-            _ = await_opt_deadline(deadline), if deadline.is_some() => {
-                if let Err(err) = ctx.handle_state_deadline().await {
-                    break Err(err);
+                Some(cmd) = cmd_rx.recv() => {
+                    if let Err(err) = ctx.handle_control_command(cmd).await {
+                        break Err(err);
+                    }
                 }
+                _ = await_opt_deadline(deadline), if deadline.is_some() => {
+                    if let Err(err) = ctx.handle_state_deadline().await {
+                        break Err(err);
+                    }
+                }
+                Some(_) = ctx.teardown_tasks.join_next(), if has_teardowns => {}
             }
-            Some(_) = ctx.teardown_tasks.join_next(), if has_teardowns => {}
         }
+    };
+    let loop_res = tokio::select! {
+        biased;
+        () = host_exit.cancelled() => Ok(()),
+        result = proxy => result,
     };
 
     host_reader_task.abort();

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, timeout};
+use tokio_util::sync::CancellationToken;
 
 type ScriptFn = Arc<
     dyn Fn(
@@ -277,6 +278,43 @@ struct ProxyHost {
     task: tokio::task::JoinHandle<io::Result<()>>,
 }
 
+#[tokio::test]
+async fn host_exit_drains_proxy_while_stdio_stays_open() {
+    let script = scripted_worker(Vec::new(), Arc::new(AtomicU64::new(0)), "");
+    let spawner = Arc::new(MockSpawner::new(vec![Ok((123, None, script))]));
+    let initial = spawner.spawn_worker().await.expect("initial worker");
+    let (mut host, supervisor) = tokio::io::duplex(32);
+    let (reader, writer) = tokio::io::split(supervisor);
+    let (_tx, rx) = mpsc::channel(8);
+    let exit = CancellationToken::new();
+    let task = tokio::spawn(run_proxy(
+        BufReader::new(reader),
+        writer,
+        spawner,
+        initial,
+        None,
+        rx,
+        exit.clone(),
+    ));
+    host.write_all(b"Content-Length: x\r\n\r\n")
+        .await
+        .expect("send invalid frame");
+    let mut first = [0u8; 1];
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::io::AsyncReadExt::read_exact(&mut host, &mut first),
+    )
+    .await
+    .expect("reply started")
+    .expect("first reply byte");
+    exit.cancel();
+    timeout(Duration::from_secs(3), task)
+        .await
+        .expect("proxy stopped")
+        .expect("join")
+        .expect("shutdown");
+}
+
 impl ProxyHost {
     async fn start(spawner: Arc<dyn WorkerSpawner>) -> Self {
         let worker = spawner.spawn_worker().await.expect("initial worker");
@@ -291,6 +329,7 @@ impl ProxyHost {
             worker,
             None,
             receiver,
+            CancellationToken::new(),
         ));
         Self {
             reader: BufReader::new(reader),
@@ -2052,19 +2091,25 @@ async fn reload_control_propagates_and_respects_custom_timeout_ms() {
     let (cmd_tx2, mut cmd_rx2) = mpsc::channel(4);
     let (client_io2, server_io2) = tokio::io::duplex(4096);
     let server_task2 = tokio::spawn(async move {
-        handle_control_conn(server_io2, token, &cmd_tx2).await;
+        handle_control_conn(server_io2, "reload-fixture-token", &cmd_tx2).await;
     });
     let (client_read2, mut client_write2) = tokio::io::split(client_io2);
     let mut client_reader2 = BufReader::new(client_read2);
-    write_ndjson_value(&mut client_write2, &frame)
+    // Captured v4.1.0 wire shape, independent of the current client serializer.
+    let historical = br#"{"v":1,"op":"reload","token":"reload-fixture-token","expected_sha256":null,"force":true,"timeout_ms":45000}
+"#;
+    client_write2
+        .write_all(historical)
         .await
-        .expect("write long reload frame");
+        .expect("write v4.1.0 reload frame");
     let Some(ControlCommand::Reload(req)) = timeout(Duration::from_secs(1), cmd_rx2.recv())
         .await
         .expect("control command 2 received")
     else {
         panic!("expected Reload control command");
     };
+    assert!(req.force);
+    assert!(req.expected_sha256.is_none());
     let _ = req.reply.send(ReloadOutcome {
         ok: true,
         status: "reloaded",

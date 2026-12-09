@@ -427,6 +427,22 @@ impl McpHandler for UnifiedSession {
     }
 }
 
+pub(crate) fn observe_host_exit(
+    skip_forwarder: bool,
+) -> (
+    Option<agyrs_win32::win32::ParentExitWatch>,
+    CancellationToken,
+) {
+    let exit = CancellationToken::new();
+    let signal = exit.clone();
+    let watch = agyrs_win32::win32::watch_parent_exit(skip_forwarder, move || signal.cancel())
+        .unwrap_or_else(|err| {
+            eprintln!("Warning: unable to observe the MCP host process: {err}");
+            None
+        });
+    (watch, exit)
+}
+
 pub async fn serve(
     registry: Registry,
     workspace: Option<PathBuf>,
@@ -436,6 +452,7 @@ pub async fn serve(
     drop(tokio::task::spawn_blocking(
         agyrs_edits::sweep_orphan_tx_dirs,
     ));
+    let (_watch, host_exit) = observe_host_exit(!worker_mode);
     serve_io(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
@@ -443,6 +460,7 @@ pub async fn serve(
         workspace,
         ipc.then(IpcServerOptions::default),
         worker_mode,
+        host_exit,
     )
     .await
 }
@@ -454,6 +472,7 @@ async fn serve_io<R, W>(
     workspace: Option<PathBuf>,
     ipc_options: Option<IpcServerOptions>,
     worker_mode: bool,
+    host_exit: CancellationToken,
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
@@ -501,13 +520,16 @@ where
     } else {
         peer.shutdown_token()
     };
+    let output_shutdown = host_exit.clone();
     let signal = peer.clone();
     let signal_shell_shutdown = shell_shutdown.clone();
     let signal_task = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            signal.shutdown();
-            signal_shell_shutdown.cancel();
+        tokio::select! {
+            () = host_exit.cancelled() => {}
+            Ok(()) = tokio::signal::ctrl_c() => {}
         }
+        signal.shutdown();
+        signal_shell_shutdown.cancel();
     });
     // Close running process trees as soon as the wire closes (or after IPC drain completes in
     // worker mode), while existing code calls unwind their verify/rollback transactions.
@@ -518,7 +540,9 @@ where
         cleanup_shutdown.cancelled().await;
         shell.close().await;
     });
-    let result = driver.run(reader, writer, session).await;
+    let result = driver
+        .run_with_output_shutdown(reader, writer, session, output_shutdown)
+        .await;
     if worker_mode {
         // Under supervisor hot-reload, stop IPC discovery/accepts first and let any IPC calls
         // that slipped in during `Swapping` finish before cancelling shell verify processes.
@@ -567,6 +591,42 @@ mod tests {
     use agyrs_shell::mcp::JSONRPC_RESOURCE_NOT_FOUND;
     use std::time::Instant;
 
+    #[tokio::test]
+    async fn host_exit_stops_standalone_or_worker_with_open_stdio() {
+        for worker in [false, true] {
+            let (mut host, server) = tokio::io::duplex(32);
+            let (reader, writer) = tokio::io::split(server);
+            let registry =
+                Registry::select(Profile::All, None, None, false).expect("valid profile");
+            let exit = CancellationToken::new();
+            let task = tokio::spawn(serve_io(
+                BufReader::new(reader),
+                writer,
+                registry,
+                None,
+                None,
+                worker,
+                exit.clone(),
+            ));
+            tokio::io::AsyncWriteExt::write_all(&mut host, b"Content-Length: x\r\n\r\n")
+                .await
+                .expect("send invalid frame");
+            let mut first = [0u8; 1];
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::io::AsyncReadExt::read_exact(&mut host, &mut first),
+            )
+            .await
+            .expect("reply started")
+            .expect("first reply byte");
+            exit.cancel();
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("session stopped")
+                .expect("join")
+                .expect("shutdown");
+        }
+    }
     fn test_session_with_options(
         profile: Profile,
         read_only: bool,
@@ -1017,6 +1077,7 @@ mod tests {
                 process_creation_100ns: None,
             }),
             true,
+            CancellationToken::new(),
         ));
 
         let discovery_ready = tokio::time::timeout(Duration::from_secs(5), async {

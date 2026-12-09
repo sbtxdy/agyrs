@@ -18,6 +18,7 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout};
+use tokio_util::sync::CancellationToken;
 
 pub(super) const SUPERVISOR_DISCOVERY_PREFIX: &str = "supervisor-";
 const MAX_CONTROL_CONNS: usize = 8;
@@ -148,7 +149,7 @@ pub struct StatusOutcome {
 pub struct SupervisorControl {
     discovery_path: PathBuf,
     record: Arc<Mutex<SupervisorDiscoveryRecord>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    stop: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
 
@@ -202,23 +203,28 @@ impl SupervisorControl {
         write_discovery_atomic(&discovery_path, &record)?;
 
         let shared_record = Arc::new(Mutex::new(record));
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let stop = CancellationToken::new();
+        let listener_stop = stop.clone();
         let sem = Arc::new(Semaphore::new(MAX_CONTROL_CONNS));
         let token_arc: Arc<str> = Arc::from(token);
 
-        let task = tokio::spawn(run_accept_loop(
-            endpoint,
-            first_pipe,
-            token_arc,
-            cmd_tx,
-            sem,
-            shutdown_rx,
-        ));
+        let task = tokio::spawn(async move {
+            let mut current_pipe = Some(first_pipe);
+            let mut backoff = agyrs_core::background::PanicBackoff::default();
+            while backoff
+                .retry_after_panic(
+                    "reload listener",
+                    &listener_stop,
+                    run_accept_loop(&endpoint, &mut current_pipe, &token_arc, &cmd_tx, &sem),
+                )
+                .await
+            {}
+        });
 
         Ok(Self {
             discovery_path,
             record: shared_record,
-            shutdown_tx: Some(shutdown_tx),
+            stop,
             task: Some(task),
         })
     }
@@ -234,9 +240,7 @@ impl SupervisorControl {
     }
 
     pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.stop.cancel();
         if let Some(task) = self.task.take() {
             let _ = timeout(Duration::from_secs(2), task).await;
         }
@@ -246,9 +250,7 @@ impl SupervisorControl {
 
 impl Drop for SupervisorControl {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.stop.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -292,29 +294,24 @@ fn write_discovery_atomic(path: &Path, record: &SupervisorDiscoveryRecord) -> io
 }
 
 async fn run_accept_loop(
-    endpoint: String,
-    first_pipe: NamedPipeServer,
-    token: Arc<str>,
-    cmd_tx: mpsc::Sender<ControlCommand>,
-    sem: Arc<Semaphore>,
-    mut shutdown_rx: oneshot::Receiver<()>,
+    endpoint: &str,
+    current_pipe: &mut Option<NamedPipeServer>,
+    token: &Arc<str>,
+    cmd_tx: &mpsc::Sender<ControlCommand>,
+    sem: &Arc<Semaphore>,
 ) {
-    let mut current_pipe = Some(first_pipe);
     while let Some(pipe) = current_pipe.as_mut() {
-        let connected = tokio::select! {
-            _ = &mut shutdown_rx => break,
-            res = pipe.connect() => res.is_ok(),
-        };
-        let prev = current_pipe.take();
-        current_pipe = ServerOptions::new()
+        let connected = pipe.connect().await.is_ok();
+        let next = ServerOptions::new()
             .reject_remote_clients(true)
-            .create(&endpoint)
+            .create(endpoint)
             .ok();
+        let prev = std::mem::replace(current_pipe, next);
         if connected
             && let Some(stream) = prev
-            && let Ok(permit) = Arc::clone(&sem).try_acquire_owned()
+            && let Ok(permit) = Arc::clone(sem).try_acquire_owned()
         {
-            let tok = Arc::clone(&token);
+            let tok = Arc::clone(token);
             let tx = cmd_tx.clone();
             tokio::spawn(async move {
                 let _permit = permit;

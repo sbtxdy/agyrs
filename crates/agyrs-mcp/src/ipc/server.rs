@@ -343,7 +343,6 @@ struct AcceptLoopContext {
     roots_rx: watch::Receiver<Vec<PathBuf>>,
     active_roots_rx: watch::Receiver<Vec<PathBuf>>,
     roots_sync: Arc<SessionRootsSync>,
-    accept_cancel: CancellationToken,
     shutdown_token: CancellationToken,
 }
 
@@ -579,7 +578,7 @@ pub async fn start_ipc_server_for_tools(
     let shutdown_token = CancellationToken::new();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
     let in_flight = Arc::new(AtomicUsize::new(0));
-    let ctx = AcceptLoopContext {
+    let mut ctx = AcceptLoopContext {
         roots_rx,
         active_roots_rx,
         roots_sync: Arc::clone(&roots_sync),
@@ -587,16 +586,26 @@ pub async fn start_ipc_server_for_tools(
         token: Arc::from(token.as_str()),
         sem: Arc::clone(&sem),
         in_flight: Arc::clone(&in_flight),
-        accept_cancel: accept_cancel.clone(),
         shutdown_token: shutdown_token.clone(),
     };
 
-    let source = IpcAcceptSource {
+    let mut source = IpcAcceptSource {
         pipe_name: endpoint.clone(),
         current_pipe: Some(first_pipe),
     };
 
-    let task = tokio::spawn(run_accept_loop(source, ctx));
+    let stop = accept_cancel.clone();
+    let task = tokio::spawn(async move {
+        let mut backoff = agyrs_core::background::PanicBackoff::default();
+        while backoff
+            .retry_after_panic(
+                "IPC listener",
+                &stop,
+                run_accept_loop(&mut source, &mut ctx),
+            )
+            .await
+        {}
+    });
 
     Ok(IpcServerHandle {
         #[cfg(test)]
@@ -678,17 +687,12 @@ impl IpcAcceptSource {
             return false;
         };
         let connected = pipe.connect().await.is_ok();
-        let prev = self.current_pipe.take();
-        let keep_going = match ServerOptions::new()
+        let next = ServerOptions::new()
             .reject_remote_clients(true)
             .create(self.pipe_name.as_str())
-        {
-            Ok(next_pipe) => {
-                self.current_pipe = Some(next_pipe);
-                true
-            }
-            Err(_) => false,
-        };
+            .ok();
+        let keep_going = next.is_some();
+        let prev = std::mem::replace(&mut self.current_pipe, next);
         if connected && let Some(stream) = prev {
             spawn_connection_handler(
                 stream,
@@ -704,24 +708,23 @@ impl IpcAcceptSource {
     }
 }
 
-async fn run_accept_loop(mut source: IpcAcceptSource, mut ctx: AcceptLoopContext) {
+async fn run_accept_loop(source: &mut IpcAcceptSource, ctx: &mut AcceptLoopContext) {
     let mut roots_open = true;
     let mut active_roots_open = true;
     let conn_roots_rx = ctx.roots_rx.clone();
 
     loop {
         tokio::select! {
-            () = ctx.accept_cancel.cancelled() => break,
             changed = ctx.roots_rx.changed(), if roots_open => {
                 if changed.is_ok() {
-                    update_server_discovery_roots(&mut ctx);
+                    update_server_discovery_roots(ctx);
                 } else {
                     roots_open = false;
                 }
             }
             changed = ctx.active_roots_rx.changed(), if active_roots_open => {
                 if changed.is_ok() {
-                    update_active_discovery_roots(&mut ctx);
+                    update_active_discovery_roots(ctx);
                 } else {
                     active_roots_open = false;
                 }

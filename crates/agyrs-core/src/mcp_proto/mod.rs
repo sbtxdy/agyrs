@@ -457,7 +457,25 @@ pub fn create_peer() -> (PeerHandle, PeerDriver) {
 
 impl PeerDriver {
     /// Run the bidirectional dual-framing (`Content-Length` + NDJSON) JSON-RPC 2.0 loop until EOF, transport error, or shutdown.
-    pub async fn run<R, W, H>(self, mut reader: R, writer: W, handler: Arc<H>) -> io::Result<()>
+    pub async fn run<R, W, H>(self, reader: R, writer: W, handler: Arc<H>) -> io::Result<()>
+    where
+        R: AsyncBufRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+        H: McpHandler,
+    {
+        self.run_with_output_shutdown(reader, writer, handler, CancellationToken::new())
+            .await
+    }
+
+    /// If the owner process has exited, a surviving pipe reader may keep a write blocked
+    /// indefinitely. Stop just the writer and let in-flight requests drain normally.
+    pub async fn run_with_output_shutdown<R, W, H>(
+        self,
+        mut reader: R,
+        writer: W,
+        handler: Arc<H>,
+        output_shutdown: CancellationToken,
+    ) -> io::Result<()>
     where
         R: AsyncBufRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -468,7 +486,7 @@ impl PeerDriver {
         let writer_stop = CancellationToken::new();
         let writer_stop_clone = writer_stop.clone();
         let writer_shutdown = peer.shutdown.clone();
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, writer);
             loop {
                 let maybe_line = tokio::select! {
@@ -548,7 +566,10 @@ impl PeerDriver {
         let _ = active_rx.recv().await;
 
         writer_stop.cancel();
-        let _ = writer_task.await;
+        tokio::select! {
+            () = output_shutdown.cancelled() => writer_task.abort(),
+            _ = &mut writer_task => {}
+        }
 
         match read_error {
             Some(err) => Err(err),

@@ -13,6 +13,7 @@ import {
   checkWorkspaceLibPubExports,
   extractProdEntries,
   findProdExpectViolations,
+  findUnreviewedSpawnLoops,
   loadCargoMetadataDeps,
 } from "../scripts/check-hygiene.mjs";
 import { buildRegistrationEnv } from "../scripts/child-env.mjs";
@@ -20,6 +21,18 @@ import { buildIsolatedEnv } from "./sandbox-env.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+test("spawn hygiene requires recovery or a reviewed lifetime for each background loop", () => {
+  const raw = [
+    "fn run_proxy() {",
+    "  tokio::spawn(async move { /* while */ single().await });",
+    "  tokio::spawn(async move { while read().await {} });",
+    "  std::thread::spawn(move || worker_loop());",
+    "}",
+  ].join("\n");
+  const entries = extractProdEntries(raw);
+  assert.deepEqual(findUnreviewedSpawnLoops("other.rs", entries), [3, 4]);
+  assert.deepEqual(findUnreviewedSpawnLoops("crates/agyrs-app/src/supervisor/mod.rs", entries), [4]);
+});
 test("the hygiene CLI runs through a directory junction", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-hygiene-link-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

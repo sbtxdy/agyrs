@@ -227,6 +227,46 @@ function findBalancedAttrs(prodCodeJoined, headRe) {
   return results;
 }
 
+// A session/worker owns these streams, requests, and OS registrations. Replaying their
+// loops could duplicate output or lose completion notifications. Allow one site per function.
+const OWNED_SPAWN_LOOPS = new Map([
+  ["agyrs-app/src/supervisor/mod.rs:run_proxy", "one host reader per proxy connection"],
+  ["agyrs-app/src/supervisor/worker.rs:spawn_worker_reader", "one stream per worker generation"],
+  ["agyrs-core/src/mcp_proto/mod.rs:run_with_output_shutdown", "one framed writer per transport"],
+  ["agyrs-mcp/src/ipc/client.rs:notify_external_writes_in_dir", "finite invalidation chunks"],
+  ["agyrs-shell/src/session/foreground.rs:finish_in_flight", "one descendant observer per handle"],
+  ["agyrs-snapshot/src/tree.rs:prefetch_subdirs_parallel", "scoped workers process a finite tree"],
+  ["agyrs-win32/src/win32/iocp_reactor.rs:enqueue", "overlapped I/O belongs to its reactor"],
+  ["agyrs-win32/src/win32/iocp_reactor.rs:register_job_watch", "job notifications belong to their reactor"],
+]);
+
+export function findUnreviewedSpawnLoops(rel, entries) {
+  const source = entries.map(row => row.codeLine).join("\n");
+  const exceptions = new Set();
+  const issues = [];
+  for (const call of source.matchAll(/(?:\b(?:tokio::(?:task::)?spawn|(?:std::)?thread::spawn)|\.spawn)\s*\(/g)) {
+    let end = call.index + call[0].length;
+    const start = end;
+    let depth = 1;
+    while (end < source.length && depth) {
+      const c = source[end++];
+      if (c === "(") depth++;
+      else if (c === ")") depth--;
+    }
+    const body = source.slice(start, end);
+    if (!/\b(?:loop|while|for)\b|\b\w+_loop\s*\(/.test(body)) continue;
+    if (/\bPanicBackoff::default\s*\(/.test(body) && /\.(?:retry_after_panic|after_panic)\s*\(/.test(body)) continue;
+    const prefix = source.slice(0, call.index);
+    const fn = [...prefix.matchAll(/\bfn\s+(\w+)/g)].at(-1)?.[1];
+    const key = rel.replace(/^crates\//, "") + ":" + fn;
+    if (OWNED_SPAWN_LOOPS.has(key) && !exceptions.has(key)) {
+      exceptions.add(key);
+      continue;
+    }
+    issues.push(entries[prefix.split("\n").length - 1].lineNo);
+  }
+  return issues;
+}
 export function findProdExpectViolations(rel, prodEntries) {
   const violations = [];
   const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
@@ -1071,6 +1111,10 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
       const rawText = readUtf8(rs);
       const prodEntries = extractProdEntries(rawText);
 
+      for (const line of findUnreviewedSpawnLoops(rel, prodEntries)) {
+        addError("UNREVIEWED_SPAWN_LOOP", `${rel}:${line}`,
+          "Supervise a restartable service with PanicBackoff, or register its single-owner lifetime in OWNED_SPAWN_LOOPS.");
+      }
       if (prodEntries.length > MAX_PROD_LINES) {
         addError(
           "FILE_TOO_LONG",

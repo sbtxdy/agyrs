@@ -1,8 +1,11 @@
 //! Release inactive directory watches while the workspace stays open. Registry leases cover
 //! the complete search, including the interval between synchronization and consumption.
 use super::RepoRegistry;
+use crate::background::PanicBackoff;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use std::time::Instant;
 
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
@@ -23,11 +26,22 @@ impl RepoRegistry {
             let interval = (self.watcher_idle_timeout / 4)
                 .clamp(Duration::from_millis(10), Duration::from_secs(5));
             std::thread::spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval) {
+                let mut backoff = PanicBackoff::default();
+                let mut started = Instant::now();
+                let mut delay = interval;
+                while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(delay) {
                     let Some(registry) = registry.upgrade() else {
                         break;
                     };
-                    registry.release_idle_watchers();
+                    delay = if catch_unwind(AssertUnwindSafe(|| registry.release_idle_watchers()))
+                        .is_err()
+                    {
+                        let delay = backoff.after_panic("idle watcher cleanup", started.elapsed());
+                        started = Instant::now();
+                        delay
+                    } else {
+                        interval
+                    };
                 }
             });
             shutdown

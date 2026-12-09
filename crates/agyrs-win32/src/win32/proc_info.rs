@@ -102,7 +102,7 @@ fn lookup_process_name_via_toolhelp(target_pid: u32) -> Option<String> {
     found
 }
 
-fn query_image_path(handle: &OwnedHandle) -> String {
+pub(super) fn query_image_path(handle: &OwnedHandle) -> String {
     let mut buf = vec![0u16; 32_768];
     let mut len = buf.len() as u32;
     // SAFETY: `handle` is a valid process handle and `buf` is writable for `len` UTF-16 code units.
@@ -121,7 +121,7 @@ fn query_image_path(handle: &OwnedHandle) -> String {
     String::from_utf16_lossy(&buf[..count])
 }
 
-fn query_command_line(handle: &OwnedHandle) -> String {
+pub(super) fn query_command_line(handle: &OwnedHandle) -> String {
     // `ProcessCommandLineInformation` (class 60) writes a `UNICODE_STRING` header followed by
     // the counted UTF-16 string inside the caller-supplied buffer. `UNICODE_STRING.Length` is u16.
     let header = size_of::<UNICODE_STRING>();

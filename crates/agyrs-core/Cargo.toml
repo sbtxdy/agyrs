@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 encoding_rs.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gix-hash.workspace = true
 ignore.workspace = true
 notify.workspace = true

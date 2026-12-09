@@ -1,6 +1,7 @@
 //! Shared L0 foundation for `agyrs`.
 
 pub mod args;
+pub mod background;
 pub mod budget;
 pub mod encoding;
 pub mod env_flags;
