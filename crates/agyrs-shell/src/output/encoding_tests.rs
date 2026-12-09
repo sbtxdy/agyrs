@@ -128,6 +128,35 @@ fn maps_windows_code_pages_and_overrides() {
 }
 
 #[test]
+fn console_output_code_page_precedence_and_detached_fallback() {
+    let name = |configured: &str, console_cp: u32, ansi: u32, oem: u32| -> String {
+        resolve_fallback_encoding_with_console(configured, console_cp, ansi, oem)
+            .name()
+            .to_ascii_lowercase()
+    };
+
+    // 1. console_output_cp == 0 preserves detached MCP behavior (falls back to ANSI/OEM).
+    assert_eq!(name("", 0, 936, 437), "gb18030");
+    assert_eq!(name("", 0, 65001, 437), "windows-1252");
+    assert_eq!(name("", 0, 65001, 932), "shift_jis");
+    assert_eq!(name("", 0, 65001, 65001), "utf-8");
+
+    // 2. console_output_cp == 65001 does not shadow non-UTF-8 ANSI or OEM fallback.
+    assert_eq!(name("", 65001, 936, 437), "gb18030");
+    assert_eq!(name("", 65001, 65001, 932), "shift_jis");
+    assert_eq!(name("", 65001, 65001, 437), "windows-1252");
+
+    // 3. Active non-UTF-8 console_output_cp overrides ANSI 65001/1252 when configured is empty.
+    assert_eq!(name("", 936, 65001, 65001), "gb18030");
+    assert_eq!(name("", 932, 1252, 437), "shift_jis");
+
+    // 4. Explicit configured override takes precedence over console_output_cp.
+    assert_eq!(name("gbk", 932, 65001, 65001), "gbk");
+    assert_eq!(name("utf-8", 936, 936, 936), "utf-8");
+    assert_eq!(name("not-a-real-enc", 936, 1252, 437), "gb18030");
+}
+
+#[test]
 fn decodes_utf8_bom_only_at_stream_start() {
     let with_bom = b"\xEF\xBB\xBFhello";
     assert_eq!(

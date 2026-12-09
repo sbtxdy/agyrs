@@ -77,14 +77,16 @@ pub fn resolve_fallback_encoding(configured: &str, code_page: u32) -> &'static E
     resolve_fallback_encoding_with_oem(configured, code_page, 65001)
 }
 
-/// Resolve the active legacy fallback decoder from an explicit override string plus both
-/// Windows ANSI (`GetACP`) and OEM (`GetOEMCP`) code pages.
+/// Resolve the active legacy fallback decoder from an explicit override string plus the
+/// active Windows console output code page (`GetConsoleOutputCP`), ANSI (`GetACP`), and
+/// OEM (`GetOEMCP`) code pages.
 ///
-/// When `ansi_code_page` is UTF-8 (`65001`, e.g. Windows Beta UTF-8 mode) while `oem_code_page`
-/// is still a legacy console code page, non-UTF-8 bytes fall back to the OEM decoder instead of
-/// emitting U+FFFD replacement noise.
-pub fn resolve_fallback_encoding_with_oem(
+/// When `console_output_cp` is non-zero and not UTF-8 (`65001`), it takes precedence over
+/// `ansi_code_page` and `oem_code_page` (after any explicit `configured` override). Detached
+/// processes without a console pass `console_output_cp == 0` and fall back to ANSI/OEM.
+pub fn resolve_fallback_encoding_with_console(
     configured: &str,
+    console_output_cp: u32,
     ansi_code_page: u32,
     oem_code_page: u32,
 ) -> &'static Encoding {
@@ -94,6 +96,13 @@ pub fn resolve_fallback_encoding_with_oem(
         && enc != encoding_rs::REPLACEMENT
     {
         return enc;
+    }
+    if console_output_cp != 0 && console_output_cp != 65001 {
+        let console = Encoding::for_label(windows_fallback_encoding(console_output_cp).as_bytes())
+            .unwrap_or(UTF_8);
+        if console != UTF_8 {
+            return console;
+        }
     }
     let ansi =
         Encoding::for_label(windows_fallback_encoding(ansi_code_page).as_bytes()).unwrap_or(UTF_8);
@@ -107,11 +116,26 @@ pub fn resolve_fallback_encoding_with_oem(
     UTF_8
 }
 
+/// Resolve the active legacy fallback decoder from an explicit override string plus both
+/// Windows ANSI (`GetACP`) and OEM (`GetOEMCP`) code pages.
+///
+/// When `ansi_code_page` is UTF-8 (`65001`, e.g. Windows Beta UTF-8 mode) while `oem_code_page`
+/// is still a legacy console code page, non-UTF-8 bytes fall back to the OEM decoder instead of
+/// emitting U+FFFD replacement noise.
+#[cfg(test)]
+pub fn resolve_fallback_encoding_with_oem(
+    configured: &str,
+    ansi_code_page: u32,
+    oem_code_page: u32,
+) -> &'static Encoding {
+    resolve_fallback_encoding_with_console(configured, 0, ansi_code_page, oem_code_page)
+}
+
 /// Resolve the effective legacy fallback encoding for the current process.
 pub fn legacy_fallback_encoding() -> &'static Encoding {
     let configured = configured_output_encoding();
     let cps = crate::win32::system_code_pages();
-    resolve_fallback_encoding_with_oem(&configured, cps.ansi, cps.oem)
+    resolve_fallback_encoding_with_console(&configured, cps.console_output, cps.ansi, cps.oem)
 }
 
 /// Canonical lowercase name of the process's active legacy fallback encoding.

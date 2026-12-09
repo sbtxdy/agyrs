@@ -251,3 +251,73 @@ fn digests_dual_channels_stripping_ansi_and_respecting_screen_budget() {
     );
     assert!(digested.len() <= 1_600, "len={}", digested.len());
 }
+
+fn has_unclosed_fence(text: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(fc) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') else {
+            continue;
+        };
+        let count = trimmed.chars().take_while(|&c| c == fc).count();
+        if count < 3 {
+            continue;
+        }
+        let tail = trimmed.trim_start_matches(fc);
+        match open {
+            Some((open_ch, open_len))
+                if open_ch == fc && count >= open_len && tail.trim().is_empty() =>
+            {
+                open = None;
+            }
+            None if fc != '`' || !tail.contains('`') => {
+                open = Some((fc, count));
+            }
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
+#[test]
+fn digest_text_truncating_fenced_code_block_stays_within_budget_and_closes_fences() {
+    let mut fenced_doc = String::from("# Snippet\n```rust\n");
+    for label in [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+    ] {
+        writeln!(
+            fenced_doc,
+            "fn {label}_handler() -> &'static str {{ \"{label}_payload\" }}"
+        )
+        .unwrap();
+    }
+    fenced_doc.push_str("```\n");
+
+    for budget in [1, 16, 48, 96, 140, 220] {
+        let out = digest_text(&fenced_doc, budget);
+        assert!(
+            out.len() <= budget,
+            "digest_text exceeded budget {budget}: len={}",
+            out.len()
+        );
+        assert!(
+            !has_unclosed_fence(&out),
+            "digest_text left unclosed fence under budget {budget}:\n{out}"
+        );
+    }
+
+    let raw_fenced = &fenced_doc["# Snippet\n".len()..];
+    for budget in [96, 140, 220] {
+        let truncated = agyrs_core::budget::truncate_fence_safe_bytes(raw_fenced, budget);
+        assert!(
+            truncated.len() <= budget,
+            "truncate_fence_safe_bytes exceeded budget {budget}: len={}",
+            truncated.len()
+        );
+        assert!(
+            !has_unclosed_fence(&truncated),
+            "truncate_fence_safe_bytes left unclosed fence under budget {budget}:\n{truncated}"
+        );
+    }
+}

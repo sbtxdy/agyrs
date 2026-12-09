@@ -279,6 +279,11 @@ fn validate_single_entry(
     }
     let raw_path = entry.path;
     let trimmed_path = raw_path.trim();
+    if trimmed_path.ends_with('/') || trimmed_path.ends_with('\\') {
+        return Err(format!(
+            "{trimmed_path}: 'path' looks like a directory path (trailing separator)"
+        ));
+    }
     let abs_path = resolve_checked_path(&raw_path, effective_base).map_err(|err| {
         let detail = err.strip_prefix("Error: ").unwrap_or(&err);
         format!("{trimmed_path}: {detail}")
@@ -290,6 +295,11 @@ fn validate_single_entry(
         if trimmed_ren.is_empty() || raw_ren.contains('\0') {
             return Err(format!(
                 "{rel_path}: 'rename_to' must be a non-empty string path"
+            ));
+        }
+        if trimmed_ren.ends_with('/') || trimmed_ren.ends_with('\\') {
+            return Err(format!(
+                "{rel_path}: 'rename_to' looks like a directory path (trailing separator)"
             ));
         }
         let p = resolve_checked_path(raw_ren, effective_base).map_err(|err| {

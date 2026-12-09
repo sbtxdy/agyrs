@@ -92,7 +92,17 @@ jobs:
           python -X utf8 .github/check-release-docs.py "$PKG_DIR"
 
           export PKG_DIR
-          pwsh -NoProfile -Command 'Compress-Archive -LiteralPath $env:PKG_DIR -DestinationPath "$env:PKG_DIR.zip" -Force'
+          pwsh -NoProfile -Command '
+            $ErrorActionPreference = "Stop"
+            $zipPath = Join-Path (Get-Location).ProviderPath "$env:PKG_DIR.zip"
+            Compress-Archive -LiteralPath $env:PKG_DIR -DestinationPath $zipPath -Force
+            $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $zipName = [System.IO.Path]::GetFileName($zipPath)
+            $sumFile = Join-Path (Split-Path -LiteralPath $zipPath -Parent) "SHA256SUMS.txt"
+            [System.IO.File]::WriteAllText($sumFile, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+          '
+          pwsh -NoProfile -File scripts/verify-release.ps1 -PackageDir "$PKG_DIR" -ChecksumsFile "dist/SHA256SUMS.txt" -ExpectedVersion "$RELEASE_TAG"
+          rm -f dist/SHA256SUMS.txt
 
       - name: Upload archive artifact
         uses: actions/upload-artifact@v4

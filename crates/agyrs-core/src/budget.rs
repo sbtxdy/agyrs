@@ -237,6 +237,267 @@ pub fn truncate_head_tail_with_char_notice(text: &str, max_chars: usize) -> Stri
     truncate_head_tail_with_notice(text, max_chars, BudgetUnit::Chars)
 }
 
+/// CommonMark fenced code block state tracker (` ``` ` and ` ~~~ `).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FenceTracker {
+    open: Option<(u8, usize)>,
+}
+
+fn fence_marker(ch: u8, len: usize) -> String {
+    let unit = if ch == b'`' { "`" } else { "~" };
+    unit.repeat(len)
+}
+
+impl FenceTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed_line(&mut self, line: &str) {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            return;
+        }
+        let rest = &line[indent..];
+        let Some(&fence_char) = rest.as_bytes().first() else {
+            return;
+        };
+        if fence_char != b'`' && fence_char != b'~' {
+            return;
+        }
+        let fence_len = rest.bytes().take_while(|&b| b == fence_char).count();
+        if fence_len < 3 {
+            return;
+        }
+        let after_fence = &rest[fence_len..];
+        if let Some((open_char, open_len)) = self.open {
+            if fence_char == open_char
+                && fence_len >= open_len
+                && after_fence.bytes().all(|b| b == b' ' || b == b'\t')
+            {
+                self.open = None;
+            }
+        } else {
+            if fence_char == b'`' && after_fence.contains('`') {
+                return;
+            }
+            self.open = Some((fence_char, fence_len));
+        }
+    }
+
+    pub fn scan(text: &str) -> Self {
+        let mut tracker = Self::new();
+        for line in text.split('\n') {
+            tracker.feed_line(line);
+        }
+        tracker
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub fn opening_fence(&self) -> Option<String> {
+        self.open.map(|(ch, len)| fence_marker(ch, len))
+    }
+
+    pub fn closing_fence(&self) -> Option<String> {
+        self.open.map(|(ch, len)| fence_marker(ch, len))
+    }
+}
+
+fn track_with_last_open(text: &str) -> (FenceTracker, Option<usize>) {
+    let mut tracker = FenceTracker::new();
+    let mut last_open_start = None;
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let was_open = tracker.is_open();
+        tracker.feed_line(line);
+        if !was_open && tracker.is_open() {
+            last_open_start = Some(offset);
+        } else if !tracker.is_open() {
+            last_open_start = None;
+        }
+        offset += line.len() + 1;
+    }
+    (tracker, last_open_start)
+}
+
+fn strip_from_line_start(text: &str, line_start: usize) -> &str {
+    if line_start == 0 {
+        ""
+    } else {
+        text[..line_start]
+            .strip_suffix('\n')
+            .unwrap_or(&text[..line_start])
+    }
+}
+
+fn fit_closed_prefix(text: &str, max_prefix_bytes: usize) -> String {
+    if max_prefix_bytes == 0 || text.is_empty() {
+        return String::new();
+    }
+    let mut cap = max_prefix_bytes;
+    for _ in 0..8 {
+        if cap == 0 {
+            return String::new();
+        }
+        let mut head = slice_utf8_bytes(text, cap);
+        if let Some(last_nl) = head.rfind('\n')
+            && last_nl * 10 > cap * 6
+        {
+            head = &head[..last_nl];
+        }
+        let (tracker, last_open_start) = track_with_last_open(head);
+        let Some(closing) = tracker.closing_fence() else {
+            return head.to_string();
+        };
+        let sep = if head.is_empty() || head.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let close_cost = sep.len() + closing.len();
+        if head.len() + close_cost <= max_prefix_bytes {
+            return format!("{head}{sep}{closing}");
+        }
+        let next_cap = max_prefix_bytes.saturating_sub(1 + closing.len());
+        if next_cap < cap && next_cap > 0 {
+            cap = next_cap;
+            continue;
+        }
+        return last_open_start
+            .map(|pos| strip_from_line_start(head, pos).to_string())
+            .unwrap_or_default();
+    }
+    let head = slice_utf8_bytes(text, cap);
+    let (tracker, last_open_start) = track_with_last_open(head);
+    if !tracker.is_open() {
+        return head.to_string();
+    }
+    last_open_start
+        .map(|pos| strip_from_line_start(head, pos).to_string())
+        .unwrap_or_default()
+}
+
+fn truncate_fence_safe_short(text: &str, max_bytes: usize) -> String {
+    if max_bytes <= 3 {
+        return fit_closed_prefix(text, max_bytes);
+    }
+    let inline_head = fit_closed_prefix(text, max_bytes - 3);
+    let inline_cand = format!("{inline_head}...");
+    if inline_cand.len() <= max_bytes && !FenceTracker::scan(&inline_cand).is_open() {
+        return inline_cand;
+    }
+    let nl_head = fit_closed_prefix(text, max_bytes - 4);
+    if nl_head.is_empty() {
+        "...".to_string()
+    } else {
+        format!("{nl_head}\n...")
+    }
+}
+
+/// Truncates `text` to `<= max_bytes` UTF-8 bytes without leaving an unclosed CommonMark fence.
+pub fn truncate_fence_safe_bytes(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || text.is_empty() {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if !text.contains("```") && !text.contains("~~~") {
+        return truncate_with_byte_notice(text, max_bytes);
+    }
+    if max_bytes < BudgetUnit::Bytes.min_notice_limit() {
+        return truncate_fence_safe_short(text, max_bytes);
+    }
+    let total = text.len();
+    let max_notice = format!("\n... [truncated: showed {total} of {total} bytes]").len();
+    let avail = max_bytes.saturating_sub(max_notice);
+    if avail < 8 {
+        return truncate_fence_safe_short(text, max_bytes);
+    }
+    let head = fit_closed_prefix(text, avail);
+    let shown = head.len();
+    let result = format!("{head}\n... [truncated: showed {shown} of {total} bytes]");
+    if result.len() <= max_bytes && !FenceTracker::scan(&result).is_open() {
+        result
+    } else {
+        truncate_fence_safe_short(text, max_bytes)
+    }
+}
+
+/// Head-tail truncates `text` to `<= max_bytes` UTF-8 bytes while closing and re-opening
+/// CommonMark fences across the folded middle gap.
+pub fn truncate_head_tail_fence_safe_bytes(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || text.is_empty() {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if !text.contains("```") && !text.contains("~~~") {
+        return truncate_head_tail_with_byte_notice(text, max_bytes);
+    }
+    if max_bytes < 120 {
+        return truncate_fence_safe_bytes(text, max_bytes);
+    }
+    let total = text.len();
+    let max_marker =
+        format!("\n... [truncated: folded {total} middle bytes; total {total} bytes] ...\n").len();
+    let content_budget = max_bytes.saturating_sub(max_marker);
+    if content_budget < 40 {
+        return truncate_fence_safe_bytes(text, max_bytes);
+    }
+    let head_budget = ((content_budget * 38) / 100).max(16);
+    let tail_budget = content_budget.saturating_sub(head_budget).max(24);
+
+    let mut tail = slice_utf8_bytes_tail(text, tail_budget);
+    if let Some(first_nl) = tail.find('\n')
+        && tail[first_nl + 1..].len() * 2 > tail_budget
+    {
+        tail = &tail[first_nl + 1..];
+    }
+    let tail_start = text.len() - tail.len();
+    let reopen_prefix = FenceTracker::scan(&text[..tail_start])
+        .opening_fence()
+        .map(|f| format!("{f}\n"))
+        .unwrap_or_default();
+
+    let mut tail_part = format!("{reopen_prefix}{tail}");
+    let tail_tracker = FenceTracker::scan(&tail_part);
+    if let Some(closing) = tail_tracker.closing_fence() {
+        let sep = if tail_part.is_empty() || tail_part.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        tail_part.push_str(sep);
+        tail_part.push_str(&closing);
+    }
+
+    let remaining_for_head = max_bytes.saturating_sub(max_marker + tail_part.len());
+    if remaining_for_head < 16 {
+        return truncate_fence_safe_bytes(text, max_bytes);
+    }
+    let head_limit = remaining_for_head.min(tail_start);
+    let head_part = fit_closed_prefix(text, head_limit);
+    if head_part.is_empty() {
+        return truncate_fence_safe_bytes(text, max_bytes);
+    }
+    let omitted = total.saturating_sub(head_part.len() + tail.len()).max(1);
+    let marker =
+        format!("\n... [truncated: folded {omitted} middle bytes; total {total} bytes] ...\n");
+    let candidate = format!("{head_part}{marker}{tail_part}");
+    if candidate.len() <= max_bytes && !FenceTracker::scan(&candidate).is_open() {
+        candidate
+    } else {
+        truncate_fence_safe_bytes(text, max_bytes)
+    }
+}
+
 /// Pure water-filling budget allocator: items smaller than the current fair share keep their
 /// exact size and donate unused share to larger items.
 pub fn compute_water_fill_budgets(sizes: &[usize], total_budget: usize) -> Vec<usize> {
@@ -704,5 +965,179 @@ mod tests {
         assert_eq!(truncate_with_byte_marker("short", 20, "..."), "short");
         assert_eq!(truncate_with_byte_marker("abcdef", 0, "..."), "");
         assert_eq!(truncate_with_byte_marker("abcdef", 4, "..."), "abcd");
+    }
+
+    #[test]
+    fn fence_tracker_enforces_commonmark_fenced_code_rules() {
+        let mut tracker = FenceTracker::new();
+        assert!(!tracker.is_open());
+        assert_eq!(tracker.opening_fence(), None);
+        assert_eq!(tracker.closing_fence(), None);
+
+        // Backtick info string containing backtick does not open a fence.
+        tracker.feed_line("```foo`bar");
+        assert!(!tracker.is_open());
+
+        // 4 leading spaces or tab is indented code, not a fence.
+        tracker.feed_line("    ```rust");
+        tracker.feed_line("\t```rust");
+        assert!(!tracker.is_open());
+
+        // 0-3 leading spaces with backticks opens, requires >= len and only spaces/tabs to close.
+        tracker.feed_line("   ````rust\r");
+        assert!(tracker.is_open());
+        assert_eq!(tracker.opening_fence().as_deref(), Some("````"));
+        assert_eq!(tracker.closing_fence().as_deref(), Some("````"));
+
+        tracker.feed_line("```");
+        tracker.feed_line("~~~");
+        tracker.feed_line("```` nope");
+        assert!(tracker.is_open());
+
+        tracker.feed_line("  ````` \t ");
+        assert!(!tracker.is_open());
+        assert_eq!(tracker.opening_fence(), None);
+        assert_eq!(tracker.closing_fence(), None);
+
+        // Tilde fence allows backticks/tildes in info string and closes only on matching tildes.
+        let tilde = FenceTracker::scan("~~~py `info`~~~\r\nprint(1)\r\n```\r\n");
+        assert!(tilde.is_open());
+        assert_eq!(tilde.opening_fence().as_deref(), Some("~~~"));
+        assert_eq!(tilde.closing_fence().as_deref(), Some("~~~"));
+        assert!(!FenceTracker::scan("~~~py\r\nprint(1)\r\n~~~~\r\n").is_open());
+    }
+
+    #[test]
+    fn truncate_fence_safe_bytes_closes_open_fences_at_all_budgets() {
+        let md = format!(
+            "Intro line\n```rust\n{}\n```\nOutro",
+            "let item = \"中文🚀\";\n".repeat(20)
+        );
+        for cap in [0usize, 3, 5, 12, 20, 40, 60, 100, 256] {
+            let out = truncate_fence_safe_bytes(&md, cap);
+            assert!(out.len() <= cap, "cap={cap} len={}", out.len());
+            assert!(
+                !FenceTracker::scan(&out).is_open(),
+                "cap={cap} left open fence: {out:?}"
+            );
+        }
+
+        let tilde_md = format!("~~~text\n{}\n~~~\n", "abc\n".repeat(40));
+        let tilde_out = truncate_fence_safe_bytes(&tilde_md, 80);
+        assert!(tilde_out.len() <= 80);
+        assert!(!FenceTracker::scan(&tilde_out).is_open());
+        assert!(tilde_out.contains("\n~~~\n... [truncated:"));
+
+        // Regression: short inline "..." must not corrupt a closing fence at boundary.
+        let tight = "```\na\n```\nmore text here";
+        let tight_out = truncate_fence_safe_bytes(tight, 12);
+        assert!(tight_out.len() <= 12);
+        assert!(!FenceTracker::scan(&tight_out).is_open());
+
+        // Oversized opening fence cannot fit closing fence: must rewind cleanly before it.
+        let huge_fence = format!("head\n{}\nbody", "`".repeat(120));
+        let rewound = truncate_fence_safe_bytes(&huge_fence, 80);
+        assert!(rewound.len() <= 80);
+        assert!(!FenceTracker::scan(&rewound).is_open());
+    }
+
+    #[test]
+    fn truncate_head_tail_fence_safe_bytes_bridges_fenced_cuts() {
+        let mut lines = String::from("Header line\n```rust\n");
+        for i in 0..40 {
+            lines.push_str(&format!("let value_{i:02} = {i};\n"));
+        }
+        lines.push_str("```\nFooter line\n");
+
+        let out = truncate_head_tail_fence_safe_bytes(&lines, 240);
+        assert!(out.len() <= 240, "len={}", out.len());
+        assert!(
+            !FenceTracker::scan(&out).is_open(),
+            "open fence in: {out:?}"
+        );
+        assert!(out.contains("Header line"));
+        assert!(out.contains("folded"));
+        assert!(out.contains("Footer line"));
+
+        // Nested 4-backtick outer fence containing inner 3-backtick snippet.
+        let nested = format!(
+            "````markdown\n```sh\necho hi\n```\n{}\n````\nDone",
+            "prose line inside outer fence\n".repeat(20)
+        );
+        for cap in [0usize, 5, 60, 120, 160, 256] {
+            let sliced = truncate_head_tail_fence_safe_bytes(&nested, cap);
+            assert!(sliced.len() <= cap, "cap={cap} len={}", sliced.len());
+            assert!(
+                !FenceTracker::scan(&sliced).is_open(),
+                "cap={cap} open fence: {sliced:?}"
+            );
+        }
+    }
+
+    use proptest::prelude::*;
+
+    fn budget_prop_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn fence_markdown_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just("plain line"),
+                Just("中文代码行"),
+                Just("🚀🦀"),
+                Just("```"),
+                Just("```rust"),
+                Just("```bad`info"),
+                Just("````"),
+                Just("~~~"),
+                Just("~~~~sh"),
+                Just("    ```"),
+                Just("\t```"),
+                Just("\n"),
+                Just("\r\n"),
+                Just(" "),
+                Just("`"),
+                Just("~"),
+            ],
+            0..48,
+        )
+        .prop_map(|parts| parts.concat())
+    }
+
+    proptest! {
+        #![proptest_config(budget_prop_cfg())]
+
+        #[test]
+        fn prop_fence_safe_truncation_respects_byte_cap_and_closes_fences(
+            s in fence_markdown_strategy(),
+            max_bytes in 0usize..=512,
+        ) {
+            let head_out = truncate_fence_safe_bytes(&s, max_bytes);
+            prop_assert!(head_out.len() <= max_bytes);
+            if s.len() > max_bytes {
+                prop_assert!(
+                    !FenceTracker::scan(&head_out).is_open(),
+                    "head truncation left open fence: max_bytes={max_bytes}, out={head_out:?}"
+                );
+            } else {
+                prop_assert_eq!(head_out, s.clone());
+            }
+
+            let ht_out = truncate_head_tail_fence_safe_bytes(&s, max_bytes);
+            prop_assert!(ht_out.len() <= max_bytes);
+            if s.len() > max_bytes {
+                prop_assert!(
+                    !FenceTracker::scan(&ht_out).is_open(),
+                    "head-tail truncation left open fence: max_bytes={max_bytes}, out={ht_out:?}"
+                );
+            } else {
+                prop_assert_eq!(ht_out, s);
+            }
+        }
     }
 }

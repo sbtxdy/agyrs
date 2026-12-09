@@ -536,20 +536,22 @@ mod tests {
         .expect("reject case-variant .GIT out path");
         assert_eq!(git_upper_err.exit_code, 2);
 
-        let trailing_err = prepare_pack_cli(
-            &vec_s(&[
-                "--cwd",
-                &cwd,
-                "--out",
-                &format!("{}/", dir.join("future_dir").to_string_lossy()),
-                "src",
-            ]),
-            None,
-        )
-        .await
-        .err()
-        .expect("reject trailing slash directory --out");
-        assert_eq!(trailing_err.exit_code, 2);
+        for sep in ["/", "\\"] {
+            let trailing_err = prepare_pack_cli(
+                &vec_s(&[
+                    "--cwd",
+                    &cwd,
+                    "--out",
+                    &format!("{}{sep}", dir.join("future_dir").to_string_lossy()),
+                    "src",
+                ]),
+                None,
+            )
+            .await
+            .err()
+            .expect("reject trailing separator directory --out");
+            assert_eq!(trailing_err.exit_code, 2);
+        }
 
         let PreparePackOutcome::Ready(cached_pack) =
             prepare_pack_cli(&vec_s(&["--cwd", &cwd, "--cached"]), None)

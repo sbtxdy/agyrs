@@ -338,6 +338,11 @@ pub fn query_process_metadata(pid: u32) -> Option<ProcessMetadata> {
     })
 }
 
+/// Returns `true` when `name` is a transient Windows console host (`conhost.exe` or `openconsole.exe`).
+pub fn is_transient_console_host_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +393,16 @@ mod tests {
             assert_eq!(sys.pid, 4);
             assert!(!sys.name.is_empty());
         }
+    }
+
+    #[test]
+    fn transient_console_host_names_match_case_insensitively() {
+        assert!(is_transient_console_host_name("conhost.exe"));
+        assert!(is_transient_console_host_name("CONHOST.EXE"));
+        assert!(is_transient_console_host_name("OpenConsole.exe"));
+        assert!(is_transient_console_host_name("openconsole.exe"));
+        assert!(!is_transient_console_host_name("cmd.exe"));
+        assert!(!is_transient_console_host_name("pwsh.exe"));
+        assert!(!is_transient_console_host_name(""));
     }
 }

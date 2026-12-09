@@ -1939,3 +1939,63 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
         );
     }
 }
+
+#[tokio::test]
+async fn trailing_separator_directory_paths_rejected_before_disk_io() {
+    let dir = TestDir::new("trailing-sep");
+    let existing = dir.path().join("ok.txt");
+    fs::write(&existing, "hello = 1\n").expect("seed ok.txt");
+
+    for bad_path in ["dir/", r"dir\"] {
+        let out = run_apply_edits(
+            json!({
+                "edits": [{ "path": bad_path, "create": "nope\n" }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error
+                && out
+                    .text
+                    .contains("'path' looks like a directory path (trailing separator)")
+                && out.text.contains("[effects: none]"),
+            "expected directory trailing separator rejection for path {bad_path:?}, got: {}",
+            out.text
+        );
+        assert!(
+            !dir.path().join("dir").exists(),
+            "directory path {bad_path:?} must be rejected before creating anything on disk"
+        );
+    }
+
+    for bad_ren in ["out/", r"out\"] {
+        let out = run_apply_edits(
+            json!({
+                "edits": [{ "path": "ok.txt", "rename_to": bad_ren }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error
+                && out
+                    .text
+                    .contains("'rename_to' looks like a directory path (trailing separator)")
+                && out.text.contains("[effects: none]"),
+            "expected directory trailing separator rejection for rename_to {bad_ren:?}, got: {}",
+            out.text
+        );
+        assert!(
+            existing.exists(),
+            "source must remain untouched after rejected rename_to {bad_ren:?}"
+        );
+        assert!(
+            !dir.path().join("out").exists(),
+            "destination directory {bad_ren:?} must not be created on disk"
+        );
+    }
+    assert_eq!(fs::read_to_string(&existing).expect("read"), "hello = 1\n");
+}

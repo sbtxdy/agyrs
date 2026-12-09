@@ -26,7 +26,9 @@ pub use fs_native::{WinFileIdentity, file_identity_and_links, replace_file_posix
 pub use handle::OwnedHandle;
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
-pub use proc_info::{ProcessMetadata, query_process_metadata, query_process_names};
+pub use proc_info::{
+    ProcessMetadata, is_transient_console_host_name, query_process_metadata, query_process_names,
+};
 pub use registry::{RegistryPathSnapshot, read_long_paths_enabled, read_registry_paths};
 pub use reparse::read_link_or_app_exec_target;
 pub use spawn::{

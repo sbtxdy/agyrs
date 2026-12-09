@@ -1,12 +1,16 @@
-//! Native Windows ANSI and OEM system code-page queries (`GetACP` / `GetOEMCP`).
+//! Native Windows ANSI, OEM, and console output system code-page queries
+//! (`GetACP` / `GetOEMCP` / `GetConsoleOutputCP`).
 
 use windows_sys::Win32::Globalization::{GetACP, GetOEMCP};
+use windows_sys::Win32::System::Console::GetConsoleOutputCP;
 
-/// Active Windows ANSI (`GetACP`) and console OEM (`GetOEMCP`) code-page identifiers.
+/// Active Windows ANSI (`GetACP`), OEM (`GetOEMCP`), and console output (`GetConsoleOutputCP`)
+/// code-page identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowsCodePages {
     pub ansi: u32,
     pub oem: u32,
+    pub console_output: u32,
 }
 
 /// Returns the system's active Windows ANSI code page (`GetACP`).
@@ -21,11 +25,19 @@ fn oem_code_page() -> u32 {
     unsafe { GetOEMCP() }
 }
 
-/// Queries both the active ANSI (`GetACP`) and OEM (`GetOEMCP`) code pages.
+/// Returns the current console output code page (`GetConsoleOutputCP`), or `0` when detached.
+fn console_output_code_page() -> u32 {
+    // SAFETY: `GetConsoleOutputCP` takes no arguments and returns the current console output code-page identifier, or `0` when detached.
+    unsafe { GetConsoleOutputCP() }
+}
+
+/// Queries the active ANSI (`GetACP`), OEM (`GetOEMCP`), and console output
+/// (`GetConsoleOutputCP`) code pages.
 pub fn system_code_pages() -> WindowsCodePages {
     WindowsCodePages {
         ansi: active_code_page(),
         oem: oem_code_page(),
+        console_output: console_output_code_page(),
     }
 }
 
@@ -40,5 +52,6 @@ mod tests {
         assert!(cps.oem > 0, "GetOEMCP must return a positive code page");
         assert_eq!(cps.ansi, active_code_page());
         assert_eq!(cps.oem, oem_code_page());
+        assert_eq!(cps.console_output, console_output_code_page());
     }
 }

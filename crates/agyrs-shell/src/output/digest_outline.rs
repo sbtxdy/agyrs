@@ -1,7 +1,7 @@
 //! Structural outline (Markdown/INI/TOML/YAML) and generic repeated-line text digests
 //! used by [`super::digest`].
 
-use agyrs_core::budget::{slice_safe_chars, truncate_with_byte_notice};
+use agyrs_core::budget::{slice_safe_chars, truncate_fence_safe_bytes};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -242,7 +242,7 @@ fn keep_last_heading(map: String, max_bytes: usize) -> String {
         return body.to_string();
     }
     let Some((prefix, last)) = body.rsplit_once('\n') else {
-        return truncate_with_byte_notice(body, max_bytes);
+        return truncate_fence_safe_bytes(body, max_bytes);
     };
     const MARKER: &str = "\n...\n";
     let budget = max_bytes.saturating_sub(MARKER.len() + last.len());
@@ -264,7 +264,7 @@ fn keep_last_heading(map: String, max_bytes: usize) -> String {
         head.push_str(row);
     }
     if head.is_empty() {
-        return truncate_with_byte_notice(last.trim_start(), max_bytes);
+        return truncate_fence_safe_bytes(last.trim_start(), max_bytes);
     }
     format!("{head}{MARKER}{last}")
 }

@@ -11,7 +11,7 @@ use super::compact::{
 use super::digest_outline::{clip_row, render_text_digest, try_render_outline};
 use super::encoding::StreamEncoding;
 use super::sanitize::{collapse_bare_cr, has_bare_cr};
-use agyrs_core::budget::{compute_water_fill_budgets, slice_safe_chars, truncate_with_byte_notice};
+use agyrs_core::budget::{compute_water_fill_budgets, slice_safe_chars, truncate_fence_safe_bytes};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -56,7 +56,7 @@ pub fn classify_and_digest(raw: &str, max_bytes: usize) -> (DigestKind, String) 
     }
     let normalized = normalize_text(raw);
     let (kind, body) = classify_and_render(&normalized, raw.len(), max_bytes);
-    (kind, truncate_with_byte_notice(&body, max_bytes))
+    (kind, truncate_fence_safe_bytes(&body, max_bytes))
 }
 
 /// Digest captured stdout/stderr channels within `screen_budget`, shrinking iteratively against
@@ -147,7 +147,7 @@ fn render_dual_digest(stdout_raw: &str, stderr_raw: &str, max_bytes: usize) -> S
                 digest_text(stderr_raw, alloc[1])
             };
             let combined = format!("[stdout]\n{out_part}\n\n[stderr]\n{err_part}");
-            truncate_with_byte_notice(&combined, max_bytes)
+            truncate_fence_safe_bytes(&combined, max_bytes)
         }
         (true, true) => String::new(),
     }

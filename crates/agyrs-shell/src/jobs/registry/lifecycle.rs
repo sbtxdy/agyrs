@@ -162,7 +162,7 @@ pub(super) fn remove_job_spill_files(job: &JobRecord) {
 /// Probe whether a Windows `CommandJob` still owns at least one real live descendant process.
 ///
 /// Ignores already-dead PIDs whose kernel accounting hasn't drained yet and Windows' own transient
-/// `conhost.exe` console host created by `CREATE_NEW_CONSOLE`.
+/// `conhost.exe` and `openconsole.exe` console hosts created by `CREATE_NEW_CONSOLE`.
 fn probe_windows_descendants(job: &JobRecord) -> Option<bool> {
     let cmd_job = job.handle.command_job()?;
     match cmd_job.job_pids() {
@@ -175,7 +175,7 @@ fn probe_windows_descendants(job: &JobRecord) -> Option<bool> {
                     continue;
                 }
                 if let Some(meta) = crate::win32::query_process_metadata(pid)
-                    && meta.name.eq_ignore_ascii_case("conhost.exe")
+                    && crate::win32::is_transient_console_host_name(&meta.name)
                 {
                     continue;
                 }
