@@ -1,10 +1,10 @@
 use super::TempWorkspace;
 use crate::parse::types::{GlobKind, QueryBudget, sort_by_mtime_desc};
+use crate::run_batch_search;
 use crate::scan::glob_filter::parse_glob_filter;
 use crate::scan::walk::{WalkOptions, walk_files};
-use crate::{SearchRuntimeConfig, run_batch_search};
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
-use agyrs_core::{AstAnalyzer, NoopAstAnalyzer};
+use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
 use std::collections::HashSet;
@@ -42,7 +42,7 @@ async fn explicit_gb18030_and_gbk_decode_utf8_valid_gbk_words_while_preserving_b
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -101,7 +101,7 @@ async fn glob_negated_dir_preserves_regular_files_all_kind_trailing_slash_and_wi
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -228,7 +228,7 @@ async fn file_type_and_text_glob_match_uppercase_extensions_case_insensitively()
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -286,7 +286,7 @@ async fn content_truncation_and_omitted_probe_preserve_skip_counts() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -437,7 +437,7 @@ async fn real_treesitter_multiline_multi_match_exclude_strings_and_comments() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -538,7 +538,7 @@ async fn real_treesitter_enclosing_role_def_with_syntactic_regex_and_attributes(
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;

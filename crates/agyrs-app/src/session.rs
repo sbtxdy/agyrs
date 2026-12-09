@@ -377,6 +377,9 @@ impl McpHandler for UnifiedSession {
                     "dep_graph" => {
                         "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both'.".to_string()
                     }
+                    "affected_tests" | "affected-tests" => {
+                        "MCP error -32602: Tool 'affected_tests' not found; moved to CLI: run 'agyrs affected-tests --base HEAD' (or '<PATHS...>').".to_string()
+                    }
                     "symbol_refs" | "refs" => {
                         "MCP error -32602: Tool 'symbol_refs' not found; moved to CLI: run 'agyrs refs <SYMBOL>'.".to_string()
                     }
@@ -1125,15 +1128,22 @@ mod tests {
         assert_eq!(listed.len(), 12);
         assert!(!listed.iter().any(|n| matches!(
             n.as_str(),
-            "diff_impact" | "dep_graph" | "symbol_refs" | "repo_map" | "pack_context"
+            "diff_impact"
+                | "dep_graph"
+                | "affected_tests"
+                | "symbol_refs"
+                | "repo_map"
+                | "pack_context"
         )));
         assert!(all.code.has_ipc_tool("diff_impact"));
         assert!(all.code.has_ipc_tool("dep_graph"));
+        assert!(all.code.has_ipc_tool("affected_tests"));
         assert!(all.code.has_ipc_tool("symbol_refs"));
         assert!(all.code.has_ipc_tool("repo_map"));
         assert!(all.code.has_ipc_tool("pack_context"));
         assert!(!all.code.has_tool("diff_impact"));
         assert!(!all.code.has_tool("dep_graph"));
+        assert!(!all.code.has_tool("affected_tests"));
         assert!(!all.code.has_tool("symbol_refs"));
         assert!(!all.code.has_tool("repo_map"));
         assert!(!all.code.has_tool("pack_context"));
@@ -1143,6 +1153,8 @@ mod tests {
             ("agyrs_agyrs_diff_impact", "agyrs diff-impact"),
             ("dep_graph", "agyrs dep-graph"),
             ("agyrs_agyrs_dep_graph", "agyrs dep-graph"),
+            ("affected_tests", "agyrs affected-tests"),
+            ("agyrs_agyrs_affected_tests", "agyrs affected-tests"),
             ("symbol_refs", "agyrs refs"),
             ("agyrs_agyrs_symbol_refs", "agyrs refs"),
             ("repo_map", "agyrs repo-map"),
@@ -1166,6 +1178,7 @@ mod tests {
         assert_eq!(code_ro.list_tools().len(), 3);
         assert!(code_ro.code.has_ipc_tool("diff_impact"));
         assert!(code_ro.code.has_ipc_tool("dep_graph"));
+        assert!(code_ro.code.has_ipc_tool("affected_tests"));
         assert!(code_ro.code.has_ipc_tool("symbol_refs"));
         assert!(code_ro.code.has_ipc_tool("repo_map"));
         assert!(code_ro.code.has_ipc_tool("pack_context"));

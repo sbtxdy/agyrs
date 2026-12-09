@@ -4,10 +4,11 @@ pub(crate) mod format;
 
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start};
 use crate::diff_impact::callers::{
-    CallerHit, CallerMatchKind, CallerSource, CallerTarget, MAX_CALLER_FILE_BYTES,
-    MAX_CALLER_SCAN_FILES, is_valid_ident_chars, scan_callers_with_filter,
+    CallerHit, CallerMatchKind, CallerScanScope, CallerSource, CallerTarget, MAX_CALLER_FILE_BYTES,
+    MAX_CALLER_SCAN_FILES, is_valid_ident_chars, scan_callers_with_filter_and_cap,
 };
 use crate::diff_impact::callers_ctor::classify_constructor_target;
+use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
 use crate::diff_impact::signature::extract_signature_fingerprint_with_lang;
 use crate::workspace_io::{
     compute_analyze_budget, is_posix_path_in_dir, push_unique_str, read_bounded_text,
@@ -255,33 +256,45 @@ fn ancestor_matches_owner(ancestors: &[&str], sym_name: &str, owner: &str) -> bo
     false
 }
 
+struct CollectDefsCtx<'a> {
+    rel_path: &'a str,
+    lines: &'a [&'a str],
+    lang: Option<FileLang>,
+    query: &'a ParsedSymbolQuery,
+    inline_test_ranges: &'a [(usize, usize)],
+}
+
 fn collect_defs_recursive<'a>(
     symbols: &'a [OutlineSymbol],
-    rel_path: &str,
-    lines: &[&str],
-    lang: Option<FileLang>,
-    query: &ParsedSymbolQuery,
+    ctx: &CollectDefsCtx<'_>,
     ancestors: &mut Vec<&'a str>,
     out: &mut Vec<DiscoveredDef>,
 ) {
     for sym in symbols {
+        let start_line = sym.start_line.max(1);
+        if ctx
+            .inline_test_ranges
+            .iter()
+            .any(|&(s, e)| start_line >= s && start_line <= e)
+        {
+            continue;
+        }
         let qualified_name = if ancestors.is_empty() {
             sym.name.clone()
         } else {
             format!("{}::{}", ancestors.join("::"), sym.name)
         };
         let bare = extract_bare_token(&sym.name);
-        let owner_ok = match query.owner.as_deref() {
+        let owner_ok = match ctx.query.owner.as_deref() {
             Some(owner) => ancestor_matches_owner(ancestors, &sym.name, owner),
             None => true,
         };
-        if bare == query.bare && owner_ok {
-            let start_line = sym.start_line.max(1);
+        if bare == ctx.query.bare && owner_ok {
             let end_line = sym.end_line.max(start_line);
             let (_, sig_end_line) =
-                extract_signature_fingerprint_with_lang(lines, start_line, end_line, lang);
+                extract_signature_fingerprint_with_lang(ctx.lines, start_line, end_line, ctx.lang);
             out.push(DiscoveredDef {
-                rel_path: rel_path.to_string(),
+                rel_path: ctx.rel_path.to_string(),
                 kind: sym.kind.clone(),
                 qualified_name,
                 start_line,
@@ -292,10 +305,23 @@ fn collect_defs_recursive<'a>(
         }
         if !sym.children.is_empty() {
             ancestors.push(&sym.name);
-            collect_defs_recursive(&sym.children, rel_path, lines, lang, query, ancestors, out);
+            collect_defs_recursive(&sym.children, ctx, ancestors, out);
             ancestors.pop();
         }
     }
+}
+
+struct DefExtractCtx<'a> {
+    ast_analyzer: &'a dyn AstAnalyzer,
+    engine: Option<&'a WorkspaceEngine>,
+    query: &'a ParsedSymbolQuery,
+    exclude_tests: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DefDiscoverOpts {
+    pub(crate) max_scan_files: usize,
+    pub(crate) exclude_tests: bool,
 }
 
 fn extract_defs_in_text(
@@ -303,13 +329,11 @@ fn extract_defs_in_text(
     rel_path: &str,
     raw_text: &str,
     fp: Option<FileFingerprint>,
-    ast_analyzer: &dyn AstAnalyzer,
-    engine: Option<&WorkspaceEngine>,
-    query: &ParsedSymbolQuery,
+    ctx: &DefExtractCtx<'_>,
 ) -> Vec<DiscoveredDef> {
     let normalized = normalize_crlf_cow(raw_text);
     let lines: Vec<&str> = normalized.split('\n').collect();
-    let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) = engine
+    let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) = ctx.engine
         && let Some(fp) = fp
     {
         eng.ast_cache()
@@ -317,7 +341,7 @@ fn extract_defs_in_text(
                 abs_path,
                 fp,
                 &normalized,
-                ast_analyzer,
+                ctx.ast_analyzer,
                 AstBundleRequest {
                     symbols: true,
                     noise_spans: false,
@@ -327,21 +351,28 @@ fn extract_defs_in_text(
             .symbols
             .unwrap_or_else(|| Arc::new(Vec::new()))
     } else {
-        Arc::new(ast_analyzer.extract_symbols_with_lines(abs_path, &normalized, &lines))
+        Arc::new(
+            ctx.ast_analyzer
+                .extract_symbols_with_lines(abs_path, &normalized, &lines),
+        )
     };
 
     let lang = detect_file_lang(abs_path);
+    let inline_test_ranges = if ctx.exclude_tests && lang == Some(FileLang::Rust) {
+        collect_rust_inline_test_ranges(&symbols_arc, &lines)
+    } else {
+        Vec::new()
+    };
     let mut defs = Vec::new();
     let mut ancestors = Vec::new();
-    collect_defs_recursive(
-        &symbols_arc,
+    let collect_ctx = CollectDefsCtx {
         rel_path,
-        &lines,
+        lines: &lines,
         lang,
-        query,
-        &mut ancestors,
-        &mut defs,
-    );
+        query: ctx.query,
+        inline_test_ranges: &inline_test_ranges,
+    };
+    collect_defs_recursive(&symbols_arc, &collect_ctx, &mut ancestors, &mut defs);
     defs
 }
 
@@ -359,6 +390,7 @@ fn discover_definitions(
     ast_analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
+    exclude_tests: bool,
 ) -> (Vec<DiscoveredDef>, bool) {
     discover_definitions_with_cap(
         root,
@@ -367,7 +399,10 @@ fn discover_definitions(
         ast_analyzer,
         engine,
         deadline,
-        MAX_CALLER_SCAN_FILES,
+        DefDiscoverOpts {
+            max_scan_files: MAX_CALLER_SCAN_FILES,
+            exclude_tests,
+        },
     )
 }
 
@@ -378,8 +413,16 @@ pub(crate) fn discover_definitions_with_cap(
     ast_analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
-    max_scan_files: usize,
+    opts: DefDiscoverOpts,
 ) -> (Vec<DiscoveredDef>, bool) {
+    let max_scan_files = opts.max_scan_files;
+    let exclude_tests = opts.exclude_tests;
+    let extract_ctx = DefExtractCtx {
+        ast_analyzer,
+        engine,
+        query,
+        exclude_tests,
+    };
     if let Some((def_abs, def_rel)) = explicit_def {
         let (ram_text, fp) = engine
             .and_then(|eng| {
@@ -404,8 +447,7 @@ pub(crate) fn discover_definitions_with_cap(
                 None => return (Vec::new(), false),
             },
         };
-        let mut defs =
-            extract_defs_in_text(def_abs, def_rel, &text, fp, ast_analyzer, engine, query);
+        let mut defs = extract_defs_in_text(def_abs, def_rel, &text, fp, &extract_ctx);
         defs.sort_by(|a, b| {
             (!a.exported)
                 .cmp(&!b.exported)
@@ -431,6 +473,7 @@ pub(crate) fn discover_definitions_with_cap(
                 for (idx, f) in state.files.iter().enumerate() {
                     if ast_analyzer.is_supported_path(&f.abs_path)
                         && is_code_file_for_callers(&f.abs_path)
+                        && (!exclude_tests || test_base(Path::new(&f.rel_posix)).is_none())
                     {
                         if eligible.len() >= max_scan_files {
                             defs_truncated = true;
@@ -476,8 +519,10 @@ pub(crate) fn discover_definitions_with_cap(
     }
 
     let files = candidates.unwrap_or_else(|| {
-        let walked = walk_repo_files(root, root, max_scan_files, deadline, |abs, _| {
-            ast_analyzer.is_supported_path(abs) && is_code_file_for_callers(abs)
+        let walked = walk_repo_files(root, root, max_scan_files, deadline, |abs, rel| {
+            ast_analyzer.is_supported_path(abs)
+                && is_code_file_for_callers(abs)
+                && (!exclude_tests || test_base(Path::new(rel)).is_none())
         });
         defs_truncated |= walked.truncated;
         walked
@@ -515,15 +560,8 @@ pub(crate) fn discover_definitions_with_cap(
             {
                 return None;
             }
-            let found = extract_defs_in_text(
-                &f.abs_path,
-                &f.rel_path,
-                raw,
-                f.fingerprint,
-                ast_analyzer,
-                engine,
-                query,
-            );
+            let found =
+                extract_defs_in_text(&f.abs_path, &f.rel_path, raw, f.fingerprint, &extract_ctx);
             (!found.is_empty()).then_some(found)
         })
         .flatten()
@@ -709,6 +747,7 @@ pub async fn run_symbol_refs_request(
             ast_analyzer.as_ref(),
             workspace_engine,
             deadline,
+            exclude_tests,
         );
 
         let mut source_paths: Vec<String> = Vec::new();
@@ -741,19 +780,24 @@ pub async fn run_symbol_refs_request(
             exported: defs.iter().any(|d| d.exported),
             source_paths,
             def_exclusions,
+            qualified_owner: query.owner.clone(),
         };
 
         let file_filter = |rel: &str| {
             scope.matches(rel) && (!exclude_tests || test_base(Path::new(rel)).is_none())
         };
-        let (mut reports, mut scan_truncated) = scan_callers_with_filter(
+        let (mut reports, mut scan_truncated) = scan_callers_with_filter_and_cap(
             &root,
             &[target],
             usize::MAX,
             ast_analyzer.as_ref(),
             CallerSource::Workspace(workspace_engine),
             deadline,
-            Some(&file_filter),
+            CallerScanScope {
+                file_filter: Some(&file_filter),
+                max_scan_files: MAX_CALLER_SCAN_FILES,
+                exclude_inline_tests: exclude_tests,
+            },
         );
         scan_truncated |= defs_truncated;
         let report = reports.pop();

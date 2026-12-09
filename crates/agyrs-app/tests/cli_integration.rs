@@ -161,6 +161,70 @@ fn help_version_and_unknown_subcommand_exit_codes() {
     assert_eq!(sub_help.status.code(), Some(0));
     assert!(stdout_str(&sub_help).contains("--enclosing"));
 
+    for help_args in [&["help", "help"][..], &["help", "--help"][..]] {
+        let help_root = run_bin(help_args, None, None);
+        assert_eq!(
+            help_root.status.code(),
+            Some(0),
+            "args={help_args:?}, stderr={}",
+            stderr_str(&help_root)
+        );
+        assert!(
+            stdout_str(&help_root).contains("agyrs affected-tests"),
+            "args={help_args:?} missing root help: {}",
+            stdout_str(&help_root)
+        );
+    }
+
+    for moved in [
+        ("refs", "agyrs refs --help"),
+        ("doctor", "agyrs doctor --help"),
+    ] {
+        let schema_moved = run_bin(&["schema", moved.0], None, None);
+        assert_eq!(schema_moved.status.code(), Some(2));
+        assert!(
+            stderr_str(&schema_moved).contains(moved.1),
+            "schema {} stderr={}",
+            moved.0,
+            stderr_str(&schema_moved)
+        );
+    }
+
+    let affected_help = run_bin(&["affected-tests", "--help"], None, None);
+    assert_eq!(affected_help.status.code(), Some(0));
+    assert!(
+        stdout_str(&affected_help).contains("--max-chars")
+            && stdout_str(&affected_help).contains("--json-stdin"),
+        "{}",
+        stdout_str(&affected_help)
+    );
+    let affected_ws = TempDirGuard::new("affected-json");
+    std::fs::create_dir_all(affected_ws.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        affected_ws.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(affected_ws.path().join("src/lib.rs"), "pub fn ok() {}\n")
+        .expect("write lib.rs");
+    let affected_json = run_bin(
+        &[
+            "affected-tests",
+            "--no-ipc",
+            "--max-chars",
+            "1500",
+            "--json-stdin",
+        ],
+        Some(affected_ws.path()),
+        Some(br#"{"paths":["src/lib.rs"]}"#),
+    );
+    assert_eq!(
+        affected_json.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr_str(&affected_json)
+    );
+
     let unknown = run_bin(&["does-not-exist"], None, None);
     assert_eq!(unknown.status.code(), Some(2));
     assert!(

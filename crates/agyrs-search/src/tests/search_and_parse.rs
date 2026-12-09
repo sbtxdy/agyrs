@@ -3,7 +3,7 @@
 use super::{MockAstAnalyzer, TempWorkspace};
 use crate::{
     BatchSearchRequest, EnclosingRole, MAX_QUERIES_PER_CALL, SearchQuery, SearchQueryType,
-    SearchRuntimeConfig, run_batch_search, run_batch_search_request,
+    run_batch_search, run_batch_search_request,
 };
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
@@ -30,7 +30,7 @@ async fn text_regex_modes_context_and_file_type() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -66,7 +66,7 @@ async fn multiline_and_word_boundary_semantics() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -123,7 +123,7 @@ async fn regex_words_keep_inner_spans_for_counts_and_ast_filters() {
         { "type": "regex", "pattern": "(?x) foo | foobar # choices", "word_boundary": true, "exclude_comments": true, "output_mode":"summary" },
         { "type": "regex", "pattern": "foo|foobar", "word_boundary": true, "enclosing_role":"def" },
         { "type": "regex", "pattern": "foo|foobar", "word_boundary": true, "output_mode":"count", "multiline":true }
-    ]}), &ws.root, SearchRuntimeConfig::default(), Arc::new(MockAstAnalyzer::new())).await;
+    ]}), &ws.root, ToolRuntimeConfig::default(), Arc::new(MockAstAnalyzer::new())).await;
     assert!(
         !out.is_error && !out.text.contains("[partial"),
         "{}",
@@ -166,7 +166,7 @@ async fn encoding_utf16_bom_and_gb18030() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -229,7 +229,7 @@ async fn orphan_context_prevented_and_utf16be_supported() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -263,7 +263,7 @@ async fn corrupted_args_and_stringified_queries() {
         let out = run_batch_search(
             bad,
             &ws.root,
-            SearchRuntimeConfig::default(),
+            ToolRuntimeConfig::default(),
             Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
         )
         .await;
@@ -279,7 +279,7 @@ async fn corrupted_args_and_stringified_queries() {
     let ok_stringified = run_batch_search(
         json!({ "queries": r#"[{"type":"text","pattern":"hello"}]"# }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;

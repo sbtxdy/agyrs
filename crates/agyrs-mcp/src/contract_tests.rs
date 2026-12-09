@@ -7,11 +7,11 @@ use crate::tools::{
     IPC_ONLY_CODE_TOOL_SPECS, TOOL_SPECS, register_default_tools, register_tools_with_mode,
 };
 use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_TIMEOUT_MS};
-use agyrs_edits::MAX_EDITS_PER_CALL;
+use agyrs_edits::{CHECKPOINT_KEYS, MAX_EDITS_PER_CALL};
 use agyrs_outline::MAX_OUTLINES;
 use agyrs_search::{
     MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL,
-    MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS,
+    MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, QUERY_KEYS, TOP_LEVEL_KEYS,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -797,6 +797,136 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     assert_eq!(
         hunk_schema_keys, hunk_whitelist,
         "apply_edits hunk schema properties drifted from HUNK_KEYS"
+    );
+}
+
+#[tokio::test]
+async fn batch_search_and_checkpoint_schema_keys_match_validator_whitelists_and_null_parity() {
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn collect_props(obj: &Value) -> BTreeSet<&str> {
+        obj["properties"]
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    let search_schema = registered_schema_by_name("batch_search");
+    let search_top_whitelist: BTreeSet<&str> = TOP_LEVEL_KEYS.iter().copied().collect();
+    assert_eq!(
+        collect_props(&search_schema),
+        search_top_whitelist,
+        "batch_search top-level schema properties drifted from TOP_LEVEL_KEYS"
+    );
+    let query_whitelist: BTreeSet<&str> = QUERY_KEYS.iter().copied().collect();
+    assert_eq!(
+        collect_props(&search_schema["properties"]["queries"]["items"]),
+        query_whitelist,
+        "batch_search query schema properties drifted from QUERY_KEYS"
+    );
+
+    let checkpoint_schema = registered_schema_by_name("checkpoint");
+    let checkpoint_whitelist: BTreeSet<&str> = CHECKPOINT_KEYS.iter().copied().collect();
+    assert_eq!(
+        collect_props(&checkpoint_schema),
+        checkpoint_whitelist,
+        "checkpoint schema properties drifted from CHECKPOINT_KEYS"
+    );
+
+    let apply_ok = agyrs_edits::parse_apply_edits_from_json(
+        &json!({
+            "edits": [{ "path": "a.txt", "create": "ok" }],
+            "dry_run": null,
+            "best_effort": null,
+            "show_diff": null,
+            "rollback_on_verify_fail": null,
+            "strict_rev": null
+        }),
+        9_800,
+    )
+    .expect("null optional bools in apply_edits must default cleanly");
+    assert!(!apply_ok.rollback_on_verify_fail);
+    assert!(
+        agyrs_edits::parse_apply_edits_from_json(
+            &json!({
+                "edits": [{ "path": "a.txt", "create": "ok" }],
+                "rollback_on_verify_fail": "true"
+            }),
+            9_800,
+        )
+        .is_err(),
+        "string boolean for rollback_on_verify_fail must be rejected consistently"
+    );
+
+    let tmp = std::env::temp_dir().join(format!("agyrs-contract-null-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    std::fs::write(tmp.join("sample.rs"), "fn needle() {}\n").expect("write sample");
+
+    let search_null = json!({
+        "type": "text",
+        "pattern": "needle",
+        "multiline": null,
+        "case_sensitive": null,
+        "include_ignored": null,
+        "with_stats": null,
+        "word_boundary": null,
+        "enclosing": null,
+        "definition_body": null,
+        "exclude_tests": null,
+        "exclude_comments": null,
+        "exclude_strings": null
+    });
+    let analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer> =
+        std::sync::Arc::new(agyrs_outline::TreeSitterAstAnalyzer);
+    let search_null_out = agyrs_search::run_batch_search(
+        json!({ "queries": [search_null] }),
+        &tmp,
+        agyrs_core::ToolRuntimeConfig::default(),
+        analyzer.clone(),
+    )
+    .await;
+    assert!(
+        !search_null_out.is_error && search_null_out.text.contains("sample.rs"),
+        "null optional bools in batch_search query must default cleanly: {}",
+        search_null_out.text
+    );
+
+    let search_str_bool = json!({
+        "type": "text",
+        "pattern": "needle",
+        "case_sensitive": "true"
+    });
+    let search_bad_out = agyrs_search::run_batch_search(
+        json!({ "queries": [search_str_bool] }),
+        &tmp,
+        agyrs_core::ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(
+        search_bad_out
+            .text
+            .contains("case_sensitive must be a boolean"),
+        "string boolean for case_sensitive must be rejected: {}",
+        search_bad_out.text
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let ckpt_out = agyrs_edits::run_checkpoint(
+        json!({ "action": "list", "dry_run": null, "force": null }),
+        std::path::Path::new("."),
+        agyrs_core::ToolRuntimeConfig::default(),
+    )
+    .await;
+    assert!(ckpt_out.is_error);
+    assert!(
+        ckpt_out.text.contains("resident MCP session"),
+        "null dry_run/force must pass serde validation before IPC check, got: {}",
+        ckpt_out.text
     );
 }
 

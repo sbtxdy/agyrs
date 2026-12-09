@@ -17,7 +17,7 @@ mod tests;
 
 use agyrs_core::{
     AstAnalyzer, AstBundle, AstBundleRequest, ImportedModule, NoiseSpan, OutlineSymbol,
-    SkeletonMode, SyntaxCheckReport, ToolRuntimeConfig,
+    SkeletonMode, SyntaxCheckReport,
 };
 use std::path::Path;
 
@@ -31,8 +31,6 @@ pub use tool::{
     QuickOutlineRequest, parse_quick_outline_from_json, run_quick_outline,
     run_quick_outline_request,
 };
-
-pub type OutlineRuntimeConfig = ToolRuntimeConfig;
 
 pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> String {
     match err.kind() {

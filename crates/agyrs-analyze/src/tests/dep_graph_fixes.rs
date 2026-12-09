@@ -1,5 +1,6 @@
 use super::{TempDirGuard, run_git_sync};
-use crate::{AnalyzeRuntimeConfig, run_dep_graph};
+use crate::run_dep_graph;
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
 use std::path::Path;
@@ -37,7 +38,7 @@ async fn dep_graph_honors_subproject_cwd_and_keeps_enclosing_cargo_workspace() {
             "include_external": true
         }),
         &mono.path().join("frontend"),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -76,7 +77,7 @@ async fn dep_graph_honors_subproject_cwd_and_keeps_enclosing_cargo_workspace() {
             "direction": "deps"
         }),
         &ws.path().join("crates/my_app"),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -99,7 +100,7 @@ async fn dep_graph_filters_single_non_code_file() {
     let out = run_dep_graph(
         json!({ "paths": ["README.md"], "direction": "both" }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -181,7 +182,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -199,7 +200,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -248,7 +249,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
     let out_arr = run_dep_graph(
         json!({ "paths": ["src/entry.ts"], "direction": "deps" }),
         arr.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -293,7 +294,7 @@ name = \"custom_core\"
     let out = run_dep_graph(
         json!({ "paths": ["crates/app/src/lib.rs"], "direction": "deps" }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -411,7 +412,7 @@ export const total = libVal + btn;
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -441,7 +442,7 @@ export const total = libVal + btn;
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -470,7 +471,7 @@ export const total = libVal + btn;
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -496,7 +497,7 @@ export const total = libVal + btn;
     let out_no_root = run_dep_graph(
         json!({ "paths": ["packages/alpha/src/main.ts"], "direction": "deps" }),
         no_root.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -543,7 +544,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
             "include_external": true
         }),
         &pnpm_repo.path().join("packages/app"),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -588,7 +589,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
             "include_external": true
         }),
         &npm_ws.path().join("packages/app"),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -618,7 +619,7 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
             let bad_path = run_dep_graph(
                 json!({ "paths": [bad], "direction": "deps" }),
                 dir.path(),
-                AnalyzeRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 analyzer.clone(),
             )
             .await;
@@ -631,7 +632,7 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
             let bad_cwd = run_dep_graph(
                 json!({ "paths": ["src/a.ts"], "direction": "deps" }),
                 Path::new(bad),
-                AnalyzeRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 analyzer.clone(),
             )
             .await;
@@ -646,7 +647,7 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
     let ctrl_path = run_dep_graph(
         json!({ "paths": ["src/a\0b.ts"], "direction": "deps" }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -659,7 +660,7 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
     let ctrl_cwd = run_dep_graph(
         json!({ "paths": ["src/a.ts"], "direction": "deps" }),
         Path::new("bad\ncwd"),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -708,7 +709,7 @@ async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_
     );
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
-    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
     let first = run_dep_graph(
         json!({
@@ -828,7 +829,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
     );
 
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
-    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
     let first = run_dep_graph(
         json!({
@@ -932,7 +933,7 @@ async fn dep_graph_cache_clears_edges_after_file_deletion_and_emptied_imports() 
 
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
 
     let dir = TempDirGuard::new("dep-graph-cache-delete-clear");
@@ -1047,7 +1048,7 @@ async fn dep_graph_invalidates_rendered_cache_when_out_of_repo_extended_config_c
 
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
 
     let parent = TempDirGuard::new("dep-graph-outside-extends");
@@ -1164,7 +1165,7 @@ async fn dep_graph_cache_falls_back_to_disk_for_explicit_gitignored_or_hidden_su
 
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let cfg = AnalyzeRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
 
     let dir = TempDirGuard::new("dep-graph-cache-ignored-fallback");

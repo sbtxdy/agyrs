@@ -1,6 +1,5 @@
 //! Phase 0 argument parsing, option validation, and typed batch preparation.
 
-pub(crate) use crate::commit::fs_ops::is_outside_cwd_write_allowed;
 #[cfg(test)]
 pub(crate) use crate::commit::fs_ops::parse_outside_cwd_env_value;
 use crate::commit::fs_ops::{
@@ -17,7 +16,7 @@ use crate::types::{
     ApplyEditsRequest, EXAMPLE_APPLY_EDITS, FileEditInput, MAX_EDITS_PER_CALL, PreparedBatch,
     SyntaxCheckMode, VerifySpec,
 };
-use agyrs_core::args::{parse_optional_bool, with_validation_example};
+use agyrs_core::args::with_validation_example;
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
@@ -124,16 +123,7 @@ fn validate_top_level_options(
     let dry_run = parse_bool_field(obj, "dry_run", &mut errors);
     let best_effort = parse_bool_field(obj, "best_effort", &mut errors);
     let show_diff = parse_bool_field(obj, "show_diff", &mut errors);
-    let rollback_on_verify_fail = match obj.get("rollback_on_verify_fail") {
-        None | Some(Value::Null) => false,
-        Some(v) => match parse_optional_bool(Some(v)) {
-            Some(b) => b,
-            None => {
-                errors.push("'rollback_on_verify_fail' must be a boolean".to_string());
-                false
-            }
-        },
-    };
+    let rollback_on_verify_fail = parse_bool_field(obj, "rollback_on_verify_fail", &mut errors);
     let strict_rev = parse_bool_field(obj, "strict_rev", &mut errors);
     let syntax_check = match obj.get("syntax_check") {
         None | Some(Value::Null) => SyntaxCheckMode::Warn,

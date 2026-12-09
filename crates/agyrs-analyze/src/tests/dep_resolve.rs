@@ -1,7 +1,7 @@
 use super::TempDirGuard;
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport, strip_jsonc};
-use crate::{AnalyzeRuntimeConfig, run_dep_graph};
-use agyrs_core::ImportedModule;
+use crate::run_dep_graph;
+use agyrs_core::{ImportedModule, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
 use std::collections::HashSet;
@@ -164,7 +164,7 @@ pub fn run() -> i32 {
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -191,7 +191,7 @@ pub fn run() -> i32 {
             "detect_cycles": false
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -515,7 +515,7 @@ export const out = fmt(add(1, 2)) + VERSION;
             "detect_cycles": false
         }),
         npm_dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -567,7 +567,7 @@ packages:
             "include_external": true
         }),
         pnpm_dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -608,7 +608,7 @@ packages:
             "detect_cycles": false
         }),
         arr_dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -741,7 +741,7 @@ func main() {
             "include_external": true
         }),
         poly.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -807,7 +807,7 @@ func main() {
             "include_external": true
         }),
         multi.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -961,12 +961,12 @@ async fn dep_graph_discovers_python_monorepo_subpackages_end_to_end() {
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
 
     for (label, cfg) in [
-        ("uncached", AnalyzeRuntimeConfig::default()),
+        ("uncached", ToolRuntimeConfig::default()),
         (
             "cached",
-            AnalyzeRuntimeConfig {
+            ToolRuntimeConfig {
                 workspace_engine: Some(engine),
-                ..AnalyzeRuntimeConfig::default()
+                ..ToolRuntimeConfig::default()
             },
         ),
     ] {
@@ -1035,7 +1035,7 @@ mod plat;
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -1061,7 +1061,7 @@ mod plat;
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;

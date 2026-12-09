@@ -1,5 +1,6 @@
 use super::{TempDirGuard, run_git_sync};
-use crate::{AnalyzeRuntimeConfig, run_diff_impact};
+use crate::run_diff_impact;
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
 use std::sync::Arc;
@@ -44,7 +45,7 @@ async fn historical_and_staged_callers_follow_the_diff_endpoint() {
         let out = run_diff_impact(
             query,
             dir.path(),
-            AnalyzeRuntimeConfig::default(),
+            ToolRuntimeConfig::default(),
             Arc::new(TreeSitterAstAnalyzer),
         )
         .await;
@@ -83,7 +84,7 @@ async fn js_test_titles_are_changed_symbols_without_callers() {
     let out = run_diff_impact(
         json!({}),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -215,7 +216,7 @@ export function render(x: string, raw: boolean): string {
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -292,7 +293,7 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
     let from_repo_a = run_diff_impact(
         json!({ "paths": [&abs_b], "with_callers": false }),
         repo_a.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -312,7 +313,7 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
     let from_non_git = run_diff_impact(
         json!({ "paths": [&abs_b], "with_callers": false }),
         non_git.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -331,7 +332,7 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
     let cross = run_diff_impact(
         json!({ "paths": [&abs_a, &abs_b], "with_callers": false }),
         repo_a.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -378,7 +379,7 @@ pub fn build_widget(id: u32) -> Widget {
     let only_untracked = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -422,7 +423,7 @@ pub fn build_widget(id: u32) -> Widget {
     let combined = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;

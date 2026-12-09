@@ -2,6 +2,7 @@
 
 pub(crate) mod callers;
 pub(crate) mod callers_ctor;
+pub(crate) mod callers_filter;
 mod callers_git;
 pub(crate) mod diff_parse;
 pub(crate) mod format;

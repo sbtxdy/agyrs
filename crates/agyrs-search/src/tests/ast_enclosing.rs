@@ -1,8 +1,8 @@
 //! AST `enclosing`, `enclosing_role`, and comment/string noise-filtering tests.
 
 use super::{MockAstAnalyzer, TempWorkspace};
-use crate::{SearchRuntimeConfig, run_batch_search};
-use agyrs_core::{AstAnalyzer, NoopAstAnalyzer};
+use crate::run_batch_search;
+use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -23,8 +23,8 @@ async fn exclude_tests_checks_the_same_path_for_external_directory_file_and_nest
         (tests_dir, std::path::Path::new("fixtures.rs")),
     ] {
         for cfg in [
-            SearchRuntimeConfig::default(),
-            SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+            ToolRuntimeConfig::default(),
+            ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
         ] {
             let output = run_batch_search(
                 json!({"queries": [
@@ -70,7 +70,7 @@ async fn enclosing_uses_outline_provider_and_caches_per_file() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -118,7 +118,7 @@ async fn enclosing_role_def_and_ref_filter_with_orphan_context_cleanup() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -194,7 +194,7 @@ async fn exclude_comments_and_strings_independent_and_mixed_lines() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -255,7 +255,7 @@ async fn invalid_enclosing_role_returns_clear_error() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -299,7 +299,7 @@ async fn regex_enclosing_role_def_handles_multiple_matches_on_decl_line() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -343,7 +343,7 @@ fn ast_filter_preserves_matches_when_supported_source_is_unreadable() {
     let analyzer = MockAstAnalyzer::new();
     let caches = AstCaches::new();
     let filter = AstBatchFilter::new(&query, &analyzer, &caches);
-    let (_f_noise, _f_defs, f_refs) = filter.filter_file_lines(&missing_rs, &mut lines);
+    let (_f_noise, _f_defs, f_refs) = filter.filter_file_lines(&missing_rs, &mut lines, false);
 
     assert_eq!(
         lines.len(),
@@ -376,14 +376,14 @@ async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_r
     let cold = run_batch_search(
         json!({"queries":cases}),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
     let hot = run_batch_search(
         json!({"queries":cases}),
         &ws.root,
-        SearchRuntimeConfig::default()
+        ToolRuntimeConfig::default()
             .with_workspace_engine(Some(ENGINE.get_or_init(WorkspaceEngine::new_default))),
         analyzer,
     )
@@ -534,7 +534,7 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
             }]
         }),
         &ws.root,
-        SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
         hook.clone(),
     )
     .await;
@@ -581,7 +581,7 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
             }]
         }),
         &ws.root,
-        SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
         Arc::new(MockAstAnalyzer::new()),
     )
     .await;

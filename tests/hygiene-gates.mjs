@@ -6,6 +6,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  checkAppBoolEnvLockstep,
+  checkCliOnlyToolsLockstep,
   checkCrateDependencyBoundaries,
   checkWin32LintsLockstep,
   extractProdEntries,
@@ -254,5 +256,46 @@ test("WIN32_LINTS_LOCKSTEP passes on repo manifests and catches missing or drift
   assert.ok(
     unsafeIssues.some((i) => i.rule === "WIN32_LINTS_LOCKSTEP" && i.location.includes("unsafe_code")),
     JSON.stringify(unsafeIssues)
+  );
+});
+
+test("SYNC_CLI_ONLY_DRIFT catches missing CLI-only tools in sync-plugin.ps1", () => {
+  assert.deepEqual(
+    checkCliOnlyToolsLockstep(
+      ["diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"],
+      ["doctor", "wsl_doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"]
+    ),
+    []
+  );
+  const drifted = checkCliOnlyToolsLockstep(
+    ["diff_impact", "dep_graph", "affected_tests"],
+    ["doctor", "wsl_doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph"]
+  );
+  assert.ok(
+    drifted.some((i) => i.rule === "SYNC_CLI_ONLY_DRIFT" && i.location.includes("affected_tests")),
+    JSON.stringify(drifted)
+  );
+});
+
+test("APP_BOOL_ENV_LOCKSTEP catches unregistered bool env switches and stale entries", () => {
+  const envFlagsSrc = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "agyrs-core", "src", "env_flags.rs"),
+    "utf8"
+  );
+  const unregistered = checkAppBoolEnvLockstep(envFlagsSrc, [
+    { rel: "crates/agyrs-app/src/options.rs", text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD"' },
+    { rel: "crates/agyrs-mcp/src/foo.rs", text: 'read_optional_env_bool("AGYRS_UNREGISTERED_BOOL")' },
+  ]);
+  assert.ok(
+    unregistered.some((i) => i.rule === "APP_BOOL_ENV_LOCKSTEP" && i.location.includes("AGYRS_UNREGISTERED_BOOL")),
+    JSON.stringify(unregistered)
+  );
+
+  const stale = checkAppBoolEnvLockstep(envFlagsSrc, [
+    { rel: "crates/agyrs-app/src/options.rs", text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC"' },
+  ]);
+  assert.ok(
+    stale.some((i) => i.rule === "APP_BOOL_ENV_LOCKSTEP" && i.location.includes("AGYRS_ALLOW_OUTSIDE_CWD")),
+    JSON.stringify(stale)
   );
 });

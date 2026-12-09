@@ -399,10 +399,14 @@ async fn run_apply_cli_with_services_and_ipc_dir(
     let has_env_writable_dirs = env_writable_raw.as_ref().is_some_and(|v| !v.is_empty());
     let has_env_ro_dirs = respect_env_dir_policy
         && std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty());
-    let bypassed_ipc_for_dir_policy = !prepared.read_only_dirs.is_empty()
-        || !prepared.writable_dirs.is_empty()
-        || has_env_ro_dirs
-        || has_env_writable_dirs;
+    let has_env_outside_cwd = respect_env_dir_policy && agyrs_edits::is_outside_cwd_write_allowed();
+    let bypassed_ipc_for_dir_policy = should_bypass_ipc_for_dir_policy(
+        !prepared.read_only_dirs.is_empty(),
+        !prepared.writable_dirs.is_empty(),
+        has_env_ro_dirs,
+        has_env_writable_dirs,
+        has_env_outside_cwd,
+    );
     if !bypassed_ipc_for_dir_policy
         && let Some(out) = try_forward_cli_ipc_in_dir(
             "apply_edits",
@@ -455,6 +459,16 @@ async fn run_apply_cli_with_services_and_ipc_dir(
         }
     }
     Ok(CliOutcome::from_tool_output(out))
+}
+
+fn should_bypass_ipc_for_dir_policy(
+    has_cli_ro: bool,
+    has_cli_writable: bool,
+    has_env_ro: bool,
+    has_env_writable: bool,
+    has_env_outside_cwd: bool,
+) -> bool {
+    has_cli_ro || has_cli_writable || has_env_ro || has_env_writable || has_env_outside_cwd
 }
 
 #[cfg(test)]
@@ -1227,5 +1241,18 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_policy_ipc_bypass_includes_allow_outside_cwd() {
+        assert!(!should_bypass_ipc_for_dir_policy(
+            false, false, false, false, false
+        ));
+        assert!(should_bypass_ipc_for_dir_policy(
+            false, false, false, false, true
+        ));
+        assert!(should_bypass_ipc_for_dir_policy(
+            true, false, false, false, false
+        ));
     }
 }

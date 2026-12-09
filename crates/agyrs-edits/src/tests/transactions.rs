@@ -303,24 +303,26 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
     fs::write(&ov_src, "orig-ov-src\n").expect("write ov_src");
     fs::write(&ov_dst, "orig-ov-dst\n").expect("write ov_dst");
 
-    // 1. Invalid rollback_on_verify_fail value rejected in Phase 0
-    let invalid_flag = run_apply_edits(
-        json!({
-            "rollback_on_verify_fail": "not-a-bool",
-            "edits": [{ "path": "mod.txt", "hunks": [{ "target": "orig-mod", "replacement": "x" }] }]
-        }),
-        dir.path(),
-        default_cfg(),
-    )
-    .await;
-    assert!(invalid_flag.is_error);
-    assert!(
-        invalid_flag
-            .text
-            .contains("'rollback_on_verify_fail' must be a boolean"),
-        "unexpected error: {}",
-        invalid_flag.text
-    );
+    // 1. Invalid rollback_on_verify_fail values (including string "true") rejected in Phase 0
+    for bad in [json!("not-a-bool"), json!("true")] {
+        let invalid_flag = run_apply_edits(
+            json!({
+                "rollback_on_verify_fail": bad,
+                "edits": [{ "path": "mod.txt", "hunks": [{ "target": "orig-mod", "replacement": "x" }] }]
+            }),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(invalid_flag.is_error);
+        assert!(
+            invalid_flag
+                .text
+                .contains("'rollback_on_verify_fail' must be a boolean"),
+            "unexpected error for {bad}: {}",
+            invalid_flag.text
+        );
+    }
 
     let make_edits = || {
         json!([

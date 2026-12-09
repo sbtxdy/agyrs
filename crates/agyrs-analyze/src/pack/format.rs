@@ -88,16 +88,68 @@ fn format_skipped_section(skipped: &[SkippedFile]) -> String {
     out
 }
 
-fn format_file_block(file: &PackedFile) -> String {
+fn format_file_block_override(
+    file: &PackedFile,
+    body: &str,
+    lines: usize,
+    tokens_est: usize,
+    tag_extra: &str,
+) -> String {
     let role = match file.origin {
         PackOrigin::Seed => "seed".to_string(),
         PackOrigin::Dep(h) => format!("dep hop:{h}"),
     };
     let skel = if file.skeletonized { ", skeleton" } else { "" };
     format!(
-        "\n## {} [{role}{skel}, {}L, ~{} tok]\n```{}\n{}\n```\n",
-        file.rel_path, file.lines, file.tokens_est, file.lang_fence, file.body
+        "\n## {} [{role}{skel}{tag_extra}, {lines}L, ~{tokens_est} tok]\n```{}\n{body}\n```\n",
+        file.rel_path, file.lang_fence
     )
+}
+
+fn format_file_block(file: &PackedFile) -> String {
+    format_file_block_override(file, &file.body, file.lines, file.tokens_est, "")
+}
+
+fn omission_footer(omitted: usize, compress: PackCompressMode) -> String {
+    let compress_hint = match compress {
+        PackCompressMode::None => "use --compress deps|skeleton, ",
+        PackCompressMode::Deps => "use --compress skeleton, ",
+        PackCompressMode::Skeleton => "",
+    };
+    format!(
+        "\n... ({omitted} more file(s) omitted by budget; {compress_hint}raise --max-bytes, narrow paths, or --out <FILE>)"
+    )
+}
+
+fn try_truncated_first_file_block(
+    file: &PackedFile,
+    probe_header: &str,
+    prefix: &str,
+    reserve_footer: &str,
+    budget: DualBudget,
+) -> Option<(String, usize, usize)> {
+    let (src_body, tag_extra) = match file.fallback_skeleton.as_deref() {
+        Some(skel) => (skel, ", skeleton (budget fallback, truncated)"),
+        None => (file.body.as_str(), ", truncated"),
+    };
+    let marker = "\n... [truncated to fit budget; raise --max-bytes or use --out <FILE>]";
+    let mut kept_lines = Vec::new();
+    let mut best: Option<(String, usize, usize)> = None;
+    for line in src_body.split('\n') {
+        kept_lines.push(line);
+        let candidate_body = format!("{}{marker}", kept_lines.join("\n"));
+        let line_count = kept_lines.len();
+        let tok_est = estimate_tokens(candidate_body.len());
+        let block =
+            format_file_block_override(file, &candidate_body, line_count, tok_est, tag_extra);
+        let probe_tail = format!("{block}{reserve_footer}");
+        if budget.fits_joined(probe_header, prefix, &probe_tail) {
+            best = Some((block, line_count, candidate_body.len()));
+        } else {
+            break;
+        }
+    }
+    best
 }
 
 pub(crate) fn render_pack_context(
@@ -121,26 +173,25 @@ pub(crate) fn render_pack_context(
         format!(" [{}]", flags.join("; "))
     };
 
-    let make_header = |shown_files: &[PackedFile]| -> String {
-        let total_bytes: usize = shown_files.iter().map(|f| f.bytes).sum();
-        let total_tokens: usize = estimate_tokens(total_bytes);
-        let total_lines: usize = shown_files.iter().map(|f| f.lines).sum();
+    let make_header = |shown_count: usize, total_lines: usize, total_bytes: usize| -> String {
+        let total_tokens = estimate_tokens(total_bytes);
         format!(
-            "Pack Context: {}/{} files ({total_lines}L, {total_bytes} B, ~{total_tokens} tok, compress: {}){flags_suffix}\n",
-            shown_files.len(),
+            "Pack Context: {shown_count}/{} files ({total_lines}L, {total_bytes} B, ~{total_tokens} tok, compress: {}){flags_suffix}\n",
             result.total_candidates,
             compress.as_str()
         )
     };
 
     if result.files.is_empty() {
-        let mut empty_out = make_header(&[]);
+        let mut empty_out = make_header(0, 0, 0);
         empty_out.push_str(&format_skipped_section(&result.skipped));
         empty_out.push_str("\nNo packable files matched.");
         return enforce_char_and_byte_budget(&empty_out, budget.chars, budget.bytes);
     }
 
-    let probe_header = make_header(&result.files);
+    let all_lines: usize = result.files.iter().map(|f| f.lines).sum();
+    let all_bytes: usize = result.files.iter().map(|f| f.bytes).sum();
+    let probe_header = make_header(result.files.len(), all_lines, all_bytes);
     let mut prefix = String::with_capacity(probe_header.len() + 512);
     let tree = render_ascii_tree(&result.files);
     let tree_block = format!("\nTree:\n```text\n{tree}\n```\n");
@@ -170,34 +221,89 @@ pub(crate) fn render_pack_context(
     let total_files = result.files.len();
     let mut body = String::new();
     let mut rendered = 0usize;
+    let mut rendered_lines = 0usize;
+    let mut rendered_bytes = 0usize;
 
-    for (idx, file) in result.files.iter().enumerate() {
-        let block = format_file_block(file);
-        let rem = total_files.saturating_sub(idx + 1);
+    for file in &result.files {
+        let rem = total_files.saturating_sub(rendered + 1);
         let reserve = if rem > 0 {
-            format!(
-                "\n... (+{rem} more files omitted due to budget; use --compress deps|skeleton, narrow paths, or --out <FILE>)"
-            )
+            omission_footer(rem, compress)
         } else {
             String::new()
         };
-        if budget.fits_joined(&probe_header, &prefix, &format!("{body}{block}{reserve}")) {
-            body.push_str(&block);
+
+        let full_block = format_file_block(file);
+        if budget.fits_joined(
+            &probe_header,
+            &prefix,
+            &format!("{body}{full_block}{reserve}"),
+        ) {
+            body.push_str(&full_block);
             rendered += 1;
-        } else {
+            rendered_lines += file.lines;
+            rendered_bytes += file.bytes;
+            continue;
+        }
+
+        if !file.skeletonized
+            && let Some(ref skel) = file.fallback_skeleton
+        {
+            let skel_lines = if skel.is_empty() {
+                0
+            } else {
+                skel.split('\n').count()
+            };
+            let skel_tokens = estimate_tokens(skel.len());
+            let skel_block = format_file_block_override(
+                file,
+                skel,
+                skel_lines,
+                skel_tokens,
+                ", skeleton (budget fallback)",
+            );
+            if budget.fits_joined(
+                &probe_header,
+                &prefix,
+                &format!("{body}{skel_block}{reserve}"),
+            ) {
+                body.push_str(&skel_block);
+                rendered += 1;
+                rendered_lines += skel_lines;
+                rendered_bytes += skel.len();
+                continue;
+            }
+        }
+
+        if rendered == 0
+            && let Some((trunc_block, trunc_lines, trunc_bytes)) =
+                try_truncated_first_file_block(file, &probe_header, &prefix, &reserve, budget)
+        {
+            body.push_str(&trunc_block);
+            rendered += 1;
+            rendered_lines += trunc_lines;
+            rendered_bytes += trunc_bytes;
+            continue;
+        }
+
+        if budget
+            .bytes
+            .saturating_sub(probe_header.len() + prefix.len() + body.len())
+            < 80
+            || budget.chars.saturating_sub(
+                probe_header.chars().count() + prefix.chars().count() + body.chars().count(),
+            ) < 80
+        {
             break;
         }
     }
 
-    let mut out = make_header(&result.files[..rendered]);
+    let mut out = make_header(rendered, rendered_lines, rendered_bytes);
     out.push_str(&prefix);
     out.push_str(&body);
 
     let omitted = total_files.saturating_sub(rendered);
     if omitted > 0 {
-        let footer = format!(
-            "\n... (+{omitted} more files omitted due to budget; use --compress deps|skeleton, narrow paths, or --out <FILE>)"
-        );
+        let footer = omission_footer(omitted, compress);
         if budget.sub(&out).fits(&footer) {
             out.push_str(&footer);
         }

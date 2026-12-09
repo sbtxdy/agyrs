@@ -3,7 +3,8 @@
 use super::{TempWorkspace, block_on};
 use crate::dir_scan::{OutlineTarget, expand_outline_paths_with_caps};
 use crate::tool::run_quick_outline_with_dir_cap;
-use crate::{OutlineRuntimeConfig, QuickOutlineRequest, TreeSitterAstAnalyzer, run_quick_outline};
+use crate::{QuickOutlineRequest, TreeSitterAstAnalyzer, run_quick_outline};
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::encoding::RequestedEncoding;
 use serde_json::json;
 
@@ -27,7 +28,7 @@ fn directory_paths_expand_respect_ignores_and_deduplicate() {
     ws.write("src/Cargo.lock", "[[package]]\nname = \"x\"\n");
     ws.write("src/image.png", "not-a-supported-file");
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // Passing directory + explicit duplicate file inside it deduplicates cleanly and respects ignores.
     let out = block_on(run_quick_outline(
@@ -116,7 +117,7 @@ fn directory_outline_respects_antigravityignore() {
     let out = block_on(run_quick_outline(
         json!({ "paths": ["src"] }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "unexpected error: {}", out.text);
     assert!(
@@ -146,7 +147,7 @@ fn directory_scan_enforces_file_cap_with_incomplete_banner() {
         );
     }
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
     let out = block_on(run_quick_outline_with_dir_cap(
         QuickOutlineRequest {
             paths: vec!["pkg".to_string()],
@@ -198,7 +199,7 @@ fn view_auto_names_and_standard_modes_with_zero_export_fallback() {
         "enum HiddenB { One, Two }\nfn step_b() {}\n",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Explicit file with view=auto keeps Standard line-ranged outline (backwards-compatible).
     let file_auto = block_on(run_quick_outline(
@@ -362,9 +363,9 @@ fn names_view_respects_tight_char_and_byte_budget() {
         );
     }
 
-    let cfg = OutlineRuntimeConfig {
+    let cfg = ToolRuntimeConfig {
         inline_max_bytes: 1_400,
-        ..OutlineRuntimeConfig::default()
+        ..ToolRuntimeConfig::default()
     };
     let out = block_on(run_quick_outline(
         json!({ "paths": ["."], "view": "names", "max_chars": 1_100 }),
@@ -401,7 +402,7 @@ fn kinds_filter_normalizes_aliases_and_composes_with_filter_and_modes() {
         "export interface ApiOpts { host: string }\nexport class Client {\n  connect() { return true; }\n  close() { return false; }\n}\nexport function createClient() { return new Client(); }\n",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Cross-language synonym: "function" matches BOTH Rust [fn] and TS [function], excluding struct/enum/class/interface.
     let funcs = block_on(run_quick_outline(
@@ -480,7 +481,7 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
     }
     std::fs::create_dir_all(ws.dir.join("empty_sibling")).expect("mkdir empty_sibling");
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // Capped file passed explicitly afterwards is NOT swallowed by seen_canon,
     // AND real empty sibling directory after a capped directory still reports EmptyDir.
@@ -597,9 +598,9 @@ fn review_regressions_cap_dedup_empty_dir_impl_exports_and_external_dirs() {
     let tight_single = block_on(run_quick_outline(
         json!({ "paths": ["wide.rs"], "view": "names", "max_chars": 120 }),
         &ws.dir,
-        OutlineRuntimeConfig {
+        ToolRuntimeConfig {
             inline_max_bytes: 160,
-            ..OutlineRuntimeConfig::default()
+            ..ToolRuntimeConfig::default()
         },
     ));
     assert!(!tight_single.is_error, "{}", tight_single.text);
@@ -674,7 +675,7 @@ fn common_base_dir_survives_mixed_static_targets_in_standard_and_names_views() {
     ws.write("packages/workspace-core/src/notes.xyz", "plain text\n");
     std::fs::create_dir_all(ws.dir.join("empty_sibling")).expect("mkdir empty_sibling");
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Standard mode: missing file + unsupported file mixed with 3 deep parsed files.
     let std_mixed = block_on(run_quick_outline(
@@ -812,7 +813,7 @@ fn kinds_filter_keeps_method_independent_and_lists_available_kinds_on_zero_match
         "export function createSvc() {}\nexport class Svc {\n  start() {}\n}\n",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Go/Python/TS files with only class/struct/method: `kinds: "fn"` must NOT match `method`,
     //    and empty-match notes must list `available kinds:` containing `method`.
@@ -937,7 +938,7 @@ fn directory_implicit_exported_only_always_emits_footer_hint_when_private_omitte
     let ws = TempWorkspace::new("dir_implicit_exported_hint");
     ws.write("src/a.rs", "pub fn public_a() {}\nfn secret_a() {}\n");
     ws.write("src/b.rs", "pub struct PublicB;\n");
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // Even when every file in the directory has exported symbols (0 whole files omitted),
     // omitted private symbols must still emit a clear footer hint about `exported_only: false`.
@@ -1007,7 +1008,7 @@ fn names_view_passes_through_scope_containers_and_excludes_impl_from_private_cou
         "pub mod api {\n    pub struct Router;\n    pub fn dispatch() {}\n    fn internal_step() {}\n}\npub mod leaf_mod;\n",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Default directory names view passes through namespace/module/pub mod to surface inner APIs.
     let poly = block_on(run_quick_outline(
@@ -1118,7 +1119,7 @@ fn explicit_hidden_directory_outline_scans_files_while_skipping_nested_hidden_di
         "pub fn ignored_hidden_tool() {}\n",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Explicit `.github` scans files inside it, while still skipping nested hidden subdirs.
     let gh = block_on(run_quick_outline(
@@ -1277,7 +1278,7 @@ function helper() {}
 ",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Directory whose only private symbols are inner methods folded by `view: "names"`
     // must NOT emit a misleading `exported_only: false` footer hint.

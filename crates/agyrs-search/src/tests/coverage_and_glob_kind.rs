@@ -3,8 +3,8 @@
 
 use super::TempWorkspace;
 use crate::{
-    BatchSearchRequest, GlobKind, SearchQuery, SearchQueryType, SearchRuntimeConfig,
-    run_batch_search, run_batch_search_request,
+    BatchSearchRequest, GlobKind, SearchQuery, SearchQueryType, run_batch_search,
+    run_batch_search_request,
 };
 use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
@@ -28,7 +28,7 @@ async fn oversized_file_reports_incomplete_scan_banner_and_skip_note() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -86,7 +86,7 @@ async fn summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists() {
             ]
         }),
         &ws_gap.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -118,7 +118,7 @@ async fn summary_mode_marks_incomplete_scan_only_when_coverage_gap_exists() {
             ]
         }),
         &ws_clean.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -162,7 +162,7 @@ async fn max_results_truncation_does_not_report_incomplete_scan() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -217,7 +217,7 @@ async fn glob_kind_directory_all_and_validation() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -314,7 +314,7 @@ async fn walk_always_ignores_agyrs_edits_transient_files_even_with_include_ignor
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -379,7 +379,7 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -436,7 +436,7 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
         &"z".repeat(crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES + 1),
     );
 
-    let budget_cfg = SearchRuntimeConfig {
+    let budget_cfg = ToolRuntimeConfig {
         inline_max_bytes: 1_400,
         call_timeout_secs: 30,
         workspace_engine: None,
@@ -506,7 +506,7 @@ async fn empty_search_results_emit_actionable_hints() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -560,7 +560,7 @@ async fn batch_search_cancellation_stops_text_glob_and_sink_cleanly() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
         Some(cancelled.clone()),
     )
@@ -819,7 +819,7 @@ async fn empty_search_prioritizes_explicit_filters_and_bare_directory_glob_hint(
 
     static HINT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = HINT_ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     let payload = json!({
@@ -847,7 +847,7 @@ async fn empty_search_prioritizes_explicit_filters_and_bare_directory_glob_hint(
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;

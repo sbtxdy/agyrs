@@ -1,7 +1,8 @@
 use super::{TempDirGuard, run_git_sync};
 use crate::diff_impact::git::{ContentSource, fetch_file_content};
 use crate::diff_impact::signature::extract_signature_fingerprint_with_lang;
-use crate::{AnalyzeRuntimeConfig, run_diff_impact};
+use crate::run_diff_impact;
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::lang::FileLang;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
@@ -138,7 +139,7 @@ async fn diff_impact_single_base_includes_untracked_code_files() {
     let out = run_diff_impact(
         json!({ "base": "HEAD", "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -340,7 +341,7 @@ class BaseStore:
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -481,7 +482,7 @@ export class Holder {
     let out = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -528,7 +529,7 @@ async fn diff_impact_reports_accurate_hint_for_non_ast_untracked_files_only() {
     let out = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -568,7 +569,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
             let bad_path = run_diff_impact(
                 json!({ "paths": [bad], "with_callers": false }),
                 dir.path(),
-                AnalyzeRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 analyzer.clone(),
             )
             .await;
@@ -581,7 +582,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
             let bad_cwd = run_diff_impact(
                 json!({ "with_callers": false }),
                 Path::new(bad),
-                AnalyzeRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 analyzer.clone(),
             )
             .await;
@@ -596,7 +597,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     let ctrl_path = run_diff_impact(
         json!({ "paths": ["src/a\0b.rs"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -609,7 +610,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     let ctrl_cwd = run_diff_impact(
         json!({ "with_callers": false }),
         Path::new("bad\ncwd"),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -819,7 +820,7 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
     let body_out = run_diff_impact(
         json!({ "paths": ["src/arrow.ts"], "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -839,7 +840,7 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
     let sig_out = run_diff_impact(
         json!({ "paths": ["src/arrow.ts"], "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -939,7 +940,7 @@ export class Vault {
     let body_out = run_diff_impact(
         json!({ "paths": ["src/vault.ts"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -968,7 +969,7 @@ export class Vault {
     let sig_out = run_diff_impact(
         json!({ "paths": ["src/vault.ts"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -1139,5 +1140,92 @@ async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_f
     assert!(
         with_diff.contains("[warning: git ls-files timed out]"),
         "{with_diff}"
+    );
+}
+
+#[tokio::test]
+async fn diff_impact_uses_single_line_header_fingerprint_for_markdown_toml_yaml() {
+    let md_v1 = ["## Overview", "First paragraph.", "More details."];
+    let md_v2 = ["## Overview", "Updated paragraph.", "Extra line."];
+    let md_renamed = ["## Architecture", "Updated paragraph.", "Extra line."];
+    assert_eq!(
+        extract_signature_fingerprint_with_lang(&md_v1, 1, 3, Some(FileLang::Markdown)),
+        ("## Overview".to_string(), 1)
+    );
+    assert_eq!(
+        extract_signature_fingerprint_with_lang(&md_v1, 1, 3, Some(FileLang::Markdown)),
+        extract_signature_fingerprint_with_lang(&md_v2, 1, 3, Some(FileLang::Markdown))
+    );
+    assert_ne!(
+        extract_signature_fingerprint_with_lang(&md_v1, 1, 3, Some(FileLang::Markdown)),
+        extract_signature_fingerprint_with_lang(&md_renamed, 1, 3, Some(FileLang::Markdown))
+    );
+
+    let toml_v1 = ["[dependencies]", "serde = \"1.0\""];
+    let toml_v2 = ["[dependencies]", "serde = \"1.0\"", "tokio = \"1.0\""];
+    assert_eq!(
+        extract_signature_fingerprint_with_lang(&toml_v1, 1, 2, Some(FileLang::Toml)),
+        ("[dependencies]".to_string(), 1)
+    );
+    assert_eq!(
+        extract_signature_fingerprint_with_lang(&toml_v1, 1, 2, Some(FileLang::Toml)),
+        extract_signature_fingerprint_with_lang(&toml_v2, 1, 3, Some(FileLang::Toml))
+    );
+
+    let yaml_v1 = ["jobs:", "  build:", "    runs-on: ubuntu-latest"];
+    let yaml_v2 = ["jobs:", "  test:", "    runs-on: windows-latest"];
+    assert_eq!(
+        extract_signature_fingerprint_with_lang(&yaml_v1, 1, 3, Some(FileLang::Yaml)),
+        ("jobs:".to_string(), 1)
+    );
+    assert_eq!(
+        extract_signature_fingerprint_with_lang(&yaml_v1, 1, 3, Some(FileLang::Yaml)),
+        extract_signature_fingerprint_with_lang(&yaml_v2, 1, 3, Some(FileLang::Yaml))
+    );
+
+    let dir = TempDirGuard::new("diff-impact-single-line-headers");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write(
+        "README.md",
+        "# Title\n\nIntro\n\n## Guide\nStep one.\n\n## Unchanged\nKeep.\n",
+    );
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nfeatures = [\n  \"a\",\n]\n",
+    );
+    dir.write("ci.yaml", "jobs:\n  build:\n    runs-on: ubuntu-latest\n");
+    run_git_sync(dir.path(), &["add", "."]);
+    run_git_sync(dir.path(), &["commit", "-m", "init"]);
+
+    dir.write(
+        "README.md",
+        "# Title\n\nIntro\n\n## Guide\nStep one updated.\n\n## Unchanged\nKeep.\n",
+    );
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\n\n[dependencies]\nfeatures = [\n  \"b\",\n]\nbar = \"1\"\n",
+    );
+    dir.write("ci.yaml", "jobs:\n  build:\n    runs-on: windows-latest\n");
+
+    let out = run_diff_impact(
+        json!({ "base": "HEAD", "with_callers": false }),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        !out.text.contains("[SIG CHANGED]"),
+        "body edits in Markdown/TOML/YAML must not emit [SIG CHANGED]:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("~ h2 Title::Guide [body]")
+            && out.text.contains("~ key dependencies::features [body]")
+            && out.text.contains("+ key dependencies::bar")
+            && out.text.contains("~ key jobs::build [body]"),
+        "body edits must still surface as [body] / Added:\n{}",
+        out.text
     );
 }

@@ -919,7 +919,7 @@ fn collect_windows(
 /// Collect up to min(max_snippets, 5) independent workspace-local diagnostics in log order.
 /// Nearby targets share a displayed window. Both separators and complete windows count against
 /// the byte limit.
-pub fn extract_top_error_contexts(
+pub(crate) fn extract_top_error_contexts(
     text: &str,
     cwd: &Path,
     max_snippets: usize,
@@ -967,7 +967,8 @@ pub fn extract_top_error_contexts(
     snippets
 }
 
-pub fn extract_first_error_source_context(text: &str, cwd: &Path) -> Option<String> {
+#[cfg(test)]
+fn extract_first_error_source_context(text: &str, cwd: &Path) -> Option<String> {
     extract_top_error_contexts(text, cwd, 1, usize::MAX)
         .into_iter()
         .next()

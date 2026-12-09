@@ -17,6 +17,13 @@ macro_rules! define_error_codes {
                     $(Self::$variant => $code,)*
                 }
             }
+
+            pub fn from_code_str(code: &str) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
     };
 }
@@ -37,7 +44,6 @@ define_error_codes! {
     WslBashNotFound => "WSL_BASH_NOT_FOUND",
     WslPythonNotFound => "WSL_PYTHON_NOT_FOUND",
     WslJobControlUnavailable => "WSL_JOB_CONTROL_UNAVAILABLE",
-    WslMountUnsupported => "WSL_MOUNT_UNSUPPORTED",
     WslUnavailable => "WSL_UNAVAILABLE",
     WslDetectionTimeout => "WSL_DETECTION_TIMEOUT",
     InvalidCwd => "INVALID_CWD",
@@ -58,10 +64,50 @@ define_error_codes! {
     Cancelled => "CANCELLED",
     FileLockQueryFailed => "FILE_LOCK_QUERY_FAILED",
     PathconvPrecheckLimit => "PATHCONV_PRECHECK_LIMIT",
-    ProbeToolFailed => "PROBE_TOOL_FAILED",
-    ProbeExitNonzero => "PROBE_EXIT_NONZERO",
-    ProbeOutputMismatch => "PROBE_OUTPUT_MISMATCH",
-    ProbeResponseFailed => "PROBE_RESPONSE_FAILED",
+}
+
+impl ErrorCode {
+    /// Returns `true` when this error code represents a tool-level failure (`isError: true`)
+    /// rather than a batch sub-item status, readiness wait timeout, or advisory diagnostic.
+    pub const fn is_tool_level_error(self) -> bool {
+        match self {
+            Self::JobNotFound
+            | Self::LogNotFound
+            | Self::CwdRequired
+            | Self::InvalidCwd
+            | Self::CwdProbeTimeout
+            | Self::BashNotFound
+            | Self::PwshNotFound
+            | Self::PythonNotFound
+            | Self::PwshProbeFailed
+            | Self::BashProbeFailed
+            | Self::ProgramNotFound
+            | Self::PwshDetectionTimeout
+            | Self::PythonDetectionTimeout
+            | Self::BashDetectionTimeout
+            | Self::WslNotFound
+            | Self::WslDistroNotFound
+            | Self::WslVersionUnsupported
+            | Self::WslBashNotFound
+            | Self::WslPythonNotFound
+            | Self::WslJobControlUnavailable
+            | Self::WslUnavailable
+            | Self::WslDetectionTimeout
+            | Self::SpawnFailed
+            | Self::ExecFailed
+            | Self::ExecQueueTimeout
+            | Self::ExecCancelled
+            | Self::TooManyJobs
+            | Self::ServerClosed
+            | Self::PathconvPrecheckLimit => true,
+            Self::BatchFailFast
+            | Self::BatchDepFailed
+            | Self::BatchDeadline
+            | Self::ProcessReadyTimeout
+            | Self::Cancelled
+            | Self::FileLockQueryFailed => false,
+        }
+    }
 }
 
 impl fmt::Display for ErrorCode {

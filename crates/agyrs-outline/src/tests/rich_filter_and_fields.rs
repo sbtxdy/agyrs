@@ -1,7 +1,8 @@
 //! Unit tests for B5 E2E, B6 signatures, B7 trailing newlines, U4 UX, F3 qualified filter, and F4 fields.
 
 use super::{TempWorkspace, block_on};
-use crate::{OutlineRuntimeConfig, run_quick_outline};
+use crate::run_quick_outline;
+use agyrs_core::ToolRuntimeConfig;
 use serde_json::json;
 
 #[test]
@@ -43,7 +44,7 @@ macro_rules! local_mac {
 }
 ",
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let out = block_on(run_quick_outline(
         json!({ "paths": ["lib.rs"], "exported_only": true }),
@@ -194,7 +195,7 @@ pub fn thirty_params(
 ",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
     let res = block_on(run_quick_outline(
         json!({ "paths": ["types.ts", "chan.go", "params.rs"], "signatures": true }),
         &ws.dir,
@@ -276,7 +277,7 @@ fn b7_trailing_newline_does_not_inflate_symbol_end_line() {
     ws.write("README.md", "# Title\nIntro line\n## Details\nBody line\n");
     ws.write("items.csv", "id,name\n1,alpha\n2,beta\n");
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let md_out = block_on(run_quick_outline(
         json!({ "paths": ["README.md"] }),
@@ -395,7 +396,7 @@ namespace Outer {
 }
 ",
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // U4-1: plain filter keeps ancestor container `impl Parser`
     let plain_filter = block_on(run_quick_outline(
@@ -562,7 +563,7 @@ enum Axis {
 ",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
     let res = block_on(run_quick_outline(
         json!({
             "paths": ["schema.ts", "models.rs", "types.go", "models.py", "geo.h"],
@@ -693,7 +694,7 @@ export function runPipeline(
     let mid = block_on(run_quick_outline(
         json!({ "paths": ["ladder.ts"], "signatures": true, "max_chars": mid_cap }),
         &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(mid_cap),
+        ToolRuntimeConfig::with_inline_max_bytes(mid_cap),
     ));
     assert!(!mid.is_error, "{}", mid.text);
     assert!(mid.text.len() <= mid_cap);
@@ -719,7 +720,7 @@ export function runPipeline(
     let bare = block_on(run_quick_outline(
         json!({ "paths": ["ladder.ts"], "signatures": true, "max_chars": bare_cap }),
         &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(bare_cap),
+        ToolRuntimeConfig::with_inline_max_bytes(bare_cap),
     ));
     assert!(!bare.is_error, "{}", bare.text);
     assert!(
@@ -762,7 +763,7 @@ class Account:
     let out = block_on(run_quick_outline(
         json!({ "paths": ["service.py"], "signatures": true }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
     assert!(

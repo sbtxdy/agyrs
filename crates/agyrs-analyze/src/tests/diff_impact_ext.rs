@@ -6,7 +6,8 @@ use crate::diff_impact::signature::{
     extract_signature_fingerprint, extract_signature_fingerprint_with_lang,
 };
 use crate::diff_impact::symbols::FileImpactSummary;
-use crate::{AnalyzeRuntimeConfig, run_diff_impact};
+use crate::run_diff_impact;
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::lang::FileLang;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
@@ -173,7 +174,7 @@ def handle_order(order_id: int, dry_run: bool = False) -> str:
     let out = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -298,7 +299,7 @@ async fn diff_impact_handles_mnemonic_prefix_large_lockfile_and_over_24_symbols_
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -379,7 +380,7 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
     let out = run_diff_impact(
         json!({ "base": "main...WORKTREE", "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -411,7 +412,7 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
     let staged_err = run_diff_impact(
         json!({ "base": "main...WORKTREE", "staged": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -423,7 +424,7 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
     let missing_ref = run_diff_impact(
         json!({ "base": "no-such-branch...WORKTREE" }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -469,7 +470,7 @@ async fn diff_impact_ranks_confirmed_importer_usage_above_unrelated_files_and_pu
     let out = run_diff_impact(
         json!({ "with_callers": true, "max_callers_per_symbol": 3 }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -548,7 +549,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
             "with_callers": false
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -565,7 +566,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
             "with_callers": false
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -582,7 +583,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
             "with_callers": false
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -769,12 +770,12 @@ async fn diff_impact_caller_scan_discovers_monorepo_subpackage_manifests() {
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
 
     for (label, cfg) in [
-        ("uncached", AnalyzeRuntimeConfig::default()),
+        ("uncached", ToolRuntimeConfig::default()),
         (
             "cached-workspace",
-            AnalyzeRuntimeConfig {
+            ToolRuntimeConfig {
                 workspace_engine: Some(engine),
-                ..AnalyzeRuntimeConfig::default()
+                ..ToolRuntimeConfig::default()
             },
         ),
     ] {

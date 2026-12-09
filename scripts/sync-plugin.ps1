@@ -480,7 +480,7 @@ function Get-ConfigField {
     }
 }
 
-$CliOnlyTools = @("doctor", "wsl_doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph")
+$CliOnlyTools = @("doctor", "wsl_doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context")
 $ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "exec", "exec_batch", "job_start", "job_kill")
 
 function Read-ToolSelection {

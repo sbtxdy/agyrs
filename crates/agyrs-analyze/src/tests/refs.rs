@@ -4,7 +4,9 @@ use crate::diff_impact::callers::{
     scan_callers_with_filter_and_cap,
 };
 use crate::refs::format::{DiscoveredDef, RefsRenderInput, render_symbol_refs};
-use crate::refs::{ParsedSymbolQuery, discover_definitions_with_cap, parse_symbol_query};
+use crate::refs::{
+    DefDiscoverOpts, ParsedSymbolQuery, discover_definitions_with_cap, parse_symbol_query,
+};
 use crate::workspace_io::DualBudget;
 use crate::{SymbolRefsRequest, parse_symbol_refs_from_json, run_symbol_refs_request};
 use agyrs_core::workspace::WorkspaceEngine;
@@ -317,7 +319,10 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         &ts_analyzer,
         None,
         future_deadline,
-        2,
+        DefDiscoverOpts {
+            max_scan_files: 2,
+            exclude_tests: false,
+        },
     );
     assert!(
         disk_defs_truncated,
@@ -334,7 +339,10 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         &ts_analyzer,
         Some(&engine),
         future_deadline,
-        2,
+        DefDiscoverOpts {
+            max_scan_files: 2,
+            exclude_tests: false,
+        },
     );
     assert!(
         ram_defs_truncated,
@@ -349,7 +357,10 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         &ts_analyzer,
         Some(&engine),
         expired_deadline,
-        100,
+        DefDiscoverOpts {
+            max_scan_files: 100,
+            exclude_tests: false,
+        },
     );
     assert!(
         expired_truncated,
@@ -385,6 +396,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         exported: true,
         source_paths: vec!["pkg_a/def.ts".to_string()],
         def_exclusions: Vec::new(),
+        qualified_owner: None,
     };
     let (_unscoped_reports, unscoped_truncated) = scan_callers_with_filter_and_cap(
         dir.path(),
@@ -396,6 +408,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         CallerScanScope {
             file_filter: None,
             max_scan_files: 3,
+            exclude_inline_tests: false,
         },
     );
     assert!(
@@ -414,6 +427,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         CallerScanScope {
             file_filter: Some(&scope_pred),
             max_scan_files: 3,
+            exclude_inline_tests: false,
         },
     );
     assert!(
@@ -566,4 +580,253 @@ proptest! {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn refs_filters_qualified_prefixes_macros_inline_tests_and_promotes_barrel_reexports() {
+    let dir = TempDirGuard::new("refs_precision_and_barrels");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"barrel-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write(
+        "src/lib.rs",
+        "pub mod registry;\npub use registry::{Registry, sub_api};\n",
+    );
+    dir.write(
+        "src/registry.rs",
+        "\
+pub struct Registry;
+impl Registry {
+    pub fn select(&self) {}
+    pub fn self_call(&self) {
+        Self::select(self);
+    }
+}
+
+pub fn sub_api() -> i32 { 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_only() {
+        let r = Registry;
+        r.select();
+        let _ = sub_api();
+    }
+    pub fn select() {}
+}
+",
+    );
+    dir.write(
+        "src/other.rs",
+        "\
+pub struct ToolFilter;
+impl ToolFilter {
+    pub fn select() {}
+}
+pub fn noisy_and_real(reg: &crate::Registry) {
+    ToolFilter::select();
+    prop::sample::select();
+    tokio::select! { _ = async {} => {} }
+    crate::Registry::select(reg);
+    reg.select();
+    let _ = crate::sub_api();
+}
+",
+    );
+    dir.write(
+        "tests/integration_test.rs",
+        "use barrel_demo::{Registry, sub_api};\n#[test]\nfn ext_test() { let r = Registry; r.select(); let _ = sub_api(); }\n",
+    );
+
+    // 1. Qualified query `Registry::select` + `exclude_tests: true`:
+    //    - excludes ToolFilter::select, prop::sample::select, tokio::select!, and inline #[cfg(test)] + tests/
+    //    - keeps Self::select, crate::Registry::select, reg.select
+    let q_out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "Registry::select".to_string(),
+            exclude_tests: true,
+            ..SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!q_out.is_error, "{}", q_out.text);
+    assert!(
+        q_out.text.contains("Definitions (1):"),
+        "inline test fn select must be excluded:\n{}",
+        q_out.text
+    );
+    assert!(
+        q_out.text.contains("Self::select(self)")
+            && q_out.text.contains("crate::Registry::select(reg)")
+            && q_out.text.contains("reg.select()"),
+        "expected matching Registry::select / reg.select callers:\n{}",
+        q_out.text
+    );
+    assert!(
+        !q_out.text.contains("ToolFilter::select")
+            && !q_out.text.contains("prop::sample::select")
+            && !q_out.text.contains("tokio::select!")
+            && !q_out.text.contains("test_only")
+            && !q_out.text.contains("ext_test")
+            && !q_out.text.contains("tests/integration_test.rs"),
+        "unexpected mismatched/macro/test hit in Registry::select:\n{}",
+        q_out.text
+    );
+
+    // 2. 1-hop Rust crate-root re-export promotion: `src/other.rs` imports `crate::sub_api()`
+    //    via `src/lib.rs` (`pub use registry::{Registry, sub_api};`) -> Confirmed Importers.
+    let rust_barrel = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "sub_api".to_string(),
+            exclude_tests: true,
+            ..SymbolRefsRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!rust_barrel.is_error, "{}", rust_barrel.text);
+    assert!(
+        rust_barrel.text.contains("## Confirmed Importers")
+            && rust_barrel.text.contains("src/other.rs:11"),
+        "src/other.rs importing via lib.rs re-export must rank under Confirmed Importers:\n{}",
+        rust_barrel.text
+    );
+    assert!(
+        !rust_barrel.text.contains("src/registry.rs:18")
+            && !rust_barrel.text.contains("tests/integration_test.rs"),
+        "exclude_tests must omit both inline and external test hits:\n{}",
+        rust_barrel.text
+    );
+
+    // 3. 1-hop TS barrel promotion: `src/ui/index.ts` re-exports `apiFn` from `./impl`.
+    let ts_dir = TempDirGuard::new("refs_ts_barrel");
+    ts_dir.write(
+        "package.json",
+        "{\n  \"name\": \"ts-barrel\",\n  \"private\": true\n}\n",
+    );
+    ts_dir.write(
+        "src/ui/impl.ts",
+        "export function apiFn(x: number): number { return x + 1; }\n",
+    );
+    ts_dir.write("src/ui/index.ts", "export { apiFn } from './impl';\n");
+    ts_dir.write(
+        "src/consumer.ts",
+        "import { apiFn } from './ui';\nexport const val = apiFn(3);\n",
+    );
+    let ts_out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "apiFn".to_string(),
+            ..SymbolRefsRequest::default()
+        },
+        ts_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!ts_out.is_error, "{}", ts_out.text);
+    assert!(
+        ts_out.text.contains("## Confirmed Importers") && ts_out.text.contains("src/consumer.ts:2"),
+        "TS consumer importing via barrel index.ts must rank under Confirmed Importers:\n{}",
+        ts_out.text
+    );
+
+    // 4. Non-test `impl` starting with an inline `#[cfg(test)]` child method must NOT swallow
+    //    subsequent production methods/callers, and multi-attribute (>3 lines) `#[test]` fns still get excluded.
+    let mixed_dir = TempDirGuard::new("refs_mixed_impl_and_multi_attr");
+    mixed_dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"mixed-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    mixed_dir.write(
+        "src/lib.rs",
+        "\
+mod sub;
+pub use sub::target_item;
+",
+    );
+    mixed_dir.write(
+        "src/sub.rs",
+        "\
+pub fn target() {}
+pub fn target_item() {}
+pub struct Mixed;
+impl Mixed {
+    #[cfg(test)]
+    fn test_helper() {
+        target();
+    }
+    pub fn prod_method(&self) {
+        target();
+    }
+}
+#[allow(dead_code)]
+#[allow(unused_variables)]
+#[allow(clippy::all)]
+#[allow(clippy::pedantic)]
+#[test]
+fn target_multi_attr_test() {
+    target();
+}
+",
+    );
+    mixed_dir.write(
+        "src/caller_other.rs",
+        "use crate::target_item;\npub fn unrelated() { target_item(); }\npub fn bare_call() { target(); }\n",
+    );
+    let mixed_out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "target".to_string(),
+            exclude_tests: true,
+            ..SymbolRefsRequest::default()
+        },
+        mixed_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!mixed_out.is_error, "{}", mixed_out.text);
+    assert!(
+        mixed_out.text.contains("src/sub.rs:10"),
+        "prod_method call inside impl starting with #[cfg(test)] child must remain visible:\n{}",
+        mixed_out.text
+    );
+    assert!(
+        !mixed_out.text.contains("src/sub.rs:7") && !mixed_out.text.contains("src/sub.rs:19"),
+        "inline test helper and >3-attr #[test] fn must still be excluded:\n{}",
+        mixed_out.text
+    );
+    assert!(
+        mixed_out.text.contains("## Confirmed Importers (1)")
+            && mixed_out.text.contains("## Other Usages (1)")
+            && mixed_out.text.contains("src/caller_other.rs:3"),
+        "pub use sub::target_item must NOT falsely promote barrel for `target`:\n{}",
+        mixed_out.text
+    );
+
+    let prod_def_out = run_symbol_refs_request(
+        SymbolRefsRequest {
+            symbol: "prod_method".to_string(),
+            exclude_tests: true,
+            ..SymbolRefsRequest::default()
+        },
+        mixed_dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(!prod_def_out.is_error, "{}", prod_def_out.text);
+    assert!(
+        prod_def_out.text.contains("Definitions (1):")
+            && prod_def_out.text.contains("Mixed::prod_method"),
+        "prod_method definition must remain visible under exclude_tests:\n{}",
+        prod_def_out.text
+    );
 }

@@ -19,7 +19,7 @@ use std::time::Instant;
 /// before smart failure-line extraction compacts them into the caller's char/byte budget.
 pub const VERIFY_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
-pub fn cap_verify_command_display(cmd: &str, max_chars: usize, max_bytes: usize) -> String {
+fn cap_verify_command_display(cmd: &str, max_chars: usize, max_bytes: usize) -> String {
     if cmd.chars().count() <= max_chars && cmd.len() <= max_bytes {
         return cmd.to_string();
     }
@@ -29,7 +29,7 @@ pub fn cap_verify_command_display(cmd: &str, max_chars: usize, max_bytes: usize)
     format!("{clipped}...")
 }
 
-pub fn format_status_badge(res: &ExecOutput) -> String {
+fn format_status_badge(res: &ExecOutput) -> String {
     if res.error.is_some() {
         "ERROR".to_string()
     } else if res.timed_out {
@@ -41,7 +41,7 @@ pub fn format_status_badge(res: &ExecOutput) -> String {
     }
 }
 
-pub fn detect_watch_mode_hint(command: &str) -> Option<&'static str> {
+fn detect_watch_mode_hint(command: &str) -> Option<&'static str> {
     let lower = command.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
     if tokens.contains(&"--watch") || tokens.contains(&"--watchall") {
@@ -107,11 +107,7 @@ fn cached_windows_git_bash() -> Option<&'static Path> {
         .as_deref()
 }
 
-pub async fn execute_verify_shell(
-    command: &str,
-    cwd: &Path,
-    timeout_ms: u64,
-) -> (ExecOutput, u128) {
+async fn execute_verify_shell(command: &str, cwd: &Path, timeout_ms: u64) -> (ExecOutput, u128) {
     let started = Instant::now();
     let windows_bash = cached_windows_git_bash();
     let (program, args, owned_env) = build_verify_shell_invocation(

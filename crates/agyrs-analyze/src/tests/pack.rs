@@ -388,6 +388,7 @@ proptest! {
                 bytes: body.len(),
                 tokens_est: body.len() / 4 + 1,
                 body,
+                fallback_skeleton: None,
             })
             .collect();
         let skipped: Vec<SkippedFile> = (0..skipped_count)
@@ -420,4 +421,204 @@ proptest! {
             budget.bytes
         );
     }
+}
+
+#[test]
+fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
+    let dir = TempDirGuard::new("pack_budget_fallback");
+    let mut big_rs = String::from("pub fn api_entry(x: i32) -> i32 {\n    let mut sum = x;\n");
+    for i in 0..180 {
+        big_rs.push_str(&format!("    sum += {i};\n"));
+    }
+    big_rs.push_str("    sum\n}\n\nfn private_helper() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(1, 1); }\n}\n");
+    dir.write("src/a_big.rs", &big_rs);
+    dir.write("src/b_small.rs", "pub fn tiny_ok() -> bool { true }\n");
+
+    let tight_cfg = ToolRuntimeConfig {
+        inline_max_bytes: 2_600,
+        ..ToolRuntimeConfig::default()
+    };
+    let out = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["src".to_string()],
+            compress: PackCompressMode::None,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        tight_cfg,
+        analyzer(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Pack Context: 2/2 files"),
+        "big file should degrade to skeleton and include small sibling:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("skeleton (budget fallback)"),
+        "expected budget fallback marker:\n{}",
+        out.text
+    );
+    assert!(out.text.contains("pub fn tiny_ok()"), "{}", out.text);
+
+    // Non-AST oversized first file still emits truncated head rather than 0/N files, and second fits.
+    let mut huge_md = String::from("# Big Doc\n");
+    for i in 0..300 {
+        huge_md.push_str(&format!("line {i}: padding text for budget test.\n"));
+    }
+    dir.write("docs/a_huge.md", &huge_md);
+    dir.write("docs/b_short.md", "# Short\nhello\n");
+    let md_out = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["docs".to_string()],
+            compress: PackCompressMode::Skeleton,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        tight_cfg,
+        analyzer(),
+    ));
+    assert!(!md_out.is_error, "{}", md_out.text);
+    assert!(
+        !md_out.text.contains("Pack Context: 0/"),
+        "must not abort with 0 files:\n{}",
+        md_out.text
+    );
+
+    // Skeleton mode filters private + #[cfg(test)] when exported symbols exist, and omits --compress hint when already Skeleton.
+    let skel_out = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["src/a_big.rs".to_string()],
+            compress: PackCompressMode::Skeleton,
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!skel_out.is_error, "{}", skel_out.text);
+    assert!(
+        skel_out.text.contains("pub fn api_entry"),
+        "{}",
+        skel_out.text
+    );
+    assert!(
+        !skel_out.text.contains("private_helper") && !skel_out.text.contains("mod tests"),
+        "skeleton must omit private/test symbols when exported items exist:\n{}",
+        skel_out.text
+    );
+
+    let omitted_skel = render_pack_context(
+        &CollectResult {
+            files: vec![
+                PackedFile {
+                    rel_path: "src/a.rs".into(),
+                    origin: PackOrigin::Seed,
+                    lang_fence: "rust",
+                    skeletonized: true,
+                    body: "pub fn a() {}\n".repeat(40),
+                    fallback_skeleton: None,
+                    lines: 40,
+                    bytes: 560,
+                    tokens_est: 140,
+                },
+                PackedFile {
+                    rel_path: "src/b.rs".into(),
+                    origin: PackOrigin::Seed,
+                    lang_fence: "rust",
+                    skeletonized: true,
+                    body: "pub fn b() {}\n".repeat(80),
+                    fallback_skeleton: None,
+                    lines: 80,
+                    bytes: 1120,
+                    tokens_est: 280,
+                },
+            ],
+            skipped: Vec::new(),
+            total_candidates: 2,
+            graph_scanned_files: None,
+            scan_truncated: false,
+            files_capped: false,
+        },
+        PackCompressMode::Skeleton,
+        DualBudget::new(900, 900),
+    );
+    assert!(
+        !omitted_skel.contains("--compress deps|skeleton"),
+        "skeleton omission footer must not suggest --compress deps|skeleton:\n{omitted_skel}"
+    );
+
+    // Regression: when middle huge file is skipped and final file fills right up to budget,
+    // reserve must account for the already-skipped file so omission footer is never dropped.
+    let small_a = "pub fn a() {}\n".repeat(4);
+    let huge_b = "pub fn b() {}\n".repeat(90);
+    let small_c = "pub fn c() {}\n".repeat(4);
+    let skipped_mid_res = CollectResult {
+        files: vec![
+            PackedFile {
+                rel_path: "src/a.rs".into(),
+                origin: PackOrigin::Seed,
+                lang_fence: "rust",
+                skeletonized: false,
+                body: small_a.clone(),
+                fallback_skeleton: None,
+                lines: 4,
+                bytes: small_a.len(),
+                tokens_est: 14,
+            },
+            PackedFile {
+                rel_path: "src/b.rs".into(),
+                origin: PackOrigin::Seed,
+                lang_fence: "rust",
+                skeletonized: false,
+                body: huge_b.clone(),
+                fallback_skeleton: None,
+                lines: 90,
+                bytes: huge_b.len(),
+                tokens_est: 315,
+            },
+            PackedFile {
+                rel_path: "src/c.rs".into(),
+                origin: PackOrigin::Seed,
+                lang_fence: "rust",
+                skeletonized: false,
+                body: small_c.clone(),
+                fallback_skeleton: None,
+                lines: 4,
+                bytes: small_c.len(),
+                tokens_est: 14,
+            },
+        ],
+        skipped: Vec::new(),
+        total_candidates: 3,
+        graph_scanned_files: None,
+        scan_truncated: false,
+        files_capped: false,
+    };
+    let mut saw_one = false;
+    let mut saw_two = false;
+    for cap in (260..=560).step_by(8) {
+        let mid_out = render_pack_context(
+            &skipped_mid_res,
+            PackCompressMode::None,
+            DualBudget::new(cap, cap),
+        );
+        if mid_out.contains("Pack Context: 1/3 files") {
+            saw_one = true;
+            assert!(
+                mid_out.contains("more file(s) omitted"),
+                "cap={cap}: omission footer dropped on 1/3 files:\n{mid_out}"
+            );
+        } else if mid_out.contains("Pack Context: 2/3 files") {
+            saw_two = true;
+            assert!(
+                mid_out.contains("more file(s) omitted"),
+                "cap={cap}: omission footer dropped on 2/3 files:\n{mid_out}"
+            );
+        }
+    }
+    assert!(
+        saw_one && saw_two,
+        "expected cap sweep to hit both 1/3 and 2/3 files (saw_one={saw_one}, saw_two={saw_two})"
+    );
 }

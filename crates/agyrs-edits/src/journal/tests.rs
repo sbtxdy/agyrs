@@ -2432,3 +2432,32 @@ proptest! {
         }
     }
 }
+
+#[tokio::test]
+async fn checkpoint_accepts_json_null_for_optional_booleans_and_strings() {
+    let dir = TestDir::new("checkpoint-null-optionals");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let tx_dir = dir.path().join("private/tx");
+    let _session = Session::open_in(&tx_dir, 64 * 1024).expect("open session");
+
+    let req: Request = serde_json::from_value(json!({
+        "action": "list",
+        "cwd": null,
+        "label": null,
+        "target": null,
+        "paths": null,
+        "dry_run": null,
+        "force": null
+    }))
+    .expect("null optionals must deserialize to defaults");
+    assert!(!req.dry_run && !req.force);
+    assert!(req.label.is_none() && req.target.is_none() && req.paths.is_none());
+
+    let bad = serde_json::from_value::<Request>(json!({
+        "action": "rollback",
+        "target": "last",
+        "dry_run": "true"
+    }));
+    assert!(bad.is_err(), "non-boolean string must still be rejected");
+}

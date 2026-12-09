@@ -10,13 +10,13 @@ pub struct WindowsCodePages {
 }
 
 /// Returns the system's active Windows ANSI code page (`GetACP`).
-pub fn active_code_page() -> u32 {
+pub(super) fn active_code_page() -> u32 {
     // SAFETY: `GetACP` takes no arguments and returns the current ANSI code-page identifier.
     unsafe { GetACP() }
 }
 
 /// Returns the system's active Windows OEM console code page (`GetOEMCP`).
-pub fn oem_code_page() -> u32 {
+fn oem_code_page() -> u32 {
     // SAFETY: `GetOEMCP` takes no arguments and returns the current OEM code-page identifier.
     unsafe { GetOEMCP() }
 }

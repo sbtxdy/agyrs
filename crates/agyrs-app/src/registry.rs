@@ -329,8 +329,20 @@ impl Registry {
                         .map(|e| e.name)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    if matches!(normalized.as_str(), "diff_impact" | "dep_graph") {
-                        let cli = normalized.replace('_', "-");
+                    let moved_cli = match normalized.as_str() {
+                        "diff_impact" => Some("diff-impact"),
+                        "dep_graph" => Some("dep-graph"),
+                        "affected_tests" => Some("affected-tests"),
+                        "symbol_refs" | "refs" => Some("refs"),
+                        "repo_map" => Some("repo-map"),
+                        "pack_context" | "pack" => Some("pack"),
+                        "doctor" => Some("doctor"),
+                        "wsl_doctor" => Some("wsl-doctor"),
+                        "port_listeners" => Some("port-listeners"),
+                        "file_locks" => Some("file-locks"),
+                        _ => None,
+                    };
+                    if let Some(cli) = moved_cli {
                         return CliOutcome::usage_err(format!(
                             "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help'. Enabled tools: {enabled_list}"
                         ));
@@ -759,5 +771,31 @@ mod tests {
         );
         let apply_ok = code.schema(&to_args(&["apply_edits"]));
         assert_eq!(apply_ok.exit_code, 0, "stderr={}", apply_ok.stderr);
+
+        for (target, expected_cli) in [
+            ("diff_impact", "diff-impact"),
+            ("dep_graph", "dep-graph"),
+            ("affected_tests", "affected-tests"),
+            ("affected-tests", "affected-tests"),
+            ("symbol_refs", "refs"),
+            ("refs", "refs"),
+            ("repo_map", "repo-map"),
+            ("pack_context", "pack"),
+            ("pack", "pack"),
+            ("doctor", "doctor"),
+            ("wsl_doctor", "wsl-doctor"),
+            ("port_listeners", "port-listeners"),
+            ("file_locks", "file-locks"),
+        ] {
+            let moved = code.schema(&to_args(&[target]));
+            assert_eq!(moved.exit_code, 2, "target={target}");
+            assert!(
+                moved
+                    .stderr
+                    .contains(&format!("moved to CLI: run 'agyrs {expected_cli} --help'")),
+                "target={target}, stderr={}",
+                moved.stderr
+            );
+        }
     }
 }

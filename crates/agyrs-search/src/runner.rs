@@ -48,7 +48,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub type SearchRuntimeConfig = agyrs_core::ToolRuntimeConfig;
+pub const TOP_LEVEL_KEYS: &[&str] = &["cwd", "queries", "max_chars"];
 
 enum PreparedQuery {
     Ready { header: String, query: SearchQuery },
@@ -849,7 +849,6 @@ pub async fn run_batch_search_with_cancel(
             EXAMPLE_BATCH_SEARCH,
         ));
     };
-    const TOP_LEVEL_KEYS: &[&str] = &["cwd", "queries", "max_chars"];
     let unknown = collect_unknown_key_errors(
         &args_obj,
         TOP_LEVEL_KEYS,

@@ -1450,6 +1450,20 @@ function loadRustSsot() {
     );
   }
 
+  const ipcCodeSpecsMatch = codeToolsSrc.match(
+    /pub\s+const\s+IPC_ONLY_CODE_TOOL_SPECS:\s*&\[IpcCodeToolSpec\]\s*=\s*&\[([\s\S]*?)\];/
+  );
+  const ipcOnlyCodeTools = ipcCodeSpecsMatch
+    ? [...ipcCodeSpecsMatch[1].matchAll(/\bname:\s*"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  if (ipcOnlyCodeTools.length === 0) {
+    addError(
+      "SSOT_TOOLS_PARSE",
+      `Could not parse IPC_ONLY_CODE_TOOL_SPECS tool names from ${codeToolsRel}`,
+      `Keep pub const IPC_ONLY_CODE_TOOL_SPECS in ${codeToolsRel} or update scripts/check-hygiene.mjs.`
+    );
+  }
+
   const shellNamesMatch = shellToolsSrc.match(
     /pub\s+const\s+TOOL_NAMES:\s*\[&str;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/
   );
@@ -1484,10 +1498,91 @@ function loadRustSsot() {
     defaultInlineMaxBytes,
     defaultPluginPreviewBytes,
     codeTools,
+    ipcOnlyCodeTools,
     shellTools,
     codeEager,
     shellEager,
   };
+}
+
+function parseRustStringSlice(src, name, fileRel) {
+  const re = new RegExp(`pub\\s+const\\s+${name}:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`);
+  const m = src.match(re);
+  if (!m) return null;
+  return [...m[1].matchAll(/"([A-Za-z0-9_]+)"/g)].map((x) => x[1]);
+}
+
+export function checkCliOnlyToolsLockstep(ipcOnlyCodeTools, psCliOnlyTools) {
+  const expected = [...ipcOnlyCodeTools, "doctor", "wsl_doctor", "port_listeners", "file_locks"];
+  const diff = diffSets(psCliOnlyTools, expected);
+  if (diff.ok) return [];
+  const details = [];
+  if (diff.missing.length > 0) details.push(`missing=[${diff.missing.join(", ")}]`);
+  if (diff.extra.length > 0) details.push(`extra=[${diff.extra.join(", ")}]`);
+  return [
+    {
+      rule: "SYNC_CLI_ONLY_DRIFT",
+      location: `scripts/sync-plugin.ps1 $CliOnlyTools disagrees with Rust SSOT (${details.join("; ")})`,
+      fix: "Align $CliOnlyTools in scripts/sync-plugin.ps1 with crates/agyrs-mcp/src/tools.rs IPC_ONLY_CODE_TOOL_SPECS + diagnostics.",
+    },
+  ];
+}
+
+export function checkAppBoolEnvLockstep(envFlagsSrc, prodSources) {
+  const issues = [];
+  const appVars = parseRustStringSlice(envFlagsSrc, "APP_BOOL_ENV_VARS", "crates/agyrs-core/src/env_flags.rs");
+  const shellVars = parseRustStringSlice(envFlagsSrc, "SHELL_BOOL_ENV_VARS", "crates/agyrs-core/src/env_flags.rs");
+  if (!appVars || appVars.length === 0 || !shellVars || shellVars.length === 0) {
+    issues.push({
+      rule: "APP_BOOL_ENV_LOCKSTEP",
+      location: "crates/agyrs-core/src/env_flags.rs APP_BOOL_ENV_VARS / SHELL_BOOL_ENV_VARS parsed empty",
+      fix: "Keep APP_BOOL_ENV_VARS and SHELL_BOOL_ENV_VARS populated in crates/agyrs-core/src/env_flags.rs.",
+    });
+    return issues;
+  }
+
+  const allRegistered = new Set([...appVars, ...shellVars]);
+  const constMap = new Map();
+  for (const { text } of prodSources) {
+    for (const m of text.matchAll(/\b(?:pub(?:\(crate\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(AGYRS_[A-Z0-9_]+)"/g)) {
+      constMap.set(m[1], m[2]);
+    }
+  }
+
+  for (const { rel, text } of prodSources) {
+    if (
+      rel === "crates/agyrs-core/src/env_flags.rs" ||
+      rel.startsWith("crates/agyrs-shell/") ||
+      rel.startsWith("crates/agyrs-snapshot/")
+    ) {
+      continue;
+    }
+    const callRe = /\b(?:parse_env_bool|read_optional_env_bool|env_var_is_truthy)\s*\(\s*(?:"(AGYRS_[A-Z0-9_]+)"|([A-Z][A-Z0-9_]*))/g;
+    for (const m of text.matchAll(callRe)) {
+      const envName = m[1] ?? constMap.get(m[2]);
+      if (envName && !allRegistered.has(envName)) {
+        issues.push({
+          rule: "APP_BOOL_ENV_LOCKSTEP",
+          location: `${rel} reads unregistered bool env '${envName}'`,
+          fix: `Register '${envName}' in APP_BOOL_ENV_VARS (crates/agyrs-core/src/env_flags.rs) so Options::parse validates it fail-closed.`,
+        });
+      }
+    }
+  }
+
+  for (const envName of appVars) {
+    const appearsOutsideEnvFlags = prodSources.some(
+      ({ rel, text }) => rel !== "crates/agyrs-core/src/env_flags.rs" && text.includes(`"${envName}"`)
+    );
+    if (!appearsOutsideEnvFlags) {
+      issues.push({
+        rule: "APP_BOOL_ENV_LOCKSTEP",
+        location: `crates/agyrs-core/src/env_flags.rs APP_BOOL_ENV_VARS lists unreferenced '${envName}'`,
+        fix: `Remove dead '${envName}' from APP_BOOL_ENV_VARS or reference it from production code.`,
+      });
+    }
+  }
+  return issues;
 }
 
 function checkReachableExitsAndProvenance(ssot) {
@@ -1542,7 +1637,7 @@ function checkReachableExitsAndProvenance(ssot) {
 
   // 5b. Code engine production string literals must never point at CLI-only MCP tools hidden by default.
   const hiddenDiagHintRe =
-    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|wsl_doctor|diff_impact|dep_graph)`?\b[^"\n]*"/i;
+    /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|wsl_doctor|diff_impact|dep_graph|affected_tests|symbol_refs|repo_map|pack_context)`?\b[^"\n]*"/i;
   for (const crateName of CODE_ENGINE_CRATES) {
     const srcDir = path.join(ROOT, "crates", crateName, "src");
     for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
@@ -1690,6 +1785,12 @@ function checkReachableExitsAndProvenance(ssot) {
         ssot.shellTools,
         "Align $ValidShellTools in scripts/sync-plugin.ps1 with crates/agyrs-shell/src/shared/tools.rs TOOL_NAMES."
       );
+    }
+    const psCliOnly = parsePsStringArray(syncRaw, "CliOnlyTools", "scripts/sync-plugin.ps1");
+    if (psCliOnly) {
+      for (const issue of checkCliOnlyToolsLockstep(ssot.ipcOnlyCodeTools, psCliOnly)) {
+        addError(issue.rule, issue.location, issue.fix);
+      }
     }
 
     if (ssot.defaultPluginPreviewBytes !== null) {
@@ -2050,6 +2151,22 @@ function runCli() {
   checkJsSyntax();
   checkUtf8NoBomAndLf();
   checkReachableExitsAndProvenance(rustSsot);
+  const envFlagsRel = "crates/agyrs-core/src/env_flags.rs";
+  const envFlagsSrc = readUtf8(path.join(ROOT, ...envFlagsRel.split("/")));
+  const boolProdSources = [];
+  for (const crateName of members.map((m) => path.basename(m))) {
+    const srcDir = path.join(ROOT, "crates", crateName, "src");
+    for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
+      if (isTestOnlyRs(rs, srcDir)) continue;
+      const prodText = extractProdEntries(readUtf8(rs))
+        .map((e) => e.rawLine)
+        .join("\n");
+      boolProdSources.push({ rel: toPosix(rs), text: prodText });
+    }
+  }
+  for (const issue of checkAppBoolEnvLockstep(envFlagsSrc, boolProdSources)) {
+    addError(issue.rule, issue.location, issue.fix);
+  }
   checkDocDriftAndOrphans();
 
   if (errors.length > 0) {

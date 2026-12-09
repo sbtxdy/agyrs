@@ -4,7 +4,6 @@ use crate::dep_graph::{DepDirection, expand_dep_closure, load_full_dep_graph};
 use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text, walk_repo_files};
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_lockfile_path, test_base};
-use agyrs_core::paths::rel_posix_under;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol, SkeletonMode};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -49,6 +48,7 @@ pub(crate) struct PackedFile {
     pub lang_fence: &'static str,
     pub skeletonized: bool,
     pub body: String,
+    pub fallback_skeleton: Option<String>,
     pub lines: usize,
     pub bytes: usize,
     pub tokens_est: usize,
@@ -419,55 +419,78 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                     PackCompressMode::Skeleton => true,
                 };
 
-                let (body, skeletonized) = if want_skeleton {
-                    if args.ast_analyzer.is_supported_path(&abs) {
-                        let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) =
-                            args.workspace_engine
-                            && let Some(fp) = fp
-                        {
-                            eng.ast_cache()
-                                .get_or_compute_bundle_canonical(
-                                    &abs,
-                                    fp,
-                                    &normalized,
-                                    args.ast_analyzer,
-                                    AstBundleRequest {
-                                        symbols: true,
-                                        noise_spans: false,
-                                        imports: false,
-                                    },
-                                )
-                                .symbols
-                                .unwrap_or_else(|| Arc::new(Vec::new()))
-                        } else {
-                            let line_vec: Vec<&str> = normalized.split('\n').collect();
-                            Arc::new(args.ast_analyzer.extract_symbols_with_lines(
+                let extract_pack_symbols = || -> Arc<Vec<OutlineSymbol>> {
+                    if let Some(eng) = args.workspace_engine
+                        && let Some(fp) = fp
+                    {
+                        eng.ast_cache()
+                            .get_or_compute_bundle_canonical(
                                 &abs,
+                                fp,
                                 &normalized,
-                                &line_vec,
-                            ))
-                        };
+                                args.ast_analyzer,
+                                AstBundleRequest {
+                                    symbols: true,
+                                    noise_spans: false,
+                                    imports: false,
+                                },
+                            )
+                            .symbols
+                            .unwrap_or_else(|| Arc::new(Vec::new()))
+                    } else {
+                        let line_vec: Vec<&str> = normalized.split('\n').collect();
+                        Arc::new(args.ast_analyzer.extract_symbols_with_lines(
+                            &abs,
+                            &normalized,
+                            &line_vec,
+                        ))
+                    }
+                };
+
+                let (body, skeletonized, fallback_skeleton) = if want_skeleton {
+                    if args.ast_analyzer.is_supported_path(&abs) {
+                        let symbols_arc = extract_pack_symbols();
                         if let Some(skel) = args.ast_analyzer.render_file_skeleton(
                             &abs,
                             &normalized,
                             &symbols_arc,
-                            false,
+                            true,
                             SkeletonMode::Signatures,
                         ) {
-                            (skel, true)
+                            (skel, true, None)
                         } else {
                             (
                                 format!("[no AST symbols extracted; {raw_lines} lines]"),
                                 true,
+                                None,
                             )
                         }
                     } else {
-                        (format!("[non-AST file; {raw_lines} lines]"), true)
+                        (format!("[non-AST file; {raw_lines} lines]"), true, None)
                     }
-                } else if args.line_numbers {
-                    (format_with_line_numbers(&normalized), false)
                 } else {
-                    (normalized.into_owned(), false)
+                    let body = if args.line_numbers {
+                        format_with_line_numbers(&normalized)
+                    } else {
+                        normalized.clone().into_owned()
+                    };
+                    let fallback_skeleton = if body.len() > agyrs_core::limits::MIN_INLINE_MAX_BYTES
+                        && args.ast_analyzer.is_supported_path(&abs)
+                    {
+                        let symbols_arc = extract_pack_symbols();
+                        args.ast_analyzer
+                            .render_file_skeleton(
+                                &abs,
+                                &normalized,
+                                &symbols_arc,
+                                true,
+                                SkeletonMode::Signatures,
+                            )
+                            .filter(|skel| !skel.is_empty() && skel.len() < body.len())
+                    } else {
+                        None
+                    };
+                    (body, false, fallback_skeleton)
                 };
 
                 let bytes = body.len();
@@ -482,6 +505,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                     origin,
                     skeletonized,
                     body,
+                    fallback_skeleton,
                     lines,
                     bytes,
                     tokens_est: estimate_tokens(bytes),
@@ -508,10 +532,6 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
             break;
         }
     }
-
-    // Also include `rel_posix_under` sanity usage note: paths in `target_dirs`/`target_files`
-    // are already pre-normalized via `rel_posix_under` by `pack/mod.rs`.
-    let _ = rel_posix_under;
 
     CollectResult {
         files,
