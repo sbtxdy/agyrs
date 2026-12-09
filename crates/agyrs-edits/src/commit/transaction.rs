@@ -13,15 +13,15 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 
-static COMMIT_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static COMMIT_MUTEX: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn commit_mutex() -> &'static Mutex<()> {
-    COMMIT_MUTEX.get_or_init(|| Mutex::new(()))
+pub(crate) fn commit_mutex() -> &'static Arc<Mutex<()>> {
+    COMMIT_MUTEX.get_or_init(|| Arc::new(Mutex::new(())))
 }
 
 const MAX_BACKUP_FILENAME_BYTES: usize = 200;

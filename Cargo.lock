@@ -76,6 +76,7 @@ dependencies = [
  "serde_json",
  "similar",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

@@ -343,6 +343,27 @@ fn hook_workspace_from_fields(
     candidates.into_iter().next()
 }
 
+fn refine_hook_workspace(ws: PathBuf, path: &std::path::Path) -> PathBuf {
+    if path.is_absolute()
+        && let Some(git_root) = agyrs_core::paths::find_git_root(path.parent().unwrap_or(path))
+        && (agyrs_core::paths::rel_posix_under(&ws, &git_root).is_some()
+            || agyrs_core::paths::rel_posix_under(
+                &agyrs_core::paths::canonicalize_best_effort(&ws),
+                &agyrs_core::paths::canonicalize_best_effort(&git_root),
+            )
+            .is_some())
+        && (agyrs_core::paths::rel_posix_under(&git_root, path).is_some()
+            || agyrs_core::paths::rel_posix_under(
+                &agyrs_core::paths::canonicalize_best_effort(&git_root),
+                &agyrs_core::paths::canonicalize_best_effort(path),
+            )
+            .is_some())
+    {
+        return git_root;
+    }
+    ws
+}
+
 fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, PathBuf)> {
     let trimmed = input.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -361,14 +382,14 @@ fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, PathBuf)> {
             .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
             .unwrap_or_default();
         let ws = hook_workspace_from_fields(cwd, &ws_roots, &path)?;
-        return Some((ws, path));
+        return Some((refine_hook_workspace(ws, &path), path));
     }
     let scanned = scan_truncated_hook_payload(trimmed)?;
     let norm_path = agyrs_core::paths::normalize_msys_path(&scanned.target_path);
     let path = PathBuf::from(norm_path.as_ref());
     let ws_refs: Vec<&str> = scanned.workspace_paths.iter().map(String::as_str).collect();
     let ws = hook_workspace_from_fields(scanned.cwd.as_deref(), &ws_refs, &path)?;
-    Some((ws, path))
+    Some((refine_hook_workspace(ws, &path), path))
 }
 
 pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
@@ -666,5 +687,145 @@ mod contract_snapshot_tests {
             assert!(out.stdout.contains("Usage: agyrs hook-post-tool"));
         }
         assert!(try_hook_help("hook-post-tool", &["hook-post-tool".to_string()]).is_none());
+    }
+
+    #[tokio::test]
+    async fn hook_post_tool_invalidates_subrepo_session_from_parent_workspace_cwd() {
+        use crate::ipc::client::{notify_external_writes_in_dir, try_forward_tool_in_dir};
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
+        use crate::protocol::CodeTools;
+        use crate::tools::register_tools_with_mode;
+        use serde_json::{Map, json};
+        use std::sync::Arc;
+        use tokio::sync::watch;
+
+        let base = std::env::temp_dir().join(format!("agy-subrepo-hook80-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ipc_dir = base.join("rt");
+        let work = base.join("work");
+        let repo_a = work.join("repo-a");
+        let src_dir = repo_a.join("src");
+        let lib_rs = src_dir.join("lib.rs");
+        std::fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        std::fs::create_dir_all(repo_a.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::write(&lib_rs, "pub fn cached_v1() -> i32 { 1 }\n").expect("write v1");
+
+        // Verify resolve_hook_post_tool_target resolves subrepo root when cwd is parent `work`.
+        let hook_payload = json!({
+            "cwd": work,
+            "toolCall": { "args": { "file_path": lib_rs } }
+        })
+        .to_string();
+        let (resolved_ws, resolved_path) =
+            resolve_hook_post_tool_target(&hook_payload).expect("resolve hook target");
+        assert_eq!(resolved_ws, repo_a);
+        assert_eq!(resolved_path, lib_rs);
+
+        // Resident IPC server registers ONLY subrepo `work/repo-a`, NOT parent `work`.
+        let tools = Arc::new(CodeTools::new(
+            register_tools_with_mode(None, false, None),
+            true,
+        ));
+        let (_tx, roots_rx) = watch::channel(vec![repo_a.clone()]);
+        let handle = start_ipc_server_for_tools(
+            Arc::clone(&tools),
+            roots_rx,
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![repo_a.clone()]),
+                plugin_root: None,
+                process_creation_100ns: None,
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        let read_args: Map<String, Value> = json!({
+            "slices": [{ "path": "src/lib.rs" }]
+        })
+        .as_object()
+        .expect("obj")
+        .clone();
+        let search_args = |pat: &str| -> Map<String, Value> {
+            json!({
+                "queries": [{ "type": "text", "pattern": pat }]
+            })
+            .as_object()
+            .expect("obj")
+            .clone()
+        };
+
+        // Warm cache via IPC on subrepo `repo-a`.
+        let warm_read = try_forward_tool_in_dir(
+            "read_slices",
+            &read_args,
+            &repo_a,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("warm read via IPC");
+        assert!(!warm_read.is_error, "{}", warm_read.text);
+        assert!(warm_read.text.contains("cached_v1"), "{}", warm_read.text);
+
+        let warm_search = try_forward_tool_in_dir(
+            "batch_search",
+            &search_args("cached_v1"),
+            &repo_a,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("warm search via IPC");
+        assert!(!warm_search.is_error, "{}", warm_search.text);
+        assert!(
+            warm_search.text.contains("cached_v1"),
+            "{}",
+            warm_search.text
+        );
+
+        // Overwrite file on disk, then invalidate via parent `work` cwd.
+        std::fs::write(&lib_rs, "pub fn updated_v2() -> i32 { 2 }\n").expect("write v2");
+        notify_external_writes_in_dir(&work, &[&lib_rs], Some(&ipc_dir)).await;
+
+        let fresh_read = try_forward_tool_in_dir(
+            "read_slices",
+            &read_args,
+            &repo_a,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("fresh read via IPC");
+        assert!(!fresh_read.is_error, "{}", fresh_read.text);
+        assert!(
+            fresh_read.text.contains("updated_v2"),
+            "expected invalidated fresh read, got: {}",
+            fresh_read.text
+        );
+
+        let fresh_search = try_forward_tool_in_dir(
+            "batch_search",
+            &search_args("updated_v2"),
+            &repo_a,
+            9_800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("fresh search via IPC");
+        assert!(!fresh_search.is_error, "{}", fresh_search.text);
+        assert!(
+            fresh_search.text.contains("updated_v2"),
+            "expected invalidated fresh search, got: {}",
+            fresh_search.text
+        );
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

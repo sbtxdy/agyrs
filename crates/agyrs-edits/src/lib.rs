@@ -20,7 +20,7 @@ use crate::commit::cas::{
     CasVerificationResult, LockBoundaryPolicy, verify_plans_boundaries_under_lock,
     verify_plans_unchanged_on_disk,
 };
-use crate::commit::file_lock::acquire_for_plans;
+use crate::commit::file_lock::{LockAcquireError, acquire_for_plans_cancellable};
 use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
 use crate::parse::validation::{is_outside_cwd_write_allowed, prepare_request_batch};
 use crate::plan::planner::plan_batch_entries;
@@ -42,6 +42,7 @@ use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub use crate::commit::fs_ops::{
     ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, FileIdentity, PlatformFsBackend, query_file_identity,
@@ -287,6 +288,17 @@ fn apply_lock_check(
     Ok(check.fresh_plans)
 }
 
+fn cancelled_before_commit_output(verify_status: VerifyStatus, max_bytes: usize) -> ToolOutput {
+    let out = clamp_output_to_bytes(
+        ToolOutput::err(format!(
+            "Edit cancelled before commit (0 files modified) {}",
+            EditEffects::None.text_tag()
+        )),
+        max_bytes,
+    );
+    with_edit_state(out, EditEffects::None, verify_status)
+}
+
 pub(crate) fn handle_commit_write_error(
     commit_err: crate::commit::CommitWriteError,
     active_plans: &[crate::types::PlannedWrite],
@@ -347,7 +359,16 @@ async fn run_transaction(
         Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
     };
 
+    let verify_status = if batch.verify.is_some() {
+        VerifyStatus::Skipped
+    } else {
+        VerifyStatus::NotRun
+    };
+
     // Phase 1: plan every file in memory and capture CAS snapshots.
+    if services.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return cancelled_before_commit_output(verify_status, max_bytes);
+    }
     let (plans, mut errors) = plan_batch_entries(
         &batch.all_entries,
         plan::planner::HunkOptions {
@@ -361,6 +382,9 @@ async fn run_transaction(
     }
 
     // Phase 1.5: optional Tree-sitter delta syntax preflight (runs for both dry_run and live writes).
+    if services.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return cancelled_before_commit_output(verify_status, max_bytes);
+    }
     let had_phase1_errors = !errors.is_empty();
     let (mut active_plans, mut syntax_warnings, syntax_errors) = if let Some(analyzer) =
         ast_analyzer.as_ref()
@@ -417,19 +441,34 @@ async fn run_transaction(
         let pending_verify =
             batch.verify.is_some() && batch.rollback_on_verify_fail && errors.is_empty();
         let best_effort = batch.best_effort;
-        let verify_status = if batch.verify.is_some() {
-            VerifyStatus::Skipped
-        } else {
-            VerifyStatus::NotRun
-        };
         let writable_roots = batch.writable_roots.clone();
         let canon_base = batch.canon_base.clone();
         let read_only_dirs = batch.read_only_dirs.clone();
         let conflicts_bg = conflicts.clone();
+        let commit_guard = if let Some(cancel) = services.cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return cancelled_before_commit_output(verify_status, max_bytes);
+                }
+                guard = commit_mutex().clone().lock_owned() => guard,
+            }
+        } else {
+            commit_mutex().clone().lock_owned().await
+        };
+        let cancel_bg = services.cancel.cloned();
         let phase2_outcome = tokio::task::spawn_blocking(move || {
-            let _guard = commit_mutex().blocking_lock();
-            let _file_locks = acquire_for_plans(&active_plans)
-                .map_err(|lock_err| format_abort_result(&[lock_err], best_effort, max_bytes))?;
+            let _guard = commit_guard;
+            let _file_locks = match acquire_for_plans_cancellable(&active_plans, cancel_bg.as_ref())
+            {
+                Ok(locks) => locks,
+                Err(LockAcquireError::Cancelled) => {
+                    return Err(cancelled_before_commit_output(verify_status, max_bytes));
+                }
+                Err(LockAcquireError::Failed(lock_err)) => {
+                    return Err(format_abort_result(&[lock_err], best_effort, max_bytes));
+                }
+            };
 
             let active_plans = apply_lock_check(
                 verify_plans_unchanged_on_disk(active_plans, &conflicts_bg),
@@ -450,6 +489,13 @@ async fn run_transaction(
                 &mut errors,
                 &mut syntax_warnings,
             )?;
+
+            if cancel_bg
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(cancelled_before_commit_output(verify_status, max_bytes));
+            }
 
             let receipt =
                 commit_planned_writes(&active_plans, &conflicts_bg).map_err(|commit_err| {

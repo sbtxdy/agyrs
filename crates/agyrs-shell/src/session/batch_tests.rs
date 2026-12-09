@@ -354,6 +354,9 @@ async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
         .await
         .is_err()
     {
+        let _ = crate::shared::require_env_test(
+            "batch_tests: Git Bash unavailable for execute_batch handoff test",
+        );
         return;
     }
     let dir = std::env::temp_dir().join(format!("agyrs-batch-handoff-{}", uuid::Uuid::new_v4()));

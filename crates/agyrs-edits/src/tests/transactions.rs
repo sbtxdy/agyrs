@@ -1006,3 +1006,288 @@ fn partial_commit_rollback_failure_invalidates_workspace_ast_cache() {
         "incomplete rollback (effects: unknown) must invalidate cached paths in WorkspaceEngine"
     );
 }
+
+#[tokio::test]
+async fn apply_edits_cancels_while_waiting_for_file_lock_without_mutating_disk() {
+    use crate::commit::file_lock::acquire_for_paths_with_timeout;
+    use crate::{EditServices, run_apply_edits_with_services};
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TestDir::new("apply-cancel-file-lock");
+    let existing = dir.path().join("existing.txt");
+    let created = dir.path().join("created.txt");
+    fs::write(&existing, "v1\n").expect("seed existing");
+
+    // Hold the sharded file lock slot for the target path before calling apply_edits.
+    let lock_guard = acquire_for_paths_with_timeout(
+        &[existing.as_path(), created.as_path()],
+        Duration::from_secs(5),
+    )
+    .expect("acquire outer file lock");
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let trigger_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_apply_edits_with_services(
+            json!({
+                "edits": [
+                    { "path": "existing.txt", "hunks": [{ "target": "v1", "replacement": "v2" }] },
+                    { "path": "created.txt", "create": "created content\n" }
+                ]
+            }),
+            dir.path(),
+            default_cfg(),
+            None,
+            EditServices {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("cancelled apply_edits must return promptly instead of waiting 10s lock timeout");
+    let elapsed = started.elapsed();
+    trigger_task.await.expect("cancel trigger task");
+
+    assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+    assert!(out.is_error, "expected error output: {}", out.text);
+    assert!(
+        out.text.contains("[effects: none]"),
+        "expected [effects: none] tag, got: {}",
+        out.text
+    );
+    let state = out.structured_content.as_ref().expect("structured state");
+    assert_eq!(state["effects"], "none");
+
+    drop(lock_guard);
+    assert_eq!(
+        fs::read_to_string(&existing).expect("read existing"),
+        "v1\n"
+    );
+    assert!(
+        !created.exists(),
+        "created file must not exist after pre-commit cancellation"
+    );
+}
+
+fn snapshot_tree_and_dirs(
+    root: &Path,
+) -> (
+    std::collections::BTreeMap<String, Vec<u8>>,
+    std::collections::BTreeSet<String>,
+    Vec<String>,
+) {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        files: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        dirs: &mut std::collections::BTreeSet<String>,
+        stray_artifacts: &mut Vec<String>,
+    ) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .expect("under base")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if name.contains(".agy-tmp") || name.contains(".agy-bak") || name.contains(".agy-rb") {
+                stray_artifacts.push(rel.clone());
+            }
+            let meta = fs::symlink_metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                dirs.insert(rel);
+                walk(base, &path, files, dirs, stray_artifacts);
+            } else {
+                files.insert(rel, fs::read(&path).expect("read file"));
+            }
+        }
+    }
+
+    let mut files = std::collections::BTreeMap::new();
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut stray = Vec::new();
+    walk(root, root, &mut files, &mut dirs, &mut stray);
+    (files, dirs, stray)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn atomic_commit_fault_injection_rollback_restores_exact_initial_tree_and_leaves_no_temps(
+        seed_mask in 0u8..32u8,
+        nested_mask in 0u8..32u8,
+        op_specs in proptest::collection::vec((0u8..5u8, 0usize..5usize, 0usize..5usize, proptest::prelude::any::<bool>(), "[a-z0-9]{1,8}"), 1..=5),
+        fail_step_seed in 0usize..32usize,
+    ) {
+        use crate::types::PlanKind;
+
+        let dir = TestDir::new("model-atomic-rollback");
+        let root = dir.path();
+
+        // 5 disjoint logical path slots (some flat, some nested) with mixed initial existence.
+        let mut slot_paths: Vec<String> = Vec::with_capacity(5);
+        for i in 0..5usize {
+            let rel = if (nested_mask & (1 << i)) != 0 {
+                format!("Dir_{i}/Sub/Item_{i}.txt")
+            } else {
+                format!("Item_{i}.txt")
+            };
+            if (seed_mask & (1 << i)) != 0 {
+                let p = root.join(&rel);
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).expect("mkdir seed parent");
+                }
+                fs::write(&p, format!("init_{i}_v0\n")).expect("seed file");
+            }
+            slot_paths.push(rel);
+        }
+
+        // Build 1..=5 non-colliding operations over distinct source/destination slots.
+        let mut used_slots = [false; 5];
+        let mut edits = Vec::new();
+        for (kind_sel, s1, s2, flag, tag) in op_specs {
+            let src = s1 % 5;
+            if used_slots[src] {
+                continue;
+            }
+            let src_rel = &slot_paths[src];
+            let src_exists = (seed_mask & (1 << src)) != 0;
+            match kind_sel % 5 {
+                0 if src_exists => {
+                    used_slots[src] = true;
+                    edits.push(json!({
+                        "path": src_rel,
+                        "hunks": [{ "target": format!("init_{src}_v0"), "replacement": format!("upd_{tag}") }]
+                    }));
+                }
+                1 if !src_exists => {
+                    used_slots[src] = true;
+                    edits.push(json!({
+                        "path": src_rel,
+                        "create": format!("created_{tag}\n")
+                    }));
+                }
+                2 if src_exists => {
+                    used_slots[src] = true;
+                    edits.push(json!({
+                        "path": src_rel,
+                        "delete": true
+                    }));
+                }
+                3 if src_exists => {
+                    let dst = if s2 % 5 == src { (src + 1) % 5 } else { s2 % 5 };
+                    if used_slots[dst] {
+                        continue;
+                    }
+                    let dst_exists = (seed_mask & (1 << dst)) != 0;
+                    if dst_exists && !flag {
+                        continue;
+                    }
+                    used_slots[src] = true;
+                    used_slots[dst] = true;
+                    let dst_rel = &slot_paths[dst];
+                    let mut entry = json!({
+                        "path": src_rel,
+                        "rename_to": dst_rel,
+                        "overwrite": dst_exists
+                    });
+                    if flag {
+                        entry["hunks"] = json!([{ "target": format!("init_{src}_v0"), "replacement": format!("ren_{tag}") }]);
+                    }
+                    edits.push(entry);
+                }
+                4 if src_exists => {
+                    used_slots[src] = true;
+                    let lower_rel = if let Some((parent, name)) = src_rel.rsplit_once('/') {
+                        format!("{parent}/{}", name.to_ascii_lowercase())
+                    } else {
+                        src_rel.to_ascii_lowercase()
+                    };
+                    let mut entry = json!({
+                        "path": src_rel,
+                        "rename_to": lower_rel
+                    });
+                    if flag {
+                        entry["hunks"] = json!([{ "target": format!("init_{src}_v0"), "replacement": format!("case_{tag}") }]);
+                    }
+                    edits.push(entry);
+                }
+                _ => {}
+            }
+        }
+
+        if edits.is_empty() {
+            // Ensure at least one guaranteed mutation op if random slots couldn't pair.
+            let target = &slot_paths[0];
+            if (seed_mask & 1) != 0 {
+                edits.push(json!({ "path": target, "delete": true }));
+            } else {
+                edits.push(json!({ "path": target, "create": "fallback_create\n" }));
+            }
+        }
+
+        let (init_files, init_dirs, _) = snapshot_tree_and_dirs(root);
+
+        let args = json!({ "edits": edits });
+        let batch = prepare_batch_entries(&args, root, default_cfg()).expect("prepare model batch");
+        let (plans, errors) =
+            plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+        proptest::prop_assert!(errors.is_empty(), "plan errors: {:?}", errors);
+
+        let total_hook_steps: usize = plans
+            .iter()
+            .filter(|p| !p.is_no_op)
+            .map(|p| match p.kind {
+                PlanKind::Delete | PlanKind::Write => 1,
+                PlanKind::Rename if p.is_case_only_rename => 1,
+                PlanKind::Rename => 2,
+            })
+            .sum();
+        if total_hook_steps == 0 {
+            return Ok(());
+        }
+        let inject_at = fail_step_seed % total_hook_steps;
+        let mut step_counter = 0usize;
+
+        let commit_err = commit_planned_writes_with_hook(&plans, |_path| {
+            let cur = step_counter;
+            step_counter += 1;
+            if cur == inject_at {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("injected model fault at step {cur}"),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("fault injection hook must abort commit");
+
+        proptest::prop_assert!(
+            commit_err.rollback_failures.is_empty(),
+            "unexpected rollback failures: {:?}",
+            commit_err.rollback_failures
+        );
+
+        let (after_files, after_dirs, stray) = snapshot_tree_and_dirs(root);
+        proptest::prop_assert!(stray.is_empty(), "leftover temp/backup files: {:?}", stray);
+        proptest::prop_assert_eq!(after_files, init_files, "disk file tree diverged after rollback");
+        proptest::prop_assert_eq!(after_dirs, init_dirs, "disk directory set diverged after rollback");
+    }
+}

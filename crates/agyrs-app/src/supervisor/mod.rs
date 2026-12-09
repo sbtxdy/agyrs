@@ -133,6 +133,7 @@ where
         in_flight_client_reqs: HashSet::new(),
         pending_init_reqs: HashSet::new(),
         pending_tools_list_reqs: HashSet::new(),
+        reply_on_cancel_reqs: HashSet::new(),
         outbound_worker_reqs: HashMap::new(),
         pending_host_queue: VecDeque::new(),
         state: ProxyState::Running,

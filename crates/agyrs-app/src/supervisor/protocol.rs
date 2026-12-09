@@ -213,6 +213,7 @@ pub struct QueuedHostFrame {
     pub req_keys: Vec<RequestIdKey>,
     pub init_keys: Vec<RequestIdKey>,
     pub tools_list_keys: Vec<RequestIdKey>,
+    pub reply_on_cancel_keys: Vec<RequestIdKey>,
 }
 
 #[derive(Debug)]
@@ -272,6 +273,7 @@ struct HostItemAccum {
     req_keys: Vec<RequestIdKey>,
     init_keys: Vec<RequestIdKey>,
     tools_list_keys: Vec<RequestIdKey>,
+    reply_on_cancel_keys: Vec<RequestIdKey>,
     roots_list_changed: bool,
 }
 
@@ -282,6 +284,7 @@ impl HostItemAccum {
             req_keys: self.req_keys,
             init_keys: self.init_keys,
             tools_list_keys: self.tools_list_keys,
+            reply_on_cancel_keys: self.reply_on_cancel_keys,
         }
     }
 }
@@ -312,6 +315,7 @@ pub fn inspect_host_frame(
                 req_keys: Vec::new(),
                 init_keys: Vec::new(),
                 tools_list_keys: Vec::new(),
+                reply_on_cancel_keys: Vec::new(),
             }),
             roots_list_changed: false,
         });
@@ -332,6 +336,7 @@ pub fn inspect_host_frame(
                     req_keys: Vec::new(),
                     init_keys: Vec::new(),
                     tools_list_keys: Vec::new(),
+                    reply_on_cancel_keys: Vec::new(),
                 });
                 return Some(plan);
             }
@@ -458,6 +463,16 @@ fn classify_host_item(
                 "tools/list" => {
                     accum.tools_list_keys.push(key.clone());
                 }
+                "tools/call" => {
+                    if let Some(name) = obj
+                        .get("params")
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str)
+                        && matches!(name, "apply_edits" | "checkpoint")
+                    {
+                        accum.reply_on_cancel_keys.push(key.clone());
+                    }
+                }
                 _ => {}
             }
             accum.req_keys.push(key);
@@ -501,6 +516,7 @@ pub fn prune_queued_request(queue: &mut VecDeque<QueuedHostFrame>, target: &Requ
         frame.req_keys.retain(|k| k != target);
         frame.init_keys.retain(|k| k != target);
         frame.tools_list_keys.retain(|k| k != target);
+        frame.reply_on_cancel_keys.retain(|k| k != target);
 
         if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&frame.raw_json) {
             let kept: Vec<Value> = items

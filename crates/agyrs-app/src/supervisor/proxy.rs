@@ -116,6 +116,7 @@ pub(super) struct ProxyCtx<W> {
     pub(super) in_flight_client_reqs: HashSet<RequestIdKey>,
     pub(super) pending_init_reqs: HashSet<RequestIdKey>,
     pub(super) pending_tools_list_reqs: HashSet<RequestIdKey>,
+    pub(super) reply_on_cancel_reqs: HashSet<RequestIdKey>,
     pub(super) outbound_worker_reqs: HashMap<String, (u64, Value)>,
     pub(super) pending_host_queue: VecDeque<QueuedHostFrame>,
     pub(super) state: ProxyState,
@@ -218,6 +219,9 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         for k in frame.tools_list_keys {
             self.pending_tools_list_reqs.insert(k);
         }
+        for k in frame.reply_on_cancel_keys {
+            self.reply_on_cancel_reqs.insert(k);
+        }
         Ok(())
     }
 
@@ -258,6 +262,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         }
         self.pending_init_reqs.clear();
         self.pending_tools_list_reqs.clear();
+        self.reply_on_cancel_reqs.clear();
         if self.outbound_worker_reqs.len() > 256 {
             let cur_gen = self.active.generation;
             self.outbound_worker_reqs.retain(|_, (g, _)| *g == cur_gen);

@@ -99,6 +99,7 @@ impl EditServices {
         entered_at: Instant,
         read_only_dirs: &'a [PathBuf],
         writable_dirs: &'a [PathBuf],
+        cancel: Option<&'a CancellationToken>,
     ) -> EditBindings<'a> {
         EditBindings {
             verify_runner: self
@@ -114,6 +115,7 @@ impl EditServices {
                 .backend
                 .as_ref()
                 .map(|b| b as &dyn agyrs_edits::LockDiagnostics),
+            cancel,
         }
     }
 
@@ -125,10 +127,11 @@ impl EditServices {
         analyzer: Arc<dyn AstAnalyzer>,
         call: ToolCallOverrides,
     ) -> ToolOutput {
+        let cancel = call.cancel.clone();
         let services = {
             let mut services = self.clone();
-            if let (Some(bound), Some(cancel)) = (&mut services.backend, call.cancel) {
-                bound.cancel = cancel;
+            if let (Some(bound), Some(c)) = (&mut services.backend, cancel.as_ref()) {
+                bound.cancel = c.clone();
             }
             services
         };
@@ -143,6 +146,7 @@ impl EditServices {
                 call.entered_at.unwrap_or_else(Instant::now),
                 &[],
                 &writable_dirs,
+                cancel.as_ref(),
             ),
         )
         .await
@@ -222,7 +226,7 @@ impl EditServices {
             cwd,
             config,
             Some(Arc::new(agyrs_outline::TreeSitterAstAnalyzer)),
-            self.bindings(entered_at, read_only_dirs, writable_dirs),
+            self.bindings(entered_at, read_only_dirs, writable_dirs, None),
         )
         .await
     }

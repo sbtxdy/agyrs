@@ -54,7 +54,9 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                 .is_some_and(|k| prune_queued_request(&mut self.pending_host_queue, k));
             if !pruned {
                 if let Some(ref k) = cancel_key {
-                    cancelled_in_flight |= self.in_flight_client_reqs.remove(k);
+                    if !self.reply_on_cancel_reqs.contains(k) {
+                        cancelled_in_flight |= self.in_flight_client_reqs.remove(k);
+                    }
                     self.pending_init_reqs.remove(k);
                     self.pending_tools_list_reqs.remove(k);
                 }
@@ -255,6 +257,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             return false;
         };
         self.in_flight_client_reqs.remove(&key);
+        self.reply_on_cancel_reqs.remove(&key);
 
         let mut rewrote = false;
         if self.pending_init_reqs.remove(&key) && ensure_list_changed_capability(obj) {

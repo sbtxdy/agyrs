@@ -412,9 +412,10 @@ async fn pwsh_admission_probes_real_python_and_demotes_windowsapps_on_path() {
         );
         return;
     };
-    let Some(expected_py_dir) = expected_py.parent().map(Path::to_path_buf) else {
-        return;
-    };
+    let expected_py_dir = expected_py
+        .parent()
+        .map(Path::to_path_buf)
+        .expect("python exe has parent dir");
 
     let ws = StaticWorkspaceProvider::new(std::env::temp_dir());
     let mut req = sample_req("python --version", None);

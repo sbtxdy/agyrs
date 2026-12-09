@@ -134,6 +134,18 @@ fn capture_text(channel: &OutputChannel, cap: usize, decode: PreviewDecoder) -> 
     )
 }
 
+fn sanitize_inline_verify_env(env: &mut Vec<(String, String)>) {
+    env.retain(|(key, _)| {
+        !key.eq_ignore_ascii_case("AGYRS_IPC_ENDPOINT")
+            && !key.eq_ignore_ascii_case("AGYRS_IPC_TOKEN")
+            && !key.eq_ignore_ascii_case("AGYRS_NO_IPC")
+    });
+    env.push(("AGYRS_NO_IPC".to_owned(), "1".to_owned()));
+    if !env.iter().any(|(key, _)| key.eq_ignore_ascii_case("CI")) {
+        env.push(("CI".to_owned(), "1".to_owned()));
+    }
+}
+
 struct VerifyInFlightGuard {
     service: Arc<ExecutionService>,
 }
@@ -296,9 +308,7 @@ impl ExecutionService {
             }
         };
         let mut env = build_child_env(bash.as_ref(), None, bash.is_some()).vars;
-        if !env.iter().any(|(key, _)| key.eq_ignore_ascii_case("CI")) {
-            env.push(("CI".to_owned(), "1".to_owned()));
-        }
+        sanitize_inline_verify_env(&mut env);
         let cap = req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES);
         let stdout = preview_channel(cap);
         let stderr = preview_channel(cap);
@@ -510,6 +520,97 @@ impl ExecutionService {
             capture_truncated: stdout_truncated || stderr_truncated,
             error,
         }
+    }
+}
+
+#[cfg(test)]
+mod ipc_env_tests {
+    use super::*;
+    use crate::jobs::AuditTarget;
+    use crate::session::ExecutionServiceConfig;
+    use uuid::Uuid;
+
+    #[test]
+    fn sanitize_inline_verify_env_strips_ipc_vars_case_insensitively_and_sets_no_ipc() {
+        let mut env = vec![
+            ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
+            (
+                "AGYRS_IPC_ENDPOINT".to_owned(),
+                r"\\.\pipe\agyrs-ipc-1".to_owned(),
+            ),
+            ("agyrs_ipc_token".to_owned(), "secret-tok".to_owned()),
+            ("AGYRS_NO_IPC".to_owned(), "0".to_owned()),
+            ("agyrs_no_ipc".to_owned(), "false".to_owned()),
+        ];
+        sanitize_inline_verify_env(&mut env);
+
+        assert!(!env.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("AGYRS_IPC_ENDPOINT")
+                || k.eq_ignore_ascii_case("AGYRS_IPC_TOKEN")
+        }));
+        let no_ipc: Vec<&str> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("AGYRS_NO_IPC"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(no_ipc, vec!["1"]);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("CI") && v == "1")
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_verify_child_process_receives_no_ipc_and_no_endpoint_or_token() {
+        let dir = std::env::temp_dir().join(format!("agyrs-verify-ipc-env-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let svc = ExecutionService::with_config(ExecutionServiceConfig {
+            audit_target: AuditTarget::Disabled,
+            reachable_exits: Some(ReachableExits::cli_only()),
+            ..Default::default()
+        });
+        let req = InlineVerifyRequest {
+            runtime: None,
+            foreground_wait_ms: None,
+            command: if detect_bash(false, Duration::from_secs(3), CancellationToken::new())
+                .await
+                .is_ok()
+            {
+                "printf 'NO_IPC=%s EP=%s TOK=%s' \"$AGYRS_NO_IPC\" \"${AGYRS_IPC_ENDPOINT:-unset}\" \"${AGYRS_IPC_TOKEN:-unset}\"".to_owned()
+            } else {
+                "echo NO_IPC=%AGYRS_NO_IPC% EP=%AGYRS_IPC_ENDPOINT% TOK=%AGYRS_IPC_TOKEN%"
+                    .to_owned()
+            },
+            cwd: dir.clone(),
+            deadline: Instant::now() + Duration::from_secs(15),
+            capture_bytes: 512,
+            retain_log: false,
+        };
+        let out = svc
+            .execute_inline_verify(req, CancellationToken::new())
+            .await;
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        let trimmed = out.stdout.trim();
+        assert!(
+            trimmed.contains("NO_IPC=1"),
+            "expected AGYRS_NO_IPC=1 in child env, got: {trimmed:?}"
+        );
+        assert!(
+            !trimmed.contains(r"\\.\pipe\"),
+            "unexpected IPC pipe leaked into child env: {trimmed:?}"
+        );
+        if trimmed.contains("EP=") {
+            assert!(
+                trimmed.contains("EP=unset") || trimmed.contains("EP=%AGYRS_IPC_ENDPOINT%"),
+                "unexpected AGYRS_IPC_ENDPOINT in child env: {trimmed:?}"
+            );
+            assert!(
+                trimmed.contains("TOK=unset") || trimmed.contains("TOK=%AGYRS_IPC_TOKEN%"),
+                "unexpected AGYRS_IPC_TOKEN in child env: {trimmed:?}"
+            );
+        }
+        svc.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

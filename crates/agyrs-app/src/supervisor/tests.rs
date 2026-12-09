@@ -2534,3 +2534,382 @@ async fn roots_list_changed_invalidates_cached_roots_before_crash_recovery() {
 
     host.close().await;
 }
+
+#[tokio::test]
+async fn supervisor_keeps_cancelled_mutating_tool_in_flight_until_worker_reply_or_crash() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    let w1_call_started = Arc::new(Notify::new());
+    let w1_cancel_seen = Arc::new(Notify::new());
+    let w1_release_reply = Arc::new(Notify::new());
+    let w1_replied = Arc::new(AtomicBool::new(false));
+    let w1_seen_drain_before_reply = Arc::new(AtomicBool::new(false));
+
+    let w1_started = Arc::clone(&w1_call_started);
+    let w1_cancel = Arc::clone(&w1_cancel_seen);
+    let w1_release = Arc::clone(&w1_release_reply);
+    let w1_replied_flag = Arc::clone(&w1_replied);
+    let w1_drain_flag = Arc::clone(&w1_seen_drain_before_reply);
+    let w1_script: ScriptFn = Arc::new(move |pid, read_half, mut write_half| {
+        let started = Arc::clone(&w1_started);
+        let cancelled = Arc::clone(&w1_cancel);
+        let release = Arc::clone(&w1_release);
+        let replied = Arc::clone(&w1_replied_flag);
+        let drain_before = Arc::clone(&w1_drain_flag);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            let (tx_out, mut rx_out) = mpsc::channel::<String>(16);
+            let writer_task = tokio::spawn(async move {
+                while let Some(msg) = rx_out.recv().await {
+                    if write_framed(&mut write_half, WireFormat::Ndjson, msg)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/cancelled" {
+                    cancelled.notify_one();
+                    continue;
+                }
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+                match method {
+                    "initialize" => {
+                        let _ = tx_out
+                            .send(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-11-25",
+                                        "capabilities": { "tools": { "listChanged": false } },
+                                        "serverInfo": { "name": "agyrs", "version": "4.0.0" }
+                                    }
+                                })
+                                .to_string(),
+                            )
+                            .await;
+                    }
+                    "tools/list" => {
+                        let _ = tx_out
+                            .send(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "tools": [{"name": "apply_edits"}, {"name": "checkpoint"}] }
+                                })
+                                .to_string(),
+                            )
+                            .await;
+                    }
+                    "tools/call" => {
+                        started.notify_one();
+                        let tx_reply = tx_out.clone();
+                        let rel = Arc::clone(&release);
+                        let rep = Arc::clone(&replied);
+                        tokio::spawn(async move {
+                            rel.notified().await;
+                            rep.store(true, Ordering::SeqCst);
+                            let _ = tx_reply
+                                .send(
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "content": [{ "type": "text", "text": "rolled back" }],
+                                            "isError": true
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                        });
+                    }
+                    "agyrs/drainStatus" => {
+                        if !replied.load(Ordering::SeqCst) {
+                            drain_before.store(true, Ordering::SeqCst);
+                        }
+                        let _ = tx_out
+                            .send(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "active_jobs": 0,
+                                        "running_foreground": 0,
+                                        "in_flight_requests": 0,
+                                        "has_checkpoints": false,
+                                        "pid": pid
+                                    }
+                                })
+                                .to_string(),
+                            )
+                            .await;
+                    }
+                    "ping" => {
+                        let _ = tx_out
+                            .send(
+                                json!({"jsonrpc": "2.0", "id": id, "result": { "pid": pid }})
+                                    .to_string(),
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+            drop(tx_out);
+            let _ = writer_task.await;
+        })
+    });
+
+    let w2_call_started = Arc::new(Notify::new());
+    let w2_cancel_seen = Arc::new(Notify::new());
+    let w2_started = Arc::clone(&w2_call_started);
+    let w2_cancel = Arc::clone(&w2_cancel_seen);
+    let w2_script: ScriptFn = Arc::new(move |pid, read_half, mut write_half| {
+        let started = Arc::clone(&w2_started);
+        let cancelled = Arc::clone(&w2_cancel);
+        Box::pin(async move {
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/cancelled" {
+                    cancelled.notify_one();
+                    // Simulate worker crash mid-rollback without sending a JSON-RPC reply.
+                    break;
+                }
+                let Some(id) = val.get("id").cloned() else {
+                    continue;
+                };
+                match method {
+                    "initialize" => {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-11-25",
+                                    "capabilities": { "tools": { "listChanged": false } },
+                                    "serverInfo": { "name": "agyrs", "version": "4.0.0" }
+                                }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    }
+                    "tools/list" => {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": [{"name": "apply_edits"}, {"name": "checkpoint"}] }
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    }
+                    "tools/call" => {
+                        started.notify_one();
+                    }
+                    "ping" => {
+                        let _ = write_framed(
+                            &mut write_half,
+                            WireFormat::Ndjson,
+                            json!({"jsonrpc": "2.0", "id": id, "result": { "pid": pid }})
+                                .to_string(),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        })
+    });
+
+    let jobs = Arc::new(AtomicU64::new(0));
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((811, Some("s1".into()), w1_script)),
+        Ok((812, Some("s2".into()), w2_script)),
+        Ok((
+            813,
+            Some("s3".into()),
+            scripted_worker(
+                vec![
+                    json!({"name": "apply_edits"}),
+                    json!({"name": "checkpoint"}),
+                ],
+                Arc::clone(&jobs),
+                "normal",
+            ),
+        )),
+    ]));
+    let mut host = ProxyHost::start(spawner).await;
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+
+    // 1. Cancelled `apply_edits` must remain tracked in `in_flight_client_reqs` until worker replies.
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 60, "method": "tools/call", "params": {"name": "apply_edits", "arguments": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), w1_call_started.notified())
+        .await
+        .unwrap();
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 60}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), w1_cancel_seen.notified())
+        .await
+        .unwrap();
+
+    let (stx, srx) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Status(StatusRequest { reply: stx }))
+        .await
+        .unwrap();
+    let st = timeout(Duration::from_secs(3), srx).await.unwrap().unwrap();
+    assert_eq!(
+        st.running_foreground,
+        Some(1),
+        "cancelled apply_edits must remain in supervisor in_flight_client_reqs"
+    );
+
+    // Initiate Reload while cancelled apply_edits is still rolling back -> stays in Draining, does NOT probe early.
+    let (rtx, mut rrx) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: false,
+            reply: rtx,
+        }))
+        .await
+        .unwrap();
+    let (stx2, srx2) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Status(StatusRequest { reply: stx2 }))
+        .await
+        .unwrap();
+    let st2 = timeout(Duration::from_secs(3), srx2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(st2.state, "draining");
+    assert_eq!(st2.running_foreground, Some(1));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(rrx.try_recv().is_err(), "reload must wait during draining");
+    assert!(
+        !w1_seen_drain_before_reply.load(Ordering::SeqCst),
+        "supervisor must not probe drainStatus before cancelled apply_edits replies"
+    );
+
+    // Worker replies for cancelled apply_edits -> host gets reply & supervisor swaps cleanly to W2.
+    w1_release_reply.notify_one();
+    let reply60 = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    assert_eq!(reply60["id"], 60);
+    assert_eq!(reply60["result"]["isError"], true);
+
+    let reloaded = timeout(Duration::from_secs(3), rrx).await.unwrap().unwrap();
+    assert!(reloaded.ok, "unexpected reload error: {:?}", reloaded.error);
+    assert_eq!(reloaded.status, "reloaded");
+    assert_eq!(reloaded.new_worker_pid, Some(812));
+
+    // 2. Cancelled `checkpoint` where worker crashes mid-rollback must still emit -32603 to host with id.
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "checkpoint", "arguments": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), w2_call_started.notified())
+        .await
+        .unwrap();
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 61}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(3), w2_cancel_seen.notified())
+        .await
+        .unwrap();
+
+    let crash_err = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    assert_eq!(
+        crash_err["id"], 61,
+        "crash during cancelled checkpoint must return -32603 with original id: {crash_err}"
+    );
+    assert_eq!(crash_err["error"]["code"], -32603);
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 62, "method": "ping", "params": {}}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["result"]["pid"],
+        813
+    );
+
+    host.close().await;
+}

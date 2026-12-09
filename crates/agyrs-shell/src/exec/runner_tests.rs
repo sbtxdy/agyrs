@@ -536,6 +536,10 @@ async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears
         .expect("fallback to bash must succeed when direct spawn misses");
         let fb_snap = fallback.wait_settled().await;
         assert_ne!(fb_snap.exit_code, 0);
+    } else {
+        let _ = crate::shared::require_env_test(
+            "runner_tests: Git Bash unavailable for direct-spawn cache invalidation fallback test",
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);

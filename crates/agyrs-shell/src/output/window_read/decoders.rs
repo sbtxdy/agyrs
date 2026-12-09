@@ -84,8 +84,17 @@ where
         (pos + if pair { 4 } else { 2 }).min(limit)
     };
 
+    // When `min_offset` cuts mid-surrogate-pair, `base` cannot look back before `min_offset`,
+    // leaving an orphaned low surrogate at `view[0..2]`. Skip it so valid UTF-16LE never emits U+FFFD.
+    let floor_min =
+        if base > 0 && base == min_offset && limit >= 2 && (0xDC..=0xDF).contains(&view[1]) {
+            2
+        } else {
+            0
+        };
+
     let seek = (effective_req - base) as usize;
-    let mut start = floor(seek);
+    let mut start = floor(seek).max(floor_min);
     let mut end = limit;
     let signature = if base == 0 && starts_with_utf16_bom(&view) {
         2
@@ -97,11 +106,11 @@ where
         if start < seek && next(start) < limit {
             start = next(start);
         }
-        if start == limit && limit > 0 {
-            start = floor(limit - 1);
+        if start == limit && limit > floor_min {
+            start = floor(limit - 1).max(floor_min);
         }
     } else if start < limit {
-        end = floor((start + cap).min(limit));
+        end = floor((start + cap).min(limit)).max(start);
         if end == start {
             end = next(start);
         }

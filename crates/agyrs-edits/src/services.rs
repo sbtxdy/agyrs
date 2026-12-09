@@ -56,6 +56,7 @@ pub struct EditServices<'a> {
     pub entered_at: Option<Instant>,
     pub command_execution_allowed: bool,
     pub lock_diagnostics: Option<&'a dyn LockDiagnostics>,
+    pub cancel: Option<&'a tokio_util::sync::CancellationToken>,
 }
 
 impl Default for EditServices<'_> {
@@ -68,6 +69,7 @@ impl Default for EditServices<'_> {
             entered_at: None,
             command_execution_allowed: true,
             lock_diagnostics: None,
+            cancel: None,
         }
     }
 }
