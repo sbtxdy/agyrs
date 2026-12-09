@@ -3,9 +3,9 @@
 use super::{MockAstAnalyzer, TempWorkspace};
 use crate::parse::types::{SearchQuery, SearchQueryType, TextSearchResult};
 use crate::render::format::format_text_or_regex_section;
-use crate::{SearchRuntimeConfig, run_batch_search};
-use agyrs_core::AstAnalyzer;
+use crate::run_batch_search;
 use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::{AstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -48,7 +48,7 @@ async fn ast_filters_recount_in_count_files_with_matches_and_summary_modes() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -107,7 +107,7 @@ async fn ast_filter_candidate_pool_expansion_prevents_premature_truncation() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -146,7 +146,7 @@ async fn ast_filter_in_loop_reaches_code_past_many_comments_and_rejects_bad_bool
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -188,7 +188,7 @@ async fn ast_filter_in_loop_reaches_code_past_many_comments_and_rejects_bad_bool
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -239,7 +239,7 @@ async fn ast_filter_in_loop_finds_definition_past_many_ref_files_across_batches(
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -313,7 +313,7 @@ async fn ast_filter_in_loop_respects_mtime_order_and_truncates_on_surviving_matc
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -378,7 +378,7 @@ async fn count_mode_with_enclosing_renders_per_symbol_breakdown() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -470,7 +470,7 @@ async fn multiline_ast_enclosing_and_role_count_summary_preserve_true_match_coun
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -567,7 +567,7 @@ async fn summary_mode_with_enclosing_reports_def_and_ref_counts() {
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -575,7 +575,7 @@ async fn summary_mode_with_enclosing_reports_def_and_ref_counts() {
     let hot = run_batch_search(
         payload,
         &ws.root,
-        SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
         analyzer,
     )
     .await;
@@ -650,7 +650,7 @@ async fn ast_filtered_matches_downgrade_to_context_lines_when_context_lines_nonz
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -658,7 +658,7 @@ async fn ast_filtered_matches_downgrade_to_context_lines_when_context_lines_nonz
     let hot = run_batch_search(
         payload,
         &ws.root,
-        SearchRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
         analyzer,
     )
     .await;

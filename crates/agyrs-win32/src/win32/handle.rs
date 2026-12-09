@@ -80,17 +80,17 @@ impl fmt::Debug for OwnedHandle {
 }
 
 /// Encodes a Rust UTF-8 string as a NUL-terminated UTF-16 vector for Win32 `W` APIs.
-pub fn to_wide_null(s: &str) -> Vec<u16> {
+pub(super) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Encodes an `OsStr` as a NUL-terminated UTF-16 vector, preserving Windows wide paths losslessly.
-pub fn os_str_to_wide_null(s: &OsStr) -> Vec<u16> {
+pub(super) fn os_str_to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Decodes a UTF-16 slice into a `String`, stopping at the first NUL code unit if present.
-pub fn from_wide_slice(slice: &[u16]) -> String {
+pub(super) fn from_wide_slice(slice: &[u16]) -> String {
     let end = slice
         .iter()
         .position(|&unit| unit == 0)

@@ -11,8 +11,6 @@ mod workspace_io;
 #[cfg(test)]
 mod tests;
 
-pub type AnalyzeRuntimeConfig = agyrs_core::ToolRuntimeConfig;
-
 pub use dep_graph::{
     DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, EXAMPLE_DEP_GRAPH, MAX_DEP_GRAPH_DEPTH,
     MAX_DEP_GRAPH_PATHS, MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph,
@@ -38,6 +36,70 @@ pub use repo_map::{
     run_repo_map, run_repo_map_request,
 };
 
+/// Typed parameters for `affected_tests` (`agyrs affected-tests`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct AffectedTestsRequest {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    pub staged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+}
+
+/// Parses an `affected_tests` JSON object into [`AffectedTestsRequest`].
+pub fn parse_affected_tests_from_json(
+    args: &serde_json::Value,
+) -> Result<AffectedTestsRequest, agyrs_core::ToolOutput> {
+    let empty = serde_json::Map::new();
+    let obj = match args {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => &empty,
+        _ => {
+            return Err(agyrs_core::ToolOutput::err(
+                "Error: 'affected_tests' arguments must be a JSON object.",
+            ));
+        }
+    };
+    const KEYS: &[&str] = &["cwd", "paths", "base", "staged", "max_chars"];
+    workspace_io::reject_unknown_keys(obj, KEYS, "affected_tests")?;
+    let staged = agyrs_core::args::parse_strict_optional_bool(obj.get("staged"), "staged")
+        .map_err(agyrs_core::ToolOutput::err)?
+        .unwrap_or(false);
+    let max_chars =
+        agyrs_core::args::parse_strict_optional_usize(obj.get("max_chars"), "max_chars")
+            .map_err(agyrs_core::ToolOutput::err)?;
+    let base = match obj.get("base") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => (!s.trim().is_empty()).then(|| s.clone()),
+        Some(_) => {
+            return Err(agyrs_core::ToolOutput::err(
+                "Error: 'base' must be a git ref or range string.",
+            ));
+        }
+    };
+    let paths = match obj.get("paths") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(raw) => {
+            let opts = agyrs_core::args::PathListOptions {
+                tool_name: "affected_tests",
+                example_json: r#"{"paths":["src/lib.rs"]}"#,
+                fallback_advice: "supply file paths or a valid git diff scope.",
+                max_items: MAX_DIFF_IMPACT_PATHS,
+                item_label: "path string",
+            };
+            agyrs_core::args::parse_path_list(raw, &opts).map_err(agyrs_core::ToolOutput::err)?
+        }
+    };
+    Ok(AffectedTestsRequest {
+        paths,
+        base,
+        staged,
+        max_chars,
+    })
+}
+
 /// Query explicit paths without Git, or reuse diff analysis to select the changed paths.
 pub async fn run_affected_tests(
     paths: Vec<String>,
@@ -58,7 +120,37 @@ pub async fn run_affected_tests_request(
     config: agyrs_core::ToolRuntimeConfig,
     analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
 ) -> agyrs_core::ToolOutput {
-    run_affected_tests_inner(paths, base, staged, None, cwd, config, analyzer).await
+    run_affected_tests_request_with_budget(
+        AffectedTestsRequest {
+            paths,
+            base,
+            staged,
+            max_chars: None,
+        },
+        cwd,
+        config,
+        analyzer,
+    )
+    .await
+}
+
+/// Executes [`AffectedTestsRequest`] including explicit `max_chars` budget overrides.
+pub async fn run_affected_tests_request_with_budget(
+    request: AffectedTestsRequest,
+    cwd: &std::path::Path,
+    config: agyrs_core::ToolRuntimeConfig,
+    analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
+) -> agyrs_core::ToolOutput {
+    run_affected_tests_inner(
+        request.paths,
+        request.base,
+        request.staged,
+        request.max_chars,
+        cwd,
+        config,
+        analyzer,
+    )
+    .await
 }
 
 /// JSON-dispatched entrypoint for `affected_tests` (used by resident IPC forwarding).
@@ -68,53 +160,11 @@ pub async fn run_affected_tests_json(
     config: agyrs_core::ToolRuntimeConfig,
     analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
 ) -> agyrs_core::ToolOutput {
-    let empty = serde_json::Map::new();
-    let obj = match &args {
-        serde_json::Value::Object(map) => map,
-        serde_json::Value::Null => &empty,
-        _ => {
-            return agyrs_core::ToolOutput::err(
-                "Error: 'affected_tests' arguments must be a JSON object.",
-            );
-        }
+    let request = match parse_affected_tests_from_json(&args) {
+        Ok(req) => req,
+        Err(err_out) => return err_out,
     };
-    const KEYS: &[&str] = &["cwd", "paths", "base", "staged", "max_chars"];
-    if let Err(err_out) = workspace_io::reject_unknown_keys(obj, KEYS, "affected_tests") {
-        return err_out;
-    }
-    let staged = match agyrs_core::args::parse_strict_optional_bool(obj.get("staged"), "staged") {
-        Ok(v) => v.unwrap_or(false),
-        Err(msg) => return agyrs_core::ToolOutput::err(msg),
-    };
-    let max_chars =
-        match agyrs_core::args::parse_strict_optional_usize(obj.get("max_chars"), "max_chars") {
-            Ok(v) => v,
-            Err(msg) => return agyrs_core::ToolOutput::err(msg),
-        };
-    let base = match obj.get("base") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => (!s.trim().is_empty()).then(|| s.clone()),
-        Some(_) => {
-            return agyrs_core::ToolOutput::err("Error: 'base' must be a git ref or range string.");
-        }
-    };
-    let paths = match obj.get("paths") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(raw) => {
-            let opts = agyrs_core::args::PathListOptions {
-                tool_name: "affected_tests",
-                example_json: r#"{"paths":["src/lib.rs"]}"#,
-                fallback_advice: "supply file paths or a valid git diff scope.",
-                max_items: MAX_DIFF_IMPACT_PATHS,
-                item_label: "path string",
-            };
-            match agyrs_core::args::parse_path_list(raw, &opts) {
-                Ok(v) => v,
-                Err(msg) => return agyrs_core::ToolOutput::err(msg),
-            }
-        }
-    };
-    run_affected_tests_inner(paths, base, staged, max_chars, cwd, config, analyzer).await
+    run_affected_tests_request_with_budget(request, cwd, config, analyzer).await
 }
 
 async fn run_affected_tests_inner(

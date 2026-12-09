@@ -451,6 +451,7 @@ fn pack_diagnostic_headers(
     Some(best)
 }
 
+#[cfg(test)]
 fn compact_failure_lines(lines: &[String], max_chars: usize, max_bytes: usize) -> String {
     compact_failure_lines_with_cwd(lines, max_chars, max_bytes, None)
 }
@@ -637,13 +638,14 @@ fn compact_failure_lines_with_cwd(
     }
 }
 
-pub fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String {
+#[cfg(test)]
+fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String {
     compact_failure_lines(lines, max_chars, max_chars.saturating_mul(4))
 }
 
-pub use agyrs_core::process::describe_fatal_exit_code;
+use agyrs_core::process::describe_fatal_exit_code;
 
-pub fn format_exit_failure_label(exit_code: Option<i32>) -> String {
+pub(crate) fn format_exit_failure_label(exit_code: Option<i32>) -> String {
     describe_fatal_exit_code(exit_code).map_or_else(
         || exit_code.map_or_else(|| "exit err".to_string(), |c| format!("exit {c}")),
         str::to_string,

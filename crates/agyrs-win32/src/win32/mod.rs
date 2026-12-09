@@ -19,20 +19,19 @@ mod reparse;
 mod spawn;
 mod tcp;
 
-pub use codepage::{WindowsCodePages, active_code_page, oem_code_page, system_code_pages};
+pub use codepage::{WindowsCodePages, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FileLockOwner, FileLocksInfo, query_file_locks};
 pub use fs_native::{WinFileIdentity, file_identity_and_links, replace_file_posix};
-pub use handle::{OwnedHandle, from_wide_slice, to_wide_null};
+pub use handle::OwnedHandle;
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
 pub use proc_info::{ProcessMetadata, query_process_metadata, query_process_names};
 pub use registry::{RegistryPathSnapshot, read_long_paths_enabled, read_registry_paths};
 pub use reparse::read_link_or_app_exec_target;
 pub use spawn::{
-    SpawnSpec, SpawnedProcess, is_process_alive, quote_win32_arg, resolve_working_directory,
-    spawn_cmd_command, spawn_process, spawn_process_no_console, terminate_process_handle,
-    wait_process_handle, wait_process_handle_timeout,
+    SpawnSpec, SpawnedProcess, spawn_cmd_command, spawn_process, spawn_process_no_console,
+    terminate_process_handle, wait_process_handle, wait_process_handle_timeout,
 };
 pub use tcp::{
     PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, lookup_port_owner,
@@ -169,7 +168,7 @@ mod tests {
     #[test]
     fn basic_process_and_locale_queries_work() {
         suppress_wer_dialogs();
-        assert!(active_code_page() > 0);
+        assert!(codepage::active_code_page() > 0);
         assert!(!is_pid_alive(0));
         assert!(!is_owned_pid_alive(0));
         assert!(process_start_ms(0).is_none());

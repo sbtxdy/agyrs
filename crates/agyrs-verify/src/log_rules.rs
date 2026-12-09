@@ -18,7 +18,6 @@ pub enum FailureLineSignal {
 
 use crate::terminal_norm::for_each_normalized_line;
 pub use crate::terminal_norm::normalize_terminal_output;
-pub use agyrs_core::budget::strip_ansi;
 
 macro_rules! static_re {
     ($pat:expr) => {{
@@ -883,6 +882,7 @@ pub(crate) fn normalize_and_fold_failure_lines(stdout: &str, stderr: &str) -> Ve
     folder.finish()
 }
 
+#[cfg(test)]
 pub fn fold_green_build_phase_lines(lines: &[String]) -> Vec<String> {
     let foldable_end = lines.len().saturating_sub(PROTECTED_TAIL_LINES);
     if foldable_end < MIN_FOLD_RUN_LINES {

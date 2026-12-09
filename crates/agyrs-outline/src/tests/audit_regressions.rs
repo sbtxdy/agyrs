@@ -1,6 +1,6 @@
 use super::{TempWorkspace, block_on, extract};
-use crate::{OutlineRuntimeConfig, TreeSitterAstAnalyzer, run_quick_outline};
-use agyrs_core::AstAnalyzer;
+use crate::{TreeSitterAstAnalyzer, run_quick_outline};
+use agyrs_core::{AstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::path::Path;
 
@@ -24,7 +24,7 @@ fn rust_cfg_attr_before_long_doc_block_preserves_signature_and_doc_summary() {
     let out = block_on(run_quick_outline(
         json!({ "paths": ["platform.rs"], "signatures": true }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
     assert!(out.text.contains("/// Doc detail line 1."), "{}", out.text);
@@ -360,7 +360,7 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
     let out = block_on(run_quick_outline(
         json!({ "paths": ["cache.go"], "filter": "Cache.Get" }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
     assert!(
@@ -478,7 +478,7 @@ fn filter_treats_path_literals_as_substring_and_slash_regex_as_regex() {
         "routes.md",
         "# Route /api/ui\n# Route /v1/users/list\n# Route /v1/users/ui\n# getUser\n# GET_ALL\n# setUser\n",
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let api_ui = block_on(run_quick_outline(
         json!({ "paths": ["routes.md"], "filter": "/api/ui" }),
@@ -639,7 +639,7 @@ function fetchItems(
             "signatures": true
         }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
 
@@ -714,7 +714,7 @@ fn filter_matches_code_symbol_literals_without_regex_misinterpretation() {
         "steps.md",
         "# Step (1)\n# Step 1\n# Engine\n# start\n# stop\n# getUser\n# setUser\n# Route /api/ui\n",
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let rs_test = block_on(run_quick_outline(
         json!({ "paths": ["unit.rs"], "filter": "#[test]" }),
@@ -1293,7 +1293,7 @@ fn quick_outline_binds_ast_cache_entry_to_handle_fingerprint_without_toctou_pois
     ws.write("b.rs", "pub fn clean_b() -> u32 { 7 }\n");
     let abs_b = ws.dir.join("b.rs");
     let fp_b = FileFingerprint::from_path(&abs_b).expect("stat b.rs");
-    let cfg = OutlineRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let out = block_on(run_quick_outline(
         json!({ "paths": ["b.rs"] }),
         &ws.dir,

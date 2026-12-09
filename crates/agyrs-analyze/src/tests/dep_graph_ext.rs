@@ -1,7 +1,8 @@
 use super::{TempDirGuard, run_git_sync};
 use crate::dep_graph::graph::is_rust_direct_parent_child;
 use crate::dep_graph::{DepDirection, FullDepGraphSnapshot, expand_dep_closure};
-use crate::{AnalyzeRuntimeConfig, run_dep_graph};
+use crate::run_dep_graph;
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use proptest::prelude::*;
 use serde_json::json;
@@ -34,7 +35,7 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
             "max_chars": cap
         }),
         dir.path(),
-        AnalyzeRuntimeConfig {
+        ToolRuntimeConfig {
             inline_max_bytes: cap,
             call_timeout_secs: 30,
             workspace_engine: None,
@@ -80,7 +81,7 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
             "max_chars": 900
         }),
         dir.path(),
-        AnalyzeRuntimeConfig {
+        ToolRuntimeConfig {
             inline_max_bytes: 900,
             call_timeout_secs: 30,
             workspace_engine: None,
@@ -131,7 +132,7 @@ async fn dep_graph_probes_upward_to_git_or_workspace_root_when_cwd_is_leaf_dir()
             "detect_cycles": false
         }),
         &leaf_cwd,
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -173,7 +174,7 @@ async fn dep_graph_probes_upward_to_git_or_workspace_root_when_cwd_is_leaf_dir()
             "detect_cycles": false
         }),
         &ws_leaf_cwd,
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -224,7 +225,7 @@ async fn dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycl
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -249,7 +250,7 @@ async fn dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycl
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -343,7 +344,7 @@ pub struct RootCfg;
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -420,7 +421,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -447,7 +448,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -467,7 +468,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -532,7 +533,7 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
             "detect_cycles": false
         }),
         repo_a.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -552,7 +553,7 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
             "detect_cycles": false
         }),
         repo_a.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;

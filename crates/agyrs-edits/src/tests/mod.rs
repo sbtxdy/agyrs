@@ -11,8 +11,10 @@ mod verify_and_syntax;
 mod verify_runner;
 mod windows_locking;
 
-use crate::{EditsRuntimeConfig, run_apply_edits_with_provider};
-use agyrs_core::{AstAnalyzer, OutlineSymbol, SyntaxCheckReport, SyntaxIssue, ToolOutput};
+use crate::run_apply_edits_with_provider;
+use agyrs_core::{
+    AstAnalyzer, OutlineSymbol, SyntaxCheckReport, SyntaxIssue, ToolOutput, ToolRuntimeConfig,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,8 +49,8 @@ impl Drop for TestDir {
     }
 }
 
-pub(super) fn default_cfg() -> EditsRuntimeConfig {
-    EditsRuntimeConfig::default()
+pub(super) fn default_cfg() -> ToolRuntimeConfig {
+    ToolRuntimeConfig::default()
 }
 pub(crate) fn require_symlink_or_skip(name: &str, err: &std::io::Error) -> bool {
     let env_truthy = |key: &str| {
@@ -141,7 +143,7 @@ pub(super) fn mock_syntax_analyzer() -> Option<Arc<dyn AstAnalyzer>> {
 pub(super) async fn run_with_syntax(
     args: Value,
     dir: &TestDir,
-    cfg: EditsRuntimeConfig,
+    cfg: ToolRuntimeConfig,
 ) -> ToolOutput {
     run_apply_edits_with_provider(args, dir.path(), cfg, mock_syntax_analyzer()).await
 }

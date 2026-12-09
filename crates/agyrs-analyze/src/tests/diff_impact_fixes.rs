@@ -1,7 +1,8 @@
 use super::{TempDirGuard, run_git_sync};
 use crate::diff_impact::git::{ContentSource, fetch_file_content};
 use crate::diff_impact::signature::extract_signature_fingerprint_with_lang;
-use crate::{AnalyzeRuntimeConfig, run_diff_impact};
+use crate::run_diff_impact;
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::lang::FileLang;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
@@ -138,7 +139,7 @@ async fn diff_impact_single_base_includes_untracked_code_files() {
     let out = run_diff_impact(
         json!({ "base": "HEAD", "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -340,7 +341,7 @@ class BaseStore:
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -481,7 +482,7 @@ export class Holder {
     let out = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -528,7 +529,7 @@ async fn diff_impact_reports_accurate_hint_for_non_ast_untracked_files_only() {
     let out = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -568,7 +569,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
             let bad_path = run_diff_impact(
                 json!({ "paths": [bad], "with_callers": false }),
                 dir.path(),
-                AnalyzeRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 analyzer.clone(),
             )
             .await;
@@ -581,7 +582,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
             let bad_cwd = run_diff_impact(
                 json!({ "with_callers": false }),
                 Path::new(bad),
-                AnalyzeRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 analyzer.clone(),
             )
             .await;
@@ -596,7 +597,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     let ctrl_path = run_diff_impact(
         json!({ "paths": ["src/a\0b.rs"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -609,7 +610,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     let ctrl_cwd = run_diff_impact(
         json!({ "with_callers": false }),
         Path::new("bad\ncwd"),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -819,7 +820,7 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
     let body_out = run_diff_impact(
         json!({ "paths": ["src/arrow.ts"], "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -839,7 +840,7 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
     let sig_out = run_diff_impact(
         json!({ "paths": ["src/arrow.ts"], "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -939,7 +940,7 @@ export class Vault {
     let body_out = run_diff_impact(
         json!({ "paths": ["src/vault.ts"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -968,7 +969,7 @@ export class Vault {
     let sig_out = run_diff_impact(
         json!({ "paths": ["src/vault.ts"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -1209,7 +1210,7 @@ async fn diff_impact_uses_single_line_header_fingerprint_for_markdown_toml_yaml(
     let out = run_diff_impact(
         json!({ "base": "HEAD", "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;

@@ -73,12 +73,16 @@ pub fn try_run_cli_subcommand_sync(subcmd: &str, args: &[String]) -> Option<CliO
     match subcmd {
         "help" => {
             if let Some(target) = args.first() {
-                match subcommand_help_text(target) {
-                    Some(text) => Some(CliOutcome::ok(text)),
-                    None => Some(CliOutcome::usage_err(format!(
-                        "Error: unknown subcommand '{target}'.\n\n{}",
-                        root_help_text()
-                    ))),
+                if matches!(target.as_str(), "help" | "-h" | "--help") {
+                    Some(CliOutcome::ok(root_help_text()))
+                } else {
+                    match subcommand_help_text(target) {
+                        Some(text) => Some(CliOutcome::ok(text)),
+                        None => Some(CliOutcome::usage_err(format!(
+                            "Error: unknown subcommand '{target}'.\n\n{}",
+                            root_help_text()
+                        ))),
+                    }
                 }
             } else {
                 Some(CliOutcome::ok(root_help_text()))
@@ -99,12 +103,16 @@ pub async fn run_cli_subcommand(
     match subcmd {
         "help" => {
             if let Some(target) = args.first() {
-                match subcommand_help_text(target) {
-                    Some(text) => CliOutcome::ok(text),
-                    None => CliOutcome::usage_err(format!(
-                        "Error: unknown subcommand '{target}'.\n\n{}",
-                        root_help_text()
-                    )),
+                if matches!(target.as_str(), "help" | "-h" | "--help") {
+                    CliOutcome::ok(root_help_text())
+                } else {
+                    match subcommand_help_text(target) {
+                        Some(text) => CliOutcome::ok(text),
+                        None => CliOutcome::usage_err(format!(
+                            "Error: unknown subcommand '{target}'.\n\n{}",
+                            root_help_text()
+                        )),
+                    }
                 }
             } else {
                 CliOutcome::ok(root_help_text())

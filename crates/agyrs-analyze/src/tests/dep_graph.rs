@@ -1,9 +1,10 @@
 use super::TempDirGuard;
 use crate::dep_graph::graph::tarjan_scc;
 use crate::{
-    AnalyzeRuntimeConfig, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS,
-    run_dep_graph, run_dep_graph_request,
+    DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, run_dep_graph,
+    run_dep_graph_request,
 };
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
 use std::sync::Arc;
@@ -73,7 +74,7 @@ export const bVal = aVal + helper();
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -110,7 +111,7 @@ export const bVal = aVal + helper();
             "detect_cycles": false
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -142,7 +143,7 @@ export const bVal = aVal + helper();
             "detect_cycles": false
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -153,7 +154,7 @@ export const bVal = aVal + helper();
     assert!(!rdeps.text.contains("Upstream (deps)"));
 
     // Budget enforcement check.
-    let tight = AnalyzeRuntimeConfig {
+    let tight = ToolRuntimeConfig {
         inline_max_bytes: 1_024,
         call_timeout_secs: 30,
         workspace_engine: None,
@@ -178,7 +179,7 @@ export const bVal = aVal + helper();
     let corrupted = run_dep_graph(
         json!({ "paths": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -188,7 +189,7 @@ export const bVal = aVal + helper();
     let bad_dir = run_dep_graph(
         json!({ "paths": ["src/a.ts"], "direction": "sideways" }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -262,7 +263,7 @@ mod tests {
             "include_external": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -314,7 +315,7 @@ async fn dep_graph_request_enforces_constraints_and_runs_typed_request() {
     );
     dir.write("src/b.ts", "export const b = 1;\n");
 
-    let cfg = AnalyzeRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
     let analyzer = Arc::new(TreeSitterAstAnalyzer);
 
     // Empty paths and oversized path lists must be rejected even when bypassing JSON parsing.
@@ -395,7 +396,7 @@ async fn dep_graph_skips_non_code_and_lockfiles_in_scan_and_dir_focus() {
             "detect_cycles": true
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;
@@ -460,7 +461,7 @@ async fn dep_graph_preserves_cycles_and_compacts_deep_hops_under_tight_budget() 
             "max_chars": cap
         }),
         dir.path(),
-        AnalyzeRuntimeConfig {
+        ToolRuntimeConfig {
             inline_max_bytes: cap,
             call_timeout_secs: 30,
             workspace_engine: None,
@@ -512,7 +513,7 @@ async fn dep_graph_respects_antigravityignore() {
             "depth": 2
         }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(TreeSitterAstAnalyzer),
     )
     .await;

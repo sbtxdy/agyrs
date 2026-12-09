@@ -1,8 +1,8 @@
 //! Glob discovery/stats, sorting, hardened read-only git, and byte-ceiling budget tests.
 
 use super::TempWorkspace;
-use crate::{SearchRuntimeConfig, run_batch_search};
-use agyrs_core::{AstAnalyzer, NoopAstAnalyzer};
+use crate::run_batch_search;
+use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +34,7 @@ async fn glob_negation_with_stats_fallback_and_ignored_penetration() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -78,7 +78,7 @@ async fn glob_sort_by_mtime_orders_newest_first() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -119,7 +119,7 @@ async fn git_security_blocks_hostile_payloads() {
     let out = run_batch_search(
         json!({ "queries": queries }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -172,7 +172,7 @@ async fn git_readonly_check_ignore_and_grep_exit_1() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -197,7 +197,7 @@ async fn enforces_hard_byte_ceiling_and_broad_scan_tip() {
     ws.write_file("src/big_b.txt", &big);
 
     let analyzer = Arc::new(NoopAstAnalyzer);
-    let default_cfg = SearchRuntimeConfig::default();
+    let default_cfg = ToolRuntimeConfig::default();
     let out_9800 = run_batch_search(
         json!({
             "queries": [
@@ -219,7 +219,7 @@ async fn enforces_hard_byte_ceiling_and_broad_scan_tip() {
         default_cfg.inline_max_bytes
     );
 
-    let tight_cfg = SearchRuntimeConfig {
+    let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 1_200,
         call_timeout_secs: 30,
         workspace_engine: None,
@@ -263,7 +263,7 @@ async fn git_query_rejects_regular_file_path_with_actionable_error() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -374,7 +374,7 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -437,7 +437,7 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -468,7 +468,7 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -486,7 +486,7 @@ async fn git_query_honors_explicit_max_results_and_validates_max_line_chars() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;

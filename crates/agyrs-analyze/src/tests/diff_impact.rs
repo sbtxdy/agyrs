@@ -5,11 +5,8 @@ use crate::diff_impact::git::{
     BaseRefSpec, ContentSource, fetch_file_content, validate_git_base_ref,
 };
 use crate::diff_impact::signature::extract_signature_fingerprint;
-use crate::{
-    AnalyzeRuntimeConfig, DiffImpactRequest, MAX_DIFF_IMPACT_PATHS, run_diff_impact,
-    run_diff_impact_request,
-};
-use agyrs_core::{AstAnalyzer, NoiseSpan, NoopAstAnalyzer, OutlineSymbol};
+use crate::{DiffImpactRequest, MAX_DIFF_IMPACT_PATHS, run_diff_impact, run_diff_impact_request};
+use agyrs_core::{AstAnalyzer, NoiseSpan, NoopAstAnalyzer, OutlineSymbol, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
 use std::path::Path;
@@ -214,7 +211,7 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -251,7 +248,7 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
     let staged_out = run_diff_impact(
         json!({ "staged": true, "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -270,7 +267,7 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
         let res = run_diff_impact(
             payload,
             dir.path(),
-            AnalyzeRuntimeConfig::default(),
+            ToolRuntimeConfig::default(),
             analyzer.clone(),
         )
         .await;
@@ -328,7 +325,7 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -345,7 +342,7 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
     let explicit_lock = run_diff_impact(
         json!({ "paths": ["Cargo.lock"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -397,7 +394,7 @@ async fn diff_impact_request_enforces_constraints_and_runs_typed_request() {
     run_git_sync(dir.path(), &["add", "."]);
     run_git_sync(dir.path(), &["commit", "-m", "init"]);
 
-    let cfg = AnalyzeRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
     let noop = Arc::new(NoopAstAnalyzer);
 
     // Direct typed requests must enforce all security and limit boundaries without JSON parsing.
@@ -462,7 +459,7 @@ async fn diff_impact_allows_dash_prefixed_paths() {
     let out = run_diff_impact(
         json!({ "paths": ["-feature/mod.rs"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -474,7 +471,7 @@ async fn diff_impact_allows_dash_prefixed_paths() {
     let unmatched = run_diff_impact(
         json!({ "paths": ["--ext-diff"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -670,7 +667,7 @@ async fn diff_impact_extracts_common_base_dir_for_deep_multi_file_diff() {
     let out = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer.clone(),
     )
     .await;
@@ -706,7 +703,7 @@ async fn diff_impact_extracts_common_base_dir_for_deep_multi_file_diff() {
     let single = run_diff_impact(
         json!({ "paths": ["packages/core/src/math.rs"], "with_callers": false }),
         dir.path(),
-        AnalyzeRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -760,7 +757,7 @@ async fn diff_impact_preserves_breaking_changes_and_callers_under_tight_budget()
     let out = run_diff_impact(
         json!({ "with_callers": true, "max_chars": cap }),
         dir.path(),
-        AnalyzeRuntimeConfig {
+        ToolRuntimeConfig {
             inline_max_bytes: cap,
             call_timeout_secs: 30,
             workspace_engine: None,

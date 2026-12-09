@@ -4,19 +4,18 @@
 use super::{MockAstAnalyzer, TempWorkspace};
 use crate::parse::types::DIR_SEARCH_MAX_FILE_BYTES;
 use crate::{
-    BatchSearchRequest, SearchQuery, SearchQueryType, SearchRuntimeConfig, run_batch_search,
-    run_batch_search_request,
+    BatchSearchRequest, SearchQuery, SearchQueryType, run_batch_search, run_batch_search_request,
 };
 use agyrs_core::workspace::{IndexedDecodeKind, WorkspaceEngine};
-use agyrs_core::{AstAnalyzer, NoopAstAnalyzer};
+use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-fn hot_config() -> SearchRuntimeConfig {
+fn hot_config() -> ToolRuntimeConfig {
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
-    SearchRuntimeConfig::default().with_workspace_engine(Some(engine))
+    ToolRuntimeConfig::default().with_workspace_engine(Some(engine))
 }
 
 fn split_sections(text: &str, count: usize) -> Vec<&str> {
@@ -69,7 +68,7 @@ async fn cold_literal_counts_match_individual_queries() {
     let batch = run_batch_search(
         json!({"queries": queries}),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -81,7 +80,7 @@ async fn cold_literal_counts_match_individual_queries() {
         let single = run_batch_search(
             json!({"queries": [query]}),
             &ws.root,
-            SearchRuntimeConfig::default(),
+            ToolRuntimeConfig::default(),
             Arc::clone(&analyzer),
         )
         .await;
@@ -112,7 +111,7 @@ async fn text_and_regex_word_boundaries_match_in_resident_and_disk_search() {
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -276,7 +275,7 @@ async fn oversized_file_consistent_between_hot_index_and_cold_disk() {
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -326,7 +325,7 @@ async fn lockfiles_skipped_by_default_in_text_regex_across_cold_fused_and_hot_in
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     for (mode, cfg) in [
-        ("cold", SearchRuntimeConfig::default()),
+        ("cold", ToolRuntimeConfig::default()),
         ("hot", hot_config()),
     ] {
         // Single-query text search exercises non-fused `discover.rs` (cold) and `indexed.rs` (hot).
@@ -484,7 +483,7 @@ async fn minified_and_sourcemap_skipped_by_default_across_cold_fused_and_hot_ind
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     for (mode, cfg) in [
-        ("cold", SearchRuntimeConfig::default()),
+        ("cold", ToolRuntimeConfig::default()),
         ("hot", hot_config()),
     ] {
         // Single-query text search exercises non-fused cold (`discover.rs`) and hot index (`indexed.rs`).
@@ -638,7 +637,7 @@ async fn glob_defaults_to_case_insensitive_and_respects_explicit_case_sensitive_
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     for (mode, cfg) in [
-        ("cold", SearchRuntimeConfig::default()),
+        ("cold", ToolRuntimeConfig::default()),
         ("hot", hot_config()),
     ] {
         let out = run_batch_search(
@@ -704,7 +703,7 @@ async fn glob_defaults_to_case_insensitive_and_respects_explicit_case_sensitive_
             max_chars: None,
         },
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -731,7 +730,7 @@ async fn checked_path_rejects_drive_relative_and_control_char_paths() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -755,7 +754,7 @@ async fn checked_path_rejects_drive_relative_and_control_char_paths() {
                     ]
                 }),
                 &ws.root,
-                SearchRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 Arc::clone(&analyzer),
             )
             .await;
@@ -777,7 +776,7 @@ async fn checked_path_rejects_drive_relative_and_control_char_paths() {
                     ]
                 }),
                 Path::new(bad),
-                SearchRuntimeConfig::default(),
+                ToolRuntimeConfig::default(),
                 Arc::clone(&analyzer),
             )
             .await;
@@ -815,7 +814,7 @@ async fn non_git_workspace_first_search_on_subdir_honors_root_ignore() {
     // Dedicated engine ensures this `path: "sub"` call is the very first indexed search.
     static FIRST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = FIRST_ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let fresh_hot = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let fresh_hot = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
     let payload = json!({
@@ -829,7 +828,7 @@ async fn non_git_workspace_first_search_on_subdir_honors_root_ignore() {
     let cold = run_batch_search(
         payload,
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -889,7 +888,7 @@ async fn single_file_exceeding_max_results_hot_and_cold_parity() {
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -943,7 +942,7 @@ async fn single_file_exceeding_max_results_hot_and_cold_parity() {
     let probe_cold = run_batch_search(
         probe_payload.clone(),
         &probe_ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -993,7 +992,7 @@ async fn indexed_ast_filter_with_selective_glob_and_brace_lockfile_parity() {
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -1053,7 +1052,7 @@ async fn multiline_directory_search_enforces_per_file_cap_hot_and_cold_parity() 
     let cold = run_batch_search(
         dir_payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -1088,7 +1087,7 @@ async fn multiline_directory_search_enforces_per_file_cap_hot_and_cold_parity() 
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -1106,7 +1105,7 @@ async fn multiline_directory_search_enforces_per_file_cap_hot_and_cold_parity() 
 async fn cold_only_batch_skips_workspace_index_construction_and_hot_glob_matches_summary_parity() {
     static PREFLIGHT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = PREFLIGHT_ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
     let ws = TempWorkspace::new("cold-preflight-and-glob-summary-parity");
     ws.write_file("src/lib.rs", "pub fn normal_api() {}\n");
@@ -1157,7 +1156,7 @@ async fn cold_only_batch_skips_workspace_index_construction_and_hot_glob_matches
     let cold_summary = run_batch_search(
         summary_args.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -1226,7 +1225,7 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
 
     static BLINDSPOT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = BLINDSPOT_ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     let payload = json!({
@@ -1243,7 +1242,7 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -1368,7 +1367,7 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
     let pruned_cold = run_batch_search(
         pruned_payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -1448,7 +1447,7 @@ async fn indexed_utf8_search_skips_bomless_utf16_like_cold_scan() {
 
     static BOMLESS_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = BOMLESS_ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     let payload = json!({
@@ -1461,7 +1460,7 @@ async fn indexed_utf8_search_skips_bomless_utf16_like_cold_scan() {
     let cold = run_batch_search(
         payload.clone(),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -1547,7 +1546,7 @@ async fn warm_glob_sort_by_mtime_scans_past_2000_entries_for_newest_file() {
 
     static MTIME_2K_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = MTIME_2K_ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let hot_cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     let out = run_batch_search(
@@ -1602,7 +1601,7 @@ async fn filtered_cold_batch_loads_only_its_subtrees_and_types_then_extends_cove
         let disk = run_batch_search(
             request,
             root,
-            SearchRuntimeConfig::default(),
+            ToolRuntimeConfig::default(),
             Arc::new(NoopAstAnalyzer),
         )
         .await;
@@ -1699,7 +1698,7 @@ async fn windows_hot_index_aligns_mismatched_sub_prefix_casing_and_keeps_search_
 
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let cfg = SearchRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let repo = engine.get_or_create_repo(&ws.root);
     // Warm catalog-only state first so `existing_no_symlinks` is true and `state.dirs` holds
     // the exact indexed casing `crates/core` before any content is loaded.

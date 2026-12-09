@@ -62,8 +62,6 @@ pub use crate::types::{
 };
 pub use agyrs_verify::{StandaloneVerifyConfig, run_standalone_verify};
 
-pub type EditsRuntimeConfig = ToolRuntimeConfig;
-
 pub async fn run_apply_edits(
     args: Value,
     base_cwd: &Path,

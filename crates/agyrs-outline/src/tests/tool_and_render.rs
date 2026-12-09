@@ -2,9 +2,10 @@
 
 use super::{TempWorkspace, block_on};
 use crate::{
-    MAX_OUTLINES, OutlineRenderMode, OutlineRuntimeConfig, QuickOutlineRequest,
-    parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
+    MAX_OUTLINES, OutlineRenderMode, QuickOutlineRequest, parse_quick_outline_from_json,
+    run_quick_outline, run_quick_outline_request,
 };
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::encoding::{DetectedEncoding, RequestedEncoding, encode_text_buffer};
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use serde_json::json;
@@ -22,7 +23,7 @@ fn quick_outline_tool_handles_filter_exported_only_utf16_and_validation() {
     ws.write_bytes("utf16.ts", &utf16_bytes);
     ws.write("unknown.xyz", "some content\n");
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // exported_only + filter
     let res = block_on(run_quick_outline(
@@ -89,7 +90,7 @@ fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
     let res = block_on(run_quick_outline(
         json!({ "paths": paths }),
         &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(max_bytes),
+        ToolRuntimeConfig::with_inline_max_bytes(max_bytes),
     ));
     assert!(!res.is_error);
     assert!(
@@ -112,7 +113,7 @@ fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
     let tight = block_on(run_quick_outline(
         json!({ "paths": ["emoji_测试🚀.md"], "max_chars": tight_cap }),
         &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(tight_cap),
+        ToolRuntimeConfig::with_inline_max_bytes(tight_cap),
     ));
     assert!(!tight.is_error);
     assert!(
@@ -176,7 +177,7 @@ def run_job(job_id: int) -> str:
 ",
     );
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     // 1. Default mode regression check
     let standard = block_on(run_quick_outline(
@@ -219,7 +220,7 @@ fn run_quick_outline_request_executes_typed_request_and_enforces_limits() {
         "api.rs",
         "/// Greets a user.\npub fn greet(name: &str) -> String {\n    format!(\"hi {name}\")\n}\nfn hidden() {}\n",
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let sig_out = block_on(run_quick_outline_request(
         QuickOutlineRequest {
@@ -300,7 +301,7 @@ fn parse_quick_outline_from_json_validates_priority_and_unsafe_paths() {
     assert!(enc_err.is_error && enc_err.text.contains("unsupported encoding"));
 
     let ws = TempWorkspace::new("unsafe_paths");
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let ctrl_err = block_on(run_quick_outline(
         json!({ "paths": ["bad\npath.rs"] }),
@@ -343,7 +344,7 @@ fn quick_outline_rejects_invalid_slash_regex_and_falls_back_for_paths_and_bare_l
         "ops.md",
         "# operator[]\n# GET /api/users\n# GET /api/v1.0/users\n# other\n",
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let bad_syntax = block_on(run_quick_outline(
         json!({ "paths": ["ops.md"], "filter": "/foo(/" }),
@@ -426,7 +427,7 @@ fn quick_outline_extracts_common_base_dir_for_deep_multi_file_paths() {
         ws.write(rel, content);
     }
 
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
     let multi = block_on(run_quick_outline(
         json!({
             "paths": [
@@ -488,7 +489,7 @@ fn quick_outline_extracts_common_base_dir_for_deep_multi_file_paths() {
             "max_chars": tight_cap
         }),
         &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(tight_cap),
+        ToolRuntimeConfig::with_inline_max_bytes(tight_cap),
     ));
     assert!(!tight.is_error, "unexpected tight error: {}", tight.text);
     assert!(
@@ -525,7 +526,7 @@ fn quick_outline_reports_exact_line_counts_for_trailing_newlines_and_empty_files
             ]
         }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "unexpected error: {}", out.text);
     assert!(
@@ -588,7 +589,7 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
             "max_chars": mod_cap
         }),
         &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(mod_cap),
+        ToolRuntimeConfig::with_inline_max_bytes(mod_cap),
     ));
     assert!(!degraded.is_error, "unexpected error: {}", degraded.text);
     assert!(degraded.text.len() <= mod_cap);
@@ -621,7 +622,7 @@ fn quick_outline_degrades_signatures_and_prioritizes_exported_symbols_under_tigh
             "max_chars": tiny_cap
         }),
         &ws.dir,
-        OutlineRuntimeConfig::with_inline_max_bytes(tiny_cap),
+        ToolRuntimeConfig::with_inline_max_bytes(tiny_cap),
     ));
     assert!(
         !prioritized.is_error,
@@ -657,7 +658,7 @@ export function 计算总价(单价: number, 数量: number): number {
     let uncached = block_on(run_quick_outline(
         json!({ "paths": ["order.ts"] }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!uncached.is_error, "unexpected error: {}", uncached.text);
     assert!(uncached.text.contains("计算总价"), "{}", uncached.text);
@@ -670,7 +671,7 @@ export function 计算总价(单价: number, 数量: number): number {
     // 2. Cached path via WorkspaceEngine::ast_cache(): both cold miss and warm hit stay clean
     static TEST_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = TEST_ENGINE.get_or_init(WorkspaceEngine::new_default);
-    let cached_cfg = OutlineRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let cached_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
     let abs_path = ws.dir.join("order.ts");
     let fp = FileFingerprint::from_path(&abs_path).expect("stat gb18030 file");
@@ -742,7 +743,7 @@ fn quick_outline_symbols_array_selects_exact_matches_and_rejects_filter_mix() {
             "pub fn helper_extra() -> &'static str { \"skip\" }\n",
         ),
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let out = block_on(run_quick_outline(
         json!({
@@ -843,7 +844,7 @@ template <typename T>
 void Foo<T>::other() {}
 ",
     );
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let go_recv = block_on(run_quick_outline(
         json!({

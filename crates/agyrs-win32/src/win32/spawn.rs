@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH,
     ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, FALSE, GENERIC_READ, HANDLE,
-    HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -88,7 +88,7 @@ pub struct SpawnedProcess {
 }
 
 /// Quotes a single Win32 argv element preserving exact literal text across both MSVC CRT and MSYS2 `build_argv`.
-pub fn quote_win32_arg(value: &str) -> String {
+fn quote_win32_arg(value: &str) -> String {
     if !value.is_empty() && !value.chars().any(|c| QUOTE_TRIGGERS.contains(&c)) {
         return value.to_string();
     }
@@ -116,7 +116,7 @@ pub fn quote_win32_arg(value: &str) -> String {
 
 /// Resolves working directories >= 248 UTF-16 code units via `\\?\` extended prefix and `GetShortPathNameW`
 /// so Win32 `CreateProcessW` can start processes inside deeply nested folders.
-pub fn resolve_working_directory(cwd: &Path) -> String {
+fn resolve_working_directory(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
     if raw.is_empty() || raw.encode_utf16().count() < 248 || raw.starts_with(r"\\?\") {
         return raw.into_owned();
@@ -656,12 +656,6 @@ pub fn terminate_process_handle(handle: &OwnedHandle, code: u32) -> io::Result<(
         return Err(last_os_error());
     }
     Ok(())
-}
-
-/// Non-blocking liveness probe: returns `true` only while the OS process is still running.
-pub fn is_process_alive(handle: &OwnedHandle) -> bool {
-    // SAFETY: `handle` is a valid owned process handle.
-    unsafe { WaitForSingleObject(handle.as_raw(), 0) == WAIT_TIMEOUT }
 }
 
 /// Waits up to `timeout_ms` for `handle` to exit, returning `true` if it exited within the window.

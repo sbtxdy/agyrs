@@ -1,10 +1,10 @@
 //! Phase 1.5 syntax preflight and Phase 3 inline verify log compaction tests.
 
 use super::{TestDir, default_cfg, run_with_syntax};
-use crate::{EditsRuntimeConfig, run_apply_edits, run_apply_edits_with_provider};
-use agyrs_core::AstAnalyzer;
+use crate::{run_apply_edits, run_apply_edits_with_provider};
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use agyrs_core::process::find_windows_git_bash;
+use agyrs_core::{AstAnalyzer, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use agyrs_verify::{prepare_compact_command_output, render_prepared_to_bytes};
 use serde_json::json;
@@ -54,7 +54,7 @@ async fn two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code() 
     } else {
         "cat big.log && exit 7"
     };
-    let cfg = EditsRuntimeConfig {
+    let cfg = ToolRuntimeConfig {
         inline_max_bytes: 2_400,
         call_timeout_secs: 30,
         workspace_engine: None,
@@ -278,7 +278,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
 
     // 2. Warn with show_diff + tight byte budget preserves first line and Syntax warnings
     fs::write(&file, clean).expect("reset clean");
-    let tight_cfg = EditsRuntimeConfig {
+    let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 500,
         call_timeout_secs: 30,
         workspace_engine: None,
@@ -300,7 +300,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
 
     // 3. Warn with inline verify preserves first line, PASS badge, and Syntax warnings within budget
     fs::write(&file, clean).expect("reset clean");
-    let verify_cfg = EditsRuntimeConfig {
+    let verify_cfg = ToolRuntimeConfig {
         inline_max_bytes: 800,
         call_timeout_secs: 30,
         workspace_engine: None,

@@ -4,9 +4,9 @@
 
 use super::TempWorkspace;
 use crate::parse::types::abs_posix_display;
-use crate::{SearchRuntimeConfig, run_batch_search};
+use crate::run_batch_search;
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
-use agyrs_core::{AstAnalyzer, NoopAstAnalyzer};
+use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -44,7 +44,7 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
             ]
         }),
         &ws_cwd.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -102,7 +102,7 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
     ws_other.write_file("src/ast/mod.rs", &padded);
     ws_other.write_file("src/parse/mod.rs", &padded);
 
-    let tight_cfg = SearchRuntimeConfig {
+    let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 900,
         call_timeout_secs: 30,
         workspace_engine: None,
@@ -145,7 +145,7 @@ async fn external_path_single_file_displays_full_posix_path() {
             ]
         }),
         &ws_cwd.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -211,7 +211,7 @@ async fn path_and_glob_match_both_cwd_and_search_root_bases_with_dir_pruning() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -331,7 +331,7 @@ async fn mixed_encoding_repo_auto_and_explicit_gb18030_preserve_all_encodings() 
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -460,7 +460,7 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
             ]
         }),
         &ws_escape.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -514,7 +514,7 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
             ]
         }),
         &ws_under.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -566,7 +566,7 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
             ]
         }),
         &ws_drill.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -598,7 +598,7 @@ async fn omitted_dirs_aligns_with_base_and_drills_down_adaptively() {
             ]
         }),
         &ws_leaf.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -648,7 +648,7 @@ async fn content_mode_truncation_reports_total_files_and_omitted_dirs_for_max_re
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -673,7 +673,7 @@ async fn content_mode_truncation_reports_total_files_and_omitted_dirs_for_max_re
     );
 
     // Budget-packed content truncation under tight inline_max_bytes.
-    let tight_cfg = SearchRuntimeConfig {
+    let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 1_400,
         call_timeout_secs: 30,
         workspace_engine: None,

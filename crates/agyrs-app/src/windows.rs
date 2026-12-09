@@ -51,7 +51,14 @@ pub fn run(args: Vec<String>) -> ! {
     )
     .unwrap_or_else(|err| usage(err));
     let mut sub = options.command.as_deref().unwrap_or("mcp").to_owned();
-    if matches!(sub.as_str(), "-h" | "--help") || sub == "help" && options.args.is_empty() {
+    if matches!(sub.as_str(), "-h" | "--help")
+        || (sub == "help"
+            && (options.args.is_empty()
+                || matches!(
+                    options.args.as_slice(),
+                    [arg] if matches!(arg.as_str(), "help" | "-h" | "--help")
+                )))
+    {
         emit_cli_outcome_sync(CliOutcome::ok(root_help_text_for_tools(
             &Registry::all_tool_names(),
         )));

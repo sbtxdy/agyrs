@@ -279,6 +279,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
                     | "verify"
                     | "diff-impact"
                     | "dep-graph"
+                    | "affected-tests"
                     | "refs"
                     | "repo-map"
                     | "pack"
@@ -294,9 +295,6 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         }
         "--maxChars" | "--max_chars" if subcmd == "checkpoint" => {
             Some("Hint: `checkpoint` uses '--max-bytes <N>'.")
-        }
-        "--maxChars" | "--max_chars" if subcmd == "affected-tests" => {
-            Some("Hint: `affected-tests` uses '--max-bytes <N>'.")
         }
         "--maxBytes" | "--max_bytes" => Some("Hint: use '--max-bytes'."),
         "--toolSummary" | "--tool_summary" => {
@@ -314,7 +312,13 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--paths"
             if matches!(
                 subcmd,
-                "outline" | "diff-impact" | "dep-graph" | "refs" | "repo-map" | "pack"
+                "outline"
+                    | "diff-impact"
+                    | "dep-graph"
+                    | "affected-tests"
+                    | "refs"
+                    | "repo-map"
+                    | "pack"
             ) =>
         {
             Some(
@@ -324,9 +328,6 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--paths" if subcmd == "checkpoint" => Some(
             "Hint: use repeatable '--path <FILE>' (or pass JSON via --json-stdin / --json-file <FILE>).",
         ),
-        "--paths" if subcmd == "affected-tests" => {
-            Some("Hint: pass paths as positional arguments.")
-        }
         "--outputMode" | "--output_mode" if subcmd == "search" => {
             Some("Hint: use '-m' / '--mode'.")
         }
@@ -975,7 +976,7 @@ mod tests {
             ("checkpoint", "--paths", "'--path <FILE>'"),
             ("checkpoint", "--max_chars", "'--max-bytes <N>'"),
             ("affected-tests", "--paths", "positional arguments"),
-            ("affected-tests", "--max_chars", "'--max-bytes <N>'"),
+            ("affected-tests", "--max_chars", "'--max-chars'"),
             ("snapshot", "--stablePrefix", "'--stable-prefix'"),
             ("apply", "--strictRev", "'--strict-rev'"),
             ("apply", "--verifyTimeoutMs", "'--verify-timeout-ms <MS>'"),

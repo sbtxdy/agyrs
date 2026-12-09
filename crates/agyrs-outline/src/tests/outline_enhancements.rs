@@ -2,7 +2,8 @@
 //! Go package vars & Python module constants (B9).
 
 use super::{TempWorkspace, block_on, extract};
-use crate::{OutlineRuntimeConfig, run_quick_outline};
+use crate::run_quick_outline;
+use agyrs_core::ToolRuntimeConfig;
 use serde_json::json;
 
 #[test]
@@ -95,7 +96,7 @@ mod tests {
     // E2E: standard outline, signatures (preserving leading /// doc + fields)
     let ws = TempWorkspace::new("b3_nf3_rust");
     ws.write("lib.rs", rs_src);
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let std_out = block_on(run_quick_outline(
         json!({ "paths": ["lib.rs"] }),
@@ -239,7 +240,7 @@ class Widget {
     // E2E: outline
     let ws = TempWorkspace::new("b3_nf3_ts");
     ws.write("users.controller.ts", ts_src);
-    let cfg = OutlineRuntimeConfig::default();
+    let cfg = ToolRuntimeConfig::default();
 
     let std_out = block_on(run_quick_outline(
         json!({ "paths": ["users.controller.ts"] }),
@@ -437,7 +438,7 @@ module.exports.LIMIT = 10;
     let out = block_on(run_quick_outline(
         json!({ "paths": ["barrel.ts", "App.tsx", "cjs.js"], "exported_only": true }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
     assert!(out.text.contains("[function] a"), "{}", out.text);
@@ -563,7 +564,7 @@ def run():
     let sig_out = block_on(run_quick_outline(
         json!({ "paths": ["settings.py"], "signatures": true }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!sig_out.is_error, "{}", sig_out.text);
     assert!(sig_out.text.contains("CONST = 1"), "{}", sig_out.text);
@@ -657,7 +658,7 @@ pub use crate::opt::Opt;
     let out = block_on(run_quick_outline(
         json!({ "paths": ["index.ts", "lib.rs"], "exported_only": true }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
     assert!(
@@ -753,7 +754,7 @@ mod tests {
     let out = block_on(run_quick_outline(
         json!({ "paths": ["lib.rs"], "exported_only": true }),
         &ws.dir,
-        OutlineRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "{}", out.text);
     assert!(

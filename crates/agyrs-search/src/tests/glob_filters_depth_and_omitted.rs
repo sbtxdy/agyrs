@@ -4,7 +4,7 @@
 use super::TempWorkspace;
 use crate::{
     BatchSearchRequest, GlobKind, MAX_MAX_DEPTH, MIN_MAX_DEPTH, SearchQuery, SearchQueryType,
-    SearchRuntimeConfig, run_batch_search, run_batch_search_request,
+    run_batch_search, run_batch_search_request,
 };
 use agyrs_core::{AstAnalyzer, NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::json;
@@ -32,7 +32,7 @@ async fn glob_trailing_slash_negation_excludes_dirs_and_subtrees() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -106,7 +106,7 @@ async fn glob_trailing_slash_negation_excludes_dirs_and_subtrees() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(NoopAstAnalyzer),
     )
     .await;
@@ -140,7 +140,7 @@ async fn glob_case_insensitive_and_file_type_support() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -205,7 +205,7 @@ async fn glob_case_insensitive_and_file_type_support() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -270,7 +270,7 @@ async fn omitted_dirs_uses_base_cwd_relative_paths_with_path_prefix() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -338,7 +338,7 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -418,7 +418,7 @@ async fn max_depth_limits_walk_without_false_truncation_and_validates() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer) as Arc<dyn AstAnalyzer>,
     )
     .await;
@@ -517,7 +517,7 @@ async fn antigravityignore_filters_search_and_glob_with_include_ignored_override
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;
@@ -604,7 +604,7 @@ async fn shared_walk_key_skips_caching_when_exclude_filters_present() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::new(NoopAstAnalyzer),
     )
     .await;
@@ -655,7 +655,7 @@ async fn glob_supports_count_and_summary_output_modes_with_filters_and_budget() 
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         Arc::clone(&analyzer),
     )
     .await;
@@ -752,7 +752,7 @@ async fn git_and_glob_reject_inapplicable_content_search_parameters() {
             ]
         }),
         &ws.root,
-        SearchRuntimeConfig::default(),
+        ToolRuntimeConfig::default(),
         analyzer,
     )
     .await;

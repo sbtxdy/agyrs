@@ -156,7 +156,24 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "affected-tests" => Some(
-            "Usage: agyrs affected-tests [--cwd DIR] [--base REF] [--staged] [--max-bytes N] [--timeout SEC] [--no-ipc] [PATHS...]\nExplicit paths work without Git. With --base or --staged, scope the Git change set to PATHS. Run suggested commands from the workspace root.",
+            "Usage: agyrs affected-tests [OPTIONS] [PATHS...]\n\
+                    agyrs affected-tests --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Suggests the narrowest executable test commands for changed or explicit paths.\n\
+             Explicit paths work without Git; with --base or --staged, scope the Git diff to PATHS.\n\
+             Run suggested commands from the workspace root.\n\
+             \n\
+             Options:\n\
+               --base <REF>             Git ref or range: ref, a..b, a...b, or main...WORKTREE\n\
+               --staged, --cached       Inspect staged index changes instead of worktree\n\
+               --cwd <DIR>              Repository root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               -h, --help               Show this help",
         ),
         "read" => Some(
             "Usage: agyrs read [OPTIONS] <SLICES...>\n\
