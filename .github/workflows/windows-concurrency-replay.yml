@@ -1,0 +1,137 @@
+name: Windows Concurrency Replay
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Number of matrix rounds to run (3 or 1)"
+        required: false
+        type: choice
+        default: "3"
+        options:
+          - "3"
+          - "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: replay-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  replay:
+    name: Replay Round ${{ matrix.round }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        round: ${{ fromJSON(inputs.rounds == '1' && '[1]' || '[1, 2, 3]') }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-x86_64-msvc
+          save-if: "false"
+
+      - name: Run concurrency and process-leak replay
+        shell: pwsh
+        env:
+          REPLAY_ROUND: ${{ matrix.round }}
+          GIT_AUTHOR_NAME: CI Test
+          GIT_AUTHOR_EMAIL: ci@example.com
+          GIT_COMMITTER_NAME: CI Test
+          GIT_COMMITTER_EMAIL: ci@example.com
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path (Get-Location).ProviderPath "replay-results"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          cargo test --locked --no-run -p agyrs-win32 -p agyrs-shell -p agyrs-mcp -p agyrs-app
+          if ($LASTEXITCODE -ne 0) {
+            throw "Prebuild cargo test --no-run failed with exit $LASTEXITCODE"
+          }
+
+          function Get-AgyrsProcSnapshot {
+            @(Get-Process -Name agyrs -ErrorAction SilentlyContinue | ForEach-Object {
+              $start = $null
+              $cpu = $null
+              try { if ($_.StartTime) { $start = $_.StartTime.ToString("o") } } catch {}
+              try { $cpu = $_.CPU } catch {}
+              [ordered]@{
+                Id        = [int]$_.Id
+                StartTime = $start
+                CPU       = $cpu
+              }
+            })
+          }
+
+          $round = [int]$env:REPLAY_ROUND
+          $threadSeq = if ($round -eq 2) { @(2, 4, 4, 2) } else { @(4, 2, 2, 4) }
+          $tsvPath = Join-Path $outDir "results.tsv"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($tsvPath, "round`ttrial`tthreads`texit_code`tnew_pids`tbefore_count`tafter_count`tduration_s`n", $utf8NoBom)
+
+          $failed = $false
+          for ($idx = 0; $idx -lt $threadSeq.Count; $idx++) {
+            $trial = $idx + 1
+            $threads = $threadSeq[$idx]
+
+            $before = @(Get-AgyrsProcSnapshot)
+            $beforePids = @($before | ForEach-Object { [int]$_.Id })
+            $beforeJson = if ($before.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject $before -Depth 4 }
+            [System.IO.File]::WriteAllText((Join-Path $outDir "trial-$trial-before.json"), "$beforeJson`n", $utf8NoBom)
+
+            $logPath = Join-Path $outDir "trial-$trial-threads-$threads.log"
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $prevEap = $ErrorActionPreference
+            try {
+              $ErrorActionPreference = "Continue"
+              & cargo test --locked -p agyrs-win32 -p agyrs-shell -p agyrs-mcp -p agyrs-app -- --test-threads=$threads *>&1 |
+                Tee-Object -FilePath $logPath
+              $exitCode = $LASTEXITCODE
+            } finally {
+              $ErrorActionPreference = $prevEap
+            }
+            $sw.Stop()
+
+            $after = @(Get-AgyrsProcSnapshot)
+            $afterPids = @($after | ForEach-Object { [int]$_.Id })
+            $afterJson = if ($after.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject $after -Depth 4 }
+            [System.IO.File]::WriteAllText((Join-Path $outDir "trial-$trial-after.json"), "$afterJson`n", $utf8NoBom)
+
+            $newPids = @($afterPids | Where-Object { $_ -notin $beforePids })
+            $newPidsLabel = if ($newPids.Count -gt 0) { $newPids -join "," } else { "none" }
+            $durationS = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+            $row = "$round`t$trial`t$threads`t$exitCode`t$newPidsLabel`t$($before.Count)`t$($after.Count)`t$durationS`n"
+            [System.IO.File]::AppendAllText($tsvPath, $row, $utf8NoBom)
+
+            if ($exitCode -ne 0 -or $newPids.Count -gt 0) {
+              $failed = $true
+            }
+          }
+
+          if ($failed) {
+            throw "Replay round $round detected test failure or newly leaked agyrs processes (see replay-results/results.tsv)."
+          }
+
+      - name: Upload replay results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: replay-results-round-${{ matrix.round }}
+          path: replay-results/
+          if-no-files-found: error
