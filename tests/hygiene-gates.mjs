@@ -10,6 +10,7 @@ import {
   checkCliOnlyToolsLockstep,
   checkCrateDependencyBoundaries,
   checkWin32LintsLockstep,
+  checkWorkspaceLibPubExports,
   extractProdEntries,
   findProdExpectViolations,
   loadCargoMetadataDeps,
@@ -334,4 +335,53 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
     ),
     JSON.stringify(snapshotUnregistered)
   );
+});
+
+test("UNUSED_LIB_PUB_EXPORT catches unused lib exports and allows cross-crate, test, script, and reachable type exports", () => {
+  const issues = checkWorkspaceLibPubExports(
+    [
+      {
+        crateName: "crate-a",
+        rel: "crates/crate-a/src/lib.rs",
+        text: [
+          "pub use inner::{UsedStruct, ReachableNestedType, DeadReexport};",
+          "pub const USED_CONST: usize = 1;",
+          "pub const SCRIPT_TAG: usize = 9;",
+          "pub const DEAD_CONST: usize = 2;",
+          "pub fn used_api() -> UsedStruct { todo!() }",
+          "pub fn dead_helper() {}",
+          "#[cfg(test)]",
+          "pub fn test_only_helper() {}",
+        ].join("\n"),
+      },
+      {
+        crateName: "crate-a",
+        rel: "crates/crate-a/src/inner.rs",
+        text: [
+          "pub struct UsedStruct { pub nested: ReachableNestedType }",
+          "pub struct ReachableNestedType;",
+          "pub struct DeadReexport;",
+        ].join("\n"),
+      },
+      {
+        crateName: "crate-a",
+        rel: "crates/crate-a/tests/it.rs",
+        text: "use crate_a::USED_CONST;",
+      },
+      {
+        crateName: "crate-b",
+        rel: "crates/crate-b/src/main.rs",
+        text: "fn main() { let _ = crate_a::used_api(); }",
+      },
+    ],
+    ["// script checks SCRIPT_TAG"]
+  );
+  const locations = issues.map((i) => i.location);
+  assert.equal(issues.length, 3, JSON.stringify(issues));
+  assert.ok(issues.every((i) => i.rule === "UNUSED_LIB_PUB_EXPORT"));
+  assert.ok(locations.some((l) => l.includes("'DeadReexport'")));
+  assert.ok(locations.some((l) => l.includes("'DEAD_CONST'")));
+  assert.ok(locations.some((l) => l.includes("'dead_helper'")));
+  assert.ok(!locations.some((l) => l.includes("'UsedStruct'") || l.includes("'ReachableNestedType'") || l.includes("'SCRIPT_TAG'")));
+  assert.ok(!locations.some((l) => l.includes("'test_only_helper'")));
 });

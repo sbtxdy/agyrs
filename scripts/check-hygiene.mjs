@@ -1595,6 +1595,208 @@ export function checkAppBoolEnvLockstep(envFlagsSrc, prodSources) {
   return issues;
 }
 
+function stripLeadingRustAttrs(stmt) {
+  let text = stmt.trim();
+  while (text.startsWith("#[") || text.startsWith("#![")) {
+    let i = text.startsWith("#![") ? 3 : 2;
+    let depth = 1;
+    while (i < text.length && depth > 0) {
+      if (text[i] === "[") depth++;
+      else if (text[i] === "]") depth--;
+      i++;
+    }
+    if (depth !== 0) break;
+    text = text.slice(i).trim();
+  }
+  return text;
+}
+
+function extractPubUseLeaves(stmt) {
+  const m = stmt.match(/\bpub\s+use\s+([\s\S]*);$/);
+  if (!m) return [];
+  const out = [];
+  function parseTree(node) {
+    const s = node.trim();
+    const brace = s.indexOf("{");
+    if (brace === -1) {
+      for (const seg of s.split(",")) {
+        const t = seg.trim();
+        if (!t || t === "self" || t === "*") continue;
+        const asMatch = t.match(/\bas\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+        if (asMatch) {
+          out.push(asMatch[1]);
+        } else {
+          const tail = t.split("::").pop().trim();
+          if (tail && tail !== "self" && tail !== "*") out.push(tail);
+        }
+      }
+      return;
+    }
+    let depth = 1;
+    let i = brace + 1;
+    while (i < s.length && depth > 0) {
+      if (s[i] === "{") depth++;
+      else if (s[i] === "}") depth--;
+      i++;
+    }
+    const inner = s.slice(brace + 1, i - 1);
+    let start = 0;
+    let innerDepth = 0;
+    for (let k = 0; k < inner.length; k++) {
+      if (inner[k] === "{") innerDepth++;
+      else if (inner[k] === "}") innerDepth--;
+      else if (inner[k] === "," && innerDepth === 0) {
+        parseTree(inner.slice(start, k));
+        start = k + 1;
+      }
+    }
+    parseTree(inner.slice(start));
+  }
+  parseTree(m[1].trim());
+  return out;
+}
+
+function collectTopLevelLibExports(libText) {
+  const prodEntries = extractProdEntries(libText);
+  const exports = [];
+  let depth = 0;
+  let stmt = "";
+  let stmtLine = 1;
+
+  for (const { lineNo, codeLine } of prodEntries) {
+    const trimmed = codeLine.trim();
+    if (!stmt && trimmed) stmtLine = lineNo;
+    for (const ch of codeLine) {
+      if (ch === "{") depth++;
+      else if (ch === "}") depth--;
+    }
+    if (trimmed) {
+      stmt += (stmt ? " " : "") + trimmed;
+    }
+    if (depth === 0 && stmt) {
+      const clean = stripLeadingRustAttrs(stmt);
+      if (/^pub\s+use\b/.test(clean) && clean.endsWith(";")) {
+        for (const sym of extractPubUseLeaves(clean)) {
+          exports.push({ sym, kind: "pub use", lineNo: stmtLine });
+        }
+      } else {
+        const fnMatch = clean.match(/^pub\s+(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/);
+        const constMatch = clean.match(/^pub\s+const\s+([A-Za-z_][A-Za-z0-9_]*)/);
+        const typeMatch = clean.match(/^pub\s+(?:struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)/);
+        if (fnMatch) {
+          exports.push({ sym: fnMatch[1], kind: "pub fn", lineNo: stmtLine });
+        } else if (constMatch) {
+          exports.push({ sym: constMatch[1], kind: "pub const", lineNo: stmtLine });
+        } else if (typeMatch) {
+          exports.push({ sym: typeMatch[1], kind: "pub type", lineNo: stmtLine });
+        }
+      }
+      if (stmt.endsWith(";") || stmt.endsWith("}") || !/^(?:pub|use|async|unsafe|fn|const|struct|enum|trait|type|#)/.test(stmt)) {
+        stmt = "";
+      }
+    }
+  }
+  return exports;
+}
+
+function extractPubDeclSigs(prodCode) {
+  const sigs = [];
+  const lines = prodCode.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i].trim();
+    if (/^pub\s+(?:(?:async\s+)?(?:unsafe\s+)?fn|struct|enum|trait|type)\b/.test(l)) {
+      let buf = l;
+      let j = i;
+      const isFn = /^pub\s+(?:async\s+)?(?:unsafe\s+)?fn\b/.test(l);
+      while (j + 1 < lines.length && !buf.includes(";") && !(isFn && buf.includes("{")) && !buf.includes("}")) {
+        j++;
+        buf += " " + lines[j].trim();
+        if (buf.length > 1500) break;
+      }
+      sigs.push(buf);
+      i = j + 1;
+      continue;
+    }
+    i++;
+  }
+  return sigs;
+}
+
+/**
+ * Flags top-level `lib.rs` `pub use`, `pub fn`, `pub const`, and `pub struct/enum/trait/type`
+ * items that have zero references across other workspace crates, own integration tests/binaries,
+ * repo scripts, or reachable public signatures.
+ */
+export function checkWorkspaceLibPubExports(crateFiles, extraConsumerTexts = []) {
+  const issues = [];
+  const byCrate = new Map();
+  for (const file of crateFiles) {
+    if (!byCrate.has(file.crateName)) byCrate.set(file.crateName, []);
+    byCrate.get(file.crateName).push(file);
+  }
+  const extraJoined = extraConsumerTexts.join("\n");
+  const isPascal = (s) => /^[A-Z][A-Za-z0-9]*$/.test(s) && /[a-z]/.test(s);
+
+  for (const [crateName, files] of byCrate) {
+    const libFile = files.find((f) => f.rel.endsWith("/src/lib.rs"));
+    if (!libFile) continue;
+    const exports = collectTopLevelLibExports(libFile.text);
+    if (exports.length === 0) continue;
+
+    const consumerChunks = extraJoined ? [extraJoined] : [];
+    const cratePubSigs = [];
+    for (const [otherCrate, otherFiles] of byCrate) {
+      for (const f of otherFiles) {
+        const isOwnConsumer =
+          f.rel.includes("/tests/") ||
+          f.rel.endsWith("/src/main.rs") ||
+          f.rel.includes("/src/bin/");
+        if (otherCrate !== crateName || isOwnConsumer) {
+          consumerChunks.push(f.text);
+        } else if (f.rel.includes("/src/") && !isTestOnlyRs(f.rel, `crates/${crateName}/src`)) {
+          const prodCode = extractProdEntries(f.text).map((e) => e.codeLine).join("\n");
+          cratePubSigs.push(...extractPubDeclSigs(prodCode));
+        }
+      }
+    }
+    const consumerText = consumerChunks.join("\n");
+    const used = new Set();
+    for (const { sym } of exports) {
+      if (new RegExp(`\\b${sym}\\b`).test(consumerText)) used.add(sym);
+    }
+
+    const typeCandidates = exports.filter((e) => isPascal(e.sym) && !used.has(e.sym));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const { sym } of typeCandidates) {
+        if (used.has(sym)) continue;
+        const symRe = new RegExp(`\\b${sym}\\b`);
+        const reachable = cratePubSigs.some(
+          (sig) => symRe.test(sig) && [...used].some((u) => new RegExp(`\\b${u}\\b`).test(sig))
+        );
+        if (reachable) {
+          used.add(sym);
+          changed = true;
+        }
+      }
+    }
+
+    const reported = new Set();
+    for (const { sym, kind, lineNo } of exports) {
+      if (used.has(sym) || reported.has(sym)) continue;
+      reported.add(sym);
+      issues.push({
+        rule: "UNUSED_LIB_PUB_EXPORT",
+        location: `${libFile.rel}:${lineNo} exports unused public item '${sym}' (${kind})`,
+        fix: `Narrow '${sym}' to pub(crate) / private (or #[cfg(test)]) if only used internally, or remove dead code.`,
+      });
+    }
+  }
+  return issues;
+}
+
 function checkReachableExitsAndProvenance(ssot) {
   // 5a. Provenance-providing crates must emit compile-time build metadata, and agyrs-app must embed
   //     the Windows longPathAware application manifest via build.rs.
@@ -2179,6 +2381,21 @@ function runCli() {
     }
   }
   for (const issue of checkAppBoolEnvLockstep(envFlagsSrc, boolProdSources)) {
+    addError(issue.rule, issue.location, issue.fix);
+  }
+  const crateRsFiles = [];
+  for (const member of members) {
+    const crateName = path.basename(member);
+    const crateDir = path.join(ROOT, member);
+    for (const rs of walkFiles(crateDir, (_, name) => name.endsWith(".rs"))) {
+      crateRsFiles.push({ crateName, rel: toPosix(rs), text: readUtf8(rs) });
+    }
+  }
+  const scriptConsumers = [
+    ...walkFiles(path.join(ROOT, "scripts"), (_, name) => /\.(mjs|ps1|py)$/.test(name)),
+    ...walkFiles(path.join(ROOT, "tests"), (full, name) => /\.(mjs|ps1|py)$/.test(name) && path.basename(full) !== "hygiene-gates.mjs"),
+  ].map((p) => readUtf8(p));
+  for (const issue of checkWorkspaceLibPubExports(crateRsFiles, scriptConsumers)) {
     addError(issue.rule, issue.location, issue.fix);
   }
   checkDocDriftAndOrphans();
