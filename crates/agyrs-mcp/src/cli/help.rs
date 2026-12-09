@@ -30,7 +30,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
            agyrs repo-map [OPTIONS] [PATHS...]                      PageRank-ranked repository AST skeleton map\n\
            agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats\n\
-           agyrs exec [OPTIONS] [--] <COMMAND...>                   Execute command in Git Bash / pwsh / python\n\
+           agyrs exec --command <CMD> | --stdin-json | <JSON|->     Execute command in Git Bash / pwsh / python\n\
            agyrs doctor | port-listeners | file-locks               Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
            agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\

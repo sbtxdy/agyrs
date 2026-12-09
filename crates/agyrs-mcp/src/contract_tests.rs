@@ -1099,6 +1099,9 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "request_id",
         "agy-fast",
         "gitbash-mcp",
+        "wsl-doctor",
+        "wsl_doctor",
+        "WSL 2",
     ] {
         assert!(
             !win_rule.contains(removed),
@@ -1116,6 +1119,9 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "request_id",
         "agy-fast",
         "gitbash-mcp",
+        "wsl-doctor",
+        "wsl_doctor",
+        "WSL 2",
     ] {
         assert!(
             !win_code_rule.contains(forbidden),

@@ -4,6 +4,14 @@ All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed (Breaking)
+- **WSL 2 Runtime & `wsl-doctor` (`agyrs-shell`, `agyrs-app`, `agyrs-mcp`, `docs/`, `scripts/`)**: Removed the WSL 2 execution runtime (`shell: "wsl"`), `wsl-doctor` CLI diagnostic, and `crates/agyrs-shell/assets/wsl-*.py` helper scripts; shell execution now focuses exclusively on native Windows Git Bash, PowerShell 7, and Python with 3 CLI diagnostics (`doctor`, `port-listeners`, `file-locks`), and trimmed unused `directory_key` / `screen_fit` arguments.
+
+### Fixed
+- **Post-4.1.0 Health Audits & Latent Bug Hardening (`agyrs-core`, `agyrs-outline`, `agyrs-search`, `agyrs-analyze`, `agyrs-edits`, `agyrs-snapshot`, `agyrs-shell`, `agyrs-mcp`, `agyrs-app`, `scripts/`)**: Resolved two audit rounds and 6 latent bugs (hygiene regression anchors `#84`–`#97`), including single-line Markdown/TOML/YAML signature fingerprints in `diff-impact`, private `mod` / `#[cfg(test)]` export suppression, `pub mod` barrel importer promotion, `pack` tight-budget tree capping, `snapshot` `full.starts_with(&stable)` monotonicity, `refs` qualifier & `--exclude-tests` filtering, root `tsconfig` `baseUrl: "."` resolution, `quick_outline` blind-spot fallback, inline `verify` rollback `WorkspaceEngine` sync & job-handoff metadata preservation, WindowsApps PATH demotion in inline verify & `pwsh --which`, countless `@@ @@` patch parsing, and `prefix-budget` / `session-start` test sandbox isolation.
+
 ## [4.1.0] - 2026-12-09
 
 Feature, performance, and two-round deep audit hardening release adding CLI-only repository mapping/context packing (`refs`, `repo-map`, `pack`), Windows shell `direct_spawn` / `exec_batch` DAG / `options.digest`, ergonomic search/read/edit upgrades, and unified verification gates.

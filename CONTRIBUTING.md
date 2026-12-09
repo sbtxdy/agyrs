@@ -7,7 +7,7 @@ Thank you for your interest in contributing to `agyrs`!
 - **Rust**: `1.96+` (Edition 2024)
 - **C toolchain**: Required to compile the bundled Tree-sitter C grammars
 - **Node.js**: `20+` (CI runs `22`, for the zero-dependency E2E black-box test suites in `tests/`)
-- **Git**: Required for `diff_impact`, `snapshot`, and `batch_search` (`type: "git"`) tests
+- **Git**: Required for `diff-impact`, `snapshot`, and `batch_search` (`type: "git"`) tests
 - **Windows + Git for Windows** (for `agyrs-shell` tests)
 
 ## Architecture & Verification Guards

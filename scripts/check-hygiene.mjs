@@ -1946,6 +1946,10 @@ function checkDocDriftAndOrphans() {
       fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
     },
     {
+      re: /\b(?:wsl[-_]doctor|WSL\s*2)\b|--check-wsl\b/i,
+      fix: "WSL 2 runtime and `wsl-doctor` were removed; describe only the 3 Windows runtimes (Git Bash, PowerShell 7, Python) and 3 CLI diagnostics (`doctor`, `port-listeners`, `file-locks`).",
+    },
+    {
       re: /`(?:port_listeners|file_locks)`/,
       only: new Set(["README.md", "README.zh-CN.md"]),
       fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
