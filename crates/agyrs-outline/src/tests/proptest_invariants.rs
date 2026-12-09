@@ -131,7 +131,6 @@ proptest! {
     #[test]
     fn assemble_budgeted_sections_respects_dual_caps_and_is_deterministic(
         specs in prop::collection::vec(section_spec_strategy(), 0..=8),
-        outlines_count in prop_oneof![Just(2usize), Just(25usize)],
         max_chars in 0usize..=4000usize,
         max_bytes in 0usize..=4000usize,
     ) {
@@ -149,8 +148,8 @@ proptest! {
             })
             .collect();
 
-        let first = assemble_budgeted_sections(&sections, outlines_count, max_chars, max_bytes);
-        let second = assemble_budgeted_sections(&sections, outlines_count, max_chars, max_bytes);
+        let first = assemble_budgeted_sections(&sections, max_chars, max_bytes);
+        let second = assemble_budgeted_sections(&sections, max_chars, max_bytes);
 
         prop_assert_eq!(&first, &second, "budget packer must be strictly deterministic");
         prop_assert!(

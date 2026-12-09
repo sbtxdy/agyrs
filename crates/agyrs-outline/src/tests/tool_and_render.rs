@@ -71,6 +71,96 @@ fn quick_outline_tool_handles_filter_exported_only_utf16_and_validation() {
 }
 
 #[test]
+fn outline_batch_tip_counts_only_files_losing_symbols_to_the_budget() {
+    let ws = TempWorkspace::new("omitted-symbol-tip");
+    let paths: Vec<_> = (0..22).map(|i| format!("f{i}.rs")).collect();
+    for path in &paths {
+        ws.write(path, "pub fn short() {}\n");
+    }
+    let small = block_on(run_quick_outline(
+        json!({"paths": paths}),
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+    ));
+    assert_eq!(
+        small.text.matches("[fn] short").count(),
+        22,
+        "{}",
+        small.text
+    );
+    assert!(!small.text.contains("[tip:"));
+    let dense = (0..150)
+        .map(|i| format!("pub fn many_symbols_{i}() {{}}\n"))
+        .collect::<String>();
+    for path in &paths[..3] {
+        ws.write(path, &dense);
+    }
+    let mixed = block_on(run_quick_outline(
+        json!({"paths": &paths[..10]}),
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+    ));
+    assert!(
+        mixed.text.contains("symbols omitted in 3 files"),
+        "{}",
+        mixed.text
+    );
+    assert_eq!(
+        mixed.text.matches("[fn] short").count(),
+        7,
+        "{}",
+        mixed.text
+    );
+    let single = block_on(run_quick_outline(
+        json!({"paths": [&paths[0]], "max_chars": 1200}),
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+    ));
+    assert!(
+        single
+            .text
+            .contains("symbols omitted in 1 file; use filter"),
+        "{}",
+        single.text
+    );
+}
+
+#[test]
+fn wire_budget_keeps_the_last_complete_outline_with_an_accurate_omission_count() {
+    let ws = TempWorkspace::new("wire-omissions");
+    // Quoted headings exercise JSON escaping in addition to newlines and the envelope.
+    ws.write(
+        "src/many.md",
+        &(0..180)
+            .map(|n| format!("# \"Heading {n} with \\\\slashes\"\n"))
+            .collect::<String>(),
+    );
+    ws.write("src/main.rs", "fn main() {}\n");
+    let cap = 1024;
+    let result = block_on(crate::run_quick_outline_with_budget(
+        json!({"paths":["src/many.md", "src/main.rs"], "max_chars":cap}),
+        &ws.dir,
+        ToolRuntimeConfig::with_inline_max_bytes(cap),
+        true,
+    ));
+    assert!(
+        result
+            .text
+            .contains("symbols omitted in 1 file; use filter"),
+        "{}",
+        result.text
+    );
+    assert!(
+        result.text.contains("## Outline: src/main.rs") && result.text.contains("[fn] main"),
+        "{}",
+        result.text
+    );
+    assert_eq!(
+        agyrs_core::budget::clamp_tool_output_to_wire_bytes(result.clone(), cap),
+        result
+    );
+}
+#[test]
 fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
     let ws = TempWorkspace::new("budget40");
     let mut paths = Vec::new();
@@ -87,10 +177,11 @@ fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
     }
 
     let max_bytes = 9_800usize;
-    let res = block_on(run_quick_outline(
+    let res = block_on(crate::run_quick_outline_with_budget(
         json!({ "paths": paths }),
         &ws.dir,
         ToolRuntimeConfig::with_inline_max_bytes(max_bytes),
+        true,
     ));
     assert!(!res.is_error);
     assert!(
@@ -98,9 +189,17 @@ fn quick_outline_enforces_40_file_budget_and_utf8_emoji_safety() {
         "output exceeded byte cap: {} > {max_bytes}",
         res.text.len()
     );
-    assert!(res.text.contains("outlining >20 files"));
+    assert!(
+        res.text.contains("symbols omitted in 40 files"),
+        "{}",
+        res.text
+    );
     assert!(res.text.contains("## Outline: f_00.ts"));
     assert!(res.text.contains("## Outline: f_39.ts"));
+    assert_eq!(
+        agyrs_core::budget::clamp_tool_output_to_wire_bytes(res.clone(), max_bytes),
+        res
+    );
 
     // Tight byte budget with heavy CJK + 4-byte emoji headers/symbols
     ws.write(

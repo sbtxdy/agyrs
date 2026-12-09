@@ -28,6 +28,7 @@ pub use slices::{MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, run_read_slices};
 pub use tool::{
     MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode, QuickOutlineRequest,
     parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
+    run_quick_outline_with_budget,
 };
 
 pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> String {

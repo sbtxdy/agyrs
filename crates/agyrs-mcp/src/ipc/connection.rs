@@ -146,6 +146,7 @@ async fn dispatch_call_frame(
             args,
             cwd,
             ToolCallOverrides {
+                mcp_response: false,
                 inline_max_bytes: max_bytes,
                 call_timeout_secs: timeout_secs,
                 entered_at: Some(std::time::Instant::now()),

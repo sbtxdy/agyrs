@@ -33,6 +33,7 @@ pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallOverrides {
+    pub mcp_response: bool,
     pub inline_max_bytes: Option<usize>,
     pub call_timeout_secs: Option<u64>,
     pub entered_at: Option<std::time::Instant>,
@@ -550,8 +551,9 @@ impl CodeTools {
         name: &str,
         args: Map<String, Value>,
         cwd: Option<PathBuf>,
-        overrides: ToolCallOverrides,
+        mut overrides: ToolCallOverrides,
     ) -> Result<ToolOutput, IpcDispatchRejection> {
+        overrides.mcp_response = true;
         let Some(tool) = self.tools.iter().find(|t| t.name == name) else {
             return Err(IpcDispatchRejection::ToolNotEnabled);
         };
