@@ -298,10 +298,9 @@ export async function s11PluginPackagingAndSync({
       dryRun: true,
     });
     assert.ok(dryOut.includes("[DryRun]"), `Expected [DryRun] output, got:\n${dryOut}`);
-    assert.ok(
-      dryOut.includes(".rules-sha256"),
-      `Expected [DryRun] rules preservation hint, got:\n${dryOut}`,
-    );
+    assert.match(dryOut, /Rule action: create/);
+    assert.match(dryOut, /add mcpServers\.agyrs\.args .*--profile.*code.*--hot-reload/);
+    assert.match(dryOut, /add mcpServers\.agyrs\.env\.AGYRS_MAX_INLINE_BYTES \(redacted\)/);
     assert.ok(
       dryOut.includes(".install-manifest.json"),
       `Expected [DryRun] install manifest hint, got:\n${dryOut}`,
@@ -401,6 +400,15 @@ export async function s11PluginPackagingAndSync({
     fs.mkdirSync(staleSkillDir, { recursive: true });
     fs.writeFileSync(path.join(staleSkillDir, "SKILL.md"), "# stale\n", "utf8");
     fs.writeFileSync(staleRulePath, "# stale\n", "utf8");
+
+    const customPreview = runSync({ repoRoot, pluginDir, binPath, skipShell: true, dryRun: true });
+    assert.match(customPreview, /Rule action: preserve customized rule/);
+    assert.ok(customPreview.includes(`Would remove stale rule entry: ${staleRulePath}`));
+    assert.ok(fs.existsSync(staleRulePath));
+    assert.match(customPreview, /mcpServers\.agyrs unchanged/);
+    const forcedPreview = runSync({ repoRoot, pluginDir, binPath, forceRules: true, dryRun: true });
+    assert.match(forcedPreview, /Rule action: overwrite customized rule/);
+    assert.equal(fs.readFileSync(targetRulesPath, "utf8"), customRule);
 
     lockHolder = await spawnLockedMcpProcess(targetBin, ["mcp"], isolatedEnv);
     const lockedHotSwapTested = true;
@@ -769,6 +777,15 @@ export async function s11PluginPackagingAndSync({
           },
         };
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(customUnified));
+        const migrationPreview = runSync({ repoRoot, pluginDir: unifiedDir, binPath, dryRun: true });
+        assert.match(migrationPreview, /change mcpServers\.agyrs\.args .* -> .*--hot-reload/);
+        assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.doctor\.eager/);
+        assert.doesNotMatch(migrationPreview, /mcpServers\.unrelated/);
+        assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed, customUnified);
+        const secretPath = path.join(baseTmp, "preview-private-value");
+        const envPreview = runSync({ repoRoot, pluginDir: unifiedDir, binPath, shellBashPath: secretPath, dryRun: true });
+        assert.match(envPreview, /add mcpServers\.agyrs\.env\.AGYRS_BASH \(redacted\)/);
+        assert.ok(!envPreview.includes("preview-private-value"));
         runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         const updatedUnified = readJsonNoBom(unifiedMcpPath).parsed;
         assert.equal(updatedUnified.marker, "preserve");

@@ -389,6 +389,18 @@ function Read-RulesHashManifest {
     return $hashes
 }
 
+function Get-RuleSyncAction {
+    param([string]$Destination, [string]$SourceHash, [hashtable]$PreviousHashes)
+    if (-not (Test-Path -LiteralPath $Destination)) { return "create" }
+    if (Test-Path -LiteralPath $Destination -PathType Container) { return "replace directory" }
+    $installedHash = Get-FileSha256Hex -Path $Destination
+    if ($installedHash -eq $SourceHash) { return "unchanged" }
+    $name = Split-Path -Leaf $Destination
+    if ($PreviousHashes[$name] -eq $installedHash) { return "upgrade default" }
+    if ($ForceRules) { return "overwrite customized rule" }
+    return "preserve customized rule"
+}
+
 function Write-RulesHashManifest {
     param(
         [string]$Path,
@@ -801,6 +813,44 @@ function Render-McpConfigJson {
     return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
 }
 
+# Compare parsed JSON properties so absent fields, nulls and single-item arrays stay distinct.
+function Get-ConfigFieldChanges {
+    param($Before, $After, [string]$Prefix = "mcpServers.agyrs")
+    $names = @(
+        if ($null -ne $Before) { $Before.PSObject.Properties | ForEach-Object { $_.Name } }
+        if ($null -ne $After) { $After.PSObject.Properties | ForEach-Object { $_.Name } }
+    ) | Sort-Object -Unique
+    foreach ($name in $names) {
+        $old = if ($null -ne $Before) { $Before.PSObject.Properties[$name] }
+        $new = if ($null -ne $After) { $After.PSObject.Properties[$name] }
+        $field = "$Prefix.$name"
+        $oldValue = if ($null -ne $old) { ,$old.Value }
+        $newValue = if ($null -ne $new) { ,$new.Value }
+        $oldJson = if ($null -eq $old) { "<absent>" } else { ConvertTo-Json -InputObject $oldValue -Compress -Depth 64 }
+        $newJson = if ($null -eq $new) { "<absent>" } else { ConvertTo-Json -InputObject $newValue -Compress -Depth 64 }
+        if ($oldJson -ceq $newJson) { continue }
+
+        $oldObject = $oldValue -is [pscustomobject]
+        $newObject = $newValue -is [pscustomobject]
+        if ($Prefix -ne "mcpServers.agyrs.env" -and ($oldObject -or $newObject) -and
+            ($oldObject -or $null -eq $old) -and ($newObject -or $null -eq $new)) {
+            if (($oldObject -and @($oldValue.PSObject.Properties).Count) -or
+                ($newObject -and @($newValue.PSObject.Properties).Count)) {
+                Get-ConfigFieldChanges -Before $oldValue -After $newValue -Prefix $field
+                continue
+            }
+        }
+
+        $change = if ($null -eq $old) { "add" } elseif ($null -eq $new) { "remove" } else { "change" }
+        $detail = if ($Prefix -eq "mcpServers.agyrs.env" -or $field -eq "mcpServers.agyrs.env") {
+            " (redacted)"
+        } elseif ($field -in @("mcpServers.agyrs.command", "mcpServers.agyrs.args") -or $field -like "mcpServers.agyrs.tools.*.eager") {
+            " ($oldJson -> $newJson)"
+        } else { "" }
+        "$change $field$detail"
+    }
+}
+
 function Get-PreservedMcpUpgradeHints {
     param($ConfigDoc, [bool]$ShellEnabled)
     $hints = @()
@@ -848,7 +898,12 @@ if ($SkipShell -and ($ExplicitScrubEnv -or $ExplicitPreserveEnv)) {
 $DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
 $template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
 $existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
-    Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+    $existingJson = Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8
+    $existingJson | ConvertFrom-Json
+}
+# The renderer updates its input in place. Keep the installed entry for the preview.
+$beforeEntry = if ($DryRun -and $null -ne $existingConfig) {
+    Get-ConfigField (Get-ConfigField ($existingJson | ConvertFrom-Json) mcpServers) agyrs
 }
 $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
 $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
@@ -909,10 +964,17 @@ try {
             $modeNote = if ($HasShell) { " (unified)" } else { " (code only)" }
             Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
         }
+        $changes = @(Get-ConfigFieldChanges -Before $beforeEntry -After $configDoc.mcpServers.agyrs)
+        if ($changes.Count) {
+            foreach ($change in $changes) { Write-Host "[DryRun] $change" }
+        } else {
+            Write-Host "[DryRun] mcpServers.agyrs unchanged"
+        }
         if ($null -ne $existingConfig -and -not $ForceTemplates) {
             $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
             if ($upgradeHints.Count -gt 0) {
-                Write-Host "[DryRun] NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Pass -ForceTemplates or update mcp_config.json manually to enable." -ForegroundColor Yellow
+                $hintNames = $upgradeHints -replace '=.*$', ''
+                Write-Host "[DryRun] NOTICE: Review preserved settings ($($hintNames -join '; '))." -ForegroundColor Yellow
             }
         }
         if ($renderHooks) {
@@ -921,12 +983,16 @@ try {
         if (-not $SkipSkills) {
             Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
         }
-        if (-not $SkipRules) {
-            $ruleLabel = Split-Path -Leaf $EffectiveRulePath
-            if ($ForceRules) {
-                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (forcing overwrite of customized rules)" -ForegroundColor Yellow
-            } else {
-                Write-Host "[DryRun] Would sync $ruleLabel -> $(Join-Path $TargetRulesDir 'AGENTS.md') (preserving customized rules via .rules-sha256)" -ForegroundColor Yellow
+        if ($SkipRules) {
+            Write-Host "[DryRun] Skip rules (-SkipRules)"
+        } elseif (Test-Path -LiteralPath $EffectiveRulePath -PathType Leaf) {
+            $destRule = Join-Path $TargetRulesDir "AGENTS.md"
+            $action = Get-RuleSyncAction $destRule (Get-FileSha256Hex $EffectiveRulePath) (Read-RulesHashManifest $TargetRulesManifest)
+            Write-Host "[DryRun] Rule action: $action ($destRule)"
+            if (Test-Path -LiteralPath $TargetRulesDir -PathType Container) {
+                Get-ChildItem -LiteralPath $TargetRulesDir | Where-Object { $_.Name -ne "AGENTS.md" } | ForEach-Object {
+                    Write-Host "[DryRun] Would remove stale rule entry: $($_.FullName)"
+                }
             }
         }
         Write-Host "[DryRun] Would write dual-fingerprint install manifest -> $TargetInstallManifest" -ForegroundColor Yellow
@@ -1082,32 +1148,22 @@ try {
         $destRule = Join-Path $TargetRulesDir $ruleName
         $srcHash = Get-FileSha256Hex -Path $EffectiveRulePath
 
-        if (-not (Test-Path -LiteralPath $destRule)) {
-            Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
-            $newHashes[$ruleName] = $srcHash
-        } elseif (Test-Path -LiteralPath $destRule -PathType Container) {
-            Remove-Item -LiteralPath $destRule -Recurse -Force
-            Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
-            $newHashes[$ruleName] = $srcHash
+        $action = Get-RuleSyncAction $destRule $srcHash $oldHashes
+        if ($action -eq "preserve customized rule") {
+            Write-Host "    Preserving customized rule: $ruleName (pass -ForceRules to overwrite)" -ForegroundColor Yellow
+            $RulesCustomized = $true
+            if ($oldHashes.ContainsKey($ruleName)) { $newHashes[$ruleName] = $oldHashes[$ruleName] }
         } else {
-            $dstHash = Get-FileSha256Hex -Path $destRule
-            if ($dstHash -eq $srcHash) {
-                $newHashes[$ruleName] = $srcHash
-            } elseif ($ForceRules) {
-                Write-Host "    Overwriting rule (-ForceRules): $ruleName" -ForegroundColor DarkYellow
-                Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
-                $newHashes[$ruleName] = $srcHash
-            } elseif ($oldHashes.ContainsKey($ruleName) -and $oldHashes[$ruleName] -eq $dstHash) {
-                Write-Host "    Upgrading unmodified default rule: $ruleName" -ForegroundColor Cyan
-                Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
-                $newHashes[$ruleName] = $srcHash
-            } else {
-                Write-Host "    Preserving customized rule: $ruleName (pass -ForceRules to overwrite)" -ForegroundColor Yellow
-                $RulesCustomized = $true
-                if ($oldHashes.ContainsKey($ruleName)) {
-                    $newHashes[$ruleName] = $oldHashes[$ruleName]
+            if ($action -eq "replace directory") { Remove-Item -LiteralPath $destRule -Recurse -Force }
+            if ($action -ne "unchanged") {
+                if ($action -eq "upgrade default") {
+                    Write-Host "    Upgrading unmodified default rule: $ruleName" -ForegroundColor Cyan
+                } elseif ($action -eq "overwrite customized rule") {
+                    Write-Host "    Overwriting rule (-ForceRules): $ruleName" -ForegroundColor DarkYellow
                 }
+                Copy-Item -LiteralPath $EffectiveRulePath -Destination $destRule -Force
             }
+            $newHashes[$ruleName] = $srcHash
         }
 
         Get-ChildItem -LiteralPath $TargetRulesDir | ForEach-Object {
