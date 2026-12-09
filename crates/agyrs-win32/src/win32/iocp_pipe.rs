@@ -126,11 +126,15 @@ pub(super) fn create_overlapped_pipe_pair() -> io::Result<(OverlappedPipe, Owned
     create_named_overlapped_pipe_pair(&pipe_name)
 }
 
-fn map_pipe_read_error(code: u32) -> io::Result<usize> {
-    if matches!(
+pub(super) fn is_pipe_eof(code: u32) -> bool {
+    matches!(
         code,
         ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_PIPE_NOT_CONNECTED
-    ) {
+    )
+}
+
+fn map_pipe_read_error(code: u32) -> io::Result<usize> {
+    if is_pipe_eof(code) {
         Ok(0)
     } else {
         Err(win32_error(code))

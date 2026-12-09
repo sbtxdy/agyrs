@@ -25,6 +25,7 @@ fn prep_item(id: Option<&str>, after: Vec<usize>, after_any: Vec<usize>) -> Prep
         after,
         after_any,
         has_dependents: true,
+        raw_file: false,
     }
 }
 
@@ -115,90 +116,101 @@ fn validates_dag_ids_references_disjointness_and_cycles() {
     assert_eq!(val.has_dependents, vec![true, true, true, false]);
 }
 
+fn text_outputs(
+    items: &[PreparedBatchItem],
+    texts: &[String],
+    spill: &Arc<Mutex<DagTempDir>>,
+) -> Vec<Option<Result<DagNodeOutput, String>>> {
+    items
+        .iter()
+        .zip(texts)
+        .enumerate()
+        .map(|(node_idx, (item, text))| {
+            let ch = OutputChannel::new(Default::default(), true);
+            ch.push(text.as_bytes());
+            ch.finish();
+            let capture = DagCapture {
+                node_idx,
+                id: item.id.clone().unwrap(),
+                raw_file: item.raw_file,
+                spill: Arc::clone(spill),
+            };
+            Some(capture.capture(&ch, &ExecOptions::default()))
+        })
+        .collect()
+}
+
 #[test]
 fn materialize_dep_env_honors_inline_spill_total_cap_nul_strip_and_drop_cleanup() {
-    let items = vec![
-        prep_item(Some("small"), vec![], vec![]),
-        prep_item(Some("mid"), vec![], vec![]),
-        prep_item(Some("big"), vec![], vec![]),
-        prep_item(Some("overflow"), vec![], vec![]),
-    ];
-    let outputs = vec![
-        Some(DagNodeOutput {
-            stdout: "hi\0there\r\n".to_string(),
-        }),
-        Some(DagNodeOutput {
-            stdout: "m".repeat(5_000),
-        }),
-        Some(DagNodeOutput {
-            stdout: "b".repeat(17_000),
-        }),
-        Some(DagNodeOutput {
-            stdout: "o".repeat(12_000),
-        }),
-    ];
+    let items =
+        ["small", "mid", "big", "overflow", "extra"].map(|id| prep_item(Some(id), vec![], vec![]));
+    let dir = {
+        let spill = Arc::default();
+        let outputs = text_outputs(
+            &items,
+            &[
+                "hi\0there\r\n".into(),
+                "m".repeat(5_000),
+                "b".repeat(17_000),
+                "o".repeat(16_000),
+                "e".repeat(4000),
+            ],
+            &spill,
+        );
+        let env =
+            materialize_dep_env(&[0, 1, 2, 3, 4], &outputs, &items, &mut spill.lock()).unwrap();
+        let env: HashMap<_, _> = env.into_iter().collect();
+        assert_eq!(env["OUT_small"], "hithere");
+        assert!(!env.contains_key("FILE_small"));
+        assert_eq!(env["OUT_mid"].len(), 5000);
+        assert_eq!(std::fs::read(&env["FILE_mid"]).unwrap().len(), 5000);
+        assert!(!env.contains_key("OUT_big"));
+        assert_eq!(std::fs::read(&env["FILE_big"]).unwrap().len(), 17000);
+        assert_eq!(env["OUT_overflow"].len(), 16000);
+        assert!(!env.contains_key("OUT_extra"));
+        assert_eq!(std::fs::read(&env["FILE_extra"]).unwrap().len(), 4000);
+        spill.lock().dir_path().unwrap().to_owned()
+    };
+    assert!(!dir.exists(), "batch spill directory should be cleaned up");
+}
 
-    let temp_dir_path;
-    {
-        let mut spill = DagTempDir::default();
-        // small <= 4 KiB: OUT_ only; mid 4..=16 KiB: OUT_ + FILE_; big > 16 KiB: FILE_ only
-        let env1 = materialize_dep_env(&[0, 1, 2], &outputs, &items, &mut spill).unwrap();
-        let map1: HashMap<String, String> = env1.into_iter().collect();
-        assert_eq!(map1.get("OUT_small").map(String::as_str), Some("hithere"));
-        assert!(!map1.contains_key("FILE_small"));
-
-        assert_eq!(map1.get("OUT_mid").map(String::len), Some(5_000));
-        let mid_file = PathBuf::from(map1.get("FILE_mid").expect("mid must spill FILE_mid"));
-        assert_eq!(std::fs::read_to_string(&mid_file).unwrap().len(), 5_000);
-
-        assert!(!map1.contains_key("OUT_big"));
-        let big_file = PathBuf::from(map1.get("FILE_big").expect("big must spill FILE_big"));
-        assert_eq!(std::fs::read_to_string(&big_file).unwrap().len(), 17_000);
-
-        // Cumulative cap (24 KiB): mid (5000) + big (omitted) + overflow (12000) = 17000 <= 24576,
-        // wait: if two 13 KiB nodes are passed together, second exceeds 24 KiB and spills FILE_ only.
-        let env2 = materialize_dep_env(&[3, 1], &outputs, &items, &mut spill).unwrap();
-        let map2: HashMap<String, String> = env2.into_iter().collect();
-        assert_eq!(map2.get("OUT_overflow").map(String::len), Some(12_000));
-        assert_eq!(map2.get("OUT_mid").map(String::len), Some(5_000));
-
-        // 12k + 12k <= 24576, test overflow of 24 KiB by reusing big? No, use another vec.
-        temp_dir_path = spill.dir_path().expect("temp dir created").to_path_buf();
-        assert!(temp_dir_path.is_dir());
-    }
-    assert!(
-        !temp_dir_path.exists(),
-        "DagTempDir drop must remove spill directory: {}",
-        temp_dir_path.display()
-    );
-
-    // Explicit test of > 24 KiB cumulative cap with three 10 KiB nodes
-    let cap_items = vec![
-        prep_item(Some("x1"), vec![], vec![]),
-        prep_item(Some("x2"), vec![], vec![]),
-        prep_item(Some("x3"), vec![], vec![]),
-    ];
-    let cap_outs = vec![
-        Some(DagNodeOutput {
-            stdout: "a".repeat(10_000),
-        }),
-        Some(DagNodeOutput {
-            stdout: "b".repeat(10_000),
-        }),
-        Some(DagNodeOutput {
-            stdout: "c".repeat(10_000),
-        }),
-    ];
-    let mut cap_spill = DagTempDir::default();
-    let cap_env: HashMap<String, String> =
-        materialize_dep_env(&[0, 1, 2], &cap_outs, &cap_items, &mut cap_spill)
+#[test]
+fn dag_capture_rejects_incomplete_retention_for_after_and_after_any() {
+    use crate::output::ChannelConfig;
+    let ch = OutputChannel::with_config(ChannelConfig {
+        memory_cap: 4,
+        spill_cap: 0,
+        ..Default::default()
+    });
+    ch.push(b"0123456789");
+    ch.finish();
+    for raw_file in [false, true] {
+        let mut producer = cmd_item(Some("src"), None, None);
+        producer.raw_file = Some(raw_file);
+        let request = crate::session::batch::BatchRequest {
+            commands: vec![
+                producer,
+                cmd_item(None, Some(vec!["src"]), None),
+                cmd_item(None, None, Some(vec!["src"])),
+            ],
+            ..Default::default()
+        };
+        let items = crate::session::prepare_batch_items(&request).unwrap();
+        let scheduler = DagScheduler::from_prepared(Arc::new(items));
+        let out = scheduler
+            .capture_for(0)
             .unwrap()
-            .into_iter()
-            .collect();
-    assert!(cap_env.contains_key("OUT_x1"));
-    assert!(cap_env.contains_key("OUT_x2"));
-    assert!(!cap_env.contains_key("OUT_x3"));
-    assert!(cap_env.contains_key("FILE_x3"));
+            .capture(&ch, &ExecOptions::default());
+        scheduler.finish_node(0, DagOutcome::Succeeded, Some(out));
+        for idx in [1, 2] {
+            let err = scheduler.build_dep_env(idx).unwrap_err();
+            assert!(
+                err.contains("dependency 'src'") && err.contains("4 of 10 bytes"),
+                "{err}"
+            );
+        }
+        assert!(scheduler.spill.lock().dir_path().is_none());
+    }
 }
 
 #[test]
@@ -285,60 +297,16 @@ fn cycle_detection_error_names_exact_cycle_nodes_and_excludes_acyclic_root() {
 
 #[test]
 fn materialize_dep_env_enforces_exact_4096_vs_4097_spill_boundary() {
-    let items = vec![
-        prep_item(Some("exact_4096"), vec![], vec![]),
-        prep_item(Some("over_4097"), vec![], vec![]),
-    ];
-    let exact_out = vec![
-        Some(DagNodeOutput {
-            stdout: "a".repeat(DAG_FILE_SPILL_THRESHOLD_BYTES),
-        }),
-        None,
-    ];
-    let mut spill_exact = DagTempDir::default();
-    let env_exact: HashMap<String, String> =
-        materialize_dep_env(&[0], &exact_out, &items, &mut spill_exact)
-            .unwrap()
-            .into_iter()
-            .collect();
-    assert_eq!(
-        env_exact.get("OUT_exact_4096").map(String::len),
-        Some(DAG_FILE_SPILL_THRESHOLD_BYTES)
-    );
-    assert!(
-        !env_exact.contains_key("FILE_exact_4096"),
-        "exact 4096 B stdout must NOT spill to FILE_*"
-    );
-    assert!(
-        spill_exact.dir_path().is_none(),
-        "exact 4096 B stdout must NOT create DagTempDir on disk"
-    );
-
-    let over_out = vec![
-        None,
-        Some(DagNodeOutput {
-            stdout: "b".repeat(DAG_FILE_SPILL_THRESHOLD_BYTES + 1),
-        }),
-    ];
-    let mut spill_over = DagTempDir::default();
-    let env_over: HashMap<String, String> =
-        materialize_dep_env(&[1], &over_out, &items, &mut spill_over)
-            .unwrap()
-            .into_iter()
-            .collect();
-    assert_eq!(
-        env_over.get("OUT_over_4097").map(String::len),
-        Some(DAG_FILE_SPILL_THRESHOLD_BYTES + 1)
-    );
-    let file_path = PathBuf::from(
-        env_over
-            .get("FILE_over_4097")
-            .expect("4097 B stdout must spill FILE_over_4097"),
-    );
-    assert_eq!(
-        std::fs::read(&file_path).unwrap().len(),
-        DAG_FILE_SPILL_THRESHOLD_BYTES + 1
-    );
+    let items = [prep_item(Some("source"), vec![], vec![])];
+    for len in [4096, 4097] {
+        let spill = Arc::default();
+        let outputs = text_outputs(&items, &["a".repeat(len)], &spill);
+        let env = materialize_dep_env(&[0], &outputs, &items, &mut spill.lock()).unwrap();
+        let env: HashMap<_, _> = env.into_iter().collect();
+        assert_eq!(env["OUT_source"].len(), len);
+        assert_eq!(env.contains_key("FILE_source"), len > 4096);
+        assert_eq!(spill.lock().dir_path().is_some(), len > 4096);
+    }
 }
 
 proptest! {
@@ -439,19 +407,17 @@ proptest! {
         ]
     ) {
         let items = vec![prep_item(Some("p"), vec![], vec![])];
-        let outputs = vec![Some(DagNodeOutput {
-            stdout: "x".repeat(len),
-        })];
-        let mut spill = DagTempDir::default();
+        let spill = Arc::default();
+        let outputs = text_outputs(&items, &["x".repeat(len)], &spill);
         let env: HashMap<String, String> =
-            materialize_dep_env(&[0], &outputs, &items, &mut spill)
+            materialize_dep_env(&[0], &outputs, &items, &mut spill.lock())
                 .expect("materialize_dep_env")
                 .into_iter()
                 .collect();
 
         if len <= DAG_FILE_SPILL_THRESHOLD_BYTES {
             prop_assert!(!env.contains_key("FILE_p"));
-            prop_assert!(spill.dir_path().is_none());
+            prop_assert!(spill.lock().dir_path().is_none());
         } else {
             let file_path = PathBuf::from(env.get("FILE_p").expect("FILE_p must exist > 4096 B"));
             prop_assert_eq!(std::fs::read(&file_path).unwrap().len(), len);

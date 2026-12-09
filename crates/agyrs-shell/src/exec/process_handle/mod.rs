@@ -630,8 +630,8 @@ impl ProcessHandle {
         self.release_iocp_registrations();
         self.stdout.flush_spill();
         self.stderr.flush_spill();
-        self.stdout.finish();
-        self.stderr.finish();
+        self.stdout.finish_interrupted();
+        self.stderr.finish_interrupted();
         self.cleanup_temp_script();
 
         let snapshot = {

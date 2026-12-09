@@ -19,15 +19,16 @@ mod tail_ring;
 mod terminal_line;
 mod window_read;
 
-pub(crate) use ansi::{AnsiMode, AnsiState, VisibleText, strip_ansi, visible_line_with_byte_map};
+pub(crate) use ansi::{
+    AnsiMode, AnsiState, VisibleText, has_ansi_introducer, strip_ansi, visible_line_with_byte_map,
+};
 pub use channel::ChannelConfig;
 pub(crate) use channel::{OutputChannel, RawByteTap};
 #[cfg(test)]
 pub(crate) use compact::capture_channel_for_compact;
 pub use compact::{BuildOutputCompactor, CompactCommandInput};
 pub(crate) use compact::{
-    CompactChannelsArgs, capture_channel_for_compact_with_encoding, compact_channels_to_budget,
-    shrink_verify_summary_with,
+    CompactChannelsArgs, compact_channels_to_budget, shrink_verify_summary_with,
 };
 pub(crate) use digest::{DigestChannelsArgs, digest_channels_to_budget, shrink_digest_with};
 pub(crate) use encoding::{

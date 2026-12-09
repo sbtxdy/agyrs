@@ -20,6 +20,7 @@ use crate::session::admission::{
     admit_execution, build_exec_audit, finalize_failure_outcome, flush_session_audits,
 };
 use crate::session::batch::{BatchRequest, BatchRunCtx, prepare_batch_items, run_batch_with_ctx};
+use crate::session::batch_dag::{DagCapture, DagNodeOutput};
 use crate::session::foreground::{ForegroundRunOpts, TrackedHandles};
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::ExecOutcome;
@@ -134,7 +135,7 @@ pub(crate) struct BatchItemExecOpts {
     pub(crate) compact_screen_budget: Option<usize>,
     pub(crate) allow_roots: bool,
     pub(crate) extra_env: Vec<(String, String)>,
-    pub(crate) capture_dag_stdout: bool,
+    pub(crate) capture_dag_stdout: Option<DagCapture>,
     pub(crate) abort: Option<CancellationToken>,
 }
 
@@ -156,7 +157,7 @@ pub(crate) struct BatchItemExecResult {
     pub(crate) payload: Value,
     pub(crate) clean_success: bool,
     pub(crate) deferred_log: Option<DeferredScreenLog>,
-    pub(crate) dag_stdout: Option<String>,
+    pub(crate) dag_stdout: Option<Result<DagNodeOutput, String>>,
 }
 /// Shared per-call transport inputs threaded across foreground and background execution stages.
 pub(super) struct CallCtx<'a> {

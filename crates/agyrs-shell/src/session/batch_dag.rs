@@ -1,7 +1,9 @@
 //! Lightweight DAG validation, Kahn cycle detection, upstream stdout/file env passing
 //! (`$OUT_<id>` / `$FILE_<id>`), and concurrent worker scheduling for `exec_batch`.
 
+use crate::exec::ExecOptions;
 use crate::jobs::JobRegistry;
+use crate::output::{OutputChannel, RawReader, decode_bytes, has_ansi_introducer, strip_ansi};
 use crate::session::batch::{BatchCommandItem, PreparedBatchItem};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_BATCH_COMMANDS;
@@ -26,10 +28,84 @@ pub(crate) struct ValidatedDag {
     pub(crate) has_dependents: Vec<bool>,
 }
 
-/// Captured decoded stdout of a settled upstream DAG node.
+/// Only small text stays in the scheduler after a producer settles.
 #[derive(Debug, Clone)]
 pub(crate) struct DagNodeOutput {
-    pub(crate) stdout: String,
+    inline: Option<Box<str>>,
+    file: DagFile,
+}
+
+#[derive(Debug, Clone)]
+enum DagFile {
+    Small(Box<str>),
+    Spilled(PathBuf),
+}
+
+#[derive(Clone)]
+pub(crate) struct DagCapture {
+    node_idx: usize,
+    id: String,
+    raw_file: bool,
+    spill: Arc<Mutex<DagTempDir>>,
+}
+
+impl DagCapture {
+    pub(super) fn capture(
+        &self,
+        ch: &OutputChannel,
+        opts: &ExecOptions,
+    ) -> Result<DagNodeOutput, String> {
+        // Limit full-stream decoding to one producer per batch. Persist large values once,
+        // before result rendering or registry eviction can discard the channel's spill.
+        if !ch.reached_eof() {
+            return Err(format!(
+                "Cannot pass complete stdout for dependency '{}': capture ended before stdout reached EOF.",
+                self.id
+            ));
+        }
+        let mut spill = self.spill.lock();
+        let mut reader = RawReader::new(ch);
+        let total = ch.total_bytes();
+        let mut bytes = Vec::new();
+        let retained = if reader.readable() >= total {
+            reader.read_into(0, total as usize, &mut bytes);
+            bytes.len() as u64
+        } else {
+            reader.readable()
+        };
+        if retained != total {
+            return Err(format!(
+                "Cannot pass complete stdout for dependency '{}': retained {retained} of {total} bytes ({}).",
+                self.id,
+                reader.error().unwrap_or("retention limit or short read")
+            ));
+        }
+
+        let mut text = decode_bytes(&bytes, opts.encoding.unwrap_or_else(|| ch.encoding()), true);
+        let raw_file = self.raw_file.then_some(bytes);
+        if opts.effective_strip_ansi() && has_ansi_introducer(&text) {
+            text = strip_ansi(&text);
+        }
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let inline = (trimmed
+            .bytes()
+            .filter(|&b| b != 0)
+            .take(DAG_OUT_ENV_MAX_BYTES + 1)
+            .count()
+            <= DAG_OUT_ENV_MAX_BYTES)
+            .then(|| trimmed.replace('\0', "").into_boxed_str());
+        let file = if self.raw_file || text.len() > DAG_FILE_SPILL_THRESHOLD_BYTES {
+            let contents = raw_file.as_deref().unwrap_or(text.as_bytes());
+            DagFile::Spilled(
+                spill
+                    .ensure_spill_file(self.node_idx, &self.id, contents)?
+                    .to_owned(),
+            )
+        } else {
+            DagFile::Small(text.into_boxed_str())
+        };
+        Ok(DagNodeOutput { inline, file })
+    }
 }
 
 /// Settlement outcome of a single DAG node used to drive downstream gating.
@@ -54,7 +130,7 @@ impl Drop for DagTempDirGuard {
 /// RAII temporary spill directory created lazily on first `FILE_<id>` spill and removed on drop.
 #[derive(Debug, Default)]
 pub(crate) struct DagTempDir {
-    guard: Option<Arc<DagTempDirGuard>>,
+    guard: Option<DagTempDirGuard>,
     files: HashMap<usize, PathBuf>,
 }
 
@@ -63,28 +139,26 @@ impl DagTempDir {
         &mut self,
         node_idx: usize,
         id: &str,
-        raw_stdout: &str,
-    ) -> std::io::Result<&Path> {
+        stdout: &[u8],
+    ) -> Result<&Path, String> {
         if !self.files.contains_key(&node_idx) {
             let dir = match self.guard {
                 Some(ref existing) => existing.0.clone(),
                 None => {
                     let created =
                         std::env::temp_dir().join(format!("agyrs-dag-{}", Uuid::new_v4().simple()));
-                    std::fs::create_dir_all(&created)?;
-                    self.guard = Some(Arc::new(DagTempDirGuard(created.clone())));
+                    std::fs::create_dir(&created)
+                        .map_err(|e| format!("Cannot create DAG spill directory: {e}"))?;
+                    self.guard = Some(DagTempDirGuard(created.clone()));
                     created
                 }
             };
-            let path = dir.join(format!("{id}.out"));
-            std::fs::write(&path, raw_stdout.as_bytes())?;
+            let path = dir.join(format!("node-{id}.out"));
+            std::fs::write(&path, stdout)
+                .map_err(|e| format!("Cannot write DAG file for dependency '{id}': {e}"))?;
             self.files.insert(node_idx, path);
         }
         Ok(self.files[&node_idx].as_path())
-    }
-
-    pub(crate) fn guard_handle(&self) -> Option<Arc<DagTempDirGuard>> {
-        self.guard.as_ref().map(Arc::clone)
     }
 
     #[cfg(test)]
@@ -251,7 +325,7 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
 /// Materialize `OUT_<id>` / `FILE_<id>` environment pairs for direct upstream dependencies.
 pub(crate) fn materialize_dep_env(
     dep_indices: &[usize],
-    outputs: &[Option<DagNodeOutput>],
+    outputs: &[Option<Result<DagNodeOutput, String>>],
     items: &[PreparedBatchItem],
     spill: &mut DagTempDir,
 ) -> Result<Vec<(String, String)>, String> {
@@ -264,23 +338,21 @@ pub(crate) fn materialize_dep_env(
         let Some(ref out) = outputs[u] else {
             continue;
         };
-        let raw = &out.stdout;
-        let trimmed = raw.trim_end_matches(['\r', '\n']).replace('\0', "");
-        let mut need_file = raw.len() > DAG_FILE_SPILL_THRESHOLD_BYTES;
-        if trimmed.len() <= DAG_OUT_ENV_MAX_BYTES
-            && total_out_bytes.saturating_add(trimmed.len()) <= DAG_TOTAL_OUT_ENV_CAP_BYTES
-        {
-            total_out_bytes += trimmed.len();
-            env.push((format!("OUT_{id}"), trimmed));
-        } else {
-            need_file = true;
+        let out = out.as_ref().map_err(String::clone)?;
+        let inline = out
+            .inline
+            .as_ref()
+            .filter(|v| total_out_bytes + v.len() <= DAG_TOTAL_OUT_ENV_CAP_BYTES);
+        if let Some(value) = inline {
+            total_out_bytes += value.len();
+            env.push((format!("OUT_{id}"), value.to_string()));
         }
-        if need_file {
-            let path = spill.ensure_spill_file(u, id, raw).map_err(|err| {
-                format!("Failed to write DAG spill file for dependency '{id}': {err}")
-            })?;
-            env.push((format!("FILE_{id}"), path.to_string_lossy().into_owned()));
-        }
+        let path = match &out.file {
+            DagFile::Spilled(path) => path.as_path(),
+            DagFile::Small(_) if inline.is_some() => continue,
+            DagFile::Small(text) => spill.ensure_spill_file(u, id, text.as_bytes())?,
+        };
+        env.push((format!("FILE_{id}"), path.to_string_lossy().into_owned()));
     }
     Ok(env)
 }
@@ -289,8 +361,7 @@ struct DagState {
     remaining_deps: Vec<usize>,
     ready: VecDeque<usize>,
     dep_skip: Vec<Option<(ErrorCode, &'static str)>>,
-    outputs: Vec<Option<DagNodeOutput>>,
-    spill: DagTempDir,
+    outputs: Vec<Option<Result<DagNodeOutput, String>>>,
     settled_count: usize,
     total: usize,
 }
@@ -300,6 +371,7 @@ pub(crate) struct DagScheduler {
     items: Arc<Vec<PreparedBatchItem>>,
     dependents: Vec<Vec<(usize, bool)>>,
     state: Mutex<DagState>,
+    spill: Arc<Mutex<DagTempDir>>,
     seq_tx: watch::Sender<u64>,
     seq_rx: watch::Receiver<u64>,
 }
@@ -334,10 +406,10 @@ impl DagScheduler {
                 ready,
                 dep_skip: vec![None; n],
                 outputs: (0..n).map(|_| None).collect(),
-                spill: DagTempDir::default(),
                 settled_count: 0,
                 total: n,
             }),
+            spill: Arc::default(),
             seq_tx,
             seq_rx,
         }
@@ -370,31 +442,37 @@ impl DagScheduler {
 
     pub(crate) fn build_dep_env(&self, idx: usize) -> Result<Vec<(String, String)>, String> {
         let item = &self.items[idx];
-        if item.after.is_empty() && item.after_any.is_empty() {
-            return Ok(Vec::new());
-        }
         let deps: Vec<usize> = item
             .after
             .iter()
             .chain(item.after_any.iter())
             .copied()
             .collect();
-        let mut st = self.state.lock();
-        let DagState {
-            ref outputs,
-            ref mut spill,
-            ..
-        } = *st;
-        materialize_dep_env(&deps, outputs, &self.items, spill)
+        let outputs = self.state.lock().outputs.clone();
+        materialize_dep_env(&deps, &outputs, &self.items, &mut self.spill.lock())
     }
 
-    pub(crate) fn finish_node(&self, idx: usize, outcome: DagOutcome, stdout: Option<String>) {
-        let mut st = self.state.lock();
-        if let Some(text) = stdout
-            && self.items[idx].has_dependents
-        {
-            st.outputs[idx] = Some(DagNodeOutput { stdout: text });
+    pub(super) fn capture_for(&self, idx: usize) -> Option<DagCapture> {
+        let item = &self.items[idx];
+        if !item.has_dependents {
+            return None;
         }
+        Some(DagCapture {
+            id: item.id.clone()?,
+            node_idx: idx,
+            raw_file: item.raw_file,
+            spill: Arc::clone(&self.spill),
+        })
+    }
+
+    pub(crate) fn finish_node(
+        &self,
+        idx: usize,
+        outcome: DagOutcome,
+        stdout: Option<Result<DagNodeOutput, String>>,
+    ) {
+        let mut st = self.state.lock();
+        st.outputs[idx] = stdout;
         st.settled_count += 1;
         for &(dep, require_success) in &self.dependents[idx] {
             if require_success && outcome != DagOutcome::Succeeded {
@@ -417,18 +495,25 @@ impl DagScheduler {
     }
 }
 
-pub(crate) fn build_node_dep_env(
-    scheduler: Option<&DagScheduler>,
+pub(crate) async fn build_node_dep_env(
+    scheduler: Option<&Arc<DagScheduler>>,
     idx: usize,
 ) -> Result<Vec<(String, String)>, String> {
-    match scheduler {
-        Some(s) => s.build_dep_env(idx),
-        None => Ok(Vec::new()),
+    let Some(scheduler) = scheduler else {
+        return Ok(Vec::new());
+    };
+    let item = &scheduler.items[idx];
+    if item.after.is_empty() && item.after_any.is_empty() {
+        return Ok(Vec::new());
     }
+    let scheduler = Arc::clone(scheduler);
+    tokio::task::spawn_blocking(move || scheduler.build_dep_env(idx))
+        .await
+        .map_err(|err| format!("DAG input preparation failed: {err}"))?
 }
 
 pub(crate) fn settle_dag_node_outcome(
-    scheduler: Option<&DagScheduler>,
+    scheduler: Option<&Arc<DagScheduler>>,
     registry: &JobRegistry,
     has_dep_env: bool,
     is_not_started: bool,
@@ -439,11 +524,11 @@ pub(crate) fn settle_dag_node_outcome(
         return DagOutcome::NotStarted;
     }
     if let Some(job_id) = tagged.get("job_id").and_then(Value::as_str) {
-        if has_dep_env && let Some(sched) = scheduler {
-            let guard = sched.state.lock().spill.guard_handle();
-            if let (Some(guard), Some(job)) = (guard, registry.get_job(job_id)) {
-                job.attach_runtime_guard(guard);
-            }
+        if has_dep_env
+            && let Some(sched) = scheduler
+            && let Some(job) = registry.get_job(job_id)
+        {
+            job.attach_runtime_guard(sched.spill.clone());
         }
         return DagOutcome::HandedOff;
     }
