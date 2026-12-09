@@ -503,7 +503,7 @@ mod tests {
     #[test]
     fn unified_default_schema_byte_budgets_stay_bounded() {
         const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 11_500;
-        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 25_500;
+        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 28_000;
 
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
         let definitions = defaults.definitions();

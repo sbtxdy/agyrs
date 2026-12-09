@@ -30,7 +30,7 @@ Check the current session's `tools/list` before using any MCP route in this guid
 
 | Goal | Exact `options` shape | Notes |
 | :--- | :--- | :--- |
-| Compact noisy builds/tests (`exec` / `exec_batch` / `log_read`) | `{"options":{"verify_compact":true}}` | Compacts output + first-error context while keeping `log_id` (propagates across handoff); mutually exclusive with `filter_regex`/`tail_*`. |
+| Compact noisy builds/tests (`exec` / `exec_batch` / `log_read`) | `{"options":{"verify_compact":"always"}}` | Compacts output + first-error context while keeping `log_id` (propagates across handoff); mutually exclusive with `filter_regex`/`tail_*`. |
 | Summarize structured output (`exec` / `exec_batch` / `log_read`) | `{"options":{"digest":true}}` | Structure digest for JSON/NDJSON/CSV/table/Markdown/outline/text (keeps `log_id`); mutually exclusive with `verify_compact`/`filter_regex`/`tail_*` (and offsets in `log_read`). |
 | Search newest matching lines (`log_read`) | `{"options":{"tail_lines":200,"filter_regex":"ERR","max_matches":50}}` | `max_matches` is `log_read`-only. Omit byte cursor for latest matches; pass cursor (including `0`) to search forward. |
 | Page retained compact log | `log_read` with the returned `log_id` | Follow `read_hint`. Separate stderr has its own byte offset. |

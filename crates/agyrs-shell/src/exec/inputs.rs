@@ -31,8 +31,10 @@ impl TryFrom<serde_json::Value> for VerifyCompact {
         match value {
             serde_json::Value::Bool(true) => Ok(Self::Always),
             serde_json::Value::Bool(false) => Ok(Self::Off),
+            serde_json::Value::String(s) if s == "always" => Ok(Self::Always),
+            serde_json::Value::String(s) if s == "off" => Ok(Self::Off),
             serde_json::Value::String(s) if s == "on_fail" => Ok(Self::OnFail),
-            _ => Err("verify_compact must be true, false, or on_fail"),
+            _ => Err("verify_compact must be always, off, or on_fail"),
         }
     }
 }
@@ -40,8 +42,8 @@ impl TryFrom<serde_json::Value> for VerifyCompact {
 impl From<VerifyCompact> for serde_json::Value {
     fn from(mode: VerifyCompact) -> Self {
         match mode {
-            VerifyCompact::Off => Self::Bool(false),
-            VerifyCompact::Always => Self::Bool(true),
+            VerifyCompact::Off => Self::from("off"),
+            VerifyCompact::Always => Self::from("always"),
             VerifyCompact::OnFail => Self::from("on_fail"),
         }
     }

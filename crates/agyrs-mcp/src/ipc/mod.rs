@@ -593,6 +593,63 @@ mod tests {
         assert!(!constant_time_eq(&t1, "short"));
     }
 
+    #[tokio::test]
+    async fn v4_1_cli_frames_are_accepted_by_the_resident_server() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::watch;
+        let (_publish, roots) = watch::channel(Vec::new());
+        let (client, host) = tokio::io::duplex(4096);
+        use crate::protocol::{CodeTools, RegisteredTool};
+        use std::sync::Arc;
+        let read_tool = RegisteredTool {
+            name: "read_slices".into(),
+            definition: json!({"name":"read_slices"}),
+            handler: Arc::new(|args, cwd, overrides| {
+                Box::pin(async move {
+                    assert_eq!(args["slices"][0]["path"], "notes.txt");
+                    assert_eq!(cwd.as_deref(), Some(Path::new("C:/workspace")));
+                    assert_eq!(overrides.inline_max_bytes, Some(9800));
+                    assert_eq!(overrides.call_timeout_secs, Some(30));
+                    agyrs_core::ToolOutput::ok("historical frame dispatched")
+                })
+            }),
+        };
+        let task = tokio::spawn(server::handle_ipc_connection(
+            host,
+            Arc::new(CodeTools::new(vec![read_tool], false)),
+            roots,
+            std::sync::Arc::from("compat-fixture-token"),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let (read, mut write) = tokio::io::split(client);
+        let mut read = tokio::io::BufReader::new(read);
+        // Literal v4.1.0 CLI handshake and call lock the old field names and framing.
+        write
+            .write_all(
+                br#"{"v":1,"op":"hello","tool":"read_slices","token":"compat-fixture-token"}
+"#,
+            )
+            .await
+            .unwrap();
+        let ack = read_bounded_ndjson_line_buf(&mut read, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        let ack: Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(ack["ok"], true);
+        assert_eq!(ack["v"], 1);
+        write.write_all(br#"{"v":1,"op":"call","tool":"read_slices","arguments":{"slices":[{"path":"notes.txt"}]},"cwd":"C:/workspace","max_bytes":9800,"timeout_secs":30}
+"#).await.unwrap();
+        let reply = read_bounded_ndjson_line_buf(&mut read, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["is_error"], false);
+        assert_eq!(reply["text"], "historical frame dispatched");
+        task.await.unwrap();
+    }
     #[test]
     fn discovery_record_round_trips_and_matches_deepest_root() {
         let rec = SessionDiscoveryRecord {

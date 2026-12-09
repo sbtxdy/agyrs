@@ -1518,6 +1518,8 @@ fn mcp_resources_protocol_end_to_end() {
         "\n",
         r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"skill://agyrs-shell/SKILL.md"}}"#,
         "\n",
+        r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"file:///C:/sample.txt"}}"#,
+        "\n",
     );
 
     let out = run_bin(
@@ -1530,7 +1532,7 @@ fn mcp_resources_protocol_end_to_end() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid json line"))
         .collect();
-    assert_eq!(replies.len(), 8, "replies: {replies:?}");
+    assert_eq!(replies.len(), 9, "replies: {replies:?}");
 
     let by_id = |id: i64| -> &Value {
         replies
@@ -1571,6 +1573,13 @@ fn mcp_resources_protocol_end_to_end() {
     assert_eq!(by_id(6)["error"]["code"], -32002);
     assert_eq!(by_id(7)["error"]["code"], -32602);
     assert_eq!(by_id(8)["error"]["code"], -32002);
+    assert_eq!(by_id(9)["error"]["code"], -32002);
+    assert!(
+        by_id(9)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("read_slices")
+    );
 }
 
 #[test]

@@ -45,6 +45,7 @@ name = "agyrs-core"
 version = "4.1.0"
 dependencies = [
  "encoding_rs",
+ "futures-util",
  "gix-hash",
  "ignore",
  "notify",
@@ -90,6 +91,7 @@ dependencies = [
  "agyrs-search",
  "agyrs-snapshot",
  "agyrs-verify",
+ "base64",
  "gix-hash",
  "parking_lot 0.13.0",
  "serde",

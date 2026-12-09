@@ -2,14 +2,15 @@
 
 use super::help::subcommand_help_text;
 use super::options::{
-    CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, extract_json_positive_usize,
-    parse_inline_bool_flag, resolve_cli_cwd, split_flag, take_enum_flag, take_int_flag, take_value,
-    try_forward_cli_ipc_in_dir, unknown_option_error,
+    CLI_JSON_STDIN_CAP, CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags,
+    extract_json_positive_usize, parse_inline_bool_flag, resolve_cli_cwd, split_flag,
+    take_enum_flag, take_int_flag, take_value, try_forward_cli_ipc_in_dir, unknown_option_error,
 };
 use crate::edit_services::EditServices;
 use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::limits::{MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS};
 use agyrs_edits::{ApplyEditsRequest, SyntaxCheckMode, parse_apply_edits_from_json};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -29,12 +30,124 @@ enum PrepareApplyOutcome {
     Immediate(CliOutcome),
 }
 
+async fn load_apply_input(
+    common: &CommonCliFlags,
+    inline_edit: Map<String, Value>,
+    json_b64: Option<String>,
+    stdin_override: Option<&str>,
+) -> Result<(Map<String, Value>, Option<String>), CliOutcome> {
+    let modes = [
+        common.json_file.is_some(),
+        common.json_stdin,
+        json_b64.is_some(),
+        !inline_edit.is_empty(),
+    ];
+    if modes.iter().filter(|&&used| used).count() > 1 {
+        return Err(CliOutcome::usage_err(
+            "Error: choose one input: --json-file, --json-stdin, --json-b64, or --path with --target and --replacement.",
+        ));
+    }
+    if !inline_edit.is_empty() {
+        if inline_edit.len() != 3 {
+            return Err(CliOutcome::usage_err(
+                "Error: a literal edit requires --path, --target and --replacement (which may be empty).",
+            ));
+        }
+        let mut payload = Map::new();
+        payload.insert(
+            "edits".into(),
+            Value::Array(vec![Value::Object(inline_edit)]),
+        );
+        return Ok((payload, None));
+    }
+    let decoded;
+    let input = if let Some(encoded) = json_b64 {
+        if encoded.len() > CLI_JSON_STDIN_CAP.div_ceil(3) * 4 {
+            return Err(CliOutcome::usage_err(
+                "Error: --json-b64 exceeds the JSON input size limit.",
+            ));
+        }
+        let bytes = BASE64
+            .decode(encoded)
+            .map_err(|e| CliOutcome::usage_err(format!("Error: invalid --json-b64: {e}")))?;
+        if bytes.len() > CLI_JSON_STDIN_CAP {
+            return Err(CliOutcome::usage_err(
+                "Error: --json-b64 exceeds the JSON input size limit.",
+            ));
+        }
+        decoded = String::from_utf8(bytes).map_err(|e| {
+            CliOutcome::usage_err(format!("Error: --json-b64 is not valid UTF-8: {e}"))
+        })?;
+        Some(decoded.as_str())
+    } else {
+        stdin_override
+    };
+    common
+        .load_json_object(
+            input,
+            "apply",
+            Some("edits"),
+            None,
+            "Error: `apply` JSON input must be an object ({edits:[...],...}) or bare edits array.",
+        )
+        .await
+}
+
+fn take_edit_value(
+    args: &[String],
+    idx: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<String, CliOutcome> {
+    let value = take_value(args, idx, inline, flag)?;
+    // Keep literal text such as "-1" or "--other" usable without quoting it as an option.
+    let (next, _) = split_flag(&value);
+    if inline.is_none()
+        && matches!(
+            next,
+            "-h" | "--help"
+                | "--path"
+                | "--target"
+                | "--replacement"
+                | "--json-b64"
+                | "--cwd"
+                | "--max-bytes"
+                | "--json-file"
+                | "--json-stdin"
+                | "--no-ipc"
+                | "--dry-run"
+                | "--best-effort"
+                | "--show-diff"
+                | "--strict-rev"
+                | "--syntax-check"
+                | "--no-syntax-check"
+                | "--rollback-on-verify-fail"
+                | "--verify"
+                | "--verify-cwd"
+                | "--verify-shell"
+                | "--verify-foreground-wait-ms"
+                | "--verify-timeout-ms"
+                | "--max-verify-chars"
+                | "--read-only-dir"
+                | "--writable-dir"
+                | "--read-only"
+        )
+    {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: option '{flag}' requires a value before '{next}'. Use '{flag}={value}' for literal text."
+        )));
+    }
+    Ok(value)
+}
+
 async fn prepare_apply_cli(
     args: &[String],
     stdin_override: Option<&str>,
     command_execution_allowed: bool,
 ) -> Result<PrepareApplyOutcome, CliOutcome> {
     let mut common = CommonCliFlags::new();
+    let mut json_b64 = None;
+    let mut inline_edit = Map::new();
     let mut dry_run: Option<bool> = None;
     let mut best_effort: Option<bool> = None;
     let mut show_diff: Option<bool> = None;
@@ -58,6 +171,25 @@ async fn prepare_apply_cli(
                 return Ok(PrepareApplyOutcome::Immediate(CliOutcome::ok(
                     subcommand_help_text("apply").unwrap_or(""),
                 )));
+            }
+            "--json-b64" => {
+                if json_b64
+                    .replace(take_edit_value(args, &mut i, inline_val, flag)?)
+                    .is_some()
+                {
+                    return Err(CliOutcome::usage_err(
+                        "Error: --json-b64 may only be specified once.",
+                    ));
+                }
+            }
+            "--path" | "--target" | "--replacement" => {
+                let key = flag.trim_start_matches('-').to_owned();
+                let value = Value::String(take_edit_value(args, &mut i, inline_val, flag)?);
+                if inline_edit.insert(key, value).is_some() {
+                    return Err(CliOutcome::usage_err(format!(
+                        "Error: {flag} may only be specified once per literal edit."
+                    )));
+                }
             }
             "--dry-run" => dry_run = Some(parse_inline_bool_flag("--dry-run", inline_val)?),
             "--best-effort" => {
@@ -154,22 +286,15 @@ async fn prepare_apply_cli(
             }
             other => {
                 return Err(CliOutcome::usage_err(format!(
-                    "Error: unexpected argument '{other}' for `apply`. Pass edits via --json-file <FILE> or --json-stdin."
+                    "Error: unexpected argument '{other}' for `apply`. Run `agyrs apply --help` for input forms."
                 )));
             }
         }
         i += 1;
     }
 
-    let (mut ipc_payload, json_cwd) = common
-        .load_json_object(
-            stdin_override,
-            "apply",
-            Some("edits"),
-            None,
-            "Error: `apply` JSON input must be an object ({edits:[...],...}) or bare edits array.",
-        )
-        .await?;
+    let (mut ipc_payload, json_cwd) =
+        load_apply_input(&common, inline_edit, json_b64, stdin_override).await?;
     if let Some(shell) = verify_shell {
         ipc_payload.insert("verify_shell".into(), json!(shell));
     }
@@ -478,6 +603,109 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn apply_cli_short_inputs_keep_json_and_literal_semantics() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-apply-cli-short-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("中文.txt");
+        let cwd = base.to_str().unwrap();
+        let edits = json!([{"path":"中文.txt","target":"line 1\n","replacement":"one\n"}]);
+        for (value, expected) in [
+            (edits.clone(), "one\n--help\n尾\n"),
+            (
+                json!({"edits": edits, "dry_run": true}),
+                "line 1\n--help\n尾\n",
+            ),
+        ] {
+            fs::write(&path, "line 1\n--help\n尾\n").unwrap();
+            let encoded = BASE64.encode(format!("\u{feff}{value}"));
+            let args = vec_s(&["--cwd", cwd, "--no-ipc", "--json-b64", &encoded]);
+            let out = run_apply_cli(&args, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{out:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+        let args = vec_s(&[
+            "--cwd",
+            cwd,
+            "--no-ipc",
+            "--path",
+            "中文.txt",
+            "--target=--help",
+            "--replacement=",
+        ]);
+        let out = run_apply_cli(&args, None).await.unwrap();
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "line 1\n\n尾\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_literal_value_does_not_consume_protection_flags_or_write() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-apply-cli-protection-{}", std::process::id()));
+        fs::create_dir_all(&base).expect("create workspace");
+        let path = base.join("data.txt");
+        fs::write(&path, "-old").expect("write fixture");
+        let args = vec_s(&[
+            "--cwd",
+            base.to_str().unwrap(),
+            "--no-ipc",
+            "--path",
+            "data.txt",
+            "--target",
+            "-old",
+            "--replacement",
+        ]);
+        for flag in [
+            "--dry-run",
+            "--strict-rev=true",
+            "--read-only-dir",
+            "--help",
+        ] {
+            let mut missing = args.clone();
+            missing.push(flag.to_string());
+            let error = run_apply_cli(&missing, None)
+                .await
+                .expect_err("missing value");
+            assert_eq!(error.exit_code, 2);
+            assert!(error.stderr.contains("requires a value before"));
+            assert_eq!(fs::read_to_string(&path).expect("read file"), "-old");
+        }
+        let mut explicit = args;
+        *explicit.last_mut().unwrap() = "--replacement=--dry-run".into();
+        let out = run_apply_cli(&explicit, None)
+            .await
+            .expect("literal option value");
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert_eq!(fs::read_to_string(&path).expect("read file"), "--dry-run");
+        fs::remove_dir_all(base).expect("clean workspace");
+    }
+
+    #[tokio::test]
+    async fn apply_cli_short_inputs_reject_malformed_or_mixed_sources() {
+        for (args, reason) in [
+            (vec!["--path", "a", "--target", "v"], "requires --path"),
+            (vec!["--json-b64", "!!!!"], "invalid --json-b64"),
+            (vec!["--json-b64", "/w=="], "not valid UTF-8"),
+            (vec!["--json-b64", "bm9wZQ=="], "invalid JSON"),
+            (
+                vec!["--json-b64", "W10=", "--json-file", "unused"],
+                "choose one input",
+            ),
+            (vec!["--json-stdin", "--replacement="], "choose one input"),
+            (
+                vec!["--path", "a", "--json-b64", "W10="],
+                "choose one input",
+            ),
+            (vec!["--path", "a", "--path", "b"], "only be specified once"),
+        ] {
+            let err = run_apply_cli(&vec_s(&args), None).await.unwrap_err();
+            assert_eq!(err.exit_code, 2, "{args:?}");
+            assert!(err.stderr.contains(reason), "{args:?}: {}", err.stderr);
+        }
     }
 
     #[tokio::test]

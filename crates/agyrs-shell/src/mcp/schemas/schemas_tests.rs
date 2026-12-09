@@ -4,6 +4,10 @@ use serde_json::{Map, Value, json};
 
 fn assert_closed_inline_objects(val: &Value, path: &str) {
     if let Some(obj) = val.as_object() {
+        assert!(
+            obj.get("type").is_some_and(Value::is_string),
+            "schema at {path} must declare a single type (including enum nodes)"
+        );
         for forbidden in ["$ref", "$defs", "anyOf", "oneOf", "patternProperties"] {
             assert!(
                 !obj.contains_key(forbidden),
@@ -17,8 +21,15 @@ fn assert_closed_inline_objects(val: &Value, path: &str) {
                 "object schema must set additionalProperties: false at {path}"
             );
         }
-        for (k, v) in obj {
-            assert_closed_inline_objects(v, &format!("{path}.{k}"));
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (key, prop) in props {
+                assert_closed_inline_objects(prop, &format!("{path}.{key}"));
+            }
+        }
+        for (key, child) in obj {
+            if key != "properties" {
+                assert_closed_inline_objects(child, &format!("{path}.{key}"));
+            }
         }
     } else if let Some(arr) = val.as_array() {
         for (i, item) in arr.iter().enumerate() {
@@ -443,10 +454,27 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
 }
 
 #[test]
+fn batch_string_item_reports_the_index_and_expected_shape() {
+    let err = parse_exec_batch_args(json!({"commands": [
+        {"command": "echo ok"},
+        r#"{"command":"echo retry"}"#
+    ]}))
+    .unwrap_err();
+    assert!(err.contains("commands[1] must be an object"), "{err}");
+}
+#[test]
 fn job_wait_accepts_verify_compact_and_forwards_to_read_options() {
     let wait_def = tool_definition_by_name("job_wait").expect("job_wait schema");
     let vc_schema = &wait_def["inputSchema"]["properties"]["verify_compact"];
-    assert_eq!(vc_schema["enum"], json!([true, false, "on_fail"]));
+    assert_eq!(vc_schema["type"], "string");
+    assert_eq!(vc_schema["enum"], json!(["always", "off", "on_fail"]));
+    for name in ["always", "off", "on_fail"] {
+        let req = parse_job_wait_args(json!({"job_id": "x", "verify_compact": name})).unwrap();
+        assert_eq!(
+            serde_json::to_value(req.options.verify_compact).unwrap(),
+            name
+        );
+    }
     assert!(
         vc_schema["description"]
             .as_str()

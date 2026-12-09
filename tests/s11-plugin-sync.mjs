@@ -28,6 +28,7 @@ function runSyncScript({
   binPath = "",
   shellTools = "",
   shellEagerTools = "",
+  toolLoading = "",
   shellBashPath = "",
   scrubEnv = undefined,
   preserveEnv = "",
@@ -59,6 +60,7 @@ function runSyncScript({
   if (shellEagerTools) {
     args.push("-ShellEagerTools", shellEagerTools);
   }
+  if (toolLoading) args.push("-ToolLoading", toolLoading);
   if (shellBashPath) {
     args.push("-ShellBashPath", shellBashPath);
   }
@@ -373,6 +375,22 @@ export async function s11PluginPackagingAndSync({
       `Windows -SkipShell mcp_config.json must not contain AGYRS_SHELL_* env vars: ${JSON.stringify(codeOnlyEnv)}`,
     );
 
+    runSync({ repoRoot, pluginDir, binPath, toolLoading: "lazy" });
+    const lazy = readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs;
+    assert.equal(lazy.tools, undefined);
+    assert.deepEqual(lazy.args.slice(-2), ["--eager-tools", "none"]);
+    assert.deepEqual(lazy.env, codeOnlyEnv);
+    runSync({ repoRoot, pluginDir, binPath });
+    assert.deepEqual(readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs, lazy);
+    runSync({ repoRoot, pluginDir, binPath, toolLoading: "eager" });
+    const eager = readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs;
+    assert.deepEqual(eager.tools, mcpJson.mcpServers.agyrs.tools);
+    assert.equal(eager.args.includes("none"), false);
+    const mixedConfig = readJsonNoBom(mcpConfigPath).parsed;
+    mixedConfig.mcpServers.agyrs.tools.read_slices = { eager: true, custom: "keep" };
+    fs.writeFileSync(mcpConfigPath, JSON.stringify(mixedConfig), "utf8");
+    runSync({ repoRoot, pluginDir, binPath, toolLoading: "eager" });
+    assert.deepEqual(readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs.tools.read_slices, { custom: "keep" });
     const { raw: hooksRaw, parsed: hooksJson } = readJsonNoBom(hooksConfigPath);
     assert.ok(!hooksRaw.includes("__AGYRS_BIN_CMD__"), "Unrendered __AGYRS_BIN_CMD__ placeholder");
     assert.equal(

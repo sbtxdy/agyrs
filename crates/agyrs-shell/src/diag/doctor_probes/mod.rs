@@ -1,6 +1,8 @@
 //! Host doctor child-process probes, Bash environment probing, tool availability filtering,
 //! and bounded Windows audit/Job Object checks.
 
+mod acp;
+pub(super) use acp::eager_loading_warning;
 mod host_checks;
 mod parse;
 
@@ -315,8 +317,8 @@ struct ParallelGitProbe {
     timed_out: bool,
 }
 
-async fn run_native_git_cmd(
-    git_exe: &Path,
+async fn run_native_probe_cmd(
+    executable: &Path,
     args: &[&str],
     cwd: &Path,
     env_vars: &[(String, String)],
@@ -326,7 +328,7 @@ async fn run_native_git_cmd(
     if cancel.is_cancelled() {
         return Err(());
     }
-    let mut cmd = tokio::process::Command::new(git_exe);
+    let mut cmd = tokio::process::Command::new(executable);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
@@ -361,8 +363,8 @@ async fn run_parallel_git_checks(
     cancel: &CancellationToken,
 ) -> Result<ParallelGitProbe, ()> {
     let (ver_res, cfg_res) = tokio::join!(
-        run_native_git_cmd(git_exe, &["--version"], cwd, env_vars, timeout, cancel),
-        run_native_git_cmd(
+        run_native_probe_cmd(git_exe, &["--version"], cwd, env_vars, timeout, cancel),
+        run_native_probe_cmd(
             git_exe,
             &["config", "--get-regexp", r"^core\.(longpaths|autocrlf)$"],
             cwd,

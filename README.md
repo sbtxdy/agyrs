@@ -66,6 +66,8 @@ pwsh -File scripts/sync-plugin.ps1
 
 #### Minimal Generic MCP Configuration (Windows Unified Binary)
 
+If Antigravity ACP reports that an eager tool is disabled, run `pwsh -File scripts/sync-plugin.ps1 -ToolLoading lazy` and start a new host session. The installer removes the `tools` block and passes `--eager-tools none`. Use `-ToolLoading eager` to restore eager loading. This workaround was reported on ACP 1.5.25 and 1.5.26. [Upstream report](https://github.com/INK-Q/agy-fast/issues/185)
+
 Full templates (including `"--hot-reload"` and default budget env vars) live in [`plugin/mcp_config.template.json`](plugin/mcp_config.template.json):
 
 ```json
@@ -175,6 +177,7 @@ agyrs outline crates/agyrs-mcp/src/cli/mod.rs --exported --signatures
 agyrs read crates/agyrs-core/src/lib.rs:1-40
 agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
+agyrs apply --path notes.txt --target old --replacement new
 agyrs checkpoint mark before-refactor
 agyrs diff-impact --base main...WORKTREE --with-tests
 agyrs affected-tests crates/agyrs-core/src/lib.rs
@@ -230,6 +233,8 @@ Full architecture guards, workflow boundaries, and non-goals live in [`AGENTS.md
 ```bash
 # Full L3 verification gate (use `l1 <crate>` / `l2 <crate>` for fast crate-scoped checks)
 pwsh -File scripts/check.ps1 l3 -WithE2e
+# To build the optimized E2E binary locally with LTO disabled
+pwsh -File scripts/check.ps1 l3 -WithE2e -E2eProfile drill
 ```
 
 See [`SECURITY.md`](SECURITY.md) for trust boundaries & audit redaction, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution gates.

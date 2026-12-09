@@ -459,7 +459,8 @@ async fn diagnose_host_pipeline(
     let child_env =
         prepare_child_env(&detect, &missing_registry_paths, &cwd_display, &cancel).await?;
     let git_path = detect.detection().and_then(|d| d.git_path.as_deref());
-    let (probe_res, independent_res) = tokio::join!(
+    let version_probe_env = child_env.vars.clone();
+    let (probe_res, independent_res, acp_warning) = tokio::join!(
         run_bash_probe(
             BashProbeRunRequest {
                 bash_path: detect.bash_path(),
@@ -473,9 +474,11 @@ async fn diagnose_host_pipeline(
             &cancel,
         ),
         run_independent_host_checks(&cwd_display, &cancel),
+        super::doctor_probes::eager_loading_warning(&version_probe_env, &cancel),
     );
     let probe = probe_res?;
     let independent = independent_res?;
+    warnings.extend(acp_warning);
     let post = finalize_post_probe_checks(
         &probe.native_tools,
         &child_env.info.host_path_env,

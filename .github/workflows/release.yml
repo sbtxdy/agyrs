@@ -66,10 +66,13 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ env.TARGET }}
+          shared-key: windows-x86_64-msvc
 
       - name: Build release binaries
-        run: cargo build --locked --release -p agyrs-app --target ${{ env.TARGET }}
+        shell: pwsh
+        run: |
+          if ((rustc -vV) -notcontains "host: $env:TARGET") { throw "Expected native $env:TARGET toolchain" }
+          cargo build --locked --release -p agyrs-app
 
       - name: Package release archive
         shell: bash
@@ -78,7 +81,7 @@ jobs:
         run: |
           PKG_DIR="dist/agyrs-${RELEASE_TAG}-windows-x86_64"
           mkdir -p "$PKG_DIR"
-          cp "target/$TARGET/release/agyrs.exe" "$PKG_DIR/agyrs.exe"
+          cp "target/release/agyrs.exe" "$PKG_DIR/agyrs.exe"
           cp LICENSE AGENTS.md CHANGELOG.md CONTRIBUTING.md SECURITY.md "$PKG_DIR/"
           cp -R docs plugin skills scripts specs "$PKG_DIR/"
 
@@ -92,6 +95,8 @@ jobs:
           python -X utf8 .github/check-release-docs.py "$PKG_DIR"
 
           export PKG_DIR
+          # PowerShell expands its own variables after Bash passes this script verbatim.
+          # shellcheck disable=SC2016
           pwsh -NoProfile -Command '
             $ErrorActionPreference = "Stop"
             $zipPath = Join-Path (Get-Location).ProviderPath "$env:PKG_DIR.zip"
