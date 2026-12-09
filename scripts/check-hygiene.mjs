@@ -714,6 +714,16 @@ const REQUIRED_REGRESSION_TESTS = [
   { id: "#71", name: "dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_created" },
   { id: "#72", name: "closed_during_handoff_waits_for_job_settlement_and_discards_without_ghost_records" },
   { id: "#73", name: "cas_phase2_catches_concurrent_create_symlink_change_vacate_propagation_and_rename_boundary" },
+  { id: "#74", name: "pack_out_resolves_relative_to_cwd_and_notifies_resident_ipc_cache" },
+  { id: "#75", name: "pack_diff_with_directory_scope_only_packs_changed_files" },
+  { id: "#76", name: "refs_propagates_definition_truncation_and_pushes_disk_scope_filter" },
+  { id: "#77", name: "strip_cwd_prefix_handles_non_ascii_sibling_paths_without_panic" },
+  { id: "#78", name: "warning_locations_do_not_hijack_error_anchor_or_drop_real_errors" },
+  { id: "#79", name: "apply_edits_cancels_while_waiting_for_file_lock_without_mutating_disk" },
+  { id: "#80", name: "hook_post_tool_invalidates_subrepo_session_from_parent_workspace_cwd" },
+  { id: "#81", name: "inline_verify_sets_no_ipc_preventing_nested_apply_verify_deadlock" },
+  { id: "#82", name: "supervisor_keeps_cancelled_mutating_tool_in_flight_until_worker_reply_or_crash" },
+  { id: "#83", name: "utf16le_min_offset_mid_surrogate_skips_orphaned_low_surrogate_without_replacement" },
 ];
 
 function checkRequiredRegressionTests() {

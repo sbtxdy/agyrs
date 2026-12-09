@@ -61,9 +61,38 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   // Non-Node step [SKIP] lines must surface in SKIPPED notes rather than passing silently.
   fs.writeFileSync(
     path.join(dir, "scripts", "check-hygiene.mjs"),
-    'console.log("[SKIP] env_dependent_test: missing host tool\\nfixture hygiene");'
+    'console.log("    [SKIP] env_dependent_test: missing host tool\\nfixture hygiene");'
   );
   check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: .*Repository hygiene & boundary guard: 1 env-skipped \(\[SKIP\]\)/);
+
+  // Singular `1 test run:` nextest summary must still be caught for skips and zero-run rejections.
+  check([
+    "-Command",
+    "function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 0 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+  ], 0, /SKIPPED: .*L1 fast unit tests \(fake-crate\): 1 skipped/);
+  check([
+    "-Command",
+    "function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 0 tests run: 0 passed, 0 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+  ], 4, /executed 0 tests/);
+});
+
+test("Inspect-StepSummary enforces RequirePattern when present", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-require-pat-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, "step.log");
+  fs.writeFileSync(log, "some unrelated output\n", "utf8");
+  const psLines = fs.readFileSync(path.join(REPO_ROOT, "scripts", "check.ps1"), "utf8").split(/\r?\n/);
+  const start = psLines.findIndex(l => l.startsWith("function Inspect-StepSummary"));
+  const end = psLines.findIndex((l, i) => i > start && l === "}");
+  const helper = psLines.slice(start, end + 1).join("\n");
+  const script = `${helper}\n$SkippedNotes = [System.Collections.Generic.List[string]]::new()\nInspect-StepSummary -Label 'S1-S12' -LogFile '${log.replace(/'/g, "''")}' -RequirePattern '(?m)^PASS:\\s+all\\s+\\d+'\n`;
+  const failRun = spawnSync("pwsh", ["-NoProfile", "-Command", script], { encoding: "utf8" });
+  assert.equal(failRun.status, 4, failRun.stdout + failRun.stderr);
+  assert.match(failRun.stderr, /missing required output pattern/);
+
+  fs.writeFileSync(log, "PASS: all 12 self-contained black-box scenarios succeeded in 1.2s\n", "utf8");
+  const okRun = spawnSync("pwsh", ["-NoProfile", "-Command", script], { encoding: "utf8" });
+  assert.equal(okRun.status, 0, okRun.stdout + okRun.stderr);
 });
 
 test("Windows child processes see isolated IPC and state settings regardless of inherited casing", {

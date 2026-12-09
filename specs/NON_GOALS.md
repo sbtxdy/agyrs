@@ -9,7 +9,7 @@
 - **`quick_outline`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `dep_graph`）；不做整文件倾倒；不把 `method` 并入 `fn|func|function|def` 同义词。超深数千层嵌套 Rust `use` 等极端病态 AST 不改写手写状态机。
 - **`apply_edits`**：会话撤回检查点仅存于用户私有临时区，绝不写工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换；`expected_rev` 过期时自动套用要求旧上下文唯一；新建保留显式 UTF-8 BOM，覆写沿用磁盘编码。独占落盘硬链接回退失败不删既有目标；部分回滚失败及非 `--no-ipc` CLI 本地写盘须通知常驻 IPC 失效缓存；检查点不在持全局会话锁期间等待文件锁；`verify` 失败且 `rollback_on_verify_fail == false` 仍返回 `is_error == false`。并发外进程独占锁下 `verify` 内联回滚的细粒度锁归因属系统边界。
 - **CLI-only `diff-impact` / `dep-graph` / `verify`**（经 `--ipc` 复用常驻分析缓存）：调用方与差异右端来自同一版本；`diff-impact` 未跟踪列表用 `-z` 并透传截断或失败状态；`dep-graph` 跟踪含非 `tsconfig*` 命名 `extends`/`references` 配置指纹；`affected-tests` 合计零用例仅验证编译；不做 LSP 级调用图，校验失败时 `stderr` 附于 `stdout` 后。
-- **CLI-only `refs` / `repo-map` / `pack`**（经 `--ipc` 复用常驻分析缓存）：均为只读分析工具（`pack --out <FILE>` 仅在 CLI 层原子写盘，引擎本身无副作用且不入 MCP `TOOL_SPECS`）；`refs` 沿用零 LSP 的 AST 定义发现与导入优先排序，不提供跨文件自动重命名；`repo-map` 与 `pack` 基于全仓静态导入图与既有 AST 骨架渲染，不引入持久 `.agyrs` 磁盘图缓存或在线分词器模型。
+- **CLI-only `refs` / `repo-map` / `pack`**（经 `--ipc` 复用常驻分析缓存）：均为只读分析工具（`pack --out <FILE>` 仅在 CLI 层相对 `--cwd` 以 `.agy-tmp-*` 原子写盘并通知常驻 IPC 失效缓存，引擎本身无副作用且不入 MCP `TOOL_SPECS`）；`refs` 沿用零 LSP 的 AST 定义发现与导入优先排序，发现截断透传 `[incomplete scan]`，不提供跨文件自动重命名；`repo-map` 与 `pack` 基于全仓静态导入图与既有 AST 骨架渲染，不引入持久 `.agyrs` 磁盘图缓存或在线分词器模型。
 
 ## 2. Windows 终端与诊断引擎（`agyrs-shell` / `agyrs-win32`）
 
@@ -31,3 +31,4 @@
 
 - **搜索与解码极限**：`TailRing` 超 64 MiB 跨页回绕且遇跨页未闭合 ANSI 与半截 UTF-8 序列、无扩展名普通文件与 `DEFAULT_IGNORE_DIRS` 同名、显式 `encoding: "utf8"` 遇损坏 UTF-8 BOM 时损失解码保留 `\u{FEFF}`、以及超大仓触发 5 万文件 `exclude_tests` 回落共享路径列表均属明确接受的低频取舍。
 - **Git / AST 极低频形态**：Git 纯 `reftable` 引用存储后端与跨行/嵌套构造器调用启发式识别暂不纳入静态索引范围（`use {}` 万层极端病态嵌套沿用第 1 节上限守卫）。
+- **直启词法取舍**：`direct_spawn` 在 `Runtime::Pwsh` 下有意保留未加引号的单横线含 `.` 参数（如 `-Dfoo.bar=1`、`-I.`、`-mhttp.server`）为单个完整 `argv`，不复刻 `pwsh.exe` 按 `.` 拆分的词法怪癖。

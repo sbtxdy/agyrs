@@ -79,7 +79,7 @@ function Format-FirstRootCause([string]$LogFile) {
     return @($lines[$tailStart..($lines.Count - 1)])
 }
 
-function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary) {
+function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary, [string]$RequirePattern = "") {
     $raw = if (Test-Path -LiteralPath $LogFile) { Get-Content -LiteralPath $LogFile -Raw }
     if ($RequireNodeSummary) {
         if (-not $raw -or $raw -notmatch '(?m)^# pass (\d+)\r?$') {
@@ -95,8 +95,12 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
         }
         return
     }
+    if ($RequirePattern -and (-not $raw -or $raw -notmatch $RequirePattern)) {
+        [Console]::Error.WriteLine("ERROR: Step '$Label' is missing required output pattern '$RequirePattern'. Log: $LogFile")
+        exit 4
+    }
     if (-not $raw) { return }
-    $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests run:\s+(\d+)\s+passed,\s+(\d+)\s+skipped')
+    $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests? run:\s+(\d+)\s+passed,\s+(\d+)\s+skipped')
     foreach ($m in $nextestMatches) {
         $run = [int]$m.Groups[1].Value
         $skipped = [int]$m.Groups[3].Value
@@ -126,7 +130,7 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
             }
         }
     }
-    $skipTagMatches = [regex]::Matches($raw, '(?m)^\[SKIP\]\s+')
+    $skipTagMatches = [regex]::Matches($raw, '(?m)^\s*\[SKIP\]\s+')
     if ($skipTagMatches.Count -gt 0) {
         $SkippedNotes.Add("${Label}: $($skipTagMatches.Count) env-skipped ([SKIP])")
     }
@@ -160,7 +164,8 @@ function Invoke-Step {
         [string]$Label,
         [scriptblock]$Action,
         [string]$RerunHint = "",
-        [switch]$RequireNodeSummary
+        [switch]$RequireNodeSummary,
+        [string]$RequirePattern = ""
     )
     $script:StepIndex += 1
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -209,7 +214,7 @@ function Invoke-Step {
         exit $exitCode
     }
 
-    Inspect-StepSummary -Label $Label -LogFile $logFile -RequireNodeSummary:$RequireNodeSummary
+    Inspect-StepSummary -Label $Label -LogFile $logFile -RequireNodeSummary:$RequireNodeSummary -RequirePattern $RequirePattern
     if (-not $Compact) {
         Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
     }
@@ -237,15 +242,15 @@ function Run-CrateTests([string]$TargetCrate, [switch]$LibOnly) {
     $isBinOnly = (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "crates/$TargetCrate/src/lib.rs")))
     if ($LibOnly) {
         if ($isBinOnly) {
-            if ($hasNextest) { cargo nextest run -p $TargetCrate --bins --status-level fail }
-            else { cargo test -p $TargetCrate --bins }
+            if ($hasNextest) { cargo nextest run -p $TargetCrate --bins --status-level fail --success-output final }
+            else { cargo test -p $TargetCrate --bins -- --show-output }
         } else {
-            if ($hasNextest) { cargo nextest run -p $TargetCrate --lib --status-level fail }
-            else { cargo test -p $TargetCrate --lib }
+            if ($hasNextest) { cargo nextest run -p $TargetCrate --lib --status-level fail --success-output final }
+            else { cargo test -p $TargetCrate --lib -- --show-output }
         }
     } else {
-        if ($hasNextest) { cargo nextest run -p $TargetCrate --status-level fail }
-        else { cargo test -p $TargetCrate }
+        if ($hasNextest) { cargo nextest run -p $TargetCrate --status-level fail --success-output final }
+        else { cargo test -p $TargetCrate -- --show-output }
     }
 }
 
@@ -295,9 +300,9 @@ try {
                         $env:AGYRS_REQUIRE_ENV_TESTS = "1"
                     }
                     if (Has-Command "cargo-nextest") {
-                        cargo nextest run --locked --workspace --status-level fail
+                        cargo nextest run --locked --workspace --status-level fail --success-output final
                     } else {
-                        cargo test --locked --workspace
+                        cargo test --locked --workspace -- --show-output
                     }
                 } finally {
                     if (-not $hadReqEnv) {
@@ -329,7 +334,7 @@ try {
             if ($WithE2e) {
                 Invoke-Step "L3 release build (--locked -p agyrs-app)" { cargo build --locked --release -p agyrs-app } "cargo build --locked --release -p agyrs-app"
                 Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe" } 'node scripts/prefix-budget.mjs --bin "./target/release/agyrs.exe"'
-                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs } "node tests/run-blackbox-stress.mjs"
+                Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs } "node tests/run-blackbox-stress.mjs" -RequirePattern '(?m)^PASS:\s+all\s+\d+'
                 Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
                 Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
                 $prevShellBin = $env:AGYRS_SHELL_BIN
