@@ -153,7 +153,7 @@ node scripts/verify-install.mjs --check-source
 | `checkpoint` / `agyrs checkpoint` | MCP 懒加载 | 存于 `PLUGIN_DATA` 的 `workspace + session` 持久化撤回流水（`mark`/`list`/`diff`/`rollback`），经钩子纳管内置 `edit_file\|write_file` 改写、跨 `--hot-reload` 保留、手改冲突检测 |
 | `analyze` / `agyrs analyze` | MCP 懒加载 | 统一 6 项只读静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`），同时保留独立 CLI 子命令（`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map`、`pack`）自动复用常驻 `--ipc` 热缓存 |
 | `agyrs verify` | 仅 CLI | 压缩噪声的构建/测试校验器（受控 `CI=1 NO_COLOR=1` 捕获、Cargo 多目标汇总、按根因折叠并附多处源码上下文） |
-| `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、`PreInvocation` 挂起提醒与 Git 漂移提示 |
+| `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、外部编辑记入 `checkpoint` 与 AST 提醒入队、`PreInvocation` 挂起提醒与 Git 漂移提示 |
 
 ### Windows 终端与诊断引擎（`mcpServers.agyrs`）
 

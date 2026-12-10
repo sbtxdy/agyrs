@@ -9,7 +9,7 @@ body:
       options:
         - Unified Windows MCP server (agyrs)
         - Standalone CLI
-        - SessionStart hook
+        - Lifecycle hook (SessionStart / PreToolUse / PostToolUse / PreInvocation)
         - Plugin install script
     validations:
       required: true

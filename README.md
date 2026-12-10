@@ -153,7 +153,7 @@ Default unified surface exposes **9 MCP tools** (**5 eager**: `batch_search`, `a
 | `checkpoint` / `agyrs checkpoint` | MCP lazy | Persistent `PLUGIN_DATA` `workspace + session` undo journal (`mark`/`list`/`diff`/`rollback`), unified with built-in `edit_file\|write_file` via hooks, survives `--hot-reload`, conflict detection on manual edits |
 | `analyze` / `agyrs analyze` | MCP lazy | Unified static intelligence across 6 actions (`diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, `pack_context`) with standalone CLI subcommands (`diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`) reusing warm `--ipc` cache |
 | `agyrs verify` | CLI-only | Noise-compacted build/test runner (`CI=1 NO_COLOR=1`, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts) |
-| `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 Hooks | `SessionStart` snapshot, `PreToolUse` read-only guard & pre-edit snapshot for `edit_file\|write_file`, `PostToolUse` `--ipc` cache invalidation, `PreInvocation` pending notices & git drift check |
+| `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 Hooks | `SessionStart` snapshot, `PreToolUse` read-only guard & pre-edit snapshot for `edit_file\|write_file`, `PostToolUse` `--ipc` cache invalidation, external `checkpoint` commit & AST notices, `PreInvocation` pending notices & git drift check |
 
 ### Windows Shell & Diagnostics Engine (`mcpServers.agyrs`)
 
