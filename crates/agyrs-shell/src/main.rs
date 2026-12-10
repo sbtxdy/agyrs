@@ -31,6 +31,7 @@ fn main() {
     win32::suppress_wer_dialogs();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()
         .expect("failed to start tokio runtime");

@@ -428,10 +428,13 @@ pub fn emit_cli_outcome_sync(outcome: CliOutcome) -> ! {
 
 pub fn build_cli_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
+        .thread_stack_size(MCP_WORKER_STACK_SIZE_BYTES)
         .enable_all()
         .build()
         .expect("build CLI tokio runtime")
 }
+
+const MCP_WORKER_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn build_mcp_runtime() -> tokio::runtime::Runtime {
     let workers = std::thread::available_parallelism()
@@ -439,6 +442,7 @@ pub fn build_mcp_runtime() -> tokio::runtime::Runtime {
         .unwrap_or(4);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .thread_stack_size(MCP_WORKER_STACK_SIZE_BYTES)
         .enable_all()
         .build()
         .expect("build MCP tokio runtime")
@@ -823,5 +827,25 @@ mod contract_snapshot_tests {
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn build_mcp_runtime_workers_support_deep_stack_frames() {
+        #[inline(never)]
+        fn deep_stack_frame(depth: usize, acc: u64) -> u64 {
+            let mut buf = [0u8; 2048];
+            buf[0] = (depth & 0xff) as u8;
+            let touched = std::hint::black_box(buf[0]) as u64;
+            if depth == 0 {
+                return acc.wrapping_add(touched);
+            }
+            let next = deep_stack_frame(depth - 1, acc.wrapping_add(touched));
+            next.wrapping_add(std::hint::black_box(buf[2047]) as u64)
+        }
+
+        let rt = build_mcp_runtime();
+        let handle = rt.spawn(async { deep_stack_frame(1400, 0) });
+        let actual = rt.block_on(handle).expect("worker task must not overflow");
+        let expected: u64 = (0..=1400usize).map(|d| (d & 0xff) as u64).sum();
+        assert_eq!(actual, expected);
     }
 }
