@@ -4,15 +4,13 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 
 const MAX_BOOTSTRAP_LINE_BYTES: usize = 256 * 1024;
-static POLICY_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn build_execution_config(
     reachable_exits: agyrs_shell::shared::tools::ReachableExits,
@@ -62,24 +60,13 @@ pub(crate) fn sync_hook_policy_for_roots(
     read_only_dirs: &[PathBuf],
     written_policy_hashes: &Mutex<HashSet<(PathBuf, String)>>,
 ) {
-    if roots.is_empty() || read_only_dirs.is_empty() {
+    if roots.is_empty() {
         return;
     }
     let Some(data_dir) = agyrs_core::paths::resolve_plugin_data_dir() else {
         return;
     };
     let state_dir = data_dir.join("hook-state");
-    let dirs: Vec<String> = read_only_dirs
-        .iter()
-        .map(|d| {
-            agyrs_core::paths::canonicalize_best_effort(d)
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    let Ok(bytes) = serde_json::to_vec(&dirs) else {
-        return;
-    };
     for root in roots {
         if !root.is_dir() || !agyrs_core::paths::is_safe_private_storage_dir(&state_dir, root) {
             continue;
@@ -89,8 +76,16 @@ pub(crate) fn sync_hook_policy_for_roots(
         if written_policy_hashes.lock().contains(&cache_key) {
             continue;
         }
-        let policy_path = state_dir.join(format!("policy-{ws_hash}.json"));
-        if write_bytes_atomic(&policy_path, &bytes).is_ok() {
+        let mut dirs = Vec::new();
+        for (lexical, canonical) in
+            agyrs_edits::collect_read_only_dir_boundaries(root, read_only_dirs)
+        {
+            dirs.extend([lexical, canonical]);
+        }
+        dirs.sort_unstable();
+        dirs.dedup();
+        let created = agyrs_win32::win32::process_creation_time_100ns(std::process::id());
+        if agyrs_mcp::publish_hook_policy(&state_dir, &ws_hash, dirs, created).is_ok() {
             written_policy_hashes.lock().insert(cache_key);
         }
     }
@@ -152,41 +147,6 @@ pub(crate) fn format_unknown_tool_error(name: &str) -> String {
         }
         _ => format!("MCP error -32602: Tool {name} not found"),
     }
-}
-
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "policy path missing parent directory",
-        ));
-    };
-    std::fs::create_dir_all(parent)?;
-    let meta = std::fs::symlink_metadata(parent)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "hook state dir must be a real directory",
-        ));
-    }
-    let seq = POLICY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("policy");
-    let tmp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        let mut file = opts.open(&tmp_path)?;
-        std::io::Write::write_all(&mut file, bytes)?;
-        std::io::Write::flush(&mut file)?;
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
 }
 
 fn trim_ascii_start(bytes: &[u8]) -> &[u8] {

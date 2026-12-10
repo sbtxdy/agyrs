@@ -3,6 +3,8 @@
 mod ast_notice;
 mod git_drift;
 mod payload;
+mod policy;
+pub use policy::publish_hook_policy;
 
 #[cfg(test)]
 pub(crate) use payload::resolve_hook_post_tool_target;
@@ -12,9 +14,9 @@ pub(crate) use payload::{
 
 use agyrs_core::SyntaxIssue;
 use agyrs_core::paths::{
-    canonicalize_best_effort, is_safe_private_storage_dir, normalize_msys_path,
-    resolve_checked_path, resolve_plugin_data_dir, short_path_hash, short_str_hash,
-    strip_windows_verbatim, to_posix_path,
+    canonicalize_best_effort, is_safe_private_storage_dir, resolve_checked_path,
+    resolve_plugin_data_dir, short_path_hash, short_str_hash, strip_windows_verbatim,
+    to_posix_path,
 };
 use agyrs_edits::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
@@ -35,7 +37,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::{Duration, timeout};
 
-const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
 const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const MAX_PENDING_SCAN_FILES: usize = 256;
 const MAX_NOTICE_LINES: usize = 6;
@@ -172,37 +173,6 @@ fn cleanup_stale_pending_files(state_dir: &Path) {
     }
 }
 
-fn read_extra_read_only_dirs(state_dir: &Path, roots: &[&Path]) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for root in roots {
-        let policy_path = state_dir.join(format!("policy-{}.json", short_path_hash(root)));
-        let Ok(meta) = fs::symlink_metadata(&policy_path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&policy_path) else {
-            continue;
-        };
-        let Ok(arr) = serde_json::from_str::<Vec<String>>(&raw) else {
-            continue;
-        };
-        for item in arr {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let norm = normalize_msys_path(trimmed);
-            let p = PathBuf::from(norm.as_ref());
-            if !dirs.contains(&p) {
-                dirs.push(p);
-            }
-        }
-    }
-    dirs
-}
-
 fn normalized_target_key(path: &Path) -> String {
     let canon = strip_windows_verbatim(canonicalize_best_effort(path));
     let posix = to_posix_path(&canon.to_string_lossy());
@@ -256,9 +226,26 @@ fn clamp_notice_line(line: &str) -> String {
     }
 }
 
+// A stable lock file survives queue replacement and is released by the OS on process exit.
+fn lock_notice_queue(state_dir: &Path) -> std::io::Result<fs::File> {
+    ensure_state_dir(state_dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir.join("notices.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn append_notice_line(state_dir: &Path, conv_hash: &str, line: String) {
+    let Ok(_guard) = lock_notice_queue(state_dir) else {
+        return;
+    };
     let path = state_dir.join(format!("notice-{conv_hash}.json"));
-    let mut queue = consume_file_atomic(&path)
+    let mut queue = fs::read_to_string(&path)
+        .ok()
         .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
         .unwrap_or_default();
     let clamped = clamp_notice_line(&line);
@@ -269,6 +256,19 @@ fn append_notice_line(state_dir: &Path, conv_hash: &str, line: String) {
         queue.lines.push(clamped);
     }
     let _ = write_json_atomic(&path, &queue);
+}
+
+fn drain_notices(state_dir: &Path, conv_hash: &str) -> Vec<String> {
+    if !state_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(_guard) = lock_notice_queue(state_dir) else {
+        return Vec::new();
+    };
+    consume_file_atomic(&state_dir.join(format!("notice-{conv_hash}.json")))
+        .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
+        .map(|q| q.lines)
+        .unwrap_or_default()
 }
 
 pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path>) -> String {
@@ -294,7 +294,10 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
         for r in &ctx.extra_roots {
             policy_roots.push(r.as_path());
         }
-        read_extra_read_only_dirs(dir, &policy_roots)
+        match policy::read_extra_read_only_dirs(dir, &policy_roots) {
+            Ok(dirs) => dirs,
+            Err(err) => return json!({"decision":"deny", "reason":format!("Cannot read workspace read-only policy: {err}")}).to_string(),
+        }
     } else {
         Vec::new()
     };
@@ -471,10 +474,7 @@ pub(crate) async fn run_hook_pre_invocation_with(
     };
     let conv_hash = notice_conv_hash(conv_id.as_deref(), ws_root.as_deref());
 
-    let mut notices = consume_file_atomic(&state_dir.join(format!("notice-{conv_hash}.json")))
-        .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
-        .map(|q| q.lines)
-        .unwrap_or_default();
+    let mut notices = drain_notices(&state_dir, &conv_hash);
 
     if invocation_num == Some(0)
         && let Some(ref ws) = ws_root
@@ -559,6 +559,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn concurrent_notice_writers_and_drain_deliver_each_line_once() {
+        let sb = HookSandbox::new("notice-race");
+        let ready = std::sync::Barrier::new(MAX_NOTICE_LINES + 1);
+        let mut seen = std::thread::scope(|scope| {
+            for index in 0..MAX_NOTICE_LINES {
+                let (dir, ready) = (&sb.0, &ready);
+                scope.spawn(move || {
+                    ready.wait();
+                    append_notice_line(dir, "race", index.to_string());
+                });
+            }
+            ready.wait();
+            drain_notices(&sb.0, "race")
+        });
+        seen.extend(drain_notices(&sb.0, "race"));
+        seen.sort();
+        assert_eq!(
+            seen,
+            (0..MAX_NOTICE_LINES)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(drain_notices(&sb.0, "race").is_empty());
     }
 
     #[test]

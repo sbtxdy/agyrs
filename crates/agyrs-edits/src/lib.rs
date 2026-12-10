@@ -49,8 +49,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use crate::commit::fs_ops::{
     ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, FileIdentity, PlatformFsBackend,
-    is_outside_cwd_write_allowed, query_file_identity, register_platform_fs_backend,
-    set_process_read_only_dirs, set_process_writable_dirs,
+    collect_read_only_dir_boundaries, is_outside_cwd_write_allowed, query_file_identity,
+    register_platform_fs_backend, set_process_read_only_dirs, set_process_writable_dirs,
 };
 pub use crate::journal::CHECKPOINT_KEYS;
 pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};

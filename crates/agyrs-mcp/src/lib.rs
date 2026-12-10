@@ -5,6 +5,7 @@ pub mod cli;
 mod contract_tests;
 pub mod edit_services;
 mod hooks;
+pub use hooks::publish_hook_policy;
 pub mod ipc;
 pub mod protocol;
 pub mod tools;

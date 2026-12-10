@@ -165,9 +165,7 @@ impl UnifiedSession {
             .ok()
             .filter(|root| root.configured || root.fallback_reason.is_none())
             .map(|root| root.path);
-        if let Some(ref root) = resolved
-            && !self.read_only_dirs.is_empty()
-        {
+        if let Some(ref root) = resolved {
             self.sync_hook_policy_for_roots(std::slice::from_ref(root));
         }
         resolved
@@ -400,10 +398,7 @@ impl McpHandler for UnifiedSession {
             };
             match entry.engine {
                 Engine::Shell => {
-                    if !self.read_only_dirs.is_empty() {
-                        let roots = self.roots_rx.borrow();
-                        self.sync_hook_policy_for_roots(&roots);
-                    }
+                    self.sync_hook_policy_for_roots(&self.roots_rx.borrow());
                     self.shell.call_tool(entry.name.to_owned(), args, ctx).await
                 }
                 Engine::Code(_) => {

@@ -155,7 +155,7 @@ pub fn set_process_read_only_dirs(dirs: Vec<PathBuf>) {
 
 /// Collects and anchors all active read-only directory boundaries from process flags,
 /// `AGYRS_READ_ONLY_DIRS`, and per-call overrides relative to `base_cwd`.
-pub(crate) fn collect_read_only_dir_boundaries(
+pub fn collect_read_only_dir_boundaries(
     base_cwd: &Path,
     extra_dirs: &[PathBuf],
 ) -> Vec<(PathBuf, PathBuf)> {

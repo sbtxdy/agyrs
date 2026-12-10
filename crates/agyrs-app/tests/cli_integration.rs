@@ -3639,6 +3639,57 @@ fn run_sandboxed_with_stdin(sandbox: &Path, args: &[&str], stdin_bytes: &[u8]) -
 }
 
 #[test]
+fn hook_policy_tracks_env_changes_and_live_hosts() {
+    use std::io::{BufRead, BufReader};
+    let ws = TempDirGuard::new("policy-ws");
+    let state = TempDirGuard::new("policy-state");
+    let start = |dirs: &str| {
+        let mut host = sandboxed_bin_cmd(state.path())
+            .args(["mcp", "--workspace"])
+            .arg(ws.path())
+            .env("AGYRS_READ_ONLY_DIRS", dirs)
+            .env("AGYRS_HOT_RELOAD", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start MCP");
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"policy","version":"1"}}}"#;
+        writeln!(host.stdin.as_mut().expect("stdin"), "{request}").expect("initialize");
+        let mut reply = String::new();
+        BufReader::new(host.stdout.as_mut().expect("stdout"))
+            .read_line(&mut reply)
+            .expect("reply");
+        assert!(serde_json::from_str::<Value>(&reply).expect("response")["result"].is_object());
+        host
+    };
+    let decision = |dir: &str| {
+        let payload = json!({"workspacePaths":[ws.path()], "toolCall":{"name":"write_file",
+            "args":{"Path":ws.path().join(dir).join("file.txt")}}});
+        let result = run_sandboxed_with_stdin(
+            state.path(),
+            &["hook-pre-tool"],
+            payload.to_string().as_bytes(),
+        );
+        serde_json::from_slice::<Value>(&result.stdout).expect("hook decision")["decision"].clone()
+    };
+    let mut first = start("first");
+    assert_eq!(decision("first"), "deny");
+    let mut second = start("second");
+    assert_eq!(decision("first"), "deny");
+    assert_eq!(decision("second"), "deny");
+    drop(first.stdin.take());
+    assert!(first.wait().expect("wait first").success());
+    assert_eq!(decision("first"), "allow");
+    let mut empty = start("");
+    assert_eq!(decision("second"), "deny");
+    drop(second.stdin.take());
+    assert!(second.wait().expect("wait second").success());
+    assert_eq!(decision("second"), "allow");
+    drop(empty.stdin.take());
+    assert!(empty.wait().expect("wait empty").success());
+}
+
+#[test]
 fn hook_pre_tool_post_tool_and_pre_invocation_end_to_end() {
     use std::io::{BufRead, BufReader};
 
