@@ -6,8 +6,8 @@ use crate::session;
 use crate::supervisor;
 use agyrs_mcp::cli::{
     CliOutcome, is_cli_subcommand, mcp_help_text_for_tools, root_help_text_for_tools,
-    run_apply_with_services, run_cli_subcommand, run_verify_with_services,
-    try_run_cli_subcommand_sync,
+    run_apply_with_services, run_cli_subcommand, run_rename_symbol_with_services,
+    run_verify_with_services, try_run_cli_subcommand_sync,
 };
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
 use agyrs_shell::cli::{CliAction, run_cli_as_with_compactor};
@@ -203,6 +203,9 @@ pub fn run(args: Vec<String>) -> ! {
         "symbol_refs" => sub = "refs".to_owned(),
         "repo_map" => sub = "repo-map".to_owned(),
         "pack_context" => sub = "pack".to_owned(),
+        "rename_symbol" => sub = "rename-symbol".to_owned(),
+        "semantic_refs" => sub = "semantic-refs".to_owned(),
+        "lsp_status" => sub = "lsp".to_owned(),
         _ => {}
     }
     if !is_cli_subcommand(&sub) {
@@ -215,21 +218,28 @@ pub fn run(args: Vec<String>) -> ! {
         emit_cli_outcome_sync(outcome);
     }
     let runtime = build_cli_runtime();
-    let result = if sub == "apply" || sub == "verify" {
+    let result = if sub == "apply" || sub == "verify" || sub == "rename-symbol" {
         runtime.block_on(async {
             // Delay constructing `ExecutionService` until local verify or lock inspection runs,
             // so IPC hits, dry-runs, non-verify edits, and usage errors pay zero shell startup.
             let (services, lazy_exec) = lazy_windows_edit_services(registry.can_execute(), false);
-            let result = if sub == "apply" {
-                run_apply_with_services(&options.args, None, &services).await
-            } else {
-                run_verify_with_services(&options.args, &services).await
+            let result = match sub.as_str() {
+                "apply" => run_apply_with_services(&options.args, None, &services).await,
+                "rename-symbol" => {
+                    run_rename_symbol_with_services(&options.args, None, &services).await
+                }
+                _ => run_verify_with_services(&options.args, &services).await,
             };
             lazy_exec.close_if_initialized().await;
+            agyrs_lsp::LspManager::global().shutdown_all().await;
             result
         })
     } else {
-        runtime.block_on(run_cli_subcommand(&sub, &options.args, None))
+        runtime.block_on(async {
+            let outcome = run_cli_subcommand(&sub, &options.args, None).await;
+            agyrs_lsp::LspManager::global().shutdown_all().await;
+            outcome
+        })
     };
     emit_cli_outcome_sync(result)
 }

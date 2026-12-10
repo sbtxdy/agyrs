@@ -26,9 +26,12 @@ dependencies = [
 name = "agyrs-app"
 version = "4.1.0"
 dependencies = [
+ "agyrs-analyze",
  "agyrs-core",
  "agyrs-edits",
+ "agyrs-lsp",
  "agyrs-mcp",
+ "agyrs-outline",
  "agyrs-shell",
  "agyrs-verify",
  "agyrs-win32",
@@ -81,12 +84,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "agyrs-lsp"
+version = "4.1.0"
+dependencies = [
+ "agyrs-core",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "similar",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "agyrs-mcp"
 version = "4.1.0"
 dependencies = [
  "agyrs-analyze",
  "agyrs-core",
  "agyrs-edits",
+ "agyrs-lsp",
  "agyrs-outline",
  "agyrs-search",
  "agyrs-snapshot",
