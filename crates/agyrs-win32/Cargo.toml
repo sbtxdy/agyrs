@@ -22,6 +22,13 @@ unwrap_used = "deny"
 dbg_macro = "deny"
 todo = "warn"
 large_futures = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+panic_in_result_fn = "warn"
+redundant_clone = "warn"
+clone_on_ref_ptr = "warn"
+rc_buffer = "warn"
+multiple_unsafe_ops_per_block = "warn"
 
 [dependencies]
 parking_lot.workspace = true
