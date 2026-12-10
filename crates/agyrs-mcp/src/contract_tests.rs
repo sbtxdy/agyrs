@@ -54,6 +54,14 @@ fn assert_schema_forbids_composite_keywords(tool_name: &str, path: &str, value: 
                     "MCP tool '{tool_name}' object schema at '{path}' must set additionalProperties: false"
                 );
             }
+            if map.get("type").and_then(Value::as_str) == Some("array") {
+                assert!(
+                    map.get("items")
+                        .and_then(Value::as_object)
+                        .is_some_and(|items| !items.is_empty()),
+                    "MCP tool '{tool_name}' array schema at '{path}' must declare a non-empty 'items' object (Gemini compatibility)"
+                );
+            }
             if let Some(props) = map.get("properties").and_then(Value::as_object) {
                 for (key, prop) in props {
                     assert_schema_forbids_composite_keywords(
@@ -334,6 +342,11 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("action", "--action"),
             ("cwd", "--cwd"),
             ("paths", "--path"),
+            ("path", "--path"),
+            ("line", "--line"),
+            ("character", "--character"),
+            ("include_declaration", "--include-declaration"),
+            ("severity", "--severity"),
             ("base", "--base"),
             ("staged", "--staged"),
             ("with_callers", "--with-callers"),
@@ -379,6 +392,32 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("signatures", "--signatures"),
             ("encoding", "--encoding"),
             ("max_chars", "--max-chars"),
+        ],
+    );
+
+    let rename = registered_schema_by_name("rename_symbol");
+    assert_schema_props_documented_in_help(
+        "rename_symbol",
+        "rename-symbol",
+        &rename,
+        &[
+            ("cwd", "--cwd"),
+            ("path", "--path"),
+            ("line", "--line"),
+            ("character", "--character"),
+            ("symbol", "--symbol"),
+            ("new_name", "--new-name"),
+            ("dry_run", "--dry-run"),
+            ("show_diff", "--show-diff"),
+            ("strict_rev", "--strict-rev"),
+            ("syntax_check", "--syntax-check"),
+            ("verify", "--verify"),
+            ("verify_cwd", "--verify-cwd"),
+            ("verify_shell", "--verify-shell"),
+            ("verify_foreground_wait_ms", "--verify-foreground-wait-ms"),
+            ("verify_timeout_ms", "--verify-timeout-ms"),
+            ("max_verify_chars", "--max-verify-chars"),
+            ("session_id", "--session-id"),
         ],
     );
 }
@@ -445,6 +484,15 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
             "analyze",
             json!({ "action": "repo_map", "paths": [file_a], "focus": [file_b] }),
         ),
+        (
+            "rename_symbol",
+            json!({ "path": file_a, "new_name": "renamed", "verify": "cargo test", "verify_cwd": file_b }),
+        ),
+        ("diagnostics", json!({ "paths": [file_a, file_b] })),
+        (
+            "semantic_refs",
+            json!({ "path": file_a, "def_file": file_b }),
+        ),
     ];
 
     for (name, payload) in cases {
@@ -493,14 +541,15 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     let expected_ceilings: &[(&str, usize)] = &[
         ("batch_search", 3_800),
         ("apply_edits", 4_700),
         ("quick_outline", 2_400),
         ("read_slices", 1_700),
         ("checkpoint", 1_300),
-        ("analyze", 3_200),
+        ("analyze", 3_750),
+        ("rename_symbol", 1_900),
     ];
 
     let mut eager_total = 0usize;
@@ -532,8 +581,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         "Eager tools total schema bytes bloated to {eager_total}B (ceiling 11500B)"
     );
     assert!(
-        lazy_total <= 5_200,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 5200B)"
+        lazy_total <= 6_800,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 6800B)"
     );
 }
 
@@ -1647,4 +1696,71 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
     );
     assert_max_bytes_bounds(analyze, "analyze");
     assert_timeout_bounds(analyze, "analyze");
+}
+
+#[test]
+fn cli_help_and_schema_wording_match_actual_behavior() {
+    let search_help = subcommand_help_text("search").expect("search help");
+    assert!(
+        !search_help.contains("\n\\"),
+        "search help must not contain stray escaped backslashes"
+    );
+    assert!(
+        !search_help.contains("CLI only"),
+        "search --fuzzy help must reflect MCP support"
+    );
+
+    let apply_help = subcommand_help_text("apply").expect("apply help");
+    assert!(
+        !apply_help.contains("after commit"),
+        "apply --format runs before commit"
+    );
+
+    let apply_schema = registered_schema_by_name("apply_edits");
+    let format_desc = apply_schema["properties"]["format"]["description"]
+        .as_str()
+        .expect("apply_edits.format description");
+    assert!(
+        !format_desc.contains("after commit") && format_desc.contains("before commit"),
+        "unexpected apply_edits.format description: {format_desc}"
+    );
+}
+
+#[test]
+fn tool_result_bounded_preserves_ui_card_and_tool_result_app_allows_rich_payloads() {
+    use crate::protocol::{tool_result_app, tool_result_bounded};
+    use agyrs_core::ToolOutput;
+    use serde_json::json;
+
+    let out = ToolOutput {
+        text: "summary".to_string(),
+        is_error: false,
+        structured_content: Some(json!({
+            "effects": "none",
+            "ui_card": {
+                "kind": "apply_edits_preview",
+                "files": [{ "path": "a.rs", "diff_preview": "@@ -1 +1 @@\n-old\n+new\n" }]
+            }
+        })),
+    };
+    let wire = tool_result_bounded(out, 9_800);
+    assert_eq!(
+        wire["structuredContent"]["ui_card"]["kind"],
+        json!("apply_edits_preview")
+    );
+    assert_eq!(wire["structuredContent"]["effects"], json!("none"));
+
+    let big_diff = "x".repeat(40_000);
+    let app_out = ToolOutput {
+        text: "workbench".to_string(),
+        is_error: false,
+        structured_content: Some(json!({
+            "ui_card": { "kind": "checkpoint_diff", "files": [{ "path": "big.rs", "diff": big_diff }] }
+        })),
+    };
+    let app_wire = tool_result_app(app_out);
+    assert_eq!(
+        app_wire["structuredContent"]["ui_card"]["kind"],
+        json!("checkpoint_diff")
+    );
 }

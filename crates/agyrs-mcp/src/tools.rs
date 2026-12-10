@@ -1,5 +1,6 @@
 use crate::edit_services::EditServices;
-use crate::protocol::{RegisteredTool, ToolCallOverrides, extract_abs_targets_for_tool};
+use crate::protocol::{RegisteredTool, ToolCallOverrides};
+use crate::roots::extract_abs_targets_for_tool;
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_REFS_RESULTS,
     MAX_REPO_MAP_FILES, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
@@ -58,7 +59,7 @@ impl ToolSpec {
         command_execution_allowed: bool,
     ) -> Value {
         let mut def = (self.build_definition)(inline_max_bytes);
-        if self.name == "apply_edits"
+        if matches!(self.name, "apply_edits" | "rename_symbol")
             && let Some(ann) = def.get_mut("annotations").and_then(Value::as_object_mut)
         {
             ann.insert(
@@ -130,16 +131,68 @@ async fn dispatch_tool(
             run_batch_search_with_cancel(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel).await
         }
         "apply_edits" => {
-            ctx.edits
-                .apply(args, &cwd, cfg, ctx.analyzer, ctx.call)
-                .await
+            let out = ctx
+                .edits
+                .apply(args.clone(), &cwd, cfg, ctx.analyzer, ctx.call)
+                .await;
+            crate::lsp_tools::notify_lsp_after_apply(&cwd, &args, &out).await;
+            out
         }
-        "checkpoint" => ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await,
+        "rename_symbol" => {
+            crate::lsp_rename::run_rename_symbol_tool(
+                args,
+                &cwd,
+                cfg,
+                ctx.analyzer,
+                ctx.edits,
+                ctx.call,
+            )
+            .await
+        }
+        "checkpoint" => {
+            let out = ctx
+                .edits
+                .checkpoint(args.clone(), &cwd, cfg, ctx.call)
+                .await;
+            crate::lsp_tools::notify_lsp_after_checkpoint(&cwd, &args, &out).await;
+            out
+        }
         "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
         "quick_outline" => {
             run_quick_outline_with_budget(args, &cwd, cfg, ctx.call.mcp_response).await
         }
-        "analyze" => run_analyze(args, &cwd, cfg, ctx.analyzer).await,
+        "analyze" => match args.get("action").and_then(Value::as_str) {
+            Some("diagnostics") => {
+                crate::lsp_tools::run_diagnostics_tool(
+                    args,
+                    &cwd,
+                    cfg,
+                    ctx.analyzer,
+                    ctx.call.cancel,
+                )
+                .await
+            }
+            Some("semantic_refs") => {
+                crate::lsp_tools::run_semantic_refs_tool(
+                    args,
+                    &cwd,
+                    cfg,
+                    ctx.analyzer,
+                    ctx.call.cancel,
+                )
+                .await
+            }
+            _ => run_analyze(args, &cwd, cfg, ctx.analyzer).await,
+        },
+        "diagnostics" => {
+            crate::lsp_tools::run_diagnostics_tool(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel)
+                .await
+        }
+        "semantic_refs" => {
+            crate::lsp_tools::run_semantic_refs_tool(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel)
+                .await
+        }
+        "lsp_status" => crate::lsp_tools::run_lsp_status_tool(args, &cwd).await,
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
         "dep_graph" => run_dep_graph(args, &cwd, cfg, ctx.analyzer).await,
         "affected_tests" => run_affected_tests_json(args, &cwd, cfg, ctx.analyzer).await,
@@ -193,6 +246,13 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         build_definition: build_analyze_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("analyze", a),
     },
+    ToolSpec {
+        name: "rename_symbol",
+        cli_subcommand: "rename-symbol",
+        read_only: false,
+        build_definition: crate::lsp_rename::build_rename_symbol_definition,
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("rename_symbol", a),
+    },
 ];
 pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
     IpcCodeToolSpec {
@@ -225,6 +285,21 @@ pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
         cli_subcommand: "pack",
         extract_absolute_targets: |a| extract_abs_targets_for_tool("pack_context", a),
     },
+    IpcCodeToolSpec {
+        name: "diagnostics",
+        cli_subcommand: "diagnostics",
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("diagnostics", a),
+    },
+    IpcCodeToolSpec {
+        name: "semantic_refs",
+        cli_subcommand: "semantic-refs",
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("semantic_refs", a),
+    },
+    IpcCodeToolSpec {
+        name: "lsp_status",
+        cli_subcommand: "lsp",
+        extract_absolute_targets: |a| extract_abs_targets_for_tool("lsp_status", a),
+    },
 ];
 
 fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
@@ -252,46 +327,144 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
 }
 
 fn build_analyze_definition(inline_max_bytes: usize) -> Value {
+    let mut props = Map::new();
+    for (k, v) in [
+        (
+            "action",
+            s_enum(
+                &[
+                    "diff_impact",
+                    "dep_graph",
+                    "affected_tests",
+                    "symbol_refs",
+                    "repo_map",
+                    "pack_context",
+                    "diagnostics",
+                    "semantic_refs",
+                ],
+                "Analysis action to run.",
+            ),
+        ),
+        ("cwd", s_str("Repository root.")),
+        (
+            "paths",
+            s_str_array(None, 200, "Target file or directory paths."),
+        ),
+        ("path", s_str("Target file (diagnostics/semantic_refs).")),
+        ("line", s_int(1, None, "1-based line (semantic_refs).")),
+        (
+            "character",
+            s_int(0, None, "0-based UTF-16 column (semantic_refs)."),
+        ),
+        (
+            "include_declaration",
+            s_bool("Include declaration (semantic_refs)."),
+        ),
+        (
+            "severity",
+            s_enum(
+                &["error", "warning", "info", "hint"],
+                "Min severity (diagnostics).",
+            ),
+        ),
+        ("base", s_str("Git ref or range.")),
+        ("staged", s_bool("Inspect staged changes.")),
+        ("with_callers", s_bool("Include callers (diff_impact).")),
+        ("with_tests", s_bool("Suggest tests (diff_impact).")),
+        (
+            "max_callers_per_symbol",
+            s_int(
+                MIN_CALLERS_PER_SYMBOL,
+                Some(MAX_CALLERS_PER_SYMBOL),
+                "Max callers per symbol.",
+            ),
+        ),
+        (
+            "direction",
+            s_enum(&["both", "deps", "rdeps"], "Graph direction (dep_graph)."),
+        ),
+        (
+            "depth",
+            s_int(
+                MIN_DEP_GRAPH_DEPTH,
+                Some(MAX_DEP_GRAPH_DEPTH),
+                "Hop depth (dep_graph).",
+            ),
+        ),
+        ("detect_cycles", s_bool("Detect cycles (dep_graph).")),
+        (
+            "include_external",
+            s_bool("Include external imports (dep_graph)."),
+        ),
+        ("exclude_tests", s_bool("Skip test files.")),
+        ("symbol", s_str("Target symbol (symbol_refs).")),
+        ("def_file", s_str("Defining file (symbol_refs).")),
+        ("include_imports", s_bool("Include imports (symbol_refs).")),
+        (
+            "max_results",
+            s_int(
+                MIN_REFS_RESULTS,
+                Some(MAX_REFS_RESULTS),
+                "Max results (symbol_refs).",
+            ),
+        ),
+        ("focus", s_str_array(None, 200, "Focus seeds (repo_map).")),
+        ("diff", s_bool("Seed from git diff.")),
+        (
+            "mode",
+            s_enum(&["auto", "signatures", "names"], "Map style (repo_map)."),
+        ),
+        (
+            "max_files",
+            s_int(
+                MIN_REPO_MAP_FILES.min(MIN_PACK_FILES),
+                Some(MAX_REPO_MAP_FILES.max(MAX_PACK_FILES)),
+                "Max files (repo_map/pack_context).",
+            ),
+        ),
+        ("exported_only", s_bool("Exported symbols only (repo_map).")),
+        (
+            "include",
+            s_str_array(None, 200, "Include globs (pack_context)."),
+        ),
+        (
+            "exclude",
+            s_str_array(None, 200, "Exclude globs (pack_context)."),
+        ),
+        (
+            "from_deps",
+            s_int(
+                MIN_DEP_GRAPH_DEPTH,
+                Some(MAX_DEP_GRAPH_DEPTH),
+                "Dep hops (pack_context).",
+            ),
+        ),
+        ("include_rdeps", s_bool("Include rdeps (pack_context).")),
+        (
+            "compress",
+            s_enum(&["none", "deps", "skeleton"], "Compression (pack_context)."),
+        ),
+        (
+            "line_numbers",
+            s_bool("Prefix line numbers (pack_context)."),
+        ),
+        (
+            "max_chars",
+            s_int(1, Some(inline_max_bytes), "Output char budget."),
+        ),
+    ] {
+        props.insert(k.to_string(), v);
+    }
     json!({
         "name": "analyze",
         "title": "Analyze repository",
-        "description": format!("Run repository-wide AST analysis across 6 actions: diff_impact, dep_graph, affected_tests, symbol_refs, repo_map, or pack_context ({inline_max_bytes}B max)."),
+        "description": format!("Run repository-wide AST/LSP analysis across 8 actions: diff_impact, dep_graph, affected_tests, symbol_refs, repo_map, pack_context, diagnostics, or semantic_refs ({inline_max_bytes}B max)."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "additionalProperties": false,
-            "properties": {
-                "action": s_enum(&["diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"], "Analysis action to run."),
-                "cwd": s_str("Repository root."),
-                "paths": s_str_array(None, 200, "Target file or directory paths."),
-                "base": s_str("Git ref or range."),
-                "staged": s_bool("Inspect staged changes."),
-                "with_callers": s_bool("Include callers (diff_impact)."),
-                "with_tests": s_bool("Suggest tests (diff_impact)."),
-                "max_callers_per_symbol": s_int(MIN_CALLERS_PER_SYMBOL, Some(MAX_CALLERS_PER_SYMBOL), "Max callers per symbol."),
-                "direction": s_enum(&["both", "deps", "rdeps"], "Graph direction (dep_graph)."),
-                "depth": s_int(MIN_DEP_GRAPH_DEPTH, Some(MAX_DEP_GRAPH_DEPTH), "Hop depth (dep_graph)."),
-                "detect_cycles": s_bool("Detect cycles (dep_graph)."),
-                "include_external": s_bool("Include external imports (dep_graph)."),
-                "exclude_tests": s_bool("Skip test files."),
-                "symbol": s_str("Target symbol (symbol_refs)."),
-                "def_file": s_str("Defining file (symbol_refs)."),
-                "include_imports": s_bool("Include imports (symbol_refs)."),
-                "max_results": s_int(MIN_REFS_RESULTS, Some(MAX_REFS_RESULTS), "Max results (symbol_refs)."),
-                "focus": s_str_array(None, 200, "Focus seeds (repo_map)."),
-                "diff": s_bool("Seed from git diff."),
-                "mode": s_enum(&["auto", "signatures", "names"], "Map style (repo_map)."),
-                "max_files": s_int(MIN_REPO_MAP_FILES.min(MIN_PACK_FILES), Some(MAX_REPO_MAP_FILES.max(MAX_PACK_FILES)), "Max files (repo_map/pack_context)."),
-                "exported_only": s_bool("Exported symbols only (repo_map)."),
-                "include": s_str_array(None, 200, "Include globs (pack_context)."),
-                "exclude": s_str_array(None, 200, "Exclude globs (pack_context)."),
-                "from_deps": s_int(MIN_DEP_GRAPH_DEPTH, Some(MAX_DEP_GRAPH_DEPTH), "Dep hops (pack_context)."),
-                "include_rdeps": s_bool("Include rdeps (pack_context)."),
-                "compress": s_enum(&["none", "deps", "skeleton"], "Compression (pack_context)."),
-                "line_numbers": s_bool("Prefix line numbers (pack_context)."),
-                "max_chars": s_int(1, Some(inline_max_bytes), "Output char budget.")
-            }
+            "properties": Value::Object(props)
         }
     })
 }
@@ -480,7 +653,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "dry_run": s_bool("Preview edits without writing."),
                 "best_effort": s_bool("Commit valid files despite failures."),
                 "show_diff": s_bool("Include unified diff."),
-                "format": s_bool("Format touched files after commit."),
+                "format": s_bool("Format planned writes before commit."),
                 "syntax_check": s_enum(&["off", "warn", "strict"], "Tree-sitter syntax gate (default warn)."),
                 "rollback_on_verify_fail": s_bool("Restore edits if verify fails."),
                 "strict_rev": s_bool("Reject stale revs and range shifts."),

@@ -305,6 +305,38 @@ impl LspClient {
         let mut events = Vec::new();
         for path in paths {
             let canon = canonicalize_best_effort(path);
+            if canon.is_dir() {
+                let open_under: Vec<PathBuf> = self
+                    .open_docs
+                    .lock()
+                    .keys()
+                    .filter(|doc| agyrs_core::paths::rel_posix_under(&canon, doc).is_some())
+                    .cloned()
+                    .collect();
+                for doc_path in open_under {
+                    if doc_path.is_file() {
+                        let _ = self.sync_document(&doc_path).await;
+                        if let Some(uri) = path_to_file_uri(&doc_path) {
+                            events.push(json!({ "uri": uri, "type": 2 }));
+                        }
+                    } else {
+                        let removed = self.open_docs.lock().remove(&doc_path);
+                        if let Some(prev) = removed {
+                            let _ = self
+                                .transport
+                                .notify(
+                                    "textDocument/didClose",
+                                    json!({ "textDocument": { "uri": prev.uri } }),
+                                )
+                                .await;
+                            if let Some(uri) = path_to_file_uri(&doc_path) {
+                                events.push(json!({ "uri": uri, "type": 3 }));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let exists = canon.is_file();
             let was_open = self.open_docs.lock().contains_key(&canon);
             if exists {

@@ -17,6 +17,7 @@ workspace = true
 agyrs-analyze.workspace = true
 agyrs-core.workspace = true
 agyrs-edits.workspace = true
+agyrs-lsp.workspace = true
 agyrs-outline.workspace = true
 agyrs-search.workspace = true
 agyrs-snapshot.workspace = true

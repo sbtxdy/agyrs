@@ -14,15 +14,19 @@ mod analyze;
 mod apply;
 mod checkpoint;
 mod dep_graph;
+mod diagnostics;
 mod diff_impact;
 mod help;
+mod lsp;
 mod options;
 mod outline;
 mod pack;
 mod read;
 mod refs;
+mod rename_symbol;
 mod repo_map;
 mod search;
+mod semantic_refs;
 mod snapshot;
 mod verify;
 
@@ -48,6 +52,9 @@ pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &[
     "refs",
     "repo-map",
     "pack",
+    "diagnostics",
+    "semantic-refs",
+    "lsp",
 ];
 
 pub fn is_cli_subcommand(arg: &str) -> bool {
@@ -73,6 +80,16 @@ pub async fn run_verify_with_services(
     services: &crate::edit_services::EditServices,
 ) -> CliOutcome {
     unwrap_outcome(verify::run_verify_cli_with_services(args, services).await)
+}
+
+pub async fn run_rename_symbol_with_services(
+    args: &[String],
+    stdin_override: Option<&str>,
+    services: &crate::edit_services::EditServices,
+) -> CliOutcome {
+    unwrap_outcome(
+        rename_symbol::run_rename_symbol_cli_with_services(args, stdin_override, services).await,
+    )
 }
 
 pub fn try_run_cli_subcommand_sync(subcmd: &str, args: &[String]) -> Option<CliOutcome> {
@@ -134,6 +151,16 @@ pub async fn run_cli_subcommand(
         "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
         "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),
         "apply" => unwrap_outcome(apply::run_apply_cli(args, stdin_override).await),
+        "rename-symbol" => {
+            unwrap_outcome(rename_symbol::run_rename_symbol_cli(args, stdin_override).await)
+        }
+        "diagnostics" => {
+            unwrap_outcome(diagnostics::run_diagnostics_cli(args, stdin_override).await)
+        }
+        "semantic-refs" => {
+            unwrap_outcome(semantic_refs::run_semantic_refs_cli(args, stdin_override).await)
+        }
+        "lsp" => unwrap_outcome(lsp::run_lsp_cli(args).await),
         "verify" => unwrap_outcome(verify::run_verify_cli(args).await),
         "diff-impact" => {
             unwrap_outcome(diff_impact::run_diff_impact_cli(args, stdin_override).await)

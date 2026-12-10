@@ -74,6 +74,10 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "pack_context",
     "read_slices",
     "checkpoint",
+    "rename_symbol",
+    "diagnostics",
+    "semantic_refs",
+    "lsp_status",
 ];
 
 pub fn is_forwardable_tool(name: &str) -> bool {

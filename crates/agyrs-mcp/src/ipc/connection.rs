@@ -34,8 +34,8 @@ pub(super) fn fallback_error(msg: &str) -> Value {
 }
 
 fn unavailable_tool(name: &str) -> Value {
-    if name == "apply_edits" {
-        protocol_error("apply_edits is disabled on this host. [effects: none]")
+    if matches!(name, "apply_edits" | "rename_symbol") {
+        protocol_error(&format!("{name} is disabled on this host. [effects: none]"))
     } else {
         fallback_error(&format!("Tool '{name}' is disabled on host server"))
     }
@@ -141,11 +141,12 @@ async fn dispatch_call_frame(
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .map(|n| n.clamp(1, MAX_IPC_CALL_TIMEOUT_SECS));
-    let client_workspace_roots = if matches!(tool_name, "apply_edits" | "checkpoint") {
-        roots_rx.borrow().clone()
-    } else {
-        Vec::new()
-    };
+    let client_workspace_roots =
+        if matches!(tool_name, "apply_edits" | "checkpoint" | "rename_symbol") {
+            roots_rx.borrow().clone()
+        } else {
+            Vec::new()
+        };
 
     match server
         .call_ipc(
@@ -200,12 +201,18 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
         Ok(paths) => paths,
         Err(err) => return protocol_error(err),
     };
+    let paths_for_lsp = paths.clone();
     match tokio::task::spawn_blocking(move || {
         agyrs_core::workspace::WorkspaceEngine::global().invalidate_paths(&paths);
     })
     .await
     {
-        Ok(()) => json!({"v":IPC_PROTOCOL_VERSION,"ok":true}),
+        Ok(()) => {
+            agyrs_lsp::LspManager::global()
+                .notify_paths_changed(&paths_for_lsp)
+                .await;
+            json!({"v":IPC_PROTOCOL_VERSION,"ok":true})
+        }
         Err(_) => protocol_error("Cache refresh failed"),
     }
 }

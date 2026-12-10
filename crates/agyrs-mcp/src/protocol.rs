@@ -1,8 +1,12 @@
 //! MCP JSON-RPC 2.0 session adapter over shared `agyrs_core::mcp_proto` and `CodeTools` registry.
 
+pub use crate::roots::sibling_workspace_roots;
+use crate::roots::{MAX_ACTIVE_ROOTS, canonical_paths_eq, extract_candidate_roots_for_tool};
 use agyrs_core::ToolOutput;
-use agyrs_core::args::{parse_maybe_json_array, parse_maybe_string_or_json_array};
-use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
+use agyrs_core::budget::{
+    APP_TOOL_MAX_WIRE_BYTES, UI_INLINE_STRUCTURED_MAX_BYTES, clamp_tool_output_to_wire_bytes,
+    clamp_ui_tool_output,
+};
 use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, resolve_inline_max_bytes};
 pub use agyrs_core::mcp_proto::{
     ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
@@ -11,15 +15,14 @@ pub use agyrs_core::mcp_proto::{
     RequestContext, RpcClientError, RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
 };
 use agyrs_core::paths::{
-    canonicalize_best_effort, file_uri_to_path, find_git_root, normalize_abs_target,
-    rel_posix_under, resolve_checked_path, should_request_roots_for_args,
+    canonicalize_best_effort, file_uri_to_path, find_git_root, should_request_roots_for_args,
 };
 use agyrs_core::workspace::WorkspaceEngine;
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -68,44 +71,6 @@ impl Drop for RequestWorkGuard {
     }
 }
 
-/// Authorizes disjoint sibling roots from a multi-root MCP workspace when `cwd` itself lies
-/// inside one of those roots. Never widens a single-root workspace, never lifts a sub-directory
-/// `cwd` up to its own ancestor root, and never authorizes writes for an unrelated explicit `cwd`.
-pub fn sibling_workspace_roots(cwd: &Path, client_roots: &[PathBuf]) -> Vec<PathBuf> {
-    if client_roots.len() < 2 {
-        return Vec::new();
-    }
-    let canon_cwd = canonicalize_best_effort(cwd);
-    let mut valid = Vec::new();
-    for root in client_roots {
-        if !root.is_dir() {
-            continue;
-        }
-        let canon = canonicalize_best_effort(root);
-        if valid
-            .iter()
-            .any(|(_, existing): &(PathBuf, PathBuf)| canonical_paths_eq(existing, &canon))
-        {
-            continue;
-        }
-        valid.push((root.clone(), canon));
-    }
-    if valid.len() < 2 {
-        return Vec::new();
-    }
-    let cwd_in_workspace = valid
-        .iter()
-        .any(|(_, canon)| rel_posix_under(canon, &canon_cwd).is_some());
-    if !cwd_in_workspace {
-        return Vec::new();
-    }
-    valid
-        .into_iter()
-        .filter(|(_, canon)| rel_posix_under(canon, &canon_cwd).is_none())
-        .map(|(root, _)| root)
-        .collect()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcDispatchRejection {
     ToolNotEnabled,
@@ -122,183 +87,6 @@ pub struct RegisteredTool {
     pub name: String,
     pub definition: Value,
     pub handler: ToolHandler,
-}
-
-const MAX_ACTIVE_ROOTS: usize = 32;
-
-fn extract_abs_targets_from_raw(raw: Option<&Value>) -> Option<Vec<PathBuf>> {
-    let items = parse_maybe_string_or_json_array(Some(raw?)).ok()?;
-    (!items.is_empty()).then(|| {
-        items
-            .iter()
-            .map(|v| normalize_abs_target(Some(v)))
-            .collect()
-    })?
-}
-
-pub(crate) fn extract_abs_targets_for_tool(
-    tool_name: &str,
-    args: &Map<String, Value>,
-) -> Option<Vec<PathBuf>> {
-    match tool_name {
-        "batch_search" | "read_slices" => {
-            let key = if tool_name == "batch_search" {
-                "queries"
-            } else {
-                "slices"
-            };
-            let items = parse_maybe_json_array(args.get(key)).ok()?;
-            (!items.is_empty()).then(|| {
-                items
-                    .iter()
-                    .map(|v| normalize_abs_target(v.as_object()?.get("path")))
-                    .collect()
-            })?
-        }
-        "apply_edits" => {
-            let items = parse_maybe_json_array(args.get("edits")).ok()?;
-            if items.is_empty() {
-                return None;
-            }
-            let mut out = Vec::new();
-            for entry in &items {
-                let obj = entry.as_object()?;
-                out.push(normalize_abs_target(obj.get("path"))?);
-                if let Some(ren) = obj.get("rename_to")
-                    && !ren.is_null()
-                {
-                    out.push(normalize_abs_target(Some(ren))?);
-                }
-            }
-            if args.get("dry_run").and_then(Value::as_bool) != Some(true)
-                && let Some(verify) = args.get("verify")
-            {
-                let cwd_val = match verify {
-                    Value::String(s) if !s.trim().is_empty() => args.get("verify_cwd"),
-                    Value::String(_) | Value::Null => None,
-                    Value::Object(obj) => obj
-                        .get("cwd")
-                        .filter(|v| !v.is_null())
-                        .or_else(|| args.get("verify_cwd")),
-                    _ => return None,
-                };
-                if let Some(v) = cwd_val.filter(|v| {
-                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-                }) {
-                    out.push(normalize_abs_target(Some(v))?);
-                }
-            }
-            Some(out)
-        }
-        "quick_outline" => extract_abs_targets_from_raw(args.get("paths")),
-        "diff_impact" | "dep_graph" | "affected_tests" | "pack_context" | "checkpoint" => {
-            extract_abs_targets_from_raw(args.get("paths"))
-        }
-        "symbol_refs" => {
-            let mut out = Vec::new();
-            let has_def = args.get("def_file").is_some_and(|v| {
-                !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-            });
-            if has_def {
-                out.push(normalize_abs_target(args.get("def_file"))?);
-            }
-            if let Some(paths_val) = args.get("paths")
-                && !paths_val.is_null()
-                && !matches!(paths_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "repo_map" => {
-            let mut out = Vec::new();
-            if let Some(paths_val) = args.get("paths")
-                && !paths_val.is_null()
-                && !matches!(paths_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
-            }
-            if let Some(focus_val) = args.get("focus")
-                && !focus_val.is_null()
-                && !matches!(focus_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(focus_val))?);
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "analyze" => {
-            let mut out = Vec::new();
-            if args.get("def_file").is_some_and(|v| {
-                !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-            }) {
-                out.push(normalize_abs_target(args.get("def_file"))?);
-            }
-            for key in ["paths", "focus"] {
-                if let Some(val) = args.get(key)
-                    && !val.is_null()
-                    && !matches!(val, Value::Array(a) if a.is_empty())
-                {
-                    out.extend(extract_abs_targets_from_raw(Some(val))?);
-                }
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        _ => None,
-    }
-}
-
-fn canonical_paths_eq(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
-}
-
-fn push_unique_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
-    if seen.insert(path.clone()) {
-        out.push(path);
-    }
-}
-
-fn extract_candidate_roots_for_tool(
-    tool_name: &str,
-    args: &Map<String, Value>,
-    default_root: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(trimmed) = args
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && let Some(dir) = normalize_abs_target(args.get("cwd"))
-            .or_else(|| default_root.and_then(|root| resolve_checked_path(trimmed, root).ok()))
-    {
-        push_unique_candidate(&mut out, &mut seen, dir);
-    }
-
-    if let Some(targets) = extract_abs_targets_for_tool(tool_name, args) {
-        for target in targets {
-            let candidate = if target.is_dir() {
-                target
-            } else if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
-                parent.to_path_buf()
-            } else {
-                continue;
-            };
-            push_unique_candidate(&mut out, &mut seen, candidate);
-            if out.len() >= MAX_ACTIVE_ROOTS {
-                break;
-            }
-        }
-    }
-
-    if out.is_empty()
-        && let Some(root) = default_root
-    {
-        out.push(root.to_path_buf());
-    }
-    out
 }
 
 fn format_budget_label(d: Duration) -> String {
@@ -509,7 +297,7 @@ impl CodeTools {
         let elapsed = overrides
             .entered_at
             .map_or(Duration::ZERO, |start| start.elapsed());
-        if tool.name == "apply_edits" {
+        if matches!(tool.name.as_str(), "apply_edits" | "rename_symbol") {
             let mut call = overrides;
             let cancel = call.cancel.get_or_insert_default().clone();
             let future = (tool.handler)(args, default_root, call);
@@ -827,7 +615,7 @@ impl McpHandler for McpServer {
     }
 
     fn report_cancelled_tool(&self, name: &str) -> bool {
-        matches!(name, "apply_edits" | "checkpoint")
+        matches!(name, "apply_edits" | "checkpoint" | "rename_symbol")
     }
 
     fn call_tool(
@@ -843,13 +631,19 @@ impl McpHandler for McpServer {
             };
             if !ctx.modern_2026
                 && (should_request_roots_for_args(&args)
-                    || matches!(name.as_str(), "apply_edits" | "checkpoint"))
+                    || matches!(
+                        name.as_str(),
+                        "apply_edits" | "checkpoint" | "rename_symbol"
+                    ))
             {
                 self.ensure_roots_if_needed(&ctx.peer, ctx.cancel.clone())
                     .await;
             }
             let default_root = self.default_workspace_root();
-            let client_workspace_roots = if matches!(name.as_str(), "apply_edits" | "checkpoint") {
+            let client_workspace_roots = if matches!(
+                name.as_str(),
+                "apply_edits" | "checkpoint" | "rename_symbol"
+            ) {
                 self.client_workspace_roots()
             } else {
                 Vec::new()
@@ -882,7 +676,28 @@ where
 }
 
 pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
-    let out = clamp_tool_output_to_wire_bytes(out, max_wire_bytes);
+    let has_ui_card = out
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("ui_card"))
+        .is_some();
+    let out = if has_ui_card {
+        clamp_ui_tool_output(out, max_wire_bytes, UI_INLINE_STRUCTURED_MAX_BYTES)
+    } else {
+        clamp_tool_output_to_wire_bytes(out, max_wire_bytes)
+    };
+    let mut value = json!({
+        "content": [{ "type": "text", "text": out.text }],
+        "isError": out.is_error,
+    });
+    if let Some(content) = out.structured_content {
+        value["structuredContent"] = content;
+    }
+    value
+}
+
+pub fn tool_result_app(out: ToolOutput) -> Value {
+    let out = clamp_ui_tool_output(out, APP_TOOL_MAX_WIRE_BYTES, APP_TOOL_MAX_WIRE_BYTES);
     let mut value = json!({
         "content": [{ "type": "text", "text": out.text }],
         "isError": out.is_error,

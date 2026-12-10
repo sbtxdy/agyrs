@@ -17,16 +17,20 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
            agyrs hook-pre-tool                                      PreToolUse read-only guard & snapshot hook (JSON stdin)\n\
-           agyrs hook-post-tool                                     PostToolUse cache-invalidation hook (JSON stdin)\n\
+           agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)\n\
            agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
-           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 6-action AST analysis\n\
+           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 8-action AST/LSP analysis\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
            agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
            agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic single- or multi-file CAS edits\n\
+           agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>          Semantic cross-file rename via lazy LSP + CAS\n\
+           agyrs diagnostics [OPTIONS] <PATHS...>                   LSP diagnostics (Tree-sitter fallback)\n\
+           agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]            LSP semantic references (AST fallback)\n\
+           agyrs lsp [status|warmup|restart|stop] [LANG]            Inspect or control lazy LSP servers\n\
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
@@ -107,8 +111,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "hook-post-tool" => Some(
             "Usage: agyrs hook-post-tool\n\
              \n\
-             Reads PostToolUse hook JSON from stdin and invalidates modified file caches in a resident\n\
-             `agyrs mcp --ipc` session. Writes `{}` to stdout and fails open on errors.\n\
+             Reads PostToolUse hook JSON from stdin, invalidates modified file caches in a resident\n\
+             `agyrs mcp --ipc` session, commits pending external checkpoints, and queues AST notices.\n\
+             Writes `{}` to stdout and fails open on errors.\n\
              \n\
              Options:\n\
                -h, --help               Show this help",
@@ -126,12 +131,16 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs analyze --action <ACTION> [OPTIONS] [PATHS...]\n\
                     agyrs analyze --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
-             Unified static code analysis across 6 actions:\n\
-               diff_impact | dep_graph | affected_tests | symbol_refs | repo_map | pack_context\n\
+             Unified static code and LSP analysis across 8 actions:\n\
+               diff_impact | dep_graph | affected_tests | symbol_refs | repo_map | pack_context | diagnostics | semantic_refs\n\
              \n\
              Options:\n\
                --action <ACTION>        Analysis action (or pass as first positional argument)\n\
                -p, --path <PATH>        Target file or directory scope (repeatable; or positional [PATHS...])\n\
+               --line <N>               1-based line number (semantic_refs)\n\
+               --character <N>          0-based UTF-16 character column (semantic_refs)\n\
+               --include-declaration[=bool] Include declaration in semantic_refs (default: true)\n\
+               --severity <LEVEL>       Min diagnostic severity: error|warning|info|hint (diagnostics)\n\
                --base <REF>             Git ref or range (diff_impact/affected_tests/repo_map/pack_context)\n\
                --staged, --cached       Inspect staged index changes\n\
                --with-callers[=bool]    Include cross-file caller blast radius (diff_impact)\n\
@@ -287,9 +296,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
              \n\
              Options:\n\
-               --fuzzy                  Rank file paths by basename, contiguous text and word initials (CLI only, top 5).\n\
+               --fuzzy                  Rank file paths by basename, contiguous text and word initials (default top 5; MCP uses type: \"fuzzy\").\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
-               -t, --type <KIND>        text (default) | regex | glob | git | fuzzy\n\\
+               -t, --type <KIND>        text (default) | regex | glob | git | fuzzy\n\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\
                --kind <KIND>            Glob entry kind: file (default) | directory | all\n\
@@ -350,7 +359,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --dry-run                Validate and plan without modifying disk\n\
                --best-effort            Commit valid files even if others fail\n\
                --show-diff              Include compact unified diff in output\n\
-               --format                 Run project formatter on touched files after commit\n\
+               --format                 Run project formatter on planned writes before commit\n\
                --session-id <ID>        Optional checkpoint session scope ID\n\
                --syntax-check <MODE>    Pre-commit AST syntax check: warn (default) | strict | off\n\
                --no-syntax-check        Shorthand for --syntax-check off\n\
@@ -505,6 +514,92 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
+               -h, --help               Show this help",
+        ),
+        "rename-symbol" => Some(
+            "Usage: agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>\n\
+                    agyrs rename-symbol --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Computes cross-file symbol rename edits via a lazy LSP server and commits them atomically via CAS `apply_edits`.\n\
+             \n\
+             Options:\n\
+               --path <FILE>            Target file containing the symbol (<PATH>)\n\
+               --line <N>               1-based line number of the symbol\n\
+               --character <N>          0-based UTF-16 character column within the line\n\
+               --symbol <NAME>          Symbol name to resolve when --line/--character are omitted\n\
+               --new-name <NAME>        Replacement identifier (<NEW_NAME>)\n\
+               --dry-run                Preview planned rename edits without modifying files\n\
+               --show-diff              Include unified diff and inline UI preview\n\
+               --strict-rev             Enforce strict CAS revision checking\n\
+               --syntax-check <MODE>    off | warn (default) | strict\n\
+               --verify <CMD>           Run post-commit verify command\n\
+               --verify-cwd <DIR>       Working directory for --verify\n\
+               --verify-shell <SHELL>   bash | pwsh | python\n\
+               --verify-foreground-wait-ms <MS> Wait ms before job_wait handoff\n\
+               --verify-timeout-ms <MS> Inline verify timeout in ms\n\
+               --max-verify-chars <N>   Max chars reserved for verify output\n\
+               --session-id <ID>        Checkpoint session scope ID\n\
+               --cwd <DIR>              Workspace root (default: current dir)\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC\n\
+               -h, --help               Show this help",
+        ),
+        "diagnostics" => Some(
+            "Usage: agyrs diagnostics [OPTIONS] <PATHS...>\n\
+                    agyrs diagnostics --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Queries lazy LSP diagnostics for 1..=20 files (with Tree-sitter syntax fallback).\n\
+             \n\
+             Options:\n\
+               -p, --path <FILE>        Target file (repeatable; or positional)\n\
+               --severity <LEVEL>       error | warning | info | hint\n\
+               --max-results <N>        Max diagnostics to return (1..=200)\n\
+               --cwd <DIR>              Workspace root\n\
+               --max-bytes <N>          UTF-8 byte ceiling\n\
+               --timeout <SEC>          Timeout budget in seconds\n\
+               --json-file <FILE>       Read JSON payload from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC\n\
+               -h, --help               Show this help",
+        ),
+        "semantic-refs" => Some(
+            "Usage: agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]\n\
+                    agyrs semantic-refs --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Queries LSP semantic references at a symbol position (falling back to AST symbol_refs).\n\
+             \n\
+             Options:\n\
+               --path <FILE>            Target file\n\
+               --line <N>               1-based line number\n\
+               --character <N>          0-based UTF-16 column\n\
+               --symbol <NAME>          Symbol name (required if position or LSP unavailable)\n\
+               --include-declaration[=bool] Include declaration (default: true)\n\
+               --max-results <N>        Max references (1..=200)\n\
+               --scope <PATH>           Restrict fallback search scope (repeatable)\n\
+               --def-file <FILE>        Defining file for fallback priority\n\
+               --exclude-tests          Skip test files in fallback\n\
+               --cwd <DIR>              Workspace root\n\
+               --max-bytes <N>          UTF-8 byte ceiling\n\
+               --timeout <SEC>          Timeout budget in seconds\n\
+               --json-file <FILE>       Read JSON payload from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC\n\
+               -h, --help               Show this help",
+        ),
+        "lsp" => Some(
+            "Usage: agyrs lsp [status|warmup|restart|stop] [--language <LANG>] [--path <FILE>]\n\
+             \n\
+             Inspects or controls the lazy multi-language LSP proxy.\n\
+             \n\
+             Options:\n\
+               --action <ACT>           status (default) | warmup | restart | stop\n\
+               --language <LANG>        rust | typescript | python | go\n\
+               --path <FILE>            Infer language from file extension\n\
+               --cwd <DIR>              Workspace root\n\
+               --no-ipc                 Bypass optional resident MCP session IPC\n\
                -h, --help               Show this help",
         ),
         "schema" => Some(

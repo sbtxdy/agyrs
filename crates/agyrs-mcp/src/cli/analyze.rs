@@ -1,4 +1,4 @@
-//! `agyrs analyze` CLI subcommand adapter (unified 6-action AST analysis dispatcher).
+//! `agyrs analyze` CLI subcommand adapter (unified 8-action AST/LSP analysis dispatcher).
 
 use super::help::subcommand_help_text;
 use super::options::{
@@ -23,6 +23,8 @@ const ALLOWED_ANALYZE_ACTIONS: &[&str] = &[
     "symbol_refs",
     "repo_map",
     "pack_context",
+    "diagnostics",
+    "semantic_refs",
 ];
 
 fn parse_action_flag(raw: &str) -> Result<String, CliOutcome> {
@@ -68,6 +70,10 @@ pub(super) async fn run_analyze_cli(
     let mut include_rdeps: Option<bool> = None;
     let mut compress: Option<String> = None;
     let mut line_numbers: Option<bool> = None;
+    let mut line: Option<usize> = None;
+    let mut character: Option<usize> = None;
+    let mut include_declaration: Option<bool> = None;
+    let mut severity: Option<String> = None;
     let mut common = CommonCliFlags::new();
     let mut after_double_dash = false;
     let mut i = 0;
@@ -225,6 +231,30 @@ pub(super) async fn run_analyze_cli(
                 reject_inline_flag_value(flag, inline_val)?;
                 line_numbers = Some(false);
             }
+            "--line" => {
+                line = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    flag,
+                    1,
+                    usize::MAX,
+                )?)
+            }
+            "--character" => {
+                character = Some(take_int_flag(
+                    args,
+                    &mut i,
+                    inline_val,
+                    flag,
+                    0,
+                    usize::MAX,
+                )?)
+            }
+            "--include-declaration" => {
+                include_declaration = Some(parse_inline_bool_flag(flag, inline_val)?)
+            }
+            "--severity" => severity = Some(take_value(args, &mut i, inline_val, flag)?),
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
             other if other.starts_with('-') => {
                 return Err(unknown_option_error("analyze", other));
@@ -307,6 +337,10 @@ pub(super) async fn run_analyze_cli(
     insert_opt(&mut payload, "include_rdeps", include_rdeps);
     insert_opt(&mut payload, "compress", compress);
     insert_opt(&mut payload, "line_numbers", line_numbers);
+    insert_opt(&mut payload, "line", line);
+    insert_opt(&mut payload, "character", character);
+    insert_opt(&mut payload, "include_declaration", include_declaration);
+    insert_opt(&mut payload, "severity", severity);
 
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
@@ -317,15 +351,28 @@ pub(super) async fn run_analyze_cli(
     {
         return Ok(out);
     }
-    Ok(CliOutcome::from_tool_output(
-        run_analyze(
-            Value::Object(payload),
-            &cwd,
-            cfg,
-            Arc::new(TreeSitterAstAnalyzer),
-        )
-        .await,
-    ))
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    let act = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let out = match act.as_str() {
+        "diagnostics" => {
+            let v = Value::Object(payload);
+            let res = crate::lsp_tools::run_diagnostics_tool(v, &cwd, cfg, analyzer, None).await;
+            agyrs_lsp::LspManager::global().shutdown_all().await;
+            res
+        }
+        "semantic_refs" => {
+            let v = Value::Object(payload);
+            let res = crate::lsp_tools::run_semantic_refs_tool(v, &cwd, cfg, analyzer, None).await;
+            agyrs_lsp::LspManager::global().shutdown_all().await;
+            res
+        }
+        _ => run_analyze(Value::Object(payload), &cwd, cfg, analyzer).await,
+    };
+    Ok(CliOutcome::from_tool_output(out))
 }
 
 #[cfg(test)]

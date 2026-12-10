@@ -384,7 +384,7 @@ async fn connect_endpoint(
 }
 
 fn is_non_idempotent_write(tool_name: &str, args: &Map<String, Value>) -> bool {
-    (tool_name == "apply_edits"
+    (matches!(tool_name, "apply_edits" | "rename_symbol")
         || tool_name == "checkpoint"
             && args.get("action").and_then(Value::as_str) == Some("rollback"))
         && args.get("dry_run").and_then(Value::as_bool) != Some(true)
@@ -454,12 +454,15 @@ where
         }
         return CandidateAttempt::Fallback;
     }
-    if req.tool_name == "apply_edits" && ack_val.get("can_apply") == Some(&Value::Bool(false)) {
-        return CandidateAttempt::Handled(ToolOutput::err(
-            "apply_edits is disabled on this host. [effects: none]",
-        ));
+    if matches!(req.tool_name, "apply_edits" | "rename_symbol")
+        && ack_val.get("can_apply") == Some(&Value::Bool(false))
+    {
+        return CandidateAttempt::Handled(ToolOutput::err(format!(
+            "{} is disabled on this host. [effects: none]",
+            req.tool_name
+        )));
     }
-    if req.tool_name == "apply_edits"
+    if matches!(req.tool_name, "apply_edits" | "rename_symbol")
         && let Some(out) = agyrs_edits::check_execution_permission(
             ack_val
                 .get("can_verify")

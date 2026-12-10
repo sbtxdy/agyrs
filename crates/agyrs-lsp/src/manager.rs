@@ -407,7 +407,7 @@ impl LspManager {
                 .iter()
                 .filter(|p| {
                     let canon = canonicalize_best_effort(p);
-                    rel_posix_under(&root, &canon).is_some()
+                    canon == root || rel_posix_under(&root, &canon).is_some()
                 })
                 .cloned()
                 .collect();

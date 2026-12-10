@@ -7,7 +7,10 @@ pub mod edit_services;
 mod hooks;
 pub use hooks::publish_hook_policy;
 pub mod ipc;
+pub(crate) mod lsp_rename;
+pub(crate) mod lsp_tools;
 pub mod protocol;
+pub(crate) mod roots;
 pub mod tools;
 
 use crate::cli::{CliOutcome, subcommand_help_text};
@@ -255,7 +258,8 @@ mod contract_snapshot_tests {
                 "quick_outline",
                 "read_slices",
                 "checkpoint",
-                "analyze"
+                "analyze",
+                "rename_symbol"
             ]
         );
 
@@ -265,6 +269,10 @@ mod contract_snapshot_tests {
         assert_eq!(tools[3]["inputSchema"]["required"], json!(["slices"]));
         assert_eq!(tools[4]["inputSchema"]["required"], json!(["action"]));
         assert_eq!(tools[5]["inputSchema"]["required"], json!(["action"]));
+        assert_eq!(
+            tools[6]["inputSchema"]["required"],
+            json!(["path", "new_name"])
+        );
     }
 
     #[tokio::test]

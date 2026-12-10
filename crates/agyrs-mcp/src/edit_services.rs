@@ -238,6 +238,47 @@ impl EditServices {
         )
         .await
     }
+
+    pub(crate) async fn apply_request_with_cancel(
+        &self,
+        mut request: ApplyEditsRequest,
+        cwd: &Path,
+        config: ToolRuntimeConfig,
+        analyzer: Arc<dyn AstAnalyzer>,
+        call: &ToolCallOverrides,
+    ) -> ToolOutput {
+        if request
+            .session_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(sid) = call
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            request.session_id = Some(sid.to_string());
+        }
+        let mut services = self.clone();
+        if let (Some(bound), Some(c)) = (&mut services.backend, call.cancel.as_ref()) {
+            bound.cancel = c.clone();
+        }
+        let writable_dirs =
+            crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
+        agyrs_edits::run_apply_edits_request_with_services(
+            request,
+            cwd,
+            config,
+            Some(analyzer),
+            services.bindings(
+                call.entered_at.unwrap_or_else(Instant::now),
+                &[],
+                &writable_dirs,
+                call.cancel.as_ref(),
+            ),
+        )
+        .await
+    }
 }
 
 fn inject_session_id(args: &mut Value, session_id: Option<&str>) {
