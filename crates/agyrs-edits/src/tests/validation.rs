@@ -1779,3 +1779,261 @@ async fn orphaned_verify_options_require_verify_in_json_and_typed_entries() {
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
 }
+
+#[tokio::test]
+async fn ntfs_alternate_data_stream_paths_are_rejected_with_zero_effects() {
+    let dir = TestDir::new("ntfs-ads-guard");
+    let base_file = dir.path().join("notes.txt");
+    fs::write(&base_file, "base content\n").expect("seed notes.txt");
+    let git_dir = dir.path().join(".git");
+    fs::create_dir_all(&git_dir).expect("seed .git");
+
+    let cases = [
+        json!({
+            "edits": [{
+                "path": "notes.txt:hidden",
+                "create": "secret"
+            }]
+        }),
+        json!({
+            "edits": [{
+                "path": "notes.txt:hidden",
+                "hunks": [{ "target": "base", "replacement": "hacked" }]
+            }]
+        }),
+        json!({
+            "edits": [{
+                "path": "notes.txt:hidden",
+                "delete": true
+            }]
+        }),
+        json!({
+            "edits": [{
+                "path": "notes.txt",
+                "rename_to": "moved.txt:stream"
+            }]
+        }),
+        json!({
+            "edits": [{
+                "path": ".git:evil",
+                "create": "payload"
+            }]
+        }),
+    ];
+
+    for payload in cases {
+        let out = run_apply_edits(payload.clone(), dir.path(), default_cfg()).await;
+        assert!(
+            out.is_error,
+            "ADS path must be rejected ({payload}): {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("[effects: none]"),
+            "ADS rejection must report [effects: none]: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("NTFS alternate data stream"),
+            "ADS rejection should cite NTFS ADS guard: {}",
+            out.text
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(&base_file).expect("read notes.txt"),
+        "base content\n",
+        "notes.txt must remain untouched"
+    );
+    assert!(
+        !dir.path().join("moved.txt").exists(),
+        "moved.txt must not be created"
+    );
+}
+
+#[tokio::test]
+async fn leading_space_filenames_are_preserved_across_create_edit_rename_delete() {
+    let dir = TestDir::new("leading-space-files");
+    let plain = dir.path().join("leading.txt");
+    let spaced = dir.path().join(" leading.txt");
+    let renamed = dir.path().join(" renamed.txt");
+    fs::write(&plain, "plain-intact\n").expect("seed plain leading.txt");
+
+    let created = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": " leading.txt",
+                "create": "hello space\n"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!created.is_error, "create failed: {}", created.text);
+    assert_eq!(
+        fs::read_to_string(&spaced).expect("read spaced file"),
+        "hello space\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&plain).expect("plain must stay untouched"),
+        "plain-intact\n"
+    );
+
+    let edited = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": " leading.txt",
+                "hunks": [{ "target": "hello space", "replacement": "updated space" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!edited.is_error, "edit failed: {}", edited.text);
+    assert_eq!(
+        fs::read_to_string(&spaced).expect("read edited spaced file"),
+        "updated space\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&plain).expect("plain must stay untouched after edit"),
+        "plain-intact\n"
+    );
+
+    let moved = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": " leading.txt",
+                "rename_to": " renamed.txt"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!moved.is_error, "rename failed: {}", moved.text);
+    assert!(!spaced.exists(), "old spaced file should be gone");
+    assert_eq!(
+        fs::read_to_string(&renamed).expect("read renamed spaced file"),
+        "updated space\n"
+    );
+
+    let deleted = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": " renamed.txt",
+                "delete": true
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!deleted.is_error, "delete failed: {}", deleted.text);
+    assert!(!renamed.exists(), "renamed spaced file should be deleted");
+    assert_eq!(
+        fs::read_to_string(&plain).expect("plain must still be intact"),
+        "plain-intact\n"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn long_windows_paths_over_max_path_succeed_end_to_end() {
+    use agyrs_core::paths::to_windows_io_path;
+    use std::path::PathBuf;
+
+    struct VerbatimCleanup(PathBuf);
+    impl Drop for VerbatimCleanup {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.to_str() {
+                let b = s.as_bytes();
+                let verbatim = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    PathBuf::from(format!(r"\\?\{s}"))
+                } else {
+                    self.0.clone()
+                };
+                let _ = fs::remove_dir_all(verbatim);
+            }
+        }
+    }
+
+    let dir = TestDir::new("long-win-path");
+    let _cleanup = VerbatimCleanup(dir.path().to_path_buf());
+    let seg = "deep_segment_0123456789abcdef";
+    let mut deep_rel = String::new();
+    while dir.path().join(&deep_rel).to_string_lossy().len() < 265 {
+        if !deep_rel.is_empty() {
+            deep_rel.push('/');
+        }
+        deep_rel.push_str(seg);
+    }
+    let rel_file = format!("{deep_rel}/long_target_file.txt");
+    let abs_file = dir.path().join(rel_file.replace('/', "\\"));
+    assert!(
+        abs_file.to_string_lossy().encode_utf16().count() > 260,
+        "test path must exceed MAX_PATH: {}",
+        abs_file.to_string_lossy().len()
+    );
+
+    let created = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": rel_file,
+                "create": "line one\nline two\n"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !created.is_error,
+        "long path create failed: {}",
+        created.text
+    );
+    let io_file = to_windows_io_path(&abs_file);
+    assert_eq!(
+        fs::read_to_string(io_file.as_ref()).expect("read created long path"),
+        "line one\nline two\n"
+    );
+
+    let edited = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": rel_file,
+                "hunks": [{ "target": "line two", "replacement": "line two updated" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!edited.is_error, "long path edit failed: {}", edited.text);
+    assert_eq!(
+        fs::read_to_string(io_file.as_ref()).expect("read edited long path"),
+        "line one\nline two updated\n"
+    );
+
+    let deleted = run_apply_edits(
+        json!({
+            "edits": [{
+                "path": rel_file,
+                "delete": true
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !deleted.is_error,
+        "long path delete failed: {}",
+        deleted.text
+    );
+    assert!(
+        fs::symlink_metadata(io_file.as_ref()).is_err(),
+        "long path file must be deleted"
+    );
+}

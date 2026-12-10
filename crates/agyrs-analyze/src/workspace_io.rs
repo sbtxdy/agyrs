@@ -12,9 +12,9 @@ use agyrs_core::encoding::{
 use agyrs_core::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME;
 use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agyrs_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, is_windows_drive_relative_path,
-    is_windows_reserved_device_path, join_posix, parent_posix, rel_posix_under,
-    resolve_checked_path, validate_existing_dir,
+    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, has_windows_ntfs_ads,
+    is_windows_drive_relative_path, is_windows_reserved_device_path, join_posix, parent_posix,
+    rel_posix_under, resolve_checked_path, validate_existing_dir,
 };
 use agyrs_core::workspace::FileFingerprint;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
@@ -472,6 +472,11 @@ pub(crate) fn validate_request_paths(
         if is_windows_reserved_device_path(trimmed) {
             return Err(ToolOutput::err(format!(
                 "Error: Windows reserved device path is not allowed in paths[{i}]: {trimmed:?}"
+            )));
+        }
+        if has_windows_ntfs_ads(trimmed) {
+            return Err(ToolOutput::err(format!(
+                "Error: Windows NTFS alternate data stream path is not allowed in paths[{i}]: {trimmed:?}"
             )));
         }
         validated.push(trimmed.to_string());

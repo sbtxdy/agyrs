@@ -8,7 +8,7 @@ use crate::commit::fs_ops::{
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
 use crate::types::{CasMetadata, PlanKind, PlannedWrite};
-use agyrs_core::paths::to_posix_path;
+use agyrs_core::paths::{strip_windows_verbatim_if_short, to_posix_path, to_windows_io_path};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -42,7 +42,7 @@ fn verify_regular_file_unchanged(
     expected_meta: Option<&CasMetadata>,
     now: SystemTime,
 ) -> io::Result<bool> {
-    let lst = fs::symlink_metadata(path)?;
+    let lst = fs::symlink_metadata(to_windows_io_path(path).as_ref())?;
     if !lst.is_file() || lst.len() != expected_bytes.len() as u64 {
         return Ok(false);
     }
@@ -71,14 +71,18 @@ fn verify_regular_file_unchanged(
 }
 
 fn verify_symlink_unchanged(path: &Path, expected_target: &Path) -> io::Result<bool> {
-    if !fs::symlink_metadata(path)?.file_type().is_symlink() {
+    let io_path = to_windows_io_path(path);
+    if !fs::symlink_metadata(io_path.as_ref())?
+        .file_type()
+        .is_symlink()
+    {
         return Ok(false);
     }
-    Ok(fs::read_link(path)? == expected_target)
+    Ok(fs::read_link(io_path.as_ref())? == expected_target)
 }
 
 fn verify_path_absent(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
+    match fs::symlink_metadata(to_windows_io_path(path).as_ref()) {
         Ok(_) => Ok(false),
         Err(err)
             if matches!(
@@ -373,7 +377,9 @@ fn check_target_boundary_under_lock(
     });
     let link_path: Cow<'_, Path> = match (&parent_real, target.file_name()) {
         (Some(real_parent), Some(name)) if target.parent() != Some(target) => {
-            Cow::Owned(real_parent.join(name))
+            Cow::Owned(strip_windows_verbatim_if_short(
+                to_windows_io_path(&real_parent.join(name)).into_owned(),
+            ))
         }
         (Some(real_parent), None) if target.parent() != Some(target) => {
             Cow::Borrowed(real_parent.as_ref())
@@ -381,7 +387,7 @@ fn check_target_boundary_under_lock(
         _ => Cow::Borrowed(target),
     };
 
-    let leaf_meta = fs::symlink_metadata(target);
+    let leaf_meta = fs::symlink_metadata(to_windows_io_path(target).as_ref());
     let is_leaf_symlink = leaf_meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
     let has_win_short_leaf = target
         .file_name()

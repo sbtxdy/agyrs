@@ -11,8 +11,8 @@ use crate::dir_scan::dedup_key_from_canonical;
 use crate::tool::MAX_OUTLINE_FILE_BYTES;
 use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
 use agyrs_core::paths::{
-    canonicalize_best_effort, rel_posix_under, resolve_checked_path, to_posix_path,
-    validate_existing_dir,
+    canonicalize_best_effort, has_windows_ntfs_ads, rel_posix_under, resolve_checked_path,
+    strip_windows_verbatim, to_posix_path, validate_existing_dir,
 };
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
@@ -300,8 +300,12 @@ fn read_group(
     }
     let file = (!finished.windows.is_empty()).then_some(FileResult {
         display: group.display.clone(),
-        encoded_source: requested
-            .map(|(_, label)| (to_posix_path(&path.to_string_lossy()), label.clone())),
+        encoded_source: requested.map(|(_, label)| {
+            (
+                to_posix_path(&strip_windows_verbatim(path.clone()).to_string_lossy()),
+                label.clone(),
+            )
+        }),
         rev: finished.rev,
         lines: finished.lines,
         windows: finished.windows,
@@ -327,18 +331,30 @@ fn execute(
                 let cleaned = message.strip_prefix("Error: ").unwrap_or(&message);
                 errors.push(SliceError {
                     order: index,
-                    display: to_posix_path(slice.path.trim()),
+                    display: to_posix_path(&slice.path),
                     message: cleaned.to_owned(),
                 });
                 continue;
             }
         };
+        if has_windows_ntfs_ads(&resolved.to_string_lossy()) {
+            let display = to_posix_path(&slice.path);
+            errors.push(SliceError {
+                order: index,
+                display: display.clone(),
+                message: format!(
+                    "Refusing to read Windows NTFS alternate data stream path: {display}"
+                ),
+            });
+            continue;
+        }
         let path = canonicalize_best_effort(&resolved);
         let group = groups
             .entry(dedup_key_from_canonical(&path))
             .or_insert_with(|| Group {
-                display: rel_posix_under(&cwd, &path)
-                    .unwrap_or_else(|| to_posix_path(&path.to_string_lossy())),
+                display: rel_posix_under(&cwd, &path).unwrap_or_else(|| {
+                    to_posix_path(&strip_windows_verbatim(path.clone()).to_string_lossy())
+                }),
                 path,
                 items: Vec::new(),
             });
@@ -404,5 +420,58 @@ pub async fn run_read_slices(args: Value, cwd: &Path, cfg: ToolRuntimeConfig) ->
     match parse_read_slices_from_json(&args) {
         Ok(request) => run_read_slices_request(request, cwd, cfg).await,
         Err(error) => error,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod long_path_tests {
+    use super::{ToolRuntimeConfig, execute, parse_read_slices_from_json};
+    use agyrs_core::paths::to_windows_io_path;
+    use std::path::PathBuf;
+
+    struct VerbatimCleanup(PathBuf);
+    impl Drop for VerbatimCleanup {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.to_str() {
+                let b = s.as_bytes();
+                let verbatim = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    PathBuf::from(format!(r"\\?\{s}"))
+                } else {
+                    self.0.clone()
+                };
+                let _ = std::fs::remove_dir_all(verbatim);
+            }
+        }
+    }
+
+    #[test]
+    fn read_slices_succeeds_in_long_verbatim_workspace_without_leaking_prefix() {
+        let base = std::env::temp_dir().join(format!("agyrs-slices-long-{}", std::process::id()));
+        let _cleanup = VerbatimCleanup(base.clone());
+        let mut long_ws = base.clone();
+        while long_ws.to_string_lossy().encode_utf16().count() < 245 {
+            long_ws.push("workspace_segment_0123456789abcdef");
+        }
+        let src_dir = long_ws.join("src");
+        std::fs::create_dir_all(to_windows_io_path(&src_dir).as_ref()).expect("create long src");
+        let file = src_dir.join("lib.rs");
+        std::fs::write(
+            to_windows_io_path(&file).as_ref(),
+            "pub fn long_ws_ok() -> i32 { 42 }\n",
+        )
+        .expect("write long lib.rs");
+
+        let req = parse_read_slices_from_json(&serde_json::json!({
+            "slices": [{ "path": "src/lib.rs" }],
+            "encoding": "utf-8"
+        }))
+        .expect("parse read_slices request");
+        let text = execute(req, &long_ws, ToolRuntimeConfig::default(), 16_384)
+            .expect("read_slices failed in long workspace");
+        assert!(text.contains("long_ws_ok"), "{text}");
+        assert!(
+            !text.contains("//?/") && !text.contains(r"\\?\"),
+            "output must not leak verbatim prefix: {text}"
+        );
     }
 }

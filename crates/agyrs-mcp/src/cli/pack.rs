@@ -11,8 +11,8 @@ use agyrs_analyze::{
     parse_pack_compress_mode, parse_pack_from_json, run_pack_context_request,
 };
 use agyrs_core::paths::{
-    canonicalize_best_effort, is_windows_drive_relative_path, is_windows_reserved_device_path,
-    resolve_path,
+    canonicalize_best_effort, has_windows_ntfs_ads, is_windows_drive_relative_path,
+    is_windows_reserved_device_path, resolve_path, to_windows_io_path,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::Value;
@@ -69,6 +69,11 @@ fn validate_and_resolve_out_file(raw: &str, base_cwd: &Path) -> Result<PathBuf, 
             "Error: Windows reserved device path is not allowed for --out: {trimmed:?}"
         )));
     }
+    if has_windows_ntfs_ads(trimmed) {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: Windows NTFS alternate data stream path is not allowed for --out: {trimmed:?}"
+        )));
+    }
     let abs = resolve_path(trimmed, base_cwd);
     let canon = canonicalize_best_effort(&abs);
     if is_git_internal_path(&abs) || is_git_internal_path(&canon) {
@@ -77,13 +82,14 @@ fn validate_and_resolve_out_file(raw: &str, base_cwd: &Path) -> Result<PathBuf, 
             abs.display()
         )));
     }
-    if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+    let abs_io = to_windows_io_path(&abs);
+    if std::fs::symlink_metadata(abs_io.as_ref()).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(CliOutcome::usage_err(format!(
             "Error: refusing to overwrite symbolic link --out target: {}",
             abs.display()
         )));
     }
-    if abs.is_dir() || canon.is_dir() {
+    if abs_io.is_dir() || canon.is_dir() {
         return Err(CliOutcome::usage_err(format!(
             "Error: --out target is an existing directory: {}",
             abs.display()
@@ -105,7 +111,7 @@ fn write_packed_output_atomic(path: &Path, content: &str) -> Result<usize, Strin
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
+        std::fs::create_dir_all(to_windows_io_path(parent).as_ref())
             .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
     }
     let lf = content.replace("\r\n", "\n");
@@ -117,14 +123,16 @@ fn write_packed_output_atomic(path: &Path, content: &str) -> Result<usize, Strin
         .unwrap_or("pack.md");
     let seq = PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.agy-tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp_path, lf.as_bytes()).map_err(|e| {
+    let tmp_io = to_windows_io_path(&tmp_path);
+    let path_io = to_windows_io_path(path);
+    std::fs::write(tmp_io.as_ref(), lf.as_bytes()).map_err(|e| {
         format!(
             "failed to write temporary file '{}': {e}",
             tmp_path.display()
         )
     })?;
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
+    if let Err(err) = std::fs::rename(tmp_io.as_ref(), path_io.as_ref()) {
+        let _ = std::fs::remove_file(tmp_io.as_ref());
         return Err(format!("failed to rename to '{}': {err}", path.display()));
     }
     Ok(byte_len)

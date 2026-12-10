@@ -4,8 +4,9 @@ use agyrs_core::AstAnalyzer;
 use agyrs_core::ignore_rules::{ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES};
 use agyrs_core::lang::is_lockfile_path;
 use agyrs_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, is_windows_reserved_device_path,
-    rel_posix_under, resolve_checked_path, to_display_rel_path, to_posix_path,
+    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, has_windows_ntfs_ads,
+    is_windows_reserved_device_path, rel_posix_under, resolve_checked_path, strip_windows_verbatim,
+    strip_windows_verbatim_if_short, to_display_rel_path, to_posix_path, to_windows_io_path,
 };
 use agyrs_core::workspace::{
     FileFingerprint, WorkspaceEngine, cmp_dfs_posix, is_agy_transient_file,
@@ -176,7 +177,8 @@ fn try_walk_dir_from_workspace(
         return None;
     }
     if dir_abs != canon_dir
-        && std::fs::symlink_metadata(dir_abs).is_ok_and(|m| m.file_type().is_symlink())
+        && std::fs::symlink_metadata(to_windows_io_path(dir_abs).as_ref())
+            .is_ok_and(|m| m.file_type().is_symlink())
     {
         return None;
     }
@@ -225,7 +227,9 @@ fn try_walk_dir_from_workspace(
         let abs_for_target = if dir_abs == canon_dir {
             f.abs_path.clone()
         } else {
-            dir_abs.join(rel_under_dir)
+            let clean_dir = strip_windows_verbatim(dir_abs.to_path_buf());
+            let joined = clean_dir.join(rel_under_dir.replace('/', "\\"));
+            strip_windows_verbatim_if_short(to_windows_io_path(&joined).into_owned())
         };
         files.push(WalkedOutlineFile {
             rel_display,
@@ -511,8 +515,18 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
             });
             continue;
         }
+        if has_windows_ntfs_ads(&abs_path.to_string_lossy()) {
+            out.targets.push(OutlineTarget::Invalid {
+                header_label: display_path.clone(),
+                error: format!(
+                    "Refusing to read Windows NTFS alternate data stream path: {display_path}"
+                ),
+            });
+            continue;
+        }
 
-        let meta = match std::fs::metadata(&abs_path) {
+        let abs_io = to_windows_io_path(&abs_path);
+        let meta = match std::fs::metadata(abs_io.as_ref()) {
             Ok(m) => m,
             Err(e) => {
                 out.targets.push(OutlineTarget::Invalid {
@@ -617,7 +631,9 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
                     omitted_by_cap = omitted_by_cap.saturating_sub(1);
                 }
                 out.targets.push(OutlineTarget::File {
-                    abs_path,
+                    abs_path: strip_windows_verbatim_if_short(
+                        to_windows_io_path(&abs_path).into_owned(),
+                    ),
                     rel_display: display_path,
                     from_dir: false,
                     fingerprint: None,

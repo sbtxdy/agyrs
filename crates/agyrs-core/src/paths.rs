@@ -51,8 +51,10 @@ pub fn rel_posix_under(root: &Path, target: &Path) -> Option<String> {
         let posix = to_posix_path(&rel.to_string_lossy());
         return Some(posix.trim_start_matches('/').to_string());
     }
-    let root_norm = to_posix_path(&root.to_string_lossy());
-    let target_norm = to_posix_path(&target.to_string_lossy());
+    let root_raw = root.to_string_lossy();
+    let target_raw = target.to_string_lossy();
+    let root_norm = to_posix_path(strip_verbatim_str(&root_raw).as_ref());
+    let target_norm = to_posix_path(strip_verbatim_str(&target_raw).as_ref());
     let root_trimmed = root_norm.trim_end_matches('/');
     let target_trimmed = target_norm.trim_end_matches('/');
     if target_trimmed.eq_ignore_ascii_case(root_trimmed) {
@@ -295,20 +297,46 @@ pub fn is_windows_reserved_device_path(file_path: &str) -> bool {
     }
     false
 }
+/// Returns true if `file_path` contains an NTFS Alternate Data Stream (`:`)
+/// outside a valid leading Windows drive prefix (`X:` or `\\?\X:` / `\\.\X:`).
+pub fn has_windows_ntfs_ads(file_path: &str) -> bool {
+    let b = file_path.as_bytes();
+    let is_sep = |byte: u8| byte == b'\\' || byte == b'/';
+    let rest = if b.len() >= 4
+        && is_sep(b[0])
+        && is_sep(b[1])
+        && (b[2] == b'?' || b[2] == b'.')
+        && is_sep(b[3])
+    {
+        let after_dev = &file_path[4..];
+        let ab = after_dev.as_bytes();
+        if ab.len() >= 4 && ab[..3].eq_ignore_ascii_case(b"UNC") && is_sep(ab[3]) {
+            return after_dev[4..].contains(':');
+        }
+        after_dev
+    } else {
+        file_path
+    };
+    let rb = rest.as_bytes();
+    if rb.len() >= 2 && is_sep(rb[0]) && is_sep(rb[1]) {
+        return rest.contains(':');
+    }
+    if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
+        return rest[2..].contains(':');
+    }
+    rest.contains(':')
+}
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed == "~" {
+    if raw == "~" {
         return get_home_dir().unwrap_or_else(|| PathBuf::from("~"));
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
         && let Some(home) = get_home_dir()
     {
         return home.join(rest);
     }
-    PathBuf::from(trimmed)
+    PathBuf::from(raw)
 }
 
 /// Lexically normalizes `.` and `..` without touching the filesystem.
@@ -333,39 +361,39 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 pub fn resolve_path(target: &str, base_cwd: &Path) -> PathBuf {
-    let trimmed = target.trim();
-    let msys_norm = normalize_msys_path(trimmed);
+    let msys_norm = normalize_msys_path(target);
     let expanded = expand_tilde(&msys_norm);
     if expanded.is_absolute() || is_full_abs_path(&msys_norm) {
-        normalize_lexical(&expanded)
+        normalize_lexical(&strip_windows_verbatim(expanded))
     } else {
-        normalize_lexical(&base_cwd.join(expanded))
+        let clean_base = strip_windows_verbatim(base_cwd.to_path_buf());
+        normalize_lexical(&clean_base.join(expanded))
     }
 }
 
 /// Validates and resolves `target` against `base_cwd`, rejecting empty paths, embedded control
 /// characters, and Windows drive-relative paths (e.g. `C:foo`, `\foo`, `/foo/bar`) before resolution.
 pub fn resolve_checked_path(target: &str, base_cwd: &Path) -> Result<PathBuf, String> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
+    if target.trim().is_empty() {
         return Err("Error: path cannot be empty.".to_string());
     }
-    if trimmed.chars().any(char::is_control) {
+    if target.chars().any(char::is_control) {
         return Err(format!(
-            "Error: path contains invalid control characters: {trimmed:?}"
+            "Error: path contains invalid control characters: {target:?}"
         ));
     }
-    let msys_norm = normalize_msys_path(trimmed);
+    let msys_norm = normalize_msys_path(target);
     if is_windows_drive_relative_path(&msys_norm) {
         return Err(format!(
-            "Error: path cannot be a Windows drive-relative path ({trimmed:?}). Pass a relative path or a full drive-letter (e.g. C:\\path\\to\\repo or D:/path/to/repo) or UNC (e.g. \\\\server\\share) absolute path."
+            "Error: path cannot be a Windows drive-relative path ({target:?}). Pass a relative path or a full drive-letter (e.g. C:\\path\\to\\repo or D:/path/to/repo) or UNC (e.g. \\\\server\\share) absolute path."
         ));
     }
     let expanded = expand_tilde(&msys_norm);
     if expanded.is_absolute() || is_full_abs_path(&msys_norm) {
-        Ok(normalize_lexical(&expanded))
+        Ok(normalize_lexical(&strip_windows_verbatim(expanded)))
     } else {
-        Ok(normalize_lexical(&base_cwd.join(expanded)))
+        let clean_base = strip_windows_verbatim(base_cwd.to_path_buf());
+        Ok(normalize_lexical(&clean_base.join(expanded)))
     }
 }
 
@@ -376,11 +404,14 @@ pub fn to_display_rel_path(base_cwd: &Path, abs_path: &Path) -> String {
     abs_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| to_posix_path(&abs_path.to_string_lossy()))
+        .unwrap_or_else(|| {
+            to_posix_path(&strip_windows_verbatim(abs_path.to_path_buf()).to_string_lossy())
+        })
 }
 
 pub fn validate_existing_dir(dir: &Path, label: &str) -> Result<PathBuf, String> {
-    match std::fs::metadata(dir) {
+    let io_dir = to_windows_io_path(dir);
+    match std::fs::metadata(io_dir.as_ref()) {
         Ok(meta) if meta.is_dir() => Ok(dir.to_path_buf()),
         Ok(_) => Err(format!(
             "Error: {label} is not a directory: {}",
@@ -396,21 +427,102 @@ pub fn validate_existing_dir(dir: &Path, label: &str) -> Result<PathBuf, String>
     }
 }
 
+/// Minimum stripped UTF-16 path length at which Windows I/O paths keep or receive a `\\?\` prefix.
+pub const WINDOWS_LONG_PATH_THRESHOLD_UTF16: usize = 240;
+
+fn strip_verbatim_str(s: &str) -> Cow<'_, str> {
+    let b = s.as_bytes();
+    if b.len() >= 8 && b[..4] == *br"\\?\" && b[4..7].eq_ignore_ascii_case(b"UNC") && b[7] == b'\\'
+    {
+        return Cow::Owned(format!(r"\\{}", &s[8..]));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(s)
+}
+
 /// Strips Windows `\\?\` verbatim prefix from `canonicalize` results for clean comparisons/display.
 pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    match strip_verbatim_str(&s) {
+        Cow::Borrowed(stripped) if stripped.len() == s.len() => path,
+        stripped => PathBuf::from(stripped.as_ref()),
     }
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
+}
+
+/// Strips Windows `\\?\` / `\\?\UNC\` only when the stripped path is strictly shorter than
+/// [`WINDOWS_LONG_PATH_THRESHOLD_UTF16`] UTF-16 code units; longer paths keep their verbatim prefix.
+pub fn strip_windows_verbatim_if_short(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    let stripped = strip_verbatim_str(&s);
+    if stripped.len() == s.len() {
+        return path;
     }
-    path
+    if stripped.encode_utf16().count() < WINDOWS_LONG_PATH_THRESHOLD_UTF16 {
+        PathBuf::from(stripped.as_ref())
+    } else {
+        path
+    }
+}
+
+#[cfg(windows)]
+fn normalize_and_prefix_windows_io_path(path: &Path) -> PathBuf {
+    let norm = normalize_lexical(path);
+    let norm_s = norm.to_string_lossy().replace('/', "\\");
+    if norm_s.encode_utf16().count() < WINDOWS_LONG_PATH_THRESHOLD_UTF16 {
+        return PathBuf::from(norm_s);
+    }
+    if let Some(unc_tail) = norm_s.strip_prefix(r"\\") {
+        if !unc_tail.is_empty() {
+            return PathBuf::from(format!(r"\\?\UNC\{unc_tail}"));
+        }
+        return PathBuf::from(norm_s);
+    }
+    let b = norm_s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return PathBuf::from(format!(r"\\?\{norm_s}"));
+    }
+    PathBuf::from(norm_s)
+}
+
+/// Converts an absolute Windows path at or above [`WINDOWS_LONG_PATH_THRESHOLD_UTF16`] UTF-16
+/// code units into a lexically normalized `\\?\` (or `\\?\UNC\`) verbatim path for safe disk I/O.
+pub fn to_windows_io_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(not(windows))]
+    {
+        Cow::Borrowed(path)
+    }
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if raw.starts_with(r"\\.\") {
+            return Cow::Borrowed(path);
+        }
+        if let Some(after_verbatim) = raw.strip_prefix(r"\\?\") {
+            let needs_repair = after_verbatim.contains('/')
+                || after_verbatim
+                    .split(['\\', '/'])
+                    .any(|seg| seg == "." || seg == "..");
+            if !needs_repair {
+                return Cow::Borrowed(path);
+            }
+            let stripped = strip_verbatim_str(&raw);
+            return Cow::Owned(normalize_and_prefix_windows_io_path(Path::new(
+                stripped.as_ref(),
+            )));
+        }
+        if !path.is_absolute() || raw.encode_utf16().count() < WINDOWS_LONG_PATH_THRESHOLD_UTF16 {
+            return Cow::Borrowed(path);
+        }
+        Cow::Owned(normalize_and_prefix_windows_io_path(path))
+    }
 }
 
 pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return strip_windows_verbatim(canon);
+    let io_path = to_windows_io_path(path);
+    if let Ok(canon) = std::fs::canonicalize(io_path.as_ref()) {
+        return strip_windows_verbatim_if_short(canon);
     }
     let normalized = normalize_lexical(path);
     let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
@@ -420,23 +532,24 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
             break;
         };
         missing_suffix.push(name.to_os_string());
-        if !parent.as_os_str().is_empty()
-            && let Ok(canon_parent) = std::fs::canonicalize(parent)
-        {
-            let mut resolved = strip_windows_verbatim(canon_parent);
-            for seg in missing_suffix.into_iter().rev() {
-                resolved.push(seg);
+        if !parent.as_os_str().is_empty() {
+            let parent_io = to_windows_io_path(parent);
+            if let Ok(canon_parent) = std::fs::canonicalize(parent_io.as_ref()) {
+                let mut resolved = strip_windows_verbatim(canon_parent);
+                for seg in missing_suffix.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return strip_windows_verbatim_if_short(to_windows_io_path(&resolved).into_owned());
             }
-            return resolved;
         }
         cur = parent;
     }
-    normalized
+    strip_windows_verbatim_if_short(to_windows_io_path(&normalized).into_owned())
 }
 
 pub fn is_same_dir(a: &Path, b: &Path) -> bool {
-    let sa = to_posix_path(&canonicalize_best_effort(a).to_string_lossy());
-    let sb = to_posix_path(&canonicalize_best_effort(b).to_string_lossy());
+    let sa = to_posix_path(&strip_windows_verbatim(canonicalize_best_effort(a)).to_string_lossy());
+    let sb = to_posix_path(&strip_windows_verbatim(canonicalize_best_effort(b)).to_string_lossy());
     let sa = sa.trim_end_matches('/');
     let sb = sb.trim_end_matches('/');
     sa.eq_ignore_ascii_case(sb)
@@ -774,18 +887,29 @@ pub fn resolve_tool_cwd(
         return Ok(normalize_lexical(&expand_tilde(&norm_cwd)));
     }
     if is_full_abs_path(&norm_cwd) {
-        return Ok(normalize_lexical(Path::new(norm_cwd.as_ref())));
+        let clean = normalize_lexical(&strip_windows_verbatim(PathBuf::from(norm_cwd.as_ref())));
+        return Ok(strip_windows_verbatim_if_short(
+            to_windows_io_path(&clean).into_owned(),
+        ));
     }
 
     if let Some(root) = default_workspace_root {
-        return Ok(normalize_lexical(&root.join(norm_cwd.as_ref())));
+        let clean_root = strip_windows_verbatim(root.to_path_buf());
+        let joined = normalize_lexical(&clean_root.join(norm_cwd.as_ref()));
+        return Ok(strip_windows_verbatim_if_short(
+            to_windows_io_path(&joined).into_owned(),
+        ));
     }
     if let Some(reason) = detect_unsafe_fallback_cwd(process_cwd, plugin_root) {
         return Err(format!(
             "Error: 'cwd' must be an absolute workspace path because this host did not report a workspace root via MCP roots/list and {reason}. Received relative cwd: {raw_cwd:?}."
         ));
     }
-    Ok(normalize_lexical(&process_cwd.join(norm_cwd.as_ref())))
+    let clean_proc = strip_windows_verbatim(process_cwd.to_path_buf());
+    let joined = normalize_lexical(&clean_proc.join(norm_cwd.as_ref()));
+    Ok(strip_windows_verbatim_if_short(
+        to_windows_io_path(&joined).into_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -842,6 +966,47 @@ mod tests {
         // of an unrelated path must never panic on UTF-8 boundary slicing.
         let rel = to_display_rel_path(Path::new(r"D:\中文a"), Path::new(r"D:\a\测试.ts"));
         assert_eq!(rel, "测试.ts");
+    }
+    #[test]
+    fn windows_ntfs_ads_checks() {
+        for safe in [
+            r"C:\repo\src\lib.rs",
+            "D:/repo/a.txt",
+            r"\\?\C:\repo\a.rs",
+            r"\\?\UNC\server\share\a.rs",
+            r"\\.\pipe\demo",
+            r"\\?\Volume{1234-5678}\a.rs",
+            "/d/repo/a.rs",
+            "C:foo",
+            "relative/path/file.txt",
+        ] {
+            assert!(
+                !has_windows_ntfs_ads(safe),
+                "expected non-ADS path to pass: {safe}"
+            );
+        }
+
+        for ads in [
+            "notes.txt:hidden",
+            "notes.txt:$DATA",
+            r"C:\repo\notes.txt:ads",
+            r"C:\repo\.git:hidden",
+            r"C:\repo\dir:ads\file.txt",
+            r"C:\repo\:stream",
+            ":stream",
+            r".\a:stream",
+            r"\\?\C:\repo\a.txt:stream",
+            r"\\server\share\a.txt:stream",
+            r"\\?\UNC\server\share\a.txt:stream",
+            "C::stream",
+            "C:foo:bar",
+            "/d/repo/a:stream",
+        ] {
+            assert!(
+                has_windows_ntfs_ads(ads),
+                "expected NTFS ADS path to be rejected: {ads}"
+            );
+        }
     }
 
     #[test]
@@ -965,6 +1130,140 @@ mod tests {
         assert_eq!(
             resolve_checked_path("D:/path/to/repo/lib.rs", base).expect("full windows path"),
             PathBuf::from(r"D:\path\to\repo\lib.rs")
+        );
+    }
+    #[test]
+    fn resolve_path_and_checked_preserve_leading_spaces() {
+        let base = Path::new(r"D:\repo");
+        assert_eq!(
+            resolve_path(" leading.txt", base),
+            base.join(" leading.txt")
+        );
+        assert_eq!(
+            resolve_checked_path(" leading.txt", base).expect("leading space file"),
+            base.join(" leading.txt")
+        );
+        assert_eq!(
+            resolve_checked_path("sub/ leading.txt", base).expect("nested leading space"),
+            base.join("sub").join(" leading.txt")
+        );
+        assert_eq!(resolve_path(" ~", base), base.join(" ~"));
+        assert!(resolve_checked_path("   \t\n  ", base).is_err());
+        assert!(resolve_checked_path("\tleading.txt", base).is_err());
+        assert!(resolve_checked_path("\nleading.txt", base).is_err());
+    }
+
+    #[test]
+    fn windows_long_path_verbatim_threshold_and_comparison_symmetry() {
+        let drive_prefix = r"D:\";
+        let pad_239 = "a".repeat(WINDOWS_LONG_PATH_THRESHOLD_UTF16 - 1 - drive_prefix.len());
+        let short_drive = format!("{drive_prefix}{pad_239}");
+        assert_eq!(
+            short_drive.encode_utf16().count(),
+            WINDOWS_LONG_PATH_THRESHOLD_UTF16 - 1
+        );
+        assert_eq!(
+            strip_windows_verbatim_if_short(PathBuf::from(format!(r"\\?\{short_drive}"))),
+            PathBuf::from(&short_drive)
+        );
+        assert!(matches!(
+            to_windows_io_path(Path::new(&short_drive)),
+            Cow::Borrowed(_)
+        ));
+
+        let long_drive = format!("{short_drive}b");
+        assert_eq!(
+            long_drive.encode_utf16().count(),
+            WINDOWS_LONG_PATH_THRESHOLD_UTF16
+        );
+        let verbatim_drive = PathBuf::from(format!(r"\\?\{long_drive}"));
+        assert_eq!(
+            strip_windows_verbatim_if_short(verbatim_drive.clone()),
+            verbatim_drive
+        );
+        assert_eq!(
+            to_windows_io_path(Path::new(&long_drive)).as_ref(),
+            verbatim_drive.as_path()
+        );
+
+        let unc_prefix = r"\\server\share\";
+        let pad_unc = "u".repeat(WINDOWS_LONG_PATH_THRESHOLD_UTF16 - unc_prefix.len());
+        let long_unc = format!("{unc_prefix}{pad_unc}");
+        assert_eq!(
+            long_unc.encode_utf16().count(),
+            WINDOWS_LONG_PATH_THRESHOLD_UTF16
+        );
+        let verbatim_unc = PathBuf::from(format!(r"\\?\UNC\server\share\{pad_unc}"));
+        assert_eq!(
+            strip_windows_verbatim_if_short(verbatim_unc.clone()),
+            verbatim_unc
+        );
+        assert_eq!(
+            to_windows_io_path(Path::new(&long_unc)).as_ref(),
+            verbatim_unc.as_path()
+        );
+
+        let short_unc = format!(
+            r"\\server\share\{}",
+            "s".repeat(WINDOWS_LONG_PATH_THRESHOLD_UTF16 - 1 - unc_prefix.len())
+        );
+        assert_eq!(
+            strip_windows_verbatim_if_short(PathBuf::from(format!(r"\\?\UNC\{}", &short_unc[2..]))),
+            PathBuf::from(&short_unc)
+        );
+
+        // Comparison helpers remain symmetric when one side carries `\\?\` or `\\?\UNC\`.
+        assert_eq!(
+            rel_posix_under(Path::new(r"D:\repo"), Path::new(r"\\?\D:\repo\src\lib.rs")),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(
+            rel_posix_under(Path::new(r"\\?\D:\repo"), Path::new(r"D:\repo\src\lib.rs")),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(
+            rel_posix_under(
+                Path::new(r"\\?\UNC\server\share\repo"),
+                Path::new(r"\\server\share\repo\src\lib.rs")
+            ),
+            Some("src/lib.rs".to_string())
+        );
+        assert!(is_same_dir(
+            Path::new(r"D:\repo\sub"),
+            Path::new(r"\\?\D:\repo\sub")
+        ));
+    }
+    #[test]
+    fn verbatim_long_base_cwd_joins_posix_rel_without_forward_slashes() {
+        let long_base = format!(r"D:\repo\{}", "a".repeat(240));
+        let verbatim_base = PathBuf::from(format!(r"\\?\{long_base}"));
+        let expected = PathBuf::from(format!(r"{long_base}\src\lib.rs"));
+
+        assert_eq!(resolve_path("src/../src/lib.rs", &verbatim_base), expected);
+        assert_eq!(
+            resolve_checked_path("src/../src/lib.rs", &verbatim_base).expect("checked long join"),
+            expected
+        );
+
+        let args =
+            serde_json::Map::from_iter([("cwd".to_string(), Value::String("src/sub".into()))]);
+        let tool_cwd =
+            resolve_tool_cwd(&args, Some(&verbatim_base), Path::new(r"D:\"), None, |_| {
+                None
+            })
+            .expect("resolve_tool_cwd with verbatim root");
+        assert_eq!(tool_cwd, PathBuf::from(format!(r"\\?\{long_base}\src\sub")));
+
+        // `to_windows_io_path` repairs accidental `/` or `..` inside verbatim paths and folds `..`
+        // that shrink below the long-path threshold.
+        assert_eq!(
+            to_windows_io_path(Path::new(&format!(r"\\?\{long_base}\src/../lib.rs"))).as_ref(),
+            Path::new(&format!(r"\\?\{long_base}\lib.rs"))
+        );
+        let collapsed = format!(r"D:\repo\{}\..\short.txt", "b".repeat(240));
+        assert_eq!(
+            to_windows_io_path(Path::new(&collapsed)).as_ref(),
+            Path::new(r"D:\repo\short.txt")
         );
     }
 

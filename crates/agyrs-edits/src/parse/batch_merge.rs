@@ -7,8 +7,9 @@ use crate::commit::fs_ops::{
 use crate::commit::identity::{PathIdentity, resolve_path_identity};
 use crate::types::{EditHunk, FileEditInput, MergedEditEntry};
 use agyrs_core::paths::{
-    is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical, rel_posix_under,
-    resolve_checked_path, to_posix_path,
+    has_windows_ntfs_ads, is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical,
+    rel_posix_under, resolve_checked_path, strip_windows_verbatim, to_posix_path,
+    to_windows_io_path,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -64,8 +65,8 @@ fn relative_external_posix(base: &Path, target: &Path) -> Option<String> {
 }
 
 fn format_edit_display_path(base_cwd: &Path, abs_path: &Path) -> String {
-    let norm_base = normalize_lexical(base_cwd);
-    let norm_target = normalize_lexical(abs_path);
+    let norm_base = strip_windows_verbatim(normalize_lexical(base_cwd));
+    let norm_target = strip_windows_verbatim(normalize_lexical(abs_path));
     if let Some(rel) = rel_posix_under(&norm_base, &norm_target).filter(|s| !s.is_empty()) {
         return rel;
     }
@@ -114,6 +115,13 @@ fn resolve_safe_paths(
             "{rel_path}: refusing to {dev_verb} Windows reserved device name path"
         ));
     }
+    if has_windows_ntfs_ads(&abs_path.to_string_lossy()) {
+        let verb = if is_rename { "rename into" } else { "modify" };
+        let ads_verb = if operates_on_link { verb } else { "modify" };
+        return Err(format!(
+            "{rel_path}: refusing to {ads_verb} Windows NTFS alternate data stream path (contains ':')"
+        ));
+    }
     // Fail closed lexically before any symlink_metadata/canonicalize I/O on external UNC shares
     // so out-of-workspace SMB paths never trigger network stalls or NTLM auth probes.
     if let Some(bound) = boundary
@@ -127,7 +135,8 @@ fn resolve_safe_paths(
             "{rel_path}: refusing to {verb} outside workspace cwd and configured writable directories. Use --writable-dir DIR, AGYRS_WRITABLE_DIRS, or AGYRS_ALLOW_OUTSIDE_CWD=1."
         ));
     }
-    let is_leaf_symlink = fs::symlink_metadata(abs_path).is_ok_and(|m| m.file_type().is_symlink());
+    let is_leaf_symlink = fs::symlink_metadata(to_windows_io_path(abs_path).as_ref())
+        .is_ok_and(|m| m.file_type().is_symlink());
     let (chosen, extra_check) = if is_leaf_symlink {
         let link_path = canonicalize_link_path(abs_path);
         let real_path = canonicalize_target_path(abs_path);
@@ -278,26 +287,24 @@ fn validate_single_entry(
         return Err(format!("edits[{i}]: 'path' must be a non-empty string"));
     }
     let raw_path = entry.path;
-    let trimmed_path = raw_path.trim();
-    if trimmed_path.ends_with('/') || trimmed_path.ends_with('\\') {
+    if raw_path.ends_with('/') || raw_path.ends_with('\\') {
         return Err(format!(
-            "{trimmed_path}: 'path' looks like a directory path (trailing separator)"
+            "{raw_path}: 'path' looks like a directory path (trailing separator)"
         ));
     }
     let abs_path = resolve_checked_path(&raw_path, effective_base).map_err(|err| {
         let detail = err.strip_prefix("Error: ").unwrap_or(&err);
-        format!("{trimmed_path}: {detail}")
+        format!("{raw_path}: {detail}")
     })?;
     let rel_path = format_edit_display_path(effective_base, &abs_path);
 
     let resolved_rename_abs = if let Some(ref raw_ren) = entry.rename_to {
-        let trimmed_ren = raw_ren.trim();
-        if trimmed_ren.is_empty() || raw_ren.contains('\0') {
+        if raw_ren.trim().is_empty() || raw_ren.contains('\0') {
             return Err(format!(
                 "{rel_path}: 'rename_to' must be a non-empty string path"
             ));
         }
-        if trimmed_ren.ends_with('/') || trimmed_ren.ends_with('\\') {
+        if raw_ren.ends_with('/') || raw_ren.ends_with('\\') {
             return Err(format!(
                 "{rel_path}: 'rename_to' looks like a directory path (trailing separator)"
             ));

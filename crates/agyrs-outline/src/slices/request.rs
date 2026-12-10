@@ -83,8 +83,7 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
     let path = obj
         .get("path")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.trim().is_empty())
         .ok_or("path must be a non-empty string")?;
     let start = number(obj, "start_line")?;
     let end = number(obj, "end_line")?;

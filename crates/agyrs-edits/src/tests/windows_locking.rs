@@ -937,3 +937,29 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_rename_with_retry_fast_fails_on_readonly_target() {
+    let dir = TestDir::new("win-ro-rename-fastfail");
+    let src = dir.path().join("src.txt");
+    let readonly_dst = dir.path().join("readonly_dst.txt");
+    fs::write(&src, b"new-payload\n").expect("write src");
+    fs::write(&readonly_dst, b"immutable-payload\n").expect("write readonly_dst");
+    set_readonly(&readonly_dst, true);
+
+    let err = rename_with_retry(&src, &readonly_dst)
+        .expect_err("rename over read-only destination must fail");
+    let still_ro = fs::metadata(&readonly_dst)
+        .expect("meta dst")
+        .permissions()
+        .readonly();
+    let dst_bytes = fs::read(&readonly_dst).expect("read dst");
+    let src_bytes = fs::read(&src).expect("read src");
+    set_readonly(&readonly_dst, false);
+
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(still_ro);
+    assert_eq!(dst_bytes, b"immutable-payload\n");
+    assert_eq!(src_bytes, b"new-payload\n");
+}

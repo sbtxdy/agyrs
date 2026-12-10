@@ -8,6 +8,7 @@ use super::transaction::{
 use crate::commit::fs_ops::{create_file_symlink, remove_file_ignore_not_found, rename_with_retry};
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
 use crate::types::PlannedWrite;
+use agyrs_core::paths::to_windows_io_path;
 use rayon::prelude::*;
 use std::fs;
 use std::io;
@@ -15,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 fn try_restore_backup(backup_path: Option<&Path>, dest: &Path) -> bool {
     backup_path.is_some_and(|bak| {
-        fs::symlink_metadata(bak).is_ok() && rename_with_retry(bak, dest).is_ok()
+        fs::symlink_metadata(to_windows_io_path(bak).as_ref()).is_ok()
+            && rename_with_retry(bak, dest).is_ok()
     })
 }
 
@@ -59,11 +61,13 @@ fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
 
 fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Result<()> {
     match step {
-        CommittedStep::DirCreated { path } => match fs::remove_dir(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        },
+        CommittedStep::DirCreated { path } => {
+            match fs::remove_dir(to_windows_io_path(path).as_ref()) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
         CommittedStep::Deleted {
             plan_idx,
             backup_path,
@@ -101,7 +105,7 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                 if try_restore_backup(Some(bak), src) {
                     return Ok(());
                 }
-                if fs::symlink_metadata(bak).is_ok() {
+                if fs::symlink_metadata(to_windows_io_path(bak).as_ref()).is_ok() {
                     return Err(io::Error::other(format!(
                         "failed to restore backup {} -> {} (target {} could not be cleared)",
                         bak.display(),
@@ -230,7 +234,7 @@ fn maybe_preserve_step_recovery_backup(
     plans: &[PlannedWrite],
 ) -> Option<PathBuf> {
     if let Some(bak) = step.backup_path()
-        && fs::symlink_metadata(bak).is_ok()
+        && fs::symlink_metadata(to_windows_io_path(bak).as_ref()).is_ok()
     {
         return Some(bak.to_path_buf());
     }

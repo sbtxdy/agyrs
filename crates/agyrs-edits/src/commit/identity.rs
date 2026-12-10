@@ -21,9 +21,10 @@ pub(crate) enum PathIdentity {
 /// On Windows, normal path components are lowercased and stripped of trailing ASCII spaces
 /// and dots (matching Win32 filename normalization rules so `foo.txt.` and `FOO.TXT` collide).
 pub(crate) fn normalize_identity_path_key(path: &Path) -> String {
+    let stripped = agyrs_core::paths::strip_windows_verbatim(path.to_path_buf());
     let mut out = String::new();
     let mut need_sep = false;
-    for comp in path.components() {
+    for comp in stripped.components() {
         match comp {
             Component::Prefix(prefix) => {
                 out.push_str(&prefix.as_os_str().to_string_lossy().to_lowercase());

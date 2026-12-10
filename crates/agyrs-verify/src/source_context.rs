@@ -6,9 +6,9 @@ use agyrs_core::encoding::{
     RequestedEncoding, decode_text_buffer, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
 };
 use agyrs_core::paths::{
-    get_home_dir, is_filesystem_root, is_same_dir, is_windows_drive_relative_path,
-    is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical, rel_posix_under,
-    strip_windows_verbatim, to_posix_path,
+    get_home_dir, has_windows_ntfs_ads, is_filesystem_root, is_same_dir,
+    is_windows_drive_relative_path, is_windows_reserved_device_path, is_windows_unc_path,
+    normalize_lexical, rel_posix_under, strip_windows_verbatim, to_posix_path,
 };
 use agyrs_core::rev::content_rev;
 use regex::Regex;
@@ -486,6 +486,7 @@ fn resolve_workspace_file(
     fallback_roots: &[PathBuf],
 ) -> Option<(PathBuf, PathBuf)> {
     if is_windows_reserved_device_path(raw_path)
+        || has_windows_ntfs_ads(raw_path)
         || is_windows_drive_relative_path(raw_path)
         || is_external_unc_rejected_lexically(raw_path, cwd)
         || is_sensitive_source_path(Path::new(raw_path))

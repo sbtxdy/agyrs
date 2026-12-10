@@ -8,6 +8,7 @@ use crate::commit::fs_ops::{
 };
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
 use crate::types::{PlanKind, PlannedWrite};
+use agyrs_core::paths::{strip_windows_verbatim_if_short, to_windows_io_path};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -45,16 +46,18 @@ pub(super) fn make_sibling_temp_path(target: &Path, tag: &str) -> PathBuf {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    if tag == "agy-bak" {
+    let candidate = if tag == "agy-bak" {
         let name = target
             .file_name()
             .map(|n| n.to_string_lossy())
             .unwrap_or(std::borrow::Cow::Borrowed("file"));
         let prefix = backup_name_prefix(&name);
-        return dir.join(format!("{prefix}{pid}-{seq}"));
-    }
-    // Keep staging and rollback-hop filenames compact so long target filenames never hit ENAMETOOLONG.
-    dir.join(format!(".{tag}-{pid}-{seq}.tmp"))
+        dir.join(format!("{prefix}{pid}-{seq}"))
+    } else {
+        // Keep staging and rollback-hop filenames compact so long target filenames never hit ENAMETOOLONG.
+        dir.join(format!(".{tag}-{pid}-{seq}.tmp"))
+    };
+    strip_windows_verbatim_if_short(to_windows_io_path(&candidate).into_owned())
 }
 
 #[derive(Default)]
@@ -67,7 +70,7 @@ fn ensure_parent_dir_tracked(dir: &Path, tx: &mut TxState) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut cur = dir.to_path_buf();
     loop {
-        match fs::symlink_metadata(&cur) {
+        match fs::symlink_metadata(to_windows_io_path(&cur).as_ref()) {
             Ok(_) => break,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 missing.push(cur.clone());
@@ -80,16 +83,18 @@ fn ensure_parent_dir_tracked(dir: &Path, tx: &mut TxState) -> io::Result<()> {
         }
     }
     for d in missing.into_iter().rev() {
-        match fs::create_dir(&d) {
-            Ok(()) => tx.committed.push(CommittedStep::DirCreated { path: d }),
+        let d_io = to_windows_io_path(&d).into_owned();
+        match fs::create_dir(&d_io) {
+            Ok(()) => tx.committed.push(CommittedStep::DirCreated { path: d_io }),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
     }
-    if fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+    let dir_io = to_windows_io_path(dir);
+    if fs::metadata(dir_io.as_ref()).is_ok_and(|m| m.is_dir()) {
         Ok(())
     } else {
-        fs::create_dir_all(dir)
+        fs::create_dir_all(dir_io.as_ref())
     }
 }
 
@@ -98,7 +103,11 @@ fn write_exclusive_sibling_file(target: &Path, tag: &str, bytes: &[u8]) -> io::R
     let mut last_err = None;
     for _ in 0..MAX_COLLISION_RETRIES {
         let path = make_sibling_temp_path(target, tag);
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to_windows_io_path(&path).as_ref())
+        {
             Ok(f) => f,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_err = Some(err);
@@ -134,7 +143,8 @@ pub(super) fn preserve_recovery_backup(target: &Path, bytes: &[u8]) -> Option<Pa
 }
 
 pub(crate) fn restore_regular_file_bytes(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (target_exists, target_is_symlink) = match fs::symlink_metadata(target) {
+    let target_io = to_windows_io_path(target);
+    let (target_exists, target_is_symlink) = match fs::symlink_metadata(target_io.as_ref()) {
         Ok(disk_meta) => {
             if disk_meta.is_dir() {
                 return Err(io::Error::new(
@@ -311,7 +321,7 @@ impl CommittedStep {
 fn reject_if_readonly_file(path: &Path) -> io::Result<()> {
     // Respect OS read-only attribute: Windows MoveFileEx allows renaming a read-only
     // file into a backup path, bypassing read-only protection and leaving undeletable `.agy-bak`.
-    if let Ok(disk_meta) = fs::symlink_metadata(path)
+    if let Ok(disk_meta) = fs::symlink_metadata(to_windows_io_path(path).as_ref())
         && !disk_meta.file_type().is_symlink()
         && disk_meta.permissions().readonly()
     {
@@ -366,21 +376,23 @@ pub(crate) fn publish_exclusive_new_file_with_link<L>(
 where
     L: FnOnce(&Path, &Path) -> io::Result<()>,
 {
-    match link_fn(tmp, target) {
-        Ok(()) => match remove_file_ignore_not_found(tmp) {
+    let tmp_io = to_windows_io_path(tmp);
+    let target_io = to_windows_io_path(target);
+    match link_fn(tmp_io.as_ref(), target_io.as_ref()) {
+        Ok(()) => match remove_file_ignore_not_found(tmp_io.as_ref()) {
             Ok(()) => Ok(None),
-            Err(_) => Ok(Some(tmp.to_path_buf())),
+            Err(_) => Ok(Some(tmp_io.into_owned())),
         },
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = remove_file_ignore_not_found(tmp);
+            let _ = remove_file_ignore_not_found(tmp_io.as_ref());
             Err(err)
         }
         Err(_) => {
-            let _ = remove_file_ignore_not_found(tmp);
+            let _ = remove_file_ignore_not_found(tmp_io.as_ref());
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(target)?;
+                .open(target_io.as_ref())?;
             let write_res = (|| -> io::Result<()> {
                 file.write_all(bytes)?;
                 file.flush()?;
@@ -388,7 +400,7 @@ where
             })();
             if let Err(err) = write_res {
                 drop(file);
-                let _ = remove_file_ignore_not_found(target);
+                let _ = remove_file_ignore_not_found(target_io.as_ref());
                 return Err(err);
             }
             Ok(None)
@@ -401,7 +413,12 @@ fn publish_exclusive_new_file(
     target: &Path,
     bytes: &[u8],
 ) -> io::Result<Option<PathBuf>> {
-    publish_exclusive_new_file_with_link(tmp, target, bytes, |src, dst| fs::hard_link(src, dst))
+    publish_exclusive_new_file_with_link(tmp, target, bytes, |src, dst| {
+        fs::hard_link(
+            to_windows_io_path(src).as_ref(),
+            to_windows_io_path(dst).as_ref(),
+        )
+    })
 }
 
 struct SwapOutcomePaths {
@@ -702,7 +719,7 @@ where
                     backup_path: Some(hop),
                 });
                 if let Some(ref perms) = plan.restore_permissions {
-                    fs::set_permissions(dest, perms.clone())?;
+                    fs::set_permissions(to_windows_io_path(dest).as_ref(), perms.clone())?;
                 }
             } else {
                 if let Err(err) = rename_with_retry(&hop, dest) {
@@ -797,7 +814,7 @@ where
             if dest_symlink.is_none()
                 && let Some(ref perms) = plan.restore_permissions
             {
-                fs::set_permissions(dest, perms.clone())?;
+                fs::set_permissions(to_windows_io_path(dest).as_ref(), perms.clone())?;
             }
         }
 
@@ -858,7 +875,10 @@ where
                 if plan.restore_link.is_none()
                     && let Some(ref perms) = plan.restore_permissions
                 {
-                    fs::set_permissions(&plan.write_target_path, perms.clone())?;
+                    fs::set_permissions(
+                        to_windows_io_path(&plan.write_target_path).as_ref(),
+                        perms.clone(),
+                    )?;
                 }
             }
         }

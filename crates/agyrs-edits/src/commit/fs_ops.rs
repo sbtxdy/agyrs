@@ -7,7 +7,8 @@ use agyrs_core::encoding::{
 };
 use agyrs_core::paths::{
     is_windows_unc_path, normalize_lexical, rel_posix_under, resolve_checked_path, resolve_path,
-    strip_windows_verbatim, to_posix_path, validate_existing_dir,
+    strip_windows_verbatim, strip_windows_verbatim_if_short, to_posix_path, to_windows_io_path,
+    validate_existing_dir,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -73,7 +74,7 @@ fn anchor_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, P
     dirs.iter()
         .map(|raw| {
             let norm = agyrs_core::paths::resolve_checked_path(&raw.to_string_lossy(), base)?;
-            let canon = fs::canonicalize(&norm)
+            let canon = fs::canonicalize(to_windows_io_path(&norm).as_ref())
                 .ok()
                 .filter(|dir| dir.is_dir())
                 .ok_or_else(|| {
@@ -103,7 +104,7 @@ fn parse_writable_dirs_os(env_val: &std::ffi::OsStr, base: &Path) -> Vec<(PathBu
         let Ok(norm) = agyrs_core::paths::resolve_checked_path(&trimmed, base) else {
             continue;
         };
-        if let Ok(canon) = fs::canonicalize(&norm)
+        if let Ok(canon) = fs::canonicalize(to_windows_io_path(&norm).as_ref())
             && canon.is_dir()
         {
             roots.push((strip_windows_verbatim(norm), strip_windows_verbatim(canon)));
@@ -218,7 +219,7 @@ fn find_orphan_backup_hint(path: &Path) -> Option<String> {
     let prefix = crate::commit::transaction::backup_name_prefix(&name);
     let prefix_lower = prefix.to_lowercase();
     let mut matches: Vec<String> = Vec::new();
-    let entries = fs::read_dir(dir).ok()?;
+    let entries = fs::read_dir(to_windows_io_path(dir).as_ref()).ok()?;
     for entry in entries.take(256).flatten() {
         let fname = entry.file_name().to_string_lossy().into_owned();
         if fname.to_lowercase().starts_with(&prefix_lower) {
@@ -269,11 +270,10 @@ fn is_transient_windows_sharing_error(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-/// Retries a synchronous filesystem operation on transient Windows sharing/AV locks with
-/// bounded exponential backoff (`5ms -> 10ms -> 20ms -> 40ms` across 5 attempts / 4 sleeps, max 75ms total).
-pub(crate) fn retry_windows_sharing<T, F>(mut op: F) -> io::Result<T>
+fn retry_windows_sharing_until<T, F, S>(mut op: F, mut should_abort: S) -> io::Result<T>
 where
     F: FnMut() -> io::Result<T>,
+    S: FnMut(&io::Error) -> bool,
 {
     let mut attempt = 0usize;
     loop {
@@ -281,7 +281,8 @@ where
             Ok(val) => return Ok(val),
             Err(err)
                 if attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS
-                    && is_transient_windows_sharing_error(&err) =>
+                    && is_transient_windows_sharing_error(&err)
+                    && !should_abort(&err) =>
             {
                 let wait_ms = WINDOWS_SHARING_RETRY_BASE_MS.saturating_mul(1u64 << attempt);
                 std::thread::sleep(std::time::Duration::from_millis(wait_ms));
@@ -292,14 +293,37 @@ where
     }
 }
 
+/// Retries a synchronous filesystem operation on transient Windows sharing/AV locks with
+/// bounded exponential backoff (`5ms -> 10ms -> 20ms -> 40ms` across 5 attempts / 4 sleeps, max 75ms total).
+pub(crate) fn retry_windows_sharing<T, F>(op: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    retry_windows_sharing_until(op, |_| false)
+}
+
+fn is_readonly_target_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.permissions().readonly())
+}
+
+fn should_abort_readonly_rename_err(err: &io::Error, to: &Path) -> bool {
+    err.raw_os_error() == Some(5) && is_readonly_target_file(to)
+}
+
 pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
-    retry_windows_sharing(|| {
-        if let Some(backend) = PLATFORM_FS.get() {
-            backend.atomic_replace(from, to)
-        } else {
-            fs::rename(from, to)
-        }
-    })
+    let from_io = to_windows_io_path(from);
+    let to_io = to_windows_io_path(to);
+    retry_windows_sharing_until(
+        || {
+            if let Some(backend) = PLATFORM_FS.get() {
+                backend.atomic_replace(from_io.as_ref(), to_io.as_ref())
+            } else {
+                fs::rename(from_io.as_ref(), to_io.as_ref())
+            }
+        },
+        |err| should_abort_readonly_rename_err(err, to_io.as_ref()),
+    )
 }
 
 /// Opens `path` once, rejects directories and non-regular files,
@@ -309,28 +333,30 @@ pub(crate) fn read_file_bytes_capped(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, fs::Metadata), CappedReadError> {
-    let (mut file, meta) = match retry_windows_sharing(|| open_regular_file_nonblocking(path)) {
-        Ok(OpenRegularOutcome::File(f, m)) => (f, m),
-        Ok(OpenRegularOutcome::NotRegularFile) => {
-            if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-                return Err(CappedReadError::IsDir);
+    let io_path = to_windows_io_path(path);
+    let (mut file, meta) =
+        match retry_windows_sharing(|| open_regular_file_nonblocking(io_path.as_ref())) {
+            Ok(OpenRegularOutcome::File(f, m)) => (f, m),
+            Ok(OpenRegularOutcome::NotRegularFile) => {
+                if fs::metadata(io_path.as_ref()).is_ok_and(|m| m.is_dir()) {
+                    return Err(CappedReadError::IsDir);
+                }
+                return Err(CappedReadError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "target path is not a regular file",
+                )));
             }
-            return Err(CappedReadError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "target path is not a regular file",
-            )));
-        }
-        Err(err) => {
-            if matches!(
-                err.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
-            ) && fs::metadata(path).is_ok_and(|m| m.is_dir())
-            {
-                return Err(CappedReadError::IsDir);
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
+                ) && fs::metadata(io_path.as_ref()).is_ok_and(|m| m.is_dir())
+                {
+                    return Err(CappedReadError::IsDir);
+                }
+                return Err(CappedReadError::Io(err));
             }
-            return Err(CappedReadError::Io(err));
-        }
-    };
+        };
     if meta.len() > max_bytes {
         return Err(CappedReadError::TooLarge {
             actual: meta.len(),
@@ -446,30 +472,32 @@ pub(crate) fn normalize_path_key(path: &Path) -> String {
 }
 
 pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(abs_path) {
-        return strip_windows_verbatim(canon);
+    let io_path = to_windows_io_path(abs_path);
+    if let Ok(canon) = fs::canonicalize(io_path.as_ref()) {
+        return strip_windows_verbatim_if_short(canon);
     }
     let mut trailing = Vec::new();
     let mut current = abs_path.to_path_buf();
     loop {
         let Some(parent) = current.parent() else {
-            return abs_path.to_path_buf();
+            return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
         };
         if parent == current {
-            return abs_path.to_path_buf();
+            return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
         }
         if let Some(name) = current.file_name() {
             trailing.push(name.to_os_string());
         }
         current = parent.to_path_buf();
-        if let Ok(real_ancestor) = fs::canonicalize(&current)
+        let current_io = to_windows_io_path(&current);
+        if let Ok(real_ancestor) = fs::canonicalize(current_io.as_ref())
             && real_ancestor.is_dir()
         {
             let mut joined = strip_windows_verbatim(real_ancestor);
             for seg in trailing.into_iter().rev() {
                 joined.push(seg);
             }
-            return joined;
+            return strip_windows_verbatim_if_short(to_windows_io_path(&joined).into_owned());
         }
     }
 }
@@ -477,16 +505,17 @@ pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {
 /// Canonicalizes ancestor directories without following a symlink at the final leaf name.
 pub(crate) fn canonicalize_link_path(abs_path: &Path) -> PathBuf {
     let Some(parent) = abs_path.parent() else {
-        return abs_path.to_path_buf();
+        return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
     };
     if parent == abs_path {
-        return abs_path.to_path_buf();
+        return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
     }
-    let real_parent = canonicalize_target_path(parent);
-    match abs_path.file_name() {
+    let real_parent = strip_windows_verbatim(canonicalize_target_path(parent));
+    let joined = match abs_path.file_name() {
         Some(name) => real_parent.join(name),
         None => real_parent,
-    }
+    };
+    strip_windows_verbatim_if_short(to_windows_io_path(&joined).into_owned())
 }
 
 /// Per-batch cache of directory entry names keyed by parent directory, avoiding repeated
@@ -507,22 +536,25 @@ fn resolve_windows_short_leaf(dir: &Path, link_path: &Path) -> Option<PathBuf> {
     if !base.contains('~') {
         return None;
     }
-    let meta = fs::symlink_metadata(link_path).ok()?;
+    let link_io = to_windows_io_path(link_path);
+    let meta = fs::symlink_metadata(link_io.as_ref()).ok()?;
     if is_windows_reparse_point(&meta) {
         return None;
     }
     // Never substitute GetFinalPathNameByHandle output across hardlinked entries.
-    if matches!(query_file_identity(link_path, false), Ok(Some(id)) if id.n_links > 1) {
+    if matches!(query_file_identity(link_io.as_ref(), false), Ok(Some(id)) if id.n_links > 1) {
         return None;
     }
-    let canon = strip_windows_verbatim(fs::canonicalize(link_path).ok()?);
+    let canon = strip_windows_verbatim(fs::canonicalize(link_io.as_ref()).ok()?);
     let canon_parent = canon.parent()?;
     let expected_parent = canonicalize_target_path(dir);
     if normalize_path_key(canon_parent) != normalize_path_key(&expected_parent) {
         return None;
     }
     let canon_name = canon.file_name()?;
-    Some(dir.join(canon_name))
+    Some(strip_windows_verbatim_if_short(
+        to_windows_io_path(&dir.join(canon_name)).into_owned(),
+    ))
 }
 
 impl DirCaseCache {
@@ -533,24 +565,32 @@ impl DirCaseCache {
                 return cached
                     .as_ref()
                     .and_then(|map| map.get(base_lower))
-                    .map(|name| dir.join(name));
+                    .map(|name| {
+                        strip_windows_verbatim_if_short(
+                            to_windows_io_path(&dir.join(name)).into_owned(),
+                        )
+                    });
             }
         }
-        let scanned = fs::read_dir(dir).ok().map(|entries| {
-            let mut map = HashMap::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                map.entry(name.to_string_lossy().to_lowercase())
-                    .or_insert(name);
-            }
-            map
-        });
+        let scanned = fs::read_dir(to_windows_io_path(dir).as_ref())
+            .ok()
+            .map(|entries| {
+                let mut map = HashMap::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    map.entry(name.to_string_lossy().to_lowercase())
+                        .or_insert(name);
+                }
+                map
+            });
         let mut guard = self.dirs.lock();
         let entry_map = guard.entry(dir.to_path_buf()).or_insert(scanned);
         entry_map
             .as_ref()
             .and_then(|map| map.get(base_lower))
-            .map(|name| dir.join(name))
+            .map(|name| {
+                strip_windows_verbatim_if_short(to_windows_io_path(&dir.join(name)).into_owned())
+            })
     }
 
     pub(crate) fn resolve_actual_disk_path(&self, link_path: &Path) -> Option<PathBuf> {
@@ -580,7 +620,7 @@ pub(crate) fn resolve_windows_short_alias_path(link_path: &Path) -> Option<PathB
     if !base_lower.contains('~') {
         return None;
     }
-    if let Ok(entries) = fs::read_dir(dir) {
+    if let Ok(entries) = fs::read_dir(to_windows_io_path(dir).as_ref()) {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().to_lowercase() == base_lower {
                 return None;
@@ -595,11 +635,13 @@ pub(crate) fn resolve_windows_short_alias_path(link_path: &Path) -> Option<PathB
 pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
     let dir = link_path.parent()?;
     let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
-    if let Ok(entries) = fs::read_dir(dir) {
+    if let Ok(entries) = fs::read_dir(to_windows_io_path(dir).as_ref()) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().to_lowercase() == base_lower {
-                return Some(dir.join(name));
+                return Some(strip_windows_verbatim_if_short(
+                    to_windows_io_path(&dir.join(name)).into_owned(),
+                ));
             }
         }
     }
@@ -607,7 +649,7 @@ pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn create_file_symlink(original: &Path, link: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_file(original, link)
+    std::os::windows::fs::symlink_file(original, to_windows_io_path(link).as_ref())
 }
 
 fn clear_readonly_for_windows_remove(path: &Path, meta: &fs::Metadata) -> bool {
@@ -625,20 +667,23 @@ fn clear_readonly_for_windows_remove(path: &Path, meta: &fs::Metadata) -> bool {
 }
 
 pub(crate) fn remove_file_ignore_not_found(path: &Path) -> io::Result<()> {
+    let io_path = to_windows_io_path(path);
     let mut cleared_readonly = false;
     let mut attempt = 0usize;
     loop {
-        match fs::remove_file(path) {
+        match fs::remove_file(io_path.as_ref()) {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => {
                 if err.kind() == io::ErrorKind::PermissionDenied
-                    && let Ok(meta) = fs::symlink_metadata(path)
+                    && let Ok(meta) = fs::symlink_metadata(io_path.as_ref())
                 {
                     if meta.is_dir() {
                         return Err(err);
                     }
-                    if !cleared_readonly && clear_readonly_for_windows_remove(path, &meta) {
+                    if !cleared_readonly
+                        && clear_readonly_for_windows_remove(io_path.as_ref(), &meta)
+                    {
                         cleared_readonly = true;
                         continue;
                     }
@@ -691,8 +736,12 @@ pub(crate) fn has_windows_parent_dir_case_change(src_abs: &Path, dst_abs: &Path)
     let (Some(src_dir), Some(dst_dir)) = (src_abs.parent(), dst_abs.parent()) else {
         return false;
     };
-    let s = src_dir.to_string_lossy().replace('/', "\\");
-    let d = dst_dir.to_string_lossy().replace('/', "\\");
+    let s = strip_windows_verbatim(src_dir.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\");
+    let d = strip_windows_verbatim(dst_dir.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\");
     if !s.eq_ignore_ascii_case(&d) {
         return false;
     }
@@ -804,6 +853,73 @@ mod writable_env_tests {
             "only existing directories should be parsed"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retry_windows_sharing_until_aborts_immediately_when_predicate_true() {
+        let mut abort_calls = 0usize;
+        let err = retry_windows_sharing_until(
+            || -> io::Result<()> {
+                abort_calls += 1;
+                Err(io::Error::from_raw_os_error(5))
+            },
+            |_| true,
+        )
+        .expect_err("abort predicate must stop retries on first attempt");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(abort_calls, 1);
+
+        let mut retry_calls = 0usize;
+        let err = retry_windows_sharing_until(
+            || -> io::Result<()> {
+                retry_calls += 1;
+                Err(io::Error::from_raw_os_error(32))
+            },
+            |_| false,
+        )
+        .expect_err("exhausted retries must return last error");
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(retry_calls, WINDOWS_SHARING_RETRY_ATTEMPTS);
+    }
+
+    #[test]
+    fn should_abort_readonly_rename_err_only_matches_code_5_with_readonly_file() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-ro-rename-abort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let src = base.join("src.txt");
+        let dst_ro = base.join("dst_ro.txt");
+        let dst_rw = base.join("dst_rw.txt");
+        fs::write(&src, b"src").expect("write src");
+        fs::write(&dst_ro, b"ro").expect("write dst_ro");
+        fs::write(&dst_rw, b"rw").expect("write dst_rw");
+
+        let mut ro_perms = fs::metadata(&dst_ro).expect("meta").permissions();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&dst_ro, ro_perms).expect("set readonly");
+
+        let err_5 = io::Error::from_raw_os_error(5);
+        let err_32 = io::Error::from_raw_os_error(32);
+        assert!(should_abort_readonly_rename_err(&err_5, &dst_ro));
+        assert!(!should_abort_readonly_rename_err(&err_32, &dst_ro));
+        assert!(!should_abort_readonly_rename_err(&err_5, &dst_rw));
+
+        // Read-only source moving onto a writable/non-existent target must NOT abort retries.
+        let mut src_ro_perms = fs::metadata(&src).expect("meta src").permissions();
+        src_ro_perms.set_readonly(true);
+        fs::set_permissions(&src, src_ro_perms).expect("set src readonly");
+        assert!(!should_abort_readonly_rename_err(&err_5, &dst_rw));
+
+        #[expect(clippy::permissions_set_readonly_false)]
+        {
+            for p in [&dst_ro, &src] {
+                let mut rw_perms = fs::metadata(p).expect("meta").permissions();
+                rw_perms.set_readonly(false);
+                let _ = fs::set_permissions(p, rw_perms);
+            }
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

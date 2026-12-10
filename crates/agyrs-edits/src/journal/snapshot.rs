@@ -3,7 +3,7 @@ use crate::commit::fs_ops::{
     canonicalize_link_path, collect_writable_roots, is_path_within_dir, is_within_boundary_root,
     normalize_path_key, read_file_bytes_capped,
 };
-use agyrs_core::paths::{is_windows_unc_path, resolve_checked_path};
+use agyrs_core::paths::{has_windows_ntfs_ads, is_windows_unc_path, resolve_checked_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -98,6 +98,11 @@ pub(super) fn resolve_selected_keys(
     let mut keys = BTreeSet::new();
     for raw in paths {
         let path = resolve_checked_path(raw, norm_root)?;
+        if has_windows_ntfs_ads(&path.to_string_lossy()) {
+            return Err(format!(
+                "Windows NTFS alternate data stream path is not allowed: {raw}"
+            ));
+        }
         let entry = if let Some(roots) = roots.as_deref() {
             // Only probe parents inside an authorized spelling. A delete/rename
             // checkpoint records a leaf symlink as an entry, never as its referent.
