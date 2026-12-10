@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  checkAnalyzeActionLockstep,
   checkAppBoolEnvLockstep,
   checkCliOnlyToolsLockstep,
   checkCrateDependencyBoundaries,
@@ -536,4 +537,141 @@ test("STALE_EMBEDDED_DOC catches broken help escapes, after-commit format docs, 
   const issues = checkEmbeddedHelpAndSchemaDocs(badHelp, badTools, badCargo);
   assert.equal(issues.length, 5, JSON.stringify(issues));
   assert.ok(issues.every((i) => i.rule === "STALE_EMBEDDED_DOC"));
+});
+
+test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing actions, legacy CLI hints, CliOnly registry arms, and missing session hints", () => {
+  const actions = [
+    "diff_impact",
+    "dep_graph",
+    "affected_tests",
+    "symbol_refs",
+    "repo_map",
+    "pack_context",
+    "diagnostics",
+    "semantic_refs",
+  ];
+  const realWinRule = fs.readFileSync(
+    path.join(REPO_ROOT, "plugin", "rules", "AGENTS.windows.md"),
+    "utf8"
+  );
+  const realCodeRule = fs.readFileSync(
+    path.join(REPO_ROOT, "plugin", "rules", "AGENTS.windows-code.md"),
+    "utf8"
+  );
+  const goodRules = [
+    { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule },
+    { rel: "plugin/rules/AGENTS.windows-code.md", text: realCodeRule },
+  ];
+  const goodRegistry = [
+    "let moved = match normalized.as_str() {",
+    ...actions.map(
+      (a) =>
+        `  "${a}" => Some(MovedHint::Analyze { cli: "${a.replace(/_/g, "-")}", action: "${a}" }),`
+    ),
+    '  "lsp" | "lsp_status" => Some(MovedHint::CliOnly { cli: "lsp" }),',
+    "  _ => None,",
+    "};",
+  ].join("\n");
+  const goodSessionHelpers = [
+    "pub(crate) fn format_unknown_tool_error(name: &str) -> String {",
+    "  match normalized.as_str() {",
+    ...actions.map((a, idx) =>
+      idx % 2 === 0
+        ? `    "${a}" => "MCP error -32602: Tool '${a}' not found; use MCP \`analyze\` with action '${a}'.".to_string(),`
+        : `    "${a}" => "MCP error -32602: Tool '${a}' not found; use MCP analyze with action '${a}'.".to_string(),`
+    ),
+    '    _ => format!("MCP error -32602: Tool {name} not found"),',
+    "  }",
+    "}",
+  ].join("\n");
+
+  assert.deepEqual(
+    checkAnalyzeActionLockstep(actions, goodRules, goodRegistry, goodSessionHelpers),
+    []
+  );
+
+  // Rule missing an action (also ensures trailing "file-lock diagnostics." does not mask missing `diagnostics`).
+  const missingActionIssues = checkAnalyzeActionLockstep(
+    actions,
+    [
+      { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule.replace(", `diagnostics`", "") },
+      goodRules[1],
+    ],
+    goodRegistry,
+    goodSessionHelpers
+  );
+  assert.ok(
+    missingActionIssues.some(
+      (i) =>
+        i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
+        i.location.includes("AGENTS.windows.md") &&
+        i.location.includes("diagnostics")
+    ),
+    JSON.stringify(missingActionIssues)
+  );
+
+  // Rule containing outdated CLI-only phrasing in place of MCP `analyze`.
+  const legacyCliIssues = checkAnalyzeActionLockstep(
+    actions,
+    [
+      goodRules[0],
+      {
+        rel: "plugin/rules/AGENTS.windows-code.md",
+        text: realCodeRule.replace("run `agyrs lsp`", "run `agyrs diagnostics|semantic-refs|lsp`"),
+      },
+    ],
+    goodRegistry,
+    goodSessionHelpers
+  );
+  assert.ok(
+    legacyCliIssues.some(
+      (i) =>
+        i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
+        i.location.includes("AGENTS.windows-code.md")
+    ),
+    JSON.stringify(legacyCliIssues)
+  );
+
+  // registry.rs misusing MovedHint::CliOnly for an analyze action.
+  const cliOnlyRegistry = goodRegistry.replace(
+    '"diagnostics" => Some(MovedHint::Analyze { cli: "diagnostics", action: "diagnostics" }),',
+    '"diagnostics" => Some(MovedHint::CliOnly { cli: "diagnostics" }),'
+  );
+  const cliOnlyIssues = checkAnalyzeActionLockstep(
+    actions,
+    goodRules,
+    cliOnlyRegistry,
+    goodSessionHelpers
+  );
+  assert.ok(
+    cliOnlyIssues.some(
+      (i) =>
+        i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
+        i.location.includes("registry.rs") &&
+        i.location.includes("diagnostics") &&
+        i.location.includes("CliOnly")
+    ),
+    JSON.stringify(cliOnlyIssues)
+  );
+
+  // session_helpers.rs missing MCP analyze hint for an action.
+  const missingSessionHint = goodSessionHelpers.replace(
+    "use MCP analyze with action 'semantic_refs'.",
+    "moved to CLI: run 'agyrs semantic-refs'."
+  );
+  const sessionIssues = checkAnalyzeActionLockstep(
+    actions,
+    goodRules,
+    goodRegistry,
+    missingSessionHint
+  );
+  assert.ok(
+    sessionIssues.some(
+      (i) =>
+        i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
+        i.location.includes("session_helpers.rs") &&
+        i.location.includes("semantic_refs")
+    ),
+    JSON.stringify(sessionIssues)
+  );
 });

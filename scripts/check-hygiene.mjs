@@ -1574,11 +1574,26 @@ function loadRustSsot() {
     );
   }
 
+  const analyzeActionMatch = stripRustCommentsOnly(codeToolsSrc).match(
+    /fn\s+build_analyze_definition\b[\s\S]*?\(\s*"action"\s*,\s*s_enum\s*\(\s*&\[([\s\S]*?)\]/
+  );
+  const analyzeActions = analyzeActionMatch
+    ? [...analyzeActionMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  if (analyzeActions.length === 0) {
+    addError(
+      "SSOT_TOOLS_PARSE",
+      `Could not parse analyze action enum from ${codeToolsRel}`,
+      `Keep build_analyze_definition "action" s_enum(&[...]) in ${codeToolsRel} or update scripts/check-hygiene.mjs.`
+    );
+  }
+
   return {
     defaultInlineMaxBytes,
     defaultPluginPreviewBytes,
     codeTools,
     ipcOnlyCodeTools,
+    analyzeActions,
     shellTools,
     defaultUnifiedShellTools: defaultUnifiedShellTools ?? [],
     codeEager,
@@ -1607,6 +1622,287 @@ export function checkCliOnlyToolsLockstep(ipcOnlyCodeTools, psCliOnlyTools) {
       fix: "Align $CliOnlyTools in scripts/sync-plugin.ps1 with crates/agyrs-mcp/src/tools.rs IPC_ONLY_CODE_TOOL_SPECS + diagnostics.",
     },
   ];
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findRustLiteralEnd(src, i) {
+  const n = src.length;
+  const ch = src[i];
+  const next = i + 1 < n ? src[i + 1] : "";
+  const isRawPrefix =
+    (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) &&
+    (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]));
+  if (isRawPrefix) {
+    let j = ch === "r" ? i + 1 : i + 2;
+    let hashes = 0;
+    while (j < n && src[j] === "#") {
+      hashes += 1;
+      j += 1;
+    }
+    if (j < n && src[j] === '"') {
+      j += 1;
+      while (j < n) {
+        if (src[j] === '"') {
+          let matched = 0;
+          while (matched < hashes && j + 1 + matched < n && src[j + 1 + matched] === "#") {
+            matched += 1;
+          }
+          if (matched === hashes) {
+            return j + 1 + hashes;
+          }
+        }
+        j += 1;
+      }
+      return n;
+    }
+  }
+  if (ch === '"') {
+    let j = i + 1;
+    while (j < n) {
+      if (src[j] === "\\") {
+        j = Math.min(n, j + 2);
+        continue;
+      }
+      if (src[j] === '"') {
+        return j + 1;
+      }
+      j += 1;
+    }
+    return n;
+  }
+  if (ch === "'") {
+    if (next === "\\" && i + 2 < n) {
+      let j = i + 3;
+      while (j < n && src[j] !== "\n") {
+        const c = src[j];
+        j += 1;
+        if (c === "'") break;
+      }
+      return j;
+    }
+    if (i + 2 < n && src[i + 2] === "'" && next !== "\n") {
+      return i + 3;
+    }
+  }
+  return -1;
+}
+
+function stripRustCommentsOnly(src) {
+  const out = [];
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : "";
+    if (ch === "/" && next === "/") {
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && src[i] !== "\n") {
+        out.push(" ");
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && depth > 0) {
+        if (src[i] === "/" && i + 1 < n && src[i + 1] === "*") {
+          depth += 1;
+          out.push(" ", " ");
+          i += 2;
+        } else if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") {
+          depth -= 1;
+          out.push(" ", " ");
+          i += 2;
+        } else {
+          out.push(src[i] === "\n" ? "\n" : " ");
+          i += 1;
+        }
+      }
+      continue;
+    }
+    const litEnd = findRustLiteralEnd(src, i);
+    if (litEnd !== -1) {
+      out.push(src.slice(i, litEnd));
+      i = litEnd;
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
+function extractBalancedBraceBlock(src, openBraceIdx) {
+  const n = src.length;
+  if (openBraceIdx < 0 || openBraceIdx >= n || src[openBraceIdx] !== "{") return null;
+  let depth = 0;
+  let i = openBraceIdx;
+  while (i < n) {
+    const litEnd = findRustLiteralEnd(src, i);
+    if (litEnd !== -1) {
+      i = litEnd;
+      continue;
+    }
+    if (src[i] === "{") {
+      depth += 1;
+    } else if (src[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return src.slice(openBraceIdx, i + 1);
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registrySrc, sessionHelpersSrc) {
+  const issues = [];
+  if (!Array.isArray(analyzeActions) || analyzeActions.length === 0) {
+    issues.push({
+      rule: "ANALYZE_ACTION_LOCKSTEP",
+      location: "crates/agyrs-mcp/src/tools.rs analyze action list is empty",
+      fix: "Populate build_analyze_definition \"action\" s_enum(&[...]) in crates/agyrs-mcp/src/tools.rs.",
+    });
+    return issues;
+  }
+
+  const legacyCliHintRe =
+    /`?\bagyrs\s+(?:[a-z0-9_-]+\|)*(?:diagnostics|semantic-refs|diff-impact|dep-graph|affected-tests|refs|repo-map|pack)\b/i;
+
+  for (const entry of ruleEntries ?? []) {
+    const rel = entry?.rel ?? "<rule>";
+    const text = entry?.text ?? "";
+    const analyzeScopes = [...text.matchAll(/`?analyze`?\s*\(([^)]+)\)/g)].map((m) => m[1]);
+    const analyzeScopeText = analyzeScopes.join("\n");
+
+    for (const action of analyzeActions) {
+      const escaped = escapeRegExp(action);
+      const inScope = analyzeScopeText
+        ? new RegExp(`\\b${escaped}\\b`).test(analyzeScopeText)
+        : false;
+      const inBackticks = new RegExp(`\`${escaped}\``).test(text);
+      if (!inScope && !inBackticks) {
+        issues.push({
+          rule: "ANALYZE_ACTION_LOCKSTEP",
+          location: `${rel} does not list analyze action '${action}'`,
+          fix: `List '${action}' under the \`analyze\` action summary in ${rel}.`,
+        });
+      }
+    }
+
+    const lines = splitFileLines(text);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (legacyCliHintRe.test(lines[i])) {
+        issues.push({
+          rule: "ANALYZE_ACTION_LOCKSTEP",
+          location: `${rel}:${i + 1}: ${lines[i].trim()}`,
+          fix: `Route analyze actions through MCP \`analyze\` in ${rel} instead of telling callers to run CLI diagnostics/semantic-refs.`,
+        });
+      }
+    }
+  }
+
+  const registryProd = stripRustCommentsOnly(
+    extractProdEntries(registrySrc ?? "").map((e) => e.rawLine).join("\n")
+  );
+  const movedMatch = registryProd.match(
+    /\blet\s+moved\s*=\s*match\b[^{]*\{|\bmatch\s+normalized\.as_str\(\)\s*\{/
+  );
+  const movedBlock = movedMatch
+    ? extractBalancedBraceBlock(registryProd, movedMatch.index + movedMatch[0].length - 1)
+    : null;
+  if (!movedBlock) {
+    issues.push({
+      rule: "ANALYZE_ACTION_LOCKSTEP",
+      location: "crates/agyrs-app/src/registry.rs missing MovedHint match block",
+      fix: "Keep `let moved = match normalized.as_str() { ... }` in crates/agyrs-app/src/registry.rs.",
+    });
+  } else {
+    const analyzeKeyToAction = new Map();
+    const cliOnlyKeys = new Set();
+    const cliOnlyCliNames = new Set();
+    const armRe =
+      /((?:"[a-z0-9_-]+"(?:\s*\|\s*"[a-z0-9_-]+")*))\s*=>\s*(?:Some\(\s*)?MovedHint::(Analyze|CliOnly)\s*\{([^}]*)\}(?:\s*\))?/g;
+    for (const m of movedBlock.matchAll(armRe)) {
+      const keys = [...m[1].matchAll(/"([a-z0-9_-]+)"/g)].map((k) => k[1]);
+      const kind = m[2];
+      const fields = m[3];
+      if (kind === "Analyze") {
+        const actionName = fields.match(/\baction\s*:\s*"([a-z0-9_]+)"/)?.[1] ?? null;
+        for (const key of keys) {
+          analyzeKeyToAction.set(key, actionName);
+        }
+      } else {
+        const cliName = fields.match(/\bcli\s*:\s*"([a-z0-9_-]+)"/)?.[1] ?? null;
+        for (const key of keys) {
+          cliOnlyKeys.add(key);
+        }
+        if (cliName) {
+          cliOnlyCliNames.add(cliName.replace(/-/g, "_"));
+        }
+      }
+    }
+
+    for (const action of analyzeActions) {
+      if (cliOnlyKeys.has(action) || cliOnlyCliNames.has(action)) {
+        issues.push({
+          rule: "ANALYZE_ACTION_LOCKSTEP",
+          location: `crates/agyrs-app/src/registry.rs maps analyze action '${action}' to MovedHint::CliOnly`,
+          fix: `Map '${action}' to MovedHint::Analyze { ..., action: "${action}" } in crates/agyrs-app/src/registry.rs instead of MovedHint::CliOnly.`,
+        });
+      } else if (!analyzeKeyToAction.has(action)) {
+        issues.push({
+          rule: "ANALYZE_ACTION_LOCKSTEP",
+          location: `crates/agyrs-app/src/registry.rs is missing MovedHint::Analyze mapping for '${action}'`,
+          fix: `Add "${action}" => Some(MovedHint::Analyze { ..., action: "${action}" }) in crates/agyrs-app/src/registry.rs.`,
+        });
+      } else if (analyzeKeyToAction.get(action) !== action) {
+        issues.push({
+          rule: "ANALYZE_ACTION_LOCKSTEP",
+          location: `crates/agyrs-app/src/registry.rs maps '${action}' to MovedHint::Analyze action '${analyzeKeyToAction.get(action)}' (expected '${action}')`,
+          fix: `Set action: "${action}" in MovedHint::Analyze for '${action}' in crates/agyrs-app/src/registry.rs.`,
+        });
+      }
+    }
+  }
+
+  const sessionProd = stripRustCommentsOnly(
+    extractProdEntries(sessionHelpersSrc ?? "").map((e) => e.rawLine).join("\n")
+  );
+  const fnMatch = sessionProd.match(/\bfn\s+format_unknown_tool_error\b[^{]*\{/);
+  const fnBody = fnMatch
+    ? extractBalancedBraceBlock(sessionProd, fnMatch.index + fnMatch[0].length - 1)
+    : null;
+  if (!fnBody) {
+    issues.push({
+      rule: "ANALYZE_ACTION_LOCKSTEP",
+      location: "crates/agyrs-app/src/session_helpers.rs missing fn format_unknown_tool_error",
+      fix: "Keep fn format_unknown_tool_error in crates/agyrs-app/src/session_helpers.rs with MCP `analyze` hints.",
+    });
+  } else {
+    for (const action of analyzeActions) {
+      const escaped = escapeRegExp(action);
+      const hintRe = new RegExp(
+        `MCP\\s+\`?analyze\`?\\s+with\\s+action\\s+(?:'${escaped}'|\`${escaped}\`)`
+      );
+      if (!hintRe.test(fnBody)) {
+        issues.push({
+          rule: "ANALYZE_ACTION_LOCKSTEP",
+          location: `crates/agyrs-app/src/session_helpers.rs format_unknown_tool_error is missing MCP analyze hint for '${action}'`,
+          fix: `Include "MCP \`analyze\` with action '${action}'" in format_unknown_tool_error in crates/agyrs-app/src/session_helpers.rs.`,
+        });
+      }
+    }
+  }
+
+  return issues;
 }
 
 export function checkAppBoolEnvLockstep(envFlagsSrc, prodSources) {
@@ -2702,6 +2998,22 @@ function runCli() {
     }
   }
   for (const issue of checkAppBoolEnvLockstep(envFlagsSrc, boolProdSources)) {
+    addError(issue.rule, issue.location, issue.fix);
+  }
+  const analyzeRuleEntries = [
+    "plugin/rules/AGENTS.windows.md",
+    "plugin/rules/AGENTS.windows-code.md",
+  ].map((rel) => ({ rel, text: readUtf8(path.join(ROOT, ...rel.split("/"))) }));
+  const registrySrc = readUtf8(path.join(ROOT, "crates", "agyrs-app", "src", "registry.rs"));
+  const sessionHelpersSrc = readUtf8(
+    path.join(ROOT, "crates", "agyrs-app", "src", "session_helpers.rs")
+  );
+  for (const issue of checkAnalyzeActionLockstep(
+    rustSsot.analyzeActions,
+    analyzeRuleEntries,
+    registrySrc,
+    sessionHelpersSrc
+  )) {
     addError(issue.rule, issue.location, issue.fix);
   }
   const crateRsFiles = [];

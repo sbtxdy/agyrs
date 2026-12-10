@@ -5,7 +5,7 @@ description: Read-only code intelligence via agyrs (SessionStart snapshot, batch
 
 # agyrs-code-intel
 
-Read-only reconnaissance, AST navigation, and zero-LSP static analysis via `mcpServers.agyrs` (`agyrs_agyrs`) or the `CLI:` binary path from `SessionStart`.
+Read-only reconnaissance, AST navigation, and static / lazy-LSP analysis via `mcpServers.agyrs` (`agyrs_agyrs`) or the `CLI:` binary path from `SessionStart`.
 
 ## 1. SessionStart Snapshot First
 
