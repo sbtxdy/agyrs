@@ -287,10 +287,10 @@ pub fn replace_file_posix(src: &Path, dst: &Path) -> io::Result<()> {
     let words = total_bytes.div_ceil(size_of::<u64>()).max(1);
     let mut buf = vec![0u64; words];
 
+    let info_ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // SAFETY: `buf` is 8-byte aligned (satisfying `FILE_RENAME_INFO`) and sized for the header
     // plus the complete NUL-terminated UTF-16 destination path.
     unsafe {
-        let info_ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         ptr::write(
             info_ptr,
             FILE_RENAME_INFO {
@@ -302,11 +302,11 @@ pub fn replace_file_posix(src: &Path, dst: &Path) -> io::Result<()> {
                 FileName: [0],
             },
         );
-        let name_dst = buf
-            .as_mut_ptr()
-            .cast::<u8>()
-            .add(header_bytes)
-            .cast::<u16>();
+    }
+    // SAFETY: `header_bytes` lies within `buf`'s allocated byte length (`total_bytes`).
+    let name_dst = unsafe { buf.as_mut_ptr().cast::<u8>().add(header_bytes) }.cast::<u16>();
+    // SAFETY: `name_dst` is 2-byte aligned, non-overlapping with `dst_wide_null`, and has space for `dst_wide_null.len()` UTF-16 units.
+    unsafe {
         ptr::copy_nonoverlapping(dst_wide_null.as_ptr(), name_dst, dst_wide_null.len());
     }
 

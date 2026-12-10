@@ -185,16 +185,17 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
     while !pending.is_empty() && start.elapsed() < budget {
         let pid = pending.remove(0);
 
-        // SAFETY: Isolated short-lived helper process; detaching and attaching a target
-        // console cannot affect the parent MCP server process.
+        // SAFETY: Isolated short-lived helper process; detaching cannot affect the parent MCP server.
         unsafe {
             FreeConsole();
-            if AttachConsole(pid) == 0 {
-                continue;
-            }
-            if SetConsoleCtrlHandler(Some(observe_break_handler), TRUE) == 0 {
-                continue;
-            }
+        }
+        // SAFETY: Isolated helper process; attaching to a target child console only affects this helper.
+        if unsafe { AttachConsole(pid) } == 0 {
+            continue;
+        }
+        // SAFETY: `observe_break_handler` is a valid `extern "system"` console handler for this process.
+        if unsafe { SetConsoleCtrlHandler(Some(observe_break_handler), TRUE) } == 0 {
+            continue;
         }
 
         let members = console_process_list().map(|mut list| {

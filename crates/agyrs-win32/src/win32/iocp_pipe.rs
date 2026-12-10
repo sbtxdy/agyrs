@@ -157,22 +157,22 @@ impl PinnedOverlappedRead {
     pub(super) fn new() -> Self {
         let mut uninit = Box::<OverlappedRead>::new_uninit();
         let raw = uninit.as_mut_ptr();
-        // SAFETY: `raw` is an aligned heap allocation for `OverlappedRead`; zero-initializing all
-        // bytes produces a valid `OVERLAPPED` and `[u8; PIPE_BUFFER_BYTES]`.
-        let ptr = unsafe {
+        // SAFETY: `raw` is a valid, aligned heap allocation for `OverlappedRead`.
+        unsafe {
             ptr::write_bytes(raw, 0, 1);
-            NonNull::new_unchecked(Box::into_raw(uninit.assume_init()))
-        };
+        }
+        // SAFETY: Zero-initializing all bytes produces a valid `OVERLAPPED` and `[u8; PIPE_BUFFER_BYTES]`.
+        let initialized = unsafe { uninit.assume_init() };
+        // SAFETY: `Box::into_raw` always returns a non-null pointer.
+        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(initialized)) };
         Self { ptr }
     }
 
     pub(super) fn zero_overlapped(&mut self) {
+        let overlapped_ptr = self.overlapped_ptr();
         // SAFETY: Caller ensures `!in_flight`, so no kernel I/O accesses `overlapped`.
         unsafe {
-            ptr::write(
-                &raw mut (*self.ptr.as_ptr()).overlapped,
-                OVERLAPPED::default(),
-            );
+            ptr::write(overlapped_ptr, OVERLAPPED::default());
         }
     }
 
@@ -183,24 +183,20 @@ impl PinnedOverlappedRead {
 
     pub(super) fn read_args(&mut self) -> (*mut OVERLAPPED, *mut u8, u32) {
         let raw = self.ptr.as_ptr();
-        // SAFETY: `raw` points to a live heap-allocated `OverlappedRead` with disjoint fields.
-        unsafe {
-            (
-                &raw mut (*raw).overlapped,
-                (*raw).buf.as_mut_ptr(),
-                PIPE_BUFFER_BYTES,
-            )
-        }
+        // SAFETY: `raw` points to a live heap-allocated `OverlappedRead`.
+        let overlapped = unsafe { &raw mut (*raw).overlapped };
+        // SAFETY: `raw` points to a live heap-allocated `OverlappedRead`; `buf` is disjoint from `overlapped`.
+        let buf = unsafe { &raw mut (*raw).buf }.cast::<u8>();
+        (overlapped, buf, PIPE_BUFFER_BYTES)
     }
 
     /// # Safety
     /// Caller must ensure no overlapped `ReadFile` is in flight (`!in_flight`) and `len <= PIPE_BUFFER_BYTES`.
     pub(super) unsafe fn slice(&self, len: usize) -> &[u8] {
+        // SAFETY: `self.ptr` points to a live heap-allocated `OverlappedRead` and `!in_flight`.
+        let buf_ptr = unsafe { &raw const (*self.ptr.as_ptr()).buf }.cast::<u8>();
         // SAFETY: Caller guarantees `!in_flight` and `len <= PIPE_BUFFER_BYTES`.
-        unsafe {
-            let buf_ptr = (*self.ptr.as_ptr()).buf.as_ptr();
-            std::slice::from_raw_parts(buf_ptr, len)
-        }
+        unsafe { std::slice::from_raw_parts(buf_ptr, len) }
     }
 }
 

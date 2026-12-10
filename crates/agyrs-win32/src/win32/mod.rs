@@ -3,7 +3,7 @@
 //! This module is the sole location in the crate permitted to use `unsafe`. All Win32 handles and
 //! Restart Manager sessions are wrapped in RAII guards with deterministic cleanup on `Drop`.
 
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "Tier 1 Windows FFI quarantine module")]
 
 mod attr_list;
 mod cmd_batch;
@@ -72,8 +72,9 @@ const STILL_ACTIVE_CODE: u32 = STILL_ACTIVE as u32;
 pub fn suppress_wer_dialogs() {
     let mask = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
     // SAFETY: `SetErrorMode` configures process-wide dialog suppression with valid `SEM_*` bits.
+    let previous = unsafe { SetErrorMode(mask) };
+    // SAFETY: Merging `previous | mask` preserves prior caller error-mode bits while keeping suppression active.
     unsafe {
-        let previous = SetErrorMode(mask);
         SetErrorMode(previous | mask);
     }
 }

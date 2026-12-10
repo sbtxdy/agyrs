@@ -74,7 +74,9 @@ impl ServerJob {
     pub fn attach_current_process() -> io::Result<Self> {
         let handle = create_job_with_limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true)?;
         // SAFETY: `GetCurrentProcess()` returns the valid current-process pseudo-handle.
-        let assigned = unsafe { AssignProcessToJobObject(handle.as_raw(), GetCurrentProcess()) };
+        let current = unsafe { GetCurrentProcess() };
+        // SAFETY: `handle` is a valid job handle and `current` is the current-process pseudo-handle.
+        let assigned = unsafe { AssignProcessToJobObject(handle.as_raw(), current) };
         if assigned == 0 {
             return Err(last_os_error());
         }
@@ -179,12 +181,10 @@ impl CommandJob {
             let max_entries =
                 (buf.len() * size_of::<usize>()).saturating_sub(header_bytes) / size_of::<usize>();
             let safe_count = count.min(max_entries);
-            // SAFETY: `header_bytes` is a multiple of `align_of::<usize>()` (8 bytes on x64, 8 on x86)
-            // and `safe_count` entries fit within `buf`.
-            let raw_pids = unsafe {
-                let pid_ptr = buf.as_ptr().cast::<u8>().add(header_bytes).cast::<usize>();
-                std::slice::from_raw_parts(pid_ptr, safe_count)
-            };
+            // SAFETY: `header_bytes` lies within `buf`'s allocated byte length and is `usize`-aligned.
+            let pid_ptr = unsafe { buf.as_ptr().cast::<u8>().add(header_bytes) }.cast::<usize>();
+            // SAFETY: `pid_ptr` is aligned to `usize` and `safe_count` entries fit within `buf`.
+            let raw_pids = unsafe { std::slice::from_raw_parts(pid_ptr, safe_count) };
             let mut pids = Vec::with_capacity(safe_count);
             for &raw_pid in raw_pids {
                 if let Ok(pid) = u32::try_from(raw_pid)

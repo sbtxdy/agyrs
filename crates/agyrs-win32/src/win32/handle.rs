@@ -193,11 +193,10 @@ mod tests {
 
     #[test]
     fn owned_handle_rejects_null_and_invalid_sentinel() {
-        // SAFETY: Passing sentinel values returns None and never closes anything.
-        unsafe {
-            assert!(OwnedHandle::from_raw(ptr::null_mut()).is_none());
-            assert!(OwnedHandle::from_raw((-1isize) as *mut c_void).is_none());
-        }
+        // SAFETY: Passing null returns None and never closes anything.
+        assert!(unsafe { OwnedHandle::from_raw(ptr::null_mut()) }.is_none());
+        // SAFETY: Passing the INVALID_HANDLE_VALUE sentinel returns None and never closes anything.
+        assert!(unsafe { OwnedHandle::from_raw((-1isize) as *mut c_void) }.is_none());
     }
 
     #[test]

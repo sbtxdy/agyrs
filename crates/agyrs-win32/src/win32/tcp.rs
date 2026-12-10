@@ -152,9 +152,12 @@ fn for_each_tcp_rows<Row>(family: u16, mut on_row: impl FnMut(&Row)) -> io::Resu
             format!("{label} TCP listener table row count exceeded allocated buffer"),
         ));
     }
-    // SAFETY: `buf[1..]` is 4-byte aligned (checked at compile time against `align_of::<Row>()`)
+    let Some(tail) = buf.get(1..) else {
+        return Ok(());
+    };
+    // SAFETY: `tail` (`buf[1..]`) is 4-byte aligned (checked at compile time against `align_of::<Row>()`)
     // and contains `count` contiguous `Row` entries within `allocated_bytes`.
-    let rows = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<Row>(), count) };
+    let rows = unsafe { std::slice::from_raw_parts(tail.as_ptr().cast::<Row>(), count) };
     for row in rows {
         on_row(row);
     }

@@ -248,15 +248,16 @@ mod tests {
                 super::super::process_creation_time_100ns(std::process::id())
             );
             // Open a handle with the synchronization right used by real parent watches.
-            // SAFETY: success returns a new, exclusively owned process handle.
-            let process = unsafe {
-                OwnedHandle::from_raw(OpenProcess(
+            // SAFETY: `OpenProcess` with query and synchronize rights is safe for a live child PID.
+            let raw_process = unsafe {
+                OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                     0,
                     child.id(),
-                ))
-            }
-            .expect("watch child");
+                )
+            };
+            // SAFETY: Non-null `raw_process` is a new, exclusively owned process handle from `OpenProcess`.
+            let process = unsafe { OwnedHandle::from_raw(raw_process) }.expect("watch child");
             let (tx, rx) = mpsc::channel();
             let mut watch = Some(
                 ParentExitWatch::register(process, move || {
