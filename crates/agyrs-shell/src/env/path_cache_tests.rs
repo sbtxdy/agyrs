@@ -10,7 +10,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn caches_local_exe_and_honors_invalidate() {
-    let cache = Mutex::new(DirectPathCache::default());
+    let cache = RwLock::new(DirectPathCache::default());
     let dir = make_temp_dir("hit");
     let exe = dir.join("mytool.exe");
     fs::write(&exe, b"MZ-test").expect("write fake exe");
@@ -34,11 +34,12 @@ fn caches_local_exe_and_honors_invalidate() {
         DirectResolveMode::Bash,
     );
     assert_eq!(cached, Some(DirectTarget::NativeExe(exe.clone())));
-    assert_eq!(cache.lock().entries.len(), 1);
+    assert_eq!(cache.read().entry_count(), 1);
 
     invalidate_direct_exec_path_in(&cache, &exe);
-    assert!(
-        cache.lock().entries.is_empty(),
+    assert_eq!(
+        cache.read().entry_count(),
+        0,
         "explicit invalidation must evict cached path immediately"
     );
 
@@ -67,7 +68,7 @@ fn caches_local_exe_and_honors_invalidate() {
 
 #[test]
 fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
-    let cache = Mutex::new(DirectPathCache::default());
+    let cache = RwLock::new(DirectPathCache::default());
     let dir1 = make_temp_dir("shadow1");
     let dir2 = make_temp_dir("shadow2");
     let path_env = format!("{};{}", dir1.display(), dir2.display());
@@ -145,7 +146,7 @@ fn prevents_cmd_ps1_and_bash_extensionless_script_shadowing() {
 
 #[test]
 fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
-    let cache = Mutex::new(DirectPathCache::default());
+    let cache = RwLock::new(DirectPathCache::default());
     let dir = make_temp_dir("unc-rel");
     let exe = dir.join("localtool.exe");
     fs::write(&exe, b"MZ-test").expect("write exe");
@@ -163,9 +164,10 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
         None
     );
     {
-        let guard = cache.lock();
-        assert!(
-            guard.entries.is_empty(),
+        let guard = cache.read();
+        assert_eq!(
+            guard.entry_count(),
+            0,
             "UNC paths must never populate cache entries"
         );
         assert!(
@@ -187,8 +189,8 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
         None
     );
     {
-        let guard = cache.lock();
-        assert!(guard.entries.is_empty());
+        let guard = cache.read();
+        assert_eq!(guard.entry_count(), 0);
         assert!(guard.envs.is_empty());
     }
 
@@ -213,7 +215,7 @@ fn skips_unc_relative_and_windowsapps_entries_without_caching_network() {
 
 #[test]
 fn evicts_entries_past_256_bound() {
-    let cache = Mutex::new(DirectPathCache::default());
+    let cache = RwLock::new(DirectPathCache::default());
     let dir = make_temp_dir("evict");
     let path_env = dir.to_string_lossy().into_owned();
 
@@ -226,11 +228,11 @@ fn evicts_entries_past_256_bound() {
             DirectResolveMode::Bash,
         );
     }
-    let guard = cache.lock();
+    let guard = cache.read();
     assert!(
-        guard.entries.len() <= MAX_CACHE_ENTRIES,
+        guard.entry_count() <= MAX_CACHE_ENTRIES,
         "cache size {} exceeded {MAX_CACHE_ENTRIES}",
-        guard.entries.len()
+        guard.entry_count()
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -261,11 +263,7 @@ fn public_global_resolve_and_invalidate_work_on_unique_temp_dir() {
 
     invalidate_direct_exec_path(&exe);
     assert!(
-        !DIRECT_PATH_CACHE.lock().entries.values().any(|e| e
-            .resolved
-            .as_ref()
-            .map(DirectTarget::path)
-            == Some(exe.as_path())),
+        !DIRECT_PATH_CACHE.read().contains_resolved_path(&exe),
         "invalidate_direct_exec_path must evict global entry"
     );
 
@@ -292,7 +290,7 @@ fn public_global_resolve_and_invalidate_work_on_unique_temp_dir() {
 
 #[test]
 fn bash_mode_skips_com_and_resolves_sibling_or_later_exe() {
-    let cache = Mutex::new(DirectPathCache::default());
+    let cache = RwLock::new(DirectPathCache::default());
     let dir1 = make_temp_dir("com1");
     let dir2 = make_temp_dir("com2");
     let path_env = format!("{};{}", dir1.display(), dir2.display());
@@ -383,7 +381,7 @@ fn bash_mode_skips_com_and_resolves_sibling_or_later_exe() {
 
 #[test]
 fn invalidates_30s_cache_immediately_when_earlier_path_dir_mtime_changes() {
-    let cache = Mutex::new(DirectPathCache::default());
+    let cache = RwLock::new(DirectPathCache::default());
     let root = make_temp_dir("mtime-root");
     let missing_dir = root.join("missing_first");
     let empty_dir = root.join("empty_mid");
@@ -451,7 +449,7 @@ fn invalidates_30s_cache_immediately_when_earlier_path_dir_mtime_changes() {
 
 #[test]
 fn pwsh_and_bash_resolve_batch_shims_according_to_shell_parity() {
-    let cache = Mutex::new(DirectPathCache::default());
+    let cache = RwLock::new(DirectPathCache::default());
     let dir1 = make_temp_dir("batch1");
     let dir2 = make_temp_dir("batch2");
     let path_env = format!("{};{}", dir1.display(), dir2.display());
@@ -485,13 +483,7 @@ fn pwsh_and_bash_resolve_batch_shims_according_to_shell_parity() {
 
     // Invalidating by batch path removes the cached BatchShim entry.
     invalidate_direct_exec_path_in(&cache, &npm_cmd);
-    assert!(
-        !cache
-            .lock()
-            .entries
-            .values()
-            .any(|e| e.resolved.as_ref().map(DirectTarget::path) == Some(npm_cmd.as_path()))
-    );
+    assert!(!cache.read().contains_resolved_path(&npm_cmd));
 
     // Bash bare `npm` with `npm.cmd` returns None, while explicit `npm.cmd` and `helper.bat` resolve BatchShim.
     assert_eq!(
@@ -574,4 +566,110 @@ fn pwsh_and_bash_resolve_batch_shims_according_to_shell_parity() {
 
     let _ = fs::remove_dir_all(&dir1);
     let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn concurrent_read_hits_and_case_folding_reuse_single_slot() {
+    let cache = std::sync::Arc::new(RwLock::new(DirectPathCache::default()));
+    let dir = make_temp_dir("concurrent-case");
+    let exe = dir.join("mytool.exe");
+    fs::write(&exe, b"MZ-test").expect("write exe");
+    let path_env = dir.to_string_lossy().into_owned();
+
+    assert_eq!(
+        resolve_direct_target_in(
+            &cache,
+            "mytool",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        ),
+        Some(DirectTarget::NativeExe(exe.clone()))
+    );
+    assert_eq!(
+        resolve_direct_target_in(
+            &cache,
+            "MYTOOL",
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        ),
+        Some(DirectTarget::NativeExe(exe.clone()))
+    );
+    assert_eq!(
+        cache.read().entry_count(),
+        1,
+        "mixed-case lookup must reuse lowercase entry without duplicating slots"
+    );
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let cache = std::sync::Arc::clone(&cache);
+        let path_env = path_env.clone();
+        let exe = exe.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..50 {
+                let cmd = if i % 2 == 0 { "mytool" } else { "MyTool" };
+                let resolved = resolve_direct_target_in(
+                    &cache,
+                    cmd,
+                    &path_env,
+                    DEFAULT_PATHEXT,
+                    DirectResolveMode::Bash,
+                );
+                assert_eq!(resolved, Some(DirectTarget::NativeExe(exe.clone())));
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("reader thread join");
+    }
+    assert_eq!(cache.read().entry_count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn evicts_least_recently_used_env_slot_past_max_env_slots() {
+    let cache = RwLock::new(DirectPathCache::default());
+    let root = make_temp_dir("env-slots");
+    let mut dirs = Vec::new();
+    for i in 0..=MAX_ENV_SLOTS {
+        let d = root.join(format!("slot_{i}"));
+        fs::create_dir_all(&d).expect("mkdir slot");
+        fs::write(d.join(format!("cmd_{i}.exe")), b"MZ-test").expect("write exe");
+        dirs.push(d);
+    }
+
+    for (i, d) in dirs.iter().enumerate() {
+        let path_env = d.to_string_lossy().into_owned();
+        let cmd = format!("cmd_{i}");
+        let res = resolve_direct_target_in(
+            &cache,
+            &cmd,
+            &path_env,
+            DEFAULT_PATHEXT,
+            DirectResolveMode::Bash,
+        );
+        assert_eq!(
+            res,
+            Some(DirectTarget::NativeExe(d.join(format!("{cmd}.exe"))))
+        );
+    }
+
+    {
+        let guard = cache.read();
+        assert_eq!(
+            guard.envs.len(),
+            MAX_ENV_SLOTS,
+            "envs count must remain capped at MAX_ENV_SLOTS"
+        );
+        let slot0_path = dirs[0].to_string_lossy().into_owned();
+        assert!(
+            !guard.envs.iter().any(|s| s.path_env == slot0_path),
+            "oldest env slot must be evicted when adding slot past MAX_ENV_SLOTS"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }
