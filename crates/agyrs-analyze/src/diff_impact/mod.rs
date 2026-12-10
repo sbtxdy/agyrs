@@ -825,11 +825,12 @@ pub(crate) async fn run_diff_analysis(
             unborn_staged_hint_if_needed(&repo_root, &scope_label, &repo_paths, deadline).await;
         msg.push_str(hint);
         let budgeted = append_checks(enforce_char_and_byte_budget(&msg, max_chars, max_bytes));
-        let structured = (!checks_only).then(|| {
-            serde_json::json!({
-                "ui_card": ui_card::build_empty_diff_impact_ui_card(&repo_root, &scope_label)
-            })
-        });
+        let structured =
+            (!checks_only && agyrs_core::env_flags::is_mcp_apps_enabled()).then(|| {
+                serde_json::json!({
+                    "ui_card": ui_card::build_empty_diff_impact_ui_card(&repo_root, &scope_label)
+                })
+            });
         if !diff_truncated
             && untracked_incomplete_reason.is_none()
             && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
@@ -910,7 +911,7 @@ pub(crate) async fn run_diff_analysis(
             max_bytes,
         });
         let truncated_any = caller_scan_truncated || diff_truncated || untracked_incomplete;
-        let card = (!checks_only).then(|| {
+        let card = (!checks_only && agyrs_core::env_flags::is_mcp_apps_enabled()).then(|| {
             ui_card::build_diff_impact_ui_card(
                 &card_repo_root,
                 &card_scope_label,

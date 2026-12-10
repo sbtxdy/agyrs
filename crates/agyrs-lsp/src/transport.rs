@@ -27,6 +27,7 @@ type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspE
 pub struct LspTransport {
     server_name: String,
     pid: Option<u32>,
+    is_shell_wrapper: bool,
     stdin: Arc<AsyncMutex<BufWriter<ChildStdin>>>,
     next_id: AtomicU64,
     pending: PendingRequests,
@@ -36,11 +37,20 @@ pub struct LspTransport {
     progress_tokens: Arc<Mutex<HashSet<String>>>,
     stderr_ring: Arc<Mutex<VecDeque<String>>>,
     dead: Arc<AtomicBool>,
+    reader_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     child: AsyncMutex<Child>,
 }
 
 impl LspTransport {
     pub fn spawn(detected: &LspDetectedServer) -> Result<Arc<Self>, LspError> {
+        let is_shell_wrapper = detected.unwrapped_shim.is_none()
+            && detected
+                .program
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| {
+                    n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd")
+                });
         let mut cmd = Command::new(&detected.program);
         cmd.args(&detected.args)
             .current_dir(&detected.project_root)
@@ -82,6 +92,7 @@ impl LspTransport {
         let transport = Arc::new(Self {
             server_name: detected.server_name.clone(),
             pid,
+            is_shell_wrapper,
             stdin: Arc::clone(&stdin_arc),
             next_id: AtomicU64::new(1),
             pending,
@@ -91,11 +102,13 @@ impl LspTransport {
             progress_tokens,
             stderr_ring,
             dead,
+            reader_handles: Mutex::new(Vec::with_capacity(2)),
             child: AsyncMutex::new(child),
         });
 
-        spawn_stdout_reader(stdout, Arc::clone(&transport));
-        spawn_stderr_reader(stderr, Arc::clone(&transport));
+        let stdout_h = spawn_stdout_reader(stdout, Arc::clone(&transport));
+        let stderr_h = spawn_stderr_reader(stderr, Arc::clone(&transport));
+        transport.reader_handles.lock().extend([stdout_h, stderr_h]);
         Ok(transport)
     }
 
@@ -196,10 +209,35 @@ impl LspTransport {
         }
         self.mark_dead();
         let mut child = self.child.lock().await;
-        let waited = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-        if waited.is_err() {
+        let wait_ms = if self.is_shell_wrapper { 150 } else { 500 };
+        let waited = tokio::time::timeout(Duration::from_millis(wait_ms), child.wait()).await;
+        let exited_cleanly = matches!(waited, Ok(Ok(_)));
+        if !exited_cleanly {
             let _ = child.start_kill();
+            #[cfg(windows)]
+            kill_windows_process_tree(self.pid);
             let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+        } else if self.is_shell_wrapper {
+            #[cfg(windows)]
+            kill_windows_process_tree(self.pid);
+        }
+        self.abort_readers();
+    }
+
+    pub fn force_kill_now(&self) {
+        self.mark_dead();
+        if let Ok(mut child) = self.child.try_lock() {
+            let _ = child.start_kill();
+        }
+        #[cfg(windows)]
+        kill_windows_process_tree(self.pid);
+        self.abort_readers();
+    }
+
+    fn abort_readers(&self) {
+        let handles: Vec<_> = self.reader_handles.lock().drain(..).collect();
+        for h in handles {
+            h.abort();
         }
     }
 
@@ -368,7 +406,10 @@ fn build_server_request_reply(id: Value, method: &str, params: &Value) -> Value 
     }
 }
 
-fn spawn_stdout_reader(stdout: ChildStdout, transport: Arc<LspTransport>) {
+fn spawn_stdout_reader(
+    stdout: ChildStdout,
+    transport: Arc<LspTransport>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         loop {
@@ -382,10 +423,13 @@ fn spawn_stdout_reader(stdout: ChildStdout, transport: Arc<LspTransport>) {
                 }
             }
         }
-    });
+    })
 }
 
-fn spawn_stderr_reader(stderr: ChildStderr, transport: Arc<LspTransport>) {
+fn spawn_stderr_reader(
+    stderr: ChildStderr,
+    transport: Arc<LspTransport>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
@@ -405,7 +449,22 @@ fn spawn_stderr_reader(stderr: ChildStderr, transport: Arc<LspTransport>) {
                 }
             }
         }
-    });
+    })
+}
+
+#[cfg(windows)]
+fn kill_windows_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.status();
 }
 
 async fn read_lsp_frame<R: AsyncRead + Unpin>(

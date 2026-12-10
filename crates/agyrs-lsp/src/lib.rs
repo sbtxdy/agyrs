@@ -3,6 +3,7 @@
 
 mod client;
 mod detect;
+mod diag_parse;
 mod edit_plan;
 mod manager;
 mod position;

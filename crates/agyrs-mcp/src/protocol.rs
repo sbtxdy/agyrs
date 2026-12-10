@@ -675,7 +675,15 @@ where
     let _ = driver.run(BufReader::new(input), output, server).await;
 }
 
-pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
+pub fn tool_result_bounded(mut out: ToolOutput, max_wire_bytes: usize) -> Value {
+    if !agyrs_core::env_flags::is_mcp_apps_enabled()
+        && let Some(Value::Object(ref mut obj)) = out.structured_content
+    {
+        obj.remove("ui_card");
+        if obj.is_empty() {
+            out.structured_content = None;
+        }
+    }
     let has_ui_card = out
         .structured_content
         .as_ref()

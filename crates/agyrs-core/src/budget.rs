@@ -841,6 +841,11 @@ pub fn clamp_ui_tool_output(
         if serde_json::to_string(&*obj).map_or(0, |s| s.len()) > max_structured_bytes {
             obj.remove("ui_card");
         }
+        if serde_json::to_string(&*obj).map_or(0, |s| s.len()) > max_structured_bytes {
+            const CONTROL_KEYS: &[&str] =
+                &["effects", "verify_status", "job_id", "log_id", "file_locks"];
+            obj.retain(|k, _| CONTROL_KEYS.contains(&k.as_str()));
+        }
         if !obj.is_empty()
             && serde_json::to_string(&*obj).map_or(0, |s| s.len()) <= max_structured_bytes
         {
@@ -1237,5 +1242,27 @@ mod tests {
                 prop_assert_eq!(ht_out, s);
             }
         }
+    }
+
+    #[test]
+    fn clamp_ui_tool_output_retains_control_metadata_when_dropping_ui_card() {
+        let out = ToolOutput {
+            text: "applied ok".to_string(),
+            is_error: false,
+            structured_content: Some(serde_json::json!({
+                "effects": "applied",
+                "verify_status": "passed",
+                "oversized_extra": "x".repeat(256),
+                "ui_card": { "kind": "apply_edits_preview", "files": [] }
+            })),
+        };
+        let clamped = clamp_ui_tool_output(out, 1024, 96);
+        let obj = clamped
+            .structured_content
+            .expect("control keys must survive ui_card drop");
+        assert_eq!(obj["effects"], "applied");
+        assert_eq!(obj["verify_status"], "passed");
+        assert!(obj.get("ui_card").is_none());
+        assert!(obj.get("oversized_extra").is_none());
     }
 }

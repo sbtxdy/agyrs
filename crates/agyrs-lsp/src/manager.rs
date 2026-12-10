@@ -33,6 +33,7 @@ struct ManagedSlot {
     server_name: Mutex<String>,
     last_used_tick: AtomicU64,
     last_used_at: Mutex<Instant>,
+    stop_epoch: AtomicU64,
 }
 
 impl ManagedSlot {
@@ -45,6 +46,7 @@ impl ManagedSlot {
             server_name: Mutex::new(server_name),
             last_used_tick: AtomicU64::new(tick),
             last_used_at: Mutex::new(Instant::now()),
+            stop_epoch: AtomicU64::new(0),
         }
     }
 
@@ -58,6 +60,7 @@ impl ManagedSlot {
 pub struct LspManager {
     slots: Mutex<HashMap<(PathBuf, LspLanguage), Arc<ManagedSlot>>>,
     tick: AtomicU64,
+    shutdown_epoch: AtomicU64,
     max_servers: usize,
     idle_timeout: Duration,
     force_disabled: bool,
@@ -95,6 +98,7 @@ impl LspManager {
         Self {
             slots: Mutex::new(HashMap::new()),
             tick: AtomicU64::new(1),
+            shutdown_epoch: AtomicU64::new(0),
             max_servers: max_servers.max(1),
             idle_timeout,
             force_disabled: false,
@@ -111,6 +115,7 @@ impl LspManager {
         Self {
             slots: Mutex::new(HashMap::new()),
             tick: AtomicU64::new(1),
+            shutdown_epoch: AtomicU64::new(0),
             max_servers: max_servers.max(1),
             idle_timeout,
             force_disabled,
@@ -172,7 +177,12 @@ impl LspManager {
             return Ok(existing_client);
         }
 
+        let start_global_epoch = self.shutdown_epoch.load(Ordering::Acquire);
         let _init_guard = slot.init_lock.lock().await;
+        if self.shutdown_epoch.load(Ordering::Acquire) != start_global_epoch {
+            return Err(LspError::Disabled);
+        }
+        let start_slot_epoch = slot.stop_epoch.load(Ordering::Acquire);
         let locked_client = slot.client.lock().as_ref().cloned();
         if let Some(existing_client) = locked_client
             && !existing_client.is_dead()
@@ -188,6 +198,13 @@ impl LspManager {
 
         match LspClient::start(detected, start_timeout).await {
             Ok(client) => {
+                if self.shutdown_epoch.load(Ordering::Acquire) != start_global_epoch
+                    || slot.stop_epoch.load(Ordering::Acquire) != start_slot_epoch
+                {
+                    client.force_kill_now();
+                    *slot.state.lock() = LspServerState::Stopped;
+                    return Err(LspError::Disabled);
+                }
                 *slot.client.lock() = Some(Arc::clone(&client));
                 *slot.state.lock() = LspServerState::Ready;
                 slot.touch(self.next_tick());
@@ -344,7 +361,16 @@ impl LspManager {
         workspace_root: &Path,
         lang: LspLanguage,
     ) -> Result<LspServerStatusSnapshot, LspError> {
-        let project_root = find_project_root(workspace_root, lang, workspace_root);
+        self.warmup_at(workspace_root, workspace_root, lang).await
+    }
+
+    pub async fn warmup_at(
+        &self,
+        target: &Path,
+        boundary_root: &Path,
+        lang: LspLanguage,
+    ) -> Result<LspServerStatusSnapshot, LspError> {
+        let project_root = find_project_root(target, lang, boundary_root);
         let _client = self
             .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
             .await?;
@@ -356,14 +382,23 @@ impl LspManager {
         workspace_root: &Path,
         lang: LspLanguage,
     ) -> Result<LspServerStatusSnapshot, LspError> {
-        let project_root = find_project_root(workspace_root, lang, workspace_root);
+        self.restart_at(workspace_root, workspace_root, lang).await
+    }
+
+    pub async fn restart_at(
+        &self,
+        target: &Path,
+        boundary_root: &Path,
+        lang: LspLanguage,
+    ) -> Result<LspServerStatusSnapshot, LspError> {
+        let project_root = find_project_root(target, lang, boundary_root);
         self.stop(&project_root, lang).await;
-        self.warmup(&project_root, lang).await
+        self.warmup_at(&project_root, boundary_root, lang).await
     }
 
     pub async fn stop(&self, workspace_root: &Path, lang: LspLanguage) -> bool {
         let canon_root = canonicalize_best_effort(workspace_root);
-        let found = {
+        let matching_slots: Vec<Arc<ManagedSlot>> = {
             let map = self.slots.lock();
             map.iter()
                 .filter_map(|((slot_root, slot_lang), slot)| {
@@ -371,17 +406,23 @@ impl LspManager {
                         && (slot_root == &canon_root
                             || rel_posix_under(&canon_root, slot_root).is_some())
                     {
-                        slot.client.lock().take().map(|c| (Arc::clone(slot), c))
+                        slot.stop_epoch.fetch_add(1, Ordering::AcqRel);
+                        Some(Arc::clone(slot))
                     } else {
                         None
                     }
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
-        let stopped = !found.is_empty();
-        for (slot, client) in found {
-            *slot.state.lock() = LspServerState::Stopped;
-            client.shutdown().await;
+        let mut stopped = false;
+        for slot in matching_slots {
+            let _guard = slot.init_lock.lock().await;
+            let client = slot.client.lock().take();
+            if let Some(client) = client {
+                stopped = true;
+                *slot.state.lock() = LspServerState::Stopped;
+                client.shutdown().await;
+            }
         }
         stopped
     }
@@ -407,7 +448,9 @@ impl LspManager {
                 .iter()
                 .filter(|p| {
                     let canon = canonicalize_best_effort(p);
-                    canon == root || rel_posix_under(&root, &canon).is_some()
+                    canon == root
+                        || rel_posix_under(&root, &canon).is_some()
+                        || rel_posix_under(&canon, &root).is_some()
                 })
                 .cloned()
                 .collect();
@@ -418,17 +461,40 @@ impl LspManager {
     }
 
     pub async fn shutdown_all(&self) {
+        self.shutdown_epoch.fetch_add(1, Ordering::AcqRel);
         let clients: Vec<(Arc<ManagedSlot>, Arc<LspClient>)> = {
             let map = self.slots.lock();
             map.values()
-                .filter_map(|slot| slot.client.lock().take().map(|c| (Arc::clone(slot), c)))
+                .filter_map(|slot| {
+                    slot.stop_epoch.fetch_add(1, Ordering::AcqRel);
+                    slot.client.lock().take().map(|c| (Arc::clone(slot), c))
+                })
                 .collect()
         };
+        let tracked: Vec<Arc<LspClient>> = clients.iter().map(|(_, c)| Arc::clone(c)).collect();
         let futures = clients.into_iter().map(|(slot, client)| async move {
             *slot.state.lock() = LspServerState::Stopped;
             client.shutdown().await;
         });
         let _ = tokio::time::timeout(Duration::from_millis(2_500), futures_join(futures)).await;
+        for client in tracked {
+            if !client.is_dead() {
+                client.force_kill_now();
+            }
+        }
+        let stragglers: Vec<Arc<LspClient>> = {
+            let map = self.slots.lock();
+            map.values()
+                .filter_map(|slot| {
+                    let c = slot.client.lock().take()?;
+                    *slot.state.lock() = LspServerState::Stopped;
+                    Some(c)
+                })
+                .collect()
+        };
+        for client in stragglers {
+            client.force_kill_now();
+        }
     }
 
     pub fn status_snapshot(&self, workspace_roots: &[PathBuf]) -> LspStatusSnapshot {

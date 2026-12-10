@@ -135,7 +135,7 @@ async fn dispatch_tool(
                 .edits
                 .apply(args.clone(), &cwd, cfg, ctx.analyzer, ctx.call)
                 .await;
-            crate::lsp_tools::notify_lsp_after_apply(&cwd, &args, &out).await;
+            crate::lsp_rename::notify_lsp_after_apply(&cwd, &args, &out).await;
             out
         }
         "rename_symbol" => {
@@ -154,7 +154,7 @@ async fn dispatch_tool(
                 .edits
                 .checkpoint(args.clone(), &cwd, cfg, ctx.call)
                 .await;
-            crate::lsp_tools::notify_lsp_after_checkpoint(&cwd, &args, &out).await;
+            crate::lsp_rename::notify_lsp_after_checkpoint(&cwd, &args, &out).await;
             out
         }
         "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
@@ -173,12 +173,13 @@ async fn dispatch_tool(
                 .await
             }
             Some("semantic_refs") => {
-                crate::lsp_tools::run_semantic_refs_tool(
+                crate::lsp_tools::run_semantic_refs_tool_with_roots(
                     args,
                     &cwd,
                     cfg,
                     ctx.analyzer,
                     ctx.call.cancel,
+                    &ctx.call.client_workspace_roots,
                 )
                 .await
             }
@@ -189,8 +190,15 @@ async fn dispatch_tool(
                 .await
         }
         "semantic_refs" => {
-            crate::lsp_tools::run_semantic_refs_tool(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel)
-                .await
+            crate::lsp_tools::run_semantic_refs_tool_with_roots(
+                args,
+                &cwd,
+                cfg,
+                ctx.analyzer,
+                ctx.call.cancel,
+                &ctx.call.client_workspace_roots,
+            )
+            .await
         }
         "lsp_status" => crate::lsp_tools::run_lsp_status_tool(args, &cwd).await,
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,

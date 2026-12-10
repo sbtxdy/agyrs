@@ -163,10 +163,14 @@ pub enum LspWorkspaceFileOp {
         path: PathBuf,
         content: String,
         overwrite: bool,
+        expected_rev: Option<String>,
     },
     Rename {
         path: PathBuf,
         rename_to: PathBuf,
+        overwrite: bool,
+        expected_rev: Option<String>,
+        patch: Option<String>,
     },
     Delete {
         path: PathBuf,

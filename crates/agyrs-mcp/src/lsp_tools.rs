@@ -1,16 +1,17 @@
 //! Lazy LSP-backed semantic tools (`rename_symbol`, `diagnostics`, `semantic_refs`, `lsp_status`)
 //! with Tree-sitter fallbacks and CAS-atomic write execution via `EditServices`.
 
+use crate::roots::sibling_workspace_roots;
 use agyrs_analyze::run_symbol_refs;
 use agyrs_core::args::parse_maybe_json_array;
-use agyrs_core::paths::{
-    canonicalize_best_effort, normalize_abs_target, rel_posix_under, resolve_checked_path,
-};
+use agyrs_core::budget::truncate_with_char_notice;
+use agyrs_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_bounded};
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::{LspDiagnostic, LspDiagnosticSeverity, LspLanguage, LspManager};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -103,23 +104,45 @@ pub(crate) fn opt_u64(
 }
 
 fn read_text_for_lsp(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("Error: failed to inspect '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Error: '{}' is not a regular file.",
-            path.display()
-        ));
-    }
-    if meta.len() > MAX_READ_BYTES_FOR_LSP {
-        return Err(format!(
+    match read_text_file_bounded(path, MAX_READ_BYTES_FOR_LSP, RequestedEncoding::Auto, false) {
+        Ok(BoundedTextRead::Ok(decoded)) => Ok(decoded.raw_content),
+        Ok(BoundedTextRead::TooLarge(_)) => Err(format!(
             "Error: '{}' exceeds {} byte LSP file limit.",
             path.display(),
             MAX_READ_BYTES_FOR_LSP
-        ));
+        )),
+        Ok(BoundedTextRead::NotRegularFile) => Err(format!(
+            "Error: '{}' is not a regular file.",
+            path.display()
+        )),
+        Err(e) => Err(format!("Error: failed to read '{}': {e}", path.display())),
     }
-    std::fs::read_to_string(path)
-        .map_err(|e| format!("Error: failed to read '{}': {e}", path.display()))
+}
+
+fn is_path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    let canon = canonicalize_best_effort(path);
+    roots.iter().any(|root| {
+        let canon_root = canonicalize_best_effort(root);
+        canon == canon_root || rel_posix_under(&canon_root, &canon).is_some()
+    })
+}
+
+fn owning_root<'a>(abs_file: &Path, roots: &'a [PathBuf], fallback: &'a Path) -> &'a Path {
+    let canon = canonicalize_best_effort(abs_file);
+    for root in roots {
+        let canon_root = canonicalize_best_effort(root);
+        if canon == canon_root || rel_posix_under(&canon_root, &canon).is_some() {
+            return root.as_path();
+        }
+    }
+    fallback
+}
+
+fn clamp_max_chars(text: String, max_chars: Option<usize>) -> String {
+    match max_chars {
+        Some(limit) if text.chars().count() > limit => truncate_with_char_notice(&text, limit),
+        _ => text,
+    }
 }
 
 fn utf16_col_to_byte_col(line_text: &str, utf16_col: usize) -> usize {
@@ -387,6 +410,7 @@ pub async fn run_diagnostics_tool(
         "paths",
         "severity",
         "max_results",
+        "max_chars",
         "action",
     ];
     if let Err(err) = reject_unknown(obj, ALLOWED, "diagnostics") {
@@ -402,6 +426,10 @@ pub async fn run_diagnostics_tool(
     };
     let max_results = match opt_usize(obj, "max_results", 1, MAX_RESULTS_CEILING) {
         Ok(v) => v.unwrap_or(DEFAULT_DIAG_RESULTS),
+        Err(e) => return ToolOutput::err(e),
+    };
+    let max_chars = match opt_usize(obj, "max_chars", 64, 200_000) {
+        Ok(v) => v,
         Err(e) => return ToolOutput::err(e),
     };
 
@@ -490,7 +518,7 @@ pub async fn run_diagnostics_tool(
     }
 
     ToolOutput {
-        text: lines_out.join("\n"),
+        text: clamp_max_chars(lines_out.join("\n"), max_chars),
         is_error: false,
         structured_content: Some(json!({
             "total": total_hits,
@@ -504,7 +532,18 @@ pub async fn run_semantic_refs_tool(
     cwd: &Path,
     cfg: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
+) -> ToolOutput {
+    run_semantic_refs_tool_with_roots(args, cwd, cfg, analyzer, cancel, &[]).await
+}
+
+pub(crate) async fn run_semantic_refs_tool_with_roots(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
     _cancel: Option<CancellationToken>,
+    client_workspace_roots: &[PathBuf],
 ) -> ToolOutput {
     let Some(obj) = args.as_object() else {
         return ToolOutput::err("Error: semantic_refs arguments must be a JSON object.");
@@ -517,6 +556,7 @@ pub async fn run_semantic_refs_tool(
         "symbol",
         "include_declaration",
         "max_results",
+        "max_chars",
         "paths",
         "def_file",
         "exclude_tests",
@@ -550,6 +590,15 @@ pub async fn run_semantic_refs_tool(
         Ok(v) => v.unwrap_or(DEFAULT_REFS_RESULTS),
         Err(e) => return ToolOutput::err(e),
     };
+    let max_chars = match opt_usize(obj, "max_chars", 64, 200_000) {
+        Ok(v) => v,
+        Err(e) => return ToolOutput::err(e),
+    };
+
+    let sibling_roots = sibling_workspace_roots(cwd, client_workspace_roots);
+    let mut allowed_roots = Vec::with_capacity(1 + sibling_roots.len());
+    allowed_roots.push(cwd.to_path_buf());
+    allowed_roots.extend(sibling_roots);
 
     let single_paths_target: Option<String> = if raw_path.is_none() {
         obj.get("paths")
@@ -575,6 +624,7 @@ pub async fn run_semantic_refs_tool(
             Ok(p) => p,
             Err(e) => return ToolOutput::err(e),
         };
+        let boundary_root = owning_root(&abs, &allowed_roots, cwd);
         let (pos0, detected_sym) =
             match resolve_pos0(&abs, line, character, symbol.as_deref(), analyzer.as_ref()) {
                 Ok(p) => p,
@@ -585,7 +635,13 @@ pub async fn run_semantic_refs_tool(
         }
         let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
         match LspManager::global()
-            .references_at(&abs, pos0, include_decl, cwd, Some(timeout_budget))
+            .references_at(
+                &abs,
+                pos0,
+                include_decl,
+                boundary_root,
+                Some(timeout_budget),
+            )
             .await
         {
             Ok((server_name, locs)) => {
@@ -595,16 +651,24 @@ pub async fn run_semantic_refs_tool(
                     resolved_symbol.as_deref().unwrap_or("<target>")
                 )];
                 let mut loc_items = Vec::new();
+                let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
                 for loc in locs.iter().take(max_results) {
                     let rel = display_rel_path(cwd, &loc.path);
-                    let snippet = std::fs::read_to_string(&loc.path)
-                        .ok()
-                        .and_then(|s| {
-                            s.lines()
-                                .nth(loc.line.saturating_sub(1) as usize)
-                                .map(|l| l.trim().to_string())
-                        })
-                        .unwrap_or_default();
+                    let snippet = if is_path_within_roots(&loc.path, &allowed_roots) {
+                        let text_opt = file_cache
+                            .entry(loc.path.clone())
+                            .or_insert_with(|| read_text_for_lsp(&loc.path).ok());
+                        text_opt
+                            .as_deref()
+                            .and_then(|s| {
+                                s.lines()
+                                    .nth(loc.line.saturating_sub(1) as usize)
+                                    .map(|l| l.trim().to_string())
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        "[external]".to_string()
+                    };
                     lines_out.push(format!("  {rel}:{}:{}: {snippet}", loc.line, loc.column));
                     loc_items.push(json!({
                         "path": rel,
@@ -621,7 +685,7 @@ pub async fn run_semantic_refs_tool(
                     ));
                 }
                 return ToolOutput {
-                    text: lines_out.join("\n"),
+                    text: clamp_max_chars(lines_out.join("\n"), max_chars),
                     is_error: false,
                     structured_content: Some(json!({
                         "mode": "lsp",
@@ -657,6 +721,9 @@ pub async fn run_semantic_refs_tool(
     }
     if let Some(ex) = obj.get("exclude_tests").filter(|v| !v.is_null()) {
         fallback_args.insert("exclude_tests".to_string(), ex.clone());
+    }
+    if let Some(mc) = max_chars {
+        fallback_args.insert("max_chars".to_string(), json!(mc));
     }
     fallback_args.insert("max_results".to_string(), json!(max_results));
 
@@ -757,67 +824,6 @@ pub async fn run_lsp_status_tool(args: Value, cwd: &Path) -> ToolOutput {
         is_error: false,
         structured_content: serde_json::to_value(&snap).ok(),
     }
-}
-
-pub(crate) async fn notify_lsp_after_apply(cwd: &Path, args: &Value, out: &ToolOutput) {
-    if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        return;
-    }
-    let mutated = out
-        .structured_content
-        .as_ref()
-        .and_then(|v| v.get("effects"))
-        .and_then(Value::as_str)
-        .is_some_and(|e| e == "applied" || e == "partial");
-    if !mutated {
-        return;
-    }
-    let Ok(items) = parse_maybe_json_array(args.get("edits")) else {
-        return;
-    };
-    let mut changed = Vec::new();
-    for entry in items {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        for key in ["path", "rename_to"] {
-            if let Some(p) = normalize_abs_target(obj.get(key)) {
-                changed.push(p);
-            } else if let Some(raw) = obj.get(key).and_then(Value::as_str)
-                && let Ok(p) = resolve_checked_path(raw, cwd)
-            {
-                changed.push(p);
-            }
-        }
-    }
-    if !changed.is_empty() {
-        LspManager::global().notify_paths_changed(&changed).await;
-    }
-}
-
-pub(crate) async fn notify_lsp_after_checkpoint(cwd: &Path, args: &Value, out: &ToolOutput) {
-    if out.is_error || args.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        return;
-    }
-    if args.get("action").and_then(Value::as_str) != Some("rollback") {
-        return;
-    }
-    let mut changed = Vec::new();
-    if let Ok(items) = parse_maybe_json_array(args.get("paths")) {
-        for val in items {
-            if let Some(p) = normalize_abs_target(Some(&val)) {
-                changed.push(p);
-            } else if let Some(raw) = val.as_str()
-                && let Ok(p) = resolve_checked_path(raw, cwd)
-            {
-                changed.push(p);
-            }
-        }
-    }
-    if changed.is_empty() {
-        changed.push(cwd.to_path_buf());
-    }
-    LspManager::global().notify_paths_changed(&changed).await;
 }
 
 #[cfg(test)]

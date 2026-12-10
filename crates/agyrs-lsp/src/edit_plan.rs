@@ -18,6 +18,8 @@ struct PendingEditState {
     edit_count: usize,
     is_created: bool,
     overwrite: bool,
+    renamed_from: Option<PathBuf>,
+    rename_overwrite: bool,
     is_deleted: bool,
 }
 
@@ -74,7 +76,6 @@ pub fn workspace_edit_to_plan(
 
     let mut file_states: HashMap<PathBuf, PendingEditState> = HashMap::new();
     let mut final_ops_order: Vec<PathBuf> = Vec::new();
-    let mut extra_renames_deletes: Vec<LspWorkspaceFileOp> = Vec::new();
     let mut total_edits = 0usize;
 
     for op in raw_ops {
@@ -99,6 +100,8 @@ pub fn workspace_edit_to_plan(
                         edit_count: 0,
                         is_created: true,
                         overwrite,
+                        renamed_from: None,
+                        rename_overwrite: false,
                         is_deleted: false,
                     },
                 );
@@ -108,40 +111,7 @@ pub fn workspace_edit_to_plan(
                 let entry = match file_states.get_mut(&path) {
                     Some(existing) if !existing.is_deleted => existing,
                     _ => {
-                        let disk = read_text_file_bounded(
-                            &path,
-                            MAX_EDIT_FILE_BYTES,
-                            RequestedEncoding::Auto,
-                            false,
-                        )
-                        .map_err(|err| LspError::Protocol {
-                            method: "workspace_edit".into(),
-                            message: format!("Cannot read {}: {err}", path.display()),
-                        })?;
-                        let decoded = match disk {
-                            agyrs_core::encoding::BoundedTextRead::Ok(d) => d,
-                            agyrs_core::encoding::BoundedTextRead::TooLarge(len) => {
-                                return Err(LspError::Protocol {
-                                    method: "workspace_edit".into(),
-                                    message: format!(
-                                        "Target file {} exceeds {} bytes ({len})",
-                                        path.display(),
-                                        MAX_EDIT_FILE_BYTES
-                                    ),
-                                });
-                            }
-                            agyrs_core::encoding::BoundedTextRead::NotRegularFile => {
-                                return Err(LspError::Protocol {
-                                    method: "workspace_edit".into(),
-                                    message: format!(
-                                        "Target {} is not a regular file",
-                                        path.display()
-                                    ),
-                                });
-                            }
-                        };
-                        let disk_lf = normalize_crlf_cow(&decoded.raw_content).into_owned();
-                        let rev = content_rev(&disk_lf);
+                        let (disk_lf, rev, raw) = read_disk_state(&path)?;
                         if !file_states.contains_key(&path) {
                             final_ops_order.push(path.clone());
                         }
@@ -150,10 +120,12 @@ pub fn workspace_edit_to_plan(
                             PendingEditState {
                                 original_disk_lf: Some(disk_lf),
                                 expected_rev: Some(rev),
-                                current_text: decoded.raw_content,
+                                current_text: raw,
                                 edit_count: 0,
                                 is_created: false,
                                 overwrite: false,
+                                renamed_from: None,
+                                rename_overwrite: false,
                                 is_deleted: false,
                             },
                         );
@@ -178,22 +150,54 @@ pub fn workspace_edit_to_plan(
                 if new_path.exists() && !overwrite && ignore_if_exists {
                     continue;
                 }
-                if let Some(prev) = file_states.remove(&old_path) {
-                    if !file_states.contains_key(&new_path) {
-                        final_ops_order.push(new_path.clone());
-                    }
-                    file_states.insert(new_path.clone(), prev);
+                if old_path == new_path {
+                    continue;
                 }
-                extra_renames_deletes.push(LspWorkspaceFileOp::Rename {
-                    path: old_path,
-                    rename_to: new_path,
-                });
+                let mut state = if let Some(prev) = file_states.remove(&old_path) {
+                    prev
+                } else {
+                    let (disk_lf, rev, raw) = read_disk_state(&old_path)?;
+                    PendingEditState {
+                        original_disk_lf: Some(disk_lf),
+                        expected_rev: Some(rev),
+                        current_text: raw,
+                        edit_count: 0,
+                        is_created: false,
+                        overwrite: false,
+                        renamed_from: None,
+                        rename_overwrite: false,
+                        is_deleted: false,
+                    }
+                };
+                if state.renamed_from.is_none() {
+                    state.renamed_from = Some(old_path);
+                }
+                state.rename_overwrite |= overwrite;
+                if !file_states.contains_key(&new_path) {
+                    final_ops_order.push(new_path.clone());
+                }
+                file_states.insert(new_path, state);
             }
             DocChangeOp::DeleteFile { path } => {
                 if let Some(prev) = file_states.get_mut(&path) {
                     prev.is_deleted = true;
+                } else {
+                    final_ops_order.push(path.clone());
+                    file_states.insert(
+                        path,
+                        PendingEditState {
+                            original_disk_lf: None,
+                            expected_rev: None,
+                            current_text: String::new(),
+                            edit_count: 0,
+                            is_created: false,
+                            overwrite: false,
+                            renamed_from: None,
+                            rename_overwrite: false,
+                            is_deleted: true,
+                        },
+                    );
                 }
-                extra_renames_deletes.push(LspWorkspaceFileOp::Delete { path });
             }
         }
     }
@@ -204,14 +208,77 @@ pub fn workspace_edit_to_plan(
             continue;
         };
         if state.is_deleted {
+            if !state.is_created {
+                ops.push(LspWorkspaceFileOp::Delete {
+                    path: state.renamed_from.unwrap_or(path),
+                });
+            }
             continue;
         }
         let new_lf = normalize_crlf_cow(&state.current_text).into_owned();
+        if let Some(orig_path) = state.renamed_from {
+            if state.is_created {
+                ops.push(LspWorkspaceFileOp::Create {
+                    path,
+                    content: new_lf,
+                    overwrite: state.overwrite || state.rename_overwrite,
+                    expected_rev: None,
+                });
+                continue;
+            }
+            let Some(old_lf) = state.original_disk_lf else {
+                ops.push(LspWorkspaceFileOp::Rename {
+                    path: orig_path,
+                    rename_to: path,
+                    overwrite: state.rename_overwrite,
+                    expected_rev: state.expected_rev,
+                    patch: None,
+                });
+                continue;
+            };
+            if old_lf == new_lf {
+                ops.push(LspWorkspaceFileOp::Rename {
+                    path: orig_path,
+                    rename_to: path,
+                    overwrite: state.rename_overwrite,
+                    expected_rev: state.expected_rev,
+                    patch: None,
+                });
+            } else if old_lf.is_empty() {
+                ops.push(LspWorkspaceFileOp::Delete { path: orig_path });
+                ops.push(LspWorkspaceFileOp::Create {
+                    path,
+                    content: new_lf,
+                    overwrite: state.rename_overwrite,
+                    expected_rev: None,
+                });
+            } else {
+                let Some(expected_rev) = state.expected_rev else {
+                    continue;
+                };
+                let rel_label = display_label(&orig_path, allowed_roots);
+                let patch = TextDiff::from_lines(old_lf.as_str(), new_lf.as_str())
+                    .unified_diff()
+                    .context_radius(3)
+                    .missing_newline_hint(true)
+                    .header(&format!("a/{rel_label}"), &format!("b/{rel_label}"))
+                    .to_string();
+                ops.push(LspWorkspaceFileOp::Rename {
+                    path: orig_path,
+                    rename_to: path,
+                    overwrite: state.rename_overwrite,
+                    expected_rev: Some(expected_rev),
+                    patch: Some(patch),
+                });
+            }
+            continue;
+        }
         if state.is_created {
             ops.push(LspWorkspaceFileOp::Create {
                 path,
                 content: new_lf,
                 overwrite: state.overwrite,
+                expected_rev: None,
             });
             continue;
         }
@@ -229,6 +296,7 @@ pub fn workspace_edit_to_plan(
                 path,
                 content: new_lf,
                 overwrite: true,
+                expected_rev: Some(expected_rev),
             });
             continue;
         }
@@ -246,7 +314,6 @@ pub fn workspace_edit_to_plan(
             edit_count: state.edit_count,
         });
     }
-    ops.extend(extra_renames_deletes);
 
     let file_count = ops.len();
     Ok(LspRenamePlan {
@@ -443,4 +510,148 @@ fn display_label(path: &Path, allowed_roots: &[PathBuf]) -> String {
         }
     }
     agyrs_core::paths::to_posix_path(&path.to_string_lossy())
+}
+
+fn read_disk_state(path: &Path) -> Result<(String, String, String), LspError> {
+    let disk = read_text_file_bounded(path, MAX_EDIT_FILE_BYTES, RequestedEncoding::Auto, false)
+        .map_err(|err| LspError::Protocol {
+            method: "workspace_edit".into(),
+            message: format!("Cannot read {}: {err}", path.display()),
+        })?;
+    let decoded = match disk {
+        agyrs_core::encoding::BoundedTextRead::Ok(d) => d,
+        agyrs_core::encoding::BoundedTextRead::TooLarge(len) => {
+            return Err(LspError::Protocol {
+                method: "workspace_edit".into(),
+                message: format!(
+                    "Target file {} exceeds {} bytes ({len})",
+                    path.display(),
+                    MAX_EDIT_FILE_BYTES
+                ),
+            });
+        }
+        agyrs_core::encoding::BoundedTextRead::NotRegularFile => {
+            return Err(LspError::Protocol {
+                method: "workspace_edit".into(),
+                message: format!("Target {} is not a regular file", path.display()),
+            });
+        }
+    };
+    let disk_lf = normalize_crlf_cow(&decoded.raw_content).into_owned();
+    let rev = content_rev(&disk_lf);
+    Ok((disk_lf, rev, decoded.raw_content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agyrs_core::paths::path_to_file_uri;
+    use serde_json::json;
+
+    #[test]
+    fn rename_file_and_text_edit_merge_into_single_cas_rename_op() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-edit-plan-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let old_p = canonicalize_best_effort(&dir.join("old_mod.rs"));
+        let new_p = dir.join("new_mod.rs");
+        std::fs::write(&old_p, "pub fn old_name() {}\n").expect("seed old");
+        let old_uri = path_to_file_uri(&old_p).expect("old uri");
+        let new_uri = path_to_file_uri(&new_p).expect("new uri");
+
+        let edit = json!({
+            "documentChanges": [
+                {
+                    "kind": "rename",
+                    "oldUri": old_uri,
+                    "newUri": new_uri,
+                    "options": { "overwrite": true }
+                },
+                {
+                    "textDocument": { "uri": new_uri, "version": 1 },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 15 } },
+                        "newText": "new_name"
+                    }]
+                }
+            ]
+        });
+        let plan = workspace_edit_to_plan(
+            &edit,
+            PositionEncoding::Utf16,
+            std::slice::from_ref(&dir),
+            "mock",
+            LspLanguage::Rust,
+        )
+        .expect("merge plan");
+        assert_eq!(
+            plan.ops.len(),
+            1,
+            "must merge rename + edit into 1 op: {plan:?}"
+        );
+        match &plan.ops[0] {
+            LspWorkspaceFileOp::Rename {
+                path,
+                rename_to,
+                overwrite,
+                expected_rev,
+                patch,
+            } => {
+                assert_eq!(path, &old_p);
+                assert_eq!(rename_to, &canonicalize_best_effort(&new_p));
+                assert!(*overwrite);
+                assert!(expected_rev.is_some());
+                assert!(
+                    patch
+                        .as_deref()
+                        .is_some_and(|p| p.contains("+pub fn new_name"))
+                );
+            }
+            other => panic!("expected merged Rename op, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_file_edit_retains_expected_rev_for_cas_overwrite() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-edit-plan-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let empty_p = canonicalize_best_effort(&dir.join("empty.rs"));
+        std::fs::write(&empty_p, "").expect("seed empty");
+        let uri = path_to_file_uri(&empty_p).expect("uri");
+        let edit = json!({
+            "changes": {
+                uri: [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                    "newText": "pub fn filled() {}\n"
+                }]
+            }
+        });
+        let plan = workspace_edit_to_plan(
+            &edit,
+            PositionEncoding::Utf16,
+            std::slice::from_ref(&dir),
+            "mock",
+            LspLanguage::Rust,
+        )
+        .expect("empty plan");
+        assert_eq!(plan.ops.len(), 1);
+        match &plan.ops[0] {
+            LspWorkspaceFileOp::Create {
+                overwrite,
+                expected_rev,
+                content,
+                ..
+            } => {
+                assert!(*overwrite);
+                assert_eq!(expected_rev.as_deref(), Some(content_rev("").as_str()));
+                assert!(content.contains("filled"));
+            }
+            other => panic!("expected CAS Create op for empty file, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

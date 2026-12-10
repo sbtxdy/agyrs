@@ -70,6 +70,11 @@ pub fn env_var_is_truthy(name: &str) -> bool {
     matches!(read_optional_env_bool(name), Ok(Some(true)))
 }
 
+/// Returns `true` unless `AGYRS_MCP_APPS` explicitly parses to `false` (`0`/`false`/`no`/`off`).
+pub fn is_mcp_apps_enabled() -> bool {
+    !matches!(read_optional_env_bool("AGYRS_MCP_APPS"), Ok(Some(false)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

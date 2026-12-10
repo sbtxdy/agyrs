@@ -721,7 +721,7 @@ async fn run_transaction(
             batch.dry_run,
             max_bytes,
         );
-        if batch.dry_run || batch.show_diff {
+        if (batch.dry_run || batch.show_diff) && agyrs_core::env_flags::is_mcp_apps_enabled() {
             out = attach_ui_card(
                 out,
                 build_apply_edits_ui_card(&active_plans, batch.dry_run, tx.id()),
@@ -807,7 +807,7 @@ async fn run_transaction(
             mutated_paths,
         })
         .await;
-        if batch.show_diff {
+        if batch.show_diff && agyrs_core::env_flags::is_mcp_apps_enabled() {
             out = attach_ui_card(
                 out,
                 build_apply_edits_ui_card(&active_plans, false, tx.id()),
@@ -846,7 +846,7 @@ async fn run_transaction(
             VerifyStatus::NotRun
         },
     );
-    if batch.dry_run || batch.show_diff {
+    if (batch.dry_run || batch.show_diff) && agyrs_core::env_flags::is_mcp_apps_enabled() {
         attach_ui_card(
             out,
             build_apply_edits_ui_card(&active_plans, batch.dry_run, tx.id()),

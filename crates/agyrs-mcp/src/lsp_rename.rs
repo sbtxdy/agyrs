@@ -6,12 +6,14 @@ use crate::lsp_tools::{
 };
 use crate::protocol::ToolCallOverrides;
 use crate::roots::sibling_workspace_roots;
+use agyrs_core::args::parse_maybe_json_array;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
     MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_max_verify_chars_upper,
 };
 use agyrs_core::paths::{
-    canonicalize_best_effort, is_full_abs_path, rel_posix_under, resolve_checked_path,
+    canonicalize_best_effort, is_full_abs_path, normalize_abs_target, rel_posix_under,
+    resolve_checked_path,
 };
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::{
@@ -20,6 +22,7 @@ use agyrs_edits::{
 };
 use agyrs_lsp::{LspManager, LspWorkspaceFileOp};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -131,6 +134,21 @@ fn format_lsp_path_for_edit(cwd: &Path, target: &Path) -> String {
         .unwrap_or_else(|| canon_target.to_string_lossy().into_owned())
 }
 
+fn find_owning_boundary_root<'a>(
+    abs_file: &Path,
+    allowed_roots: &'a [PathBuf],
+    fallback: &'a Path,
+) -> &'a Path {
+    let canon_file = canonicalize_best_effort(abs_file);
+    for root in allowed_roots {
+        let canon_root = canonicalize_best_effort(root);
+        if canon_file == canon_root || rel_posix_under(&canon_root, &canon_file).is_some() {
+            return root.as_path();
+        }
+    }
+    fallback
+}
+
 fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for op in ops {
@@ -138,13 +156,64 @@ fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
             LspWorkspaceFileOp::Modify { path, .. }
             | LspWorkspaceFileOp::Create { path, .. }
             | LspWorkspaceFileOp::Delete { path } => paths.push(path.clone()),
-            LspWorkspaceFileOp::Rename { path, rename_to } => {
+            LspWorkspaceFileOp::Rename {
+                path, rename_to, ..
+            } => {
                 paths.push(path.clone());
                 paths.push(rename_to.clone());
             }
         }
     }
     paths
+}
+
+fn ops_to_edit_inputs(cwd: &Path, ops: Vec<LspWorkspaceFileOp>) -> Vec<FileEditInput> {
+    ops.into_iter()
+        .map(|op| match op {
+            LspWorkspaceFileOp::Modify {
+                path,
+                expected_rev,
+                patch,
+                ..
+            } => FileEditInput {
+                path: format_lsp_path_for_edit(cwd, &path),
+                expected_rev: Some(expected_rev),
+                patch: Some(patch),
+                ..Default::default()
+            },
+            LspWorkspaceFileOp::Create {
+                path,
+                content,
+                overwrite,
+                expected_rev,
+            } => FileEditInput {
+                path: format_lsp_path_for_edit(cwd, &path),
+                create: Some(content),
+                overwrite,
+                expected_rev,
+                ..Default::default()
+            },
+            LspWorkspaceFileOp::Rename {
+                path,
+                rename_to,
+                overwrite,
+                expected_rev,
+                patch,
+            } => FileEditInput {
+                path: format_lsp_path_for_edit(cwd, &path),
+                rename_to: Some(format_lsp_path_for_edit(cwd, &rename_to)),
+                overwrite,
+                expected_rev,
+                patch,
+                ..Default::default()
+            },
+            LspWorkspaceFileOp::Delete { path } => FileEditInput {
+                path: format_lsp_path_for_edit(cwd, &path),
+                delete: true,
+                ..Default::default()
+            },
+        })
+        .collect()
 }
 
 pub async fn run_rename_symbol_tool(
@@ -259,18 +328,30 @@ pub async fn run_rename_symbol_tool(
         Err(e) => return ToolOutput::err(e),
     };
 
+    let boundary_root = find_owning_boundary_root(&abs_file, &allowed_roots, cwd);
     let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 60));
-    let plan = match LspManager::global()
-        .prepare_and_rename(
-            &abs_file,
-            pos0,
-            &new_name,
-            &allowed_roots,
-            cwd,
-            Some(timeout_budget),
-        )
-        .await
-    {
+    let rename_fut = LspManager::global().prepare_and_rename(
+        &abs_file,
+        pos0,
+        &new_name,
+        &allowed_roots,
+        boundary_root,
+        Some(timeout_budget),
+    );
+    let plan_res = if let Some(ref cancel) = call.cancel {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return ToolOutput::err(
+                    "Cancelled while waiting for LSP rename_symbol. [effects: none]",
+                );
+            }
+            res = rename_fut => res,
+        }
+    } else {
+        rename_fut.await
+    };
+    let plan = match plan_res {
         Ok(plan) => plan,
         Err(err) => {
             return ToolOutput::err(format!(
@@ -287,43 +368,7 @@ pub async fn run_rename_symbol_tool(
     }
 
     let changed_paths = collect_plan_changed_paths(&plan.ops);
-    let edit_inputs: Vec<FileEditInput> = plan
-        .ops
-        .into_iter()
-        .map(|op| match op {
-            LspWorkspaceFileOp::Modify {
-                path,
-                expected_rev,
-                patch,
-                ..
-            } => FileEditInput {
-                path: format_lsp_path_for_edit(cwd, &path),
-                expected_rev: Some(expected_rev),
-                patch: Some(patch),
-                ..Default::default()
-            },
-            LspWorkspaceFileOp::Create {
-                path,
-                content,
-                overwrite,
-            } => FileEditInput {
-                path: format_lsp_path_for_edit(cwd, &path),
-                create: Some(content),
-                overwrite,
-                ..Default::default()
-            },
-            LspWorkspaceFileOp::Rename { path, rename_to } => FileEditInput {
-                path: format_lsp_path_for_edit(cwd, &path),
-                rename_to: Some(format_lsp_path_for_edit(cwd, &rename_to)),
-                ..Default::default()
-            },
-            LspWorkspaceFileOp::Delete { path } => FileEditInput {
-                path: format_lsp_path_for_edit(cwd, &path),
-                delete: true,
-                ..Default::default()
-            },
-        })
-        .collect();
+    let edit_inputs = ops_to_edit_inputs(cwd, plan.ops);
 
     let verify_timeout_ms = verify.as_ref().and_then(|v| v.timeout_ms);
     let req = ApplyEditsRequest {
@@ -365,4 +410,185 @@ pub async fn run_rename_symbol_tool(
     );
     out.text = format!("{prefix}{}", out.text);
     out
+}
+
+pub(crate) async fn notify_lsp_after_apply(cwd: &Path, args: &Value, out: &ToolOutput) {
+    if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let mutated = out
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("effects"))
+        .and_then(Value::as_str)
+        .is_some_and(|e| e == "applied" || e == "partial");
+    if !mutated {
+        return;
+    }
+    let Ok(items) = parse_maybe_json_array(args.get("edits")) else {
+        return;
+    };
+    let mut changed = Vec::new();
+    for entry in items {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        for key in ["path", "rename_to"] {
+            if let Some(p) = normalize_abs_target(obj.get(key)) {
+                changed.push(p);
+            } else if let Some(raw) = obj.get(key).and_then(Value::as_str)
+                && let Ok(p) = resolve_checked_path(raw, cwd)
+            {
+                changed.push(p);
+            }
+        }
+    }
+    if !changed.is_empty() {
+        LspManager::global().notify_paths_changed(&changed).await;
+    }
+}
+
+fn extract_rollback_paths_from_text(text: &str, cwd: &Path) -> Vec<PathBuf> {
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let Some(rest) = header.strip_prefix("Restored ") else {
+        return Vec::new();
+    };
+    let count = rest
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut paths = Vec::new();
+    for line in lines.take(count) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Warning:") {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            paths.push(p);
+        } else {
+            paths.push(cwd.join(p));
+        }
+    }
+    paths
+}
+
+pub(crate) async fn notify_lsp_after_checkpoint(cwd: &Path, args: &Value, out: &ToolOutput) {
+    if out.is_error || args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    if args.get("action").and_then(Value::as_str) != Some("rollback") {
+        return;
+    }
+    let mut seen = BTreeSet::new();
+    let mut changed = Vec::new();
+    for p in extract_rollback_paths_from_text(&out.text, cwd) {
+        let canon = canonicalize_best_effort(&p);
+        if seen.insert(canon.clone()) {
+            changed.push(canon);
+        }
+    }
+    if let Ok(items) = parse_maybe_json_array(args.get("paths")) {
+        for val in items {
+            let resolved = if let Some(p) = normalize_abs_target(Some(&val)) {
+                Some(p)
+            } else if let Some(raw) = val.as_str() {
+                resolve_checked_path(raw, cwd).ok()
+            } else {
+                None
+            };
+            if let Some(p) = resolved {
+                let canon = canonicalize_best_effort(&p);
+                if seen.insert(canon.clone()) {
+                    changed.push(canon);
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        changed.push(cwd.to_path_buf());
+    }
+    LspManager::global().notify_paths_changed(&changed).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agyrs_core::rev::content_rev;
+
+    #[test]
+    fn owning_boundary_root_selects_matching_sibling_root() {
+        let dir = std::env::temp_dir().join(format!("agyrs-rename-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root_a = dir.join("repo_a");
+        let root_b = dir.join("repo_b");
+        std::fs::create_dir_all(root_a.join("src")).expect("mkdir a");
+        std::fs::create_dir_all(root_b.join("src")).expect("mkdir b");
+        let file_b = root_b.join("src/mod.ts");
+        std::fs::write(&file_b, "export const x = 1;\n").expect("seed b");
+        let roots = vec![root_a.clone(), root_b.clone()];
+        let picked = find_owning_boundary_root(&file_b, &roots, &root_a);
+        assert_eq!(picked, root_b.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ops_to_edit_inputs_commits_merged_rename_and_edit_atomically() {
+        let dir = std::env::temp_dir().join(format!("agyrs-rename-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let old_p = canonicalize_best_effort(&dir.join("old_mod.rs"));
+        let new_p = dir.join("new_mod.rs");
+        let orig = "pub fn old_name() {}\n";
+        std::fs::write(&old_p, orig).expect("seed old");
+
+        let ops = vec![LspWorkspaceFileOp::Rename {
+            path: old_p.clone(),
+            rename_to: new_p.clone(),
+            overwrite: false,
+            expected_rev: Some(content_rev(orig)),
+            patch: Some(
+                "--- old_mod.rs\n+++ new_mod.rs\n@@ -1,1 +1,1 @@\n-pub fn old_name() {}\n+pub fn new_name() {}\n"
+                    .to_string(),
+            ),
+        }];
+
+        let inputs = ops_to_edit_inputs(&dir, ops);
+        assert_eq!(inputs.len(), 1);
+        let services = EditServices::default();
+        let req = ApplyEditsRequest {
+            edits: inputs,
+            dry_run: false,
+            best_effort: false,
+            show_diff: false,
+            format: false,
+            syntax_check: SyntaxCheckMode::Off,
+            rollback_on_verify_fail: false,
+            strict_rev: true,
+            verify: None,
+            verify_timeout_ms: None,
+            max_verify_chars: None,
+            session_id: None,
+        };
+        let out = services
+            .apply_request_with_cancel(
+                req,
+                &dir,
+                ToolRuntimeConfig::default(),
+                Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+                &ToolCallOverrides::default(),
+            )
+            .await;
+        assert!(!out.is_error, "merged rename+edit failed: {}", out.text);
+        assert!(!old_p.exists());
+        assert_eq!(
+            std::fs::read_to_string(&new_p).expect("read new"),
+            "pub fn new_name() {}\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

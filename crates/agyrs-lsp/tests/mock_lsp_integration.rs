@@ -578,3 +578,182 @@ async fn real_python_cmd_shim_lsp_smoke_when_installed_in_isolated_temp_dir() {
     mgr.shutdown_all().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn shutdown_all_races_concurrent_startup_without_leaking_child() {
+    let root = temp_dir("race-shutdown");
+    fs::write(root.join("tsconfig.json"), "{}").expect("tsconfig");
+    let pid_file = root.join("mock_init.pid");
+    let script = root.join("slow_init_lsp.mjs");
+    let script_body = format!(
+        r#"
+import fs from "node:fs";
+fs.writeFileSync({pid_path:?}, String(process.pid), "utf8");
+let buffer = Buffer.alloc(0);
+function send(msg) {{
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${{payload.length}}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}}
+process.stdin.on("data", (chunk) => {{
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {{
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {{
+      setTimeout(() => send({{ jsonrpc: "2.0", id: msg.id, result: {{ capabilities: {{ textDocumentSync: 1 }} }} }}), 300);
+    }} else if (msg.method === "shutdown") {{
+      send({{ jsonrpc: "2.0", id: msg.id, result: null }});
+    }} else if (msg.method === "exit") {{
+      process.exit(0);
+    }}
+  }}
+}});
+"#,
+        pid_path = pid_file.to_string_lossy().into_owned()
+    );
+    fs::write(&script, script_body).expect("write slow_init_lsp");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::TypeScript, script);
+    let mgr = Arc::new(LspManager::with_overrides(
+        2,
+        Duration::from_secs(60),
+        false,
+        ov,
+    ));
+
+    let mgr_bg = Arc::clone(&mgr);
+    let root_bg = root.clone();
+    let warm = tokio::spawn(async move { mgr_bg.warmup(&root_bg, LspLanguage::TypeScript).await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !pid_file.is_file() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pid_file.is_file(), "mock child should have started");
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .expect("read pid")
+        .trim()
+        .parse()
+        .expect("parse pid");
+
+    mgr.shutdown_all().await;
+    let warm_res = warm.await.expect("join warmup");
+    assert!(
+        warm_res.is_err(),
+        "in-flight startup must abort/fail instead of committing after shutdown_all: {warm_res:?}"
+    );
+    let snap = mgr.status_snapshot(std::slice::from_ref(&root));
+    assert!(
+        snap.servers
+            .iter()
+            .all(|s| s.pid.is_none() && s.state != LspServerState::Ready),
+        "expected no live server after shutdown_all: {snap:?}"
+    );
+
+    #[cfg(windows)]
+    {
+        let mut exited = false;
+        for _ in 0..30 {
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .expect("tasklist");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !stdout.contains(&pid.to_string()) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(exited, "child pid {pid} leaked after shutdown_all");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn diagnostics_timeout_rejects_stale_published_version() {
+    let root = temp_dir("stale-diag");
+    let main_ts = root.join("main.ts");
+    fs::write(&main_ts, "const x = TYPE_ERR;\n").expect("write v1");
+    let script = root.join("stale_v1_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+let buffer = Buffer.alloc(0);
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 1 } } });
+    } else if (msg.method === "textDocument/didOpen") {
+      const td = msg.params.textDocument;
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: {
+          uri: td.uri,
+          version: td.version,
+          diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, severity: 1, code: "STALE_V1", source: "mock", message: "v1 err" }]
+        }
+      });
+    } else if (msg.method === "textDocument/didChange") {
+      // Deliberately drop diagnostics for version >= 2 to simulate slow/silent server.
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+    )
+    .expect("write stale_v1_lsp");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::TypeScript, script);
+    let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, ov);
+
+    let (_, v1_diags) = mgr
+        .diagnostics_for_file(&main_ts, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("v1 diagnostics");
+    assert_eq!(v1_diags.len(), 1);
+    assert_eq!(v1_diags[0].code.as_deref(), Some("STALE_V1"));
+
+    fs::write(&main_ts, "const ok: number = 1;\n").expect("write v2");
+    let v2_err = mgr
+        .diagnostics_for_file(&main_ts, &root, Some(Duration::from_millis(600)))
+        .await
+        .expect_err("must reject stale v1 diagnostics when v2 times out");
+    assert!(
+        matches!(v2_err, LspError::Timeout { .. }),
+        "expected timeout on stale diagnostics, got {v2_err:?}"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}

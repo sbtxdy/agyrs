@@ -4,7 +4,8 @@ use crate::ui_apps::UiToolSpec;
 use agyrs_analyze::{query_dep_graph_structured, query_diff_impact_structured};
 use agyrs_core::mcp_proto::RequestContext;
 use agyrs_core::paths::{
-    canonicalize_best_effort, path_to_file_uri, rel_posix_under, resolve_path, to_posix_path,
+    canonicalize_best_effort, path_to_file_uri, rel_posix_under, resolve_checked_path,
+    resolve_path, to_posix_path,
 };
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
@@ -76,6 +77,16 @@ fn resolve_optional_ui_root(
         if canon != locked_canon && rel_posix_under(&locked_canon, &canon).is_none() {
             return Err(ToolOutput::err(
                 "Requested 'cwd' escapes the locked --workspace boundary.",
+            ));
+        }
+    } else if !ctx_info.roots.is_empty() {
+        let in_roots = ctx_info.roots.iter().any(|r| {
+            let rc = canonicalize_best_effort(r);
+            canon == rc || rel_posix_under(&rc, &canon).is_some()
+        });
+        if !in_roots {
+            return Err(ToolOutput::err(
+                "Requested 'cwd' is outside active workspace roots.",
             ));
         }
     }
@@ -370,6 +381,11 @@ async fn handle_runtime_control(
     let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim) else {
         return ToolOutput::err("ui_runtime_control requires string 'action'.");
     };
+    if action != "lsp_status" && !ctx_info.can_edit {
+        return ToolOutput::err(
+            "Runtime control mutations are disabled in read-only mode (--read-only). [effects: none]",
+        );
+    }
     let root = match resolve_optional_ui_root(ctx_info, args) {
         Ok(r) => r,
         Err(err) => return err,
@@ -425,12 +441,29 @@ async fn handle_runtime_control(
             let Some(ws_root) = root else {
                 return ToolOutput::err("No workspace root available for LSP action. Pass 'cwd'.");
             };
-            let target_path = args
+            let target_path = match args
                 .get("path")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|p| resolve_path(p, &ws_root));
+            {
+                Some(raw) => match resolve_checked_path(raw, &ws_root) {
+                    Ok(checked) => {
+                        let canon_checked = canonicalize_best_effort(&checked);
+                        if canon_checked != ws_root
+                            && rel_posix_under(&ws_root, &canon_checked).is_none()
+                        {
+                            return ToolOutput::err(format!(
+                                "Requested 'path' ({raw}) escapes workspace root {}. [effects: none]",
+                                ws_root.display()
+                            ));
+                        }
+                        Some(canon_checked)
+                    }
+                    Err(err) => return ToolOutput::err(err),
+                },
+                None => None,
+            };
             let Some(lang) = args
                 .get("language")
                 .and_then(Value::as_str)
@@ -441,9 +474,12 @@ async fn handle_runtime_control(
                     "Specify 'language' (rust/typescript/python/go) or a source file 'path'.",
                 );
             };
-            let action_root = target_path.as_deref().unwrap_or(&ws_root);
+            let target_ref = target_path.as_deref().unwrap_or(&ws_root);
             match action {
-                "lsp_warmup" => match LspManager::global().warmup(action_root, lang).await {
+                "lsp_warmup" => match LspManager::global()
+                    .warmup_at(target_ref, &ws_root, lang)
+                    .await
+                {
                     Ok(srv) => ToolOutput {
                         text: format!("Warmed up {} ({})", srv.language.as_str(), srv.server_name),
                         is_error: false,
@@ -451,7 +487,10 @@ async fn handle_runtime_control(
                     },
                     Err(err) => ToolOutput::err(err.to_string()),
                 },
-                "lsp_restart" => match LspManager::global().restart(action_root, lang).await {
+                "lsp_restart" => match LspManager::global()
+                    .restart_at(target_ref, &ws_root, lang)
+                    .await
+                {
                     Ok(srv) => ToolOutput {
                         text: format!("Restarted {} ({})", srv.language.as_str(), srv.server_name),
                         is_error: false,
@@ -460,7 +499,7 @@ async fn handle_runtime_control(
                     Err(err) => ToolOutput::err(err.to_string()),
                 },
                 _ => {
-                    let stopped = LspManager::global().stop(action_root, lang).await;
+                    let stopped = LspManager::global().stop(&ws_root, lang).await;
                     ToolOutput {
                         text: if stopped {
                             format!("Stopped {} LSP server.", lang.as_str())

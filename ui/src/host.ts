@@ -68,16 +68,25 @@ export function resolveFileTarget(rootDir: string | undefined, pathOrUri: string
   return cleanRel ? `${cleanRoot}/${cleanRel}` : cleanRoot;
 }
 
+function encodeUriPathSegments(normalized: string, preserveDrive: boolean): string {
+  const parts = normalized.split('/');
+  const encoded = parts.map((seg, idx) => {
+    if (idx === 0 && preserveDrive && /^[a-zA-Z]:$/.test(seg)) return seg;
+    return encodeURIComponent(seg);
+  });
+  return encoded.join('/');
+}
+
 export function toFileUri(pathOrUri: string): string {
   if (pathOrUri.startsWith('file://')) return pathOrUri;
   const normalized = pathOrUri.replace(/\\/g, '/');
   if (/^[a-zA-Z]:\//.test(normalized)) {
-    return `file:///${encodeURI(normalized)}`;
+    return `file:///${encodeUriPathSegments(normalized, true)}`;
   }
   if (normalized.startsWith('/')) {
-    return `file://${encodeURI(normalized)}`;
+    return `file://${encodeUriPathSegments(normalized, false)}`;
   }
-  return `file:///${encodeURI(normalized)}`;
+  return `file:///${encodeUriPathSegments(normalized, false)}`;
 }
 
 export class HostBridge {

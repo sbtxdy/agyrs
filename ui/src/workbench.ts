@@ -501,14 +501,17 @@ async function runControl(action: string, extra: Record<string, unknown> = {}): 
 }
 
 function renderRuntimeTab(host: HTMLElement): void {
+  const readOnly = overview?.read_only === true;
   const actions = el('div', 'controls');
   const refreshIdx = el('button', 'btn', 'Refresh Index');
   refreshIdx.type = 'button';
+  refreshIdx.disabled = readOnly;
   refreshIdx.addEventListener('click', () => {
     void runControl('refresh_index');
   });
   const clearDiff = el('button', 'btn', 'Clear Diff Cache');
   clearDiff.type = 'button';
+  clearDiff.disabled = readOnly;
   clearDiff.addEventListener('click', () => {
     void runControl('clear_diff_cache');
   });
@@ -519,6 +522,9 @@ function renderRuntimeTab(host: HTMLElement): void {
   });
   actions.append(refreshIdx, clearDiff, syncBtn);
   host.appendChild(actions);
+  if (readOnly) {
+    host.appendChild(el('div', 'muted', 'Read-only server (--read-only): index/cache/LSP mutations locked.'));
+  }
 
   const infoCard = el('div', 'row-card');
   infoCard.appendChild(
@@ -572,18 +578,19 @@ function renderRuntimeTab(host: HTMLElement): void {
     const btns = el('div', 'controls');
     const warm = el('button', 'btn', 'Warmup');
     warm.type = 'button';
-    warm.disabled = !srv.installed;
+    warm.disabled = readOnly || !srv.installed;
     warm.addEventListener('click', () => {
       void runControl('lsp_warmup', { language: srv.language, cwd: srv.project_root });
     });
     const restart = el('button', 'btn', 'Restart');
     restart.type = 'button';
-    restart.disabled = !srv.installed;
+    restart.disabled = readOnly || !srv.installed;
     restart.addEventListener('click', () => {
       void runControl('lsp_restart', { language: srv.language, cwd: srv.project_root });
     });
     const stop = el('button', 'btn btn-danger', 'Stop');
     stop.type = 'button';
+    stop.disabled = readOnly;
     stop.addEventListener('click', () => {
       void runControl('lsp_stop', { language: srv.language, cwd: srv.project_root });
     });

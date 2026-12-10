@@ -170,7 +170,7 @@ pub(crate) fn with_optional_dep_graph_ui_card(
     scan_truncated: bool,
     view: DepGraphView<'_>,
 ) -> agyrs_core::ToolOutput {
-    if opts.emit_ui_card {
+    if opts.emit_ui_card && agyrs_core::env_flags::is_mcp_apps_enabled() {
         out.structured_content = Some(json!({
             "ui_card": build_dep_graph_ui_card(opts, focus_files, focus_set, scan_truncated, view)
         }));

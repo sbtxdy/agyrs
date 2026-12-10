@@ -1361,6 +1361,7 @@ test('MCP Apps ui:// resources, app-only workbench, inline ui_card, and AGYRS_MC
     const read = await client.request('resources/read', { uri })
     const item = read.contents?.[0]
     assert.equal(item?.mimeType, 'text/html;profile=mcp-app')
+    assert.deepEqual(item?._meta?.ui?.csp, { connectDomains: [], resourceDomains: [] })
     assert.ok(item?.text?.includes('<!doctype html>'))
     assert.equal(item.text.includes('<script src='), false, `${uri} must not emit external script`)
     assert.equal(item.text.includes('<link href='), false, `${uri} must not emit external link`)
@@ -1372,11 +1373,30 @@ test('MCP Apps ui:// resources, app-only workbench, inline ui_card, and AGYRS_MC
   assert.ok(Array.isArray(overview.structuredContent?.lsp?.servers))
   assert.ok(Array.isArray(overview.structuredContent?.checkpoints))
 
+  const escapedControl = await call(client, 'ui_runtime_control', {
+    cwd: dir,
+    action: 'lsp_warmup',
+    path: '../outside/escape.ts',
+    language: 'typescript',
+  })
+  assert.equal(escapedControl.isError, true, text(escapedControl))
+
   const dryPreview = await call(client, 'apply_edits', editRequest(dir, { dry_run: true, show_diff: true }))
   assert.equal(Boolean(dryPreview.isError), false, text(dryPreview))
   assert.equal(dryPreview.structuredContent?.ui_card?.kind, 'apply_edits_preview')
   assert.equal(dryPreview.structuredContent?.ui_card?.dry_run, true)
   assert.equal(dryPreview.structuredContent?.ui_card?.files?.[0]?.path, 'subject.txt')
+
+  const ro = await connect(t, ['--read-only'])
+  for (const action of ['clear_diff_cache', 'lsp_warmup']) {
+    const blocked = await call(ro.client, 'ui_runtime_control', {
+      cwd: ro.dir,
+      action,
+      language: 'typescript',
+    })
+    assert.equal(blocked.isError, true, text(blocked))
+    assert.match(text(blocked), /\[effects: none\]/)
+  }
 
   const disabled = await connect(t, [], tmpdir(), { AGYRS_MCP_APPS: '0' })
   const disabledTools = (await disabled.client.listTools()).tools || []
@@ -1386,6 +1406,27 @@ test('MCP Apps ui:// resources, app-only workbench, inline ui_card, and AGYRS_MC
   assert.equal(disabledRes.some(r => String(r.uri || '').startsWith('ui://')), false)
   const deniedOverview = await call(disabled.client, 'ui_workbench_overview', {})
   assert.equal(deniedOverview.isError, true)
+
+  const disabledDry = await call(disabled.client, 'apply_edits', editRequest(disabled.dir, { dry_run: true, show_diff: true }))
+  assert.equal(Boolean(disabledDry.isError), false, text(disabledDry))
+  assert.equal(disabledDry.structuredContent?.ui_card, undefined)
+
+  mkdirSync(join(disabled.dir, 'src'), { recursive: true })
+  writeFileSync(join(disabled.dir, 'src', 'app.rs'), 'pub fn app_val() -> i32 { 1 }\n')
+  for (const gitArgs of [
+    ['init'],
+    ['config', 'user.email', 'test@example.com'],
+    ['config', 'user.name', 'Test'],
+    ['add', 'subject.txt', 'src/app.rs'],
+    ['commit', '-m', 'init'],
+  ]) {
+    const g = spawnSync('git', gitArgs, { cwd: disabled.dir, encoding: 'utf8', windowsHide: true })
+    assert.equal(g.status, 0, g.stderr)
+  }
+  writeFileSync(join(disabled.dir, 'src', 'app.rs'), 'pub fn app_val(delta: i32) -> i32 { delta }\n')
+  const disabledImpact = await call(disabled.client, 'analyze', { cwd: disabled.dir, action: 'diff_impact' })
+  assert.equal(Boolean(disabledImpact.isError), false, text(disabledImpact))
+  assert.equal(disabledImpact.structuredContent?.ui_card, undefined)
 })
 
 test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + checkpoint rollback work end-to-end', options, async t => {

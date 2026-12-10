@@ -61,7 +61,13 @@ pub fn list_ui_resources() -> Vec<Value> {
                 "size": spec.html.len(),
                 "_meta": {
                     "sha256": UI_RESOURCE_SHA256[idx].as_str(),
-                    "ui": { "prefersBorder": false },
+                    "ui": {
+                        "prefersBorder": false,
+                        "csp": {
+                            "connectDomains": [],
+                            "resourceDomains": [],
+                        },
+                    },
                 },
             })
         })
@@ -77,7 +83,13 @@ pub fn read_ui_resource(uri: &str) -> Option<Value> {
             "mimeType": UI_MIME_TYPE,
             "text": spec.html,
             "_meta": {
-                "ui": { "prefersBorder": false },
+                "ui": {
+                    "prefersBorder": false,
+                    "csp": {
+                        "connectDomains": [],
+                        "resourceDomains": [],
+                    },
+                },
             },
         }]
     }))
@@ -186,7 +198,6 @@ fn schema_checkpoint_rollback() -> Value {
                 "description": "Optional subset of paths for per-file rollback."
             },
             "dry_run": { "type": "boolean", "description": "Preview rollback without writing disk files." },
-            "confirm_outside_cwd": { "type": "boolean", "description": "Confirm rollback for files outside workspace cwd." },
             "cwd": { "type": "string", "description": "Optional workspace root directory." },
             "session_id": { "type": "string", "description": "Optional checkpoint session scope ID." },
         },

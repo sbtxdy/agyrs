@@ -1,11 +1,10 @@
+use crate::diag_parse::{parse_diagnostics_for_file, parse_pos};
 use crate::edit_plan::workspace_edit_to_plan;
 use crate::position::{
     PositionEncoding, byte_col_to_lsp_col, lsp_pos_to_one_based_utf8, nth_line_without_eol,
 };
 use crate::transport::LspTransport;
-use crate::types::{
-    LspDetectedServer, LspDiagnostic, LspDiagnosticSeverity, LspError, LspLocation, LspRenamePlan,
-};
+use crate::types::{LspDetectedServer, LspDiagnostic, LspError, LspLocation, LspRenamePlan};
 use agyrs_core::encoding::{
     RequestedEncoding, read_text_file_bounded, read_text_file_bounded_auto_gb_with_meta,
 };
@@ -182,16 +181,60 @@ impl LspClient {
 
     pub async fn shutdown(&self) {
         self.transport.shutdown().await;
+        self.open_docs.lock().clear();
     }
 
-    /// Ensures `path` is opened and up-to-date in the LSP server, returning `(uri, version, raw_content)`.
-    async fn sync_document(&self, path: &Path) -> Result<(String, i64, String), LspError> {
+    pub fn force_kill_now(&self) {
+        self.transport.force_kill_now();
+        self.open_docs.lock().clear();
+    }
+
+    /// Synchronizes `path` and returns `(uri, version, raw_content, pre_sync_diag_seq, doc_unchanged)`.
+    async fn sync_document_tracked(
+        &self,
+        path: &Path,
+    ) -> Result<(String, i64, String, u64, bool), LspError> {
         let _guard = self.doc_sync_lock.lock().await;
+        self.sync_document_inner(path).await
+    }
+
+    async fn sync_document_if_open(&self, path: &Path) -> Result<(), LspError> {
+        let _guard = self.doc_sync_lock.lock().await;
+        let canon = canonicalize_best_effort(path);
+        if !self.open_docs.lock().contains_key(&canon) {
+            return Ok(());
+        }
+        let _ = self.sync_document_inner(&canon).await?;
+        Ok(())
+    }
+
+    async fn close_document(&self, path: &Path) -> Option<String> {
+        let _guard = self.doc_sync_lock.lock().await;
+        let canon = canonicalize_best_effort(path);
+        let removed = self.open_docs.lock().remove(&canon)?;
+        let _ = self
+            .transport
+            .notify(
+                "textDocument/didClose",
+                json!({ "textDocument": { "uri": removed.uri } }),
+            )
+            .await;
+        Some(removed.uri)
+    }
+
+    async fn sync_document_inner(
+        &self,
+        path: &Path,
+    ) -> Result<(String, i64, String, u64, bool), LspError> {
         let canon = canonicalize_best_effort(path);
         let uri = path_to_file_uri(&canon).ok_or_else(|| LspError::Protocol {
             method: "sync_document".into(),
             message: format!("Cannot convert path to file URI: {}", canon.display()),
         })?;
+        let before_seq = self
+            .transport
+            .get_published_diagnostics(&uri)
+            .map_or(0, |d| d.sequence);
 
         let read_res = read_text_file_bounded_auto_gb_with_meta(
             &canon,
@@ -225,15 +268,22 @@ impl LspClient {
         };
 
         let fp = FileFingerprint::from_metadata(&meta);
+        let new_rev = content_rev(&decoded.raw_content);
         let existing = self.open_docs.lock().get(&canon).cloned();
         if let Some(prev) = &existing
             && prev.len == fp.len
             && prev.mtime_ns == fp.mtime_ns
+            && prev.rev == new_rev
         {
-            return Ok((prev.uri.clone(), prev.version, decoded.raw_content));
+            return Ok((
+                prev.uri.clone(),
+                prev.version,
+                decoded.raw_content,
+                before_seq,
+                true,
+            ));
         }
 
-        let new_rev = content_rev(&decoded.raw_content);
         match existing {
             None => {
                 let version = 1i64;
@@ -261,14 +311,20 @@ impl LspClient {
                         rev: new_rev,
                     },
                 );
-                Ok((uri, version, decoded.raw_content))
+                Ok((uri, version, decoded.raw_content, before_seq, false))
             }
             Some(mut prev) => {
                 if prev.rev == new_rev {
                     prev.len = fp.len;
                     prev.mtime_ns = fp.mtime_ns;
                     self.open_docs.lock().insert(canon, prev.clone());
-                    return Ok((prev.uri, prev.version, decoded.raw_content));
+                    return Ok((
+                        prev.uri,
+                        prev.version,
+                        decoded.raw_content,
+                        before_seq,
+                        true,
+                    ));
                 }
                 let next_version = prev.version.saturating_add(1);
                 self.transport
@@ -292,7 +348,13 @@ impl LspClient {
                 prev.mtime_ns = fp.mtime_ns;
                 prev.rev = new_rev;
                 self.open_docs.lock().insert(canon, prev.clone());
-                Ok((prev.uri, next_version, decoded.raw_content))
+                Ok((
+                    prev.uri,
+                    next_version,
+                    decoded.raw_content,
+                    before_seq,
+                    false,
+                ))
             }
         }
     }
@@ -306,6 +368,9 @@ impl LspClient {
         for path in paths {
             let canon = canonicalize_best_effort(path);
             if canon.is_dir() {
+                if let Some(dir_uri) = path_to_file_uri(&canon) {
+                    events.push(json!({ "uri": dir_uri, "type": 2 }));
+                }
                 let open_under: Vec<PathBuf> = self
                     .open_docs
                     .lock()
@@ -315,52 +380,25 @@ impl LspClient {
                     .collect();
                 for doc_path in open_under {
                     if doc_path.is_file() {
-                        let _ = self.sync_document(&doc_path).await;
+                        let _ = self.sync_document_if_open(&doc_path).await;
                         if let Some(uri) = path_to_file_uri(&doc_path) {
                             events.push(json!({ "uri": uri, "type": 2 }));
                         }
-                    } else {
-                        let removed = self.open_docs.lock().remove(&doc_path);
-                        if let Some(prev) = removed {
-                            let _ = self
-                                .transport
-                                .notify(
-                                    "textDocument/didClose",
-                                    json!({ "textDocument": { "uri": prev.uri } }),
-                                )
-                                .await;
-                            if let Some(uri) = path_to_file_uri(&doc_path) {
-                                events.push(json!({ "uri": uri, "type": 3 }));
-                            }
-                        }
+                    } else if self.close_document(&doc_path).await.is_some()
+                        && let Some(uri) = path_to_file_uri(&doc_path)
+                    {
+                        events.push(json!({ "uri": uri, "type": 3 }));
                     }
                 }
                 continue;
             }
-            let exists = canon.is_file();
-            let was_open = self.open_docs.lock().contains_key(&canon);
-            if exists {
-                if was_open {
-                    let _ = self.sync_document(&canon).await;
-                }
+            if canon.is_file() {
+                let _ = self.sync_document_if_open(&canon).await;
                 if let Some(uri) = path_to_file_uri(&canon) {
                     events.push(json!({ "uri": uri, "type": 2 }));
                 }
             } else {
-                let removed = if was_open {
-                    self.open_docs.lock().remove(&canon)
-                } else {
-                    None
-                };
-                if let Some(prev) = removed {
-                    let _ = self
-                        .transport
-                        .notify(
-                            "textDocument/didClose",
-                            json!({ "textDocument": { "uri": prev.uri } }),
-                        )
-                        .await;
-                }
+                let _ = self.close_document(&canon).await;
                 if let Some(uri) = path_to_file_uri(&canon) {
                     events.push(json!({ "uri": uri, "type": 3 }));
                 }
@@ -382,16 +420,8 @@ impl LspClient {
         path: &Path,
         timeout: Duration,
     ) -> Result<Vec<LspDiagnostic>, LspError> {
-        let before_diag = path_to_file_uri(&canonicalize_best_effort(path))
-            .and_then(|u| self.transport.get_published_diagnostics(&u));
-        let before_seq = before_diag.as_ref().map_or(0, |d| d.sequence);
-        let before_version = {
-            let canon = canonicalize_best_effort(path);
-            self.open_docs.lock().get(&canon).map(|d| d.version)
-        };
-
-        let (uri, version, raw_content) = self.sync_document(path).await?;
-        let doc_unchanged = before_version == Some(version);
+        let (uri, version, raw_content, before_seq, doc_unchanged) =
+            self.sync_document_tracked(path).await?;
 
         if self.caps.supports_pull_diagnostics {
             let pull_res = self
@@ -473,6 +503,14 @@ impl LspClient {
         }
 
         if let Some(published) = self.transport.get_published_diagnostics(&uri) {
+            let acceptable = published.version.is_some_and(|v| v >= version)
+                || (doc_unchanged && published.version.is_none());
+            if !acceptable {
+                return Err(LspError::Timeout {
+                    method: "publishDiagnostics".into(),
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
             return Ok(parse_diagnostics_for_file(
                 path,
                 &published.raw_items,
@@ -491,7 +529,7 @@ impl LspClient {
         include_declaration: bool,
         timeout: Duration,
     ) -> Result<Vec<LspLocation>, LspError> {
-        let (uri, _ver, raw_content) = self.sync_document(path).await?;
+        let (uri, _ver, raw_content, _, _) = self.sync_document_tracked(path).await?;
         let lsp_col = to_lsp_col(
             &raw_content,
             line0,
@@ -572,7 +610,7 @@ impl LspClient {
         allowed_roots: &[PathBuf],
         timeout: Duration,
     ) -> Result<LspRenamePlan, LspError> {
-        let (uri, _ver, raw_content) = self.sync_document(path).await?;
+        let (uri, _ver, raw_content, _, _) = self.sync_document_tracked(path).await?;
         let lsp_col = to_lsp_col(
             &raw_content,
             line0,
@@ -680,64 +718,4 @@ fn to_lsp_col(
         Some(line) => byte_col_to_lsp_col(line, utf8_byte_col0 as usize, encoding),
         None => utf8_byte_col0,
     }
-}
-
-fn parse_pos(val: Option<&Value>) -> Option<(u32, u32)> {
-    let obj = val?;
-    let line = u32::try_from(obj.get("line")?.as_u64()?).ok()?;
-    let col = u32::try_from(obj.get("character")?.as_u64()?).ok()?;
-    Some((line, col))
-}
-
-fn parse_diagnostics_for_file(
-    path: &Path,
-    items: &[Value],
-    raw_content: Option<&str>,
-    encoding: PositionEncoding,
-) -> Vec<LspDiagnostic> {
-    let canon = canonicalize_best_effort(path);
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(range) = item.get("range") else {
-            continue;
-        };
-        let (sl, sc) = parse_pos(range.get("start")).unwrap_or((0, 0));
-        let (el, ec) = parse_pos(range.get("end")).unwrap_or((sl, sc));
-        let (line, column) = lsp_pos_to_one_based_utf8(raw_content, sl, sc, encoding);
-        let (end_line, end_column) = lsp_pos_to_one_based_utf8(raw_content, el, ec, encoding);
-        let severity =
-            LspDiagnosticSeverity::from_lsp_code(item.get("severity").and_then(|v| v.as_u64()));
-        let code = item.get("code").and_then(|v| match v {
-            Value::String(s) => Some(s.clone()),
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        });
-        let source = item
-            .get("source")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
-        let message = item
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        out.push(LspDiagnostic {
-            path: canon.clone(),
-            line,
-            column,
-            end_line,
-            end_column,
-            severity,
-            code,
-            source,
-            message,
-        });
-    }
-    out.sort_by(|a, b| {
-        a.severity
-            .cmp(&b.severity)
-            .then(a.line.cmp(&b.line))
-            .then(a.column.cmp(&b.column))
-    });
-    out
 }
