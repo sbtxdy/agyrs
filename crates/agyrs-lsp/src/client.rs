@@ -1,5 +1,5 @@
 use crate::diag_parse::{parse_diagnostics_for_file, parse_pos};
-use crate::edit_plan::workspace_edit_to_plan;
+use crate::edit_plan::{DocumentRevision, WorkspaceEdit, workspace_edit_to_plan};
 use crate::position::{
     PositionEncoding, byte_col_to_lsp_col, lsp_pos_to_one_based_utf8, nth_line_without_eol,
 };
@@ -29,6 +29,19 @@ struct OpenDocState {
     len: u64,
     mtime_ns: i128,
     rev: String,
+    diagnostics_floor: u64,
+}
+
+// The reader tasks own the transport too. Dropping the initialize future alone
+// cannot close the pipes or release the child process.
+struct InitializingTransport(Option<Arc<LspTransport>>);
+
+impl Drop for InitializingTransport {
+    fn drop(&mut self) {
+        if let Some(transport) = self.0.take() {
+            transport.force_kill_now();
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -52,6 +65,7 @@ impl LspClient {
         timeout: Duration,
     ) -> Result<Arc<Self>, LspError> {
         let transport = LspTransport::spawn(&detected)?;
+        let mut initializing = InitializingTransport(Some(Arc::clone(&transport)));
         let root_uri =
             path_to_file_uri(&detected.project_root).ok_or_else(|| LspError::Protocol {
                 method: "initialize".into(),
@@ -118,13 +132,9 @@ impl LspClient {
             );
         }
 
-        let init_result = match transport.request("initialize", init_params, timeout).await {
-            Ok(v) => v,
-            Err(err) => {
-                transport.shutdown().await;
-                return Err(err);
-            }
-        };
+        let init_result = transport
+            .request("initialize", init_params, timeout)
+            .await?;
 
         let server_caps = init_result.get("capabilities").unwrap_or(&Value::Null);
         let position_encoding = PositionEncoding::from_server_cap(
@@ -141,10 +151,8 @@ impl LspClient {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if let Err(err) = transport.notify("initialized", json!({})).await {
-            transport.shutdown().await;
-            return Err(err);
-        }
+        transport.notify("initialized", json!({})).await?;
+        initializing.0 = None;
 
         Ok(Arc::new(Self {
             detected,
@@ -189,11 +197,11 @@ impl LspClient {
         self.open_docs.lock().clear();
     }
 
-    /// Synchronizes `path` and returns `(uri, version, raw_content, pre_sync_diag_seq, doc_unchanged)`.
+    /// Returns the URI, version, text and last diagnostic sequence before that version was sent.
     async fn sync_document_tracked(
         &self,
         path: &Path,
-    ) -> Result<(String, i64, String, u64, bool), LspError> {
+    ) -> Result<(String, i64, String, u64), LspError> {
         let _guard = self.doc_sync_lock.lock().await;
         self.sync_document_inner(path).await
     }
@@ -225,16 +233,12 @@ impl LspClient {
     async fn sync_document_inner(
         &self,
         path: &Path,
-    ) -> Result<(String, i64, String, u64, bool), LspError> {
+    ) -> Result<(String, i64, String, u64), LspError> {
         let canon = canonicalize_best_effort(path);
         let uri = path_to_file_uri(&canon).ok_or_else(|| LspError::Protocol {
             method: "sync_document".into(),
             message: format!("Cannot convert path to file URI: {}", canon.display()),
         })?;
-        let before_seq = self
-            .transport
-            .get_published_diagnostics(&uri)
-            .map_or(0, |d| d.sequence);
 
         let read_res = read_text_file_bounded_auto_gb_with_meta(
             &canon,
@@ -279,11 +283,11 @@ impl LspClient {
                 prev.uri.clone(),
                 prev.version,
                 decoded.raw_content,
-                before_seq,
-                true,
+                prev.diagnostics_floor,
             ));
         }
 
+        let before_seq = self.transport.diagnostic_sequence();
         match existing {
             None => {
                 let version = 1i64;
@@ -309,9 +313,10 @@ impl LspClient {
                         len: fp.len,
                         mtime_ns: fp.mtime_ns,
                         rev: new_rev,
+                        diagnostics_floor: before_seq,
                     },
                 );
-                Ok((uri, version, decoded.raw_content, before_seq, false))
+                Ok((uri, version, decoded.raw_content, before_seq))
             }
             Some(mut prev) => {
                 if prev.rev == new_rev {
@@ -322,8 +327,7 @@ impl LspClient {
                         prev.uri,
                         prev.version,
                         decoded.raw_content,
-                        before_seq,
-                        true,
+                        prev.diagnostics_floor,
                     ));
                 }
                 let next_version = prev.version.saturating_add(1);
@@ -347,14 +351,9 @@ impl LspClient {
                 prev.len = fp.len;
                 prev.mtime_ns = fp.mtime_ns;
                 prev.rev = new_rev;
+                prev.diagnostics_floor = before_seq;
                 self.open_docs.lock().insert(canon, prev.clone());
-                Ok((
-                    prev.uri,
-                    next_version,
-                    decoded.raw_content,
-                    before_seq,
-                    false,
-                ))
+                Ok((prev.uri, next_version, decoded.raw_content, before_seq))
             }
         }
     }
@@ -420,8 +419,7 @@ impl LspClient {
         path: &Path,
         timeout: Duration,
     ) -> Result<Vec<LspDiagnostic>, LspError> {
-        let (uri, version, raw_content, before_seq, doc_unchanged) =
-            self.sync_document_tracked(path).await?;
+        let (uri, version, raw_content, before_seq) = self.sync_document_tracked(path).await?;
 
         if self.caps.supports_pull_diagnostics {
             let pull_res = self
@@ -441,41 +439,18 @@ impl LspClient {
                             self.caps.position_encoding,
                         ));
                     }
-                    if val.get("kind").and_then(|k| k.as_str()) == Some("unchanged")
-                        && let Some(cached) = self.transport.get_published_diagnostics(&uri)
-                    {
-                        return Ok(parse_diagnostics_for_file(
-                            path,
-                            &cached.raw_items,
-                            Some(&raw_content),
-                            self.caps.position_encoding,
-                        ));
-                    }
                 }
                 Err(LspError::Rpc { code: -32601, .. }) => {}
                 Err(err) => return Err(err),
             }
         }
 
-        if let Some(cached) = self.transport.get_published_diagnostics(&uri)
-            && self.transport.active_progress_count() == 0
-            && (cached.version.is_some_and(|v| v >= version)
-                || (doc_unchanged && cached.version.is_none()))
-        {
-            return Ok(parse_diagnostics_for_file(
-                path,
-                &cached.raw_items,
-                Some(&raw_content),
-                self.caps.position_encoding,
-            ));
-        }
-
         let notify = self.transport.diag_notify();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some(published) = self.transport.get_published_diagnostics(&uri) {
-                let fresh = published.version.is_some_and(|v| v >= version)
-                    || (published.version.is_none() && published.sequence > before_seq);
+                let fresh = published.sequence > before_seq
+                    && published.version.is_none_or(|v| v == version);
                 if fresh {
                     return Ok(parse_diagnostics_for_file(
                         path,
@@ -502,23 +477,10 @@ impl LspClient {
             let _ = tokio::time::timeout(wait_for, notify.notified()).await;
         }
 
-        if let Some(published) = self.transport.get_published_diagnostics(&uri) {
-            let acceptable = published.version.is_some_and(|v| v >= version)
-                || (doc_unchanged && published.version.is_none());
-            if !acceptable {
-                return Err(LspError::Timeout {
-                    method: "publishDiagnostics".into(),
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                });
-            }
-            return Ok(parse_diagnostics_for_file(
-                path,
-                &published.raw_items,
-                Some(&raw_content),
-                self.caps.position_encoding,
-            ));
-        }
-        Ok(Vec::new())
+        Err(LspError::Timeout {
+            method: "publishDiagnostics".into(),
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        })
     }
 
     pub async fn references(
@@ -529,7 +491,7 @@ impl LspClient {
         include_declaration: bool,
         timeout: Duration,
     ) -> Result<Vec<LspLocation>, LspError> {
-        let (uri, _ver, raw_content, _, _) = self.sync_document_tracked(path).await?;
+        let (uri, _ver, raw_content, _) = self.sync_document_tracked(path).await?;
         let lsp_col = to_lsp_col(
             &raw_content,
             line0,
@@ -604,13 +566,35 @@ impl LspClient {
     pub async fn prepare_and_rename(
         &self,
         path: &Path,
-        line0: u32,
-        utf8_byte_col0: u32,
+        ((line0, utf8_byte_col0), cursor_rev): ((u32, u32), Option<&str>),
         new_name: &str,
         allowed_roots: &[PathBuf],
         timeout: Duration,
     ) -> Result<LspRenamePlan, LspError> {
-        let (uri, _ver, raw_content, _, _) = self.sync_document_tracked(path).await?;
+        let _guard = self.doc_sync_lock.lock().await;
+        let (uri, version, raw_content, _) = self.sync_document_inner(path).await?;
+        let source = canonicalize_best_effort(path);
+        let raw_rev = content_rev(&raw_content);
+        if cursor_rev.is_some_and(|expected| expected != raw_rev) {
+            return Err(LspError::CannotRename(format!(
+                "{} changed after resolving rename position; retry",
+                source.display()
+            )));
+        }
+        let mut revisions: HashMap<_, _> = self
+            .open_docs
+            .lock()
+            .iter()
+            .map(|(path, doc)| {
+                (
+                    path.clone(),
+                    DocumentRevision {
+                        version: doc.version,
+                        raw_rev: doc.rev.clone(),
+                    },
+                )
+            })
+            .collect();
         let lsp_col = to_lsp_col(
             &raw_content,
             line0,
@@ -644,22 +628,51 @@ impl LspClient {
             }
         }
 
-        let edit_val = self
-            .request_with_retry(
-                "textDocument/rename",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": line0, "character": lsp_col },
-                    "newName": new_name,
-                }),
-                timeout,
-            )
-            .await?;
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line0, "character": lsp_col },
+            "newName": new_name,
+        });
+        let request = || async {
+            let value = self
+                .request_with_retry("textDocument/rename", params.clone(), timeout)
+                .await?;
+            WorkspaceEdit::parse(&value, allowed_roots)
+        };
+        let mut edit = request().await?;
+        let mut synchronized_inputs = false;
+        for path in edit.existing_inputs() {
+            if revisions.contains_key(path) {
+                continue;
+            }
+            let (_, version, text, _) = self.sync_document_inner(path).await?;
+            synchronized_inputs = true;
+            revisions.insert(
+                path.clone(),
+                DocumentRevision {
+                    version,
+                    raw_rev: content_rev(&text),
+                },
+            );
+        }
+        if synchronized_inputs {
+            edit = request().await?;
+        }
+        // The initiating document may have no edits (e.g. a rename from an
+        // import site). Its cursor must still identify the original symbol.
+        let (_, current_version, _, _) = self.sync_document_inner(&source).await?;
+        if current_version != version {
+            return Err(LspError::CannotRename(format!(
+                "{} changed during rename; retry",
+                source.display()
+            )));
+        }
 
         workspace_edit_to_plan(
-            &edit_val,
+            edit,
             self.caps.position_encoding,
             allowed_roots,
+            &revisions,
             &self.detected.server_name,
             self.detected.language,
         )

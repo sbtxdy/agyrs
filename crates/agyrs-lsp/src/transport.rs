@@ -133,6 +133,10 @@ impl LspTransport {
         self.diagnostics.lock().get(&key).cloned()
     }
 
+    pub fn diagnostic_sequence(&self) -> u64 {
+        self.diag_seq.load(Ordering::Relaxed)
+    }
+
     pub fn recent_stderr(&self) -> String {
         let guard = self.stderr_ring.lock();
         guard.iter().cloned().collect::<Vec<_>>().join("\n")
@@ -310,17 +314,15 @@ impl LspTransport {
                     return;
                 };
                 let version = params.get("version").and_then(|v| v.as_i64());
-                let raw_items = params
-                    .get("diagnostics")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let Some(raw_items) = params.get("diagnostics").and_then(Value::as_array) else {
+                    return;
+                };
                 let seq = self.diag_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 self.diagnostics.lock().insert(
                     normalize_uri_key(uri),
                     PublishedUriDiagnostics {
                         version,
-                        raw_items,
+                        raw_items: raw_items.clone(),
                         sequence: seq,
                     },
                 );

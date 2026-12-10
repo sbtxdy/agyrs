@@ -27,6 +27,7 @@ struct PendingEditState {
 enum DocChangeOp {
     TextEdits {
         path: PathBuf,
+        version: Option<i64>,
         edits: Vec<RawTextEdit>,
     },
     CreateFile {
@@ -46,24 +47,43 @@ enum DocChangeOp {
 }
 
 /// Converts an LSP `WorkspaceEdit` JSON payload into CAS-ready file operations bounded to `allowed_roots`.
-pub fn workspace_edit_to_plan(
-    workspace_edit: &Value,
+pub(crate) struct WorkspaceEdit(Vec<DocChangeOp>);
+
+impl WorkspaceEdit {
+    pub fn parse(value: &Value, allowed_roots: &[PathBuf]) -> Result<Self, LspError> {
+        extract_workspace_edit_ops(value, allowed_roots).map(Self)
+    }
+
+    // Resource operations may introduce a new URI; only pre-existing files
+    // supply text to an edit. Read them before asking for the final ranges.
+    pub fn existing_inputs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0
+            .iter()
+            .filter_map(|op| match op {
+                DocChangeOp::TextEdits { path, .. } | DocChangeOp::DeleteFile { path } => {
+                    Some(path)
+                }
+                DocChangeOp::RenameFile { old_path, .. } => Some(old_path),
+                _ => None,
+            })
+            .filter(|path| path.is_file())
+    }
+}
+
+pub(crate) struct DocumentRevision {
+    pub version: i64,
+    pub raw_rev: String,
+}
+
+pub(crate) fn workspace_edit_to_plan(
+    workspace_edit: WorkspaceEdit,
     encoding: PositionEncoding,
     allowed_roots: &[PathBuf],
+    revisions: &HashMap<PathBuf, DocumentRevision>,
     server_name: &str,
     language: LspLanguage,
 ) -> Result<LspRenamePlan, LspError> {
-    if workspace_edit.is_null() {
-        return Ok(LspRenamePlan {
-            server_name: server_name.to_string(),
-            language,
-            ops: Vec::new(),
-            total_edits: 0,
-            file_count: 0,
-        });
-    }
-
-    let raw_ops = extract_workspace_edit_ops(workspace_edit, allowed_roots)?;
+    let raw_ops = workspace_edit.0;
     if raw_ops.is_empty() {
         return Ok(LspRenamePlan {
             server_name: server_name.to_string(),
@@ -106,12 +126,16 @@ pub fn workspace_edit_to_plan(
                     },
                 );
             }
-            DocChangeOp::TextEdits { path, edits } => {
+            DocChangeOp::TextEdits {
+                path,
+                version,
+                edits,
+            } => {
                 total_edits = total_edits.saturating_add(edits.len());
                 let entry = match file_states.get_mut(&path) {
                     Some(existing) if !existing.is_deleted => existing,
                     _ => {
-                        let (disk_lf, rev, raw) = read_disk_state(&path)?;
+                        let (disk_lf, rev, raw) = read_disk_state(&path, revisions)?;
                         if !file_states.contains_key(&path) {
                             final_ops_order.push(path.clone());
                         }
@@ -137,6 +161,15 @@ pub fn workspace_edit_to_plan(
                             })?
                     }
                 };
+                if let Some(version) = version {
+                    let original_path = entry.renamed_from.as_ref().unwrap_or(&path);
+                    if !revisions
+                        .get(original_path)
+                        .is_some_and(|doc| doc.version == version)
+                    {
+                        return Err(changed_document(original_path));
+                    }
+                }
                 let next_text = apply_text_edits_to_string(&entry.current_text, &edits, encoding)?;
                 entry.current_text = next_text;
                 entry.edit_count = entry.edit_count.saturating_add(edits.len());
@@ -156,7 +189,7 @@ pub fn workspace_edit_to_plan(
                 let mut state = if let Some(prev) = file_states.remove(&old_path) {
                     prev
                 } else {
-                    let (disk_lf, rev, raw) = read_disk_state(&old_path)?;
+                    let (disk_lf, rev, raw) = read_disk_state(&old_path, revisions)?;
                     PendingEditState {
                         original_disk_lf: Some(disk_lf),
                         expected_rev: Some(rev),
@@ -182,12 +215,13 @@ pub fn workspace_edit_to_plan(
                 if let Some(prev) = file_states.get_mut(&path) {
                     prev.is_deleted = true;
                 } else {
+                    let (_, rev, _) = read_disk_state(&path, revisions)?;
                     final_ops_order.push(path.clone());
                     file_states.insert(
                         path,
                         PendingEditState {
                             original_disk_lf: None,
-                            expected_rev: None,
+                            expected_rev: Some(rev),
                             current_text: String::new(),
                             edit_count: 0,
                             is_created: false,
@@ -211,6 +245,7 @@ pub fn workspace_edit_to_plan(
             if !state.is_created {
                 ops.push(LspWorkspaceFileOp::Delete {
                     path: state.renamed_from.unwrap_or(path),
+                    expected_rev: state.expected_rev,
                 });
             }
             continue;
@@ -245,7 +280,10 @@ pub fn workspace_edit_to_plan(
                     patch: None,
                 });
             } else if old_lf.is_empty() {
-                ops.push(LspWorkspaceFileOp::Delete { path: orig_path });
+                ops.push(LspWorkspaceFileOp::Delete {
+                    path: orig_path,
+                    expected_rev: state.expected_rev,
+                });
                 ops.push(LspWorkspaceFileOp::Create {
                     path,
                     content: new_lf,
@@ -405,7 +443,12 @@ fn extract_workspace_edit_ops(
                 })?;
             let edits = parse_text_edits(raw_edits)?;
             if !edits.is_empty() {
-                ops.push(DocChangeOp::TextEdits { path, edits });
+                let version = item["textDocument"]["version"].as_i64();
+                ops.push(DocChangeOp::TextEdits {
+                    path,
+                    version,
+                    edits,
+                });
             }
         }
         return Ok(ops);
@@ -424,7 +467,11 @@ fn extract_workspace_edit_ops(
         })?;
         let edits = parse_text_edits(raw_edits)?;
         if !edits.is_empty() {
-            ops.push(DocChangeOp::TextEdits { path, edits });
+            ops.push(DocChangeOp::TextEdits {
+                path,
+                version: None,
+                edits,
+            });
         }
     }
     Ok(ops)
@@ -512,7 +559,17 @@ fn display_label(path: &Path, allowed_roots: &[PathBuf]) -> String {
     agyrs_core::paths::to_posix_path(&path.to_string_lossy())
 }
 
-fn read_disk_state(path: &Path) -> Result<(String, String, String), LspError> {
+fn changed_document(path: &Path) -> LspError {
+    LspError::CannotRename(format!(
+        "{} changed during rename or has no matching document version; retry",
+        path.display()
+    ))
+}
+
+fn read_disk_state(
+    path: &Path,
+    revisions: &HashMap<PathBuf, DocumentRevision>,
+) -> Result<(String, String, String), LspError> {
     let disk = read_text_file_bounded(path, MAX_EDIT_FILE_BYTES, RequestedEncoding::Auto, false)
         .map_err(|err| LspError::Protocol {
             method: "workspace_edit".into(),
@@ -537,6 +594,12 @@ fn read_disk_state(path: &Path) -> Result<(String, String, String), LspError> {
             });
         }
     };
+    if !revisions
+        .get(path)
+        .is_some_and(|doc| doc.raw_rev == content_rev(&decoded.raw_content))
+    {
+        return Err(changed_document(path));
+    }
     let disk_lf = normalize_crlf_cow(&decoded.raw_content).into_owned();
     let rev = content_rev(&disk_lf);
     Ok((disk_lf, rev, decoded.raw_content))
@@ -578,9 +641,16 @@ mod tests {
             ]
         });
         let plan = workspace_edit_to_plan(
-            &edit,
+            WorkspaceEdit::parse(&edit, std::slice::from_ref(&dir)).unwrap(),
             PositionEncoding::Utf16,
             std::slice::from_ref(&dir),
+            &HashMap::from([(
+                old_p.clone(),
+                DocumentRevision {
+                    version: 1,
+                    raw_rev: content_rev("pub fn old_name() {}\n"),
+                },
+            )]),
             "mock",
             LspLanguage::Rust,
         )
@@ -631,9 +701,16 @@ mod tests {
             }
         });
         let plan = workspace_edit_to_plan(
-            &edit,
+            WorkspaceEdit::parse(&edit, std::slice::from_ref(&dir)).unwrap(),
             PositionEncoding::Utf16,
             std::slice::from_ref(&dir),
+            &HashMap::from([(
+                empty_p,
+                DocumentRevision {
+                    version: 1,
+                    raw_rev: content_rev(""),
+                },
+            )]),
             "mock",
             LspLanguage::Rust,
         )

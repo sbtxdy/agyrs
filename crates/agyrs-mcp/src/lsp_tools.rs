@@ -103,7 +103,7 @@ pub(crate) fn opt_u64(
     }
 }
 
-fn read_text_for_lsp(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text_for_lsp(path: &Path) -> Result<String, String> {
     match read_text_file_bounded(path, MAX_READ_BYTES_FOR_LSP, RequestedEncoding::Auto, false) {
         Ok(BoundedTextRead::Ok(decoded)) => Ok(decoded.raw_content),
         Ok(BoundedTextRead::TooLarge(_)) => Err(format!(
@@ -222,12 +222,12 @@ fn identifier_at(line: &str, byte_col: usize) -> Option<String> {
 
 pub(crate) fn resolve_pos0(
     file: &Path,
+    content: &str,
     line_1based: Option<usize>,
     char_0based_utf16: Option<usize>,
     symbol: Option<&str>,
     analyzer: &dyn AstAnalyzer,
 ) -> Result<((u32, u32), Option<String>), String> {
-    let content = read_text_for_lsp(file)?;
     let lines: Vec<&str> = content
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -276,7 +276,7 @@ pub(crate) fn resolve_pos0(
         "Error: provide either 1-based 'line' (with optional 0-based 'character') or 'symbol'."
             .to_string()
     })?;
-    let ast_symbols = analyzer.extract_symbols_from_str(file, &content);
+    let ast_symbols = analyzer.extract_symbols_from_str(file, content);
     if let Some(decl_line) = find_outline_decl_line(&ast_symbols, sym)
         && decl_line >= 1
         && decl_line <= lines.len()
@@ -625,11 +625,19 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
             Err(e) => return ToolOutput::err(e),
         };
         let boundary_root = owning_root(&abs, &allowed_roots, cwd);
-        let (pos0, detected_sym) =
-            match resolve_pos0(&abs, line, character, symbol.as_deref(), analyzer.as_ref()) {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e),
-            };
+        let (pos0, detected_sym) = match read_text_for_lsp(&abs).and_then(|text| {
+            resolve_pos0(
+                &abs,
+                &text,
+                line,
+                character,
+                symbol.as_deref(),
+                analyzer.as_ref(),
+            )
+        }) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e),
+        };
         if resolved_symbol.is_none() {
             resolved_symbol = detected_sym;
         }

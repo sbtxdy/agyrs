@@ -193,7 +193,6 @@ impl LspManager {
 
         let detected = self.resolve_server_for_slot(lang, &canon_root)?;
         *slot.server_name.lock() = detected.server_name.clone();
-        *slot.state.lock() = LspServerState::Starting;
         *slot.last_error.lock() = None;
 
         match LspClient::start(detected, start_timeout).await {
@@ -338,6 +337,27 @@ impl LspManager {
         boundary_root: &Path,
         timeout: Option<Duration>,
     ) -> Result<LspRenamePlan, LspError> {
+        self.prepare_and_rename_checked(
+            file,
+            (pos0, None),
+            new_name,
+            allowed_roots,
+            boundary_root,
+            timeout,
+        )
+        .await
+    }
+
+    /// Bind a previously resolved cursor to the exact decoded text it came from.
+    pub async fn prepare_and_rename_checked(
+        &self,
+        file: &Path,
+        cursor: ((u32, u32), Option<&str>),
+        new_name: &str,
+        allowed_roots: &[PathBuf],
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<LspRenamePlan, LspError> {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
@@ -347,8 +367,7 @@ impl LspManager {
         client
             .prepare_and_rename(
                 file,
-                pos0.0,
-                pos0.1,
+                cursor,
                 new_name,
                 allowed_roots,
                 timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
@@ -590,7 +609,14 @@ fn build_slot_snapshot(
             (state, client.open_doc_count(), progress, client.pid())
         }
         Some(_) => (LspServerState::Failed, 0, 0, None),
-        None => (*slot.state.lock(), 0, 0, None),
+        None => {
+            let state = if slot.init_lock.try_lock().is_err() {
+                LspServerState::Starting
+            } else {
+                *slot.state.lock()
+            };
+            (state, 0, 0, None)
+        }
     };
     LspServerStatusSnapshot {
         language: lang,

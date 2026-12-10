@@ -581,7 +581,20 @@ async fn real_python_cmd_shim_lsp_smoke_when_installed_in_isolated_temp_dir() {
 
 #[tokio::test]
 async fn shutdown_all_races_concurrent_startup_without_leaking_child() {
-    let root = temp_dir("race-shutdown");
+    check_interrupted_startup(false).await;
+}
+
+#[tokio::test]
+async fn cancelled_startup_reaps_child_before_manager_shutdown() {
+    check_interrupted_startup(true).await;
+}
+
+async fn check_interrupted_startup(cancel: bool) {
+    let root = temp_dir(if cancel {
+        "cancel-start"
+    } else {
+        "race-shutdown"
+    });
     fs::write(root.join("tsconfig.json"), "{}").expect("tsconfig");
     let pid_file = root.join("mock_init.pid");
     let script = root.join("slow_init_lsp.mjs");
@@ -645,17 +658,18 @@ process.stdin.on("data", (chunk) => {{
         .parse()
         .expect("parse pid");
 
-    mgr.shutdown_all().await;
-    let warm_res = warm.await.expect("join warmup");
-    assert!(
-        warm_res.is_err(),
-        "in-flight startup must abort/fail instead of committing after shutdown_all: {warm_res:?}"
-    );
+    if cancel {
+        warm.abort();
+        assert!(warm.await.expect_err("cancelled startup").is_cancelled());
+    } else {
+        mgr.shutdown_all().await;
+        assert!(warm.await.expect("join warmup").is_err());
+    }
     let snap = mgr.status_snapshot(std::slice::from_ref(&root));
     assert!(
-        snap.servers
-            .iter()
-            .all(|s| s.pid.is_none() && s.state != LspServerState::Ready),
+        snap.servers.iter().all(|s| s.pid.is_none()
+            && s.state != LspServerState::Ready
+            && s.state != LspServerState::Starting),
         "expected no live server after shutdown_all: {snap:?}"
     );
 
@@ -711,12 +725,13 @@ process.stdin.on("data", (chunk) => {
       send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 1 } } });
     } else if (msg.method === "textDocument/didOpen") {
       const td = msg.params.textDocument;
+      if (td.uri.endsWith("/silent.ts")) continue;
       send({
         jsonrpc: "2.0",
         method: "textDocument/publishDiagnostics",
         params: {
           uri: td.uri,
-          version: td.version,
+          version: td.uri.endsWith("/unversioned.ts") ? undefined : td.version,
           diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, severity: 1, code: "STALE_V1", source: "mock", message: "v1 err" }]
         }
       });
@@ -754,6 +769,25 @@ process.stdin.on("data", (chunk) => {
         "expected timeout on stale diagnostics, got {v2_err:?}"
     );
 
+    let unversioned = root.join("unversioned.ts");
+    fs::write(&unversioned, "const bad = TYPE_ERR;").unwrap();
+    let (_, old) = mgr
+        .diagnostics_for_file(&unversioned, &root, None)
+        .await
+        .unwrap();
+    assert_eq!(old.len(), 1);
+    fs::write(&unversioned, "const ok = 1;").unwrap();
+    mgr.notify_paths_changed(std::slice::from_ref(&unversioned))
+        .await;
+    let silent = root.join("silent.ts");
+    fs::write(&silent, "const bad = TYPE_ERR;").unwrap();
+    for path in [unversioned, silent] {
+        let err = mgr
+            .diagnostics_for_file(&path, &root, Some(Duration::from_millis(150)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LspError::Timeout { .. }), "{err:?}");
+    }
     mgr.shutdown_all().await;
     let _ = fs::remove_dir_all(&root);
 }

@@ -174,6 +174,7 @@ pub enum LspWorkspaceFileOp {
     },
     Delete {
         path: PathBuf,
+        expected_rev: Option<String>,
     },
 }
 

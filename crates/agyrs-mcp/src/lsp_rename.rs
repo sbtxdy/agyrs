@@ -2,7 +2,7 @@
 
 use crate::edit_services::EditServices;
 use crate::lsp_tools::{
-    opt_bool, opt_str, opt_u64, opt_usize, reject_unknown, req_str, resolve_pos0,
+    opt_bool, opt_str, opt_u64, opt_usize, read_text_for_lsp, reject_unknown, req_str, resolve_pos0,
 };
 use crate::protocol::ToolCallOverrides;
 use crate::roots::sibling_workspace_roots;
@@ -155,7 +155,7 @@ fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
         match op {
             LspWorkspaceFileOp::Modify { path, .. }
             | LspWorkspaceFileOp::Create { path, .. }
-            | LspWorkspaceFileOp::Delete { path } => paths.push(path.clone()),
+            | LspWorkspaceFileOp::Delete { path, .. } => paths.push(path.clone()),
             LspWorkspaceFileOp::Rename {
                 path, rename_to, ..
             } => {
@@ -207,9 +207,10 @@ fn ops_to_edit_inputs(cwd: &Path, ops: Vec<LspWorkspaceFileOp>) -> Vec<FileEditI
                 patch,
                 ..Default::default()
             },
-            LspWorkspaceFileOp::Delete { path } => FileEditInput {
+            LspWorkspaceFileOp::Delete { path, expected_rev } => FileEditInput {
                 path: format_lsp_path_for_edit(cwd, &path),
                 delete: true,
+                expected_rev,
                 ..Default::default()
             },
         })
@@ -323,16 +324,28 @@ pub async fn run_rename_symbol_tool(
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
-    let (pos0, _) = match resolve_pos0(&abs_file, line, character, symbol, analyzer.as_ref()) {
+    let source_text = match read_text_for_lsp(&abs_file) {
+        Ok(text) => text,
+        Err(e) => return ToolOutput::err(e),
+    };
+    let (pos0, _) = match resolve_pos0(
+        &abs_file,
+        &source_text,
+        line,
+        character,
+        symbol,
+        analyzer.as_ref(),
+    ) {
         Ok(p) => p,
         Err(e) => return ToolOutput::err(e),
     };
 
     let boundary_root = find_owning_boundary_root(&abs_file, &allowed_roots, cwd);
     let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 60));
-    let rename_fut = LspManager::global().prepare_and_rename(
+    let source_rev = agyrs_core::rev::content_rev(&source_text);
+    let rename_fut = LspManager::global().prepare_and_rename_checked(
         &abs_file,
-        pos0,
+        (pos0, Some(&source_rev)),
         &new_name,
         &allowed_roots,
         boundary_root,
