@@ -501,6 +501,11 @@ impl FileAstCache {
         self.total_bytes.load(Ordering::Relaxed)
     }
 
+    /// Current cached AST entry count across all shards.
+    pub fn entry_count(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().entries.len()).sum()
+    }
+
     fn evict_if_over_cap(&self) {
         if self.total_bytes.load(Ordering::Relaxed) <= self.max_bytes {
             return;

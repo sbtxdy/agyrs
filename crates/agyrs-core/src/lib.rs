@@ -12,6 +12,7 @@ pub mod lex;
 pub mod limits;
 pub mod mcp_proto;
 pub mod paths;
+mod paths_uri;
 pub mod process;
 pub mod rayon_bridge;
 pub mod rev;

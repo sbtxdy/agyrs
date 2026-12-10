@@ -73,6 +73,13 @@ impl RepoHandle {
         Some(watcher)
     }
 
+    pub(super) fn mark_full_rescan_dirty(&self) {
+        let mut d = self.dirty.lock();
+        d.full_rescan = true;
+        d.worktree_event_dirty = true;
+        d.git_meta_dirty = true;
+    }
+
     /// Drops the OS watcher handle (used on eviction or when root disappears).
     pub fn stop_watcher(&self) {
         let mut w = self.watcher.lock();
