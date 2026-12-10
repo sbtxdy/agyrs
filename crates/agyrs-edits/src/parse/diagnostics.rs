@@ -10,6 +10,7 @@ pub const TOP_LEVEL_KEYS: &[&str] = &[
     "dry_run",
     "best_effort",
     "show_diff",
+    "format",
     "syntax_check",
     "rollback_on_verify_fail",
     "strict_rev",
@@ -19,6 +20,7 @@ pub const TOP_LEVEL_KEYS: &[&str] = &[
     "verify_foreground_wait_ms",
     "verify_timeout_ms",
     "max_verify_chars",
+    "session_id",
 ];
 
 // Host-injected metadata allowed silently on top-level MCP tool calls.
@@ -40,6 +42,8 @@ pub const EDIT_ENTRY_KEYS: &[&str] = &[
     "overwrite",
     "delete",
     "rename_to",
+    "replace_symbol",
+    "insert_symbol",
     "target",
     "replacement",
     "end_target",

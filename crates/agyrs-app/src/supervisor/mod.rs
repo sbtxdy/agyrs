@@ -149,6 +149,7 @@ where
         last_has_checkpoints: false,
         last_workspace_roots: Vec::new(),
         last_active_roots: Vec::new(),
+        last_session_default_root: None,
         last_drift_check: Instant::now(),
         crash_times: VecDeque::new(),
     };

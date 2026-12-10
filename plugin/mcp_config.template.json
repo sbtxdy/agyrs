@@ -10,15 +10,22 @@
         "AGYRS_MAX_INLINE_BYTES": "9800",
         "AGYRS_SHELL_COMPACT_DEFAULT": "1",
         "AGYRS_SHELL_STRUCTURED_CONTENT": "0",
-        "AGYRS_SHELL_REQUIRE_CWD": "1",
+        "AGYRS_SHELL_REQUIRE_CWD": "0",
         "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES": "9216",
-        "AGYRS_SHELL_SCRUB_ENV": "1"
+        "AGYRS_SHELL_SCRUB_ENV": "0",
+        "AGYRS_SHELL_REDACT_OUTPUT": "1"
       },
       "tools": {
         "batch_search": {
           "eager": true
         },
         "apply_edits": {
+          "eager": true
+        },
+        "quick_outline": {
+          "eager": true
+        },
+        "read_slices": {
           "eager": true
         },
         "exec": {

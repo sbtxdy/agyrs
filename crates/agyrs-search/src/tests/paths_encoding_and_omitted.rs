@@ -105,7 +105,7 @@ async fn external_path_dir_preserves_subdirs_with_single_base_header_across_all_
     let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 900,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..ToolRuntimeConfig::default()
     };
     let packed = run_batch_search(
         json!({
@@ -676,7 +676,7 @@ async fn content_mode_truncation_reports_total_files_and_omitted_dirs_for_max_re
     let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 1_400,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..ToolRuntimeConfig::default()
     };
     let out_budget = run_batch_search(
         json!({

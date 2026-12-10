@@ -87,21 +87,34 @@ pub trait LockDiagnostics: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Vec<LockOwner>> + Send + 'a>>;
 }
 
-pub fn check_verify_permission(
+pub fn check_execution_permission(
     command_execution_allowed: bool,
     dry_run: bool,
     verify_or_cwd_present: bool,
+    format_requested: bool,
 ) -> Option<agyrs_core::ToolOutput> {
-    (!command_execution_allowed && !dry_run && verify_or_cwd_present).then(|| {
-        crate::types::with_edit_state(
-            agyrs_core::ToolOutput::err(format!(
-                "{} Command execution is disabled for this tool selection. Remove verify and verify_cwd or enable exec, exec_batch, or job_start.",
-                crate::types::EditEffects::None.text_tag()
-            )),
-            crate::types::EditEffects::None,
-            crate::types::VerifyStatus::Skipped,
-        )
-    })
+    if command_execution_allowed || dry_run || (!verify_or_cwd_present && !format_requested) {
+        return None;
+    }
+    let detail = if verify_or_cwd_present && format_requested {
+        "Remove verify, verify_cwd, and format or enable exec, exec_batch, or job_start."
+    } else if format_requested {
+        "Remove format or enable exec, exec_batch, or job_start."
+    } else {
+        "Remove verify and verify_cwd or enable exec, exec_batch, or job_start."
+    };
+    Some(crate::types::with_edit_state(
+        agyrs_core::ToolOutput::err(format!(
+            "{} Command execution is disabled for this tool selection. {detail}",
+            crate::types::EditEffects::None.text_tag()
+        )),
+        crate::types::EditEffects::None,
+        if verify_or_cwd_present {
+            crate::types::VerifyStatus::Skipped
+        } else {
+            crate::types::VerifyStatus::NotRun
+        },
+    ))
 }
 
 pub(crate) struct LocalVerifyRunner;

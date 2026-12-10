@@ -1,11 +1,15 @@
 //! Per-connection IPC request authentication, bounded framing, cancellation, and dispatch.
 
+use super::server::SessionRootsSync;
 use super::{
     FrameReadError, IPC_PROTOCOL_VERSION, IPC_SERVER_READ_TIMEOUT_SECS, MAX_IPC_FRAME_BYTES,
     constant_time_eq, is_forwardable_tool, read_bounded_ndjson_line_buf, write_ndjson_value,
 };
 use crate::protocol::{CodeTools, IpcDispatchRejection, ToolCallOverrides};
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
+use agyrs_core::paths::{
+    canonicalize_best_effort, detect_unsafe_fallback_cwd, normalize_abs_target,
+};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,8 +18,11 @@ use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) type SessionRegisteredCallback = Arc<dyn Fn(&[PathBuf], Option<&str>) + Send + Sync>;
+
 const MAX_IPC_CALL_MAX_BYTES: usize = 1_048_576;
 const MAX_IPC_CALL_TIMEOUT_SECS: u64 = 600;
+const MAX_SESSION_ROOTS: usize = 32;
 
 pub(super) fn fallback_error(msg: &str) -> Value {
     json!({
@@ -152,6 +159,7 @@ async fn dispatch_call_frame(
                 entered_at: Some(std::time::Instant::now()),
                 client_workspace_roots,
                 cancel: Some(cancel),
+                ..Default::default()
             },
         )
         .await
@@ -202,6 +210,84 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
     }
 }
 
+fn warm_roots_blocking(roots: &[PathBuf]) {
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    for root in roots {
+        engine.get_or_create_repo(root).sync_if_needed(true);
+    }
+}
+
+fn register_session_frame(
+    frame: &Map<String, Value>,
+    server: &CodeTools,
+    roots_sync: Option<&SessionRootsSync>,
+    on_session_registered: Option<&SessionRegisteredCallback>,
+) -> Value {
+    let Some(raw_roots) = frame.get("workspace_roots").and_then(Value::as_array) else {
+        return protocol_error("Expected workspace_roots array");
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen_canons: Vec<PathBuf> = Vec::new();
+    for item in raw_roots {
+        let Some(path) = normalize_abs_target(Some(item)) else {
+            continue;
+        };
+        if !path.is_dir() || detect_unsafe_fallback_cwd(&path, None).is_some() {
+            continue;
+        }
+        let canon = canonicalize_best_effort(&path);
+        let dup = seen_canons.iter().any(|existing| {
+            if cfg!(windows) {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&canon.to_string_lossy())
+            } else {
+                *existing == canon
+            }
+        });
+        if !dup {
+            seen_canons.push(canon);
+            roots.push(path);
+            if roots.len() >= MAX_SESSION_ROOTS {
+                break;
+            }
+        }
+    }
+
+    if roots.is_empty() || roots_sync.is_some_and(|sync| !sync.try_claim_or_match_roots(&roots)) {
+        return json!({
+            "v": IPC_PROTOCOL_VERSION,
+            "ok": false,
+            "reason": "session bound to another workspace",
+        });
+    }
+
+    let conversation_id = frame
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    let warm_index = frame
+        .get("warm_index")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    server.seed_active_roots(&roots);
+    if let Some(cid) = conversation_id {
+        for root in &roots {
+            agyrs_edits::register_workspace_session(root, cid);
+        }
+    }
+    if let Some(cb) = on_session_registered {
+        cb(&roots, conversation_id);
+    }
+    if warm_index {
+        let warm_roots = roots;
+        tokio::task::spawn_blocking(move || warm_roots_blocking(&warm_roots));
+    }
+    json!({ "v": IPC_PROTOCOL_VERSION, "ok": true })
+}
+
 async fn run_dispatch_with_cancel<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     obj: &Map<String, Value>,
@@ -248,12 +334,28 @@ async fn run_dispatch_with_cancel<R: tokio::io::AsyncBufRead + Unpin>(
 ///    risking non-idempotent replay of `apply_edits`.
 /// 2. Single-frame direct call (`{"v":1,"token":...,"tool":...,"arguments":...,"cwd":...}`),
 ///    for simple direct protocol callers and tests.
+#[cfg(test)]
 pub(crate) async fn handle_ipc_connection<S>(
     stream: S,
     server: Arc<CodeTools>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
     token: Arc<str>,
     shutdown: CancellationToken,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_ipc_connection_with_session_hook(stream, server, None, roots_rx, token, shutdown, None)
+        .await;
+}
+
+pub(crate) async fn handle_ipc_connection_with_session_hook<S>(
+    stream: S,
+    server: Arc<CodeTools>,
+    roots_sync: Option<Arc<SessionRootsSync>>,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
+    token: Arc<str>,
+    shutdown: CancellationToken,
+    on_session_registered: Option<SessionRegisteredCallback>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -280,6 +382,19 @@ pub(crate) async fn handle_ipc_connection<S>(
         let response = match validate_version_and_token(first_obj, &token) {
             Err(err) => err,
             Ok(()) => invalidate_paths_frame(first_obj).await,
+        };
+        let _ = write_ndjson_value(&mut write_half, &response).await;
+        return;
+    }
+    if op == Some(super::REGISTER_SESSION_OP) {
+        let response = match validate_version_and_token(first_obj, &token) {
+            Err(err) => err,
+            Ok(()) => register_session_frame(
+                first_obj,
+                &server,
+                roots_sync.as_deref(),
+                on_session_registered.as_ref(),
+            ),
         };
         let _ = write_ndjson_value(&mut write_half, &response).await;
         return;

@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { createInterface } from 'node:readline'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -19,8 +19,12 @@ const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/r
 const options = { timeout: 45_000 }
 const original = 'original\n'
 const edited = 'edited\n'
+const FULL_TOOLS_ARG = [
+  '--tools',
+  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
+]
 
-async function connect(testContext, extraArgs = [], workspaceParent = tmpdir()) {
+async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}) {
   const dir = mkdtempSync(join(workspaceParent, 'agyrs-unified-test-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-unified-state-'))
   writeFileSync(join(dir, 'subject.txt'), original)
@@ -39,9 +43,10 @@ async function connect(testContext, extraArgs = [], workspaceParent = tmpdir()) 
       AGYRS_MAX_INLINE_BYTES: '9800',
       AGYRS_SHELL_STRUCTURED_CONTENT: '1',
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
+      ...envOverrides,
     }),
   })
-  return { client, dir, state, audit: join(state, 'agyrs-shell', 'audit.jsonl') }
+  return { client, dir, state, pluginData: join(state, 'plugin-data'), audit: join(state, 'agyrs-shell', 'audit.jsonl') }
 }
 
 function editRequest(dir, extra = {}) {
@@ -223,7 +228,7 @@ test('read then edit preserves mixed line endings and a newer manual edit', opti
 })
 
 test('foreground handoff pages both Chinese output streams through the final error', options, async t => {
-  const { client, dir } = await connect(t)
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const stdout = '标准输出😀\n'.repeat(19)
   const stderr = '警告🌱\n'.repeat(11) + '最后一条错误\n'
   writeFileSync(join(dir, 'produce.mjs'), [
@@ -266,7 +271,7 @@ test('foreground handoff pages both Chinese output streams through the final err
 })
 
 test('job_wait returns reusable offsets for every split of a readiness marker', options, async t => {
-  const { client, dir } = await connect(t)
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const marker = 'READY'
   for (const stream of ['stdout', 'stderr']) {
     const cursor = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
@@ -368,7 +373,7 @@ test('post-write invalidation reaches both sessions only after a successful edit
 })
 
 test('a failed edit verification exposes all original bytes, one launch and the committed effects', options, async t => {
-  const { client, dir, audit } = await connect(t)
+  const { client, dir, audit } = await connect(t, FULL_TOOLS_ARG)
   const logBytes = 8 * 1024 * 1024 + 37_111
   const rootCause = '\nerror: original build failed on the final record\n'
   writeFileSync(join(dir, 'produce.cjs'), [
@@ -426,7 +431,7 @@ test('a failed edit verification exposes all original bytes, one launch and the 
 })
 
 test('a clipped multi-file edit receipt preserves the verification job in both MCP outputs', options, async t => {
-  const { client, dir } = await connect(t)
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const edits = Array.from({ length: 90 }, (_, i) => ({
     path: i + '-' + 'long-name-'.repeat(12) + '.txt', create: 'ok\n',
   }))
@@ -473,7 +478,7 @@ for (const reason of ['timeout', 'cancel']) {
 }
 
 test('Windows sharing violation reports the owning descendant, its session job and the original effects', options, async t => {
-  const { client, dir } = await connect(t)
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   writeFileSync(join(dir, 'hold.ps1'), [
     "$ErrorActionPreference = 'Stop'",
     "$f = [IO.File]::Open((Join-Path $PWD 'subject.txt'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)",
@@ -498,7 +503,7 @@ test('Windows sharing violation reports the owning descendant, its session job a
 })
 
 test('EOF reaps the live job subtree within two seconds and a fresh session has no running jobs', options, async t => {
-  const { client, dir } = await connect(t)
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   createTreeFixture(dir)
   const job = await shell(client, 'job_start', { command: 'node tree.cjs', cwd: dir })
   const pids = await until(() => readPids(dir), 8000, 'background processes did not start')
@@ -506,7 +511,7 @@ test('EOF reaps the live job subtree within two seconds and a fresh session has 
   client.proc.stdin.end()
   await until(() => pids.every(pid => !pidAlive(pid)), 2000, 'job survived MCP EOF')
   await client.exitPromise
-  const fresh = await connect(t)
+  const fresh = await connect(t, FULL_TOOLS_ARG)
   const list = await shell(fresh.client, 'job_list', { status: 'running' })
   assert.equal(list.running_total, 0)
   assert.deepEqual(list.jobs, [])
@@ -563,8 +568,8 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
     const args = readOnly ? ['--read-only'] : []
     const { client } = await connect(t, [...args, '--tools', enabled.join(',')])
     assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), enabled)
-    const name = 'agyrs-shell-guide'
-    const uri = 'skill://agyrs-shell/SKILL.md'
+    const name = 'agyrs-edit-shell-guide'
+    const uri = 'skill://agyrs-edit-shell/SKILL.md'
     const promptEntry = (await client.listPrompts()).prompts.find(p => p.name === name)
     const prompt = await client.getPrompt({ name })
     const metadata = (await client.request('resources/list', {})).resources.find(r => r.uri === uri)
@@ -584,33 +589,53 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
     }
   }
 })
-test('mcp --profile code scopes prompts, resources, and resource templates away from agyrs-shell', options, async t => {
-  const { client } = await connect(t, ['--profile', 'code'])
-  const prompts = await client.listPrompts()
+test('default profile exposes 9 tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
+  const { client: defaultClient } = await connect(t)
+  const listed = (await defaultClient.listTools()).tools
+  assert.deepEqual(
+    listed.map(tool => tool.name),
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'exec', 'exec_batch', 'log_read'],
+  )
+  assert.deepEqual(
+    listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'exec'],
+  )
+  assert.deepEqual(
+    (await defaultClient.listPrompts()).prompts.map(p => p.name),
+    ['agyrs-code-intel-guide', 'agyrs-edit-shell-guide'],
+  )
+  assert.deepEqual(
+    (await defaultClient.request('resources/list', {})).resources.map(r => r.uri),
+    ['skill://agyrs-code-intel/SKILL.md', 'skill://agyrs-edit-shell/SKILL.md'],
+  )
+
+  const { client: codeClient } = await connect(t, ['--profile', 'code'])
+  assert.deepEqual(
+    (await codeClient.listPrompts()).prompts.map(p => p.name),
+    ['agyrs-code-intel-guide', 'agyrs-edit-shell-guide'],
+  )
+
+  const { client: roCodeClient } = await connect(t, ['--profile', 'code', '--read-only'])
+  const prompts = await roCodeClient.listPrompts()
   assert.deepEqual(
     prompts.prompts.map(p => p.name),
-    ['agyrs-recon-guide', 'agyrs-atomic-refactor-guide', 'agyrs-cli-guide'],
+    ['agyrs-code-intel-guide'],
   )
   await assert.rejects(
-    () => client.getPrompt({ name: 'agyrs-shell-guide' }),
+    () => roCodeClient.getPrompt({ name: 'agyrs-edit-shell-guide' }),
     err => err.code === -32602,
   )
-  const resList = await client.request('resources/list', {})
-  const uris = resList.resources.map(r => r.uri)
-  assert.deepEqual(uris, [
-    'skill://agyrs-recon/SKILL.md',
-    'skill://agyrs-atomic-refactor/SKILL.md',
-    'skill://agyrs-cli/SKILL.md',
-  ])
-  const templates = await client.request('resources/templates/list', {})
+  const resList = await roCodeClient.request('resources/list', {})
+  assert.deepEqual(resList.resources.map(r => r.uri), ['skill://agyrs-code-intel/SKILL.md'])
+  const templates = await roCodeClient.request('resources/templates/list', {})
   assert.deepEqual(templates.resourceTemplates, [])
   await assert.rejects(
-    () => client.request('resources/read', { uri: 'skill://agyrs-shell/SKILL.md' }),
+    () => roCodeClient.request('resources/read', { uri: 'skill://agyrs-edit-shell/SKILL.md' }),
     err => err.code === -32002,
   )
 })
 
-async function connectHotReloadPlugin(t) {
+async function connectHotReloadPlugin(t, extraArgs = []) {
   const pluginDir = mkdtempSync(join(tmpdir(), 'agyrs-hotreload-plugin-'))
   const binDir = join(pluginDir, 'bin')
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-hotreload-ws-'))
@@ -630,7 +655,7 @@ async function connectHotReloadPlugin(t) {
   })
   await client.connect({
     command: pluginExe,
-    args: ['mcp', '--hot-reload', '--workspace', dir],
+    args: ['mcp', '--hot-reload', '--workspace', dir, ...extraArgs],
     cwd: dir,
     env: buildIsolatedEnv(state, {
       AGYRS_MAX_INLINE_BYTES: '9800',
@@ -638,7 +663,7 @@ async function connectHotReloadPlugin(t) {
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
     }),
   })
-  return { client, pluginDir, pluginExe, dir, state }
+  return { client, pluginDir, pluginExe, dir, state, pluginData: join(state, 'plugin-data') }
 }
 
 function runReloadCli(state, args) {
@@ -692,7 +717,7 @@ test('mcp --hot-reload swaps worker live across binary replacement and keeps std
 })
 
 test('mcp --hot-reload defers reload while job_start subtree is running and auto-swaps once idle', options, async t => {
-  const { client, pluginDir, dir, state } = await connectHotReloadPlugin(t)
+  const { client, pluginDir, dir, state } = await connectHotReloadPlugin(t, FULL_TOOLS_ARG)
   writeFileSync(join(dir, 'wait.cjs'), [
     "const fs = require('node:fs')",
     "fs.writeFileSync('child.pid', String(process.pid))",
@@ -733,7 +758,7 @@ test('mcp --hot-reload defers reload while job_start subtree is running and auto
 })
 
 test('EOF on --hot-reload stdio reaps supervisor, active worker, and live job subtree', options, async t => {
-  const { client, pluginDir, dir, state } = await connectHotReloadPlugin(t)
+  const { client, pluginDir, dir, state } = await connectHotReloadPlugin(t, FULL_TOOLS_ARG)
   createTreeFixture(dir)
   const st1 = runReloadCli(state, ['--plugin-dir', pluginDir, '--status'])
   const workerPid = st1.json.results[0].worker_pid
@@ -878,12 +903,16 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
     LOCALAPPDATA: fakeHost,
     XDG_STATE_HOME: fakeHost,
     AGYRS_IPC_DIR: join(fakeHost, 'ipc'),
+    AGYRS_PLUGIN_DATA: join(fakeHost, 'plugin-data'),
+    PLUGIN_DATA: join(fakeHost, 'plugin-data'),
     AGYRS_IPC_ENDPOINT: '\\\\.\\pipe\\nonexistent-host-pipe',
     AGYRS_IPC_TOKEN: 'poisoned-host-token',
   }
   const isolatedEnv = buildIsolatedEnv(state, { AGYRS_SHELL_COMPACT_DEFAULT: '0' }, poisonedHostEnv)
   assert.equal(isolatedEnv.AGYRS_IPC_ENDPOINT, undefined)
   assert.equal(isolatedEnv.AGYRS_IPC_TOKEN, undefined)
+  assert.equal(isolatedEnv.AGYRS_PLUGIN_DATA, join(state, 'plugin-data'))
+  assert.equal(isolatedEnv.PLUGIN_DATA, join(state, 'plugin-data'))
 
   await client.connect({
     command: executable,
@@ -911,4 +940,405 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
     assert.ok(records.some(row => row.tool === tool && row.command === command &&
       row.phase === 'finish' && row.exit_code === 0), `missing successful ${tool} audit entry: ${JSON.stringify(records)}`)
   }
+})
+
+// Phase 1 + Phase 2 black-box E2E tests
+
+test('default profile exec runs synchronously without handoff even with foreground_wait_ms', options, async t => {
+  const { client, dir } = await connect(t)
+  writeFileSync(join(dir, 'short.cjs'), "setTimeout(() => { console.log('sync-finished') }, 80)\n")
+  const res = await shell(client, 'exec', {
+    cwd: dir,
+    command: 'node short.cjs',
+    foreground_wait_ms: 10,
+    timeout_ms: 10_000,
+  })
+  assert.equal(res.exit_code, 0, JSON.stringify(res))
+  assert.equal(res.still_running, false, JSON.stringify(res))
+  assert.equal(res.job_id, undefined, JSON.stringify(res))
+  assert.match(res.stdout, /sync-finished/)
+})
+
+test('exec returns HOST_APPROVAL_REQUIRED for git push / rm -rf while allowing echo "git push"', options, async t => {
+  const { client, dir } = await connect(t)
+  mkdirSync(join(dir, 'some-dir'), { recursive: true })
+  writeFileSync(join(dir, 'some-dir', 'keep.txt'), 'keep\n')
+
+  for (const dangerous of ['git push origin main', 'rm -rf ./some-dir']) {
+    const blocked = await call(client, 'exec', { cwd: dir, command: dangerous })
+    assert.equal(blocked.isError, true, `${dangerous} must be blocked: ${text(blocked)}`)
+    const payload = blocked.structuredContent || JSON.parse(text(blocked))
+    assert.equal(payload.error_code, 'HOST_APPROVAL_REQUIRED', text(blocked))
+  }
+  assert.equal(readFileSync(join(dir, 'some-dir', 'keep.txt'), 'utf8'), 'keep\n')
+
+  const allowed = await shell(client, 'exec', { cwd: dir, command: 'echo "git push"' })
+  assert.equal(allowed.exit_code, 0)
+  assert.match(allowed.stdout, /git push/)
+})
+
+test('SessionStart IPC RegisterSession seeds omitted cwd for modern 2026 stateless exec', options, async t => {
+  const clientCwd = mkdtempSync(join(tmpdir(), 'agyrs-ss-decoy-'))
+  const ws = mkdtempSync(join(tmpdir(), 'agyrs-ss-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-ss-state-'))
+  writeFileSync(join(ws, 'README.md'), '# session start ws\n')
+  const client = new NativeStdioMcpClient({ name: 'session-start-2026', version: '1' })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(clientCwd, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(ws, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+
+  const isoEnv = buildIsolatedEnv(state, {
+    AGYRS_SHELL_REQUIRE_CWD: '1',
+    AGYRS_SHELL_STRUCTURED_CONTENT: '1',
+    AGYRS_SHELL_COMPACT_DEFAULT: '0',
+    AGYRS_NO_IPC: '0',
+  })
+  await client.connect({
+    command: executable,
+    args: ['mcp', '--ipc'],
+    cwd: clientCwd,
+    env: isoEnv,
+  })
+  const discPath = join(state, 'ipc', `session-${client.proc.pid}.json`)
+  await until(() => existsSync(discPath), 5000, 'missing IPC discovery file')
+
+  const meta2026 = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' }
+  const before = await client.request('tools/call', {
+    name: 'exec',
+    arguments: { command: 'echo no-cwd' },
+    _meta: meta2026,
+  })
+  assert.equal(before.isError, true, text(before))
+  const beforeJson = before.structuredContent || JSON.parse(text(before))
+  assert.equal(beforeJson.error_code, 'CWD_REQUIRED', text(before))
+
+  const hookRes = spawnSync(executable, ['session-start'], {
+    cwd: ws,
+    input: JSON.stringify({ cwd: ws, workspacePaths: [ws], conversationId: 'conv-ss-2026' }),
+    env: isoEnv,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+  })
+  assert.equal(hookRes.status, 0, hookRes.stderr)
+
+  const after = await client.request('tools/call', {
+    name: 'exec',
+    arguments: { command: 'node -e "console.log(process.cwd())"' },
+    _meta: meta2026,
+  })
+  assert.equal(Boolean(after.isError), false, text(after))
+  const afterJson = after.structuredContent || JSON.parse(text(after))
+  assert.equal(afterJson.exit_code, 0)
+  const actualCwd = realpathSync.native(afterJson.stdout.trim()).toLowerCase()
+  const expectedCwd = realpathSync.native(ws).toLowerCase()
+  assert.equal(actualCwd, expectedCwd)
+})
+
+test('batch_search type fuzzy matches paths and rejects unsupported text-only options', options, async t => {
+  const { client, dir } = await connect(t)
+  mkdirSync(join(dir, 'src', 'auth'), { recursive: true })
+  mkdirSync(join(dir, 'src', 'billing'), { recursive: true })
+  writeFileSync(join(dir, 'src', 'auth', 'login_handler.ts'), 'export function handleUserLogin() {}\n')
+  writeFileSync(join(dir, 'src', 'billing', 'invoice_service.ts'), 'export function issueInvoice() {}\n')
+
+  const ok = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'fuzzy', pattern: 'lgn_hndlr' }],
+  })
+  assert.equal(Boolean(ok.isError), false, text(ok))
+  assert.match(text(ok), /src\/auth\/login_handler\.ts/)
+  assert.doesNotMatch(text(ok), /invoice_service\.ts/)
+
+  for (const invalidOpt of [{ context_lines: 2 }, { case_sensitive: true }]) {
+    const bad = await call(client, 'batch_search', {
+      cwd: dir,
+      queries: [{ type: 'fuzzy', pattern: 'lgn', ...invalidOpt }],
+    })
+    assert.equal(bad.isError, true, text(bad))
+    assert.match(text(bad), /Parameter\(s\) not supported for type: "fuzzy" queries/)
+  }
+})
+
+test('lazy analyze MCP tool runs all 6 repository analysis actions', options, async t => {
+  const { client, dir } = await connect(t)
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  mkdirSync(join(dir, 'tests'), { recursive: true })
+  writeFileSync(join(dir, 'Cargo.toml'), '[package]\nname = "analyze-demo"\nversion = "0.1.0"\n')
+  writeFileSync(join(dir, 'src', 'core.rs'), 'pub fn core_val(x: i32) -> i32 { x + 1 }\n')
+  writeFileSync(join(dir, 'src', 'lib.rs'), 'pub mod core;\npub fn run_app(v: i32) -> i32 { crate::core::core_val(v) }\n')
+  writeFileSync(join(dir, 'tests', 'app_test.rs'), '#[test]\nfn test_run_app() { assert_eq!(analyze_demo::run_app(1), 2); }\n')
+
+  for (const gitArgs of [
+    ['init'],
+    ['config', 'user.email', 'test@example.com'],
+    ['config', 'user.name', 'Test User'],
+    ['add', '.'],
+    ['commit', '-m', 'init'],
+  ]) {
+    const g = spawnSync('git', gitArgs, { cwd: dir, encoding: 'utf8', windowsHide: true })
+    assert.equal(g.status, 0, g.stderr)
+  }
+  writeFileSync(join(dir, 'src', 'core.rs'), 'pub fn core_val(x: i32, delta: i32) -> i32 { x + delta }\n')
+
+  const checks = [
+    [{ action: 'diff_impact', with_callers: true, with_tests: true }, /core_val/],
+    [{ action: 'dep_graph', paths: ['src/lib.rs'], direction: 'both' }, /core\.rs/],
+    [{ action: 'affected_tests', paths: ['src/core.rs'] }, /cargo test/],
+    [{ action: 'symbol_refs', symbol: 'core_val' }, /src\/lib\.rs/],
+    [{ action: 'repo_map', focus: ['src/lib.rs'] }, /run_app/],
+    [{ action: 'pack_context', paths: ['src/lib.rs', 'src/core.rs'] }, /core_val/],
+  ]
+  for (const [params, expectedRe] of checks) {
+    const out = await call(client, 'analyze', { cwd: dir, ...params })
+    assert.equal(Boolean(out.isError), false, `${params.action}: ${text(out)}`)
+    assert.match(text(out), expectedRe, `${params.action}: ${text(out)}`)
+  }
+  const bad = await call(client, 'analyze', { cwd: dir, action: 'bogus_action' })
+  assert.equal(bad.isError, true, text(bad))
+})
+
+test('oversized batch_search output spills to a read-only file under sandbox AGYRS_PLUGIN_DATA/results', options, async t => {
+  const { client, dir, pluginData } = await connect(t)
+  const makeRows = (start, end) =>
+    Array.from({ length: end - start }, (_, idx) => {
+      const tag = String(start + idx).padStart(3, '0')
+      return `// SPILL_ROW_${tag} ${'x'.repeat(90)}`
+    }).join('\n')
+  writeFileSync(join(dir, 'big_a.rs'), `${makeRows(0, 90)}\n`)
+  writeFileSync(join(dir, 'big_b.rs'), `${makeRows(90, 180)}\n`)
+
+  const out = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'text', pattern: 'SPILL_ROW_', max_results: 200 }],
+  })
+  assert.equal(Boolean(out.isError), false, text(out))
+  assert.ok(Buffer.byteLength(text(out), 'utf8') <= 9800, text(out))
+  const match = text(out).match(/\[full output spilled \([^)]+\): ([^\n]+?) — read ranges with read_file\]/)
+  assert.ok(match, `expected spill footer in:\n${text(out)}`)
+  const spillPath = match[1].trim()
+  t.after(() => {
+    try { chmodSync(spillPath, 0o666) } catch {}
+  })
+
+  const normResultsDir = realpathSync.native(join(pluginData, 'results')).toLowerCase()
+  const normSpillPath = realpathSync.native(spillPath).toLowerCase()
+  assert.ok(normSpillPath.startsWith(normResultsDir), `${spillPath} not under ${normResultsDir}`)
+  assert.equal((statSync(spillPath).mode & 0o200), 0, `expected read-only mode on ${spillPath}`)
+  const fullSpill = readFileSync(spillPath, 'utf8')
+  assert.match(fullSpill, /SPILL_ROW_000/)
+  assert.match(fullSpill, /SPILL_ROW_179/)
+})
+
+test('apply_edits supports replace_symbol and insert_symbol before/after while preserving CRLF', options, async t => {
+  const { client, dir } = await connect(t)
+  const file = join(dir, 'mod.rs')
+  writeFileSync(
+    file,
+    'pub fn alpha(x: i32) -> i32 {\r\n    x + 1\r\n}\r\n\r\npub fn beta(y: i32) -> i32 {\r\n    y * 2\r\n}\r\n',
+  )
+
+  const applied = await call(client, 'apply_edits', {
+    cwd: dir,
+    edits: [
+      { path: 'mod.rs', replace_symbol: 'alpha', replacement: 'pub fn alpha(x: i32) -> i32 {\n    x + 10\n}' },
+      { path: 'mod.rs', insert_symbol: 'beta', insert: 'before', replacement: '// before beta' },
+      { path: 'mod.rs', insert_symbol: 'beta', insert: 'after', replacement: 'pub fn gamma() -> i32 {\n    42\n}' },
+    ],
+  })
+  assert.equal(Boolean(applied.isError), false, text(applied))
+  assert.equal(
+    readFileSync(file, 'utf8'),
+    'pub fn alpha(x: i32) -> i32 {\r\n    x + 10\r\n}\r\n\r\n// before beta\r\npub fn beta(y: i32) -> i32 {\r\n    y * 2\r\n}\r\npub fn gamma() -> i32 {\r\n    42\r\n}\r\n',
+  )
+
+  const overlap = await call(client, 'apply_edits', {
+    cwd: dir,
+    edits: [
+      { path: 'mod.rs', replace_symbol: 'beta', replacement: 'pub fn beta() {}' },
+      { path: 'mod.rs', insert_symbol: 'beta', insert: 'before', replacement: '// nope' },
+    ],
+  })
+  assert.equal(overlap.isError, true, text(overlap))
+  assert.match(text(overlap), /\[effects: none\]/)
+})
+
+test('persistent PLUGIN_DATA checkpoints survive --hot-reload and roll back on new worker', options, async t => {
+  const { client, pluginDir, dir, state, pluginData } = await connectHotReloadPlugin(t)
+  const markRes = await call(client, 'checkpoint', { cwd: dir, action: 'mark', label: 'before-reload' })
+  assert.equal(Boolean(markRes.isError), false, text(markRes))
+  const editRes = await call(client, 'apply_edits', editRequest(dir))
+  assert.equal(Boolean(editRes.isError), false, text(editRes))
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), edited)
+  assert.ok(existsSync(join(pluginData, 'checkpoints')), 'expected persisted checkpoints dir under PLUGIN_DATA')
+
+  const st1 = runReloadCli(state, ['--plugin-dir', pluginDir, '--status'])
+  const oldWorkerPid = st1.json.results[0].worker_pid
+  const reloaded = runReloadCli(state, ['--plugin-dir', pluginDir, '--force'])
+  assert.equal(reloaded.status, 0, JSON.stringify(reloaded.json))
+  assert.notEqual(reloaded.json.new_worker_pid, oldWorkerPid)
+  await until(() => !pidAlive(oldWorkerPid), 5000, 'old worker survived reload')
+
+  const listAfter = await call(client, 'checkpoint', { cwd: dir, action: 'list' })
+  assert.equal(Boolean(listAfter.isError), false, text(listAfter))
+  assert.match(text(listAfter), /before-reload/)
+
+  const rolledBack = await call(client, 'checkpoint', { cwd: dir, action: 'rollback', target: 'before-reload' })
+  assert.equal(Boolean(rolledBack.isError), false, text(rolledBack))
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+})
+
+test('exec output-side secret redaction masks credentials even with AGYRS_SHELL_SCRUB_ENV=0', options, async t => {
+  const secretEnv = 'super_secret_env_token_987654'
+  const { client, dir } = await connect(t, [], tmpdir(), {
+    AGYRS_SHELL_SCRUB_ENV: '0',
+    AGYRS_SHELL_REDACT_OUTPUT: '1',
+    MY_API_TOKEN: secretEnv,
+  })
+  writeFileSync(join(dir, 'emit-secret.cjs'), [
+    "const v = process.env.MY_API_TOKEN || ''",
+    "console.log('len=' + v.length)",
+    "console.log('env=' + v)",
+    "console.log('pat=' + 'ghp_' + '1234567890abcdef1234567890')",
+  ].join('\n'))
+  const res = await shell(client, 'exec', {
+    cwd: dir,
+    command: 'node emit-secret.cjs',
+  })
+  assert.equal(res.exit_code, 0)
+  assert.match(res.stdout, new RegExp(`len=${secretEnv.length}`), 'child process must receive un-scrubbed credential')
+  assert.ok(!res.stdout.includes(secretEnv), `env secret leaked in stdout: ${res.stdout}`)
+  assert.ok(!res.stdout.includes('ghp_1234567890abcdef1234567890'), `token leaked in stdout: ${res.stdout}`)
+  assert.match(res.stdout, /env=\[REDACTED\]/)
+  assert.match(res.stdout, /pat=\[REDACTED\]/)
+})
+
+test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, checkpoints, AST notices, and git drift', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-hooks-e2e-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-hooks-e2e-state-'))
+  const roDir = join(dir, 'ro')
+  const srcDir = join(dir, 'src')
+  const gitRefsHeads = join(dir, '.git', 'refs', 'heads')
+  mkdirSync(roDir, { recursive: true })
+  mkdirSync(srcDir, { recursive: true })
+  mkdirSync(gitRefsHeads, { recursive: true })
+  const secretFile = join(roDir, 'secret.txt')
+  const gitConfig = join(dir, '.git', 'config')
+  const libRs = join(srcDir, 'lib.rs')
+  writeFileSync(secretFile, 'keep\n')
+  writeFileSync(gitConfig, '[core]\n\tbare = false\n')
+  writeFileSync(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  writeFileSync(join(gitRefsHeads, 'main'), '0000000000000000000000000000000000000001\n')
+  writeFileSync(libRs, 'pub fn ok() -> i32 { 1 }\n')
+
+  const client = new NativeStdioMcpClient({ name: 'hooks-e2e', version: '1' })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+
+  const isoEnv = buildIsolatedEnv(state, { AGYRS_NO_IPC: '0' })
+  await client.connect({
+    command: executable,
+    args: ['mcp', '--ipc', '--workspace', dir, '--read-only-dir', roDir],
+    cwd: dir,
+    env: isoEnv,
+  })
+  const discPath = join(state, 'ipc', `session-${client.proc.pid}.json`)
+  await until(() => existsSync(discPath), 5000, 'missing IPC discovery file')
+
+  const convId = 'conv-hooks-e2e'
+  for (const guardedPath of [secretFile, gitConfig]) {
+    const denyOut = spawnSync(executable, ['hook-pre-tool'], {
+      cwd: dir,
+      env: isoEnv,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+      input: JSON.stringify({
+        toolCall: { id: 'call-deny', name: 'write_file', args: { Path: guardedPath } },
+        workspacePaths: [dir],
+        conversationId: convId,
+      }),
+    })
+    assert.equal(denyOut.status, 0, denyOut.stderr)
+    const denyJson = JSON.parse(denyOut.stdout.trim())
+    assert.equal(denyJson.decision, 'deny', `${guardedPath}: ${denyOut.stdout}`)
+  }
+
+  const editPayload = JSON.stringify({
+    toolCall: { id: 'call-edit-1', name: 'edit_file', args: { Path: libRs } },
+    workspacePaths: [dir],
+    conversationId: convId,
+  })
+  const allowOut = spawnSync(executable, ['hook-pre-tool'], {
+    cwd: dir, env: isoEnv, encoding: 'utf8', windowsHide: true, timeout: 5000, input: editPayload,
+  })
+  assert.equal(allowOut.status, 0, allowOut.stderr)
+  assert.equal(JSON.parse(allowOut.stdout.trim()).decision, 'allow')
+  const hookStateDir = join(state, 'plugin-data', 'hook-state')
+  assert.ok(
+    readdirSync(hookStateDir).some(name => name.startsWith('pending-') && name.endsWith('.json')),
+    'hook-pre-tool must capture pending before-snapshot',
+  )
+
+  writeFileSync(libRs, 'pub fn ok() -> i32 {\n')
+  const postOut = spawnSync(executable, ['hook-post-tool'], {
+    cwd: dir, env: isoEnv, encoding: 'utf8', windowsHide: true, timeout: 5000, input: editPayload,
+  })
+  assert.equal(postOut.status, 0, postOut.stderr)
+  assert.deepEqual(JSON.parse(postOut.stdout.trim()), {})
+
+  const inv1 = spawnSync(executable, ['hook-pre-invocation'], {
+    cwd: dir,
+    env: isoEnv,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5000,
+    input: JSON.stringify({ invocationNum: 1, workspacePaths: [dir], conversationId: convId }),
+  })
+  assert.equal(inv1.status, 0, inv1.stderr)
+  const inv1Json = JSON.parse(inv1.stdout.trim())
+  assert.match(inv1Json.injectSteps?.[0]?.systemMessage?.systemMessage || '', /src\/lib\.rs/)
+
+  const inv1Repeat = spawnSync(executable, ['hook-pre-invocation'], {
+    cwd: dir,
+    env: isoEnv,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5000,
+    input: JSON.stringify({ invocationNum: 1, workspacePaths: [dir], conversationId: convId }),
+  })
+  assert.equal(inv1Repeat.status, 0, inv1Repeat.stderr)
+  assert.deepEqual(JSON.parse(inv1Repeat.stdout.trim()), {})
+
+  const rbOut = spawnSync(executable, ['checkpoint', '--cwd', dir, '--session-id', convId, 'rollback', 'last'], {
+    cwd: dir, env: isoEnv, encoding: 'utf8', windowsHide: true, timeout: 5000,
+  })
+  assert.equal(rbOut.status, 0, rbOut.stderr)
+  assert.equal(readFileSync(libRs, 'utf8'), 'pub fn ok() -> i32 { 1 }\n')
+
+  const driftInput = JSON.stringify({ invocationNum: 0, workspacePaths: [dir], conversationId: 'conv-drift-e2e' })
+  const driftSeed = spawnSync(executable, ['hook-pre-invocation'], {
+    cwd: dir, env: isoEnv, encoding: 'utf8', windowsHide: true, timeout: 5000, input: driftInput,
+  })
+  assert.equal(driftSeed.status, 0, driftSeed.stderr)
+  assert.deepEqual(JSON.parse(driftSeed.stdout.trim()), {})
+
+  writeFileSync(join(gitRefsHeads, 'main'), '0000000000000000000000000000000000000002\n')
+  const driftHit = spawnSync(executable, ['hook-pre-invocation'], {
+    cwd: dir, env: isoEnv, encoding: 'utf8', windowsHide: true, timeout: 5000, input: driftInput,
+  })
+  assert.equal(driftHit.status, 0, driftHit.stderr)
+  const driftJson = JSON.parse(driftHit.stdout.trim())
+  assert.match(
+    driftJson.injectSteps?.[0]?.systemMessage?.systemMessage || '',
+    /External git\/workspace state changed/,
+  )
 })

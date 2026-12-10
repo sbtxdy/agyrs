@@ -55,6 +55,7 @@ define_error_codes! {
     ServerClosed => "SERVER_CLOSED",
     Cancelled => "CANCELLED",
     FileLockQueryFailed => "FILE_LOCK_QUERY_FAILED",
+    HostApprovalRequired => "HOST_APPROVAL_REQUIRED",
 }
 
 impl ErrorCode {
@@ -81,7 +82,8 @@ impl ErrorCode {
             | Self::ExecQueueTimeout
             | Self::ExecCancelled
             | Self::TooManyJobs
-            | Self::ServerClosed => true,
+            | Self::ServerClosed
+            | Self::HostApprovalRequired => true,
             Self::BatchFailFast
             | Self::BatchDepFailed
             | Self::BatchDeadline

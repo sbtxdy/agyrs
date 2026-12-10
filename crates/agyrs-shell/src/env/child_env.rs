@@ -12,9 +12,10 @@ use crate::shared::settings::{
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 const CHILD_ENV_CACHE_SLOTS: usize = 8;
+const MAX_RUNTIME_SECRET_VALUES: usize = 64;
 
 struct CachedChildEnv {
     hash: u64,
@@ -91,6 +92,7 @@ pub struct BuiltEnv {
     pub vars: Vec<(String, String)>,
     pub scrubbed_credentials: Vec<String>,
     pub path_conversion: bool,
+    pub runtime_secret_values: Arc<[String]>,
 }
 
 impl BuiltEnv {
@@ -375,10 +377,25 @@ pub fn build_child_env_from(
         table.set("MSYS_NO_PATHCONV", "1".to_string());
     }
 
+    let mut seen_secrets: HashSet<String> = HashSet::new();
+    let mut secret_values: Vec<String> = Vec::new();
+    for (k, v) in &table.vars {
+        if v.len() >= 8
+            && (is_credential_name(k) || has_url_credentials(v))
+            && seen_secrets.insert(v.clone())
+        {
+            secret_values.push(v.clone());
+            if secret_values.len() >= MAX_RUNTIME_SECRET_VALUES {
+                break;
+            }
+        }
+    }
+
     BuiltEnv {
         vars: table.vars,
         scrubbed_credentials,
         path_conversion,
+        runtime_secret_values: Arc::from(secret_values),
     }
 }
 

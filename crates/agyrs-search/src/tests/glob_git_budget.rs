@@ -222,7 +222,7 @@ async fn enforces_hard_byte_ceiling_and_broad_scan_tip() {
     let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 1_200,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..ToolRuntimeConfig::default()
     };
     let out_tight = run_batch_search(
         json!({

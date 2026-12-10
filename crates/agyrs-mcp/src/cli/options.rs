@@ -117,7 +117,7 @@ impl CommonCliFlags {
         ToolRuntimeConfig {
             inline_max_bytes: effective_max_bytes,
             call_timeout_secs: self.timeout_secs,
-            workspace_engine: None,
+            ..ToolRuntimeConfig::default()
         }
     }
 
@@ -277,6 +277,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
                     | "outline"
                     | "read"
                     | "verify"
+                    | "analyze"
                     | "diff-impact"
                     | "dep-graph"
                     | "affected-tests"
@@ -313,6 +314,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
             if matches!(
                 subcmd,
                 "outline"
+                    | "analyze"
                     | "diff-impact"
                     | "dep-graph"
                     | "affected-tests"
@@ -350,7 +352,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--contextLines" | "--context_lines" if matches!(subcmd, "search" | "read") => {
             Some("Hint: use '-C' / '--context'.")
         }
-        "--maxResults" | "--max_results" if matches!(subcmd, "search" | "refs") => {
+        "--maxResults" | "--max_results" if matches!(subcmd, "search" | "refs" | "analyze") => {
             Some("Hint: use '--max-results'.")
         }
         "--maxLineChars" | "--max_line_chars" if subcmd == "search" => {
@@ -377,8 +379,14 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--exportedOnly" | "--exported_only" if subcmd == "outline" => {
             Some("Hint: use '-e' / '--exported'.")
         }
-        "--exportedOnly" | "--exported_only" if subcmd == "repo-map" => {
+        "--exportedOnly" | "--exported_only" if matches!(subcmd, "repo-map" | "analyze") => {
             Some("Hint: use '--exported-only' or '--all-symbols'.")
+        }
+        "--skeletonFallback" | "--skeleton_fallback" if subcmd == "read" => {
+            Some("Hint: use '--skeleton-fallback'.")
+        }
+        "--sessionId" | "--session_id" if matches!(subcmd, "apply" | "checkpoint") => {
+            Some("Hint: use '--session-id <ID>'.")
         }
         "--dryRun" | "--dry_run" if matches!(subcmd, "apply" | "checkpoint") => {
             Some("Hint: use '--dry-run'.")
@@ -412,43 +420,49 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--maxVerifyChars" | "--max_verify_chars" if subcmd == "apply" => {
             Some("Hint: use '--max-verify-chars <N>'.")
         }
-        "--withTests" | "--with_tests" if subcmd == "diff-impact" => {
+        "--withTests" | "--with_tests" if matches!(subcmd, "diff-impact" | "analyze") => {
             Some("Hint: use '--with-tests'.")
         }
-        "--withCallers" | "--with_callers" if subcmd == "diff-impact" => {
+        "--withCallers" | "--with_callers" if matches!(subcmd, "diff-impact" | "analyze") => {
             Some("Hint: use '--with-callers' or '--no-callers'.")
         }
-        "--maxCallersPerSymbol" | "--max_callers_per_symbol" if subcmd == "diff-impact" => {
+        "--maxCallersPerSymbol" | "--max_callers_per_symbol"
+            if matches!(subcmd, "diff-impact" | "analyze") =>
+        {
             Some("Hint: use '--max-callers <N>'.")
         }
-        "--detectCycles" | "--detect_cycles" | "--detect-cycles" if subcmd == "dep-graph" => {
+        "--detectCycles" | "--detect_cycles" | "--detect-cycles"
+            if matches!(subcmd, "dep-graph" | "analyze") =>
+        {
             Some("Hint: use '--cycles' or '--no-cycles'.")
         }
-        "--includeExternal" | "--include_external" if subcmd == "dep-graph" => {
+        "--includeExternal" | "--include_external" if matches!(subcmd, "dep-graph" | "analyze") => {
             Some("Hint: use '--external'.")
         }
-        "--defFile" | "--def_file" if subcmd == "refs" => Some("Hint: use '--def-file <FILE>'."),
-        "--includeImports" | "--include_imports" if subcmd == "refs" => {
+        "--defFile" | "--def_file" if matches!(subcmd, "refs" | "analyze") => {
+            Some("Hint: use '--def-file <FILE>'.")
+        }
+        "--includeImports" | "--include_imports" if matches!(subcmd, "refs" | "analyze") => {
             Some("Hint: use '--imports' or '--no-imports'.")
         }
-        "--maxFiles" | "--max_files" if matches!(subcmd, "repo-map" | "pack") => {
+        "--maxFiles" | "--max_files" if matches!(subcmd, "repo-map" | "pack" | "analyze") => {
             Some("Hint: use '--max-files <N>'.")
         }
         "--excludeTests" | "--exclude_tests"
             if matches!(
                 subcmd,
-                "search" | "dep-graph" | "refs" | "repo-map" | "pack"
+                "search" | "dep-graph" | "refs" | "repo-map" | "pack" | "analyze"
             ) =>
         {
             Some("Hint: use '--exclude-tests'.")
         }
-        "--fromDeps" | "--from_deps" if subcmd == "pack" => {
+        "--fromDeps" | "--from_deps" if matches!(subcmd, "pack" | "analyze") => {
             Some("Hint: use '--from-deps[=<N>]' or '--deps'.")
         }
-        "--includeRdeps" | "--include_rdeps" if subcmd == "pack" => {
+        "--includeRdeps" | "--include_rdeps" if matches!(subcmd, "pack" | "analyze") => {
             Some("Hint: use '--include-rdeps'.")
         }
-        "--lineNumbers" | "--line_numbers" if subcmd == "pack" => {
+        "--lineNumbers" | "--line_numbers" if matches!(subcmd, "pack" | "analyze") => {
             Some("Hint: use '--line-numbers' or '--no-line-numbers'.")
         }
         "--gitTimeoutMs" | "--git_timeout_ms" if subcmd == "snapshot" => {

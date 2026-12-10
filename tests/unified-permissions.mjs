@@ -48,7 +48,7 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     const names = (await client.request("tools/list")).result.tools.map((tool) => tool.name);
     assert.deepEqual(names, ["apply_edits", "log_read"]);
     for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
-      for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verify_cwd: "." }]) {
+      for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verify_cwd: "." }, { format: true }]) {
         const out = await client.callTool(toolName, { ...base, ...options });
         assert.equal(out.isError, true);
         assert.match(out.text, /\[effects: none\]/);
@@ -56,9 +56,26 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
       }
     }
     for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
-      const dry = await client.callTool(toolName, { ...base, dry_run: true, verify: "echo checked" });
-      assert.equal(dry.isError, false, dry.text);
-      assert.equal(fs.existsSync(proof), false);
+      for (const extra of [{ verify: "echo checked" }, { format: true }]) {
+        const dry = await client.callTool(toolName, { ...base, dry_run: true, ...extra });
+        assert.equal(dry.isError, false, dry.text);
+        assert.equal(fs.existsSync(proof), false);
+      }
+    }
+    for (const mcpFlags of [["--profile", "code"], ["--tools", "apply_edits"]]) {
+      const restrictedClient = new McpClient(binary, ["mcp", "--workspace", cwd, ...mcpFlags], env);
+      try {
+        await restrictedClient.init();
+        const fmtDenied = await restrictedClient.callTool("apply_edits", { ...base, format: true });
+        assert.equal(fmtDenied.isError, true, `${mcpFlags.join(" ")}: ${fmtDenied.text}`);
+        assert.match(fmtDenied.text, /\[effects: none\]/);
+        assert.equal(fs.existsSync(proof), false);
+        const fmtDry = await restrictedClient.callTool("apply_edits", { ...base, dry_run: true, format: true });
+        assert.equal(fmtDry.isError, false, `${mcpFlags.join(" ")} dry_run: ${fmtDry.text}`);
+        assert.equal(fs.existsSync(proof), false);
+      } finally {
+        await restrictedClient.close();
+      }
     }
     for (const shellTool of ["log_read", "agyrs_agyrs_log_read"]) {
       const logRead = await client.callTool(shellTool, { log_id: "log-missing" });
@@ -74,11 +91,18 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     }
 
     const input = JSON.stringify(base);
+    const formatInput = JSON.stringify({ ...base, format: true });
     for (const flags of [["--profile", "code"], ["--tools", "apply_edits"]]) {
-      const out = runBin([...flags, "apply", "--json-stdin", "--verify", "echo checked", "--no-ipc"], { cwd, input });
-      assert.equal(out.status, 1);
-      assert.match(out.stderr + out.stdout, /\[effects: none\]/);
-      assert.equal(fs.existsSync(proof), false);
+      for (const [cliFlags, cliInput] of [
+        [["apply", "--json-stdin", "--verify", "echo checked", "--no-ipc"], input],
+        [["apply", "--json-stdin", "--format", "--no-ipc"], input],
+        [["apply", "--json-stdin", "--no-ipc"], formatInput],
+      ]) {
+        const out = runBin([...flags, ...cliFlags], { cwd, input: cliInput });
+        assert.equal(out.status, 1);
+        assert.match(out.stderr + out.stdout, /\[effects: none\]/);
+        assert.equal(fs.existsSync(proof), false);
+      }
     }
     // MCP host surface switches passed AFTER `apply` are usage errors (exit 2), not silently swallowed as host flags.
     for (const badFlags of [["--read-only"], ["--profile", "code"], ["--tools", "apply_edits"]]) {
@@ -86,19 +110,28 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
       assert.equal(bad.status, 2, `expected exit 2 for apply ${badFlags.join(" ")}, got ${bad.status}: ${bad.stderr}`);
       assert.equal(fs.existsSync(proof), false);
     }
-    const preview = runBin(["--profile", "code", "apply", "--json-stdin", "--dry-run", "--verify", "echo checked"], { cwd, input });
+    const preview = runBin(["--profile", "code", "apply", "--json-stdin", "--dry-run", "--verify", "echo checked", "--format"], { cwd, input });
     assert.equal(preview.status, 0, preview.stderr);
     const verifyCli = runBin(["--profile", "code", "verify", "--", "echo checked"], { cwd });
     assert.equal(verifyCli.status, 1);
     assert.match(verifyCli.stderr + verifyCli.stdout, /\[effects: none\]/);
     const record = await findSession(ipcDir);
-    const ipc = await callLegacyIpc(record, { ...base, verify: "echo checked" }, cwd);
-    assert.equal(ipc.is_error, true);
-    assert.match(ipc.text, /\[effects: none\]/);
-    const forwarded = runBin(["apply", "--json-stdin", "--verify", "echo checked"], { cwd, input, env });
-    assert.equal(forwarded.status, 1);
-    assert.match(forwarded.stderr + forwarded.stdout, /\[effects: none\]/);
-    assert.equal(fs.existsSync(proof), false);
+    for (const rejectedArgs of [{ ...base, verify: "echo checked" }, { ...base, format: true }]) {
+      const ipc = await callLegacyIpc(record, rejectedArgs, cwd);
+      assert.equal(ipc.is_error, true);
+      assert.match(ipc.text, /\[effects: none\]/);
+      assert.equal(fs.existsSync(proof), false);
+    }
+    for (const [cliArgs, cliInput] of [
+      [["apply", "--json-stdin", "--verify", "echo checked"], input],
+      [["apply", "--json-stdin", "--format"], input],
+      [["apply", "--json-stdin"], formatInput],
+    ]) {
+      const forwarded = runBin(cliArgs, { cwd, input: cliInput, env });
+      assert.equal(forwarded.status, 1);
+      assert.match(forwarded.stderr + forwarded.stdout, /\[effects: none\]/);
+      assert.equal(fs.existsSync(proof), false);
+    }
     const write = await client.callTool("apply_edits", base);
     assert.equal(write.isError, false, write.text);
     assert.equal(fs.readFileSync(proof, "utf8"), "verified");

@@ -241,16 +241,16 @@ async fn handshake_tools_list_prompts_and_protocol_errors() {
             let plist = client.request("prompts/list", json!({})).await;
             assert_eq!(
                 plist["result"]["prompts"][0]["name"],
-                json!("agyrs-shell-guide")
+                json!("agyrs-edit-shell-guide")
             );
             let pget = client
-                .request("prompts/get", json!({ "name": "agyrs-shell-guide" }))
+                .request("prompts/get", json!({ "name": "agyrs-edit-shell-guide" }))
                 .await;
             let guide = pget["result"]["messages"][0]["content"]["text"]
                 .as_str()
                 .unwrap();
-            assert!(guide.starts_with("# agyrs-shell"));
-            for tool_name in TOOL_NAMES {
+            assert!(guide.starts_with("# agyrs-edit-shell"));
+            for tool_name in ["exec", "exec_batch", "log_read"] {
                 assert!(
                     guide.contains(&format!("`{tool_name}`")),
                     "guide missing {tool_name}"
@@ -999,7 +999,7 @@ async fn resources_expose_embedded_skill_only_with_empty_templates_and_strict_er
             assert_eq!(res0.len(), 1);
             let skill_entry = res0
                 .iter()
-                .find(|r| r["uri"] == json!("skill://agyrs-shell/SKILL.md"))
+                .find(|r| r["uri"] == json!("skill://agyrs-edit-shell/SKILL.md"))
                 .expect("static skill resource must be listed");
             assert_eq!(skill_entry["mimeType"], json!("text/markdown"));
             assert_eq!(skill_entry["size"], json!(EMBEDDED_SKILL_MD.len()));
@@ -1009,12 +1009,12 @@ async fn resources_expose_embedded_skill_only_with_empty_templates_and_strict_er
             let skill_read = client
                 .request(
                     "resources/read",
-                    json!({ "uri": "skill://agyrs-shell/SKILL.md" }),
+                    json!({ "uri": "skill://agyrs-edit-shell/SKILL.md" }),
                 )
                 .await;
             assert_eq!(
                 skill_read["result"]["contents"][0]["uri"],
-                json!("skill://agyrs-shell/SKILL.md")
+                json!("skill://agyrs-edit-shell/SKILL.md")
             );
             assert_eq!(
                 skill_read["result"]["contents"][0]["mimeType"],
@@ -1039,7 +1039,7 @@ async fn resources_expose_embedded_skill_only_with_empty_templates_and_strict_er
             let list1 = client.request("resources/list", json!({})).await;
             let res1 = list1["result"]["resources"].as_array().unwrap();
             assert_eq!(res1.len(), 1);
-            assert_eq!(res1[0]["uri"], json!("skill://agyrs-shell/SKILL.md"));
+            assert_eq!(res1[0]["uri"], json!("skill://agyrs-edit-shell/SKILL.md"));
 
             let live_job_uri = format!("agyrs-shell://logs/{job_id}");
             let live_job_query_uri =
@@ -1137,7 +1137,7 @@ async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
         let skill_read = client
             .request(
                 "resources/read",
-                json!({ "uri": "skill://agyrs-shell/SKILL.md" }),
+                json!({ "uri": "skill://agyrs-edit-shell/SKILL.md" }),
             )
             .await;
         assert_eq!(skill_read["result"]["resultType"], "complete");

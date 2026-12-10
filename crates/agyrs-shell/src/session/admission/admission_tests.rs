@@ -331,3 +331,49 @@ async fn pwsh_admission_probes_real_python_and_demotes_windowsapps_on_path() {
         entries[wa_pos]
     );
 }
+
+#[tokio::test]
+async fn admit_execution_with_policy_blocks_high_risk_and_allows_quoted_echo() {
+    let base = std::env::temp_dir().join(format!("agyrs-admit-pol-{}", uuid::Uuid::new_v4()));
+    let ro = base.join("ro");
+    std::fs::create_dir_all(&ro).expect("mkdir ro");
+    let ws = StaticWorkspaceProvider::new(base.clone());
+
+    for cmd in ["git clean -fd", "echo evil > ro/secret.txt"] {
+        let req = sample_req(cmd, None);
+        let out = super::admit_execution_with_policy(
+            &req,
+            &ws,
+            &AuditTarget::Disabled,
+            std::slice::from_ref(&ro),
+            CancellationToken::new(),
+            CancellationToken::new(),
+        )
+        .await;
+        match out {
+            AdmissionOutcome::Rejected(val) => {
+                assert_eq!(val["error_code"], "HOST_APPROVAL_REQUIRED", "{val}");
+                let hint = val["hint"].as_str().unwrap_or("");
+                assert!(hint.contains("Blocked high-risk command"), "{hint}");
+                assert!(hint.contains("run_command"), "{hint}");
+            }
+            AdmissionOutcome::Admitted(_) => panic!("expected HOST_APPROVAL_REQUIRED for {cmd}"),
+        }
+    }
+
+    let safe = sample_req("echo \"git push\"", None);
+    let safe_out = super::admit_execution_with_policy(
+        &safe,
+        &ws,
+        &AuditTarget::Disabled,
+        std::slice::from_ref(&ro),
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    if let AdmissionOutcome::Rejected(val) = safe_out {
+        assert_ne!(val["error_code"], "HOST_APPROVAL_REQUIRED", "{val}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

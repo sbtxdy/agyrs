@@ -9,6 +9,7 @@ use std::fmt::Write;
 pub(super) struct SliceMember {
     order: usize,
     is_symbol: bool,
+    symbol_span: Option<(usize, usize)>,
     start: usize,
     end: usize,
     anchor: usize,
@@ -22,6 +23,7 @@ struct ResolvedRange {
     anchor: usize,
     hit: Option<usize>,
     label: String,
+    symbol_span: Option<(usize, usize)>,
 }
 
 pub(super) struct MergedSelectors {
@@ -57,6 +59,12 @@ pub(super) struct Window {
 impl Window {
     pub(super) fn has_symbol(&self) -> bool {
         self.members.iter().any(|m| m.is_symbol)
+    }
+    pub(super) fn symbol_spans(&self) -> Vec<(usize, usize)> {
+        self.members.iter().filter_map(|m| m.symbol_span).collect()
+    }
+    pub(super) fn was_stopped(&self) -> bool {
+        self.stopped
     }
     pub(super) fn orders(&self) -> Vec<usize> {
         self.members.iter().map(|m| m.order).collect()
@@ -172,6 +180,7 @@ fn resolve_symbol_selector(
         anchor: sym.start_line,
         hit: None,
         label: name.to_owned(),
+        symbol_span: Some((sym.start_line, sym.end_line)),
     })
 }
 
@@ -206,9 +215,14 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
     ranges.sort_by_key(|r| r.start);
     let mut merged: Vec<Window> = Vec::new();
     for r in ranges {
-        if let Some(last) = merged.last_mut()
-            && r.start <= last.end.saturating_add(3)
-        {
+        let should_merge = merged.last().is_some_and(|last| {
+            if last.has_symbol() || r.has_symbol() {
+                r.start <= last.end
+            } else {
+                r.start <= last.end.saturating_add(3)
+            }
+        });
+        if should_merge && let Some(last) = merged.last_mut() {
             last.order = last.order.min(r.order);
             last.end = last.end.max(r.end);
             last.anchor = last.anchor.max(r.anchor);
@@ -222,11 +236,22 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
     merged
 }
 
+#[cfg(test)]
 pub(super) fn merge_selectors(
     items: &[(usize, Selector)],
     symbols: &[OutlineSymbol],
     rust_source: Option<&str>,
     byte_cap: usize,
+) -> MergedSelectors {
+    merge_selectors_with_window_cap(items, symbols, rust_source, byte_cap, byte_cap)
+}
+
+pub(super) fn merge_selectors_with_window_cap(
+    items: &[(usize, Selector)],
+    symbols: &[OutlineSymbol],
+    rust_source: Option<&str>,
+    window_byte_cap: usize,
+    ambiguity_byte_cap: usize,
 ) -> MergedSelectors {
     let mut members = Vec::new();
     let mut errors = Vec::new();
@@ -238,6 +263,7 @@ pub(super) fn merge_selectors(
                 anchor: *start,
                 hit: None,
                 label: format!("from L{start}"),
+                symbol_span: None,
             }),
             Selector::Range(start, end) => Ok(ResolvedRange {
                 start: *start,
@@ -245,6 +271,7 @@ pub(super) fn merge_selectors(
                 anchor: *start,
                 hit: None,
                 label: format!("L{start}-L{end}"),
+                symbol_span: None,
             }),
             Selector::Around { line, radius } => Ok(ResolvedRange {
                 start: line.saturating_sub(*radius).max(1),
@@ -252,6 +279,7 @@ pub(super) fn merge_selectors(
                 anchor: *line,
                 hit: Some(*line),
                 label: format!("around L{line}"),
+                symbol_span: None,
             }),
             Selector::Symbol {
                 name,
@@ -263,7 +291,7 @@ pub(super) fn merge_selectors(
                 kind.as_deref(),
                 symbols,
                 rust_source,
-                byte_cap,
+                ambiguity_byte_cap,
             ),
         };
         let range = match resolved {
@@ -276,6 +304,7 @@ pub(super) fn merge_selectors(
         members.push(SliceMember {
             order: *index,
             is_symbol: matches!(selector, Selector::Symbol { .. }),
+            symbol_span: range.symbol_span,
             start: range.start,
             end: range.end,
             anchor: range.anchor,
@@ -284,7 +313,7 @@ pub(super) fn merge_selectors(
         });
     }
     MergedSelectors {
-        windows: merge_members(members, byte_cap),
+        windows: merge_members(members, window_byte_cap),
         errors,
     }
 }
@@ -356,12 +385,19 @@ impl Scan {
             let mut has_unbridged_gap = false;
             if let Some(first) = ok_members.first() {
                 let mut prev_end = first.end;
+                let mut prev_has_symbol = first.is_symbol;
                 for m in &ok_members[1..] {
-                    if m.start > prev_end.saturating_add(3) {
+                    let limit = if prev_has_symbol || m.is_symbol {
+                        prev_end
+                    } else {
+                        prev_end.saturating_add(3)
+                    };
+                    if m.start > limit {
                         has_unbridged_gap = true;
                         break;
                     }
                     prev_end = prev_end.max(m.end);
+                    prev_has_symbol |= m.is_symbol;
                 }
             }
             if w.stopped || has_unbridged_gap {

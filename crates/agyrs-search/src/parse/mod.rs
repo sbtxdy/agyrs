@@ -120,6 +120,50 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
                 bad.push("with_stats");
             }
         }
+        SearchQueryType::Fuzzy => {
+            if query.multiline {
+                bad.push("multiline");
+            }
+            if query.context_lines > 0 {
+                bad.push("context_lines");
+            }
+            if query.word_boundary {
+                bad.push("word_boundary");
+            }
+            if query.enclosing {
+                bad.push("enclosing");
+            }
+            if query.definition_body {
+                bad.push("definition_body");
+            }
+            if query.enclosing_role != EnclosingRole::All {
+                bad.push("enclosing_role");
+            }
+            if query.exclude_comments {
+                bad.push("exclude_comments");
+            }
+            if query.exclude_strings {
+                bad.push("exclude_strings");
+            }
+            if query.encoding != RequestedEncoding::Auto {
+                bad.push("encoding");
+            }
+            if query.with_stats {
+                bad.push("with_stats");
+            }
+            if query.kind != GlobKind::File {
+                bad.push("kind");
+            }
+            if query.output_mode != OutputMode::Content {
+                bad.push("output_mode");
+            }
+            if query.sort_by != SortBy::Path {
+                bad.push("sort_by");
+            }
+            if query.case_sensitive_explicit {
+                bad.push("case_sensitive");
+            }
+        }
     }
     bad
 }
@@ -131,7 +175,12 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
             EXAMPLE_BATCH_SEARCH,
         ));
     }
-    if query.kind != GlobKind::File && query.query_type != SearchQueryType::Glob {
+    if query.kind != GlobKind::File
+        && !matches!(
+            query.query_type,
+            SearchQueryType::Glob | SearchQueryType::Fuzzy
+        )
+    {
         return Err("kind is only supported for type: \"glob\" queries".to_string());
     }
     if query.path.as_deref().is_some_and(str::is_empty) {
@@ -177,6 +226,7 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
             SearchQueryType::Text | SearchQueryType::Regex => {
                 "with_stats is only supported for type: \"glob\" queries"
             }
+            SearchQueryType::Fuzzy => "fuzzy only matches file paths/names",
         };
         return Err(format!(
             "Parameter(s) not supported for type: \"{type_name}\" queries: {list} ({hint})"

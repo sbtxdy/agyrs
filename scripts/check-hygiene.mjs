@@ -1557,12 +1557,26 @@ function loadRustSsot() {
     );
   }
 
+  const defaultUnifiedShellTools = parseRustStringSlice(
+    appRegistrySrc,
+    "DEFAULT_UNIFIED_SHELL_TOOLS",
+    appRegistryRel
+  );
+  if (!defaultUnifiedShellTools || defaultUnifiedShellTools.length === 0) {
+    addError(
+      "SSOT_TOOLS_PARSE",
+      `Could not parse DEFAULT_UNIFIED_SHELL_TOOLS from ${appRegistryRel}`,
+      `Keep pub const DEFAULT_UNIFIED_SHELL_TOOLS in ${appRegistryRel} or update scripts/check-hygiene.mjs.`
+    );
+  }
+
   return {
     defaultInlineMaxBytes,
     defaultPluginPreviewBytes,
     codeTools,
     ipcOnlyCodeTools,
     shellTools,
+    defaultUnifiedShellTools: defaultUnifiedShellTools ?? [],
     codeEager,
     shellEager,
   };
@@ -2011,7 +2025,7 @@ function checkReachableExitsAndProvenance(ssot) {
 
   // 5c. Check the installer's actual catalogs, eager routing and limits against the Rust registry.
   const syncPs1Path = path.join(ROOT, "scripts", "sync-plugin.ps1");
-  const expectedUnifiedTools = [...ssot.codeTools, ...ssot.shellTools];
+  const expectedUnifiedTools = [...ssot.codeTools, ...ssot.defaultUnifiedShellTools];
   const expectedUnifiedEager = [...ssot.codeEager, ...ssot.shellEager];
   const winTplPath = path.join(ROOT, "plugin", "mcp_config.template.json");
   if (fs.existsSync(winTplPath)) {
@@ -2035,11 +2049,25 @@ function checkReachableExitsAndProvenance(ssot) {
         `Set AGYRS_SHELL_DEFAULT_PREVIEW_BYTES to "${ssot.defaultPluginPreviewBytes}" in plugin/mcp_config.template.json.`
       );
     }
-    if (env.AGYRS_SHELL_SCRUB_ENV !== "1") {
+    if (env.AGYRS_SHELL_SCRUB_ENV !== "0") {
       addError(
         "TEMPLATE_SCRUB_ENV_DRIFT",
-        `plugin/mcp_config.template.json AGYRS_SHELL_SCRUB_ENV=${JSON.stringify(env.AGYRS_SHELL_SCRUB_ENV)} (expected "1")`,
-        'Keep AGYRS_SHELL_SCRUB_ENV set to "1" by default in plugin/mcp_config.template.json.'
+        `plugin/mcp_config.template.json AGYRS_SHELL_SCRUB_ENV=${JSON.stringify(env.AGYRS_SHELL_SCRUB_ENV)} (expected "0")`,
+        'Keep AGYRS_SHELL_SCRUB_ENV set to "0" by default in plugin/mcp_config.template.json.'
+      );
+    }
+    if (env.AGYRS_SHELL_REDACT_OUTPUT !== "1") {
+      addError(
+        "TEMPLATE_REDACT_OUTPUT_DRIFT",
+        `plugin/mcp_config.template.json AGYRS_SHELL_REDACT_OUTPUT=${JSON.stringify(env.AGYRS_SHELL_REDACT_OUTPUT)} (expected "1")`,
+        'Keep AGYRS_SHELL_REDACT_OUTPUT set to "1" by default in plugin/mcp_config.template.json.'
+      );
+    }
+    if (env.AGYRS_SHELL_REQUIRE_CWD !== "0") {
+      addError(
+        "TEMPLATE_REQUIRE_CWD_DRIFT",
+        `plugin/mcp_config.template.json AGYRS_SHELL_REQUIRE_CWD=${JSON.stringify(env.AGYRS_SHELL_REQUIRE_CWD)} (expected "0")`,
+        'Keep AGYRS_SHELL_REQUIRE_CWD set to "0" by default in plugin/mcp_config.template.json.'
       );
     }
     const tplTools = Object.keys(agyrsSrv.tools ?? {});
@@ -2049,7 +2077,7 @@ function checkReachableExitsAndProvenance(ssot) {
         addError(
           "TEMPLATE_UNKNOWN_TOOL",
           `plugin/mcp_config.template.json lists unknown tool \`${name}\` in tools`,
-          "Keep plugin/mcp_config.template.json tools keys within Rust TOOL_SPECS + TOOL_NAMES."
+          "Keep plugin/mcp_config.template.json tools keys within default enabled Rust TOOL_SPECS + DEFAULT_UNIFIED_SHELL_TOOLS."
         );
       }
     }
@@ -2085,8 +2113,8 @@ function checkReachableExitsAndProvenance(ssot) {
         "SYNC_TOOL_DRIFT",
         "scripts/sync-plugin.ps1 default $ShellTools disagrees with Rust SSOT",
         psShellTools,
-        ssot.shellTools,
-        "Align [string]$ShellTools in scripts/sync-plugin.ps1 with crates/agyrs-shell/src/shared/tools.rs TOOL_NAMES."
+        ssot.defaultUnifiedShellTools,
+        "Align [string]$ShellTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs DEFAULT_UNIFIED_SHELL_TOOLS."
       );
       assertExactStringSet(
         "SYNC_EAGER_DRIFT",
@@ -2125,6 +2153,16 @@ function checkReachableExitsAndProvenance(ssot) {
         psDefaultShellEager,
         ssot.shellEager,
         "Align $DefaultShellEagerTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs."
+      );
+    }
+    const psDefaultShellTools = parsePsStringArray(syncRaw, "DefaultShellTools", "scripts/sync-plugin.ps1");
+    if (psDefaultShellTools) {
+      assertExactStringSet(
+        "SYNC_TOOL_DRIFT",
+        "scripts/sync-plugin.ps1 $DefaultShellTools disagrees with Rust SSOT",
+        psDefaultShellTools,
+        ssot.defaultUnifiedShellTools,
+        "Align $DefaultShellTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs DEFAULT_UNIFIED_SHELL_TOOLS."
       );
     }
     const psValidShell = parsePsStringArray(syncRaw, "ValidShellTools", "scripts/sync-plugin.ps1");
@@ -2178,6 +2216,20 @@ function checkReachableExitsAndProvenance(ssot) {
         "SYNC_SCRUB_ENV_DRIFT",
         'scripts/sync-plugin.ps1 must support both enabling ("1") and disabling ("0") AGYRS_SHELL_SCRUB_ENV',
         'Keep both AGYRS_SHELL_SCRUB_ENV="1" (-ScrubEnv) and "0" (-ScrubEnv:$false) branches in scripts/sync-plugin.ps1.'
+      );
+    }
+    if (!syncRaw.includes('$envMap["AGYRS_SHELL_REDACT_OUTPUT"] = "1"')) {
+      addError(
+        "SYNC_REDACT_OUTPUT_DRIFT",
+        'scripts/sync-plugin.ps1 must set AGYRS_SHELL_REDACT_OUTPUT="1" by default',
+        'Set $envMap["AGYRS_SHELL_REDACT_OUTPUT"] = "1" in scripts/sync-plugin.ps1.'
+      );
+    }
+    if (!syncRaw.includes('$envMap["AGYRS_SHELL_REQUIRE_CWD"] = "0"')) {
+      addError(
+        "SYNC_REQUIRE_CWD_DRIFT",
+        'scripts/sync-plugin.ps1 must set AGYRS_SHELL_REQUIRE_CWD="0" by default',
+        'Set $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "0" in scripts/sync-plugin.ps1.'
       );
     }
   }
@@ -2283,8 +2335,17 @@ function checkDocDriftAndOrphans() {
       fix: "Diagnostics are CLI-only (`agyrs doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
     },
     {
-      re: /\b(?:agyrs-code|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
+      re: /\b(?:agyrs-code(?!-intel)|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
       fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
+    },
+    {
+      re: /(?:skills\/agyrs-(?:recon|atomic-refactor|cli|shell)|skill:\/\/agyrs-(?:recon|atomic-refactor|cli|shell)|\bagyrs-(?:recon|atomic-refactor|cli|shell)-guide)\b/i,
+      fix: "Replace retired skill path/URI/guide references (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
+    },
+    {
+      re: /\bagyrs-(?:recon|atomic-refactor|cli)\b/i,
+      exclude: new Set(["scripts/sync-plugin.ps1", "scripts/verify-install.mjs"]),
+      fix: "Replace retired skill names (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
     },
     {
       re: /\b(?:wsl[-_]doctor|WSL\s*2)\b|--check-wsl\b/i,

@@ -3,6 +3,9 @@
 use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;
 use super::catalog::{LoadedFileContent, read_and_decode_for_index, walk_workspace_catalog};
+use super::disk_cache::{
+    self, DiskCacheEntry, DiskCacheWriteEntry, is_disk_cache_enabled, resolve_disk_cache_dir,
+};
 use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
 use crate::paths::find_git_root;
@@ -166,6 +169,23 @@ impl RepoHandle {
         scopes: &[SearchContentScope],
         due_attempts: &HashMap<PathBuf, u8>,
     ) {
+        self.full_catalog_sync_with_cache_dir(
+            watcher_active,
+            load_content,
+            scopes,
+            due_attempts,
+            None,
+        );
+    }
+
+    pub(super) fn full_catalog_sync_with_cache_dir(
+        &self,
+        watcher_active: bool,
+        load_content: bool,
+        scopes: &[SearchContentScope],
+        due_attempts: &HashMap<PathBuf, u8>,
+        explicit_cache_dir: Option<&std::path::Path>,
+    ) {
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
         let in_git_repo = find_git_root(&self.root).is_some();
         let walked = walk_workspace_catalog(&self.root, in_git_repo);
@@ -209,11 +229,30 @@ impl RepoHandle {
             )
         };
 
+        let cache_dir: Option<PathBuf> = if let Some(dir) = explicit_cache_dir {
+            Some(dir.to_path_buf())
+        } else if load_content && scopes.is_empty() && is_disk_cache_enabled() {
+            resolve_disk_cache_dir(&self.root)
+        } else {
+            None
+        };
+        let mut cached_by_rel: HashMap<String, DiskCacheEntry> =
+            if !was_initialized && load_content && scopes.is_empty() {
+                cache_dir
+                    .as_deref()
+                    .map(|dir| disk_cache::load_repo_cache_in(dir, &self.root))
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+        let loaded_disk_cache_count = cached_by_rel.len();
+
         let mut prev_manifest_changed = !was_initialized;
         let mut prev_content_changed = !was_initialized;
         let mut prev_catalog_changed = !was_initialized;
         let mut new_files: Vec<IndexedFile> = Vec::with_capacity(walked.files.len());
         let mut reused_with_text_count = 0usize;
+        let mut disk_cache_hits = 0usize;
         let mut to_load_indices: Vec<usize> = Vec::new();
         let mut removed_ids: Vec<u32> = Vec::new();
         let mut changed_ids_for_tri: Vec<u32> = Vec::new();
@@ -279,15 +318,42 @@ impl RepoHandle {
                 let id = next_file_id;
                 next_file_id = next_file_id.wrapping_add(1).max(1);
                 let idx = new_files.len();
+                let mut reused_from_disk = false;
+                let mut disk_decode = IndexedDecodeKind::Unloaded;
+                let mut disk_text: Option<Arc<str>> = None;
+                if load_content
+                    && let Some(cached) = cached_by_rel.remove(&wf.rel_posix)
+                    && cached.fingerprint == wf.fingerprint
+                {
+                    if let Some(ref text) = cached.text {
+                        let est = estimate_file_index_bytes(text.len(), None);
+                        if kept_budget_bytes.saturating_add(est) <= self.max_content_bytes {
+                            reused_with_text_count += 1;
+                            disk_cache_hits += 1;
+                            kept_content_bytes += text.len();
+                            kept_budget_bytes += est;
+                            disk_decode = cached.decode_kind;
+                            disk_text = Some(Arc::clone(text));
+                            reused_from_disk = true;
+                        }
+                    } else if matches!(
+                        cached.decode_kind,
+                        IndexedDecodeKind::Binary | IndexedDecodeKind::TooLarge
+                    ) {
+                        disk_cache_hits += 1;
+                        disk_decode = cached.decode_kind;
+                        reused_from_disk = true;
+                    }
+                }
                 new_files.push(IndexedFile {
                     id,
                     rel_posix: wf.rel_posix,
                     abs_path: wf.abs_path,
                     fingerprint: wf.fingerprint,
-                    decode_kind: IndexedDecodeKind::Unloaded,
-                    text: None,
+                    decode_kind: disk_decode,
+                    text: disk_text,
                 });
-                if load_content {
+                if load_content && !reused_from_disk {
                     to_load_indices.push(idx);
                 }
             }
@@ -352,6 +418,9 @@ impl RepoHandle {
                             continue;
                         }
                         resolved_paths.push(f.abs_path.clone());
+                        if let Some(fp) = item.fingerprint {
+                            f.fingerprint = fp;
+                        }
                         f.decode_kind = item.decode_kind;
                         if let Some(text) = item.text {
                             let file_budget = estimate_file_index_bytes(
@@ -529,6 +598,56 @@ impl RepoHandle {
             &still_unreadable,
             due_attempts,
         );
+
+        if let Some(dir) = cache_dir
+            && load_content
+            && scopes.is_empty()
+        {
+            let all_matched_disk = !was_initialized
+                && loaded_disk_cache_count > 0
+                && cached_by_rel.is_empty()
+                && disk_cache_hits == self.state.read().files.len();
+            let should_write = !all_matched_disk
+                && (prev_content_changed
+                    || prev_catalog_changed
+                    || (!was_initialized && loaded_disk_cache_count == 0));
+            if should_write {
+                let write_entries: Option<Vec<DiskCacheWriteEntry>> = {
+                    let state = self.state.read();
+                    if state.content_loaded
+                        && !state.content_partial
+                        && !state.catalog_truncated
+                        && !state.has_symlinks
+                    {
+                        Some(
+                            state
+                                .files
+                                .iter()
+                                .map(|f| DiskCacheWriteEntry {
+                                    rel_posix: f.rel_posix.clone(),
+                                    fingerprint: f.fingerprint,
+                                    decode_kind: f.decode_kind,
+                                    text: f.text.clone(),
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entries) = write_entries {
+                    let root = self.root.clone();
+                    let save_gen = disk_cache::next_save_generation(&root);
+                    if explicit_cache_dir.is_some() {
+                        disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
+                    } else {
+                        drop(std::thread::spawn(move || {
+                            disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
+                        }));
+                    }
+                }
+            }
+        }
     }
 
     /// Extends an initialized catalog's content index, retaining previously loaded files.

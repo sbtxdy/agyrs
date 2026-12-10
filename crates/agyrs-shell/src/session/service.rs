@@ -17,7 +17,7 @@ use crate::output::BuildOutputCompactor;
 use crate::output::RawByteTap;
 use crate::session::admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceProvider,
-    admit_execution, build_exec_audit, finalize_failure_outcome, flush_session_audits,
+    admit_execution_with_policy, build_exec_audit, finalize_failure_outcome, flush_session_audits,
 };
 use crate::session::batch::{BatchRequest, BatchRunCtx, prepare_batch_items, run_batch_with_ctx};
 use crate::session::batch_dag::{DagCapture, DagNodeOutput};
@@ -180,6 +180,7 @@ pub struct ExecutionServiceConfig {
     pub one_shot: bool,
     pub reachable_exits: Option<ReachableExits>,
     pub output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
+    pub read_only_dirs: Vec<PathBuf>,
 }
 
 impl Default for ExecutionServiceConfig {
@@ -197,6 +198,7 @@ impl Default for ExecutionServiceConfig {
             one_shot: false,
             reachable_exits: None,
             output_compactor: None,
+            read_only_dirs: Vec::new(),
         }
     }
 }
@@ -217,6 +219,7 @@ pub struct ExecutionService {
     pub(super) stderr_tap: Option<RawByteTap>,
     one_shot_default: bool,
     reachable_exits: ReachableExits,
+    read_only_dirs: Vec<PathBuf>,
     pub(super) output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
     pub(super) tracked_handles: TrackedHandles,
 }
@@ -263,6 +266,7 @@ impl ExecutionService {
             stderr_tap: cfg.stderr_tap,
             one_shot_default: cfg.one_shot,
             reachable_exits,
+            read_only_dirs: cfg.read_only_dirs,
             output_compactor: cfg.output_compactor,
             tracked_handles: TrackedHandles::new(),
         })
@@ -508,10 +512,11 @@ impl ExecutionService {
                     None => std::future::pending::<()>().await,
                 }
             }, if abort_tok.is_some() && !call.cancel.is_cancelled() => return fail_fast_not_started_result(),
-            res = Box::pin(admit_execution(
+            res = Box::pin(admit_execution_with_policy(
                 &admit_req,
                 self.workspace.as_ref(),
                 &self.audit_target,
+                &self.read_only_dirs,
                 call.cancel.clone(),
                 self.shutdown.clone(),
             )) => res,
@@ -625,6 +630,7 @@ impl ExecutionService {
             spill_dir: self.spill_dir.clone(),
             stdout_tap: self.stdout_tap.clone(),
             stderr_tap: self.stderr_tap.clone(),
+            runtime_secret_values: Arc::clone(&admitted.runtime_secret_values),
         }
     }
 

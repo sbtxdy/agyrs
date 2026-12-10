@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 const STATUS_MAX_OUTPUT_BYTES: usize = 32_768;
 const LOG_MAX_OUTPUT_BYTES: usize = 8_192;
 const REV_PARSE_MAX_OUTPUT_BYTES: usize = 256;
+const DIFF_MAX_OUTPUT_BYTES: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedBranchHeader {
@@ -543,6 +544,79 @@ fn compute_uno_fallback_timeout_ms(timeout_ms: u64) -> Option<u64> {
     (ms >= 50).then_some(ms)
 }
 
+fn build_diff_shortstat_args(with_head: bool, is_nested: bool) -> Vec<String> {
+    let mut sub = vec!["diff", "--no-ext-diff", "--no-textconv", "--shortstat"];
+    if with_head {
+        sub.push("HEAD");
+    }
+    if is_nested {
+        sub.push("--");
+        sub.push(".");
+    }
+    build_hardened_git_args(&sub)
+}
+
+async fn run_diff_shortstat(
+    workspace_dir: &Path,
+    with_head: bool,
+    is_nested: bool,
+    budget_ms: u64,
+    git_env_slice: &[(&str, &str)],
+) -> ExecOutput {
+    let args = build_diff_shortstat_args(with_head, is_nested);
+    exec_binary_async(
+        "git",
+        &args,
+        workspace_dir,
+        budget_ms,
+        DIFF_MAX_OUTPUT_BYTES,
+        git_env_slice,
+    )
+    .await
+}
+
+async fn collect_diff_shortstat(
+    workspace_dir: &Path,
+    is_nested: bool,
+    is_unborn: bool,
+    started: std::time::Instant,
+    timeout_ms: u64,
+    git_env_slice: &[(&str, &str)],
+) -> Option<String> {
+    let remaining = || -> u64 {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        timeout_ms.saturating_sub(elapsed_ms)
+    };
+
+    let rem = remaining();
+    if rem < 50 {
+        return None;
+    }
+
+    let res = if is_unborn {
+        run_diff_shortstat(workspace_dir, false, is_nested, rem, git_env_slice).await
+    } else {
+        let head_res = run_diff_shortstat(workspace_dir, true, is_nested, rem, git_env_slice).await;
+        if head_res.error.is_none() && !head_res.timed_out && head_res.exit_code == Some(0) {
+            head_res
+        } else if !head_res.timed_out && head_res.error.is_none() {
+            let rem_fallback = remaining();
+            if rem_fallback < 50 {
+                return None;
+            }
+            run_diff_shortstat(workspace_dir, false, is_nested, rem_fallback, git_env_slice).await
+        } else {
+            return None;
+        }
+    };
+
+    if res.error.is_some() || res.timed_out || res.exit_code != Some(0) {
+        return None;
+    }
+    let stat = sanitize_snapshot_text(&res.stdout, Some(160));
+    (!stat.is_empty()).then_some(stat)
+}
+
 pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -> Option<String> {
     let has_explicit_git_env = std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty())
         || std::env::var_os("GIT_WORK_TREE").is_some_and(|v| !v.is_empty());
@@ -787,6 +861,22 @@ pub(crate) async fn collect_git_summary(workspace_dir: &Path, timeout_ms: u64) -
             .map(|l| format!("  - {}", slice_safe_chars(l, 72)))
             .collect();
         parts.push(format!("Recent commits:\n{}", formatted.join("\n")));
+    }
+
+    let has_tracked_changes =
+        status_ok && (status_truncated || status_lines.iter().any(|l| !l.starts_with("?? ")));
+    if has_tracked_changes
+        && let Some(diff_stat) = collect_diff_shortstat(
+            workspace_dir,
+            is_nested,
+            is_unborn,
+            started,
+            timeout_ms,
+            git_env_slice,
+        )
+        .await
+    {
+        parts.push(format!("Diff: {diff_stat}"));
     }
 
     Some(parts.join("\n"))
@@ -1239,6 +1329,89 @@ mod tests {
         assert_eq!(
             line,
             "Modified (1): M tracked.rs | Untracked: omitted (timeout)"
+        );
+    }
+
+    #[tokio::test]
+    async fn collects_diff_shortstat_only_when_tracked_or_staged_dirty() {
+        use std::process::Command;
+
+        if !crate::require_git_or_skip("collects_diff_shortstat_only_when_tracked_or_staged_dirty")
+        {
+            return;
+        }
+        let temp = std::env::temp_dir().join(format!(
+            "agyrs-snap-diff-stat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(temp.clone());
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&temp)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        // 1. Unborn repo: staged + working-tree edit falls back to `git diff --shortstat`.
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(temp.join("a.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&["add", "a.rs"]);
+        std::fs::write(temp.join("a.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        let unborn_summary = collect_git_summary(&temp, 2_000)
+            .await
+            .expect("unborn summary");
+        assert!(
+            unborn_summary.contains("\nDiff: 1 file changed"),
+            "expected Diff fallback on unborn repo: {unborn_summary}"
+        );
+
+        // 2. Clean committed repo -> no Diff line.
+        run_git(&["add", "a.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let clean_summary = collect_git_summary(&temp, 2_000)
+            .await
+            .expect("clean summary");
+        assert!(
+            !clean_summary.contains("Diff:"),
+            "clean repo must omit Diff: {clean_summary}"
+        );
+
+        // 3. Untracked-only repo -> no Diff line.
+        std::fs::write(temp.join("untracked.txt"), "u\n").unwrap();
+        let untracked_summary = collect_git_summary(&temp, 2_000)
+            .await
+            .expect("untracked summary");
+        assert!(
+            !untracked_summary.contains("Diff:"),
+            "untracked-only repo must omit Diff: {untracked_summary}"
+        );
+
+        // 4. Tracked modification -> Diff appended at the end of Git summary.
+        std::fs::write(temp.join("a.rs"), "pub fn a() { let _ = 42; }\n").unwrap();
+        let dirty_summary = collect_git_summary(&temp, 2_000)
+            .await
+            .expect("dirty summary");
+        let last_line = dirty_summary.lines().last().unwrap_or("");
+        assert!(
+            last_line.starts_with("Diff: 1 file changed"),
+            "expected Diff as final line: {dirty_summary}"
         );
     }
 }

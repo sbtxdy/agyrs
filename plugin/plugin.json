@@ -2,7 +2,7 @@
   "name": "agyrs",
   "displayName": "agyrs",
   "version": "4.1.0",
-  "description": "High-performance Windows-native Rust dual-engine (MCP + CLI) AI coding workbench: workspace code accelerator (trigram/AST search, 18 Tree-sitter + 14 lightweight outlines, revision-aware read_slices, atomic CAS edits & session checkpoints, AST diff impact, static dep graph, affected-tests, refs, repo-map, pack, noise-compacted verify, instant snapshots) plus native Windows shell, diagnostics & MCP --hot-reload supervisor (Git Bash, PowerShell 7, Python, direct spawn, exec_batch DAG, output digest, background jobs, port listeners & file locks).",
+  "description": "Windows-native Rust dual-engine (MCP + CLI) coding accelerator for Antigravity: 9 default MCP tools (5 eager: batch_search w/ fuzzy, quick_outline, read_slices w/ skeleton_fallback, apply_edits w/ CAS & strict Tree-sitter checks, exec; 4 lazy: analyze 6-action static intelligence, unified checkpoint time-machine, exec_batch DAG, log_read), 4 lifecycle hooks (SessionStart snapshot, PreToolUse/PostToolUse edit guards, PreInvocation status), 2 consolidated skills, and --hot-reload supervision.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "sbtxdy",
@@ -11,8 +11,8 @@
   "homepage": "https://github.com/sbtxdy/agyrs",
   "repository": "https://github.com/sbtxdy/agyrs",
   "suggestedPrompts": [
-    "Search for all route handlers across the codebase and summarize their symbols",
-    "Apply related edits across multiple files and run a quick verification command in one call",
-    "Analyze the AST diff impact and impacted callers of my current branch against main"
+    "Run a fuzzy and AST-enclosing batch_search for the snapshot builder, outline large modules, and read targeted slices",
+    "Apply coordinated multi-file edits with expected_rev CAS protection, syntax_check strict, and compacted verification",
+    "Analyze branch diff_impact, affected_tests, and caller dependencies against main using analyze"
   ]
 }

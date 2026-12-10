@@ -151,6 +151,19 @@ impl FromStr for SyntaxCheckMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SymbolEditKind {
+    Replace,
+    Insert(InsertMode),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SymbolEditOp {
+    pub(crate) symbol: String,
+    pub(crate) kind: SymbolEditKind,
+    pub(crate) replacement: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileEditInput {
     pub path: String,
@@ -161,6 +174,8 @@ pub struct FileEditInput {
     pub overwrite: bool,
     pub delete: bool,
     pub rename_to: Option<String>,
+    pub replace_symbol: Option<String>,
+    pub insert_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,12 +184,14 @@ pub struct ApplyEditsRequest {
     pub dry_run: bool,
     pub best_effort: bool,
     pub show_diff: bool,
+    pub format: bool,
     pub syntax_check: SyntaxCheckMode,
     pub rollback_on_verify_fail: bool,
     pub strict_rev: bool,
     pub verify: Option<VerifySpec>,
     pub verify_timeout_ms: Option<u64>,
     pub max_verify_chars: Option<usize>,
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -182,12 +199,14 @@ pub(crate) struct PreparedBatch {
     pub(crate) dry_run: bool,
     pub(crate) best_effort: bool,
     pub(crate) show_diff: bool,
+    pub(crate) format: bool,
     pub(crate) syntax_check: SyntaxCheckMode,
     pub(crate) rollback_on_verify_fail: bool,
     pub(crate) strict_rev: bool,
     pub(crate) verify: Option<VerifySpec>,
     pub(crate) verify_timeout_ms: u64,
     pub(crate) max_verify_chars: usize,
+    pub(crate) session_id: Option<String>,
     pub(crate) writable_roots: Vec<(PathBuf, PathBuf)>,
     pub(crate) norm_base: PathBuf,
     pub(crate) canon_base: PathBuf,
@@ -209,6 +228,13 @@ pub(crate) struct MergedEditEntry {
     pub(crate) rename_target_path: Option<PathBuf>,
     pub(crate) rename_rel_path: Option<String>,
     pub(crate) hunks: Vec<EditHunk>,
+    pub(crate) symbol_ops: Vec<SymbolEditOp>,
+}
+
+impl MergedEditEntry {
+    pub(crate) fn has_text_edits(&self) -> bool {
+        !self.hunks.is_empty() || !self.symbol_ops.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]

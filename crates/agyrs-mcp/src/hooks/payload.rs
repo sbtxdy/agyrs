@@ -1,0 +1,495 @@
+//! Hook stdin reading, JSON/truncated-JSON extraction, and workspace path resolution.
+
+use agyrs_core::paths::{
+    canonicalize_best_effort, detect_unsafe_fallback_cwd, find_git_root, normalize_abs_target,
+    normalize_lexical, normalize_msys_path, rel_posix_under,
+};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
+use tokio::time::{Duration, timeout};
+
+pub(crate) const SESSION_START_STDIN_CAP: usize = 256 * 1024;
+pub(crate) const HOOK_TOOL_STDIN_CAP: usize = 8 * 1024 * 1024;
+
+pub(crate) async fn read_hook_stdin(read_budget: Duration, max_bytes: usize) -> String {
+    let mut stdin = tokio::io::stdin();
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let _ = timeout(read_budget, async {
+        loop {
+            match stdin.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let rem = max_bytes.saturating_sub(buf.len());
+                    if rem == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                    if buf.len() >= max_bytes {
+                        break;
+                    }
+                    // Return early once a complete JSON object arrives even if host omits EOF.
+                    if let Ok(s) = std::str::from_utf8(&buf) {
+                        let trimmed = s.trim_start_matches('\u{feff}').trim();
+                        if trimmed.starts_with('{')
+                            && trimmed.ends_with('}')
+                            && serde_json::from_str::<Value>(trimmed).is_ok_and(|v| v.is_object())
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub(crate) fn hook_failed(error: &Value) -> bool {
+    match error {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::String(message) => !message.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
+fn extract_hook_target_path(payload: &Value) -> Option<&str> {
+    const POINTERS: &[&str] = &[
+        "/toolCall/args/Path",
+        "/toolCall/args/path",
+        "/toolCall/args/file_path",
+        "/toolCall/args/target_file",
+        "/toolCall/args/TargetFile",
+        "/toolCall/args/AbsolutePath",
+        "/tool_input/Path",
+        "/tool_input/path",
+        "/tool_input/file_path",
+        "/tool_input/target_file",
+        "/tool_input/TargetFile",
+        "/tool_input/AbsolutePath",
+        "/Path",
+        "/path",
+        "/file_path",
+        "/target_file",
+        "/TargetFile",
+        "/AbsolutePath",
+    ];
+    POINTERS.iter().find_map(|ptr| {
+        payload
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    })
+}
+
+pub(crate) fn extract_hook_conversation_id(payload: &Value) -> Option<String> {
+    payload
+        .get("conversationId")
+        .or_else(|| payload.get("conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+}
+
+pub(crate) fn extract_hook_tool_name(payload: &Value) -> Option<&str> {
+    payload
+        .pointer("/toolCall/name")
+        .or_else(|| payload.get("tool_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_hook_tool_call_id(payload: &Value) -> Option<&str> {
+    payload
+        .pointer("/toolCall/id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_workspace_strings(payload: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in [
+        "workspacePaths",
+        "workspace_paths",
+        "workspaceRoots",
+        "workspace_roots",
+    ] {
+        let Some(items) = payload.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn skip_ascii_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn find_json_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    if bytes.get(start_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+struct TruncatedHookFields {
+    cwd: Option<String>,
+    workspace_paths: Vec<String>,
+    target_path: String,
+}
+
+fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    const PATH_KEYS: [&str; 6] = [
+        "Path",
+        "path",
+        "file_path",
+        "target_file",
+        "TargetFile",
+        "AbsolutePath",
+    ];
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut cwd: Option<String> = None;
+    let mut workspace_paths: Vec<String> = Vec::new();
+    let mut found_keys: [Option<String>; 6] = [None, None, None, None, None, None];
+
+    while pos < bytes.len() {
+        skip_ascii_ws(bytes, &mut pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        match bytes[pos] {
+            b'{' | b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+            }
+            b'"' => {
+                let Some(end) = find_json_string_end(bytes, pos) else {
+                    break;
+                };
+                let key_opt = std::str::from_utf8(&bytes[pos..=end])
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<String>(s).ok());
+                pos = end + 1;
+                skip_ascii_ws(bytes, &mut pos);
+                if pos < bytes.len() && bytes[pos] == b':' {
+                    pos += 1;
+                    skip_ascii_ws(bytes, &mut pos);
+                    let Some(key) = key_opt else {
+                        continue;
+                    };
+                    if depth == 1 && key == "error" {
+                        if pos >= bytes.len() {
+                            return None;
+                        }
+                        if bytes[pos..].starts_with(b"null") {
+                            pos += 4;
+                        } else if bytes[pos..].starts_with(b"false") {
+                            pos += 5;
+                        } else if bytes[pos] == b'"' {
+                            let vend = find_json_string_end(bytes, pos)?;
+                            let val = std::str::from_utf8(&bytes[pos..=vend])
+                                .ok()
+                                .and_then(|s| serde_json::from_str::<String>(s).ok())?;
+                            if !val.trim().is_empty() {
+                                return None;
+                            }
+                            pos = vend + 1;
+                        } else if bytes[pos] == b'{' || bytes[pos] == b'[' {
+                            let closer = if bytes[pos] == b'{' { b'}' } else { b']' };
+                            let mut probe = pos + 1;
+                            skip_ascii_ws(bytes, &mut probe);
+                            if probe < bytes.len() && bytes[probe] == closer {
+                                pos = probe + 1;
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            return None;
+                        }
+                    } else if depth == 1 && key == "cwd" && bytes.get(pos) == Some(&b'"') {
+                        let Some(vend) = find_json_string_end(bytes, pos) else {
+                            break;
+                        };
+                        if cwd.is_none()
+                            && let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
+                            && let Ok(decoded) = serde_json::from_str::<String>(s)
+                            && !decoded.trim().is_empty()
+                        {
+                            cwd = Some(decoded);
+                        }
+                        pos = vend + 1;
+                    } else if depth == 1 && key == "workspacePaths" && bytes.get(pos) == Some(&b'[')
+                    {
+                        pos += 1;
+                        while pos < bytes.len() {
+                            skip_ascii_ws(bytes, &mut pos);
+                            if pos >= bytes.len() {
+                                break;
+                            }
+                            match bytes[pos] {
+                                b']' => {
+                                    pos += 1;
+                                    break;
+                                }
+                                b',' => pos += 1,
+                                b'"' => {
+                                    let Some(vend) = find_json_string_end(bytes, pos) else {
+                                        pos = bytes.len();
+                                        break;
+                                    };
+                                    if let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
+                                        && let Ok(decoded) = serde_json::from_str::<String>(s)
+                                        && !decoded.trim().is_empty()
+                                    {
+                                        workspace_paths.push(decoded);
+                                    }
+                                    pos = vend + 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                    } else if let Some(slot_idx) = PATH_KEYS.iter().position(|k| *k == key)
+                        && bytes.get(pos) == Some(&b'"')
+                    {
+                        let Some(vend) = find_json_string_end(bytes, pos) else {
+                            break;
+                        };
+                        if found_keys[slot_idx].is_none()
+                            && let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
+                            && let Ok(decoded) = serde_json::from_str::<String>(s)
+                            && !decoded.trim().is_empty()
+                        {
+                            found_keys[slot_idx] = Some(decoded);
+                        }
+                        pos = vend + 1;
+                    }
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+
+    let target_path = found_keys.into_iter().flatten().next()?;
+    Some(TruncatedHookFields {
+        cwd,
+        workspace_paths,
+        target_path,
+    })
+}
+
+fn hook_workspace_from_fields(
+    cwd: Option<&str>,
+    workspace_paths: &[&str],
+    path: &Path,
+) -> Option<PathBuf> {
+    let accepts = |root: &Path| {
+        root.is_absolute()
+            && (!path.is_absolute()
+                || rel_posix_under(root, path).is_some()
+                || rel_posix_under(
+                    &canonicalize_best_effort(root),
+                    &canonicalize_best_effort(path),
+                )
+                .is_some())
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_candidate = |raw: &str| {
+        let norm = normalize_msys_path(raw);
+        let p = Path::new(norm.as_ref());
+        if accepts(p) && !candidates.iter().any(|existing| existing == p) {
+            candidates.push(p.to_path_buf());
+        }
+    };
+    if let Some(c) = cwd {
+        push_candidate(c);
+    }
+    for root in workspace_paths {
+        push_candidate(root);
+    }
+    if candidates.is_empty() {
+        return path
+            .parent()
+            .filter(|p| p.is_absolute())
+            .map(Path::to_path_buf);
+    }
+    if path.is_absolute() {
+        return candidates
+            .into_iter()
+            .max_by_key(|p| p.components().count());
+    }
+    if let Some(found) = candidates
+        .iter()
+        .find(|root| root.join(path).symlink_metadata().is_ok())
+    {
+        return Some(found.clone());
+    }
+    if let Some(found_parent) = candidates.iter().find(|root| {
+        normalize_lexical(&root.join(path))
+            .parent()
+            .is_some_and(|parent| parent.is_dir())
+    }) {
+        return Some(found_parent.clone());
+    }
+    candidates.into_iter().next()
+}
+
+fn refine_hook_workspace(ws: PathBuf, path: &Path) -> PathBuf {
+    if path.is_absolute()
+        && let Some(git_root) = find_git_root(path.parent().unwrap_or(path))
+    {
+        let canon_ws = canonicalize_best_effort(&ws);
+        let canon_git = canonicalize_best_effort(&git_root);
+        let canon_target = canonicalize_best_effort(path);
+        if rel_posix_under(&canon_ws, &canon_git).is_some()
+            && (rel_posix_under(&canon_git, &canon_target).is_some()
+                || rel_posix_under(&git_root, path).is_some())
+        {
+            return git_root;
+        }
+    }
+    ws
+}
+
+pub(crate) struct ResolvedHookContext {
+    pub(crate) ws_root: PathBuf,
+    pub(crate) extra_roots: Vec<PathBuf>,
+    pub(crate) target_path: PathBuf,
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) tool_call_id: Option<String>,
+}
+
+pub(crate) fn resolve_hook_context_from_value(payload: &Value) -> Option<ResolvedHookContext> {
+    let raw_path = extract_hook_target_path(payload)?;
+    let norm_path = normalize_msys_path(raw_path);
+    let path = PathBuf::from(norm_path.as_ref());
+    let cwd = payload.get("cwd").and_then(Value::as_str);
+    let ws_strings = extract_workspace_strings(payload);
+    let ws_refs: Vec<&str> = ws_strings.iter().map(String::as_str).collect();
+    let ws = hook_workspace_from_fields(cwd, &ws_refs, &path)?;
+    let ws_root = refine_hook_workspace(ws, &path);
+    let mut extra_roots = Vec::new();
+    for raw in ws_strings.iter().chain(cwd.map(str::to_owned).iter()) {
+        let norm = normalize_msys_path(raw);
+        let candidate = PathBuf::from(norm.as_ref());
+        if candidate.is_absolute() && candidate.is_dir() && !extra_roots.contains(&candidate) {
+            extra_roots.push(candidate);
+        }
+    }
+    Some(ResolvedHookContext {
+        ws_root,
+        extra_roots,
+        target_path: path,
+        conversation_id: extract_hook_conversation_id(payload),
+        tool_call_id: extract_hook_tool_call_id(payload).map(str::to_owned),
+    })
+}
+
+pub(crate) fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, PathBuf)> {
+    let trimmed = input.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(payload) = serde_json::from_str::<Value>(trimmed) {
+        if hook_failed(&payload["error"]) {
+            return None;
+        }
+        let ctx = resolve_hook_context_from_value(&payload)?;
+        return Some((ctx.ws_root, ctx.target_path));
+    }
+    let scanned = scan_truncated_hook_payload(trimmed)?;
+    let norm_path = normalize_msys_path(&scanned.target_path);
+    let path = PathBuf::from(norm_path.as_ref());
+    let ws_refs: Vec<&str> = scanned.workspace_paths.iter().map(String::as_str).collect();
+    let ws = hook_workspace_from_fields(scanned.cwd.as_deref(), &ws_refs, &path)?;
+    Some((refine_hook_workspace(ws, &path), path))
+}
+
+pub(crate) fn collect_safe_session_roots(payload: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_if_safe = |raw: &Value| {
+        let Some(path) = normalize_abs_target(Some(raw)) else {
+            return;
+        };
+        if !path.is_dir() || detect_unsafe_fallback_cwd(&path, None).is_some() {
+            return;
+        }
+        let canon = canonicalize_best_effort(&path);
+        let duplicate = roots.iter().any(|existing: &PathBuf| {
+            let ex_canon = canonicalize_best_effort(existing);
+            if cfg!(windows) {
+                ex_canon
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&canon.to_string_lossy())
+            } else {
+                ex_canon == canon
+            }
+        });
+        if !duplicate {
+            roots.push(path);
+        }
+    };
+
+    for key in [
+        "workspacePaths",
+        "workspace_paths",
+        "workspaceRoots",
+        "workspace_roots",
+    ] {
+        if let Some(items) = payload.get(key).and_then(Value::as_array) {
+            for item in items {
+                push_if_safe(item);
+            }
+        }
+    }
+    for key in ["cwd", "projectDir", "project_dir"] {
+        if let Some(val) = payload.get(key) {
+            push_if_safe(val);
+        }
+    }
+    roots
+}
+
+pub(crate) fn parse_session_start_ipc_context(raw_stdin: &str) -> (Vec<PathBuf>, Option<String>) {
+    let trimmed = raw_stdin.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), None);
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
+        return (Vec::new(), None);
+    };
+    let roots = collect_safe_session_roots(&payload);
+    let conv_id = extract_hook_conversation_id(&payload);
+    (roots, conv_id)
+}

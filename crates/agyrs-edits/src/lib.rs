@@ -2,9 +2,12 @@
 
 mod commit;
 mod journal;
+#[cfg(test)]
+pub(crate) use journal::has_active_checkpoints;
 pub use journal::{
-    close_checkpoint_session, has_active_checkpoints, run_checkpoint, run_checkpoint_with_services,
-    sweep_orphan_tx_dirs,
+    ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
+    close_checkpoint_session, commit_external_after_snapshot, has_ephemeral_checkpoints,
+    register_workspace_session, run_checkpoint, run_checkpoint_with_services, sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;
@@ -54,7 +57,7 @@ pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, 
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::services::{
     EditServices, LockDiagnostics, LockOwner, VerifyLogHandle, VerifyRequest, VerifyResult,
-    VerifyRunner, check_verify_permission,
+    VerifyRunner, check_execution_permission,
 };
 pub use crate::types::{
     ApplyEditsRequest, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL, SyntaxCheckMode,
@@ -97,10 +100,12 @@ pub async fn run_apply_edits_with_services(
         .get_or_insert_with(std::time::Instant::now);
     let verify_present = args.get("verify").is_some_and(|value| !value.is_null())
         || args.get("verify_cwd").is_some_and(|value| !value.is_null());
-    if let Some(out) = check_verify_permission(
+    let format_requested = args.get("format").and_then(Value::as_bool) == Some(true);
+    if let Some(out) = check_execution_permission(
         services.command_execution_allowed,
         args.get("dry_run").and_then(Value::as_bool) == Some(true),
         verify_present,
+        format_requested,
     ) {
         return clamp_output_to_bytes(out, config.inline_max_bytes);
     }
@@ -209,10 +214,11 @@ async fn run_apply_edits_request_inner(
     allow_outside_cwd: bool,
     services: EditServices<'_>,
 ) -> ToolOutput {
-    if let Some(out) = check_verify_permission(
+    if let Some(out) = check_execution_permission(
         services.command_execution_allowed,
         request.dry_run,
         request.verify.is_some(),
+        request.format,
     ) {
         return clamp_output_to_bytes(out, config.inline_max_bytes);
     }
@@ -449,6 +455,35 @@ async fn run_transaction(
         }
     }
 
+    if batch.format && !batch.dry_run {
+        if services.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return cancelled_before_commit_output(verify_status, max_bytes);
+        }
+        let format_ws = batch.canon_base.clone();
+        let format_outcome = tokio::task::spawn_blocking(move || {
+            crate::commit::formatter::format_planned_writes(&mut active_plans, &format_ws);
+            active_plans
+        })
+        .await;
+        active_plans = match format_outcome {
+            Ok(plans) => plans,
+            Err(join_err) => {
+                let msg = format!("Failed to join formatter task: {join_err}");
+                return with_edit_state(
+                    clamp_output_to_bytes(
+                        ToolOutput::err(format!("{msg} {}", EditEffects::None.text_tag())),
+                        max_bytes,
+                    ),
+                    EditEffects::None,
+                    verify_status,
+                );
+            }
+        };
+        if services.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return cancelled_before_commit_output(verify_status, max_bytes);
+        }
+    }
+
     // Phase 2: transaction-gated commit with parallel CAS verification, parallel boundary checks,
     // parallel temp staging/cleanup, atomic swap, and reverse rollback — executed on a blocking
     // thread so synchronous disk I/O and Windows sharing retry sleeps never stall Tokio workers.
@@ -461,6 +496,7 @@ async fn run_transaction(
         let writable_roots = batch.writable_roots.clone();
         let canon_base = batch.canon_base.clone();
         let read_only_dirs = batch.read_only_dirs.clone();
+        let session_id_bg = batch.session_id.clone();
         let conflicts_bg = conflicts.clone();
         let commit_guard = if let Some(cancel) = services.cancel {
             tokio::select! {
@@ -526,10 +562,11 @@ async fn run_transaction(
                     )
                 })?;
 
-            let tx = journal::Recorded::capture(
+            let tx = journal::Recorded::capture_for_scope(
                 &active_plans,
                 &receipt.created_dirs(),
                 &canon_base,
+                session_id_bg.as_deref(),
                 workspace_engine.is_some(),
                 pending_verify,
             );
@@ -618,7 +655,12 @@ async fn run_transaction(
                 "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
             )
         };
-        let partial_header = format!("{partial_header}{}", tx.suffix);
+        let dry_format_note = if batch.format && batch.dry_run {
+            " [format: skipped in dry_run]"
+        } else {
+            ""
+        };
+        let partial_header = format!("{partial_header}{}{dry_format_note}", tx.suffix);
         let cleanup_warnings: &[String] = commit_receipt
             .as_ref()
             .map(|r| r.cleanup_warnings.as_slice())
@@ -690,7 +732,12 @@ async fn run_transaction(
     } else {
         format!("Applied edits to {} file(s):", active_plans.len())
     };
-    let header = format!("{header}{}", tx.suffix);
+    let dry_format_note = if batch.format && batch.dry_run {
+        " [format: skipped in dry_run]"
+    } else {
+        ""
+    };
+    let header = format!("{header}{}{dry_format_note}", tx.suffix);
     let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
     let sig_deltas = if let Some(analyzer) = ast_analyzer.as_ref() {
         collect_exported_sig_deltas(
@@ -738,6 +785,7 @@ async fn run_transaction(
             rollback_on_verify_fail: batch.rollback_on_verify_fail,
             commit_receipt,
             tx_id: tx.id(),
+            tx_scope: tx.scope().cloned(),
             plans: &active_plans,
             header: &header,
             applied_full: &applied_full,

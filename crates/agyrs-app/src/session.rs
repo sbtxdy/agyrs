@@ -1,6 +1,10 @@
 //! Unified connection lifetime. Both engines use the shell peer and its workspace resolver.
 use crate::edit_backend::{windows_edit_services, windows_output_compactor};
 use crate::registry::{Engine, Registry};
+use crate::session_helpers::{
+    WorkerRestoreReader, build_execution_config, dedup_root_strings, format_unknown_tool_error,
+    sync_hook_policy_for_roots,
+};
 use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
@@ -10,8 +14,10 @@ use agyrs_shell::mcp::{
     McpHandler, McpSession, McpSessionConfig, PeerHandle, RequestContext, RpcError, create_peer,
 };
 use agyrs_shell::session::WorkspaceError;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -32,6 +38,8 @@ struct UnifiedSession {
     code: Arc<CodeTools>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
     workspace: Option<PathBuf>,
+    read_only_dirs: Vec<PathBuf>,
+    written_policy_hashes: Mutex<HashSet<(PathBuf, String)>>,
     plugin_root: Option<PathBuf>,
     worker_mode: bool,
     ipc_in_flight: OnceLock<Arc<AtomicUsize>>,
@@ -39,44 +47,39 @@ struct UnifiedSession {
 }
 
 impl UnifiedSession {
+    #[cfg(test)]
     fn new(
         peer: PeerHandle,
         registry: Registry,
         workspace: Option<PathBuf>,
         worker_mode: bool,
     ) -> Self {
+        Self::with_read_only_dirs(peer, registry, workspace, Vec::new(), worker_mode)
+    }
+
+    fn with_read_only_dirs(
+        peer: PeerHandle,
+        registry: Registry,
+        workspace: Option<PathBuf>,
+        read_only_dirs: Vec<PathBuf>,
+        worker_mode: bool,
+    ) -> Self {
         let tool_filter = registry.shell_filter();
-        #[cfg(test)]
-        let execution_config = {
-            let reachable_exits =
-                agyrs_shell::shared::tools::ReachableExits::from_tool_filter(&tool_filter);
-            let jobs = Arc::new(agyrs_shell::jobs::JobRegistry::with_limits(
-                agyrs_shell::jobs::RegistryLimits {
-                    audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
-                    reachable_exits,
-                    ..agyrs_shell::jobs::RegistryLimits::default()
-                },
-            ));
-            Some(agyrs_shell::session::ExecutionServiceConfig {
-                jobs,
-                audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
-                reachable_exits: Some(reachable_exits),
-                ..agyrs_shell::session::ExecutionServiceConfig::default()
-            })
-        };
-        #[cfg(not(test))]
-        let execution_config = None;
+        let reachable_exits =
+            agyrs_shell::shared::tools::ReachableExits::from_tool_filter(&tool_filter);
+        let execution_config = build_execution_config(reachable_exits, &read_only_dirs);
+        let plugin_root = detect_plugin_root_from_exe();
         let shell = McpSession::with_config(
             peer,
             McpSessionConfig {
                 execution_config,
                 tool_filter,
                 default_workspace: workspace.clone(),
+                plugin_root: plugin_root.clone(),
                 output_compactor: Some(windows_output_compactor()),
                 ..McpSessionConfig::default()
             },
         );
-        let plugin_root = detect_plugin_root_from_exe();
         let allow = registry.can_execute();
         let edits = windows_edit_services(
             Arc::clone(shell.execution()),
@@ -102,6 +105,8 @@ impl UnifiedSession {
             roots_rx,
             registry,
             workspace,
+            read_only_dirs,
+            written_policy_hashes: Mutex::new(HashSet::new()),
             plugin_root,
             worker_mode,
             tools_json_cache: OnceLock::new(),
@@ -156,10 +161,36 @@ impl UnifiedSession {
         };
         // An unconfigured process cwd must still pass the code engine's unsafe-fallback and
         // absolute-target inference checks. A verified client root or configured path is trusted.
-        outcome
+        let resolved = outcome
             .ok()
             .filter(|root| root.configured || root.fallback_reason.is_none())
-            .map(|root| root.path)
+            .map(|root| root.path);
+        if let Some(ref root) = resolved
+            && !self.read_only_dirs.is_empty()
+        {
+            self.sync_hook_policy_for_roots(std::slice::from_ref(root));
+        }
+        resolved
+    }
+
+    fn sync_hook_policy_for_roots(&self, roots: &[PathBuf]) {
+        sync_hook_policy_for_roots(roots, &self.read_only_dirs, &self.written_policy_hashes);
+    }
+
+    fn restore_worker_session_default_root(&self, root: PathBuf) -> bool {
+        if !self.worker_mode || self.workspace.is_some() || !root.is_dir() {
+            return false;
+        }
+        if agyrs_core::paths::detect_unsafe_fallback_cwd(&root, self.plugin_root.as_deref())
+            .is_some()
+        {
+            return false;
+        }
+        self.shell
+            .workspace()
+            .set_session_default_root(Some(root.clone()));
+        self.sync_hook_policy_for_roots(std::slice::from_ref(&root));
+        true
     }
 
     fn has_code(&self) -> bool {
@@ -281,14 +312,20 @@ impl McpHandler for UnifiedSession {
         let active_snapshot = active_rx.borrow().clone();
         let tracked_roots = self.code.tracked_workspace_roots();
         let active_roots = dedup_root_strings(active_snapshot.iter().chain(tracked_roots.iter()));
+        let session_default_root = self
+            .shell
+            .workspace()
+            .session_default_root()
+            .map(|p| p.to_string_lossy().into_owned());
         Some(json!({
             "active_jobs": self.shell.execution().jobs().active_total(),
             "running_foreground": shell_fg + verify_pending + ipc_in_flight,
             "running_ipc": ipc_in_flight,
             "running_inline_verify": verify_in_flight,
-            "has_checkpoints": agyrs_edits::has_active_checkpoints(),
+            "has_checkpoints": agyrs_edits::has_ephemeral_checkpoints(),
             "workspace_roots": workspace_roots,
             "active_roots": active_roots,
+            "session_default_root": session_default_root,
             "pid": std::process::id(),
             "build_git_sha": agyrs_mcp::build_git_sha(),
         }))
@@ -303,6 +340,7 @@ impl McpHandler for UnifiedSession {
             return false;
         }
         if self.workspace.is_none() && !workspace_roots.is_empty() {
+            self.sync_hook_policy_for_roots(&workspace_roots);
             self.shell.workspace().seed_published_roots(workspace_roots);
             let published = self.roots_rx.borrow().clone();
             if let Some(sync) = self.ipc_server_roots_sync.get() {
@@ -357,42 +395,17 @@ impl McpHandler for UnifiedSession {
                     // The shell session supplies the disabled-tool error for known shell tools.
                     return self.shell.call_tool(name, args, ctx).await;
                 }
-                let bare = name.strip_prefix("agyrs_agyrs_").unwrap_or(&name);
-                let normalized = bare.replace('-', "_");
-                let msg = match normalized.as_str() {
-                    "doctor" => {
-                        "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.".to_string()
-                    }
-                    "port_listeners" => {
-                        "MCP error -32602: Tool 'port_listeners' not found; moved to CLI: run 'agyrs port-listeners <PORT> --json'.".to_string()
-                    }
-                    "file_locks" => {
-                        "MCP error -32602: Tool 'file_locks' not found; moved to CLI: run 'agyrs file-locks <PATH> --json'.".to_string()
-                    }
-                    "diff_impact" => {
-                        "MCP error -32602: Tool 'diff_impact' not found; moved to CLI: run 'agyrs diff-impact --base HEAD' (or '--base main...WORKTREE').".to_string()
-                    }
-                    "dep_graph" => {
-                        "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both'.".to_string()
-                    }
-                    "affected_tests" => {
-                        "MCP error -32602: Tool 'affected_tests' not found; moved to CLI: run 'agyrs affected-tests --base HEAD' (or '<PATHS...>').".to_string()
-                    }
-                    "symbol_refs" | "refs" => {
-                        "MCP error -32602: Tool 'symbol_refs' not found; moved to CLI: run 'agyrs refs <SYMBOL>'.".to_string()
-                    }
-                    "repo_map" => {
-                        "MCP error -32602: Tool 'repo_map' not found; moved to CLI: run 'agyrs repo-map'.".to_string()
-                    }
-                    "pack_context" | "pack" => {
-                        "MCP error -32602: Tool 'pack_context' not found; moved to CLI: run 'agyrs pack <PATHS...>'.".to_string()
-                    }
-                    _ => format!("MCP error -32602: Tool {name} not found"),
-                };
+                let msg = format_unknown_tool_error(&name);
                 return json!({"isError": true, "content":[{"type":"text", "text": msg}]});
             };
             match entry.engine {
-                Engine::Shell => self.shell.call_tool(entry.name.to_owned(), args, ctx).await,
+                Engine::Shell => {
+                    if !self.read_only_dirs.is_empty() {
+                        let roots = self.roots_rx.borrow();
+                        self.sync_hook_policy_for_roots(&roots);
+                    }
+                    self.shell.call_tool(entry.name.to_owned(), args, ctx).await
+                }
                 Engine::Code(_) => {
                     let Value::Object(args) = args else {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
@@ -446,25 +459,40 @@ pub(crate) fn observe_host_exit(
 pub async fn serve(
     registry: Registry,
     workspace: Option<PathBuf>,
+    read_only_dirs: Vec<PathBuf>,
     ipc: bool,
     worker_mode: bool,
 ) -> io::Result<()> {
     drop(tokio::task::spawn_blocking(
         agyrs_edits::sweep_orphan_tx_dirs,
     ));
+    drop(tokio::task::spawn_blocking(
+        agyrs_core::spill::sweep_stale_spill_dirs,
+    ));
     let (_watch, host_exit) = observe_host_exit(!worker_mode);
-    serve_io(
+    serve_io_with_read_only(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         registry,
-        workspace,
-        ipc.then(IpcServerOptions::default),
-        worker_mode,
+        ServeIoConfig {
+            workspace,
+            read_only_dirs,
+            ipc_options: ipc.then(IpcServerOptions::default),
+            worker_mode,
+        },
         host_exit,
     )
     .await
 }
 
+struct ServeIoConfig {
+    workspace: Option<PathBuf>,
+    read_only_dirs: Vec<PathBuf>,
+    ipc_options: Option<IpcServerOptions>,
+    worker_mode: bool,
+}
+
+#[cfg(test)]
 async fn serve_io<R, W>(
     reader: R,
     writer: W,
@@ -478,13 +506,52 @@ where
     R: AsyncBufRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    serve_io_with_read_only(
+        reader,
+        writer,
+        registry,
+        ServeIoConfig {
+            workspace,
+            read_only_dirs: Vec::new(),
+            ipc_options,
+            worker_mode,
+        },
+        host_exit,
+    )
+    .await
+}
+
+async fn serve_io_with_read_only<R, W>(
+    reader: R,
+    writer: W,
+    registry: Registry,
+    cfg: ServeIoConfig,
+    host_exit: CancellationToken,
+) -> io::Result<()>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let ServeIoConfig {
+        workspace,
+        read_only_dirs,
+        ipc_options,
+        worker_mode,
+    } = cfg;
     let (peer, driver) = create_peer();
-    let session = Arc::new(UnifiedSession::new(
+    let session = Arc::new(UnifiedSession::with_read_only_dirs(
         peer.clone(),
         registry,
         workspace,
+        read_only_dirs,
         worker_mode,
     ));
+    if let Some(ref ws) = session.workspace {
+        session.sync_hook_policy_for_roots(std::slice::from_ref(ws));
+    } else {
+        let initial_roots = session.roots_rx.borrow().clone();
+        session.sync_hook_policy_for_roots(&initial_roots);
+    }
     let listener = if session.has_code()
         && let Some(mut options) = ipc_options
     {
@@ -494,6 +561,27 @@ where
         if options.process_creation_100ns.is_none() {
             options.process_creation_100ns =
                 agyrs_win32::win32::process_creation_time_100ns(std::process::id());
+        }
+        if options.on_session_registered.is_none() {
+            let session_ref = Arc::clone(&session);
+            options.on_session_registered = Some(Arc::new(move |roots, _conv_id| {
+                let has_verified_client_roots = !session_ref.roots_rx.borrow().is_empty();
+                if session_ref.workspace.is_none()
+                    && !has_verified_client_roots
+                    && roots.len() == 1
+                    && agyrs_core::paths::detect_unsafe_fallback_cwd(
+                        &roots[0],
+                        session_ref.plugin_root.as_deref(),
+                    )
+                    .is_none()
+                {
+                    session_ref
+                        .shell
+                        .workspace()
+                        .set_session_default_root(Some(roots[0].clone()));
+                }
+                session_ref.sync_hook_policy_for_roots(roots);
+            }));
         }
         match start_ipc_server_for_tools(
             Arc::clone(&session.code),
@@ -540,8 +628,12 @@ where
         cleanup_shutdown.cancelled().await;
         shell.close().await;
     });
+    let restore_session = Arc::clone(&session);
+    let wrapped_reader = WorkerRestoreReader::new(reader, worker_mode, move |root| {
+        restore_session.restore_worker_session_default_root(root);
+    });
     let result = driver
-        .run_with_output_shutdown(reader, writer, session, output_shutdown)
+        .run_with_output_shutdown(wrapped_reader, writer, session, output_shutdown)
         .await;
     if worker_mode {
         // Under supervisor hot-reload, stop IPC discovery/accepts first and let any IPC calls
@@ -568,20 +660,6 @@ where
     agyrs_edits::close_checkpoint_session();
     signal_task.abort();
     result
-}
-
-fn dedup_root_strings<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for path in paths {
-        let s = path.to_string_lossy();
-        if s.is_empty() {
-            continue;
-        }
-        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&s)) {
-            out.push(s.into_owned());
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -690,23 +768,13 @@ mod tests {
 
     #[tokio::test]
     async fn unified_session_scopes_prompts_and_resources_by_profile() {
-        // 1. Profile::All exposes all 4 skill guides, resources, and capabilities.
+        // 1. Profile::All exposes both consolidated skill guides, resources, and capabilities.
         let (all, all_ctx) = test_session(Profile::All);
         assert_eq!(
             prompt_names(&all.list_prompts()),
-            vec![
-                "agyrs-recon-guide",
-                "agyrs-atomic-refactor-guide",
-                "agyrs-cli-guide",
-                "agyrs-shell-guide",
-            ]
+            vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
         );
-        for pname in [
-            "agyrs-recon-guide",
-            "agyrs-atomic-refactor-guide",
-            "agyrs-cli-guide",
-            "agyrs-shell-guide",
-        ] {
+        for pname in ["agyrs-code-intel-guide", "agyrs-edit-shell-guide"] {
             assert!(all.get_prompt(pname).is_ok(), "missing prompt {pname}");
         }
         let all_caps = all.initialize_capabilities();
@@ -717,10 +785,8 @@ mod tests {
         assert_eq!(
             all_uris,
             vec![
-                "skill://agyrs-recon/SKILL.md",
-                "skill://agyrs-atomic-refactor/SKILL.md",
-                "skill://agyrs-cli/SKILL.md",
-                "skill://agyrs-shell/SKILL.md",
+                "skill://agyrs-code-intel/SKILL.md",
+                "skill://agyrs-edit-shell/SKILL.md",
             ]
         );
         assert!(template_uris(&all.list_resource_templates()).is_empty());
@@ -747,63 +813,56 @@ mod tests {
         assert_eq!(unknown_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         all.shell.close().await;
 
-        // 2. Profile::Code exposes 3 code/CLI guides + capabilities, rejects shell guide.
+        // 2. Profile::Code exposes code-intel + edit-shell guides (apply_edits/checkpoint enabled).
         let (code, code_ctx) = test_session(Profile::Code);
         assert_eq!(
             prompt_names(&code.list_prompts()),
-            vec![
-                "agyrs-recon-guide",
-                "agyrs-atomic-refactor-guide",
-                "agyrs-cli-guide",
-            ]
+            vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
         );
         let code_caps = code.initialize_capabilities();
         assert!(code_caps.get("prompts").is_some());
         assert!(code_caps.get("resources").is_some());
-        assert!(code.get_prompt("agyrs-recon-guide").is_ok());
-        let prompt_err = code
-            .get_prompt("agyrs-shell-guide")
-            .expect_err("Profile::Code must reject shell prompt");
-        assert_eq!(prompt_err.code, -32602);
+        assert!(code.get_prompt("agyrs-code-intel-guide").is_ok());
+        assert!(code.get_prompt("agyrs-edit-shell-guide").is_ok());
+        assert!(code.get_prompt("agyrs-recon-guide").is_err());
         let code_res = code.list_resources();
         let code_uris = resource_uris(&code_res);
         assert_eq!(
             code_uris,
             vec![
-                "skill://agyrs-recon/SKILL.md",
-                "skill://agyrs-atomic-refactor/SKILL.md",
-                "skill://agyrs-cli/SKILL.md",
+                "skill://agyrs-code-intel/SKILL.md",
+                "skill://agyrs-edit-shell/SKILL.md",
             ]
         );
         assert!(template_uris(&code.list_resource_templates()).is_empty());
-        let shell_skill_err = code
+        let old_shell_skill_err = code
             .read_resource_async("skill://agyrs-shell/SKILL.md", code_ctx.clone())
             .await
-            .expect_err("Profile::Code must reject shell skill resource");
-        assert_eq!(shell_skill_err.code, JSONRPC_RESOURCE_NOT_FOUND);
+            .expect_err("legacy skill://agyrs-shell URI must return not found");
+        assert_eq!(old_shell_skill_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         let shell_log_err = code
             .read_resource_async("agyrs-shell://logs/log-1", code_ctx.clone())
             .await
             .expect_err("Profile::Code must reject shell log resource");
         assert_eq!(shell_log_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         assert!(
-            code.read_resource_async("skill://agyrs-recon/SKILL.md", code_ctx)
+            code.read_resource_async("skill://agyrs-code-intel/SKILL.md", code_ctx)
                 .await
                 .is_ok()
         );
         code.shell.close().await;
 
-        // 3. Profile::Shell exposes only agyrs-shell-guide + skill://agyrs-shell/SKILL.md.
+        // 3. Profile::Shell exposes only agyrs-edit-shell-guide + skill://agyrs-edit-shell/SKILL.md.
         let (shell, shell_ctx) = test_session(Profile::Shell);
         assert_eq!(
             prompt_names(&shell.list_prompts()),
-            vec!["agyrs-shell-guide"]
+            vec!["agyrs-edit-shell-guide"]
         );
-        assert!(shell.get_prompt("agyrs-shell-guide").is_ok());
-        assert!(shell.get_prompt("agyrs-recon-guide").is_err());
+        assert!(shell.get_prompt("agyrs-edit-shell-guide").is_ok());
+        assert!(shell.get_prompt("agyrs-code-intel-guide").is_err());
         let shell_res = shell.list_resources();
         let shell_uris = resource_uris(&shell_res);
-        assert_eq!(shell_uris, vec!["skill://agyrs-shell/SKILL.md"]);
+        assert_eq!(shell_uris, vec!["skill://agyrs-edit-shell/SKILL.md"]);
         assert!(template_uris(&shell.list_resource_templates()).is_empty());
         let shell_log_err = shell
             .read_resource_async("agyrs-shell://logs/log-1", shell_ctx.clone())
@@ -816,35 +875,34 @@ mod tests {
             .expect_err("Profile::Shell must reject snapshot resource");
         assert_eq!(snap_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         let code_skill_err = shell
-            .read_resource_async("skill://agyrs-recon/SKILL.md", shell_ctx.clone())
+            .read_resource_async("skill://agyrs-code-intel/SKILL.md", shell_ctx.clone())
             .await
-            .expect_err("Profile::Shell must reject code skill resource");
+            .expect_err("Profile::Shell must reject code-intel skill resource");
         assert_eq!(code_skill_err.code, JSONRPC_RESOURCE_NOT_FOUND);
         assert!(
             shell
-                .read_resource_async("skill://agyrs-shell/SKILL.md", shell_ctx)
+                .read_resource_async("skill://agyrs-edit-shell/SKILL.md", shell_ctx)
                 .await
                 .is_ok()
         );
         shell.shell.close().await;
 
-        // 4. Profile::All --read-only keeps recon + read-only shell guide only; omits edit/bash prose.
+        // 4. Profile::All --read-only keeps code-intel + read-only edit-shell guide; omits write/bash prose.
         let (all_ro, all_ro_ctx) = test_session_with_options(Profile::All, true, false);
         assert_eq!(
             prompt_names(&all_ro.list_prompts()),
-            vec!["agyrs-recon-guide", "agyrs-shell-guide"]
+            vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
         );
-        assert!(all_ro.get_prompt("agyrs-atomic-refactor-guide").is_err());
-        assert!(all_ro.get_prompt("agyrs-cli-guide").is_err());
         let ro_instr = all_ro.instructions().expect("all ro instructions");
         assert!(
-            !ro_instr.to_ascii_lowercase().contains("edit"),
+            ro_instr.starts_with("Inspect workspace source (read-only;"),
             "{ro_instr}"
         );
+        assert!(!ro_instr.contains("apply_edits"), "{ro_instr}");
         assert!(!ro_instr.contains("bash, pwsh"), "{ro_instr}");
         let ro_shell_guide = all_ro
-            .get_prompt("agyrs-shell-guide")
-            .expect("read-only shell guide");
+            .get_prompt("agyrs-edit-shell-guide")
+            .expect("read-only edit-shell guide");
         let ro_shell_body = ro_shell_guide["messages"][0]["content"]["text"]
             .as_str()
             .expect("guide body");
@@ -859,33 +917,39 @@ mod tests {
             .as_array()
             .expect("ro resources array")
             .iter()
-            .find(|r| r["uri"] == "skill://agyrs-shell/SKILL.md")
-            .expect("shell resource in all --read-only");
-        assert_eq!(
-            ro_shell_meta["size"],
-            json!(agyrs_shell::shared::tools::READ_ONLY_SHELL_GUIDE.len())
-        );
+            .find(|r| r["uri"] == "skill://agyrs-edit-shell/SKILL.md")
+            .expect("edit-shell resource in all --read-only");
+        let expected_ro_guide =
+            agyrs_shell::shared::tools::inspection_guide_body(&all_ro.registry.shell_filter());
+        assert_eq!(ro_shell_meta["size"], json!(expected_ro_guide.len()));
         let ro_shell_res = all_ro
-            .read_resource_async("skill://agyrs-shell/SKILL.md", all_ro_ctx.clone())
+            .read_resource_async("skill://agyrs-edit-shell/SKILL.md", all_ro_ctx.clone())
             .await
-            .expect("read-only shell resource");
+            .expect("read-only edit-shell resource");
         assert_eq!(
             ro_shell_res["contents"][0]["text"],
-            json!(agyrs_shell::shared::tools::READ_ONLY_SHELL_GUIDE)
+            json!(expected_ro_guide)
         );
         assert!(
             all_ro
-                .read_resource_async("skill://agyrs-atomic-refactor/SKILL.md", all_ro_ctx)
+                .read_resource_async("skill://agyrs-recon/SKILL.md", all_ro_ctx)
                 .await
                 .is_err()
         );
         all_ro.shell.close().await;
 
-        // 5. Profile::Code --read-only keeps recon guide only and omits edit prose.
-        let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
+        // 5. Profile::Code --read-only keeps code-intel guide only and omits edit-shell guide & edit prose.
+        let (code_ro, code_ro_ctx) = test_session_with_options(Profile::Code, true, false);
         assert_eq!(
             prompt_names(&code_ro.list_prompts()),
-            vec!["agyrs-recon-guide"]
+            vec!["agyrs-code-intel-guide"]
+        );
+        assert!(code_ro.get_prompt("agyrs-edit-shell-guide").is_err());
+        assert!(
+            code_ro
+                .read_resource_async("skill://agyrs-edit-shell/SKILL.md", code_ro_ctx)
+                .await
+                .is_err()
         );
         let code_ro_instr = code_ro.instructions().expect("code ro instructions");
         assert!(
@@ -1075,6 +1139,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..IpcServerOptions::default()
             }),
             true,
             CancellationToken::new(),
@@ -1184,7 +1249,7 @@ mod tests {
             .into_iter()
             .filter_map(|v| v["name"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(listed.len(), 12);
+        assert_eq!(listed.len(), 9);
         assert!(!listed.iter().any(|n| matches!(
             n.as_str(),
             "diff_impact"
@@ -1234,7 +1299,7 @@ mod tests {
         all.shell.close().await;
 
         let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
-        assert_eq!(code_ro.list_tools().len(), 3);
+        assert_eq!(code_ro.list_tools().len(), 4);
         assert!(code_ro.code.has_ipc_tool("diff_impact"));
         assert!(code_ro.code.has_ipc_tool("dep_graph"));
         assert!(code_ro.code.has_ipc_tool("affected_tests"));
@@ -1396,6 +1461,81 @@ mod tests {
         );
         worker_locked.shell.close().await;
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn worker_restore_roots_preserves_session_default_root_and_ephemeral_checkpoints() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-session-default-root-restore-{}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut client_reader = BufReader::new(client_read);
+        let registry = Registry::select(Profile::All, None, None, false).expect("valid profile");
+        let exit = CancellationToken::new();
+        let serve_task = tokio::spawn(serve_io(
+            BufReader::new(server_read),
+            server_write,
+            registry,
+            None,
+            None,
+            true,
+            exit.clone(),
+        ));
+
+        let reqs = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"agyrs/restoreRoots","params":{"workspace_roots":[],"active_roots":[],"session_default_root":repo.to_string_lossy()}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"agyrs/drainStatus","params":{}}),
+        ];
+        for req in reqs {
+            client_write
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .expect("write rpc");
+        }
+        client_write.flush().await.expect("flush");
+
+        let mut line = String::new();
+        let mut drain_reply = None;
+        for _ in 0..3 {
+            line.clear();
+            let n =
+                tokio::time::timeout(Duration::from_secs(3), client_reader.read_line(&mut line))
+                    .await
+                    .expect("reply timeout")
+                    .expect("read line");
+            assert!(n > 0, "unexpected EOF");
+            let parsed: Value = serde_json::from_str(line.trim()).expect("valid json");
+            if parsed["id"] == 3 {
+                drain_reply = Some(parsed);
+            }
+        }
+        let drain = drain_reply.expect("drainStatus reply");
+        assert_eq!(drain["result"]["has_checkpoints"], false);
+        assert_eq!(
+            drain["result"]["session_default_root"].as_str(),
+            Some(repo.to_string_lossy().as_ref())
+        );
+
+        drop(client_write);
+        drop(client_reader);
+        exit.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), serve_task)
+            .await
+            .expect("serve_io finish")
+            .expect("join");
+        assert!(res.is_ok(), "serve_io failed: {res:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

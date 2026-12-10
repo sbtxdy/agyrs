@@ -141,8 +141,12 @@ fn registry_tools_filter_and_cli_help_stay_aligned() {
         }
     }
     assert!(subcommand_help_text("session-start").is_some());
+    assert!(subcommand_help_text("hook-pre-tool").is_some());
     assert!(subcommand_help_text("hook-post-tool").is_some());
+    assert!(subcommand_help_text("hook-pre-invocation").is_some());
+    assert!(root_help.contains("hook-pre-tool"));
     assert!(root_help.contains("hook-post-tool"));
+    assert!(root_help.contains("hook-pre-invocation"));
 }
 
 #[test]
@@ -236,6 +240,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("dry_run", "--dry-run"),
             ("force", "--force"),
             ("label", "LABEL"),
+            ("session_id", "--session-id"),
         ],
     );
     let slices = registered_schema_by_name("read_slices");
@@ -248,6 +253,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("slices", "--json-stdin"),
             ("encoding", "--encoding"),
             ("max_chars", "--max-chars"),
+            ("skeleton_fallback", "--skeleton-fallback"),
         ],
     );
 
@@ -305,6 +311,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("dry_run", "--dry-run"),
             ("best_effort", "--best-effort"),
             ("show_diff", "--show-diff"),
+            ("format", "--format"),
             ("syntax_check", "--syntax-check"),
             ("rollback_on_verify_fail", "--rollback-on-verify-fail"),
             ("strict_rev", "--strict-rev"),
@@ -314,6 +321,45 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("verify_shell", "--verify-shell"),
             ("verify_foreground_wait_ms", "--verify-foreground-wait-ms"),
             ("max_verify_chars", "--max-verify-chars"),
+            ("session_id", "--session-id"),
+        ],
+    );
+
+    let analyze = registered_schema_by_name("analyze");
+    assert_schema_props_documented_in_help(
+        "analyze",
+        "analyze",
+        &analyze,
+        &[
+            ("action", "--action"),
+            ("cwd", "--cwd"),
+            ("paths", "--path"),
+            ("base", "--base"),
+            ("staged", "--staged"),
+            ("with_callers", "--with-callers"),
+            ("with_tests", "--with-tests"),
+            ("max_callers_per_symbol", "--max-callers"),
+            ("direction", "--direction"),
+            ("depth", "--depth"),
+            ("detect_cycles", "--cycles"),
+            ("include_external", "--external"),
+            ("exclude_tests", "--exclude-tests"),
+            ("symbol", "--symbol"),
+            ("def_file", "--def-file"),
+            ("include_imports", "--imports"),
+            ("max_results", "--max-results"),
+            ("focus", "--focus"),
+            ("diff", "--diff"),
+            ("mode", "--mode"),
+            ("max_files", "--max-files"),
+            ("exported_only", "--exported-only"),
+            ("include", "--include"),
+            ("exclude", "--exclude"),
+            ("from_deps", "--from-deps"),
+            ("include_rdeps", "--include-rdeps"),
+            ("compress", "--compress"),
+            ("line_numbers", "--line-numbers"),
+            ("max_chars", "--max-chars"),
         ],
     );
 
@@ -391,6 +437,14 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
         ),
         ("repo_map", json!({ "paths": [file_a], "focus": [file_b] })),
         ("pack_context", json!({ "paths": [file_a, file_b] })),
+        (
+            "analyze",
+            json!({ "action": "symbol_refs", "symbol": "a", "def_file": file_a, "paths": [file_b] }),
+        ),
+        (
+            "analyze",
+            json!({ "action": "repo_map", "paths": [file_a], "focus": [file_b] }),
+        ),
     ];
 
     for (name, payload) in cases {
@@ -439,14 +493,14 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    // Compact JSON UTF-8 byte ceilings (bounded headroom over verified baselines including 4-hint
-    // MCP ToolAnnotations, flat single-hunk shorthand fields, and concise per-field descriptions).
+    assert_eq!(tools.len(), 6);
     let expected_ceilings: &[(&str, usize)] = &[
-        ("batch_search", 3_600),
-        ("apply_edits", 4_400),
+        ("batch_search", 3_800),
+        ("apply_edits", 4_700),
         ("quick_outline", 2_400),
-        ("read_slices", 1_500),
+        ("read_slices", 1_700),
         ("checkpoint", 1_300),
+        ("analyze", 3_200),
     ];
 
     let mut eager_total = 0usize;
@@ -463,7 +517,10 @@ fn mcp_schema_byte_budgets_stay_bounded() {
             bytes <= ceiling,
             "MCP tool '{name}' definition bloated to {bytes}B (ceiling {ceiling}B)"
         );
-        if matches!(name, "batch_search" | "apply_edits") {
+        if matches!(
+            name,
+            "batch_search" | "apply_edits" | "quick_outline" | "read_slices"
+        ) {
             eager_total += bytes;
         } else {
             lazy_total += bytes;
@@ -471,8 +528,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
     }
 
     assert!(
-        eager_total <= 8_000,
-        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 8000B)"
+        eager_total <= 11_500,
+        "Eager tools total schema bytes bloated to {eager_total}B (ceiling 11500B)"
     );
     assert!(
         lazy_total <= 5_200,
@@ -523,7 +580,7 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
     let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         ro_names,
-        vec!["batch_search", "quick_outline", "read_slices"]
+        vec!["batch_search", "quick_outline", "read_slices", "analyze"]
     );
     assert!(!ro_names.contains(&"apply_edits"));
 
@@ -806,6 +863,10 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
         edit_schema_keys, edit_whitelist,
         "apply_edits edit entry schema properties drifted from EDIT_ENTRY_KEYS"
     );
+    assert!(edit_schema_keys.contains("replace_symbol"));
+    assert!(edit_schema_keys.contains("insert_symbol"));
+    assert!(root_schema_keys.contains("format"));
+    assert!(root_schema_keys.contains("session_id"));
 
     let hunk_schema_keys = collect_props(
         &apply_schema["properties"]["edits"]["items"]["properties"]["hunks"]["items"],
@@ -832,6 +893,21 @@ async fn batch_search_and_checkpoint_schema_keys_match_validator_whitelists_and_
     }
 
     let search_schema = registered_schema_by_name("batch_search");
+    let search_types =
+        search_schema["properties"]["queries"]["items"]["properties"]["type"]["enum"]
+            .as_array()
+            .expect("batch_search type enum");
+    assert!(
+        search_types.iter().any(|v| v.as_str() == Some("fuzzy")),
+        "batch_search queries[].type enum must include 'fuzzy'"
+    );
+    let slices_schema = registered_schema_by_name("read_slices");
+    assert!(
+        slices_schema["properties"]
+            .get("skeleton_fallback")
+            .is_some(),
+        "read_slices schema must expose 'skeleton_fallback'"
+    );
     let search_top_whitelist: BTreeSet<&str> = TOP_LEVEL_KEYS.iter().copied().collect();
     assert_eq!(
         collect_props(&search_schema),
@@ -852,6 +928,7 @@ async fn batch_search_and_checkpoint_schema_keys_match_validator_whitelists_and_
         checkpoint_whitelist,
         "checkpoint schema properties drifted from CHECKPOINT_KEYS"
     );
+    assert!(checkpoint_schema["properties"].get("session_id").is_some());
 
     let apply_ok = agyrs_edits::parse_apply_edits_from_json(
         &json!({
@@ -1042,9 +1119,10 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         ("AGYRS_MAX_INLINE_BYTES", expected_max_inline.as_str()),
         ("AGYRS_SHELL_COMPACT_DEFAULT", "1"),
         ("AGYRS_SHELL_STRUCTURED_CONTENT", "0"),
-        ("AGYRS_SHELL_REQUIRE_CWD", "1"),
+        ("AGYRS_SHELL_REQUIRE_CWD", "0"),
         ("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", "9216"),
-        ("AGYRS_SHELL_SCRUB_ENV", "1"),
+        ("AGYRS_SHELL_SCRUB_ENV", "0"),
+        ("AGYRS_SHELL_REDACT_OUTPUT", "1"),
     ] {
         assert_eq!(
             win_env.get(key).and_then(Value::as_str),
@@ -1054,9 +1132,10 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     }
 
     let spec_names: BTreeSet<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
-    let code_eager_tools: BTreeSet<&str> = win_srv["tools"]
+    let tpl_tools = win_srv["tools"]
         .as_object()
-        .expect("mcp_config.template.json tools map")
+        .expect("mcp_config.template.json tools map");
+    let code_eager_tools: BTreeSet<&str> = tpl_tools
         .iter()
         .filter_map(|(name, cfg)| {
             if spec_names.contains(name.as_str()) {
@@ -1066,10 +1145,34 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             }
         })
         .collect();
-    let expected_eager: BTreeSet<&str> = ["apply_edits", "batch_search"].into_iter().collect();
+    let expected_code_eager: BTreeSet<&str> = [
+        "apply_edits",
+        "batch_search",
+        "quick_outline",
+        "read_slices",
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(
-        code_eager_tools, expected_eager,
+        code_eager_tools, expected_code_eager,
         "plugin/mcp_config.template.json eager code tool set drifted"
+    );
+    let all_eager_tools: BTreeSet<&str> = tpl_tools
+        .iter()
+        .filter_map(|(name, cfg)| cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str()))
+        .collect();
+    let expected_all_eager: BTreeSet<&str> = [
+        "apply_edits",
+        "batch_search",
+        "exec",
+        "quick_outline",
+        "read_slices",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        all_eager_tools, expected_all_eager,
+        "plugin/mcp_config.template.json total eager tool set drifted"
     );
 
     let max_inline_env = win_srv["env"]["AGYRS_MAX_INLINE_BYTES"]
@@ -1079,7 +1182,7 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         .expect("AGYRS_MAX_INLINE_BYTES numeric");
     assert_eq!(max_inline_env, DEFAULT_INLINE_MAX_BYTES);
 
-    // 3. plugin/hooks.template.json stays valid and targets `session-start`.
+    // 3. plugin/hooks.template.json stays valid and targets all 4 lifecycle hooks.
     let (hooks_tpl_raw, _) = read_utf8_no_bom("plugin/hooks.template.json");
     let hooks_tpl: Value =
         serde_json::from_str(&hooks_tpl_raw).expect("plugin/hooks.template.json valid JSON");
@@ -1092,6 +1195,18 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     assert!(
         hook["timeout"].as_u64().is_some_and(|t| t >= 1),
         "plugin/hooks.template.json SessionStart timeout must be >= 1"
+    );
+    assert_eq!(
+        hooks_tpl["agyrs-guard"]["PreToolUse"][0]["hooks"][0]["command"].as_str(),
+        Some("__AGYRS_BIN_CMD__ hook-pre-tool")
+    );
+    assert_eq!(
+        hooks_tpl["agyrs-invalidate"]["PostToolUse"][0]["hooks"][0]["command"].as_str(),
+        Some("__AGYRS_BIN_CMD__ hook-post-tool")
+    );
+    assert_eq!(
+        hooks_tpl["agyrs-notice"]["PreInvocation"][0]["command"].as_str(),
+        Some("__AGYRS_BIN_CMD__ hook-pre-invocation")
     );
 
     // 4. Root AGENTS.md, plugin/rules/AGENTS.{windows,windows-code}.md, and all skills/*/SKILL.md stay under 24,000 B.
@@ -1161,17 +1276,14 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             skill_names.insert(name);
         }
     }
-    for expected_skill in [
-        "agyrs-recon",
-        "agyrs-atomic-refactor",
-        "agyrs-cli",
-        "agyrs-shell",
-    ] {
-        assert!(
-            skill_names.contains(expected_skill),
-            "expected skill directory skills/{expected_skill} missing (found: {skill_names:?})"
-        );
-    }
+    let expected_skills: BTreeSet<String> = ["agyrs-code-intel", "agyrs-edit-shell"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        skill_names, expected_skills,
+        "expected exact Wave 1D skill directories (found: {skill_names:?})"
+    );
 }
 
 #[test]
@@ -1507,4 +1619,32 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
     );
     assert_max_bytes_bounds(pack, "pack");
     assert_timeout_bounds(pack, "pack");
+
+    // analyze
+    let analyze = subcommand_help_text("analyze").expect("analyze help");
+    let analyze_callers = find_help_line(analyze, "analyze", "--max-callers <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(analyze_callers, "analyze --max-callers"),
+        (MIN_CALLERS_PER_SYMBOL as u64, MAX_CALLERS_PER_SYMBOL as u64)
+    );
+    let analyze_depth = find_help_line(analyze, "analyze", "--depth <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(analyze_depth, "analyze --depth"),
+        (MIN_DEP_GRAPH_DEPTH as u64, MAX_DEP_GRAPH_DEPTH as u64)
+    );
+    let analyze_results = find_help_line(analyze, "analyze", "--max-results <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(analyze_results, "analyze --max-results"),
+        (MIN_REFS_RESULTS as u64, MAX_REFS_RESULTS as u64)
+    );
+    let analyze_files = find_help_line(analyze, "analyze", "--max-files <N>");
+    assert_eq!(
+        parse_range_bounds_on_line(analyze_files, "analyze --max-files"),
+        (
+            MIN_REPO_MAP_FILES.min(MIN_PACK_FILES) as u64,
+            MAX_REPO_MAP_FILES.max(MAX_PACK_FILES) as u64
+        )
+    );
+    assert_max_bytes_bounds(analyze, "analyze");
+    assert_timeout_bounds(analyze, "analyze");
 }

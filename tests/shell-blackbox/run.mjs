@@ -82,9 +82,9 @@ test('1. MCP stdio handshake, 7 tools, eager _meta, inline schemas, and prompt',
     }
 
     const { prompts } = await session.client.listPrompts()
-    assert.ok(prompts.some(p => p.name === 'agyrs-shell-guide'))
-    const guide = await session.client.getPrompt({ name: 'agyrs-shell-guide' })
-    assert.match(guide.messages[0].content.text, /^# agyrs-shell/)
+    assert.ok(prompts.some(p => p.name === 'agyrs-edit-shell-guide'))
+    const guide = await session.client.getPrompt({ name: 'agyrs-edit-shell-guide' })
+    assert.match(guide.messages[0].content.text, /^# agyrs-edit-shell/)
   } finally {
     await session.close()
   }
@@ -781,7 +781,7 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
   const definitions = parsedAll.tools.map(({ cli_subcommand, ...tool }) => tool)
   assert.deepEqual(definitions, mcpTools, 'CLI schema output must match MCP tools/list')
 
-  const aliasSchema = spawnSync(binPath, ['schema', 'job-wait', '--pretty'], {
+  const aliasSchema = spawnSync(binPath, [...shellProfile(), 'schema', 'job-wait', '--pretty'], {
     encoding: 'utf8',
     windowsHide: true,
     timeout: 10_000,
@@ -851,17 +851,17 @@ test('17. MCP resources/list, empty resources/templates/list, and embedded skill
   })
   try {
     const listed = await session.client.request('resources/list', {})
-    const skillMeta = listed.resources?.find(r => r.uri === 'skill://agyrs-shell/SKILL.md')
-    assert.ok(skillMeta, `expected skill://agyrs-shell/SKILL.md in ${JSON.stringify(listed)}`)
+    const skillMeta = listed.resources?.find(r => r.uri === 'skill://agyrs-edit-shell/SKILL.md')
+    assert.ok(skillMeta, `expected skill://agyrs-edit-shell/SKILL.md in ${JSON.stringify(listed)}`)
     assert.match(skillMeta._meta?.sha256 || '', /^[0-9a-f]{64}$/)
 
     const templates = await session.client.request('resources/templates/list', {})
     assert.deepEqual(templates.resourceTemplates, [])
 
     const skillRead = await session.client.request('resources/read', {
-      uri: 'skill://agyrs-shell/SKILL.md',
+      uri: 'skill://agyrs-edit-shell/SKILL.md',
     })
-    assert.match(skillRead.contents?.[0]?.text || '', /# agyrs-shell/)
+    assert.match(skillRead.contents?.[0]?.text || '', /# agyrs-edit-shell/)
 
     // Produce a retained log_id and verify session logs are served via log_read, not MCP resources.
     const longOut = await session.call('exec', {
@@ -871,7 +871,7 @@ test('17. MCP resources/list, empty resources/templates/list, and embedded skill
     assert.ok(longOut.json.log_id, 'expected retained log_id')
     const listedAfter = await session.client.request('resources/list', {})
     assert.equal(listedAfter.resources?.length, 1, JSON.stringify(listedAfter))
-    assert.equal(listedAfter.resources?.[0]?.uri, 'skill://agyrs-shell/SKILL.md')
+    assert.equal(listedAfter.resources?.[0]?.uri, 'skill://agyrs-edit-shell/SKILL.md')
 
     // Retired log URIs and unknown/traversal URIs return -32002.
     await assert.rejects(

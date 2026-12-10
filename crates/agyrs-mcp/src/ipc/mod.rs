@@ -30,6 +30,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const INVALIDATE_PATHS_OP: &str = "InvalidatePaths";
+pub const REGISTER_SESSION_OP: &str = "RegisterSession";
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONCURRENT_IPC_CONNS: usize = 16;
@@ -64,6 +65,7 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "batch_search",
     "apply_edits",
     "quick_outline",
+    "analyze",
     "diff_impact",
     "dep_graph",
     "affected_tests",
@@ -169,6 +171,8 @@ pub struct SessionDiscoveryRecord {
     pub token: String,
     #[serde(default)]
     pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub roots_verified: bool,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -669,6 +673,7 @@ mod tests {
             endpoint: r"\\.\pipe\agyrs-ipc-test".to_string(),
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![],
+            roots_verified: false,
             created_at_ms: 12345,
             process_creation_100ns: None,
             build_profile: Some("debug".to_string()),
@@ -762,6 +767,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -780,6 +786,7 @@ mod tests {
             endpoint: r"\\.\pipe\agyrs-ipc-dead-99999999-ffffffff".to_string(),
             token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            roots_verified: true,
             created_at_ms: 1,
             process_creation_100ns: None,
             build_profile: None,
@@ -941,6 +948,7 @@ mod tests {
             endpoint,
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            roots_verified: true,
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
             build_profile: None,
@@ -1008,6 +1016,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1076,6 +1085,7 @@ mod tests {
             endpoint: drop_ep,
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            roots_verified: true,
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
             build_profile: None,
@@ -1126,6 +1136,7 @@ mod tests {
                 initial_roots: None,
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1212,6 +1223,7 @@ mod tests {
                 initial_roots: None,
                 plugin_root: Some(plugin_guard),
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1408,6 +1420,7 @@ mod tests {
                 initial_roots: Some(vec![default_ws.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1542,6 +1555,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1734,6 +1748,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1851,6 +1866,7 @@ mod tests {
                 endpoint: format!(r"\\.\pipe\agyrs-ipc-dead-{pid}"),
                 token: format!("{pid:032x}"),
                 roots: vec![ws_str.clone()],
+                roots_verified: true,
                 created_at_ms: now.saturating_sub(100_000),
                 process_creation_100ns: None,
                 build_profile: None,
@@ -1870,6 +1886,7 @@ mod tests {
             endpoint: format!(r"\\.\pipe\agyrs-ipc-live-{live_pid}"),
             token: format!("{live_pid:032x}"),
             roots: vec![ws_str],
+            roots_verified: true,
             created_at_ms: now.saturating_sub(50_000),
             process_creation_100ns: Some(4242),
             build_profile: None,
@@ -1945,6 +1962,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1966,6 +1984,7 @@ mod tests {
                 endpoint: format!(r"\\.\pipe\agyrs-ipc-foreign-{}-{i}", std::process::id()),
                 token: format!("{:032x}", 0x1000 + i),
                 roots: vec![ws_str.clone()],
+                roots_verified: true,
                 created_at_ms: now.saturating_add(10_000 + u64::from(i)),
                 process_creation_100ns: None,
                 build_profile: Some(foreign_profile.to_string()),
@@ -2067,6 +2086,258 @@ mod tests {
         );
 
         handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn register_session_notifies_hook_and_forwards_analyze_over_ipc() {
+        use crate::ipc::client::{notify_session_start_in_dir, try_forward_tool_in_dir};
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::McpServer;
+        use crate::tools::register_tools_with_mode;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        let base = short_ipc_test_base("reg-analyze");
+        let ws = base.join("ws");
+        let ipc_dir = base.join("rt");
+        fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn reg_target() -> usize { 7 }\npub fn caller() -> usize { reg_target() }\n",
+        )
+        .expect("write lib.rs");
+
+        type RecordedSessions = Arc<Mutex<Vec<(Vec<PathBuf>, Option<String>)>>>;
+        let recorded: RecordedSessions = Arc::new(Mutex::new(Vec::new()));
+        let recorded_cb = Arc::clone(&recorded);
+
+        let server = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let handle = start_ipc_server_with_options(
+            Arc::clone(&server),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: Some(vec![]),
+                on_session_registered: Some(Arc::new(move |roots, conv_id| {
+                    recorded_cb
+                        .lock()
+                        .push((roots.to_vec(), conv_id.map(str::to_string)));
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start ipc server");
+
+        notify_session_start_in_dir(
+            std::slice::from_ref(&ws),
+            Some("conv-reg-1"),
+            Some(&ipc_dir),
+        )
+        .await;
+
+        let seen = recorded.lock().clone();
+        assert_eq!(
+            seen.len(),
+            1,
+            "expected 1 RegisterSession callback: {seen:?}"
+        );
+        assert_eq!(seen[0].1.as_deref(), Some("conv-reg-1"));
+        assert!(!seen[0].0.is_empty());
+        assert!(
+            !server.code_tools().active_workspace_roots().is_empty(),
+            "RegisterSession must seed active workspace roots"
+        );
+
+        let mut analyze_args = serde_json::Map::new();
+        analyze_args.insert("action".to_string(), json!("symbol_refs"));
+        analyze_args.insert("symbol".to_string(), json!("reg_target"));
+        let forwarded =
+            try_forward_tool_in_dir("analyze", &analyze_args, &ws, 9_800, 30, Some(&ipc_dir))
+                .await
+                .expect("analyze should forward over IPC");
+        assert!(!forwarded.is_error, "{}", forwarded.text);
+        assert!(forwarded.text.contains("src/lib.rs"), "{}", forwarded.text);
+
+        handle.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn register_session_reaches_unverified_fallback_without_hijacking_verified() {
+        use crate::ipc::client::notify_session_start_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::McpServer;
+        use crate::tools::register_tools_with_mode;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        let base = short_ipc_test_base("unver-reg");
+        let ws = base.join("ws");
+        let decoy = base.join("decoy");
+        let other = base.join("other");
+        let ipc_dir = base.join("rt");
+        let ipc_dir_ver = base.join("rt-ver");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&decoy).expect("mkdir decoy");
+        fs::create_dir_all(&other).expect("mkdir other");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        fs::create_dir_all(&ipc_dir_ver).expect("mkdir rt-ver");
+
+        let hits_unverified = Arc::new(Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let hits_verified = Arc::new(Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let hu = Arc::clone(&hits_unverified);
+        let hv = Arc::clone(&hits_verified);
+
+        let srv_unverified = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let handle_unverified = start_ipc_server_with_options(
+            Arc::clone(&srv_unverified),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: None,
+                on_session_registered: Some(Arc::new(move |roots, _| {
+                    hu.lock().push(roots.to_vec());
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start unverified server");
+        let unver_rec = SessionDiscoveryRecord::from_json_str(
+            &fs::read_to_string(handle_unverified.discovery_path()).expect("read unverified"),
+        )
+        .expect("parse unverified");
+        assert!(!unver_rec.roots_verified);
+
+        let srv_verified = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let handle_verified = start_ipc_server_with_options(
+            Arc::clone(&srv_verified),
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir_ver.clone()),
+                initial_roots: Some(vec![other.clone()]),
+                on_session_registered: Some(Arc::new(move |roots, _| {
+                    hv.lock().push(roots.to_vec());
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start verified server");
+        let ver_raw = fs::read_to_string(handle_verified.discovery_path()).expect("read verified");
+        let ver_rec = SessionDiscoveryRecord::from_json_str(&ver_raw).expect("parse verified");
+        assert!(ver_rec.roots_verified);
+        write_discovery_file_atomic(&ipc_dir.join("session-verified-other.json"), &ver_rec)
+            .expect("copy verified discovery into shared dir");
+
+        notify_session_start_in_dir(std::slice::from_ref(&ws), Some("conv-u"), Some(&ipc_dir))
+            .await;
+
+        assert_eq!(hits_unverified.lock().len(), 1);
+        assert!(
+            hits_verified.lock().is_empty(),
+            "verified server bound to another workspace must not be hijacked"
+        );
+        let updated_rec = SessionDiscoveryRecord::from_json_str(
+            &fs::read_to_string(handle_unverified.discovery_path()).expect("re-read discovery"),
+        )
+        .expect("parse updated");
+        assert!(updated_rec.roots_verified);
+
+        // Verified server must also reject a subsequent cross-workspace RegisterSession frame.
+        notify_session_start_in_dir(
+            std::slice::from_ref(&other),
+            Some("conv-cross"),
+            Some(&ipc_dir),
+        )
+        .await;
+        assert_eq!(
+            hits_unverified.lock().len(),
+            1,
+            "already-claimed server must reject unrelated RegisterSession"
+        );
+        let after_cross = SessionDiscoveryRecord::from_json_str(
+            &fs::read_to_string(handle_unverified.discovery_path()).expect("re-read discovery 2"),
+        )
+        .expect("parse after cross");
+        let canon_other = canonicalize_best_effort(&other)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !after_cross
+                .roots
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&canon_other)),
+            "unrelated workspace must not pollute discovery active/tracked roots: {:?}",
+            after_cross.roots
+        );
+
+        handle_verified.shutdown().await;
+        handle_unverified.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn single_session_start_claims_at_most_one_unverified_fallback_server() {
+        use crate::ipc::client::notify_session_start_in_dir;
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::McpServer;
+        use crate::tools::register_tools_with_mode;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        let base = short_ipc_test_base("claim-one");
+        let ws = base.join("ws");
+        let ipc_dir = base.join("rt");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+
+        let hits_a = Arc::new(Mutex::new(0usize));
+        let hits_b = Arc::new(Mutex::new(0usize));
+        let ha = Arc::clone(&hits_a);
+        let hb = Arc::clone(&hits_b);
+
+        let srv_a = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let h_a = start_ipc_server_with_options(
+            srv_a,
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: None,
+                on_session_registered: Some(Arc::new(move |_, _| {
+                    *ha.lock() += 1;
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start server A");
+
+        let srv_b = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let h_b = start_ipc_server_with_options(
+            srv_b,
+            IpcServerOptions {
+                runtime_dir: Some(ipc_dir.clone()),
+                initial_roots: None,
+                on_session_registered: Some(Arc::new(move |_, _| {
+                    *hb.lock() += 1;
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start server B");
+
+        notify_session_start_in_dir(std::slice::from_ref(&ws), Some("conv-one"), Some(&ipc_dir))
+            .await;
+
+        assert_eq!(
+            *hits_a.lock() + *hits_b.lock(),
+            1,
+            "one SessionStart must claim at most one unverified fallback server"
+        );
+
+        h_b.shutdown().await;
+        h_a.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -277,14 +277,14 @@ pub(crate) fn format_sig_impact_hint(deltas: &[ExportedSigDelta], max_bytes: usi
         String::new()
     };
     let line = format!(
-        "\n[api-impact: {total} exported symbol(s) changed/removed: {}{suffix} — run agyrs diff-impact to check callers]",
+        "\n[api-impact: {total} exported symbol(s) changed/removed: {}{suffix} — call analyze(action: \"diff_impact\") or run agyrs diff-impact to check callers]",
         items.join(", ")
     );
     if line.len() <= max_bytes {
         line
     } else {
         let short = format!(
-            "\n[api-impact: {total} exported symbol(s) changed/removed — run agyrs diff-impact to check callers]"
+            "\n[api-impact: {total} exported symbol(s) changed/removed — call analyze(action: \"diff_impact\") or run agyrs diff-impact to check callers]"
         );
         if short.len() <= max_bytes {
             short

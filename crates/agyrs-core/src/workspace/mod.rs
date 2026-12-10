@@ -5,6 +5,7 @@ mod ast_cache;
 mod catalog;
 mod content_scope;
 mod dirty;
+mod disk_cache;
 pub mod repo;
 mod repo_watch;
 mod sync;

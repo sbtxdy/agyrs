@@ -2,8 +2,8 @@
 
 use super::control::{ReloadOutcome, ReloadRequest, SupervisorControl};
 use super::protocol::{
-    BootstrapState, QueuedHostFrame, SwappedWorker, jsonrpc_error_frame, request_id_to_value,
-    write_framed,
+    BootstrapState, QueuedHostFrame, RestoreRootsPayload, SwappedWorker, jsonrpc_error_frame,
+    request_id_to_value, write_framed,
 };
 use super::worker::{BoxAsyncWrite, WorkerExitFuture, WorkerReadEvent, WorkerSpawner};
 use agyrs_core::mcp_proto::{RequestIdKey, WireFormat};
@@ -128,19 +128,22 @@ pub(super) struct ProxyCtx<W> {
     pub(super) last_has_checkpoints: bool,
     pub(super) last_workspace_roots: Vec<String>,
     pub(super) last_active_roots: Vec<String>,
+    pub(super) last_session_default_root: Option<String>,
     pub(super) last_drift_check: Instant,
     pub(super) crash_times: VecDeque<Instant>,
 }
 
 impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
-    pub(super) fn cached_restore_roots(&self) -> Option<(Vec<String>, Vec<String>)> {
-        if self.last_workspace_roots.is_empty() && self.last_active_roots.is_empty() {
+    pub(super) fn cached_restore_roots(&self) -> Option<RestoreRootsPayload> {
+        let payload = RestoreRootsPayload {
+            workspace_roots: self.last_workspace_roots.clone(),
+            active_roots: self.last_active_roots.clone(),
+            session_default_root: self.last_session_default_root.clone(),
+        };
+        if payload.is_empty() {
             None
         } else {
-            Some((
-                self.last_workspace_roots.clone(),
-                self.last_active_roots.clone(),
-            ))
+            Some(payload)
         }
     }
 
@@ -150,6 +153,17 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         }
         if let Some(active) = extract_root_list(val.get("active_roots")) {
             self.last_active_roots = active;
+        }
+        if let Some(default_root) = val.get("session_default_root") {
+            match default_root {
+                Value::String(s) if !s.trim().is_empty() => {
+                    self.last_session_default_root = Some(s.clone());
+                }
+                Value::Null | Value::String(_) => {
+                    self.last_session_default_root = None;
+                }
+                _ => {}
+            }
         }
         (
             val.get("active_jobs").and_then(Value::as_u64).unwrap_or(0),

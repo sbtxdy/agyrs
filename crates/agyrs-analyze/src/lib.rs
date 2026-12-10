@@ -3,6 +3,7 @@
 mod affected_tests;
 mod dep_graph;
 mod diff_impact;
+mod dispatch;
 mod pack;
 mod refs;
 mod repo_map;
@@ -149,6 +150,16 @@ pub async fn run_affected_tests_request_with_budget(
         analyzer,
     )
     .await
+}
+
+/// Unified `analyze` action entrypoint dispatching all 6 static analysis engines with optional large-result spill.
+pub async fn run_analyze(
+    args: serde_json::Value,
+    cwd: &std::path::Path,
+    cfg: agyrs_core::ToolRuntimeConfig,
+    analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
+) -> agyrs_core::ToolOutput {
+    dispatch::execute_analyze(args, cwd, cfg, analyzer).await
 }
 
 /// JSON-dispatched entrypoint for `affected_tests` (used by resident IPC forwarding).

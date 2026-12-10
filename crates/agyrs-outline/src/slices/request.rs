@@ -2,6 +2,7 @@ use agyrs_core::ToolOutput;
 use agyrs_core::args::{
     ArrayParseError, CorruptedItem, HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors,
     format_corrupted_array_error, format_unknown_keys_error, parse_maybe_json_array,
+    parse_strict_optional_bool,
 };
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
 use serde_json::{Map, Value};
@@ -47,6 +48,7 @@ pub(crate) struct ReadSlicesRequest {
     pub(crate) slices: Vec<ReadSlice>,
     pub(crate) encoding: Option<(RequestedEncoding, String)>,
     pub(crate) max_chars: Option<usize>,
+    pub(crate) skeleton_fallback: bool,
 }
 
 fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
@@ -141,7 +143,13 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
         .ok_or_else(|| ToolOutput::err("Error: expected an object"))?;
     let unknown = collect_unknown_key_errors(
         obj,
-        &["cwd", "slices", "encoding", "max_chars"],
+        &[
+            "cwd",
+            "slices",
+            "encoding",
+            "max_chars",
+            "skeleton_fallback",
+        ],
         HOST_TOP_LEVEL_EXTRA_KEYS,
         &[],
         "",
@@ -260,10 +268,15 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
     if max_chars == Some(0) {
         return Err(ToolOutput::err("Error: max_chars must be positive"));
     }
+    let skeleton_fallback =
+        parse_strict_optional_bool(obj.get("skeleton_fallback"), "skeleton_fallback")
+            .map_err(ToolOutput::err)?
+            .unwrap_or(false);
     Ok(ReadSlicesRequest {
         slices,
         encoding,
         max_chars,
+        skeleton_fallback,
     })
 }
 

@@ -923,6 +923,7 @@ proptest! {
                 rename_target_path: Some(dst_abs),
                 rename_rel_path: Some(dst_rel),
                 hunks: Vec::new(),
+                symbol_ops: Vec::new(),
             });
         }
         prop_assume!(!entries.is_empty());

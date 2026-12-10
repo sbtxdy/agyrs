@@ -1,4 +1,4 @@
-//! MCP session composition, seven-tool dispatch (filtered by [`ToolFilter`]), `agyrs-shell-guide`
+//! MCP session composition, seven-tool dispatch (filtered by [`ToolFilter`]), `agyrs-edit-shell-guide`
 //! prompt, diagnostic workspace resolution, and coordinated shutdown.
 
 use crate::exec::Heartbeat;
@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
-const PROMPT_NAME: &str = "agyrs-shell-guide";
+const PROMPT_NAME: &str = "agyrs-edit-shell-guide";
 const PROMPT_TITLE: &str = "How to drive the Windows shell through agyrs-shell";
 const PROMPT_DESCRIPTION: &str = "Call this prompt once to load the exact calling rules for exec, batches, background jobs, and paging.";
 enum ExecCall {
@@ -50,6 +50,7 @@ pub struct McpSessionConfig {
     pub execution_config: Option<ExecutionServiceConfig>,
     pub tool_filter: ToolFilter,
     pub default_workspace: Option<PathBuf>,
+    pub plugin_root: Option<PathBuf>,
     pub workspace_ttl: Duration,
     pub workspace_list_changed_ttl: Duration,
     pub workspace_timeout: Duration,
@@ -63,6 +64,7 @@ impl Default for McpSessionConfig {
             execution_config: None,
             tool_filter: ToolFilter::default(),
             default_workspace: None,
+            plugin_root: None,
             workspace_ttl: Duration::from_millis(ROOTS_CACHE_TTL_MS),
             workspace_list_changed_ttl: Duration::from_millis(ROOTS_LIST_CHANGED_CACHE_TTL_MS),
             workspace_timeout: Duration::from_millis(ROOTS_TIMEOUT_MS),
@@ -96,13 +98,14 @@ impl McpSession {
         let fetcher = cfg
             .roots_fetcher
             .unwrap_or_else(|| default_roots_fetcher(peer.clone()));
-        let workspace = McpWorkspaceResolver::with_ttls_and_workspace(
+        let workspace = McpWorkspaceResolver::with_ttls_workspace_and_plugin(
             fetcher,
             false,
             cfg.workspace_ttl,
             cfg.workspace_list_changed_ttl,
             cfg.workspace_timeout,
             cfg.default_workspace,
+            cfg.plugin_root,
         );
         let reachable_exits = ReachableExits::from_tool_filter(&cfg.tool_filter);
         let mut exec_cfg = cfg.execution_config.unwrap_or_else(|| {

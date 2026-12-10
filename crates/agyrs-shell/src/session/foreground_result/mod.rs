@@ -3,8 +3,10 @@
 //! and silence/prompt reporting.
 
 mod handoff_hint;
+mod redact;
 mod screen_fit;
 
+pub(in crate::session) use redact::redact_exec_outcome;
 pub use screen_fit::DeferredScreenLog;
 pub(in crate::session) use screen_fit::{
     BatchRefitContext, MIN_FIT_BUDGET, build_hint_for_log, captured_streams,
@@ -141,6 +143,14 @@ pub(super) fn set_stream_tail(outcome: &mut ExecOutcome, stream: &str, tail: Opt
     }
 }
 
+fn effective_foreground_timeout_ms(ctx: &CompletedResultContext<'_>) -> u64 {
+    if ctx.fg_opts.one_shot || ctx.fg_opts.reachable_exits.job_wait {
+        ctx.admitted.requested_timeout_ms
+    } else {
+        ctx.admitted.requested_timeout_ms.min(FOREGROUND_MS)
+    }
+}
+
 fn completed_hint(
     handle: &ProcessHandle,
     snapshot: &ExitSnapshot,
@@ -156,7 +166,7 @@ fn completed_hint(
         };
         Some(format!(
             "killed after the {}ms timeout (whole process tree). Increase timeout_ms for a longer run.{suffix} Prior side effects may exist; inspect state before retrying.",
-            ctx.admitted.requested_timeout_ms
+            effective_foreground_timeout_ms(ctx)
         ))
     } else if matches!(
         snapshot.killed_by,
@@ -229,7 +239,7 @@ pub(crate) fn assemble_completed_result(
         .with_timing(
             snapshot.duration_ms,
             ctx.queued_ms,
-            ctx.admitted.requested_timeout_ms,
+            effective_foreground_timeout_ms(ctx),
         );
     outcome.exit_code = Some(snapshot.exit_code);
     outcome.timed_out = snapshot.timed_out;
@@ -380,6 +390,7 @@ pub(crate) fn assemble_completed_result(
         outcome.warnings = ctx.admitted.warnings.clone();
     }
     outcome.hint = completed_hint(handle, snapshot, ctx);
+    redact::redact_exec_outcome(&mut outcome, handle.runtime_secret_values());
 
     let mut deferred_log = None;
     if !one_shot && !ctx.shutdown_cancelled {
@@ -641,6 +652,7 @@ pub(crate) fn assemble_handoff_result(
         silence_diag,
         verify_compact: req.options.verify_compact == Some(crate::exec::VerifyCompact::Always),
     }));
+    redact::redact_exec_outcome(&mut outcome, handle.runtime_secret_values());
     if !line_selection
         && req.compact != Some(false)
         && let Some(screen_budget) = compact_screen_budget
@@ -679,6 +691,7 @@ mod tests {
             cwd_verified: false,
             env: Vec::new(),
             known_python_dir: None,
+            runtime_secret_values: Arc::default(),
             warnings: Vec::new(),
             audit_id: "aud-test".to_string(),
             requested_timeout_ms: 5_000,
@@ -718,6 +731,7 @@ mod tests {
                     stdout_tap: None,
                     stderr_tap: None,
                     reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
+                    runtime_secret_values: Arc::default(),
                 })
                 .await
                 .unwrap()
@@ -957,6 +971,7 @@ mod tests {
                     stdout_tap: None,
                     stderr_tap: None,
                     reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
+                    runtime_secret_values: Arc::default(),
                 })
                 .await
                 .unwrap()

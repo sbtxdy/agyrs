@@ -7,5 +7,42 @@
         "timeout": 5
       }
     ]
+  },
+  "agyrs-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__AGYRS_BIN_CMD__ hook-pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "agyrs-invalidate": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__AGYRS_BIN_CMD__ hook-post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "agyrs-notice": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "__AGYRS_BIN_CMD__ hook-pre-invocation",
+        "timeout": 5
+      }
+    ]
   }
 }

@@ -171,6 +171,31 @@ pub const QUERY_KEYS: &[&str] = &[
 
 const QUERY_FOLDED_HINTS: &[(&str, &str)] = &[("caseinsensitive", "case_sensitive")];
 
+const FUZZY_DISALLOWED_KEYS: &[&str] = &[
+    "multiline",
+    "context_lines",
+    "word_boundary",
+    "enclosing",
+    "definition_body",
+    "enclosing_role",
+    "exclude_comments",
+    "exclude_strings",
+    "encoding",
+    "with_stats",
+    "kind",
+    "output_mode",
+    "sort_by",
+    "case_sensitive",
+];
+
+fn collect_fuzzy_disallowed_keys(raw: &Map<String, Value>) -> Vec<&'static str> {
+    FUZZY_DISALLOWED_KEYS
+        .iter()
+        .copied()
+        .filter(|&key| raw.get(key).is_some_and(|val| !val.is_null()))
+        .collect()
+}
+
 pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, String> {
     let unknown = collect_unknown_key_errors(raw, QUERY_KEYS, &[], QUERY_FOLDED_HINTS, "");
     if !unknown.is_empty() {
@@ -189,6 +214,16 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         Some(other) => return Err(example_err(&format!("Unsupported query type: {other}"))),
         None => return Err(example_err("Unsupported query type: undefined")),
     };
+
+    if query_type == SearchQueryType::Fuzzy {
+        let disallowed = collect_fuzzy_disallowed_keys(raw);
+        if !disallowed.is_empty() {
+            return Err(format!(
+                "Parameter(s) not supported for type: \"fuzzy\" queries: {} (fuzzy only matches file paths/names)",
+                disallowed.join(", ")
+            ));
+        }
+    }
 
     let output_mode: OutputMode = parse_opt_enum(
         raw,

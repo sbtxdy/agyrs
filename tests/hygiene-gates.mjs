@@ -120,6 +120,7 @@ test("Windows child processes see isolated IPC and state settings regardless of 
   const host = {
     SystemRoot: process.env.SystemRoot, Agyrs_Ipc_Endpoint: "host", agyrs_ipc_token: "host",
     LocalAppData: "host", xdg_state_home: "host", Agyrs_Ipc_Dir: "host",
+    Agyrs_Plugin_Data: "host", plugin_data: "host",
   };
   function readChildEnv(env, keys) {
     const script = "console.log(JSON.stringify(process.argv.slice(1).map(k => process.env[k])))";
@@ -127,8 +128,8 @@ test("Windows child processes see isolated IPC and state settings regardless of 
   }
   const credentials = ["AGYRS_IPC_ENDPOINT", "AGYRS_IPC_TOKEN"];
   assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, {}, host),
-    [...credentials, "LOCALAPPDATA", "XDG_STATE_HOME", "AGYRS_IPC_DIR"]),
-    [null, null, dir, dir, path.join(dir, "ipc")]);
+    [...credentials, "LOCALAPPDATA", "XDG_STATE_HOME", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "PLUGIN_DATA"]),
+    [null, null, dir, dir, path.join(dir, "ipc"), path.join(dir, "plugin-data"), path.join(dir, "plugin-data")]);
   const explicit = { agyrs_ipc_endpoint: "test-endpoint", AGYRS_IPC_TOKEN: "test-token", localappdata: null };
   assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, explicit, host), [...credentials, "LOCALAPPDATA"]),
     ["test-endpoint", "test-token", null]);
@@ -356,6 +357,10 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
   const snapshotAllowed = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
     {
+      rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
+      text: '"AGYRS_INDEX_DISK_CACHE"',
+    },
+    {
       rel: "crates/agyrs-snapshot/src/lib.rs",
       text: 'parse_env_bool("AGYRS_STABLE_PREFIX_ONLY", v)',
     },
@@ -364,6 +369,10 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
 
   const snapshotUnregistered = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
+    {
+      rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
+      text: '"AGYRS_INDEX_DISK_CACHE"',
+    },
     {
       rel: "crates/agyrs-snapshot/src/lib.rs",
       text: 'parse_env_bool("AGYRS_STABLE_PREFIX_ONLY", v)\nenv_var_is_truthy("AGYRS_SNAPSHOT_UNREGISTERED")',

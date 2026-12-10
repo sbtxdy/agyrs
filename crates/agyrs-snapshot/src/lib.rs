@@ -153,6 +153,14 @@ pub async fn build_workspace_snapshot_with_options(
     build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options).await
 }
 
+fn resolve_cli_path() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let norm = agyrs_core::paths::canonicalize_best_effort(&exe);
+    let posix = agyrs_core::paths::to_posix_path(&norm.to_string_lossy());
+    let clean = sanitize::sanitize_snapshot_text(&posix, None);
+    (!clean.is_empty()).then_some(clean)
+}
+
 fn compute_static_cap(header_len: usize, max_bytes: usize) -> usize {
     let suffix_len = "... [snapshot capped]".len();
     let min_structured_cap = header_len.saturating_add(suffix_len).saturating_add(64);
@@ -302,7 +310,7 @@ async fn build_workspace_snapshot_inner(
     }
 
     let clean_ws = sanitize::sanitize_snapshot_text(&workspace_dir.to_string_lossy(), None);
-    let header = if additional_workspaces.is_empty() {
+    let mut header = if additional_workspaces.is_empty() {
         format!("[agyrs startup snapshot] Workspace: {clean_ws}")
     } else {
         let mut extras: Vec<String> = additional_workspaces
@@ -318,6 +326,10 @@ async fn build_workspace_snapshot_inner(
             extras.join(", ")
         )
     };
+    if let Some(cli_path) = resolve_cli_path() {
+        header.push_str("\nCLI: ");
+        header.push_str(&cli_path);
+    }
 
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     // Size the static prefix strictly from `max_bytes` alone (never inspecting `git_summary`) so
@@ -615,7 +627,10 @@ mod tests {
             !msg.contains("node_modules"),
             "must ignore node_modules: {msg}"
         );
-        assert!(!msg.contains("target/"), "must ignore target/: {msg}");
+        let layout = msg
+            .split_once("Layout (2 levels):")
+            .map_or(msg.as_str(), |(_, rest)| rest);
+        assert!(!layout.contains("target/"), "must ignore target/: {msg}");
     }
 
     #[tokio::test]
@@ -1165,5 +1180,92 @@ mod tests {
         assert!(!resolve_snapshot_options(&empty, Some("Off"), true).stable_prefix_only);
         assert!(resolve_snapshot_options(&empty, Some("banana"), true).stable_prefix_only);
         assert!(!resolve_snapshot_options(&empty, Some("   "), false).stable_prefix_only);
+    }
+
+    #[tokio::test]
+    async fn dirty_repo_emits_diff_after_layout_and_subagent_keeps_cli_deterministic() {
+        if !require_git_or_skip(
+            "dirty_repo_emits_diff_after_layout_and_subagent_keeps_cli_deterministic",
+        ) {
+            return;
+        }
+
+        let ws = TempDirGuard::new("diff-and-cli");
+        let root = ws.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"diff-cli-demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write lib.rs");
+
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "T"],
+            &["add", "."],
+            &["commit", "-q", "-m", "init"],
+        ] {
+            let ok = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?} failed");
+        }
+
+        // Dirty tracked file so Diff: is emitted in main-session snapshot.
+        std::fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").expect("dirty lib.rs");
+
+        let main_in = json!({ "workspacePaths": [root] }).to_string();
+        let main_raw = run_session_start_with_env(&main_in, None, false).await;
+        let main_msg = extract_system_message(&main_raw).expect("main snapshot");
+        let cli_pos = main_msg.find("\nCLI: ").expect("CLI line in static header");
+        let proj_pos = main_msg.find("Project:").expect("Project section");
+        let layout_pos = main_msg.find("Layout (2 levels):").expect("Layout section");
+        let git_pos = main_msg.find("Git:").expect("Git section");
+        let diff_pos = main_msg
+            .find("\nDiff: ")
+            .expect("Diff line in dirty snapshot");
+        assert!(
+            cli_pos < proj_pos
+                && proj_pos < layout_pos
+                && layout_pos < git_pos
+                && git_pos < diff_pos,
+            "unexpected section order:\n{main_msg}"
+        );
+
+        let sub_in = json!({
+            "workspacePaths": [root],
+            "parent_session_id": "parent-sub-1"
+        })
+        .to_string();
+        let sub_raw_1 = run_session_start_with_env(&sub_in, None, false).await;
+        let sub_raw_2 = run_session_start_with_env(&sub_in, None, false).await;
+        let sub_msg_1 = extract_system_message(&sub_raw_1).expect("subagent snapshot 1");
+        let sub_msg_2 = extract_system_message(&sub_raw_2).expect("subagent snapshot 2");
+        assert_eq!(
+            sub_msg_1, sub_msg_2,
+            "subagent snapshots must be byte-identical"
+        );
+        assert!(
+            sub_msg_1.contains("\nCLI: "),
+            "subagent must include CLI: {sub_msg_1}"
+        );
+        assert!(
+            !sub_msg_1.contains("Git:"),
+            "subagent must omit Git: {sub_msg_1}"
+        );
+        assert!(
+            !sub_msg_1.contains("Diff:"),
+            "subagent must omit Diff: {sub_msg_1}"
+        );
+        assert!(
+            main_msg.starts_with(&sub_msg_1),
+            "main snapshot must share byte-identical static prefix with subagent snapshot"
+        );
     }
 }

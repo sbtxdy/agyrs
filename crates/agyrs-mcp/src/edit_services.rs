@@ -121,12 +121,13 @@ impl EditServices {
 
     pub async fn apply(
         &self,
-        args: Value,
+        mut args: Value,
         cwd: &Path,
         config: ToolRuntimeConfig,
         analyzer: Arc<dyn AstAnalyzer>,
         call: ToolCallOverrides,
     ) -> ToolOutput {
+        inject_session_id(&mut args, call.session_id.as_deref());
         let cancel = call.cancel.clone();
         let services = {
             let mut services = self.clone();
@@ -154,11 +155,12 @@ impl EditServices {
 
     pub async fn checkpoint(
         &self,
-        args: Value,
+        mut args: Value,
         cwd: &Path,
         config: ToolRuntimeConfig,
         call: ToolCallOverrides,
     ) -> ToolOutput {
+        inject_session_id(&mut args, call.session_id.as_deref());
         let writable_dirs =
             crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
         let lock_diagnostics = self
@@ -181,6 +183,12 @@ impl EditServices {
         cwd: &Path,
         config: agyrs_verify::StandaloneVerifyConfig,
     ) -> ToolOutput {
+        if !self.command_execution_allowed {
+            return ToolOutput::err(
+                "Standalone verify is disabled on this server (--profile code / read-only). [effects: none]"
+                    .to_string(),
+            );
+        }
         if let Some(bound) = &self.backend {
             return agyrs_verify::runner::run_standalone_verify_with(
                 command,
@@ -229,5 +237,33 @@ impl EditServices {
             self.bindings(entered_at, read_only_dirs, writable_dirs, None),
         )
         .await
+    }
+}
+
+fn inject_session_id(args: &mut Value, session_id: Option<&str>) {
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = args.as_object_mut()
+        && obj.get("session_id").is_none_or(Value::is_null)
+    {
+        obj.insert("session_id".to_string(), Value::String(sid.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn standalone_verify_rejects_when_command_execution_disabled() {
+        let services = EditServices::default().with_command_execution(false);
+        let out = services
+            .standalone_verify(
+                "echo should_not_run",
+                &std::env::temp_dir(),
+                agyrs_verify::StandaloneVerifyConfig::default(),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.text);
+        assert!(out.text.contains("[effects: none]"), "{}", out.text);
     }
 }

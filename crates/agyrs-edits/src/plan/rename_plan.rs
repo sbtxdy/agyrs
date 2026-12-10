@@ -163,7 +163,7 @@ fn inspect_rename_source(
     }
 
     let is_symlink = src_lst.file_type().is_symlink();
-    if item.hunks.is_empty() {
+    if !item.has_text_edits() {
         if !is_symlink && !src_lst.is_file() {
             return Err(vec![format!(
                 "{}: not a regular file (cannot rename)",
@@ -216,8 +216,13 @@ fn inspect_rename_source(
     }
 
     if is_symlink {
+        let mode = if !item.symbol_ops.is_empty() {
+            "symbol edits"
+        } else {
+            "'hunks'"
+        };
         return Err(vec![format!(
-            "{}: cannot combine 'rename_to' with 'hunks' on a symlink (rename the symlink alone, or edit the target file separately)",
+            "{}: cannot combine 'rename_to' with {mode} on a symlink (rename the symlink alone, or edit the target file separately)",
             item.rel_path
         )]);
     }
@@ -312,7 +317,7 @@ fn plan_same_key_rename(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(&dst_base);
-        match inspect_rename_source(item, src_path, item.hunks.is_empty(), options, conflicts) {
+        match inspect_rename_source(item, src_path, !item.has_text_edits(), options, conflicts) {
             Ok(source) => plans.push(build_rename_plan(
                 item,
                 source,
@@ -325,7 +330,7 @@ fn plan_same_key_rename(
         return;
     }
 
-    if item.hunks.is_empty() {
+    if !item.has_text_edits() {
         if item.expected_rev.is_some() {
             match inspect_rename_source(item, src_path.clone(), true, options, conflicts) {
                 Ok(source) => {

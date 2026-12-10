@@ -157,7 +157,7 @@ export const bVal = aVal + helper();
     let tight = ToolRuntimeConfig {
         inline_max_bytes: 1_024,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..ToolRuntimeConfig::default()
     };
     let budgeted = run_dep_graph(
         json!({
@@ -465,7 +465,7 @@ async fn dep_graph_preserves_cycles_and_compacts_deep_hops_under_tight_budget() 
         ToolRuntimeConfig {
             inline_max_bytes: cap,
             call_timeout_secs: 30,
-            workspace_engine: None,
+            ..ToolRuntimeConfig::default()
         },
         Arc::new(TreeSitterAstAnalyzer),
     )

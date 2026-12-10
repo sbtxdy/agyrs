@@ -39,12 +39,15 @@ fn configure_sandbox_env(cmd: &mut Command, sandbox: &Path) {
     let local_app_data = sandbox.join("localappdata");
     let xdg_state = sandbox.join("xdg-state");
     let ipc_dir = sandbox.join("ipc");
-    for dir in [&local_app_data, &xdg_state, &ipc_dir] {
+    let plugin_data = sandbox.join("plugin-data");
+    for dir in [&local_app_data, &xdg_state, &ipc_dir, &plugin_data] {
         std::fs::create_dir_all(dir).expect("create test sandbox dir");
     }
     cmd.env("LOCALAPPDATA", &local_app_data)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("AGYRS_IPC_DIR", &ipc_dir)
+        .env("AGYRS_PLUGIN_DATA", &plugin_data)
+        .env("PLUGIN_DATA", &plugin_data)
         .env_remove("AGYRS_IPC_ENDPOINT")
         .env_remove("AGYRS_IPC_TOKEN");
 }
@@ -654,7 +657,7 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
             .as_array()
             .expect("tools")
             .len(),
-        agyrs_mcp::tools::TOOL_SPECS.len() + agyrs_shell::shared::tools::TOOL_NAMES.len()
+        9
     );
 
     // Explicit `mcp --tools quick_outline,read_slices` registers only those 2 tools.
@@ -1488,7 +1491,7 @@ fn schema_subcommand_end_to_end() {
     );
     let parsed_all: Value = serde_json::from_str(trimmed_all).expect("valid schema json");
     let tools = parsed_all["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 9);
     assert_eq!(tools[0]["name"], "batch_search");
     assert_eq!(tools[0]["cli_subcommand"], "search");
 
@@ -1517,6 +1520,17 @@ fn schema_subcommand_end_to_end() {
     let parsed_cli: Value = serde_json::from_str(&pretty_stdout).expect("pretty json");
     assert_eq!(parsed_cli, tools[0]);
 
+    let explicit_job = run_bin(&["schema", "--tools", "job_wait", "job_wait"], None, None);
+    assert_eq!(
+        explicit_job.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&explicit_job)
+    );
+    let parsed_job: Value =
+        serde_json::from_str(stdout_str(&explicit_job).trim()).expect("job json");
+    assert_eq!(parsed_job["name"], "job_wait");
+
     let help = run_bin(&["schema", "--help"], None, None);
     assert_eq!(help.status.code(), Some(0));
     let help_out = stdout_str(&help);
@@ -1532,8 +1546,10 @@ fn schema_subcommand_end_to_end() {
         "quick_outline",
         "read_slices",
         "checkpoint",
+        "analyze",
         "exec",
-        "job_kill",
+        "exec_batch",
+        "log_read",
     ] {
         assert!(
             unk_err.contains(token),
@@ -1581,7 +1597,7 @@ fn mcp_resources_protocol_end_to_end() {
         "\n",
         r#"{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://agyrs-recon/SKILL.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://agyrs-code-intel/SKILL.md"}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"agyrs://snapshot"}}"#,
         "\n",
@@ -1589,7 +1605,7 @@ fn mcp_resources_protocol_end_to_end() {
         "\n",
         r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"skill://agyrs-shell/SKILL.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"skill://agyrs-recon/SKILL.md"}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"file:///C:/sample.txt"}}"#,
         "\n",
@@ -1631,16 +1647,15 @@ fn mcp_resources_protocol_end_to_end() {
     assert_eq!(
         listed_uris,
         vec![
-            "skill://agyrs-recon/SKILL.md",
-            "skill://agyrs-atomic-refactor/SKILL.md",
-            "skill://agyrs-cli/SKILL.md",
+            "skill://agyrs-code-intel/SKILL.md",
+            "skill://agyrs-edit-shell/SKILL.md",
         ]
     );
     assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
     assert!(
         by_id(4)["result"]["contents"][0]["text"]
             .as_str()
-            .is_some_and(|s| s.contains("Codebase Recon"))
+            .is_some_and(|s| s.contains("agyrs-code-intel"))
     );
     assert_eq!(by_id(5)["error"]["code"], -32002);
     assert_eq!(by_id(6)["error"]["code"], -32002);
@@ -3604,4 +3619,357 @@ fn embedded_pe_version_info_and_manifest_resources_are_valid() {
             "RT_VERSION missing UTF-16LE string {expected:?}"
         );
     }
+}
+
+fn run_sandboxed_with_stdin(sandbox: &Path, args: &[&str], stdin_bytes: &[u8]) -> Output {
+    let mut child = sandboxed_bin_cmd(sandbox)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {args:?}: {e}"));
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin_bytes)
+        .expect("write stdin");
+    child.wait_with_output().expect("wait child")
+}
+
+#[test]
+fn hook_pre_tool_post_tool_and_pre_invocation_end_to_end() {
+    use std::io::{BufRead, BufReader};
+
+    let ws = TempDirGuard::new("hook-lifecycle-ws");
+    let state = TempDirGuard::new("hook-lifecycle-state");
+    let ro_dir = ws.path().join("ro");
+    let src_dir = ws.path().join("src");
+    std::fs::create_dir_all(&ro_dir).expect("mkdir ro");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    let secret = ro_dir.join("secret.txt");
+    let lib_rs = src_dir.join("lib.rs");
+    std::fs::write(&secret, "keep\n").expect("write secret");
+    std::fs::write(&lib_rs, "pub fn ok() -> i32 { 1 }\n").expect("write lib.rs");
+
+    // Start resident MCP with --read-only-dir so policy-<ws_hash>.json is written to sandboxed AGYRS_PLUGIN_DATA.
+    let mut host = sandboxed_bin_cmd(state.path())
+        .args([
+            "mcp",
+            "--ipc",
+            "--workspace",
+            &ws.path().to_string_lossy(),
+            "--read-only-dir",
+            &ro_dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn host");
+    let mut host_in = host.stdin.take().expect("host stdin");
+    let mut host_out = BufReader::new(host.stdout.take().expect("host stdout"));
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"hook-it","version":"1.0"}}}"#;
+    writeln!(host_in, "{init_req}").expect("write init");
+    host_in.flush().expect("flush init");
+    let mut line = String::new();
+    host_out.read_line(&mut line).expect("read init reply");
+    let init_reply: Value = serde_json::from_str(line.trim()).expect("valid init json");
+    assert_eq!(init_reply["id"], 1);
+
+    let ws_str = ws.path().to_string_lossy().into_owned();
+    let conv_id = "conv-hook-lifecycle-it";
+
+    // 1. PreToolUse denies writes under --read-only-dir via policy-<ws_hash>.json.
+    let deny_payload = json!({
+        "toolCall": {
+            "id": "call-ro-1",
+            "name": "write_file",
+            "args": { "Path": secret.to_string_lossy() }
+        },
+        "workspacePaths": [ws_str],
+        "conversationId": conv_id
+    })
+    .to_string();
+    let deny_out =
+        run_sandboxed_with_stdin(state.path(), &["hook-pre-tool"], deny_payload.as_bytes());
+    assert_eq!(
+        deny_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&deny_out)
+    );
+    let deny_json: Value =
+        serde_json::from_str(stdout_str(&deny_out).trim()).expect("valid deny json");
+    assert_eq!(deny_json["decision"], "deny");
+    assert!(
+        deny_json["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("read-only")),
+        "{deny_json}"
+    );
+
+    // 2. PreToolUse allows writable src/lib.rs and captures pending before-snapshot.
+    let allow_payload = json!({
+        "toolCall": {
+            "id": "call-edit-1",
+            "name": "edit_file",
+            "args": { "Path": lib_rs.to_string_lossy() }
+        },
+        "workspacePaths": [ws_str],
+        "conversationId": conv_id
+    })
+    .to_string();
+    let allow_out =
+        run_sandboxed_with_stdin(state.path(), &["hook-pre-tool"], allow_payload.as_bytes());
+    assert_eq!(
+        allow_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&allow_out)
+    );
+    let allow_json: Value =
+        serde_json::from_str(stdout_str(&allow_out).trim()).expect("valid allow json");
+    assert_eq!(allow_json["decision"], "allow");
+    let hook_state_dir = state.path().join("plugin-data").join("hook-state");
+    let has_pending = std::fs::read_dir(&hook_state_dir)
+        .expect("read hook-state")
+        .flatten()
+        .any(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.starts_with("pending-") && s.ends_with(".json")
+        });
+    assert!(has_pending, "hook-pre-tool must persist pending snapshot");
+
+    // 3. Simulate broken external edit and run hook-post-tool -> commits checkpoint + queues AST notice.
+    std::fs::write(&lib_rs, "pub fn ok() -> i32 {\n").expect("write broken lib.rs");
+    let post_out =
+        run_sandboxed_with_stdin(state.path(), &["hook-post-tool"], allow_payload.as_bytes());
+    assert_eq!(
+        post_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&post_out)
+    );
+    assert_eq!(stdout_str(&post_out).trim(), "{}");
+
+    // 4. Verify checkpoint was committed and can roll back src/lib.rs.
+    let cp_list = sandboxed_bin_cmd(state.path())
+        .args([
+            "checkpoint",
+            "--cwd",
+            &ws_str,
+            "--session-id",
+            conv_id,
+            "list",
+        ])
+        .output()
+        .expect("run checkpoint list");
+    assert_eq!(
+        cp_list.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&cp_list)
+    );
+    let cp_list_out = stdout_str(&cp_list);
+    assert!(
+        cp_list_out.contains("t001") && cp_list_out.contains("src/lib.rs"),
+        "{cp_list_out}"
+    );
+
+    let cp_rollback = sandboxed_bin_cmd(state.path())
+        .args([
+            "checkpoint",
+            "--cwd",
+            &ws_str,
+            "--session-id",
+            conv_id,
+            "rollback",
+            "last",
+        ])
+        .output()
+        .expect("run checkpoint rollback");
+    assert_eq!(
+        cp_rollback.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&cp_rollback)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lib_rs).expect("read restored lib.rs"),
+        "pub fn ok() -> i32 { 1 }\n"
+    );
+
+    // 5. hook-pre-invocation drains the AST syntax notice once, then returns {}.
+    let pre_inv_1 = json!({
+        "invocationNum": 1,
+        "workspacePaths": [ws_str],
+        "conversationId": conv_id
+    })
+    .to_string();
+    let inv_out_1 =
+        run_sandboxed_with_stdin(state.path(), &["hook-pre-invocation"], pre_inv_1.as_bytes());
+    assert_eq!(
+        inv_out_1.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&inv_out_1)
+    );
+    let inv_json_1: Value =
+        serde_json::from_str(stdout_str(&inv_out_1).trim()).expect("valid pre-inv json");
+    let msg_1 = inv_json_1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        msg_1.contains("src/lib.rs"),
+        "missing AST notice: {inv_json_1}"
+    );
+
+    let inv_out_2 =
+        run_sandboxed_with_stdin(state.path(), &["hook-pre-invocation"], pre_inv_1.as_bytes());
+    assert_eq!(inv_out_2.status.code(), Some(0));
+    assert_eq!(stdout_str(&inv_out_2).trim(), "{}");
+
+    // 6. invocationNum == 0 records baseline git fingerprint then emits drift notice after ref change.
+    let git_refs_heads = ws.path().join(".git").join("refs").join("heads");
+    std::fs::create_dir_all(&git_refs_heads).expect("mkdir .git/refs/heads");
+    std::fs::write(
+        ws.path().join(".git").join("HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .expect("write HEAD");
+    std::fs::write(
+        git_refs_heads.join("main"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .expect("write main ref 1");
+
+    let pre_inv_0 = json!({
+        "invocationNum": 0,
+        "workspacePaths": [ws_str],
+        "conversationId": "conv-hook-drift-it"
+    })
+    .to_string();
+    let drift_init =
+        run_sandboxed_with_stdin(state.path(), &["hook-pre-invocation"], pre_inv_0.as_bytes());
+    assert_eq!(drift_init.status.code(), Some(0));
+    assert_eq!(stdout_str(&drift_init).trim(), "{}");
+
+    std::fs::write(
+        git_refs_heads.join("main"),
+        "0000000000000000000000000000000000000002\n",
+    )
+    .expect("write main ref 2");
+    let drift_hit =
+        run_sandboxed_with_stdin(state.path(), &["hook-pre-invocation"], pre_inv_0.as_bytes());
+    assert_eq!(drift_hit.status.code(), Some(0));
+    let drift_json: Value =
+        serde_json::from_str(stdout_str(&drift_hit).trim()).expect("valid drift json");
+    let drift_msg = drift_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        drift_msg.contains("External git/workspace state changed"),
+        "missing git drift notice: {drift_json}"
+    );
+
+    drop(host_in);
+    let status = host.wait().expect("wait host");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn analyze_cli_json_stdin_and_profile_gating_end_to_end() {
+    let ws = TempDirGuard::new("analyze-cli-it");
+    std::fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn target_fn() -> usize { 1 }\npub fn caller_fn() -> usize { target_fn() }\n",
+    )
+    .expect("write lib.rs");
+    let cwd = ws.path().to_string_lossy().into_owned();
+
+    let ok_out = run_bin(
+        &["analyze", "--cwd", &cwd, "--no-ipc", "--json-stdin"],
+        None,
+        Some(br#"{"action":"symbol_refs","symbol":"target_fn"}"#),
+    );
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&ok_out)
+    );
+    let stdout = stdout_str(&ok_out);
+    assert!(
+        stdout.contains("src/lib.rs") && stdout.contains("caller_fn"),
+        "unexpected analyze output: {stdout}"
+    );
+
+    let shell_gated = run_bin(
+        &[
+            "--profile",
+            "shell",
+            "analyze",
+            "--cwd",
+            &cwd,
+            "--no-ipc",
+            "--json-stdin",
+        ],
+        None,
+        Some(br#"{"action":"repo_map"}"#),
+    );
+    assert_eq!(shell_gated.status.code(), Some(1));
+    assert!(
+        stderr_str(&shell_gated).contains("analyze is disabled on this tool surface"),
+        "stderr: {}",
+        stderr_str(&shell_gated)
+    );
+
+    let subset_gated = run_bin(
+        &[
+            "--tools",
+            "quick_outline",
+            "analyze",
+            "--cwd",
+            &cwd,
+            "--no-ipc",
+            "--json-stdin",
+        ],
+        None,
+        Some(br#"{"action":"repo_map"}"#),
+    );
+    assert_eq!(subset_gated.status.code(), Some(1));
+    assert!(
+        stderr_str(&subset_gated).contains("analyze is disabled on this tool surface"),
+        "stderr: {}",
+        stderr_str(&subset_gated)
+    );
+
+    let explicit_ok = run_bin(
+        &[
+            "--tools",
+            "analyze",
+            "analyze",
+            "--cwd",
+            &cwd,
+            "--no-ipc",
+            "--json-stdin",
+        ],
+        None,
+        Some(br#"{"action":"repo_map"}"#),
+    );
+    assert_eq!(
+        explicit_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&explicit_ok)
+    );
+    assert!(
+        stdout_str(&explicit_ok).contains("src/lib.rs"),
+        "{}",
+        stdout_str(&explicit_ok)
+    );
 }

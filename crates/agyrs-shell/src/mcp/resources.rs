@@ -1,5 +1,5 @@
 //! MCP `resources/list`, `resources/templates/list`, and `resources/read` handlers exposing
-//! the embedded `agyrs-shell` skill document.
+//! the embedded `agyrs-edit-shell` skill document.
 
 use crate::shared::tools::{
     EMBEDDED_SKILL_MD, ToolFilter, inspection_guide_body, inspection_guide_description,
@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-pub(crate) const SKILL_RESOURCE_URI: &str = "skill://agyrs-shell/SKILL.md";
+pub(crate) const SKILL_RESOURCE_URI: &str = "skill://agyrs-edit-shell/SKILL.md";
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -24,8 +24,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 static SKILL_SHA256: LazyLock<String> = LazyLock::new(|| sha256_hex(EMBEDDED_SKILL_MD.as_bytes()));
 
-const FULL_SHELL_GUIDE_DESCRIPTION: &str =
-    "Usage rules and examples for agyrs-shell tools (exec, exec_batch, jobs, logs, diagnostics).";
+const FULL_SHELL_GUIDE_DESCRIPTION: &str = "Usage rules and examples for agyrs-edit-shell tools (exec, exec_batch, jobs, logs, diagnostics).";
 
 fn resource_text(filter: &ToolFilter) -> Cow<'static, str> {
     if filter.can_execute() {
@@ -51,7 +50,7 @@ pub(crate) fn list_resources(filter: &ToolFilter) -> Value {
     json!({
         "resources": [{
             "uri": SKILL_RESOURCE_URI,
-            "name": "agyrs-shell SKILL.md",
+            "name": "agyrs-edit-shell SKILL.md",
             "description": description,
             "mimeType": "text/markdown",
             "size": text.len(),
@@ -67,7 +66,7 @@ pub(crate) fn list_resource_templates() -> Value {
     json!({ "resourceTemplates": [] })
 }
 
-/// Serve MCP `resources/read` for `skill://agyrs-shell/SKILL.md`.
+/// Serve MCP `resources/read` for `skill://agyrs-edit-shell/SKILL.md`.
 pub(crate) fn read_resource(uri: &str, filter: &ToolFilter) -> Result<Value, RpcError> {
     if uri == SKILL_RESOURCE_URI {
         let text = resource_text(filter);

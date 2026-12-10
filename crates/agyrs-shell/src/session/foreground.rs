@@ -249,7 +249,7 @@ impl ExecutionService {
 
         let extra_env = std::mem::take(&mut fg_opts.extra_env);
         let active = match self
-            .launch_foreground_process(req, admitted, slot, fg_opts.one_shot, extra_env)
+            .launch_foreground_process(req, admitted, slot, &fg_opts, extra_env)
             .await
         {
             Ok(active) => active,
@@ -272,10 +272,12 @@ impl ExecutionService {
                 self.settle_foreground_completed(req, admitted, active, snapshot, &fg_opts)
                     .await
             }
-            ForegroundOutcome::HandedOff { .. }
-                if fg_opts.one_shot || self.shutdown.is_cancelled() =>
+            ForegroundOutcome::HandedOff { timed_out, .. }
+                if fg_opts.one_shot
+                    || !fg_opts.reachable_exits.job_wait
+                    || self.shutdown.is_cancelled() =>
             {
-                self.settle_aborted_handoff(req, admitted, active, &fg_opts)
+                self.settle_aborted_handoff(req, admitted, active, &fg_opts, timed_out)
                     .await
             }
             ForegroundOutcome::HandedOff {
@@ -300,11 +302,11 @@ impl ExecutionService {
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
         slot: AcquiredForegroundSlot,
-        one_shot: bool,
+        fg_opts: &ForegroundRunOpts,
         extra_env: Vec<(String, String)>,
     ) -> Result<ActiveForeground, Value> {
         ensure_server_job_attached();
-        let launch_req = self.build_launch_request(req, admitted, one_shot, extra_env);
+        let launch_req = self.build_launch_request(req, admitted, fg_opts.one_shot, extra_env);
         let handle = match launch(launch_req).await {
             Ok(h) => h,
             Err(err) => {
@@ -324,7 +326,12 @@ impl ExecutionService {
         start_rec.pid = Some(handle.pid());
         spawn_session_audit(&self.audit_target, start_rec);
 
-        handle.arm_timeout(Duration::from_millis(admitted.requested_timeout_ms));
+        let arm_ms = if fg_opts.one_shot || fg_opts.reachable_exits.job_wait {
+            admitted.requested_timeout_ms
+        } else {
+            admitted.requested_timeout_ms.min(FOREGROUND_MS)
+        };
+        handle.arm_timeout(Duration::from_millis(arm_ms));
 
         Ok(ActiveForeground {
             permit: slot.permit,
@@ -359,7 +366,9 @@ impl ExecutionService {
                     ))
                     .min(mcp_remaining)
             };
-            if let Some(fms) = req.foreground_wait_ms {
+            if fg_opts.reachable_exits.job_wait
+                && let Some(fms) = req.foreground_wait_ms
+            {
                 wait_budget = wait_budget.min(Duration::from_millis(fms));
             }
             if let Some(batch_dl) = admitted.batch_deadline {
@@ -530,6 +539,7 @@ impl ExecutionService {
         admitted: &AdmittedLaunch,
         active: ActiveForeground,
         fg_opts: &ForegroundRunOpts,
+        timed_out: bool,
     ) -> BatchItemExecResult {
         let ActiveForeground {
             permit,
@@ -542,8 +552,10 @@ impl ExecutionService {
         if !handle.kill_failed() && !handle.is_kill_pending() && !handle.is_exited() {
             let reason = if self.shutdown.is_cancelled() {
                 KillReason::Shutdown
-            } else {
+            } else if timed_out {
                 KillReason::Timeout
+            } else {
+                KillReason::Kill
             };
             let _ = handle.stop(reason, 0).await;
         }
@@ -567,7 +579,7 @@ impl ExecutionService {
                     queued_ms,
                     registry: &self.jobs,
                     shutdown_cancelled: self.shutdown.is_cancelled(),
-                    allow_screen_retention: false,
+                    allow_screen_retention: !fg_opts.one_shot && !self.shutdown.is_cancelled(),
                     compactor: self.output_compactor.as_deref(),
                 },
             );
@@ -575,7 +587,11 @@ impl ExecutionService {
             return BatchItemExecResult {
                 payload: assembly.payload,
                 clean_success: assembly.clean_success,
-                deferred_log: None,
+                deferred_log: if fg_opts.one_shot || self.shutdown.is_cancelled() {
+                    None
+                } else {
+                    assembly.deferred_log
+                },
                 dag_stdout,
             };
         }
@@ -680,6 +696,7 @@ mod tests {
             stdout_tap: None,
             stderr_tap: None,
             reachable_exits: ReachableExits::all_mcp(),
+            runtime_secret_values: Arc::default(),
         })
         .await
         .expect("launch bash sleep handle")
@@ -784,6 +801,7 @@ mod tests {
             cwd_verified: true,
             env: Vec::new(),
             known_python_dir: None,
+            runtime_secret_values: Arc::default(),
             warnings: Vec::new(),
             audit_id: "aud-handoff-close-race".to_string(),
             requested_timeout_ms: 5_000,
@@ -876,6 +894,7 @@ mod tests {
             stdout_tap: None,
             stderr_tap: None,
             reachable_exits: ReachableExits::all_mcp(),
+            runtime_secret_values: Arc::default(),
         })
         .await
         .expect("launch fast bash handle");
@@ -903,6 +922,7 @@ mod tests {
             cwd_verified: true,
             env: Vec::new(),
             known_python_dir: None,
+            runtime_secret_values: Arc::default(),
             warnings: Vec::new(),
             audit_id: "aud-fast-close-race".to_string(),
             requested_timeout_ms: 5_000,

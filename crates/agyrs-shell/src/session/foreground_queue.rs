@@ -285,6 +285,7 @@ mod tests {
             cwd_verified,
             env: Vec::new(),
             known_python_dir: None,
+            runtime_secret_values: Arc::default(),
             warnings: Vec::new(),
             audit_id: "aud-fg-queue-test".to_string(),
             requested_timeout_ms: 5_000,

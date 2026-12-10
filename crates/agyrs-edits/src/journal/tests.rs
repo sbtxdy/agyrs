@@ -1,7 +1,11 @@
+use super::actions::mark_label_in_session;
 use super::*;
+use crate::lock_diagnostics::LockConflicts;
 use crate::tests::TestDir;
+use crate::{LockDiagnostics, ToolRuntimeConfig};
+use parking_lot::Mutex;
 use proptest::prelude::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn cfg() -> ToolRuntimeConfig {
     ToolRuntimeConfig {
@@ -1027,6 +1031,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         paths: None,
         dry_run: false,
         force: false,
+        session_id: None,
     }
     .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
     .expect("diff t004");
@@ -1043,6 +1048,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         paths: None,
         dry_run: false,
         force: false,
+        session_id: None,
     }
     .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
     .expect("diff floor baseline");
@@ -1059,6 +1065,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         paths: None,
         dry_run: false,
         force: false,
+        session_id: None,
     }
     .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
     .expect("rollback floor baseline");
@@ -2324,6 +2331,7 @@ proptest! {
                         paths: None,
                         dry_run: false,
                         force: false,
+                        session_id: None,
                     }
                     .execute(&mut session, scope, 8192, cfg(), &locks)
                     .expect("mark succeeds");
@@ -2364,6 +2372,7 @@ proptest! {
                         paths: paths.clone(),
                         dry_run: false,
                         force,
+                        session_id: None,
                     }
                     .execute(&mut session, scope, 8192, cfg(), &locks);
 
@@ -2549,7 +2558,7 @@ proptest! {
     ) {
         use std::sync::OnceLock;
 
-        let local_session: super::Mutex<Option<super::Session>> = super::Mutex::new(None);
+        let local_session: Mutex<Option<super::Session>> = Mutex::new(None);
 
         static DETACHED_PROP_ENGINE: OnceLock<agyrs_core::workspace::WorkspaceEngine> =
             OnceLock::new();
@@ -2751,6 +2760,7 @@ proptest! {
                         paths: None,
                         dry_run: false,
                         force: false,
+                        session_id: None,
                     }
                     .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks)
                     .expect("detached mark succeeds");
@@ -2775,6 +2785,7 @@ proptest! {
                         paths: None,
                         dry_run: false,
                         force: false,
+                        session_id: None,
                     }
                     .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks);
 
@@ -3011,4 +3022,441 @@ async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label()
         diff.contains(&format!("No changes since {tx1_id}")),
         "{diff}"
     );
+}
+
+fn cleanup_persistent_test_scope(canon_ws: &Path, session_id: Option<&str>) {
+    let dir_to_remove = registry::with_session_for_scope(canon_ws, session_id, |s| {
+        Ok(s.persistent.then(|| s.dir.clone()))
+    })
+    .ok()
+    .flatten();
+    evict_scope_from_registry(canon_ws, session_id);
+    if let Some(dir) = dir_to_remove {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn workspace_and_session_id_isolate_checkpoints_without_env_mutation() {
+    let ws_a_dir = TestDir::new("iso-ws-a");
+    let ws_b_dir = TestDir::new("iso-ws-b");
+    let (_, canon_a) = crate::commit::fs_ops::anchor_workspace_boundary(ws_a_dir.path());
+    let (_, canon_b) = crate::commit::fs_ops::anchor_workspace_boundary(ws_b_dir.path());
+
+    let file_a = ws_a_dir.path().join("a.txt");
+    let file_b = ws_b_dir.path().join("b.txt");
+    fs::write(&file_a, "v0\n").expect("seed a.txt");
+    fs::write(&file_b, "b0\n").expect("seed b.txt");
+
+    let out_a1 = crate::run_apply_edits(
+        json!({
+            "session_id": "sess-1",
+            "edits": [{ "path": "a.txt", "target": "v0", "replacement": "v1" }]
+        }),
+        ws_a_dir.path(),
+        cfg(),
+    )
+    .await;
+    assert!(!out_a1.is_error, "{}", out_a1.text);
+
+    let out_a2 = crate::run_apply_edits(
+        json!({
+            "session_id": "sess-2",
+            "edits": [{ "path": "a.txt", "target": "v1", "replacement": "v2" }]
+        }),
+        ws_a_dir.path(),
+        cfg(),
+    )
+    .await;
+    assert!(!out_a2.is_error, "{}", out_a2.text);
+
+    let out_b1 = crate::run_apply_edits(
+        json!({
+            "session_id": "sess-1",
+            "edits": [{ "path": "b.txt", "target": "b0", "replacement": "b1" }]
+        }),
+        ws_b_dir.path(),
+        cfg(),
+    )
+    .await;
+    assert!(!out_b1.is_error, "{}", out_b1.text);
+
+    let list_a1 = checkpoint(
+        ws_a_dir.path(),
+        json!({ "action": "list", "session_id": "sess-1" }),
+    )
+    .await;
+    let list_a2 = checkpoint(
+        ws_a_dir.path(),
+        json!({ "action": "list", "session_id": "sess-2" }),
+    )
+    .await;
+    let list_b1 = checkpoint(
+        ws_b_dir.path(),
+        json!({ "action": "list", "session_id": "sess-1" }),
+    )
+    .await;
+    assert!(
+        list_a1.contains("a.txt") && !list_a1.contains("b.txt"),
+        "{list_a1}"
+    );
+    assert!(
+        list_a2.contains("a.txt") && !list_a2.contains("b.txt"),
+        "{list_a2}"
+    );
+    assert!(
+        list_b1.contains("b.txt") && !list_b1.contains("a.txt"),
+        "{list_b1}"
+    );
+
+    // Rollback sess-2 only reverts v2 -> v1, leaving b.txt in ws_b untouched.
+    let rb_a2 = checkpoint(
+        ws_a_dir.path(),
+        json!({ "action": "rollback", "target": "last", "session_id": "sess-2" }),
+    )
+    .await;
+    assert!(rb_a2.contains("Rolled back"), "{rb_a2}");
+    assert_eq!(fs::read_to_string(&file_a).expect("read a.txt"), "v1\n");
+    assert_eq!(fs::read_to_string(&file_b).expect("read b.txt"), "b1\n");
+
+    // register_workspace_session routes requests without explicit session_id.
+    register_workspace_session(ws_a_dir.path(), "registered-sess");
+    let out_reg = crate::run_apply_edits(
+        json!({
+            "edits": [{ "path": "a.txt", "target": "v1", "replacement": "v3" }]
+        }),
+        ws_a_dir.path(),
+        cfg(),
+    )
+    .await;
+    assert!(!out_reg.is_error, "{}", out_reg.text);
+    let list_reg = checkpoint(
+        ws_a_dir.path(),
+        json!({ "action": "list", "session_id": "registered-sess" }),
+    )
+    .await;
+    assert!(
+        list_reg.contains("t001") && list_reg.contains("a.txt"),
+        "{list_reg}"
+    );
+    register_workspace_session(ws_a_dir.path(), "");
+
+    cleanup_persistent_test_scope(&canon_a, Some("sess-1"));
+    cleanup_persistent_test_scope(&canon_a, Some("sess-2"));
+    cleanup_persistent_test_scope(&canon_a, Some("registered-sess"));
+    cleanup_persistent_test_scope(&canon_b, Some("sess-1"));
+}
+
+#[tokio::test]
+async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_and_sweeps_ttl() {
+    let dir = TestDir::new("persistent-ckpt");
+    let ws = dir.path().join("ws");
+    let ckpt_root = dir.path().join("ckpt");
+    let ckpt_dir = ckpt_root.join("wskey").join("sesskey");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let target = ws.join("f.txt");
+    fs::write(&target, b"v0\n").expect("seed f.txt");
+
+    let scope = restore::RestoreScope {
+        norm_root: &norm_ws,
+        canon_root: &canon_ws,
+        allow_outside_cwd: false,
+        extra_writable_dirs: &[],
+    };
+
+    // 1. Record t001, t002, t003 and label "after_t1" in persistent session s1, then drop s1.
+    let broken_hash = {
+        let mut s1 = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("open s1");
+        assert!(
+            !ckpt_dir.join("owner.lock").exists(),
+            "persistent session must not create exclusive owner.lock"
+        );
+        let mut p1 = PlannedWrite::new(
+            crate::types::PlanKind::Write,
+            target.clone(),
+            "f.txt".into(),
+        );
+        p1.existed = true;
+        p1.original_bytes = Some(b"v0\n".to_vec());
+        p1.new_bytes = b"v1\n".to_vec();
+        fs::write(&target, b"v1\n").expect("write v1");
+        assert_eq!(s1.record(&canon_ws, &[p1], &[], &[]).expect("t1"), 1);
+
+        Request {
+            action: Action::Mark,
+            _cwd: None,
+            label: Some("after_t1".into()),
+            target: None,
+            paths: None,
+            dry_run: false,
+            force: false,
+            session_id: None,
+        }
+        .execute(&mut s1, scope, 8192, cfg(), &LockConflicts::default())
+        .expect("mark");
+
+        let mut p2 = PlannedWrite::new(
+            crate::types::PlanKind::Write,
+            target.clone(),
+            "f.txt".into(),
+        );
+        p2.existed = true;
+        p2.original_bytes = Some(b"v1\n".to_vec());
+        p2.new_bytes = b"v2\n".to_vec();
+        fs::write(&target, b"v2\n").expect("write v2");
+        assert_eq!(s1.record(&canon_ws, &[p2], &[], &[]).expect("t2"), 2);
+
+        let mut p3 = PlannedWrite::new(
+            crate::types::PlanKind::Write,
+            target.clone(),
+            "f.txt".into(),
+        );
+        p3.existed = true;
+        p3.original_bytes = Some(b"v2\n".to_vec());
+        p3.new_bytes = b"v3\n".to_vec();
+        fs::write(&target, b"v3\n").expect("write v3");
+        assert_eq!(s1.record(&canon_ws, &[p3], &[], &[]).expect("t3"), 3);
+
+        // Concurrent reopen while s1 is still live must NOT block on any long lock.
+        let s_concurrent = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("concurrent");
+        assert_eq!(s_concurrent.latest, 3);
+        assert_eq!(s_concurrent.records.len(), 3);
+        assert_eq!(s_concurrent.resolve(&canon_ws, "after_t1"), Ok(1));
+
+        digest(b"v1\n").expect("hash v1")
+    };
+
+    // 2. Reopen s2 from disk and verify full history & label survive.
+    let s2 = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("reopen s2");
+    assert_eq!(s2.latest, 3);
+    assert_eq!(s2.floor, 0);
+    assert_eq!(s2.resolve(&canon_ws, "after_t1"), Ok(1));
+    drop(s2);
+
+    // 3. Corrupt/delete v1 blob (referenced by t001 and t002) -> reopen must advance floor >= 2
+    //    and preserve t003 so rollback to t002 restores v2 without crossing broken t002.
+    fs::remove_file(ckpt_dir.join(&broken_hash)).expect("remove broken blob");
+    let mut s3 = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("reopen s3");
+    assert!(s3.floor >= 2, "expected safe floor >= 2, got {}", s3.floor);
+    assert_eq!(s3.records.len(), 1, "only t003 should survive");
+    assert_eq!(s3.records[0].id, 3);
+    let rb = Request {
+        action: Action::Rollback,
+        _cwd: None,
+        label: None,
+        target: Some("last".into()),
+        paths: None,
+        dry_run: false,
+        force: false,
+        session_id: None,
+    }
+    .execute(&mut s3, scope, 8192, cfg(), &LockConflicts::default())
+    .expect("rollback t003");
+    assert!(rb.contains("Rolled back"), "{rb}");
+    assert_eq!(fs::read(&target).expect("read v2"), b"v2\n");
+    drop(s3);
+
+    // 4. TTL sweep cleans expired scope dir (>7 days) while preserving fresh dir.
+    let stale_dir = ckpt_root.join("wskey").join("stale");
+    fs::create_dir_all(&stale_dir).expect("mkdir stale");
+    let stale_meta = storage::SessionMeta {
+        version: 1,
+        latest: 1,
+        floor: 0,
+        labels: BTreeMap::new(),
+        updated_at_ms: now_ms().saturating_sub(8 * 24 * 60 * 60 * 1000),
+    };
+    fs::write(
+        stale_dir.join("meta.json"),
+        serde_json::to_vec(&stale_meta).expect("serialize stale meta"),
+    )
+    .expect("write stale meta");
+    storage::sweep_expired_checkpoints_with_ttl(
+        &ckpt_root,
+        std::time::Duration::from_secs(7 * 24 * 60 * 60),
+        Some(&ckpt_dir),
+    );
+    assert!(!stale_dir.exists(), "expired session dir must be swept");
+    assert!(ckpt_dir.exists(), "active session dir must be preserved");
+
+    // 5. E2E reload simulation: apply -> evict from SESSIONS -> checkpoint rollback recovers from disk.
+    let e2e_ws_dir = TestDir::new("persistent-e2e-reload");
+    let (_, canon_e2e) = crate::commit::fs_ops::anchor_workspace_boundary(e2e_ws_dir.path());
+    let e2e_file = e2e_ws_dir.path().join("doc.txt");
+    fs::write(&e2e_file, "before-reload\n").expect("seed doc.txt");
+    let out = crate::run_apply_edits(
+        json!({
+            "session_id": "reload-sess",
+            "edits": [{ "path": "doc.txt", "target": "before-reload", "replacement": "after-reload" }]
+        }),
+        e2e_ws_dir.path(),
+        cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        !crate::has_ephemeral_checkpoints()
+            || registry::with_session_for_scope(&canon_e2e, Some("reload-sess"), |s| Ok(
+                s.persistent
+            ))
+            .unwrap_or(false),
+        "persistent scope expected when plugin data dir resolves"
+    );
+    evict_scope_from_registry(&canon_e2e, Some("reload-sess"));
+    let rb_e2e = checkpoint(
+        e2e_ws_dir.path(),
+        json!({ "action": "rollback", "target": "last", "session_id": "reload-sess" }),
+    )
+    .await;
+    assert!(rb_e2e.contains("Rolled back"), "{rb_e2e}");
+    assert_eq!(
+        fs::read_to_string(&e2e_file).expect("read restored doc"),
+        "before-reload\n"
+    );
+    cleanup_persistent_test_scope(&canon_e2e, Some("reload-sess"));
+}
+
+#[tokio::test]
+async fn external_before_after_snapshot_and_read_only_check_roundtrip_rollback() {
+    let dir = TestDir::new("external-hook-ckpt");
+    let ws = dir.path();
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(ws);
+    let ro_dir = ws.join("locked");
+    fs::create_dir_all(&ro_dir).expect("mkdir locked");
+    let existing = ws.join("ext.txt");
+    let created = ws.join("new_ext.txt");
+    fs::write(&existing, "ext-orig\n").expect("seed ext.txt");
+
+    // 1. Read-only checks block `.git` internals and extra_read_only_dirs.
+    let git_err = check_read_only_path(ws, &ws.join(".git").join("config"), &[])
+        .expect_err(".git must be rejected");
+    assert!(git_err.contains(".git"), "{git_err}");
+    let ro_err = check_read_only_path(ws, &ro_dir.join("file.txt"), std::slice::from_ref(&ro_dir))
+        .expect_err("read-only dir must be rejected");
+    assert!(ro_err.contains("read-only"), "{ro_err}");
+    check_read_only_path(ws, &existing, &[ro_dir]).expect("normal file allowed");
+
+    // 2. Capture before -> external write -> commit after for existing file and brand-new file.
+    let sid = Some("hook-sess");
+    let snap1 = capture_external_before_blob(ws, sid, &existing).expect("capture existing");
+    assert!(snap1.existed && !snap1.is_dir && snap1.blob_hash.is_some());
+    fs::write(&existing, "ext-modified\n").expect("external modify");
+    let tx1 = commit_external_after_snapshot(ws, sid, &existing, snap1).expect("commit existing");
+    assert_eq!(tx1, 1);
+
+    let snap2 = capture_external_before_blob(ws, sid, &created).expect("capture absent");
+    assert!(!snap2.existed && snap2.blob_hash.is_none());
+    fs::write(&created, "ext-created\n").expect("external create");
+    let tx2 = commit_external_after_snapshot(ws, sid, &created, snap2).expect("commit created");
+    assert_eq!(tx2, 2);
+
+    // 3. Checkpoint list & rollback restores existing file and removes newly created file.
+    let list = checkpoint(ws, json!({ "action": "list", "session_id": "hook-sess" })).await;
+    assert!(list.contains("t001") && list.contains("t002"), "{list}");
+    let rb = checkpoint(
+        ws,
+        json!({ "action": "rollback", "target": "t000", "session_id": "hook-sess" }),
+    )
+    .await;
+    assert!(rb.contains("Rolled back"), "{rb}");
+    assert_eq!(
+        fs::read_to_string(&existing).expect("read ext.txt"),
+        "ext-orig\n"
+    );
+    assert!(
+        !created.exists(),
+        "externally created file must be deleted on rollback"
+    );
+
+    cleanup_persistent_test_scope(&canon_ws, sid);
+}
+
+#[test]
+fn external_commit_retains_pre_blob_when_evicting_sole_previous_holder() {
+    let dir = TestDir::new("ext-evict-preblob");
+    let ws = dir.path().join("ws");
+    let ckpt_dir = dir.path().join("ckpt");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let target = canon_ws.join("big.txt");
+    let scope = restore::RestoreScope {
+        norm_root: &norm_ws,
+        canon_root: &canon_ws,
+        allow_outside_cwd: false,
+        extra_writable_dirs: &[],
+    };
+
+    let bytes1 = vec![b'a'; 1024];
+    let bytes2 = vec![b'b'; 1024];
+    let h1 = digest(&bytes1).expect("hash1");
+    let h2 = digest(&bytes2).expect("hash2");
+
+    let mut s1 = Session::open_persistent_in(&ckpt_dir, 64 * 1024).expect("open s1");
+    let tx1 = super::external::commit_external_with_session(
+        &canon_ws,
+        target.clone(),
+        target.clone(),
+        Image::Absent,
+        Image::File(h1.clone()),
+        Some((h1.clone(), bytes1.clone())),
+        &mut s1,
+    )
+    .expect("commit t001");
+    assert_eq!(tx1, 1);
+
+    // Choose a quota where t002 + both blobs fits cleanly, while t001 + t002 exceeds the limit
+    // and forces t001 (sole earlier holder of h1) to be evicted during t002's store_record.
+    let t001_json_bytes = s1.bytes.saturating_sub(bytes1.len());
+    let eviction_limit = bytes1.len() + bytes2.len() + t001_json_bytes + 120;
+    s1.limit = eviction_limit;
+
+    s1.write_blob_if_missing(&h1, &bytes1)
+        .expect("pre-hook sees h1 already present");
+    fs::write(&target, &bytes2).expect("write target v2");
+    let tx2 = super::external::commit_external_with_session(
+        &canon_ws,
+        target.clone(),
+        target.clone(),
+        Image::File(h1.clone()),
+        Image::File(h2.clone()),
+        Some((h2, bytes2)),
+        &mut s1,
+    )
+    .expect("commit t002 with eviction");
+    assert_eq!(tx2, 2);
+
+    assert!(
+        !ckpt_dir.join("t001.json").exists(),
+        "t001 must be evicted to satisfy quota"
+    );
+    assert!(
+        ckpt_dir.join("t002.json").exists(),
+        "t002 must remain intact on disk"
+    );
+    assert_eq!(
+        fs::read(ckpt_dir.join(&h1)).expect("pre-blob h1 must survive eviction"),
+        bytes1
+    );
+    drop(s1);
+
+    let mut s2 = Session::open_persistent_in(&ckpt_dir, eviction_limit).expect("reopen s2");
+    assert!(
+        s2.records.iter().any(|r| r.id == 2),
+        "reloaded persistent session must retain t002 instead of bumping floor past missing h1"
+    );
+    let rb = Request {
+        action: Action::Rollback,
+        _cwd: None,
+        label: None,
+        target: Some("last".into()),
+        paths: None,
+        dry_run: false,
+        force: false,
+        session_id: None,
+    }
+    .execute(&mut s2, scope, 8192, cfg(), &LockConflicts::default())
+    .expect("rollback t002");
+    assert!(rb.contains("Rolled back"), "{rb}");
+    assert_eq!(fs::read(&target).expect("restored v1"), bytes1);
 }

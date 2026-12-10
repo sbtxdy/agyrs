@@ -24,6 +24,7 @@ const MAX_WALK_DEPTH: usize = 32;
 const MAX_WALK_SKIP_SAMPLES: usize = 5;
 
 pub(super) struct LoadedFileContent {
+    pub(super) fingerprint: Option<FileFingerprint>,
     pub(super) decode_kind: IndexedDecodeKind,
     pub(super) text: Option<Arc<str>>,
     pub(super) trigrams: Option<Vec<u32>>,
@@ -32,6 +33,7 @@ pub(super) struct LoadedFileContent {
 impl LoadedFileContent {
     fn empty(decode_kind: IndexedDecodeKind) -> Self {
         Self {
+            fingerprint: None,
             decode_kind,
             text: None,
             trigrams: None,
@@ -47,8 +49,8 @@ pub(super) fn read_and_decode_for_index(
     if size_hint > MAX_INDEXED_FILE_BYTES {
         return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
     }
-    let raw = match read_file_bytes_bounded(abs_path, MAX_INDEXED_FILE_BYTES) {
-        Ok(BoundedBytesRead::Ok(buf, _)) => buf,
+    let (raw, fingerprint) = match read_file_bytes_bounded(abs_path, MAX_INDEXED_FILE_BYTES) {
+        Ok(BoundedBytesRead::Ok(buf, meta)) => (buf, Some(FileFingerprint::from_metadata(&meta))),
         Ok(BoundedBytesRead::TooLarge(_)) => {
             return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
         }
@@ -72,14 +74,16 @@ pub(super) fn read_and_decode_for_index(
             };
             let trigrams = extract_unique_trigrams(decoded.raw_content.as_bytes());
             LoadedFileContent {
+                fingerprint,
                 decode_kind,
                 text: Some(Arc::from(decoded.raw_content)),
                 trigrams,
             }
         }
-        Err(TextEncodingError::BinaryFile(_)) => {
-            LoadedFileContent::empty(IndexedDecodeKind::Binary)
-        }
+        Err(TextEncodingError::BinaryFile(_)) => LoadedFileContent {
+            fingerprint,
+            ..LoadedFileContent::empty(IndexedDecodeKind::Binary)
+        },
         Err(_) => LoadedFileContent::empty(IndexedDecodeKind::Unreadable),
     }
 }

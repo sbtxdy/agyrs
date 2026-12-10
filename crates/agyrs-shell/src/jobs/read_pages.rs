@@ -559,7 +559,9 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
         );
         map.insert("read_hint".to_string(), json!(hint));
     }
-    Value::Object(map)
+    let mut val = Value::Object(map);
+    crate::jobs::redact::redact_job_payload(&mut val, ctx.target);
+    val
 }
 
 /// Re-read and shrink a default-snapshot (`offset_bytes == None && stderr_offset_bytes == None`)

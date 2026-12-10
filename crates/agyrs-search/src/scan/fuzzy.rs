@@ -1,11 +1,15 @@
-//! CLI-only, bounded ranking of file names discovered by the regular search walker.
+//! Bounded fuzzy ranking of file names across cold disk walks and indexed catalogs.
 
 use super::discover::DIR_DISCOVERY_MAX_FILES;
 use super::glob::prepend_scan_banner;
-use super::walk::{WalkOptions, visit_files};
+use super::glob_filter::{parse_glob_filter, resolve_unignored_dirs};
+use super::matcher::FileTypeMatcher;
+use super::walk::{WalkOptions, visit_files, walk_files};
 use crate::parse::types::{
-    GlobKind, QueryBudget, abs_posix_display, display_path_for_file_target, relative_prefix,
+    DEFAULT_MAX_LINE_CHARS, GlobKind, QueryBudget, abs_posix_display, display_path_for_file_target,
+    relative_prefix,
 };
+use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::paths::resolve_checked_path;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -84,7 +88,7 @@ fn is_subsequence(term: &str, text: &str) -> bool {
 
 /// Prefer matches inside the basename, then contiguous and word-boundary matches.
 /// The heap breaks equal scores by the displayed path's lexical order.
-fn rank(path: &str, terms: &[String]) -> Option<(usize, usize)> {
+pub(crate) fn rank_fuzzy_path(path: &str, terms: &[String]) -> Option<(usize, usize)> {
     let name = MatchText::new(path.rsplit('/').next().unwrap_or(path));
     let mut full_path = None;
     let mut basename_hits = 0;
@@ -102,16 +106,86 @@ fn rank(path: &str, terms: &[String]) -> Option<(usize, usize)> {
     Some((basename_hits, quality))
 }
 
+#[cfg(test)]
+fn rank(path: &str, terms: &[String]) -> Option<(usize, usize)> {
+    rank_fuzzy_path(path, terms)
+}
+
+pub(crate) fn parse_fuzzy_terms(pattern: &str) -> Result<Vec<String>, String> {
+    let terms: Vec<_> = pattern
+        .split_whitespace()
+        .map(|s| s.replace('\\', "/").to_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return Err("Expected at least one fuzzy file name or path fragment.".into());
+    }
+    Ok(terms)
+}
+
+pub(crate) fn clamp_fuzzy_line(line: &str, max_line_chars: usize) -> String {
+    let limit = max_line_chars.max(4);
+    if line.chars().count() <= limit {
+        return line.to_string();
+    }
+    let prefix = slice_safe_chars(line, limit - 3);
+    format!("{prefix}...")
+}
+
+pub(crate) fn format_fuzzy_matches(
+    top: BinaryHeap<(Reverse<(usize, usize)>, String)>,
+    max_line_chars: usize,
+) -> String {
+    if top.is_empty() {
+        "(no files matched)".to_owned()
+    } else {
+        top.into_sorted_vec()
+            .into_iter()
+            .map(|(_, path)| clamp_fuzzy_line(&path, max_line_chars))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+pub(crate) fn push_fuzzy_candidate(
+    top: &mut BinaryHeap<(Reverse<(usize, usize)>, String)>,
+    display: String,
+    terms: &[String],
+    max_results: usize,
+) {
+    if max_results == 0 {
+        return;
+    }
+    if let Some(score) = rank_fuzzy_path(&display, terms) {
+        top.push((Reverse(score), display));
+        if top.len() > max_results {
+            top.pop();
+        }
+    }
+}
+
+pub(crate) struct FuzzyResolveOptions<'a> {
+    pub(crate) base_cwd: &'a Path,
+    pub(crate) root: &'a Path,
+    pub(crate) meta: &'a std::fs::Metadata,
+    pub(crate) glob: Option<&'a str>,
+    pub(crate) file_type: Option<&'a str>,
+    pub(crate) exclude_tests: bool,
+    pub(crate) max_line_chars: usize,
+    pub(crate) budget: &'a QueryBudget,
+}
+
 impl FuzzyFileSearch<'_> {
     pub fn run(&self, cwd: &Path, timeout_secs: u64) -> Result<String, String> {
-        let terms: Vec<_> = self
-            .pattern
-            .split_whitespace()
-            .map(|s| s.replace('\\', "/").to_lowercase())
-            .collect();
-        if terms.is_empty() {
-            return Err("Expected at least one fuzzy file name or path fragment.".into());
-        }
+        self.run_filtered(cwd, None, None, timeout_secs)
+    }
+
+    pub fn run_filtered(
+        &self,
+        cwd: &Path,
+        glob: Option<&str>,
+        file_type: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<String, String> {
         let root = match self.path {
             Some(path) => resolve_checked_path(path, cwd)?,
             None => cwd.to_owned(),
@@ -119,57 +193,110 @@ impl FuzzyFileSearch<'_> {
         let meta = root
             .metadata()
             .map_err(|err| format!("Cannot access {}: {err}", root.display()))?;
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(format!("Expected a file or directory: {}", root.display()));
+        }
+        let budget = QueryBudget::from_timeout_secs(timeout_secs);
+        self.run_with_resolved(&FuzzyResolveOptions {
+            base_cwd: cwd,
+            root: &root,
+            meta: &meta,
+            glob,
+            file_type,
+            exclude_tests: false,
+            max_line_chars: DEFAULT_MAX_LINE_CHARS,
+            budget: &budget,
+        })
+    }
+
+    pub(crate) fn run_with_resolved(
+        &self,
+        opts: &FuzzyResolveOptions<'_>,
+    ) -> Result<String, String> {
+        let base_cwd = opts.base_cwd;
+        let root = opts.root;
+        let meta = opts.meta;
+        let glob = opts.glob;
+        let file_type = opts.file_type;
+        let exclude_tests = opts.exclude_tests;
+        let max_line_chars = opts.max_line_chars;
+        let budget = opts.budget;
+        let terms = parse_fuzzy_terms(self.pattern)?;
+        let type_matcher = FileTypeMatcher::build(file_type)?;
+        let glob_filter = parse_glob_filter(glob, false)?;
         let no_match = "(no files matched)";
+
         if meta.is_file() {
-            let display = display_path_for_file_target(cwd, &root);
-            return Ok(if rank(&display, &terms).is_some() {
-                display
-            } else {
-                no_match.to_owned()
-            });
+            let display = display_path_for_file_target(base_cwd, root);
+            let allowed = type_matcher.matches(&display)
+                && (!exclude_tests || agyrs_core::lang::test_base(root).is_none())
+                && glob_filter.as_ref().is_none_or(|gf| gf.matches(&display));
+            return Ok(
+                if self.max_results > 0 && allowed && rank_fuzzy_path(&display, &terms).is_some() {
+                    clamp_fuzzy_line(&display, max_line_chars)
+                } else {
+                    no_match.to_owned()
+                },
+            );
         }
         if !meta.is_dir() {
             return Err(format!("Expected a file or directory: {}", root.display()));
         }
 
-        let budget = QueryBudget::from_timeout_secs(timeout_secs);
+        let include_hidden =
+            self.include_ignored || glob_filter.as_ref().is_some_and(|gf| gf.targets_hidden);
+        let unignored_dirs = resolve_unignored_dirs(self.include_ignored, &[glob_filter.as_ref()]);
+        let exclude_filters = glob_filter
+            .iter()
+            .filter(|gf| gf.has_negatives())
+            .cloned()
+            .collect();
         let options = WalkOptions {
-            search_root: &root,
-            base_cwd: cwd,
+            search_root: root,
+            base_cwd,
             explicit_path: self.path.is_some(),
             include_ignored: self.include_ignored,
-            include_hidden: self.include_ignored,
-            unignored_dirs: Default::default(),
-            exclude_filters: Vec::new(),
+            include_hidden,
+            unignored_dirs,
+            exclude_filters,
             max_files: DIR_DISCOVERY_MAX_FILES,
             max_depth: self.max_depth,
-            budget: &budget,
+            budget,
             kind: GlobKind::File,
         };
-        let prefix = relative_prefix(cwd, &root);
-        let mut top = BinaryHeap::new();
-        let walked = visit_files(&options, |rel| {
-            let display = match &prefix {
-                Some(prefix) if prefix.is_empty() => rel,
-                Some(prefix) => format!("{prefix}/{rel}"),
-                None => abs_posix_display(&root.join(rel)),
-            };
-            if let Some(score) = rank(&display, &terms) {
-                top.push((Reverse(score), display));
-                if top.len() > self.max_results {
-                    top.pop();
-                }
-            }
-        });
-        let body = if top.is_empty() {
-            no_match.to_owned()
-        } else {
-            top.into_sorted_vec()
-                .into_iter()
-                .map(|(_, path)| path)
-                .collect::<Vec<_>>()
-                .join("\n")
+        let prefix = relative_prefix(base_cwd, root);
+        let display_prefix = prefix.as_deref().filter(|s| !s.is_empty());
+        let format_display = |rel: &str| match &prefix {
+            Some(p) if p.is_empty() => rel.to_string(),
+            Some(p) => format!("{p}/{rel}"),
+            None => abs_posix_display(&root.join(rel)),
         };
+
+        let mut top = BinaryHeap::new();
+        let has_filters = glob_filter.is_some() || file_type.is_some() || exclude_tests;
+        let walked = if has_filters {
+            let walked = walk_files(&options, |rel, _| {
+                if !type_matcher.matches(rel) {
+                    return false;
+                }
+                if exclude_tests && agyrs_core::lang::test_base(&root.join(rel)).is_some() {
+                    return false;
+                }
+                let display_rel = display_prefix.map(|p| format!("{p}/{rel}"));
+                glob_filter
+                    .as_ref()
+                    .is_none_or(|gf| gf.matches_paths(rel, display_rel.as_deref(), false))
+            });
+            for rel in &walked.files {
+                push_fuzzy_candidate(&mut top, format_display(rel), &terms, self.max_results);
+            }
+            walked
+        } else {
+            visit_files(&options, |rel| {
+                push_fuzzy_candidate(&mut top, format_display(&rel), &terms, self.max_results);
+            })
+        };
+        let body = format_fuzzy_matches(top, max_line_chars);
         let discovery_capped = walked.truncated && !walked.timed_out && !walked.dirs_truncated;
         Ok(prepend_scan_banner(body, &walked, discovery_capped))
     }

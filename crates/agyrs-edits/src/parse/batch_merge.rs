@@ -5,7 +5,7 @@ use crate::commit::fs_ops::{
     is_git_internal_path, is_path_within_dir, resolve_windows_short_alias_path,
 };
 use crate::commit::identity::{PathIdentity, resolve_path_identity};
-use crate::types::{EditHunk, FileEditInput, MergedEditEntry};
+use crate::types::{EditHunk, FileEditInput, MergedEditEntry, SymbolEditKind, SymbolEditOp};
 use agyrs_core::paths::{
     has_windows_ntfs_ads, is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical,
     rel_posix_under, resolve_checked_path, strip_windows_verbatim, to_posix_path,
@@ -274,6 +274,7 @@ struct ValidatedEntry {
     rename_target_path: Option<PathBuf>,
     rename_rel_path: Option<String>,
     hunks: Vec<EditHunk>,
+    symbol_ops: Vec<SymbolEditOp>,
 }
 
 fn validate_single_entry(
@@ -329,34 +330,111 @@ fn validate_single_entry(
         None => None,
     };
     let has_create = entry.create.is_some();
-    let hunks = if let Some(patch) = entry.patch {
+    let has_replace_symbol = entry.replace_symbol.is_some();
+    let has_insert_symbol = entry.insert_symbol.is_some();
+    let has_symbol_op = has_replace_symbol || has_insert_symbol;
+    if has_replace_symbol && has_insert_symbol {
+        return Err(format!(
+            "{rel_path}: 'replace_symbol' and 'insert_symbol' cannot be combined"
+        ));
+    }
+    let (hunks, symbol_ops) = if has_symbol_op {
+        let op_name = if has_replace_symbol {
+            "replace_symbol"
+        } else {
+            "insert_symbol"
+        };
+        if entry.patch.is_some() || has_create || entry.delete {
+            return Err(format!(
+                "{rel_path}: '{op_name}' cannot be combined with 'patch', 'create', or 'delete'"
+            ));
+        }
+        let raw_sym = entry
+            .replace_symbol
+            .as_deref()
+            .or(entry.insert_symbol.as_deref())
+            .unwrap_or("");
+        let trimmed_sym = raw_sym.trim();
+        if trimmed_sym.is_empty() {
+            return Err(format!(
+                "{rel_path}: '{op_name}' must be a non-empty string"
+            ));
+        }
+        if entry.hunks.len() != 1 {
+            return Err(format!(
+                "{rel_path}: '{op_name}' requires a single 'replacement' payload"
+            ));
+        }
+        let h = &entry.hunks[0];
+        if h.patch_anchor.is_some()
+            || !h.target.is_empty()
+            || h.end_target.is_some()
+            || h.start_line.is_some()
+            || h.end_line.is_some()
+            || h.symbol.is_some()
+            || h.replace_all
+            || h.ignore_indentation
+            || h.regex
+            || h.regex_flags.is_some()
+        {
+            return Err(format!(
+                "{rel_path}: '{op_name}' cannot be combined with hunk matching fields"
+            ));
+        }
+        let kind = if has_replace_symbol {
+            if h.insert.is_some() {
+                return Err(format!(
+                    "{rel_path}: 'replace_symbol' cannot be combined with 'insert'"
+                ));
+            }
+            SymbolEditKind::Replace
+        } else {
+            let Some(mode) = h.insert else {
+                return Err(format!(
+                    "{rel_path}: 'insert_symbol' requires 'insert' to be \"before\" or \"after\""
+                ));
+            };
+            SymbolEditKind::Insert(mode)
+        };
+        (
+            Vec::new(),
+            vec![SymbolEditOp {
+                symbol: trimmed_sym.to_owned(),
+                kind,
+                replacement: h.replacement.clone(),
+            }],
+        )
+    } else if let Some(patch) = entry.patch {
         if has_create || entry.delete || !entry.hunks.is_empty() {
             return Err(format!(
                 "{rel_path}: 'patch' cannot be combined with 'hunks', 'create', or 'delete'"
             ));
         }
-        crate::parse::patch_parse::parse_patch(&patch)
-            .map_err(|err| format!("{rel_path}: {err}"))?
+        (
+            crate::parse::patch_parse::parse_patch(&patch)
+                .map_err(|err| format!("{rel_path}: {err}"))?,
+            Vec::new(),
+        )
     } else {
-        entry.hunks
+        (entry.hunks, Vec::new())
     };
-    let has_hunks = !hunks.is_empty();
+    let has_text_edits = !hunks.is_empty() || !symbol_ops.is_empty();
     let has_delete = entry.delete;
     let has_rename = resolved_rename_abs.is_some();
 
-    if !has_create && !has_hunks && !has_delete && !has_rename {
+    if !has_create && !has_text_edits && !has_delete && !has_rename {
         return Err(format!(
-            "{rel_path}: must specify 'hunks', 'create', 'delete: true', or 'rename_to'"
+            "{rel_path}: must specify 'hunks', 'replace_symbol', 'insert_symbol', 'create', 'delete: true', or 'rename_to'"
         ));
     }
-    if has_delete && (has_create || has_hunks || has_rename) {
+    if has_delete && (has_create || has_text_edits || has_rename) {
         return Err(format!(
-            "{rel_path}: 'delete: true' cannot be combined with 'create', 'hunks', or 'rename_to'"
+            "{rel_path}: 'delete: true' cannot be combined with 'create', 'hunks', 'replace_symbol', 'insert_symbol', or 'rename_to'"
         ));
     }
-    if has_create && (has_hunks || has_rename) {
+    if has_create && (has_text_edits || has_rename) {
         return Err(format!(
-            "{rel_path}: cannot specify 'create' together with 'hunks' or 'rename_to'"
+            "{rel_path}: cannot specify 'create' together with 'hunks', 'replace_symbol', 'insert_symbol', or 'rename_to'"
         ));
     }
 
@@ -365,7 +443,7 @@ fn validate_single_entry(
         &abs_path,
         &rel_path,
         operates_on_link,
-        has_hunks,
+        has_text_edits,
         false,
         boundary,
         read_only_dirs,
@@ -386,6 +464,7 @@ fn validate_single_entry(
             rename_target_path: None,
             rename_rel_path: None,
             hunks: Vec::new(),
+            symbol_ops: Vec::new(),
         });
     }
 
@@ -420,6 +499,7 @@ fn validate_single_entry(
         rename_target_path,
         rename_rel_path,
         hunks,
+        symbol_ops,
     })
 }
 
@@ -487,6 +567,7 @@ pub(crate) fn merge_and_validate_entries(
                     rename_target_path: None,
                     rename_rel_path: None,
                     hunks: Vec::new(),
+                    symbol_ops: Vec::new(),
                 },
             );
             continue;
@@ -495,6 +576,15 @@ pub(crate) fn merge_and_validate_entries(
         let has_delete = entry.delete;
         let has_rename = entry.rename_target_path.is_some();
         if let Some(existing) = merged_by_path.get_mut(&entry.path_key) {
+            if (!existing.hunks.is_empty() && !entry.symbol_ops.is_empty())
+                || (!existing.symbol_ops.is_empty() && !entry.hunks.is_empty())
+            {
+                errors.push(format!(
+                    "{}: duplicate entries cannot mix symbol edits with 'hunks' or 'patch'",
+                    entry.rel_path
+                ));
+                continue;
+            }
             if let Some(rev) = entry.expected_rev {
                 if existing
                     .expected_rev
@@ -537,6 +627,9 @@ pub(crate) fn merge_and_validate_entries(
             if !entry.hunks.is_empty() {
                 existing.hunks.extend(entry.hunks);
             }
+            if !entry.symbol_ops.is_empty() {
+                existing.symbol_ops.extend(entry.symbol_ops);
+            }
         } else {
             merged_order.push(entry.path_key.clone());
             merged_by_path.insert(
@@ -554,6 +647,7 @@ pub(crate) fn merge_and_validate_entries(
                     rename_target_path: entry.rename_target_path,
                     rename_rel_path: entry.rename_rel_path,
                     hunks: entry.hunks,
+                    symbol_ops: entry.symbol_ops,
                 },
             );
         }

@@ -10,6 +10,24 @@ use tokio::time::Duration;
 
 const SWAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestoreRootsPayload {
+    #[serde(default)]
+    pub workspace_roots: Vec<String>,
+    #[serde(default)]
+    pub active_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_default_root: Option<String>,
+}
+
+impl RestoreRootsPayload {
+    pub fn is_empty(&self) -> bool {
+        self.workspace_roots.is_empty()
+            && self.active_roots.is_empty()
+            && self.session_default_root.is_none()
+    }
+}
+
 pub struct SwappedWorker {
     pub worker: WorkerIo,
     pub tools_digest: Option<[u8; 32]>,
@@ -19,7 +37,7 @@ pub async fn handshake_and_probe_worker(
     spawner: Arc<dyn WorkerSpawner>,
     init: Option<BootstrapInit>,
     initialized_sent: bool,
-    restore_roots: Option<(Vec<String>, Vec<String>)>,
+    restore_roots: Option<RestoreRootsPayload>,
 ) -> Result<SwappedWorker, String> {
     let mut worker = spawner
         .spawn_worker()
@@ -112,22 +130,21 @@ pub async fn handshake_and_probe_worker(
 async fn send_restore_roots<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin>(
     stdin: &mut W,
     stdout: &mut R,
-    restore_roots: Option<(Vec<String>, Vec<String>)>,
+    restore_roots: Option<RestoreRootsPayload>,
 ) -> Result<(), String> {
-    let Some((workspace_roots, active_roots)) = restore_roots else {
+    let Some(payload) = restore_roots else {
         return Ok(());
     };
-    if workspace_roots.is_empty() && active_roots.is_empty() {
+    if payload.is_empty() {
         return Ok(());
     }
+    let params = serde_json::to_value(&payload)
+        .map_err(|e| format!("worker agyrs/restoreRoots encode failed: {e}"))?;
     let req = json!({
         "jsonrpc": "2.0",
         "id": "__agyrs_sup_restore_roots",
         "method": "agyrs/restoreRoots",
-        "params": {
-            "workspace_roots": workspace_roots,
-            "active_roots": active_roots,
-        },
+        "params": params,
     });
     write_framed(stdin, WireFormat::Ndjson, req.to_string())
         .await

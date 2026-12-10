@@ -34,6 +34,7 @@ pub enum SearchQueryType {
     Regex,
     Glob,
     Git,
+    Fuzzy,
 }
 
 impl SearchQueryType {
@@ -43,6 +44,7 @@ impl SearchQueryType {
             Self::Regex => "regex",
             Self::Glob => "glob",
             Self::Git => "git",
+            Self::Fuzzy => "fuzzy",
         }
     }
 }
@@ -55,6 +57,7 @@ impl FromStr for SearchQueryType {
             "regex" => Ok(Self::Regex),
             "glob" => Ok(Self::Glob),
             "git" => Ok(Self::Git),
+            "fuzzy" => Ok(Self::Fuzzy),
             _ => Err(()),
         }
     }

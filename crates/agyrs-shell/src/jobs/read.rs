@@ -361,6 +361,7 @@ pub async fn read_prepared_job(
                 compact_screen_budget,
             );
         }
+        crate::jobs::redact::redact_job_payload(&mut body.payload, &prepared.target);
     }
 
     body.payload

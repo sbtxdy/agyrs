@@ -22,6 +22,7 @@ fn finished_log(
         failed: exit_code != 0,
         timed_out: false,
         killed_by: None,
+        runtime_secret_values: std::sync::Arc::default(),
     }
 }
 
@@ -554,6 +555,7 @@ Start-Sleep -Milliseconds 150
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: std::sync::Arc::default(),
     })
     .unwrap();
     let job = reg
@@ -659,6 +661,7 @@ Start-Sleep -Milliseconds 150
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: std::sync::Arc::default(),
     })
     .unwrap();
     let quiet_job = reg
@@ -922,6 +925,7 @@ async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: std::sync::Arc::default(),
     })
     .unwrap();
     let job = reg
@@ -1189,6 +1193,7 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
+            runtime_secret_values: std::sync::Arc::default(),
         })
         .unwrap();
         let job = reg
@@ -1592,6 +1597,7 @@ async fn verify_compact_on_running_job_skips_compaction_and_preserves_live_outpu
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: std::sync::Arc::default(),
     })
     .unwrap();
     let job = reg
@@ -2297,6 +2303,7 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: std::sync::Arc::default(),
     })
     .expect("wrap handle");
     let job = reg
@@ -2526,4 +2533,40 @@ async fn log_read_digest_renders_json_skeleton_with_read_hint_and_rejects_confli
         compact_wire_len(&res, false) <= COMPACT_SCREEN_BYTES,
         "digest log_read must fit compact screen budget"
     );
+}
+
+#[tokio::test]
+async fn log_read_redacts_tokens_and_runtime_secret_values() {
+    let reg = test_registry();
+    let out = OutputChannel::new(StreamEncoding::Auto, true);
+    out.push(b"tok=ghp_1234567890abcdef1234567890\nraw=exact_runtime_secret_value\n");
+    out.finish();
+    let log = reg.register_log(RetainedLogRegistration {
+        runtime_secret_values: std::sync::Arc::from(["exact_runtime_secret_value".to_string()]),
+        ..finished_log(
+            "a-redact-log",
+            out,
+            OutputChannel::new(StreamEncoding::Auto, true),
+            0,
+        )
+    });
+    let res = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let stdout = res["stdout"].as_str().unwrap_or("");
+    assert!(
+        !stdout.contains("ghp_1234567890abcdef1234567890"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("exact_runtime_secret_value"), "{stdout}");
+    assert!(stdout.contains("[REDACTED]"), "{stdout}");
 }

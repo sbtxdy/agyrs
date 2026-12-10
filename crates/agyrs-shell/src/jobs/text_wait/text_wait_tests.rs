@@ -1004,6 +1004,7 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: Arc::default(),
     })
     .expect("wrap handle");
     let job = reg
@@ -1232,6 +1233,7 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: Arc::default(),
     })
     .expect("wrap ps handle");
     let port_job = reg

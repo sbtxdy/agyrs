@@ -281,6 +281,7 @@ mod tests {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
+            runtime_secret_values: Arc::default(),
         })
         .expect("wrap handle");
         let job = reg

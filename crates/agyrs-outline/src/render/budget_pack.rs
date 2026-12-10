@@ -456,8 +456,16 @@ pub(crate) fn assemble_budgeted_sections(
     max_chars: usize,
     max_bytes: usize,
 ) -> String {
+    assemble_budgeted_sections_with_status(section_entries, max_chars, max_bytes).0
+}
+
+pub(crate) fn assemble_budgeted_sections_with_status(
+    section_entries: &[RenderedSection],
+    max_chars: usize,
+    max_bytes: usize,
+) -> (String, bool) {
     if section_entries.is_empty() || max_chars == 0 || max_bytes == 0 {
-        return String::new();
+        return (String::new(), !section_entries.is_empty());
     }
 
     let separator = "\n\n";
@@ -477,11 +485,14 @@ pub(crate) fn assemble_budgeted_sections(
     let raw_bytes: usize = byte_sizes.iter().sum::<usize>() + sep_bytes;
 
     if raw_chars <= max_chars && raw_bytes <= max_bytes {
-        return section_entries
-            .iter()
-            .map(RenderedSection::full_text)
-            .collect::<Vec<_>>()
-            .join(separator);
+        return (
+            section_entries
+                .iter()
+                .map(RenderedSection::full_text)
+                .collect::<Vec<_>>()
+                .join(separator),
+            false,
+        );
     }
 
     let has_no_fields = section_entries.iter().any(|s| {
@@ -506,7 +517,7 @@ pub(crate) fn assemble_budgeted_sections(
             SignatureDegradeTier::NoFields,
         )
     {
-        return body;
+        return (body, true);
     }
 
     let has_compact_sigs = section_entries.iter().any(|s| {
@@ -527,7 +538,7 @@ pub(crate) fn assemble_budgeted_sections(
                 max_bytes,
                 tier,
             ) {
-                return body;
+                return (body, true);
             }
         }
     }
@@ -605,20 +616,20 @@ pub(crate) fn assemble_budgeted_sections(
     };
     let (body, omitted_files) = pack(max_chars, max_bytes);
     if omitted_files == 0 {
-        return body;
+        return (body, true);
     }
     let tip = format_outline_batch_tip(omitted_files);
     if body.chars().count() + tip.len() <= max_chars && body.len() + tip.len() <= max_bytes {
-        return tip + &body;
+        return (tip + &body, true);
     }
     // Reserve the longest possible count before recomputing actual omissions.
     let reserve = format_outline_batch_tip(section_entries.len()).len();
     if max_chars <= reserve + 200 || max_bytes <= reserve + 200 {
-        return body;
+        return (body, true);
     }
     let (body, omitted_files) = pack(max_chars - reserve, max_bytes - reserve);
     if omitted_files == 0 {
-        return body;
+        return (body, true);
     }
-    format_outline_batch_tip(omitted_files) + &body
+    (format_outline_batch_tip(omitted_files) + &body, true)
 }

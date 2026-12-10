@@ -761,7 +761,7 @@ async fn diff_impact_preserves_breaking_changes_and_callers_under_tight_budget()
         ToolRuntimeConfig {
             inline_max_bytes: cap,
             call_timeout_secs: 30,
-            workspace_engine: None,
+            ..ToolRuntimeConfig::default()
         },
         Arc::new(TreeSitterAstAnalyzer),
     )

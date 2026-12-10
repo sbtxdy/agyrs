@@ -15,6 +15,7 @@ pub mod paths;
 pub mod process;
 pub mod rayon_bridge;
 pub mod rev;
+pub mod spill;
 pub mod toml;
 pub mod workspace;
 
@@ -27,12 +28,16 @@ pub struct ToolRuntimeConfig {
     pub inline_max_bytes: usize,
     pub call_timeout_secs: u64,
     pub workspace_engine: Option<&'static workspace::WorkspaceEngine>,
+    pub spill_enabled: bool,
+    pub spill_max_chars: usize,
 }
 
 impl PartialEq for ToolRuntimeConfig {
     fn eq(&self, other: &Self) -> bool {
         self.inline_max_bytes == other.inline_max_bytes
             && self.call_timeout_secs == other.call_timeout_secs
+            && self.spill_enabled == other.spill_enabled
+            && self.spill_max_chars == other.spill_max_chars
             && match (self.workspace_engine, other.workspace_engine) {
                 (Some(a), Some(b)) => std::ptr::eq(a, b),
                 (None, None) => true,
@@ -49,6 +54,8 @@ impl std::fmt::Debug for ToolRuntimeConfig {
             .field("inline_max_bytes", &self.inline_max_bytes)
             .field("call_timeout_secs", &self.call_timeout_secs)
             .field("has_workspace_engine", &self.workspace_engine.is_some())
+            .field("spill_enabled", &self.spill_enabled)
+            .field("spill_max_chars", &self.spill_max_chars)
             .finish()
     }
 }
@@ -59,6 +66,8 @@ impl ToolRuntimeConfig {
             inline_max_bytes,
             call_timeout_secs: limits::MCP_CALL_BUDGET_SEC,
             workspace_engine: None,
+            spill_enabled: false,
+            spill_max_chars: spill::DEFAULT_SPILL_MAX_CHARS,
         }
     }
 
@@ -77,6 +86,8 @@ impl Default for ToolRuntimeConfig {
             inline_max_bytes: limits::DEFAULT_INLINE_MAX_BYTES,
             call_timeout_secs: limits::MCP_CALL_BUDGET_SEC,
             workspace_engine: None,
+            spill_enabled: false,
+            spill_max_chars: spill::DEFAULT_SPILL_MAX_CHARS,
         }
     }
 }

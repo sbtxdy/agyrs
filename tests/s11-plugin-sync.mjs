@@ -353,14 +353,20 @@ export async function s11PluginPackagingAndSync({
     );
     assertNoUtf8Bom(rulesManifestPath);
     assert.ok(
-      fs.existsSync(path.join(pluginDir, "skills", "agyrs-cli", "SKILL.md")),
-      "Missing synced agyrs-cli skill",
+      fs.existsSync(path.join(pluginDir, "skills", "agyrs-code-intel", "SKILL.md")),
+      "Missing synced agyrs-code-intel skill",
     );
-    assert.equal(
-      fs.existsSync(path.join(pluginDir, "skills", "agyrs-shell")),
-      false,
-      "Code-only (-SkipShell) install must omit agyrs-shell skill",
+    assert.ok(
+      fs.existsSync(path.join(pluginDir, "skills", "agyrs-edit-shell", "SKILL.md")),
+      "Missing synced agyrs-edit-shell skill (synced in both unified and -SkipShell modes)",
     );
+    for (const retiredSkill of ["agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell"]) {
+      assert.equal(
+        fs.existsSync(path.join(pluginDir, "skills", retiredSkill)),
+        false,
+        `Retired skill ${retiredSkill} must not be synced`,
+      );
+    }
 
     const { raw: mcpRaw, parsed: mcpJson } = readJsonNoBom(mcpConfigPath);
     assert.ok(!mcpRaw.includes("__AGYRS_BIN__"), "Unrendered __AGYRS_BIN__ placeholder");
@@ -386,10 +392,10 @@ export async function s11PluginPackagingAndSync({
     assert.deepEqual(eager.tools, mcpJson.mcpServers.agyrs.tools);
     assert.equal(eager.args.includes("none"), false);
     const mixedConfig = readJsonNoBom(mcpConfigPath).parsed;
-    mixedConfig.mcpServers.agyrs.tools.read_slices = { eager: true, custom: "keep" };
+    mixedConfig.mcpServers.agyrs.tools.checkpoint = { eager: true, custom: "keep" };
     fs.writeFileSync(mcpConfigPath, JSON.stringify(mixedConfig), "utf8");
     runSync({ repoRoot, pluginDir, binPath, toolLoading: "eager" });
-    assert.deepEqual(readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs.tools.read_slices, { custom: "keep" });
+    assert.deepEqual(readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs.tools.checkpoint, { custom: "keep" });
     const { raw: hooksRaw, parsed: hooksJson } = readJsonNoBom(hooksConfigPath);
     assert.ok(!hooksRaw.includes("__AGYRS_BIN_CMD__"), "Unrendered __AGYRS_BIN_CMD__ placeholder");
     assert.equal(
@@ -397,11 +403,25 @@ export async function s11PluginPackagingAndSync({
       `"${targetBin}" session-start`,
       "Spaced binary path must be quoted inside hooks.json command",
     );
-
     assert.equal(
-      hooksJson["agyrs-snapshot"].PostToolUse,
-      undefined,
-      "Default hooks.json must omit synchronous PostToolUse hook",
+      hooksJson["agyrs-guard"].PreToolUse[0].matcher,
+      "edit_file|write_file",
+    );
+    assert.equal(
+      hooksJson["agyrs-guard"].PreToolUse[0].hooks[0].command,
+      `"${targetBin}" hook-pre-tool`,
+    );
+    assert.equal(
+      hooksJson["agyrs-invalidate"].PostToolUse[0].matcher,
+      "edit_file|write_file",
+    );
+    assert.equal(
+      hooksJson["agyrs-invalidate"].PostToolUse[0].hooks[0].command,
+      `"${targetBin}" hook-post-tool`,
+    );
+    assert.equal(
+      hooksJson["agyrs-notice"].PreInvocation[0].command,
+      `"${targetBin}" hook-pre-invocation`,
     );
 
     // 3. Upgrade preserves custom user configs & customized rules, removes stale skills/rules,
@@ -520,10 +540,23 @@ export async function s11PluginPackagingAndSync({
 
     const { parsed: reRenderedMcp } = readJsonNoBom(mcpConfigPath);
     assert.equal(reRenderedMcp.mcpServers[serviceName].command, targetBin);
-    const { parsed: reRenderedHooks } = readJsonNoBom(hooksConfigPath);
+    const { raw: reRenderedHooksRaw, parsed: reRenderedHooks } = readJsonNoBom(hooksConfigPath);
+    assert.ok(!reRenderedHooksRaw.includes("__AGYRS_BIN_CMD__"));
     assert.equal(
       reRenderedHooks["agyrs-snapshot"].SessionStart[0].command,
       `"${targetBin}" session-start`,
+    );
+    assert.equal(
+      reRenderedHooks["agyrs-guard"].PreToolUse[0].hooks[0].command,
+      `"${targetBin}" hook-pre-tool`,
+    );
+    assert.equal(
+      reRenderedHooks["agyrs-invalidate"].PostToolUse[0].hooks[0].command,
+      `"${targetBin}" hook-post-tool`,
+    );
+    assert.equal(
+      reRenderedHooks["agyrs-notice"].PreInvocation[0].command,
+      `"${targetBin}" hook-pre-invocation`,
     );
     assert.equal(
       fs.readFileSync(targetRulesPath, "utf8"),
@@ -673,8 +706,12 @@ export async function s11PluginPackagingAndSync({
           path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md"),
           "utf8",
         );
-        const repoShellSkillRaw = fs.readFileSync(
-          path.join(repoRoot, "skills", "agyrs-shell", "SKILL.md"),
+        const repoCodeSkillRaw = fs.readFileSync(
+          path.join(repoRoot, "skills", "agyrs-code-intel", "SKILL.md"),
+          "utf8",
+        );
+        const repoEditShellSkillRaw = fs.readFileSync(
+          path.join(repoRoot, "skills", "agyrs-edit-shell", "SKILL.md"),
           "utf8",
         );
 
@@ -682,7 +719,8 @@ export async function s11PluginPackagingAndSync({
         const unifiedCodeBin = path.join(unifiedDir, "bin", "agyrs.exe");
         const unifiedShellBin = path.join(unifiedDir, "bin", "agyrs-shell.exe");
         const unifiedMcpPath = path.join(unifiedDir, "mcp_config.json");
-        const unifiedSkillPath = path.join(unifiedDir, "skills", "agyrs-shell", "SKILL.md");
+        const unifiedCodeSkillPath = path.join(unifiedDir, "skills", "agyrs-code-intel", "SKILL.md");
+        const unifiedEditShellSkillPath = path.join(unifiedDir, "skills", "agyrs-edit-shell", "SKILL.md");
         const unifiedRulePath = path.join(unifiedDir, "rules", "AGENTS.md");
 
         runSync({
@@ -694,9 +732,14 @@ export async function s11PluginPackagingAndSync({
         assert.ok(fs.existsSync(unifiedCodeBin), "Missing unified agyrs.exe");
         assert.equal(fs.existsSync(unifiedShellBin), false, "Only agyrs.exe is delivered");
         assert.equal(
-          fs.readFileSync(unifiedSkillPath, "utf8"),
-          repoShellSkillRaw,
-          "Unified bundle should sync skills/agyrs-shell/SKILL.md",
+          fs.readFileSync(unifiedCodeSkillPath, "utf8"),
+          repoCodeSkillRaw,
+          "Unified bundle should sync skills/agyrs-code-intel/SKILL.md",
+        );
+        assert.equal(
+          fs.readFileSync(unifiedEditShellSkillPath, "utf8"),
+          repoEditShellSkillRaw,
+          "Unified bundle should sync skills/agyrs-edit-shell/SKILL.md",
         );
         assert.equal(
           fs.readFileSync(unifiedRulePath, "utf8"),
@@ -711,16 +754,27 @@ export async function s11PluginPackagingAndSync({
         assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
         assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
         const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { env: isolatedEnv, encoding: "utf8" }));
-        assert.equal(defaultSchema.tools.length, 12);
+        assert.equal(defaultSchema.tools.length, 9);
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
-        assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec"]);
+        assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec", "quick_outline", "read_slices"]);
         assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "9800");
         assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
         assert.equal(server.env.AGYRS_SHELL_STRUCTURED_CONTENT, "0");
-        assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "1");
+        assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "0");
         assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
-        assert.equal(server.env.AGYRS_SHELL_SCRUB_ENV, "1");
+        assert.equal(server.env.AGYRS_SHELL_SCRUB_ENV, "0");
+        assert.equal(server.env.AGYRS_SHELL_REDACT_OUTPUT, "1");
+        const { raw: unifiedHooksRaw, parsed: unifiedHooks } = readJsonNoBom(path.join(unifiedDir, "hooks.json"));
+        assert.ok(!unifiedHooksRaw.includes("__AGYRS_BIN_CMD__"), "Unrendered __AGYRS_BIN_CMD__ placeholder in unified hooks.json");
+        assert.deepEqual(
+          Object.keys(unifiedHooks),
+          ["agyrs-snapshot", "agyrs-guard", "agyrs-invalidate", "agyrs-notice"],
+        );
+        assert.deepEqual(
+          Object.values(unifiedHooks).flatMap(Object.keys),
+          ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation"],
+        );
 
         // Verify unified dual-fingerprint manifest, sync-plugin -Verify, and tamper detection.
         const unifiedManifestPath = path.join(unifiedDir, ".install-manifest.json");
@@ -750,23 +804,23 @@ export async function s11PluginPackagingAndSync({
           `Expected sync-plugin.ps1 -Verify to pass, got:\n${verifySwitchOut}`,
         );
 
-        const cliSkillInUnified = path.join(unifiedDir, "skills", "agyrs-cli", "SKILL.md");
-        const origCliSkill = fs.readFileSync(cliSkillInUnified, "utf8");
-        fs.writeFileSync(cliSkillInUnified, `${origCliSkill}\n<!-- tampered -->\n`, "utf8");
+        const codeSkillInUnified = unifiedCodeSkillPath;
+        const origCodeSkill = fs.readFileSync(codeSkillInUnified, "utf8");
+        fs.writeFileSync(codeSkillInUnified, `${origCodeSkill}\n<!-- tampered -->\n`, "utf8");
         let tamperErr = null;
         try {
           runVerifyInstall(["--plugin-dir", unifiedDir, "--json"]);
         } catch (err) {
           tamperErr = err;
         } finally {
-          fs.writeFileSync(cliSkillInUnified, origCliSkill, "utf8");
+          fs.writeFileSync(codeSkillInUnified, origCodeSkill, "utf8");
         }
         assert.ok(tamperErr, "verify-install.mjs must fail when a synced skill is tampered");
         assert.notEqual(tamperErr.status, 0);
         const tamperReport = JSON.parse(String(tamperErr.stdout || "{}"));
         assert.equal(tamperReport.ok, false);
         assert.ok(
-          tamperReport.errors.some((e) => e.includes("skills/agyrs-cli/SKILL.md")),
+          tamperReport.errors.some((e) => e.includes("skills/agyrs-code-intel/SKILL.md")),
           `Expected tampered file path in verify errors: ${JSON.stringify(tamperReport.errors)}`,
         );
         assert.ok(
@@ -814,7 +868,8 @@ export async function s11PluginPackagingAndSync({
         assert.equal(updatedUnified.mcpServers.agyrs.tools.diff_impact, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_REQUIRE_CWD, "0");
         assert.equal(updatedUnified.mcpServers.unrelated.command, process.execPath);
-        assert.equal(fs.readFileSync(unifiedSkillPath, "utf8"), repoShellSkillRaw);
+        assert.equal(fs.readFileSync(unifiedCodeSkillPath, "utf8"), repoCodeSkillRaw);
+        assert.equal(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), repoEditShellSkillRaw);
         assert.equal(fs.readFileSync(unifiedRulePath, "utf8"), repoWinRuleRaw);
 
         // Unknown or blank -ShellTools fails fast before mutating disk.
@@ -846,7 +901,8 @@ export async function s11PluginPackagingAndSync({
         runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(fs.readFileSync(unifiedMcpPath, "utf8"), codeOnlyConfig);
         assert.equal(readJsonNoBom(unifiedManifestPath).parsed.mode, "code-only");
-        assert.equal(fs.existsSync(unifiedSkillPath), false);
+        assert.equal(fs.readFileSync(unifiedCodeSkillPath, "utf8"), repoCodeSkillRaw);
+        assert.equal(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), repoEditShellSkillRaw);
         const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
         assert.ok(codeOnlyTools.includes("--hot-reload"));
         assert.deepEqual(codeOnlyTools.slice(-directoryArgs.length), directoryArgs);
@@ -878,9 +934,9 @@ export async function s11PluginPackagingAndSync({
                 "--profile",
                 "all",
                 "--tools",
-                "batch_search,apply_edits,quick_outline,read_slices,checkpoint,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+                "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,exec,exec_batch,log_read",
                 "--eager-tools",
-                "batch_search,apply_edits,exec",
+                "batch_search,apply_edits,quick_outline,read_slices,exec",
               ],
               env: {
                 AGYRS_MAX_INLINE_BYTES: "12000",
@@ -892,6 +948,8 @@ export async function s11PluginPackagingAndSync({
               tools: {
                 batch_search: { eager: true },
                 apply_edits: { eager: true },
+                quick_outline: { eager: true },
+                read_slices: { eager: true },
                 exec: { eager: true },
               },
             },
@@ -936,9 +994,10 @@ export async function s11PluginPackagingAndSync({
             staleNoticeOut.includes("--ipc") &&
             staleNoticeOut.includes("4096") &&
             staleNoticeOut.includes("9216") &&
-            staleNoticeOut.includes("AGYRS_SHELL_SCRUB_ENV=1") &&
+            staleNoticeOut.includes("AGYRS_SHELL_SCRUB_ENV=0") &&
+            staleNoticeOut.includes("AGYRS_SHELL_REDACT_OUTPUT=1") &&
             staleNoticeOut.includes("-ForceTemplates"),
-          `Expected non-destructive upgrade NOTICE for missing --ipc, 4096 preview bytes, and missing AGYRS_SHELL_SCRUB_ENV, got:\n${staleNoticeOut}`,
+          `Expected non-destructive upgrade NOTICE for missing --ipc, 4096 preview bytes, missing AGYRS_SHELL_SCRUB_ENV, and missing AGYRS_SHELL_REDACT_OUTPUT, got:\n${staleNoticeOut}`,
         );
 
         // Legacy v3.1.0/v3.1.1 configs carrying 16384 inline/preview caps stay untouched on disk
@@ -955,6 +1014,7 @@ export async function s11PluginPackagingAndSync({
                     AGYRS_MAX_INLINE_BYTES: "16384",
                     AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "16384",
                     AGYRS_SHELL_SCRUB_ENV: "1",
+                    AGYRS_SHELL_REDACT_OUTPUT: "1",
                   },
                 },
               },
@@ -1044,22 +1104,34 @@ export async function s11PluginPackagingAndSync({
           `Up-to-date unified mcp_config.json should not emit upgrade NOTICE, got:\n${freshResyncOut}`,
         );
 
-        // Default unified installs enable AGYRS_SHELL_SCRUB_ENV=1, so -PreserveEnv works immediately;
-        // -ScrubEnv:$false explicitly opts out ("0"), clears AGYRS_SHELL_PRESERVE_ENV, and rejects -PreserveEnv.
+        // Default unified installs keep AGYRS_SHELL_SCRUB_ENV=0 (with AGYRS_SHELL_REDACT_OUTPUT=1),
+        // so -PreserveEnv requires -ScrubEnv to enable scrubbing first; -ScrubEnv:$false resets to "0"
+        // and clears AGYRS_SHELL_PRESERVE_ENV.
+        let defaultPreserveWithoutScrubErr = null;
+        try {
+          runSync({ repoRoot, pluginDir: unifiedDir, binPath, preserveEnv: "GH_TOKEN" });
+        } catch (err) {
+          defaultPreserveWithoutScrubErr = err;
+        }
+        assert.ok(defaultPreserveWithoutScrubErr, "-PreserveEnv on default AGYRS_SHELL_SCRUB_ENV=0 install should fail fast");
+
         runSync({
           repoRoot,
           pluginDir: unifiedDir,
           binPath,
+          scrubEnv: true,
           preserveEnv: "GH_TOKEN, OPENAI_API_KEY, GH_TOKEN",
         });
         const scrubbedMcp = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
         assert.equal(scrubbedMcp.env.AGYRS_SHELL_SCRUB_ENV, "1");
+        assert.equal(scrubbedMcp.env.AGYRS_SHELL_REDACT_OUTPUT, "1");
         assert.equal(scrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, "GH_TOKEN,OPENAI_API_KEY");
         assert.equal(scrubbedMcp.args.includes("--tools"), false);
 
         runSync({ repoRoot, pluginDir: unifiedDir, binPath, scrubEnv: false });
         const unscrubbedMcp = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
         assert.equal(unscrubbedMcp.env.AGYRS_SHELL_SCRUB_ENV, "0");
+        assert.equal(unscrubbedMcp.env.AGYRS_SHELL_REDACT_OUTPUT, "1");
         assert.equal(unscrubbedMcp.env.AGYRS_SHELL_PRESERVE_ENV, undefined);
         const optOutResyncOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         assert.equal(

@@ -23,13 +23,33 @@ const ROOT = path.resolve(__dirname, "..");
 
 const LIMITS = {
   singleRuleFileBytes: 24_000,
-  pluginRuleTemplateBytes: 5_000,
-  skillFrontmattersTotalBytes: 1_500,
-  eagerToolsSchemaBytes: 11_500,
+  pluginRuleTemplateBytes: 3_000,
+  skillFrontmattersTotalBytes: 1_000,
+  eagerToolsSchemaBytes: 14_000,
   allToolsSchemaBytes: 28_000,
   snapshotPayloadBytes: 4_000,
   turn0TotalBytes: 22_000,
 };
+
+const EXPECTED_SKILLS = ["agyrs-code-intel", "agyrs-edit-shell"];
+const EXPECTED_DEFAULT_TOOLS = [
+  "analyze",
+  "apply_edits",
+  "batch_search",
+  "checkpoint",
+  "exec",
+  "exec_batch",
+  "log_read",
+  "quick_outline",
+  "read_slices",
+];
+const EXPECTED_EAGER_TOOLS = [
+  "apply_edits",
+  "batch_search",
+  "exec",
+  "quick_outline",
+  "read_slices",
+];
 
 function sha256(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -243,6 +263,12 @@ function main() {
       report.skills.totalBytes += bytes;
     }
   }
+  const actualSkills = Object.keys(report.skills.files).sort();
+  if (JSON.stringify(actualSkills) !== JSON.stringify(EXPECTED_SKILLS)) {
+    failures.push(
+      `Expected skill directories [${EXPECTED_SKILLS.join(", ")}], found [${actualSkills.join(", ")}]`,
+    );
+  }
   report.skills.approxTokens = approxTokens(report.skills.totalBytes);
   if (report.skills.totalBytes > LIMITS.skillFrontmattersTotalBytes) {
     failures.push(
@@ -283,6 +309,18 @@ function main() {
           eagerBytes += bytes;
           eagerNames.push(tool.name);
         }
+      }
+      const actualToolNames = run1.tools.map((t) => t.name).sort();
+      if (JSON.stringify(actualToolNames) !== JSON.stringify(EXPECTED_DEFAULT_TOOLS)) {
+        failures.push(
+          `Expected default MCP tools [${EXPECTED_DEFAULT_TOOLS.join(", ")}], got [${actualToolNames.join(", ")}]`,
+        );
+      }
+      const actualEagerSorted = [...eagerNames].sort();
+      if (JSON.stringify(actualEagerSorted) !== JSON.stringify(EXPECTED_EAGER_TOOLS)) {
+        failures.push(
+          `Expected eager MCP tools [${EXPECTED_EAGER_TOOLS.join(", ")}], got [${actualEagerSorted.join(", ")}]`,
+        );
       }
       if (eagerBytes > LIMITS.eagerToolsSchemaBytes) {
         failures.push(`Eager tools schema is ${eagerBytes} B (limit ${LIMITS.eagerToolsSchemaBytes} B)`);

@@ -3,15 +3,16 @@
 //! and fallback warning deduplication.
 
 use super::workspace_roots::collect_roots;
+use super::workspace_select::{WorkspaceOutcome, WorkspaceSelectInput, select_workspace_with};
 use crate::env::shared_stat_info;
 use crate::session::{WorkspaceDefault, WorkspaceError, WorkspaceFuture, WorkspaceProvider};
 use crate::shared::limits::{
     ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
 };
 use crate::shared::settings::{configured_default_cwd, is_cwd_required};
-use crate::shared::win_path::{has_drive_root_prefix, is_bare_drive, is_network_path};
+use crate::shared::win_path::is_network_path;
 use agyrs_core::paths::file_uri_to_path;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -27,27 +28,6 @@ pub type RootsFetcherFuture = Pin<Box<dyn Future<Output = Result<Vec<String>, St
 /// Async callback fetching workspace root URIs from the connected MCP client.
 pub type RootsFetcher =
     Arc<dyn Fn(Duration, CancellationToken) -> RootsFetcherFuture + Send + Sync>;
-
-#[derive(Debug, Clone)]
-struct WorkspaceOutcome {
-    path: PathBuf,
-    fallback_reason: Option<String>,
-    configured: bool,
-    cwd_required: bool,
-}
-
-impl WorkspaceOutcome {
-    fn into_default(self, warn_fallback: bool, freshly_verified: bool) -> WorkspaceDefault {
-        WorkspaceDefault {
-            path: self.path,
-            fallback_reason: self.fallback_reason,
-            configured: self.configured,
-            cwd_required: self.cwd_required,
-            warn_fallback,
-            freshly_verified,
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 enum LookupSignal {
@@ -89,6 +69,8 @@ struct ResolverInner {
     published_roots: watch::Sender<Vec<PathBuf>>,
     fetcher: RootsFetcher,
     explicit_workspace: Option<PathBuf>,
+    plugin_root: Option<PathBuf>,
+    session_default_root: RwLock<Option<PathBuf>>,
     supports_roots: AtomicBool,
     roots_list_changed: AtomicBool,
     ttl: Duration,
@@ -110,14 +92,17 @@ impl ResolverInner {
         available: Option<PathBuf>,
         fallback_reason: &str,
     ) -> WorkspaceOutcome {
-        let (configured_default, cwd_required) = self.read_fallback_env();
-        select_workspace_with(
+        let (configured_default, require_cwd) = self.read_fallback_env();
+        let session_default_root = self.session_default_root.read().clone();
+        select_workspace_with(WorkspaceSelectInput {
             available,
-            self.explicit_workspace.as_deref(),
+            explicit_workspace: self.explicit_workspace.as_deref(),
+            session_default_root: session_default_root.as_deref(),
+            plugin_root: self.plugin_root.as_deref(),
             fallback_reason,
-            &configured_default,
-            cwd_required,
-        )
+            configured_default: &configured_default,
+            require_cwd,
+        })
     }
 }
 
@@ -166,11 +151,34 @@ impl McpWorkspaceResolver {
         roots_timeout: Duration,
         explicit_workspace: Option<PathBuf>,
     ) -> Self {
+        Self::with_ttls_workspace_and_plugin(
+            fetcher,
+            supports_roots,
+            ttl,
+            list_changed_ttl,
+            roots_timeout,
+            explicit_workspace,
+            None,
+        )
+    }
+
+    /// Construct a resolver with explicit TTLs, lookup timeout, optional `--workspace`, and `plugin_root`.
+    pub fn with_ttls_workspace_and_plugin(
+        fetcher: RootsFetcher,
+        supports_roots: bool,
+        ttl: Duration,
+        list_changed_ttl: Duration,
+        roots_timeout: Duration,
+        explicit_workspace: Option<PathBuf>,
+        plugin_root: Option<PathBuf>,
+    ) -> Self {
         Self {
             inner: Arc::new(ResolverInner {
                 published_roots: watch::channel(explicit_workspace.iter().cloned().collect()).0,
                 fetcher,
                 explicit_workspace,
+                plugin_root,
+                session_default_root: RwLock::new(None),
                 supports_roots: AtomicBool::new(supports_roots),
                 roots_list_changed: AtomicBool::new(false),
                 ttl,
@@ -186,6 +194,29 @@ impl McpWorkspaceResolver {
                 }),
             }),
         }
+    }
+
+    /// Set or clear the session-inferred single default root fallback.
+    pub fn set_session_default_root(&self, root: Option<PathBuf>) {
+        let changed = {
+            let mut guard = self.inner.session_default_root.write();
+            if *guard == root {
+                false
+            } else {
+                *guard = root;
+                true
+            }
+        };
+        if changed {
+            let mut st = self.inner.state.lock();
+            st.cached = None;
+            st.warned_fallback = None;
+        }
+    }
+
+    /// Read the currently pinned session-inferred default root fallback, if any.
+    pub fn session_default_root(&self) -> Option<PathBuf> {
+        self.inner.session_default_root.read().clone()
     }
 
     /// Update client MCP `capabilities.roots` support and `listChanged` notification support.
@@ -590,60 +621,6 @@ fn root_dedup_key(path: &Path) -> String {
     normalized.to_ascii_lowercase()
 }
 
-fn select_workspace_with(
-    available: Option<PathBuf>,
-    explicit_workspace: Option<&Path>,
-    fallback_reason: &str,
-    configured_default: &str,
-    cwd_required: bool,
-) -> WorkspaceOutcome {
-    if let Some(path) = available {
-        return WorkspaceOutcome {
-            path,
-            fallback_reason: None,
-            configured: false,
-            cwd_required: false,
-        };
-    }
-
-    if let Some(explicit) = explicit_workspace {
-        return WorkspaceOutcome {
-            path: explicit.to_path_buf(),
-            fallback_reason: None,
-            configured: true,
-            cwd_required: false,
-        };
-    }
-
-    let configured = configured_default.trim();
-    if !configured.is_empty()
-        && (has_drive_root_prefix(configured)
-            || is_bare_drive(configured)
-            || is_network_path(configured)
-            || configured.starts_with(r"\\?\"))
-    {
-        let path = if is_bare_drive(configured) {
-            PathBuf::from(format!("{configured}\\"))
-        } else {
-            PathBuf::from(configured.replace('/', "\\"))
-        };
-        return WorkspaceOutcome {
-            path,
-            fallback_reason: Some(fallback_reason.to_string()),
-            configured: true,
-            cwd_required: false,
-        };
-    }
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
-    WorkspaceOutcome {
-        path: cwd,
-        fallback_reason: Some(fallback_reason.to_string()),
-        configured: false,
-        cwd_required,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,13 +645,15 @@ mod tests {
         explicit_workspace: Option<&Path>,
         fallback_reason: &str,
     ) -> WorkspaceOutcome {
-        select_workspace_with(
+        select_workspace_with(WorkspaceSelectInput {
             available,
             explicit_workspace,
+            session_default_root: None,
+            plugin_root: None,
             fallback_reason,
-            &configured_default_cwd(),
-            is_cwd_required(),
-        )
+            configured_default: &configured_default_cwd(),
+            require_cwd: is_cwd_required(),
+        })
     }
 
     #[test]
@@ -1172,5 +1151,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
         let _ = std::fs::remove_dir_all(&root_exp);
+    }
+
+    #[tokio::test]
+    async fn session_default_root_sets_priority_and_invalidates_cached_fallback() {
+        let base = std::env::temp_dir().join(format!("gbm-ws-sdef-{}", uuid::Uuid::new_v4()));
+        let dir_sdef = base.join("session_def");
+        let dir_def = base.join("env_def");
+        std::fs::create_dir_all(&dir_sdef).unwrap();
+        std::fs::create_dir_all(&dir_def).unwrap();
+
+        let fetcher: RootsFetcher = Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) }));
+        let resolver = McpWorkspaceResolver::with_ttls_workspace_and_plugin(
+            fetcher,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            None,
+            None,
+        );
+        resolver
+            .set_fallback_env_for_test(Some(dir_def.to_string_lossy().into_owned()), Some(true));
+        assert!(resolver.session_default_root().is_none());
+
+        // First resolution uses AGYRS_SHELL_DEFAULT_CWD and caches it.
+        let before = resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before.path, dir_def);
+        assert!(before.fallback_reason.is_some());
+
+        // Setting session_default_root invalidates cached fallback and takes priority over env default.
+        resolver.set_session_default_root(Some(dir_sdef.clone()));
+        assert_eq!(resolver.session_default_root().as_ref(), Some(&dir_sdef));
+        let after = resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after.path, dir_sdef);
+        assert!(after.configured);
+        assert!(!after.cwd_required);
+        assert!(after.fallback_reason.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,6 +1,7 @@
 //! Unit and real Tree-sitter integration tests for `diff_impact` and `dep_graph`.
 
 mod affected_tests;
+mod analyze_dispatch;
 mod dep_graph;
 mod dep_graph_ext;
 mod dep_graph_fixes;

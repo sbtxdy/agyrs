@@ -21,6 +21,7 @@ fn make_request(runtime: Runtime, command: &str, env: Vec<(String, String)>) -> 
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
+        runtime_secret_values: std::sync::Arc::default(),
     }
 }
 

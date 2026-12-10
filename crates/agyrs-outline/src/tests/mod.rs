@@ -1,6 +1,7 @@
 mod ast_analysis;
 mod audit_regressions;
 mod dir_and_kinds;
+mod fallback_and_spill;
 mod lightweight;
 mod outline_enhancements;
 mod proptest_invariants;

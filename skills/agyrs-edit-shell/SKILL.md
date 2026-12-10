@@ -1,0 +1,66 @@
+---
+name: agyrs-edit-shell
+description: Atomic multi-file edits (apply_edits, checkpoint) and Windows shell/diagnostics (exec, exec_batch DAG, log_read, job_*, HOST_APPROVAL_REQUIRED -> run_command, CLI doctor/port-listeners/file-locks/apply/verify).
+---
+
+# agyrs-edit-shell
+
+Atomic multi-file refactoring, unified rollback checkpoints, Windows native shell execution (`exec`, `exec_batch`, `log_read`), and host diagnostics via `mcpServers.agyrs` (`agyrs_agyrs`) or the `CLI:` binary from `SessionStart`.
+
+## 1. Atomic Edits (`apply_edits`)
+
+Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/rename/symbol/verify gates. Use `apply_edits` for `>= 2` files, renames/deletes, symbol edits, `expected_rev` CAS guards, `syntax_check: "strict"`, or `< 15s` inline `verify`.
+
+- **Modes** (flat `target`+`replacement` and `hunks[]` are mutually exclusive per file entry):
+  - **Flat / `hunks[]`**: exact literal or `regex: true` (`$1`/`\1`), `end_target` whole-line range, `insert: "before" | "after"` whole lines, `start_line`/`end_line`, `ignore_indentation: true`.
+  - **Symbol edits**: `replace_symbol` and `insert_symbol` (`symbol` scope e.g. `Type::method`) target AST spans directly.
+  - **`patch`**: single-file unified diff (`@@ @@` anchors unique context without line counts).
+  - **Lifecycle ops**: `create`, `overwrite: true`, `delete: true`, `rename_to`.
+- **Safety & formatting**:
+  - `expected_rev`: 12-hex rev from `read_slices`/`batch_search`; unique stale hunks auto-rebase unless `strict_rev: true`.
+  - `dry_run: true` + `show_diff: true`: preview before committing `>= 3` files, renames/deletes, or structural refactors.
+  - `best_effort: false` (atomic default rollback across all files); set `true` only for independent batches.
+  - `format: true`: permission-gated language formatter preserving BOM/encoding/EOL before file locks (omit in `-SkipShell` / code-only profile).
+  - `syntax_check`: `"warn"` (default net-new Tree-sitter errors), `"strict"` (blocks new syntax errors), `"off"`.
+  - `verify`: single deterministic `< 15s` post-commit check (`verify_shell: "bash" | "pwsh" | "python"`, `verify_cwd`, `verify_timeout_ms`, `max_verify_chars`, `rollback_on_verify_fail: true`, `verify_foreground_wait_ms`; omit all `verify*` params in code-only profile).
+  - Watch for `[api-impact: ...]` hints on exported signature changes and follow up with `analyze(action: "diff_impact")`.
+
+### Effect Receipt Recovery
+
+| Receipt | Meaning & Required Action |
+| :--- | :--- |
+| `[effects: none]` | Transaction rolled back cleanly; fix the cause and retry. |
+| `[effects: applied]` | Edits are on disk (e.g. `Verify [FAIL]`); **never** re-apply edits—fix forward and re-run verification. |
+| `[effects: partial]` | Partial `best_effort: true` commit; inspect per-file results and retry only failed files. |
+| `[effects: unknown]` | Inspect disk / `git diff` / `checkpoint` before retrying. |
+| CAS conflict | Re-read from disk with `read_file` / `read_slices` first. Never patch via `sed`/`perl`/`python`. |
+
+## 2. Unified Time-Machine Checkpoints (`checkpoint`)
+
+`checkpoint` (`action: "mark" | "list" | "diff" | "rollback"`) maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`.
+
+- `PostToolUse` (`hook-post-tool`) records external built-in `edit_file` / `write_file` mutations into the same session timeline so `checkpoint` can diff or roll back both `apply_edits` and built-in edits together.
+- Roll back with `target: "<tx_id>"`, `<label>`, or `"last"`, optionally scoped via `paths[]`, `dry_run: true`, or `force: true`.
+- **Workspace boundaries**: sibling workspace roots in multi-root sessions are auto-authorized; other external writes require `--writable-dir` / `AGYRS_WRITABLE_DIRS` or `AGYRS_ALLOW_OUTSIDE_CWD=1`. Never call `apply_edits` or `checkpoint(action: "rollback")` in read-only Plan Mode.
+
+## 3. Windows Native Shell (`exec`, `exec_batch`, `log_read`, `job_*`)
+
+- **Runtimes**: `bash` (Git Bash, default; `login: true`; `MSYS_NO_PATHCONV=1` default so `/flag` passes literally; use `cygpath -m`/`-w` for native args), `pwsh` (PowerShell 7), `python` (`-X utf8 -u`, `stdin` up to 1 MiB). Each invocation is a clean cold spawn; pass `cwd` for multi-root or external dirs.
+- **Compaction & digests (`exec`)**: Use `options.verify_compact` (`"always" | "on_fail" | "off"`) or `options.digest: true` for test/build/JSON/CSV summaries while retaining full output behind `log_id`. Also supports `filter_regex`, `tail_lines`, `tail_bytes`, `max_output_bytes`, `merge_stderr`, `strip_ansi`, and `encoding` (`auto`/`utf-16le`/`gb18030`).
+- **Parallel DAGs (`exec_batch`)**: Run `2–16` commands concurrently (`concurrency`, `fail_fast`) or chain dependencies via `id`, `after`, and `after_any`. Downstream steps read upstream results via `$OUT_<id>` (decoded UTF-8) or `$FILE_<id>` (set `raw_file: true` for exact bytes).
+- **Log paging (`log_read`)**: Page retained `log_id` streams (`stream: "stdout" | "stderr" | "combined"`, `offset_bytes`, `options` including `max_matches` + `tail_lines` + `filter_regex`, `verify_compact`, `digest`, `encoding`). Follow `read_hint` lines rather than guessing offsets.
+- **Safety gate & `HOST_APPROVAL_REQUIRED`**: High-risk/irreversible commands (`git push`, `reset --hard`, force deletes, protected/global config writes) or `ANTIGRAVITY_*` host-token commands return `HOST_APPROVAL_REQUIRED` — switch immediately to built-in `run_command` to trigger host confirmation. Long-lived background services/daemons also belong on `run_command` + `manage_task`.
+- **Output redaction & env**: `AGYRS_SHELL_REDACT_OUTPUT=1` is enabled by default to redact credentials/secrets in command output; `AGYRS_SHELL_SCRUB_ENV=0` by default (set `"1"` with `AGYRS_SHELL_PRESERVE_ENV` when scrubbed child env is required).
+- **Opt-in `job_*`**: `job_start`, `job_wait`, `job_list`, and `job_kill` are disabled unless enabled via `-ShellTools`. When present, continue handed-off `job_id`s with `job_wait` (never poll via `sleep`/`Start-Sleep`; explicit `timeout_ms` persists across handoff; retry `ready.text`/`ready.port` waits from the last safe byte offset).
+
+## 4. Windows Diagnostics & CLI Fallbacks
+
+Use the `CLI:` executable from `SessionStart` for read-only sanitized Windows diagnostics (`--json`) and shell fallbacks:
+
+- `agyrs doctor --json` — inspect host environment, plugin/binary versions, and shell readiness (`--cwd`, `--which`, `--which-shell bash|pwsh`).
+- `agyrs port-listeners <PORT> [--check-excluded] --json` — diagnose `EADDRINUSE` owning PIDs and excluded port ranges.
+- `agyrs file-locks "<ABS_PATH>" --json` — diagnose `EBUSY`/`EPERM`/`EACCES` via Restart Manager.
+- `agyrs apply --dry-run --show-diff --syntax-check strict --json-file patch.json` (or `--json-stdin`).
+- `agyrs checkpoint mark|list|diff|rollback ...` — inspect or revert session checkpoints from CLI.
+- `agyrs verify --timeout 120 <CMD...>` — standalone build/test compaction outside MCP.
+- `agyrs exec --stdin-json` / `agyrs schema <TOOL> --pretty` — inspect or run shell jobs directly.

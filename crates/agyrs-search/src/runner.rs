@@ -6,7 +6,7 @@ use crate::parse::{
     EXAMPLE_BATCH_SEARCH, GlobKind, SearchQuery, SearchQueryType, format_query_header,
     parse_batch_queries, parse_single_query,
 };
-use crate::render::batch_budget::format_batch_search_output;
+use crate::render::batch_budget::format_batch_search_output_with_status;
 use crate::scan::engine::{
     TextSearchParams, finalize_text_or_regex_section, run_text_or_regex_search,
 };
@@ -14,13 +14,14 @@ use crate::scan::fused::{
     BatchWalkCache, FusedGroupKey, FusedQueryItem, SharedWalkKey, run_fused_text_group,
     shared_walk_key_for_glob,
 };
+use crate::scan::fuzzy::{FuzzyFileSearch, FuzzyResolveOptions};
 use crate::scan::git::run_git_query;
 use crate::scan::glob::run_glob_query;
 use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
     IndexedTextSearchParams, align_indexed_sub_prefix, effective_repo_seed,
     eligible_repo_sub_prefix, eligible_repo_sub_prefix_fast, query_requires_cold_scan,
-    try_run_indexed_glob, try_run_indexed_text_or_regex,
+    try_run_indexed_fuzzy, try_run_indexed_glob, try_run_indexed_text_or_regex,
 };
 use crate::scan::walk::{explicit_path_penetrates_ignored, path_ignored_by_ancestor_gitignore};
 use agyrs_core::args::{
@@ -202,6 +203,35 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                     &budget,
                     Some(&walk_cache),
                 )
+            })
+            .await
+            {
+                Ok(Ok(out)) => ExecutedQuerySection::ok(header, &out),
+                Ok(Err(msg)) => ExecutedQuerySection::err(header, &msg),
+                Err(err) => {
+                    ExecutedQuerySection::err(header, &format!("search task failed: {err}"))
+                }
+            }
+        }
+        SearchQueryType::Fuzzy => {
+            match tokio::task::spawn_blocking(move || {
+                FuzzyFileSearch {
+                    pattern: &query.pattern,
+                    path: query.path.as_deref(),
+                    include_ignored: query.include_ignored,
+                    max_depth: query.max_depth,
+                    max_results: query.max_results,
+                }
+                .run_with_resolved(&FuzzyResolveOptions {
+                    base_cwd: &base_cwd,
+                    root: &search_root,
+                    meta: &target_meta,
+                    glob: query.glob.as_deref(),
+                    file_type: query.file_type.as_deref(),
+                    exclude_tests: query.exclude_tests,
+                    max_line_chars: query.max_line_chars,
+                    budget: &budget,
+                })
             })
             .await
             {
@@ -400,6 +430,19 @@ fn execute_indexed_batch(
             let pre_sub = Some(resolved.sub_prefix.as_str());
             let done = match query.query_type {
                 SearchQueryType::Glob => try_run_indexed_glob(
+                    &query,
+                    &search_root,
+                    base_cwd,
+                    budget,
+                    engine,
+                    pre_repo,
+                    pre_sub,
+                )
+                .map(|res| match res {
+                    Ok(out) => ExecutedQuerySection::ok(header.clone(), &out),
+                    Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
+                }),
+                SearchQueryType::Fuzzy => try_run_indexed_fuzzy(
                     &query,
                     &search_root,
                     base_cwd,
@@ -755,8 +798,24 @@ async fn run_prepared_queries(
         })
         .collect();
 
-    let (text, all_failed) =
-        format_batch_search_output(&final_executed, max_chars, inline_max_bytes);
+    let (mut text, all_failed, was_truncated) =
+        format_batch_search_output_with_status(&final_executed, max_chars, inline_max_bytes);
+    if !all_failed && config.spill_enabled && was_truncated {
+        let spill_chars = config.spill_max_chars.max(1);
+        let spill_bytes = spill_chars.saturating_mul(4).max(inline_max_bytes);
+        let (full_text, _, _) =
+            format_batch_search_output_with_status(&final_executed, spill_chars, spill_bytes);
+        if full_text != text
+            && let Some(spilled) =
+                agyrs_core::spill::spill_large_output("batch_search", &validated_cwd, &full_text)
+        {
+            text = agyrs_core::spill::attach_spill_footer_within_budget(
+                &text,
+                inline_max_bytes,
+                &spilled,
+            );
+        }
+    }
     if all_failed {
         ToolOutput::err(text)
     } else {

@@ -113,12 +113,29 @@ struct TopLevelOptions {
     dry_run: bool,
     best_effort: bool,
     show_diff: bool,
+    format: bool,
     rollback_on_verify_fail: bool,
     strict_rev: bool,
     syntax_check: SyntaxCheckMode,
     verify_foreground_wait_ms: Option<u64>,
     verify_timeout_ms: Option<u64>,
     max_verify_chars: Option<usize>,
+    session_id: Option<String>,
+}
+
+fn parse_opt_session_id(obj: &Map<String, Value>, errors: &mut Vec<String>) -> Option<String> {
+    match obj.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() && !s.chars().any(char::is_control) => {
+            Some(s.trim().to_owned())
+        }
+        Some(_) => {
+            errors.push(
+                "'session_id' must be a non-empty string without control characters".to_string(),
+            );
+            None
+        }
+    }
 }
 
 fn validate_top_level_options(
@@ -129,8 +146,10 @@ fn validate_top_level_options(
     let dry_run = parse_bool_field(obj, "dry_run", &mut errors);
     let best_effort = parse_bool_field(obj, "best_effort", &mut errors);
     let show_diff = parse_bool_field(obj, "show_diff", &mut errors);
+    let format = parse_bool_field(obj, "format", &mut errors);
     let rollback_on_verify_fail = parse_bool_field(obj, "rollback_on_verify_fail", &mut errors);
     let strict_rev = parse_bool_field(obj, "strict_rev", &mut errors);
+    let session_id = parse_opt_session_id(obj, &mut errors);
     let syntax_check = match obj.get("syntax_check") {
         None | Some(Value::Null) => SyntaxCheckMode::Warn,
         Some(Value::Bool(true)) => SyntaxCheckMode::Warn,
@@ -197,12 +216,14 @@ fn validate_top_level_options(
         dry_run,
         best_effort,
         show_diff,
+        format,
         rollback_on_verify_fail,
         strict_rev,
         syntax_check,
         verify_foreground_wait_ms,
         verify_timeout_ms,
         max_verify_chars,
+        session_id,
     })
 }
 
@@ -451,6 +472,8 @@ pub fn parse_apply_edits_from_json(
             overwrite: entry.overwrite,
             delete: entry.delete,
             rename_to: entry.rename_to,
+            replace_symbol: entry.replace_symbol,
+            insert_symbol: entry.insert_symbol,
         });
     }
     if !entry_validation_errors.is_empty() {
@@ -465,12 +488,14 @@ pub fn parse_apply_edits_from_json(
         dry_run: opts.dry_run,
         best_effort: opts.best_effort,
         show_diff: opts.show_diff,
+        format: opts.format,
         syntax_check: opts.syntax_check,
         rollback_on_verify_fail: opts.rollback_on_verify_fail,
         strict_rev: opts.strict_rev,
         verify,
         verify_timeout_ms: opts.verify_timeout_ms,
         max_verify_chars: opts.max_verify_chars,
+        session_id: opts.session_id,
     })
 }
 
@@ -498,6 +523,18 @@ pub(crate) fn prepare_request_batch(
             max_bytes,
         ));
     }
+    let session_id = match request.session_id {
+        None => None,
+        Some(ref sid) if !sid.trim().is_empty() && !sid.chars().any(char::is_control) => {
+            Some(sid.trim().to_owned())
+        }
+        Some(_) => {
+            return Err(validation_example_err(
+                "'session_id' must be a non-empty string without control characters.",
+                max_bytes,
+            ));
+        }
+    };
     if let Err(err) = validate_existing_dir(base_cwd, "cwd") {
         return Err(clamp_output_to_bytes(ToolOutput::err(err), max_bytes));
     }
@@ -629,12 +666,14 @@ pub(crate) fn prepare_request_batch(
         dry_run: request.dry_run,
         best_effort: request.best_effort,
         show_diff: request.show_diff,
+        format: request.format,
         syntax_check: request.syntax_check,
         rollback_on_verify_fail: request.rollback_on_verify_fail,
         strict_rev: request.strict_rev,
         verify: request.verify,
         verify_timeout_ms,
         max_verify_chars,
+        session_id,
         writable_roots,
         norm_base,
         canon_base,

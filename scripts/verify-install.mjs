@@ -23,6 +23,29 @@ import { buildRegistrationEnv } from "./child-env.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
+const EXPECTED_SKILL_DIRS = ["agyrs-code-intel", "agyrs-edit-shell"];
+const RETIRED_SKILL_DIRS = ["agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell"];
+const DEFAULT_UNIFIED_TOOLS = [
+  "analyze",
+  "apply_edits",
+  "batch_search",
+  "checkpoint",
+  "exec",
+  "exec_batch",
+  "log_read",
+  "quick_outline",
+  "read_slices",
+];
+const DEFAULT_CODE_TOOLS = [
+  "analyze",
+  "apply_edits",
+  "batch_search",
+  "checkpoint",
+  "quick_outline",
+  "read_slices",
+];
+const EXPECTED_LIFECYCLE_HOOKS = ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation"];
+
 const NORMALIZED_TEXT_EXTS = new Set([
   ".md",
   ".json",
@@ -184,7 +207,6 @@ function collectSourceManagedFiles(repoRoot, mode) {
   if (fs.existsSync(skillsDir)) {
     for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
-      if (mode !== "unified" && ent.name === "agyrs-shell") continue;
       const skillFiles = [];
       walkFilesRecursive(path.join(skillsDir, ent.name), skillsDir, skillFiles);
       for (const f of skillFiles) {
@@ -244,6 +266,22 @@ function normalizeComparePath(p) {
   return path.resolve(p).toLowerCase();
 }
 
+function hasHookEventConfigured(node, eventName) {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) {
+    return node.some((item) => hasHookEventConfigured(item, eventName));
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (key === eventName && Array.isArray(value) && value.length > 0) {
+      return true;
+    }
+    if (hasHookEventConfigured(value, eventName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Force the MCP command and issue only initialize/tools-list. A bad registration fails
 // verification without accidentally running an arbitrary CLI subcommand.
 function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
@@ -255,6 +293,22 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
   const flags = (args[0] === "mcp" ? args.slice(1) : args).filter(
     (arg) => arg !== "--ipc" && arg !== "--hot-reload" && arg !== "--hot-reload-worker",
   );
+  let profile = "all";
+  let hasExplicitTools = false;
+  let readOnly = false;
+  for (let i = 0; i < flags.length; i += 1) {
+    const arg = flags[i];
+    if (arg === "--profile" && i + 1 < flags.length) {
+      profile = flags[++i];
+    } else if (arg.startsWith("--profile=")) {
+      profile = arg.slice("--profile=".length);
+    } else if (arg === "--tools" || arg.startsWith("--tools=")) {
+      hasExplicitTools = true;
+      if (arg === "--tools") i += 1;
+    } else if (arg === "--read-only") {
+      readOnly = true;
+    }
+  }
   const messages = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {
       protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "verify-install", version: "1" },
@@ -271,6 +325,13 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     const replies = wire.trim().split(/\r?\n/).map((line) => JSON.parse(line));
     const tools = replies.find((reply) => reply.id === 2)?.result?.tools;
     if (!Array.isArray(tools) || !tools.length) throw new Error("tools/list returned no tools");
+    if (!hasExplicitTools && !readOnly) {
+      const actualNames = tools.map((entry) => entry.name).sort(ordinalCompare);
+      const expectedNames = profile === "code" ? DEFAULT_CODE_TOOLS : profile === "all" ? DEFAULT_UNIFIED_TOOLS : null;
+      if (expectedNames && JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
+        throw new Error(`Expected ${expectedNames.length} default ${profile} tools [${expectedNames.join(", ")}], got [${actualNames.join(", ")}]`);
+      }
+    }
     for (const [name, settings] of Object.entries(server.tools ?? {})) {
       const tool = tools.find((entry) => entry.name === name);
       if (!tool || (settings.eager === true && tool._meta?.["anthropic/alwaysLoad"] !== true)) {
@@ -533,6 +594,9 @@ function main() {
   if (fs.existsSync(pluginDir)) {
     const mcpPath = path.join(pluginDir, "mcp_config.json");
     const mcp = readJsonNoBom(mcpPath, errors, "mcp_config.json");
+    if (fs.existsSync(mcpPath) && fs.readFileSync(mcpPath, "utf8").includes("__AGYRS_BIN__")) {
+      errors.push("mcp_config.json still contains unrendered __AGYRS_BIN__ placeholder");
+    }
     const servers = mcp?.mcpServers || {};
     const expectedBin = path.join(pluginDir, "bin", "agyrs.exe");
     const serverName = "agyrs";
@@ -543,11 +607,29 @@ function main() {
     } else {
       verifyToolRegistration(expectedBin, registration, errors, serverName);
     }
+    if (resolvedMode === "unified" && registration?.env && typeof registration.env === "object") {
+      const redactVal = registration.env.AGYRS_SHELL_REDACT_OUTPUT;
+      if (redactVal === undefined || redactVal === null || String(redactVal).trim() === "") {
+        warnings.push("mcp_config.json is missing AGYRS_SHELL_REDACT_OUTPUT=1 (runtime defaults to enabled)");
+      } else if (String(redactVal).trim() !== "1") {
+        warnings.push(`mcp_config.json sets AGYRS_SHELL_REDACT_OUTPUT=${JSON.stringify(String(redactVal).trim())} (default is "1")`);
+      }
+    }
     if ("shell" in servers || "code" in servers) {
       errors.push("mcp_config.json still contains a legacy Windows code or shell registration");
     }
     if (fs.existsSync(path.join(pluginDir, "bin", "agyrs-shell.exe"))) {
       errors.push("Legacy bin/agyrs-shell.exe is still installed");
+    }
+    for (const retired of RETIRED_SKILL_DIRS) {
+      if (fs.existsSync(path.join(pluginDir, "skills", retired))) {
+        errors.push(`Retired skill directory still installed: skills/${retired}`);
+      }
+    }
+    for (const expectedSkill of EXPECTED_SKILL_DIRS) {
+      if (!fs.existsSync(path.join(pluginDir, "skills", expectedSkill, "SKILL.md"))) {
+        errors.push(`Missing consolidated skill: skills/${expectedSkill}/SKILL.md`);
+      }
     }
     const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
     if (fs.existsSync(rulesPath) && /\bagyrs_(code|shell)\b|\bagyrs_(code|shell)_\w/.test(fs.readFileSync(rulesPath, "utf8"))) {
@@ -555,7 +637,16 @@ function main() {
     }
     const hooksPath = path.join(pluginDir, "hooks.json");
     if (fs.existsSync(hooksPath)) {
-      readJsonNoBom(hooksPath, errors, "hooks.json");
+      if (fs.readFileSync(hooksPath, "utf8").includes("__AGYRS_BIN_CMD__")) {
+        errors.push("hooks.json still contains unrendered __AGYRS_BIN_CMD__ placeholder");
+      }
+      const hooksDoc = readJsonNoBom(hooksPath, errors, "hooks.json");
+      if (hooksDoc) {
+        const missingHooks = EXPECTED_LIFECYCLE_HOOKS.filter((ev) => !hasHookEventConfigured(hooksDoc, ev));
+        if (missingHooks.length > 0) {
+          warnings.push(`hooks.json is missing lifecycle hook(s): ${missingHooks.join(", ")} (re-run with -ForceTemplates to upgrade)`);
+        }
+      }
     }
     const binDir = path.join(pluginDir, "bin");
     if (fs.existsSync(binDir)) {

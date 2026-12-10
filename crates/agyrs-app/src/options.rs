@@ -276,7 +276,8 @@ impl Options {
             .map(|d| resolve(d, root, "--read-only-dir"))
             .collect::<Result<Vec<_>, _>>()?;
         if !dirs.is_empty() {
-            agyrs_edits::set_process_read_only_dirs(dirs);
+            agyrs_edits::set_process_read_only_dirs(dirs.clone());
+            self.read_only_dirs = dirs;
         }
         Ok(())
     }

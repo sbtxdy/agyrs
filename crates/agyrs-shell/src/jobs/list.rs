@@ -268,6 +268,7 @@ mod tests {
             failed: false,
             timed_out: false,
             killed_by: None,
+            runtime_secret_values: Arc::default(),
         });
 
         // 1. CWD matching is Windows case-insensitive & trailing-separator tolerant.
@@ -360,6 +361,7 @@ mod tests {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
+            runtime_secret_values: Arc::default(),
         })
         .unwrap();
         let job_win = reg_win
@@ -382,6 +384,37 @@ mod tests {
         assert_eq!(win_list["running_total"], 0, "win_list={win_list}");
         assert_eq!(win_list["jobs"][0]["job_id"], job_win.job_id);
         assert_eq!(win_list["jobs"][0]["status"], "exited");
+
+        let secret_job = spawn_job_with_cmd(
+            &reg_win,
+            "echo ok",
+            r"C:\Work",
+            "curl -H \"Authorization: Bearer sk-1234567890abcdef1234\" https://user:secretpass@example.com ghp_1234567890abcdef1234567890",
+            false,
+            Some("aud-redact"),
+        );
+        secret_job.wait_finished().await;
+        let redacted_list = list_job_summaries(&reg_win, &JobListRequest::default(), None);
+        let listed_cmd = redacted_list["jobs"]
+            .as_array()
+            .expect("jobs array")
+            .iter()
+            .find(|row| row["job_id"] == secret_job.job_id)
+            .and_then(|row| row["command"].as_str())
+            .expect("listed command");
+        assert!(
+            !listed_cmd.contains("secretpass"),
+            "listed_cmd={listed_cmd}"
+        );
+        assert!(
+            !listed_cmd.contains("ghp_1234567890"),
+            "listed_cmd={listed_cmd}"
+        );
+        assert!(
+            !listed_cmd.contains("sk-1234567890"),
+            "listed_cmd={listed_cmd}"
+        );
+
         reg_win.kill_all_jobs().await;
     }
 }

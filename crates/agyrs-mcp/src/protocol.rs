@@ -39,6 +39,7 @@ pub struct ToolCallOverrides {
     pub entered_at: Option<std::time::Instant>,
     pub client_workspace_roots: Vec<PathBuf>,
     pub cancel: Option<CancellationToken>,
+    pub session_id: Option<String>,
 }
 
 /// Cancels a request-scoped child [`CancellationToken`] on drop so timed-out, cancelled, or
@@ -225,6 +226,23 @@ pub(crate) fn extract_abs_targets_for_tool(
             }
             (!out.is_empty()).then_some(out)
         }
+        "analyze" => {
+            let mut out = Vec::new();
+            if args.get("def_file").is_some_and(|v| {
+                !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
+            }) {
+                out.push(normalize_abs_target(args.get("def_file"))?);
+            }
+            for key in ["paths", "focus"] {
+                if let Some(val) = args.get(key)
+                    && !val.is_null()
+                    && !matches!(val, Value::Array(a) if a.is_empty())
+                {
+                    out.extend(extract_abs_targets_from_raw(Some(val))?);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
         _ => None,
     }
 }
@@ -360,6 +378,11 @@ impl CodeTools {
 
     pub fn subscribe_active_roots(&self) -> watch::Receiver<Vec<PathBuf>> {
         self.active_roots_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_workspace_roots(&self) -> Vec<PathBuf> {
+        self.active_roots.lock().clone()
     }
 
     pub fn tracked_workspace_roots(&self) -> Vec<PathBuf> {

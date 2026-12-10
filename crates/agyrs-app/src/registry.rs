@@ -35,12 +35,15 @@ pub enum Engine {
     Shell,
 }
 
+pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
+
 #[derive(Clone, Copy)]
 pub struct Entry {
     pub name: &'static str,
     pub cli: Option<&'static str>,
     pub engine: Engine,
     read_only: bool,
+    default_enabled: bool,
     default_eager: bool,
 }
 
@@ -93,13 +96,18 @@ fn catalog() -> impl Iterator<Item = Entry> {
         cli: Some(spec.cli_subcommand),
         engine: Engine::Code(spec),
         read_only: spec.read_only,
-        default_eager: matches!(spec.name, "batch_search" | "apply_edits"),
+        default_enabled: true,
+        default_eager: matches!(
+            spec.name,
+            "batch_search" | "apply_edits" | "quick_outline" | "read_slices"
+        ),
     });
     let shell = TOOL_NAMES.into_iter().map(|name| Entry {
         name,
         cli: (name == "exec").then_some(name),
         engine: Engine::Shell,
         read_only: READ_ONLY_TOOLS.contains(&name),
+        default_enabled: DEFAULT_UNIFIED_SHELL_TOOLS.contains(&name),
         default_eager: name == "exec",
     });
     code.chain(shell)
@@ -142,9 +150,10 @@ impl Registry {
             .filter(|entry| {
                 entry.admitted(profile)
                     && (!read_only || entry.read_only)
-                    && filter
-                        .as_ref()
-                        .is_none_or(|names| names.contains(entry.name))
+                    && match filter.as_ref() {
+                        Some(names) => names.contains(entry.name),
+                        None => profile != Profile::All || entry.default_enabled,
+                    }
             })
             .collect();
         if enabled.is_empty() {
@@ -329,22 +338,57 @@ impl Registry {
                         .map(|e| e.name)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let moved_cli = match normalized.as_str() {
-                        "diff_impact" => Some("diff-impact"),
-                        "dep_graph" => Some("dep-graph"),
-                        "affected_tests" => Some("affected-tests"),
-                        "symbol_refs" | "refs" => Some("refs"),
-                        "repo_map" => Some("repo-map"),
-                        "pack_context" | "pack" => Some("pack"),
-                        "doctor" => Some("doctor"),
-                        "port_listeners" => Some("port-listeners"),
-                        "file_locks" => Some("file-locks"),
+                    enum MovedHint {
+                        Analyze {
+                            cli: &'static str,
+                            action: &'static str,
+                        },
+                        CliOnly {
+                            cli: &'static str,
+                        },
+                    }
+                    let moved = match normalized.as_str() {
+                        "diff_impact" => Some(MovedHint::Analyze {
+                            cli: "diff-impact",
+                            action: "diff_impact",
+                        }),
+                        "dep_graph" => Some(MovedHint::Analyze {
+                            cli: "dep-graph",
+                            action: "dep_graph",
+                        }),
+                        "affected_tests" => Some(MovedHint::Analyze {
+                            cli: "affected-tests",
+                            action: "affected_tests",
+                        }),
+                        "symbol_refs" | "refs" => Some(MovedHint::Analyze {
+                            cli: "refs",
+                            action: "symbol_refs",
+                        }),
+                        "repo_map" => Some(MovedHint::Analyze {
+                            cli: "repo-map",
+                            action: "repo_map",
+                        }),
+                        "pack_context" | "pack" => Some(MovedHint::Analyze {
+                            cli: "pack",
+                            action: "pack_context",
+                        }),
+                        "doctor" => Some(MovedHint::CliOnly { cli: "doctor" }),
+                        "port_listeners" => Some(MovedHint::CliOnly {
+                            cli: "port-listeners",
+                        }),
+                        "file_locks" => Some(MovedHint::CliOnly { cli: "file-locks" }),
                         _ => None,
                     };
-                    if let Some(cli) = moved_cli {
-                        return CliOutcome::usage_err(format!(
-                            "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help'. Enabled tools: {enabled_list}"
-                        ));
+                    if let Some(hint) = moved {
+                        let msg = match hint {
+                            MovedHint::Analyze { cli, action } => format!(
+                                "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help' (or MCP `analyze` with action '{action}'). Enabled tools: {enabled_list}"
+                            ),
+                            MovedHint::CliOnly { cli } => format!(
+                                "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help'. Enabled tools: {enabled_list}"
+                            ),
+                        };
+                        return CliOutcome::usage_err(msg);
                     }
                     if let Some(disabled) = catalog().find(matches_target) {
                         return CliOutcome::usage_err(format!(
@@ -402,8 +446,34 @@ mod tests {
     #[test]
     fn unified_catalog_preserves_full_schemas_and_filters_aliases() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        assert_eq!(defaults.enabled.len(), 12);
-        assert_eq!(defaults.eager.len(), 3);
+        assert_eq!(defaults.enabled.len(), 9);
+        assert_eq!(defaults.eager.len(), 5);
+        for expected in [
+            "batch_search",
+            "apply_edits",
+            "quick_outline",
+            "read_slices",
+            "checkpoint",
+            "analyze",
+            "exec",
+            "exec_batch",
+            "log_read",
+        ] {
+            assert!(defaults.find(expected).is_some(), "missing {expected}");
+        }
+        for omitted in ["job_start", "job_wait", "job_list", "job_kill"] {
+            assert!(
+                defaults.find(omitted).is_none(),
+                "default unified profile must omit {omitted}"
+            );
+        }
+        assert_eq!(
+            Registry::select(Profile::Shell, None, None, false)
+                .expect("shell profile")
+                .enabled
+                .len(),
+            TOOL_NAMES.len()
+        );
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
             let original = match entry.engine {
@@ -421,7 +491,13 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            12
+            13
+        );
+        let job_wait_only =
+            Registry::select(Profile::All, Some("job_wait"), None, false).expect("job_wait");
+        assert_eq!(
+            job_wait_only.find("job_wait").map(|e| e.name),
+            Some("job_wait")
         );
         let subset = Registry::select(
             Profile::All,
@@ -502,7 +578,7 @@ mod tests {
 
     #[test]
     fn unified_default_schema_byte_budgets_stay_bounded() {
-        const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 11_500;
+        const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 14_000;
         const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 28_000;
 
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
@@ -518,11 +594,11 @@ mod tests {
         }
         assert!(
             eager_bytes <= MAX_UNIFIED_EAGER_SCHEMA_BYTES,
-            "unified eager 3-tool schema grew to {eager_bytes} B (limit {MAX_UNIFIED_EAGER_SCHEMA_BYTES} B)"
+            "unified eager 5-tool schema grew to {eager_bytes} B (limit {MAX_UNIFIED_EAGER_SCHEMA_BYTES} B)"
         );
         assert!(
             all_bytes <= MAX_UNIFIED_ALL_SCHEMA_BYTES,
-            "unified default 12-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
+            "unified default 9-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
         );
     }
 
@@ -545,7 +621,7 @@ mod tests {
     fn max_result_size_meta_emits_only_above_default_inline_budget() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
         let batch_search = defaults.find("batch_search").expect("batch_search");
-        let read_slices = defaults.find("read_slices").expect("read_slices");
+        let checkpoint = defaults.find("checkpoint").expect("checkpoint");
 
         let can_execute = defaults.can_execute();
         let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES, can_execute);
@@ -556,7 +632,7 @@ mod tests {
                 .is_none(),
             "default inline budget must not inflate Turn-0 schema bytes"
         );
-        let default_lazy = read_slices.definition(false, DEFAULT_INLINE_MAX_BYTES, can_execute);
+        let default_lazy = checkpoint.definition(false, DEFAULT_INLINE_MAX_BYTES, can_execute);
         assert!(default_lazy.get("_meta").is_none());
 
         let raised_eager = batch_search.definition(true, 65_536, can_execute);
@@ -565,7 +641,7 @@ mod tests {
             raised_eager["_meta"]["anthropic/maxResultSizeChars"],
             65_536
         );
-        let raised_lazy = read_slices.definition(false, 65_536, can_execute);
+        let raised_lazy = checkpoint.definition(false, 65_536, can_execute);
         assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
     }
 
@@ -602,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn all_12_mcp_tools_share_strict_snake_case_title_and_closed_objects() {
+    fn all_13_mcp_tools_share_strict_snake_case_title_and_closed_objects() {
         fn check_node(tool: &str, path: &str, node: &Value) {
             match node {
                 Value::Object(map) => {
@@ -640,9 +716,11 @@ mod tests {
             }
         }
 
-        let all = Registry::select(Profile::All, None, None, false).expect("all profile");
+        let all_names = Registry::all_tool_names().join(",");
+        let all = Registry::select(Profile::All, Some(&all_names), None, false)
+            .expect("all 13 catalog tools");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 12);
+        assert_eq!(defs.len(), 13);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(
@@ -668,7 +746,7 @@ mod tests {
         let all_json: Value = serde_json::from_str(&all_out.stdout).expect("valid schema json");
         let entries = all_json["tools"].as_array().expect("tools array");
         assert_eq!(entries.len(), definitions.len());
-        assert_eq!(entries.len(), Registry::all_tool_names().len());
+        assert_eq!(entries.len(), 9);
 
         for ((entry, spec), def) in entries
             .iter()
@@ -701,14 +779,39 @@ mod tests {
             assert_eq!(&prefixed_json, entry);
         }
 
+        // job_wait is omitted from unified defaults, and enabled via explicit --tools.
+        let omitted_job_wait = defaults.schema(&to_args(&["job-wait"]));
+        assert_eq!(omitted_job_wait.exit_code, 2);
+        assert!(
+            omitted_job_wait
+                .stderr
+                .contains("is not enabled in the active profile/filter"),
+            "stderr={}",
+            omitted_job_wait.stderr
+        );
+
+        let all_names = Registry::all_tool_names().join(",");
+        let full = Registry::select(Profile::All, Some(&all_names), None, false)
+            .expect("explicit full catalog");
+        let full_out = full.schema(&[]);
+        assert_eq!(full_out.exit_code, 0, "stderr: {}", full_out.stderr);
+        let full_json: Value = serde_json::from_str(&full_out.stdout).expect("full schema json");
+        assert_eq!(
+            full_json["tools"].as_array().map(Vec::len),
+            Some(Registry::all_tool_names().len())
+        );
+
         // Hyphenated shell tool name and inline --pretty=true / --pretty=false variants.
-        let pretty_true = defaults.schema(&to_args(&["agyrs_agyrs_job_wait", "--pretty=true"]));
+        let explicit_job_wait =
+            Registry::select(Profile::All, Some("job_wait"), None, false).expect("job_wait");
+        let pretty_true =
+            explicit_job_wait.schema(&to_args(&["agyrs_agyrs_job_wait", "--pretty=true"]));
         assert_eq!(pretty_true.exit_code, 0, "stderr: {}", pretty_true.stderr);
         assert!(pretty_true.stdout.contains("\n  "));
         let pretty_json: Value = serde_json::from_str(&pretty_true.stdout).expect("pretty json");
         assert_eq!(pretty_json["name"], "job_wait");
 
-        let by_hyphen = defaults.schema(&to_args(&["job-wait", "--pretty=false"]));
+        let by_hyphen = explicit_job_wait.schema(&to_args(&["job-wait", "--pretty=false"]));
         assert_eq!(by_hyphen.exit_code, 0, "stderr: {}", by_hyphen.stderr);
         assert!(!by_hyphen.stdout.contains('\n'));
         let hyphen_json: Value = serde_json::from_str(&by_hyphen.stdout).expect("hyphen json");
@@ -771,19 +874,19 @@ mod tests {
         let apply_ok = code.schema(&to_args(&["apply_edits"]));
         assert_eq!(apply_ok.exit_code, 0, "stderr={}", apply_ok.stderr);
 
-        for (target, expected_cli) in [
-            ("diff_impact", "diff-impact"),
-            ("dep_graph", "dep-graph"),
-            ("affected_tests", "affected-tests"),
-            ("affected-tests", "affected-tests"),
-            ("symbol_refs", "refs"),
-            ("refs", "refs"),
-            ("repo_map", "repo-map"),
-            ("pack_context", "pack"),
-            ("pack", "pack"),
-            ("doctor", "doctor"),
-            ("port_listeners", "port-listeners"),
-            ("file_locks", "file-locks"),
+        for (target, expected_cli, expect_analyze) in [
+            ("diff_impact", "diff-impact", true),
+            ("dep_graph", "dep-graph", true),
+            ("affected_tests", "affected-tests", true),
+            ("affected-tests", "affected-tests", true),
+            ("symbol_refs", "refs", true),
+            ("refs", "refs", true),
+            ("repo_map", "repo-map", true),
+            ("pack_context", "pack", true),
+            ("pack", "pack", true),
+            ("doctor", "doctor", false),
+            ("port_listeners", "port-listeners", false),
+            ("file_locks", "file-locks", false),
         ] {
             let moved = code.schema(&to_args(&[target]));
             assert_eq!(moved.exit_code, 2, "target={target}");
@@ -791,6 +894,12 @@ mod tests {
                 moved
                     .stderr
                     .contains(&format!("moved to CLI: run 'agyrs {expected_cli} --help'")),
+                "target={target}, stderr={}",
+                moved.stderr
+            );
+            assert_eq!(
+                moved.stderr.contains("MCP `analyze`"),
+                expect_analyze,
                 "target={target}, stderr={}",
                 moved.stderr
             );

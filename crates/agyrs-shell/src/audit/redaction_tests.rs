@@ -542,3 +542,43 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn redact_output_text_masks_tokens_urls_env_assigns_and_extra_secrets_longest_first() {
+    let extra = vec![
+        "short7".to_string(),
+        "supersecret".to_string(),
+        "supersecret_extended".to_string(),
+    ];
+    let raw = concat!(
+        "It's fine: prefix supersecret_extended and supersecret and short7\n",
+        "ghp_1234567890abcdef1234567890\n",
+        "gho_1234567890abcdef1234567890\n",
+        "github_pat_1234567890abcdef1234\n",
+        "sk-ant-1234567890abcdef1234\n",
+        "AIzaSyDemoKeyValue123456789012345\n",
+        "AKIAIOSFODNN7EXAMPLE\n",
+        "Authorization: Bearer my.jwt.token_value\n",
+        "Authorization: Basic dXNlcjpwYXNz\n",
+        "https://alice:hunter2@git.example.com/org/repo\n",
+        "SECRET_KEY=top_secret_val\n",
+        "PWD=/d/agyrs AWS_REGION=us-east-1 TOKEN_TYPE=Bearer\n",
+    );
+    let out = super::redact_output_text(raw, &extra);
+    assert!(out.contains("prefix [REDACTED] and [REDACTED] and short7"));
+    assert!(!out.contains("supersecret"));
+    assert!(!out.contains("_extended"));
+    assert!(!out.contains("ghp_1234567890abcdef1234567890"));
+    assert!(!out.contains("gho_1234567890abcdef1234567890"));
+    assert!(!out.contains("github_pat_1234567890abcdef1234"));
+    assert!(!out.contains("sk-ant-1234567890abcdef1234"));
+    assert!(!out.contains("AIzaSyDemoKeyValue123456789012345"));
+    assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!out.contains("my.jwt.token_value"));
+    assert!(!out.contains("dXNlcjpwYXNz"));
+    assert!(!out.contains("alice:hunter2"));
+    assert!(!out.contains("top_secret_val"));
+    assert!(out.contains("SECRET_KEY=[REDACTED]"));
+    assert!(out.contains("PWD=/d/agyrs AWS_REGION=us-east-1 TOKEN_TYPE=Bearer"));
+    assert!(out.contains("It's fine:"));
+}

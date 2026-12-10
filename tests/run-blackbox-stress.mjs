@@ -192,14 +192,41 @@ async function s1McpFramingAndConcurrency() {
       "quick_outline",
       "read_slices",
       "checkpoint",
+      "analyze",
       "exec",
       "exec_batch",
-      "job_start",
       "log_read",
-      "job_wait",
-      "job_list",
-      "job_kill",
     ]);
+
+    const fullCatalogClient = new McpClient(RUST_BIN, [
+      "mcp",
+      "--tools",
+      "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+    ]);
+    try {
+      await fullCatalogClient.init();
+      const fullList = await fullCatalogClient.request("tools/list");
+      assert.deepEqual(
+        fullList.result.tools.map((t) => t.name),
+        [
+          "batch_search",
+          "apply_edits",
+          "quick_outline",
+          "read_slices",
+          "checkpoint",
+          "analyze",
+          "exec",
+          "exec_batch",
+          "job_start",
+          "log_read",
+          "job_wait",
+          "job_list",
+          "job_kill",
+        ],
+      );
+    } finally {
+      await fullCatalogClient.close();
+    }
 
     for (const [demoted, expectedCli] of [
       ["diff_impact", "agyrs diff-impact"],
@@ -823,7 +850,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     const schemaAll = runBin(["schema"], { cwd: wsDir });
     assert.equal(schemaAll.status, 0, schemaAll.stderr);
     const parsedAll = JSON.parse(schemaAll.stdout);
-    const expectedSubcmds = ["search", "apply", "outline", "read", "checkpoint"];
+    const expectedSubcmds = ["search", "apply", "outline", "read", "checkpoint", "analyze"];
     assert.deepEqual(
       parsedAll.tools.slice(0, expectedSubcmds.length).map((t) => t.cli_subcommand),
       expectedSubcmds,
@@ -841,19 +868,21 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(schemaUnknown.status, 2);
     assert.ok(schemaUnknown.stderr.includes("batch_search"));
 
-    // All 4 embedded skill guides are exposed under default `all`; log templates are retired.
+    // Both embedded skill guides are exposed under default `all`; log templates are retired.
     const resList = await client.request("resources/list", {});
     const resources = resList.result?.resources || [];
     assert.deepEqual(
       resources.map((r) => r.uri),
       [
-        "skill://agyrs-recon/SKILL.md",
-        "skill://agyrs-atomic-refactor/SKILL.md",
-        "skill://agyrs-cli/SKILL.md",
-        "skill://agyrs-shell/SKILL.md",
+        "skill://agyrs-code-intel/SKILL.md",
+        "skill://agyrs-edit-shell/SKILL.md",
       ],
       JSON.stringify(resources),
     );
+    const editShellSkill = await client.request("resources/read", {
+      uri: "skill://agyrs-edit-shell/SKILL.md",
+    });
+    assert.match(editShellSkill.result?.contents?.[0]?.text || "", /agyrs-edit-shell/);
     const resTpls = await client.request("resources/templates/list", {});
     const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
     assert.deepEqual(templates, []);

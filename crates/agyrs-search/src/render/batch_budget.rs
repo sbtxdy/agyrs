@@ -150,11 +150,22 @@ fn apply_section_budgets(
         .collect()
 }
 
-pub fn format_batch_search_output(
+#[cfg(test)]
+pub(crate) fn format_batch_search_output(
     executed: &[ExecutedQuerySection],
     max_chars: usize,
     inline_max_bytes: usize,
 ) -> (String, bool) {
+    let (text, all_failed, _) =
+        format_batch_search_output_with_status(executed, max_chars, inline_max_bytes);
+    (text, all_failed)
+}
+
+pub fn format_batch_search_output_with_status(
+    executed: &[ExecutedQuerySection],
+    max_chars: usize,
+    inline_max_bytes: usize,
+) -> (String, bool, bool) {
     let failed_count = executed.iter().filter(|e| e.is_error).count();
     let all_failed = !executed.is_empty() && failed_count == executed.len();
     let partial_note = if failed_count > 0 && !all_failed {
@@ -204,8 +215,10 @@ pub fn format_batch_search_output(
     }
 
     let mut final_text = format!("{body}{partial_note}");
+    let mut was_truncated = over_budget || final_text.contains("... [truncated");
     if final_text.len() > inline_max_bytes {
         final_text = truncate_with_byte_notice(&final_text, inline_max_bytes);
+        was_truncated = true;
     }
-    (final_text, all_failed)
+    (final_text, all_failed, was_truncated)
 }

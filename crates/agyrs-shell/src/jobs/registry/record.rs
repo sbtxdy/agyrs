@@ -102,6 +102,7 @@ pub struct JobRecord {
     pub command: String,
     pub cwd: String,
     pub handle: Arc<ProcessHandle>,
+    pub runtime_secret_values: Arc<[String]>,
     pub requested_timeout_ms: u64,
     pub queued_ms: u64,
     pub warnings: Vec<String>,
@@ -147,6 +148,7 @@ impl JobRecord {
             runtime: reg.runtime,
             command: reg.command,
             cwd: reg.cwd,
+            runtime_secret_values: Arc::clone(reg.handle.runtime_secret_values()),
             handle: reg.handle,
             requested_timeout_ms: reg.requested_timeout_ms,
             queued_ms: reg.queued_ms,
@@ -345,4 +347,5 @@ pub struct RetainedLogRecord {
     pub failed: bool,
     pub timed_out: bool,
     pub killed_by: Option<KillReason>,
+    pub runtime_secret_values: Arc<[String]>,
 }

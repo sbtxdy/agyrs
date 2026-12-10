@@ -4,7 +4,7 @@
 //! combined with `crate::shared::credentials::is_credential_name`.
 
 use crate::shared::credentials::is_credential_name;
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -90,6 +90,13 @@ static LEADING_PROGRAM_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static URL_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b([a-z][\w+.-]*://)[^ \t\r\n'"/?#]+@"#).expect("valid URL credential regex")
+});
+
+static ENV_ASSIGN_OUTPUT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(^|[^A-Za-z0-9_$-])(\$env:)?([A-Za-z_][A-Za-z0-9_-]*)([ \t]*=[ \t]*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n;|&'"]+)"#,
+    )
+    .expect("valid env assignment output regex")
 });
 
 /// Complete ASCII-case-insensitive literal superset for Stage 1 (PEM, tokens, JWT, Bearer, Basic).
@@ -553,25 +560,28 @@ fn mask_tokens_and_assignments(body: &str, allow_backtick_escape: bool) -> Strin
     out
 }
 
+fn redact_stage1(text: &str) -> Cow<'_, str> {
+    if !STAGE1_AC.is_match(text) {
+        return Cow::Borrowed(text);
+    }
+    let s1 = redact_pem_private_keys(text);
+    let s2 = TOKEN_LITERAL_RE.replace_all(&s1, "$1[REDACTED]");
+    let s3 = JWT_RE.replace_all(&s2, MASK);
+    let s4 = BEARER_RE.replace_all(&s3, "$1$2[REDACTED]");
+    Cow::Owned(
+        BASIC_AUTH_RE
+            .replace_all(&s4, "$1$2[REDACTED]")
+            .into_owned(),
+    )
+}
+
 fn redact_shell_source(command: &str, allow_backtick_escape: bool) -> String {
     if command.is_empty() {
         return String::new();
     }
 
     // Stage 1: Replace literal private keys, known token prefixes, JWTs and Bearer/Basic tokens.
-    let text: Cow<'_, str> = if STAGE1_AC.is_match(command) {
-        let step1 = redact_pem_private_keys(command);
-        let step2 = TOKEN_LITERAL_RE.replace_all(&step1, "$1[REDACTED]");
-        let step3 = JWT_RE.replace_all(&step2, MASK);
-        let step4 = BEARER_RE.replace_all(&step3, "$1$2[REDACTED]");
-        Cow::Owned(
-            BASIC_AUTH_RE
-                .replace_all(&step4, "$1$2[REDACTED]")
-                .into_owned(),
-        )
-    } else {
-        Cow::Borrowed(command)
-    };
+    let text = redact_stage1(command);
 
     // Stage 2: High-risk login / auth header / credential CLI invocations.
     let is_ambiguous = STAGE2_AC.is_match(text.as_ref())
@@ -622,6 +632,63 @@ pub fn redact_command(command: &str, shell: &str) -> String {
 /// Generic redaction for diagnostic text, process command lines and audit `reason` strings.
 pub fn redact_text(text: &str) -> String {
     redact_shell_source(text, false)
+}
+
+fn replace_extra_secrets<'a>(text: &'a str, extra_secrets: &[String]) -> Cow<'a, str> {
+    let mut secrets: Vec<&str> = extra_secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.len() >= 8 && *s != MASK)
+        .collect();
+    if secrets.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    if let Ok(ac) = AhoCorasickBuilder::new()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(&secrets)
+    {
+        return if ac.is_match(text) {
+            Cow::Owned(ac.replace_all(text, &vec![MASK; secrets.len()]))
+        } else {
+            Cow::Borrowed(text)
+        };
+    }
+    let out = secrets
+        .into_iter()
+        .fold(text.to_string(), |acc, s| acc.replace(s, MASK));
+    Cow::Owned(out)
+}
+
+/// Redact tokens, auth headers, URL credentials, credential env assignments, and exact
+/// runtime secrets (`len >= 8`) from command stdout/stderr previews returned to the model.
+pub fn redact_output_text(text: &str, extra_secrets: &[String]) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let extra = replace_extra_secrets(text, extra_secrets);
+    let mut cur: Cow<'_, str> = Cow::Owned(redact_stage1(extra.as_ref()).into_owned());
+    if cur.contains("://")
+        && let Cow::Owned(replaced) = URL_CREDENTIAL_RE.replace_all(cur.as_ref(), "$1[REDACTED]@")
+    {
+        cur = Cow::Owned(replaced);
+    }
+    if cur.contains('=')
+        && let Cow::Owned(replaced) =
+            ENV_ASSIGN_OUTPUT_RE.replace_all(cur.as_ref(), |caps: &regex::Captures<'_>| {
+                let var = &caps[3];
+                let trimmed = caps[5].trim_matches(|c| c == '"' || c == '\'');
+                if !is_credential_name(var) || trimmed.is_empty() || trimmed == MASK {
+                    return caps[0].to_string();
+                }
+                let env_prefix = caps.get(2).map_or("", |m| m.as_str());
+                format!("{}{env_prefix}{var}{}{MASK}", &caps[1], &caps[4])
+            })
+    {
+        cur = Cow::Owned(replaced);
+    }
+    cur.into_owned()
 }
 
 #[cfg(test)]

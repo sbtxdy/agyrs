@@ -1,4 +1,4 @@
-//! Embedded MCP Prompt and Resource exposure for all four `agyrs` skill guides,
+//! Embedded MCP Prompt and Resource exposure for both consolidated `agyrs` skill guides,
 //! scoped dynamically by active [`Registry`] profile and `--read-only` capability.
 
 use crate::registry::Registry;
@@ -12,17 +12,12 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-const RECON_SKILL_MD: &str = include_str!("../../../skills/agyrs-recon/SKILL.md");
-const ATOMIC_REFACTOR_SKILL_MD: &str =
-    include_str!("../../../skills/agyrs-atomic-refactor/SKILL.md");
-const CLI_SKILL_MD: &str = include_str!("../../../skills/agyrs-cli/SKILL.md");
+const CODE_INTEL_SKILL_MD: &str = include_str!("../../../skills/agyrs-code-intel/SKILL.md");
 
 #[derive(Clone, Copy)]
 enum GuideScope {
-    Recon,
-    AtomicRefactor,
-    Cli,
-    Shell,
+    CodeIntel,
+    EditShell,
 }
 
 #[derive(Clone, Copy)]
@@ -37,54 +32,32 @@ struct GuideSpec {
     raw_markdown: &'static str,
 }
 
-const GUIDES: [GuideSpec; 4] = [
+const GUIDES: [GuideSpec; 2] = [
     GuideSpec {
-        scope: GuideScope::Recon,
-        prompt_name: "agyrs-recon-guide",
-        prompt_title: "Codebase Recon & Blast-Radius Mapping (agyrs)",
-        prompt_description: "Read-only 4-step recon workflow for snapshot, batch_search, quick_outline, read_slices, and CLI diff-impact/dep-graph/refs/repo-map/pack.",
-        uri: "skill://agyrs-recon/SKILL.md",
-        resource_name: "agyrs-recon SKILL.md",
-        resource_description: "Token-budgeted codebase recon and blast-radius mapping playbook.",
-        raw_markdown: RECON_SKILL_MD,
+        scope: GuideScope::CodeIntel,
+        prompt_name: "agyrs-code-intel-guide",
+        prompt_title: "Code Intelligence & Static Analysis (agyrs)",
+        prompt_description: "Token-budgeted recon, AST navigation, and static analysis for SessionStart snapshot, batch_search, quick_outline, read_slices, analyze, and CLI fallbacks.",
+        uri: "skill://agyrs-code-intel/SKILL.md",
+        resource_name: "agyrs-code-intel SKILL.md",
+        resource_description: "Codebase recon, AST outlines/slices, and repository analysis playbook.",
+        raw_markdown: CODE_INTEL_SKILL_MD,
     },
     GuideSpec {
-        scope: GuideScope::AtomicRefactor,
-        prompt_name: "agyrs-atomic-refactor-guide",
-        prompt_title: "Atomic Multi-File Refactor & Compact Verify Loop (agyrs)",
-        prompt_description: "Safe multi-file CAS editing, strict syntax gating, inline verify, and checkpoint rollback rules.",
-        uri: "skill://agyrs-atomic-refactor/SKILL.md",
-        resource_name: "agyrs-atomic-refactor SKILL.md",
-        resource_description: "Multi-file atomic refactoring and noise-compacted verify playbook.",
-        raw_markdown: ATOMIC_REFACTOR_SKILL_MD,
-    },
-    GuideSpec {
-        scope: GuideScope::Cli,
-        prompt_name: "agyrs-cli-guide",
-        prompt_title: "Standalone agyrs CLI Playbook",
-        prompt_description: "CLI subcommands (snapshot, outline, read, search, apply, checkpoint, diff-impact, affected-tests, dep-graph, refs, repo-map, pack, verify, schema).",
-        uri: "skill://agyrs-cli/SKILL.md",
-        resource_name: "agyrs-cli SKILL.md",
-        resource_description: "Standalone agyrs CLI command selection, exit codes, and JSON stdin patterns.",
-        raw_markdown: CLI_SKILL_MD,
-    },
-    GuideSpec {
-        scope: GuideScope::Shell,
-        prompt_name: "agyrs-shell-guide",
-        prompt_title: "How to drive the Windows shell through agyrs-shell",
-        prompt_description: "Call this prompt once to load the exact calling rules for exec, batches, background jobs, and paging.",
-        uri: "skill://agyrs-shell/SKILL.md",
-        resource_name: "agyrs-shell SKILL.md",
-        resource_description: "Usage rules and examples for agyrs-shell tools (exec, exec_batch, jobs, logs, diagnostics).",
+        scope: GuideScope::EditShell,
+        prompt_name: "agyrs-edit-shell-guide",
+        prompt_title: "Atomic Edits & Windows Shell Playbook (agyrs)",
+        prompt_description: "Safe multi-file CAS editing, checkpoint rollback, and Windows native shell (exec, exec_batch, log_read, jobs, CLI diagnostics).",
+        uri: "skill://agyrs-edit-shell/SKILL.md",
+        resource_name: "agyrs-edit-shell SKILL.md",
+        resource_description: "Atomic editing, checkpoints, and Windows shell execution usage rules.",
         raw_markdown: SHELL_SKILL_MD,
     },
 ];
 
-static GUIDE_SHA256: LazyLock<[String; 4]> = LazyLock::new(|| {
+static GUIDE_SHA256: LazyLock<[String; 2]> = LazyLock::new(|| {
     [
-        sha256_hex(RECON_SKILL_MD.as_bytes()),
-        sha256_hex(ATOMIC_REFACTOR_SKILL_MD.as_bytes()),
-        sha256_hex(CLI_SKILL_MD.as_bytes()),
+        sha256_hex(CODE_INTEL_SKILL_MD.as_bytes()),
         sha256_hex(SHELL_SKILL_MD.as_bytes()),
     ]
 });
@@ -94,15 +67,17 @@ fn is_enabled(spec: GuideSpec, registry: &Registry) -> bool {
     let has_shell = !registry.shell_filter().enabled_tools().is_empty();
     let can_edit = registry.can_edit();
     match spec.scope {
-        GuideScope::Recon => has_code,
-        GuideScope::AtomicRefactor => can_edit,
-        GuideScope::Cli => has_code && can_edit,
-        GuideScope::Shell => has_shell,
+        GuideScope::CodeIntel => has_code,
+        GuideScope::EditShell => can_edit || has_shell,
     }
 }
 
+fn is_read_only_shell_guide(spec: GuideSpec, registry: &Registry) -> bool {
+    matches!(spec.scope, GuideScope::EditShell) && !registry.can_edit() && !registry.can_execute()
+}
+
 fn prompt_description_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> {
-    if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
+    if is_read_only_shell_guide(spec, registry) {
         inspection_guide_description(&registry.shell_filter())
     } else {
         Cow::Borrowed(spec.prompt_description)
@@ -110,7 +85,7 @@ fn prompt_description_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, 
 }
 
 fn resource_text_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> {
-    if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
+    if is_read_only_shell_guide(spec, registry) {
         inspection_guide_body(&registry.shell_filter())
     } else {
         Cow::Borrowed(spec.raw_markdown)
@@ -118,7 +93,7 @@ fn resource_text_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> 
 }
 
 fn prompt_body_for(spec: GuideSpec, registry: &Registry) -> Cow<'static, str> {
-    if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
+    if is_read_only_shell_guide(spec, registry) {
         return inspection_guide_body(&registry.shell_filter());
     }
     Cow::Borrowed(strip_frontmatter(spec.raw_markdown))
@@ -176,18 +151,17 @@ pub fn list_resources(registry: &Registry) -> Value {
         .filter(|(_, spec)| is_enabled(**spec, registry))
         .map(|(idx, spec)| {
             let text = resource_text_for(*spec, registry);
-            let (description, sha256) =
-                if matches!(spec.scope, GuideScope::Shell) && !registry.can_execute() {
-                    (
-                        inspection_guide_description(&registry.shell_filter()),
-                        Cow::Owned(sha256_hex(text.as_bytes())),
-                    )
-                } else {
-                    (
-                        Cow::Borrowed(spec.resource_description),
-                        Cow::Borrowed(GUIDE_SHA256[idx].as_str()),
-                    )
-                };
+            let (description, sha256) = if is_read_only_shell_guide(*spec, registry) {
+                (
+                    inspection_guide_description(&registry.shell_filter()),
+                    Cow::Owned(sha256_hex(text.as_bytes())),
+                )
+            } else {
+                (
+                    Cow::Borrowed(spec.resource_description),
+                    Cow::Borrowed(GUIDE_SHA256[idx].as_str()),
+                )
+            };
             json!({
                 "uri": spec.uri,
                 "name": spec.resource_name,

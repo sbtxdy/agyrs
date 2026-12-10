@@ -194,14 +194,24 @@ pub(crate) fn assemble_names_sections(
     max_chars: usize,
     max_bytes: usize,
 ) -> String {
+    assemble_names_sections_with_status(sections, trailing_note, max_chars, max_bytes).0
+}
+
+pub(crate) fn assemble_names_sections_with_status(
+    sections: &[String],
+    trailing_note: Option<&str>,
+    max_chars: usize,
+    max_bytes: usize,
+) -> (String, bool) {
     if max_chars == 0 || max_bytes == 0 {
-        return String::new();
+        let non_empty = !sections.is_empty() || trailing_note.is_some();
+        return (String::new(), non_empty);
     }
     if sections.is_empty() {
         return match trailing_note {
-            Some(note) if fits_both(note, max_chars, max_bytes) => note.to_string(),
-            Some(note) => safe_prefix(note, max_chars, max_bytes).to_string(),
-            None => String::new(),
+            Some(note) if fits_both(note, max_chars, max_bytes) => (note.to_string(), false),
+            Some(note) => (safe_prefix(note, max_chars, max_bytes).to_string(), true),
+            None => (String::new(), false),
         };
     }
 
@@ -211,7 +221,7 @@ pub(crate) fn assemble_names_sections(
         None => joined_all,
     };
     if fits_both(&full, max_chars, max_bytes) {
-        return full;
+        return (full, false);
     }
 
     let total = sections.len();
@@ -254,7 +264,10 @@ pub(crate) fn assemble_names_sections(
         } else {
             "\n... [truncated to fit budget]".to_string()
         };
-        return truncate_single_section(&sections[0], max_chars, max_bytes, &footer);
+        return (
+            truncate_single_section(&sections[0], max_chars, max_bytes, &footer),
+            true,
+        );
     }
 
     let omitted = total - included;
@@ -272,5 +285,5 @@ pub(crate) fn assemble_names_sections(
         }
     }
 
-    out
+    (out, true)
 }

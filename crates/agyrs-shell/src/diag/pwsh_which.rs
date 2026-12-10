@@ -180,6 +180,7 @@ pub(super) async fn diagnose_pwsh_command(
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
+        runtime_secret_values: std::sync::Arc::default(),
     };
 
     let probe = match run_probe_process(req, PWSH_PROBE_TIMEOUT, cancel).await {

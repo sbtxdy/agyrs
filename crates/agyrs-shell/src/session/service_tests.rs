@@ -24,6 +24,7 @@ fn test_service(cwd: PathBuf) -> Arc<ExecutionService> {
         one_shot: false,
         reachable_exits: None,
         output_compactor: None,
+        read_only_dirs: Vec::new(),
     })
 }
 
@@ -2659,6 +2660,7 @@ async fn real_git_bash_exec_batch_fail_fast_aborts_in_flight_and_keeps_outer_can
         one_shot: false,
         reachable_exits: None,
         output_compactor: None,
+        read_only_dirs: Vec::new(),
     });
 
     let q_cancel = CancellationToken::new();
@@ -2720,5 +2722,120 @@ async fn real_git_bash_exec_batch_fail_fast_aborts_in_flight_and_keeps_outer_can
     );
 
     svc_queue.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_raw_dag_bytes() {
+    let _gate = REAL_BASH_TEST_GATE.acquire().await.unwrap();
+    if !has_git_bash().await {
+        let _ = crate::shared::require_env_test(
+            "disabled_job_wait_executes_synchronously_without_handoff: Git Bash unavailable",
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("agyrs-sync-no-jw-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let exits = crate::shared::tools::ReachableExits {
+        job_start: false,
+        job_wait: false,
+        job_kill: false,
+        log_read: true,
+    };
+    let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        reachable_exits: exits,
+        ..RegistryLimits::default()
+    }));
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        jobs,
+        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
+        audit_target: AuditTarget::Disabled,
+        reachable_exits: Some(exits),
+        ..ExecutionServiceConfig::default()
+    });
+
+    // 1. Even with tiny foreground_wait_ms, !job_wait waits synchronously and returns no job_id.
+    let ok_res = svc
+        .execute(
+            ExecuteRequest {
+                command: "sleep 0.35; echo sync_done".to_string(),
+                foreground_wait_ms: Some(25),
+                timeout_ms: Some(5_000),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res["exit_code"], 0, "{ok_res}");
+    assert_eq!(ok_res["still_running"], false, "{ok_res}");
+    assert!(ok_res.get("job_id").is_none(), "{ok_res}");
+    assert!(
+        ok_res["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sync_done")
+    );
+
+    // 2. Timeout kills process tree and never returns an unreachable job_id.
+    let to_res = svc
+        .execute(
+            ExecuteRequest {
+                command: "sleep 10".to_string(),
+                foreground_wait_ms: Some(50),
+                timeout_ms: Some(1_000),
+                ..ExecuteRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_res["timed_out"], true, "{to_res}");
+    assert_eq!(to_res["still_running"], false, "{to_res}");
+    assert!(to_res.get("job_id").is_none(), "{to_res}");
+
+    // 3. Batch DAG passes raw unredacted bytes via $OUT_<id> while redacting model output.
+    let batch = svc
+        .execute_batch(
+            crate::session::BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        id: Some("s1".to_string()),
+                        command: "printf 'ghp_1234567890abcdef1234567890'".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                    BatchCommandItem {
+                        id: Some("s2".to_string()),
+                        after: Some(vec!["s1".to_string()]),
+                        command: "printf '%s' \"${#OUT_s1}\"".to_string(),
+                        ..BatchCommandItem::default()
+                    },
+                ],
+                ..crate::session::BatchRequest::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["ok"], true, "{batch}");
+    let r0 = batch["results"][0]["stdout"].as_str().unwrap_or("");
+    let r1 = batch["results"][1]["stdout"].as_str().unwrap_or("");
+    assert!(!r0.contains("ghp_1234567890abcdef1234567890"), "{batch}");
+    assert!(r0.contains("[REDACTED]"), "{batch}");
+    assert_eq!(
+        r1, "30",
+        "DAG $OUT_s1 must carry raw 30-byte secret: {batch}"
+    );
+
+    svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

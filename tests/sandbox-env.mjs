@@ -9,13 +9,17 @@ import { clearDirectIpc, withWindowsEnvOverrides } from "../scripts/child-env.mj
  */
 export function buildIsolatedEnv(stateDir, overrides = {}, baseEnv = process.env) {
   const ipcDir = path.join(stateDir, "ipc");
+  const pluginDataDir = path.join(stateDir, "plugin-data");
   fs.mkdirSync(stateDir, { recursive: true });
   fs.mkdirSync(ipcDir, { recursive: true });
+  fs.mkdirSync(pluginDataDir, { recursive: true });
 
   return withWindowsEnvOverrides(baseEnv, {
     LOCALAPPDATA: stateDir,
     XDG_STATE_HOME: stateDir,
     AGYRS_IPC_DIR: ipcDir,
+    AGYRS_PLUGIN_DATA: pluginDataDir,
+    PLUGIN_DATA: pluginDataDir,
     ...clearDirectIpc,
   }, overrides);
 }

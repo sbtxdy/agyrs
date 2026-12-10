@@ -439,7 +439,7 @@ async fn common_base_dir_header_compresses_multi_file_output_and_budgeted_pack()
     let budget_cfg = ToolRuntimeConfig {
         inline_max_bytes: 1_400,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..ToolRuntimeConfig::default()
     };
     let budget_out = run_batch_search(
         json!({

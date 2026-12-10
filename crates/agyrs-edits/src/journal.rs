@@ -1,88 +1,60 @@
 //! Session-scoped checkpoint history. Full byte hashes protect manual edits, including encoding changes.
+mod actions;
 mod capture;
+mod external;
+mod recorded;
+mod registry;
 mod restore;
 mod snapshot;
 mod storage;
 #[cfg(test)]
 mod tests;
 
-use crate::commit::transaction::commit_mutex;
-use crate::lock_diagnostics::LockConflicts;
-use crate::services::LockDiagnostics;
 use crate::types::PlannedWrite;
-use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path};
-use agyrs_core::{ToolOutput, ToolRuntimeConfig};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+pub(crate) use actions::run_checkpoint_with_outside_cwd;
+#[cfg(test)]
+pub(in crate::journal) use actions::{Action, Request};
+pub use actions::{run_checkpoint, run_checkpoint_with_services};
+pub use external::{
+    ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
+    commit_external_after_snapshot,
+};
+pub(crate) use recorded::{Recorded, verify_inline_rollback};
+#[cfg(test)]
+pub(crate) use registry::has_active_checkpoints;
+pub(crate) use registry::{CheckpointScope, resolve_scope};
+pub use registry::{
+    close_checkpoint_session, has_ephemeral_checkpoints, register_workspace_session,
+};
+#[cfg(test)]
+pub(in crate::journal) use registry::{evict_scope_from_registry, with_session_in};
 pub use storage::sweep_orphan_tx_dirs;
 
 pub const CHECKPOINT_KEYS: &[&str] = &[
-    "action", "cwd", "label", "target", "paths", "dry_run", "force",
+    "action",
+    "cwd",
+    "label",
+    "target",
+    "paths",
+    "dry_run",
+    "force",
+    "session_id",
 ];
-
-fn deserialize_null_default_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
-}
-
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-
-fn with_session_in<T>(
-    store: &Mutex<Option<Session>>,
-    root: Option<&Path>,
-    f: impl FnOnce(&mut Session) -> Result<T, String>,
-) -> Result<T, String> {
-    let mut guard = store.lock();
-    if guard.is_none() {
-        *guard = Some(
-            Session::open(root.ok_or("Checkpoint session is closed")?)
-                .map_err(|e| e.to_string())?,
-        );
-    }
-    let session = guard.as_mut().expect("session opened");
-    if let Some(root) = root {
-        session.check_workspace(root)?;
-    }
-    f(session)
-}
-
-fn with_session<T>(
-    root: Option<&Path>,
-    f: impl FnOnce(&mut Session) -> Result<T, String>,
-) -> Result<T, String> {
-    with_session_in(&SESSION, root, f)
-}
-
-/// Call after draining resident requests, before process::exit bypasses Rust destructors.
-pub fn close_checkpoint_session() {
-    SESSION.lock().take();
-}
-
-pub fn has_active_checkpoints() -> bool {
-    let guard = SESSION.lock();
-    guard.as_ref().is_some_and(|session| {
-        session.records.iter().any(|r| r.id > session.floor)
-            || session
-                .labels
-                .values()
-                .any(|&anchor| anchor >= session.floor)
-    })
-}
 
 #[derive(Default)]
 struct Session {
     dir: PathBuf,
     owner: Option<File>,
+    persistent: bool,
     latest: u64,
     floor: u64,
     bytes: usize,
@@ -92,24 +64,25 @@ struct Session {
     pending_deletions: BTreeMap<String, usize>,
     pending: BTreeSet<u64>,
     labels: BTreeMap<(PathBuf, String), u64>,
+    last_meta_bytes: Vec<u8>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.owner.take();
-        if !self.dir.as_os_str().is_empty() {
+        if !self.persistent && !self.dir.as_os_str().is_empty() {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
 }
 
-fn now_ms() -> u128 {
+pub(super) fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis())
 }
 
-fn digest(bytes: &[u8]) -> io::Result<String> {
+pub(super) fn digest(bytes: &[u8]) -> io::Result<String> {
     let mut hash = gix_hash::hasher(gix_hash::Kind::Sha256);
     hash.update(bytes);
     hash.try_finalize()
@@ -117,8 +90,8 @@ fn digest(bytes: &[u8]) -> io::Result<String> {
         .map_err(io::Error::other)
 }
 
-#[derive(Clone, Debug, Serialize)]
-enum Image {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) enum Image {
     Absent,
     Directory,
     Link(PathBuf),
@@ -134,8 +107,9 @@ impl Image {
         }
     }
 }
-#[derive(Debug, Clone, Serialize)]
-struct Change {
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Change {
     before_path: PathBuf,
     after_path: PathBuf,
     before: Image,
@@ -153,8 +127,8 @@ impl Change {
     }
 }
 
-#[derive(Default, Serialize)]
-struct Record {
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Record {
     id: u64,
     root: PathBuf,
     time_ms: u128,
@@ -176,7 +150,22 @@ impl Record {
     }
 }
 
+fn record_in_session(
+    session: &mut Session,
+    root: &Path,
+    plans: &[PlannedWrite],
+    created_dirs: &[PathBuf],
+    removed_dirs: &[PathBuf],
+) -> io::Result<u64> {
+    session.record(root, plans, created_dirs, removed_dirs)
+}
+
 impl Session {
+    pub(crate) fn has_active_entries(&self) -> bool {
+        self.records.iter().any(|r| r.id > self.floor)
+            || self.labels.values().any(|&anchor| anchor >= self.floor)
+    }
+
     fn check_workspace(&self, root: &Path) -> Result<(), String> {
         if crate::commit::fs_ops::inside_writable_workspace(
             &canonicalize_best_effort(&self.dir),
@@ -188,7 +177,7 @@ impl Session {
         }
     }
 
-    fn expire_through(&mut self, id: u64) {
+    pub(super) fn expire_through_in_memory(&mut self, id: u64) {
         self.floor = self.floor.max(id);
         self.labels.retain(|_, anchor| *anchor >= self.floor);
         let expired_ids: Vec<u64> = self
@@ -198,9 +187,21 @@ impl Session {
             .map(|r| r.id)
             .collect();
         for expired_id in expired_ids {
-            self.remove_record(expired_id);
+            self.remove_record_no_meta(expired_id);
             self.pending.remove(&expired_id);
         }
+    }
+
+    fn remove_record_no_meta(&mut self, id: u64) {
+        let prev = self.persistent;
+        self.persistent = false;
+        self.remove_record(id);
+        self.persistent = prev;
+    }
+
+    fn expire_through(&mut self, id: u64) {
+        self.expire_through_in_memory(id);
+        let _ = self.write_meta_locked();
     }
 
     fn record(
@@ -421,467 +422,6 @@ fn summarize_tx_paths(root: &Path, changes: &[Change]) -> String {
     }
 }
 
-fn parse_id(s: &str) -> Option<u64> {
+pub(super) fn parse_id(s: &str) -> Option<u64> {
     s.strip_prefix('t')?.parse().ok()
-}
-
-pub(crate) struct Recorded {
-    id: Option<u64>,
-    pub suffix: String,
-    pending: bool,
-}
-impl Drop for Recorded {
-    fn drop(&mut self) {
-        if self.pending
-            && let Some(id) = self.id
-        {
-            let mut guard = SESSION.lock();
-            if let Some(s) = guard.as_mut() {
-                s.pending.remove(&id);
-            }
-        }
-    }
-}
-impl Recorded {
-    pub fn empty() -> Self {
-        Self {
-            id: None,
-            suffix: String::new(),
-            pending: false,
-        }
-    }
-    pub fn capture(
-        plans: &[PlannedWrite],
-        created_dirs: &[PathBuf],
-        root: &Path,
-        enabled: bool,
-        pending: bool,
-    ) -> Self {
-        Self::capture_in(&SESSION, plans, created_dirs, root, enabled, pending)
-    }
-
-    fn capture_in(
-        store: &Mutex<Option<Session>>,
-        plans: &[PlannedWrite],
-        created_dirs: &[PathBuf],
-        root: &Path,
-        enabled: bool,
-        pending: bool,
-    ) -> Self {
-        if !enabled || plans.iter().all(|p| p.is_no_op) {
-            return Self::empty();
-        }
-        match with_session_in(store, Some(root), |s| {
-            let id = s
-                .record(root, plans, created_dirs, &[])
-                .map_err(|e| e.to_string())?;
-            if pending {
-                s.pending.insert(id);
-            }
-            let prev = s.resolve(root, "last")?;
-            Ok((id, prev))
-        }) {
-            Ok((id, prev)) => Self {
-                id: Some(id),
-                pending,
-                suffix: format!(" [tx: t{id:03}] [prev: t{prev:03}]"),
-            },
-            Err(err) => Self {
-                id: None,
-                pending: false,
-                suffix: format!(" [checkpoint unavailable: {err}]"),
-            },
-        }
-    }
-    pub(crate) fn discard(id: Option<u64>) {
-        if let Some(id) = id {
-            let _ = with_session(None, |s| {
-                s.remove_record(id);
-                Ok(())
-            });
-        }
-    }
-    pub(crate) fn id(&self) -> Option<u64> {
-        self.id
-    }
-}
-
-pub(crate) fn verify_inline_rollback(
-    plans: &[PlannedWrite],
-    created_dirs: &[PathBuf],
-) -> Result<(), String> {
-    // Build an ephemeral Capture directly from this commit's PlannedWrites to verify committed
-    // images, bypassing global journal quota eviction.
-    let recorded = capture::Capture::from_plans(0, PathBuf::new(), plans, created_dirs, &[])
-        .map_err(|e| e.to_string())?;
-    restore::verify_committed_images(&recorded.record.changes)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-struct Request {
-    action: Action,
-    #[serde(rename = "cwd")]
-    _cwd: Option<String>,
-    label: Option<String>,
-    target: Option<String>,
-    paths: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
-    dry_run: bool,
-    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
-    force: bool,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Action {
-    Mark,
-    List,
-    Diff,
-    Rollback,
-}
-
-fn record_rollback_in_store(
-    store: &Mutex<Option<Session>>,
-    expected_dir: &Path,
-    canon_root: &Path,
-    plans: &[PlannedWrite],
-    created_dirs: &[PathBuf],
-    removed_dirs: &[PathBuf],
-) -> String {
-    let mut guard = store.lock();
-    let Some(session) = guard.as_mut() else {
-        return " [checkpoint unavailable: Checkpoint session is closed]".to_string();
-    };
-    if session.dir != expected_dir {
-        return " [checkpoint unavailable: Checkpoint session changed]".to_string();
-    }
-    if let Err(err) = session.check_workspace(canon_root) {
-        return format!(" [checkpoint unavailable: {err}]");
-    }
-    match session.record(canon_root, plans, created_dirs, removed_dirs) {
-        Ok(id) => format!(" [tx: t{id:03}]"),
-        Err(e) => format!(" [checkpoint unavailable: {e}]"),
-    }
-}
-
-fn mark_label_in_session(
-    s: &mut Session,
-    canon_root: &Path,
-    label: Option<String>,
-) -> Result<String, String> {
-    let label = label
-        .filter(|s| {
-            !s.trim().is_empty()
-                && s.len() <= 128
-                && !s.chars().any(char::is_control)
-                && parse_id(s).is_none()
-                && !matches!(s.as_str(), "initial" | "last")
-        })
-        .ok_or_else(|| {
-            "mark requires a label of 1-128 bytes distinct from a transaction ID or reserved target (\"initial\" or \"last\")"
-                .to_string()
-        })?;
-    if s.labels.len() >= 1024 {
-        return Err("Session checkpoint label limit reached".into());
-    }
-    let key = (canon_root.to_owned(), label.clone());
-    if s.labels.contains_key(&key) {
-        return Err(format!("Checkpoint '{label}' already exists"));
-    }
-    let id = s
-        .records
-        .iter()
-        .rev()
-        .find(|r| r.root == canon_root && !s.pending.contains(&r.id))
-        .map_or(s.floor, |r| r.id.max(s.floor));
-    s.labels.insert(key, id);
-    Ok(format!("Marked {label} at t{id:03}"))
-}
-
-enum PreparedCheckpointWork {
-    Early(String),
-    Snapshot(restore::SessionSnapshot),
-}
-
-impl Request {
-    fn validate_shape(&self) -> Result<(), String> {
-        if self.action != Action::Rollback && (self.force || self.dry_run) {
-            return Err("dry_run and force apply only to rollback".into());
-        }
-        if !matches!(self.action, Action::Rollback | Action::Diff) && self.paths.is_some() {
-            return Err("paths applies only to diff or rollback".into());
-        }
-        if self.action != Action::Mark && self.label.is_some() {
-            return Err("label applies only to mark".into());
-        }
-        if matches!(self.action, Action::List | Action::Mark) && self.target.is_some() {
-            return Err("target applies only to diff or rollback".into());
-        }
-        Ok(())
-    }
-
-    fn execute_detached(
-        self,
-        scope: restore::RestoreScope<'_>,
-        max_bytes: usize,
-        config: ToolRuntimeConfig,
-        locks: &LockConflicts,
-    ) -> Result<String, String> {
-        self.execute_detached_in(&SESSION, scope, max_bytes, config, locks)
-    }
-
-    fn execute_detached_in(
-        self,
-        store: &Mutex<Option<Session>>,
-        scope: restore::RestoreScope<'_>,
-        max_bytes: usize,
-        config: ToolRuntimeConfig,
-        locks: &LockConflicts,
-    ) -> Result<String, String> {
-        self.validate_shape()?;
-        let canon_root = scope.canon_root;
-        match self.action {
-            Action::Mark => {
-                let label = self.label;
-                with_session_in(store, Some(canon_root), |s| {
-                    mark_label_in_session(s, canon_root, label)
-                })
-            }
-            Action::List => with_session_in(store, Some(canon_root), |s| Ok(s.list(canon_root))),
-            Action::Rollback | Action::Diff => {
-                let target = self
-                    .target
-                    .as_deref()
-                    .ok_or("target must name a checkpoint or transaction")?;
-                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
-                let is_rollback = self.action == Action::Rollback;
-                let force = self.force;
-                // Extract the snapshot while briefly holding SESSION, then release SESSION before
-                // waiting on cross-process file locks, reading disk files, or writing commits.
-                let prepared = with_session_in(store, Some(canon_root), |s| {
-                    let id = s.resolve(canon_root, target)?;
-                    let (changes, range) =
-                        restore::since_selected(s, canon_root, id, selected, force, is_rollback)?;
-                    if changes.is_empty()
-                        && let Some(hint) = s.previous_baseline_hint(canon_root, id)
-                    {
-                        return Ok(PreparedCheckpointWork::Early(if !is_rollback {
-                            format!("No changes since t{id:03}. {hint}")
-                        } else {
-                            format!("No changes to restore. {hint}")
-                        }));
-                    }
-                    Ok(PreparedCheckpointWork::Snapshot(
-                        restore::snapshot_from_session(s, changes, range),
-                    ))
-                })?;
-
-                let snapshot = match prepared {
-                    PreparedCheckpointWork::Early(msg) => return Ok(msg),
-                    PreparedCheckpointWork::Snapshot(snap) => snap,
-                };
-                if !is_rollback {
-                    restore::summarize_snapshot(
-                        &snapshot.dir,
-                        snapshot.limit,
-                        &snapshot.changes,
-                        max_bytes,
-                    )
-                } else {
-                    match restore::execute_rollback_snapshot(
-                        &snapshot,
-                        scope,
-                        restore::RollbackOptions {
-                            force: self.force,
-                            dry_run: self.dry_run,
-                            range: snapshot.range,
-                        },
-                        config,
-                        locks,
-                    )? {
-                        restore::RollbackExecOutcome::NoOp(msg)
-                        | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
-                        restore::RollbackExecOutcome::Committed(committed) => {
-                            let suffix = record_rollback_in_store(
-                                store,
-                                &snapshot.dir,
-                                canon_root,
-                                &committed.plans,
-                                &committed.created_dirs,
-                                &committed.remove_dirs,
-                            );
-                            Ok(restore::format_rollback_committed(committed, &suffix))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn execute(
-        self,
-        s: &mut Session,
-        scope: restore::RestoreScope<'_>,
-        max_bytes: usize,
-        config: ToolRuntimeConfig,
-        locks: &LockConflicts,
-    ) -> Result<String, String> {
-        self.validate_shape()?;
-        let canon_root = scope.canon_root;
-        match self.action {
-            Action::Mark => mark_label_in_session(s, canon_root, self.label),
-            Action::List => Ok(s.list(canon_root)),
-            Action::Rollback | Action::Diff => {
-                let target = self
-                    .target
-                    .as_deref()
-                    .ok_or("target must name a checkpoint or transaction")?;
-                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
-                let id = s.resolve(canon_root, target)?;
-                let (changes, range) = restore::since_selected(
-                    s,
-                    canon_root,
-                    id,
-                    selected,
-                    self.force,
-                    self.action == Action::Rollback,
-                )?;
-                if changes.is_empty()
-                    && let Some(hint) = s.previous_baseline_hint(canon_root, id)
-                {
-                    return Ok(if self.action == Action::Diff {
-                        format!("No changes since t{id:03}. {hint}")
-                    } else {
-                        format!("No changes to restore. {hint}")
-                    });
-                }
-                let snapshot = restore::snapshot_from_session(s, changes, range);
-                if self.action == Action::Diff {
-                    restore::summarize_snapshot(
-                        &snapshot.dir,
-                        snapshot.limit,
-                        &snapshot.changes,
-                        max_bytes,
-                    )
-                } else {
-                    match restore::execute_rollback_snapshot(
-                        &snapshot,
-                        scope,
-                        restore::RollbackOptions {
-                            force: self.force,
-                            dry_run: self.dry_run,
-                            range: snapshot.range,
-                        },
-                        config,
-                        locks,
-                    )? {
-                        restore::RollbackExecOutcome::NoOp(msg)
-                        | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
-                        restore::RollbackExecOutcome::Committed(committed) => {
-                            let suffix = match s.record(
-                                canon_root,
-                                &committed.plans,
-                                &committed.created_dirs,
-                                &committed.remove_dirs,
-                            ) {
-                                Ok(id) => format!(" [tx: t{id:03}]"),
-                                Err(e) => format!(" [checkpoint unavailable: {e}]"),
-                            };
-                            Ok(restore::format_rollback_committed(committed, &suffix))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Executes a checkpoint action in the same resident session as apply_edits.
-pub async fn run_checkpoint(args: Value, base_cwd: &Path, config: ToolRuntimeConfig) -> ToolOutput {
-    run_checkpoint_with_services(args, base_cwd, config, &[], None).await
-}
-
-/// Executes a checkpoint action with additional authorized writable roots and optional host lock diagnostics.
-pub async fn run_checkpoint_with_services(
-    args: Value,
-    base_cwd: &Path,
-    config: ToolRuntimeConfig,
-    extra_writable_dirs: &[PathBuf],
-    lock_diagnostics: Option<&dyn LockDiagnostics>,
-) -> ToolOutput {
-    run_checkpoint_inner(
-        args,
-        base_cwd,
-        config,
-        crate::commit::fs_ops::is_outside_cwd_write_allowed(),
-        extra_writable_dirs.to_vec(),
-        lock_diagnostics,
-    )
-    .await
-}
-
-#[cfg(test)]
-pub(crate) async fn run_checkpoint_with_outside_cwd(
-    args: Value,
-    base_cwd: &Path,
-    config: ToolRuntimeConfig,
-    allow_outside_cwd: bool,
-) -> ToolOutput {
-    run_checkpoint_inner(args, base_cwd, config, allow_outside_cwd, Vec::new(), None).await
-}
-
-async fn run_checkpoint_inner(
-    mut args: Value,
-    base_cwd: &Path,
-    config: ToolRuntimeConfig,
-    allow_outside_cwd: bool,
-    extra_writable_dirs: Vec<PathBuf>,
-    lock_diagnostics: Option<&dyn LockDiagnostics>,
-) -> ToolOutput {
-    if let Some(obj) = args.as_object_mut() {
-        for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
-            obj.remove(*key);
-        }
-        let unknown =
-            agyrs_core::args::collect_unknown_key_errors(obj, CHECKPOINT_KEYS, &[], &[], "");
-        if !unknown.is_empty() {
-            return ToolOutput::err(format!(
-                "Invalid checkpoint request: {}",
-                unknown.join("; ")
-            ));
-        }
-    }
-    let req = match serde_json::from_value::<Request>(args) {
-        Ok(req) => req,
-        Err(e) => return ToolOutput::err(format!("Invalid checkpoint request: {e}")),
-    };
-    if config.workspace_engine.is_none() {
-        return ToolOutput::err(
-            "Checkpoint requires a resident MCP session. Connect with agyrs mcp --ipc.",
-        );
-    }
-    let (norm_cwd, canon_cwd) = crate::commit::fs_ops::anchor_workspace_boundary(base_cwd);
-    let max_bytes = config.inline_max_bytes;
-    let conflicts = LockConflicts::default();
-    let conflicts_bg = conflicts.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _commit = commit_mutex().blocking_lock();
-        let scope = restore::RestoreScope {
-            norm_root: &norm_cwd,
-            canon_root: &canon_cwd,
-            allow_outside_cwd,
-            extra_writable_dirs: &extra_writable_dirs,
-        };
-        req.execute_detached(scope, max_bytes, config, &conflicts_bg)
-    })
-    .await;
-    let out = match result {
-        Ok(Ok(msg)) => ToolOutput::ok(msg),
-        Ok(Err(err)) => ToolOutput::err(err),
-        Err(e) => ToolOutput::err(format!("Checkpoint task failed: {e}")),
-    };
-    let out = clamp_output_to_bytes(out, max_bytes);
-    conflicts.annotate(out, lock_diagnostics, max_bytes).await
 }

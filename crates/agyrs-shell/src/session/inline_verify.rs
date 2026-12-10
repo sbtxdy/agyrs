@@ -325,8 +325,9 @@ impl ExecutionService {
         if cancel.is_cancelled() {
             return InlineVerifyOutput::stopped(KillReason::Kill);
         }
-        let mut env =
-            build_child_env(bash.as_ref(), known_python_dir.as_deref(), bash.is_some()).vars;
+        let built = build_child_env(bash.as_ref(), known_python_dir.as_deref(), bash.is_some());
+        let mut env = built.vars;
+        let runtime_secret_values = built.runtime_secret_values;
         sanitize_inline_verify_env(&mut env);
         let cap = req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES);
         let stdout = preview_channel(cap);
@@ -355,6 +356,7 @@ impl ExecutionService {
             spill_dir: self.spill_dir.clone(),
             stdout_tap: Some(stdout.capture_tap(self.stdout_tap.clone())),
             stderr_tap: Some(stderr.capture_tap(self.stderr_tap.clone())),
+            runtime_secret_values: Arc::clone(&runtime_secret_values),
         };
         if Instant::now() >= req.deadline {
             return InlineVerifyOutput::stopped(KillReason::Timeout);
@@ -517,6 +519,7 @@ impl ExecutionService {
                     failed: error.is_some() || killed_by.is_some() || exit_code != Some(0),
                     timed_out,
                     killed_by,
+                    runtime_secret_values,
                 }),
             })
         } else {

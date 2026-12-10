@@ -460,7 +460,7 @@ where
         ));
     }
     if req.tool_name == "apply_edits"
-        && let Some(out) = agyrs_edits::check_verify_permission(
+        && let Some(out) = agyrs_edits::check_execution_permission(
             ack_val
                 .get("can_verify")
                 .and_then(Value::as_bool)
@@ -469,6 +469,7 @@ where
             ["verify", "verify_cwd"]
                 .iter()
                 .any(|key| req.args.get(*key).is_some_and(|v| !v.is_null())),
+            req.args.get("format").and_then(Value::as_bool) == Some(true),
         )
     {
         return CandidateAttempt::Handled(out);
@@ -629,4 +630,207 @@ pub async fn try_forward_tool_in_dir(
         }
     }
     None
+}
+
+fn collect_unverified_session_candidates(runtime_dir_override: Option<&Path>) -> Vec<IpcCandidate> {
+    let Some(dir) = runtime_dir_override
+        .map(Path::to_path_buf)
+        .or_else(resolve_ipc_runtime_dir)
+    else {
+        return Vec::new();
+    };
+    let files = collect_discovery_files_newest_first(&dir, &["session-"]);
+    let alive_checker = super::owned_process_alive_hook();
+    let self_pid = std::process::id();
+    let mut empty_roots = Vec::new();
+    let mut unverified_fallback = Vec::new();
+    for path in files.into_iter().take(MAX_DISCOVERY_SCAN_FILES) {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(record) = SessionDiscoveryRecord::from_json_str(&raw) else {
+            continue;
+        };
+        if !record.roots.is_empty() && record.roots_verified {
+            continue;
+        }
+        if let Some(is_alive) = alive_checker
+            && record.pid != self_pid
+            && !is_alive(
+                record.pid,
+                record.created_at_ms,
+                record.process_creation_100ns,
+            )
+        {
+            continue;
+        }
+        let is_empty = record.roots.is_empty();
+        let cand = IpcCandidate {
+            endpoint: record.endpoint,
+            token: record.token,
+            discovery_path: Some(path),
+            pid: Some(record.pid),
+            created_at_ms: record.created_at_ms,
+            specificity: 0,
+            build_profile: record.build_profile,
+        };
+        if is_empty {
+            empty_roots.push(cand);
+        } else {
+            unverified_fallback.push(cand);
+        }
+    }
+    empty_roots.extend(unverified_fallback);
+    empty_roots
+}
+
+fn collect_session_candidates(
+    workspace_roots: &[PathBuf],
+    runtime_dir_override: Option<&Path>,
+) -> (Vec<IpcCandidate>, bool) {
+    let mut matched = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for root in workspace_roots {
+        for cand in collect_candidates(root, runtime_dir_override) {
+            if !seen
+                .iter()
+                .any(|(ep, tok)| ep == &cand.endpoint && tok == &cand.token)
+            {
+                seen.push((cand.endpoint.clone(), cand.token.clone()));
+                matched.push(cand);
+            }
+        }
+    }
+    if !matched.is_empty() {
+        return (matched, false);
+    }
+    let mut fallback = Vec::new();
+    for cand in collect_unverified_session_candidates(runtime_dir_override) {
+        if !seen
+            .iter()
+            .any(|(ep, tok)| ep == &cand.endpoint && tok == &cand.token)
+        {
+            seen.push((cand.endpoint.clone(), cand.token.clone()));
+            fallback.push(cand);
+        }
+    }
+    (fallback, true)
+}
+
+async fn send_register_session_one(
+    candidate: &IpcCandidate,
+    root_strings: &[String],
+    conversation_id: Option<&str>,
+    deadline: Instant,
+) -> bool {
+    let Ok(mut stream) = connect_endpoint(&candidate.endpoint, deadline).await else {
+        return false;
+    };
+    let mut frame = json!({
+        "v": IPC_PROTOCOL_VERSION,
+        "op": super::REGISTER_SESSION_OP,
+        "token": candidate.token,
+        "workspace_roots": root_strings,
+        "warm_index": true,
+    });
+    if let Some(cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        frame["conversation_id"] = Value::String(cid.to_owned());
+    }
+    let Some(rem_write) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    if !matches!(
+        timeout(rem_write, write_ndjson_value(&mut stream, &frame)).await,
+        Ok(Ok(()))
+    ) {
+        return false;
+    }
+    let Some(rem_read) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    let mut reader = BufReader::new(stream);
+    let Ok(Ok(Some(line))) =
+        timeout(rem_read, read_bounded_ndjson_line_buf(&mut reader, 4096)).await
+    else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&line)
+        .ok()
+        .and_then(|val| val.get("ok").and_then(Value::as_bool))
+        == Some(true)
+}
+
+/// Announces session start roots and conversation ID to a matching warm IPC session within 150 ms.
+/// Always silent on error (zero stderr).
+pub async fn notify_session_start(workspace_roots: &[PathBuf], conversation_id: Option<&str>) {
+    notify_session_start_in_dir(workspace_roots, conversation_id, None).await;
+}
+
+pub(crate) async fn notify_session_start_in_dir(
+    workspace_roots: &[PathBuf],
+    conversation_id: Option<&str>,
+    runtime_dir_override: Option<&Path>,
+) {
+    if workspace_roots.is_empty() || ipc_disabled_by_env() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let roots_owned = workspace_roots.to_vec();
+    let dir_override = runtime_dir_override.map(Path::to_path_buf);
+    let conv_owned = conversation_id.map(str::to_owned);
+
+    let _ = tokio::time::timeout_at(deadline, async move {
+        let discover_roots = roots_owned.clone();
+        let Ok((candidates, is_unverified_fallback)) = tokio::task::spawn_blocking(move || {
+            collect_session_candidates(&discover_roots, dir_override.as_deref())
+        })
+        .await
+        else {
+            return;
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let root_strings: Vec<String> = roots_owned
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let current_profile = super::current_ipc_build_profile();
+        let eligible = candidates.into_iter().filter(|c| {
+            c.build_profile
+                .as_deref()
+                .is_none_or(|p| p == current_profile)
+        });
+        if is_unverified_fallback {
+            for candidate in eligible.take(MAX_DISCOVERY_CANDIDATES) {
+                if send_register_session_one(
+                    &candidate,
+                    &root_strings,
+                    conv_owned.as_deref(),
+                    deadline,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            return;
+        }
+        let mut pending = tokio::task::JoinSet::new();
+        for candidate in eligible.take(MAX_DISCOVERY_CANDIDATES) {
+            let roots_for_task = root_strings.clone();
+            let conv_for_task = conv_owned.clone();
+            pending.spawn(async move {
+                send_register_session_one(
+                    &candidate,
+                    &roots_for_task,
+                    conv_for_task.as_deref(),
+                    deadline,
+                )
+                .await;
+            });
+        }
+        while pending.join_next().await.is_some() {}
+    })
+    .await;
 }

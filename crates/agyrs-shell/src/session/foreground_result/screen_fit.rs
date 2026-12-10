@@ -163,6 +163,7 @@ pub(super) fn build_retained_log_reg(
         failed: snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out,
         timed_out: snapshot.timed_out,
         killed_by: snapshot.killed_by,
+        runtime_secret_values: Arc::clone(handle.runtime_secret_values()),
     }
 }
 
@@ -445,6 +446,7 @@ fn try_fit_candidate(
             strip_ansi_out,
         )
     });
+    super::redact::redact_exec_outcome(&mut candidate, handle.runtime_secret_values());
 
     let wire_len = compact_screen_outcome_len(&candidate, &rendered.overlap);
     if wire_len > budget {
@@ -561,6 +563,7 @@ pub(super) fn tighten_handoff_to_compact_screen(
             }
         }
         cand.truncated = truncated;
+        super::redact::redact_exec_outcome(&mut cand, handle.runtime_secret_values());
         (compact_handoff_len(&cand) <= screen_budget).then_some(cand)
     };
 

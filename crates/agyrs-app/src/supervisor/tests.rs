@@ -2152,6 +2152,14 @@ struct ReplayWorkerConfig {
 type SeenRpcCalls = Arc<Mutex<Vec<(String, Option<Value>)>>>;
 
 fn make_replay_worker(cfg: ReplayWorkerConfig, seen: SeenRpcCalls) -> ScriptFn {
+    make_replay_worker_with_default(cfg, None, seen)
+}
+
+fn make_replay_worker_with_default(
+    cfg: ReplayWorkerConfig,
+    drain_session_default: Option<Option<&'static str>>,
+    seen: SeenRpcCalls,
+) -> ScriptFn {
     Arc::new(move |pid, read_half, mut write_half| {
         let cfg = cfg.clone();
         let seen = Arc::clone(&seen);
@@ -2210,6 +2218,9 @@ fn make_replay_worker(cfg: ReplayWorkerConfig, seen: SeenRpcCalls) -> ScriptFn {
                         }
                         if let Some(ref active) = cfg.drain_active {
                             result.insert("active_roots".into(), json!(active));
+                        }
+                        if let Some(default_root) = drain_session_default {
+                            result.insert("session_default_root".into(), json!(default_root));
                         }
                         json!({ "jsonrpc": "2.0", "id": id, "result": Value::Object(result) })
                     }
@@ -2576,6 +2587,120 @@ async fn roots_list_changed_invalidates_cached_roots_before_crash_recovery() {
     assert_eq!(
         &w3_methods[..3],
         &["initialize", "notifications/initialized", "tools/list"]
+    );
+
+    host.close().await;
+}
+
+#[tokio::test]
+async fn drain_status_preserves_and_clears_session_default_root_on_reload() {
+    let w1_seen = Arc::new(Mutex::new(Vec::new()));
+    let w2_seen = Arc::new(Mutex::new(Vec::new()));
+    let w3_seen = Arc::new(Mutex::new(Vec::new()));
+
+    let spawner = Arc::new(MockSpawner::new(vec![
+        Ok((
+            1010,
+            Some("s1".into()),
+            make_replay_worker_with_default(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec![]),
+                    drain_active: Some(vec!["d:/single-root"]),
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                Some(Some("d:/single-root")),
+                Arc::clone(&w1_seen),
+            ),
+        )),
+        Ok((
+            1020,
+            Some("s2".into()),
+            make_replay_worker_with_default(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec![]),
+                    drain_active: Some(vec!["d:/root-a", "d:/root-b"]),
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                Some(None),
+                Arc::clone(&w2_seen),
+            ),
+        )),
+        Ok((
+            1030,
+            Some("s3".into()),
+            make_replay_worker_with_default(
+                ReplayWorkerConfig {
+                    drain_ws: Some(vec![]),
+                    drain_active: Some(vec![]),
+                    restore_not_found: false,
+                    crash_on_call: false,
+                },
+                None,
+                Arc::clone(&w3_seen),
+            ),
+        )),
+    ]));
+    let mut host = ProxyHost::start(spawner).await;
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let _ = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+
+    write_framed(
+        &mut host.writer,
+        WireFormat::Ndjson,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    )
+    .await
+    .unwrap();
+
+    // 1. W1 -> W2 preserves session_default_root from drainStatus.
+    let (tx1, rx1) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx1,
+        }))
+        .await
+        .unwrap();
+    let out1 = timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap();
+    assert!(out1.ok);
+    assert_eq!(
+        w2_seen.lock()[2].1,
+        Some(json!({
+            "workspace_roots": [],
+            "active_roots": ["d:/single-root"],
+            "session_default_root": "d:/single-root",
+        }))
+    );
+
+    // 2. W2 clears session_default_root to null -> W3 receives restoreRoots without session_default_root.
+    let (tx2, rx2) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx2,
+        }))
+        .await
+        .unwrap();
+    let out2 = timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap();
+    assert!(out2.ok);
+    assert_eq!(
+        w3_seen.lock()[2].1,
+        Some(json!({
+            "workspace_roots": [],
+            "active_roots": ["d:/root-a", "d:/root-b"],
+        }))
     );
 
     host.close().await;

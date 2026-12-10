@@ -1,3 +1,4 @@
+use super::fallback::{SkeletonSource, format_skeleton_resume_hint, render_symbol_skeleton};
 use super::window::Window;
 use agyrs_core::budget::{
     MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, compute_floored_water_fill_budgets,
@@ -6,7 +7,7 @@ use agyrs_core::budget::{
 
 // The MCP adapter charges JSON escaping before sending the text. Count only the
 // string contents here; the single pair of quotes is reserved once in render().
-fn wire_bytes(s: &str) -> usize {
+pub(super) fn wire_bytes(s: &str) -> usize {
     json_string_encoded_len(s) - 2
 }
 
@@ -31,14 +32,14 @@ pub(super) struct SliceError {
 
 #[derive(Clone, Copy)]
 enum Entry<'a> {
-    Slice(&'a FileResult, &'a Window, usize),
+    Slice(&'a FileResult, &'a Window, usize, usize),
     Error(&'a SliceError, usize),
 }
 
 impl Entry<'_> {
     fn order(self) -> usize {
         match self {
-            Self::Slice(_, w, _) => w.order,
+            Self::Slice(_, w, _, _) => w.order,
             Self::Error(e, _) => e.order,
         }
     }
@@ -252,7 +253,7 @@ impl<'a> Writer<'a> {
         }
         let has_encoded = entries
             .iter()
-            .any(|e| matches!(e, Entry::Slice(file, _, _) if file.encoded_source.is_some()));
+            .any(|e| matches!(e, Entry::Slice(file, _, _, _) if file.encoded_source.is_some()));
         if has_encoded {
             if let Some(full) = self.clone().truncate_pass(entries, loc, false) {
                 return Some(full);
@@ -290,7 +291,7 @@ impl<'a> Writer<'a> {
             let prefix = if self.output.is_empty() { "" } else { "\n" };
             let notes = match (entries[loc.entry_idx], loc.kind) {
                 (
-                    Entry::Slice(file, w, input),
+                    Entry::Slice(file, w, input, _),
                     LocKind::SliceMid { line, .. } | LocKind::SliceOmitted { line },
                 ) if w.has_symbol() || file.encoded_source.is_some() => {
                     let mut notes = vec![format!("{prefix}{}", file.resume_hint(line, w.end))];
@@ -366,7 +367,7 @@ fn format_remaining_slices_hint(entries: &[Entry<'_>], current_idx: usize) -> Op
     let mut omitted_total = 0usize;
     let mut encoding = None;
     for entry in tail {
-        if let Entry::Slice(file, win, _) = entry {
+        if let Entry::Slice(file, win, _, _) = entry {
             omitted_total += 1;
             encoding = file
                 .encoded_source
@@ -390,6 +391,7 @@ fn format_remaining_slices_hint(entries: &[Entry<'_>], current_idx: usize) -> Op
     Some(format!("\n[next: {}]", parts.join(", ")))
 }
 
+#[cfg(test)]
 pub(super) fn render(
     files: &[FileResult],
     errors: &[SliceError],
@@ -397,12 +399,25 @@ pub(super) fn render(
     chars: usize,
     bytes: usize,
 ) -> String {
+    render_with_options(files, &[], errors, input_indices, chars, bytes, false).0
+}
+
+pub(super) fn render_with_options(
+    files: &[FileResult],
+    file_skeletons: &[Option<SkeletonSource>],
+    errors: &[SliceError],
+    input_indices: &[usize],
+    chars: usize,
+    bytes: usize,
+    skeleton_fallback: bool,
+) -> (String, bool) {
     let mut entries: Vec<Entry<'_>> = files
         .iter()
-        .flat_map(|f| {
+        .enumerate()
+        .flat_map(|(file_idx, f)| {
             f.windows
                 .iter()
-                .map(move |w| Entry::Slice(f, w, input_indices[w.order]))
+                .map(move |w| Entry::Slice(f, w, input_indices[w.order], file_idx))
         })
         .chain(
             errors
@@ -414,13 +429,30 @@ pub(super) fn render(
     let bytes = bytes.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 2);
     if entries.len() > 1 {
         if let Some(full) = render_whole_lines(&entries, chars, bytes, false) {
-            return full;
+            return (full, false);
         }
-        if let Some(fair) = render_fair(&entries, chars, bytes) {
-            return fair;
+        if let Some(fair) = render_fair(&entries, file_skeletons, chars, bytes, skeleton_fallback) {
+            return (fair, true);
+        }
+        return (render_page(&entries, chars, bytes), true);
+    }
+    if entries.len() == 1 {
+        if let Some(full) = render_whole_lines(&entries, chars, bytes, false) {
+            return (full, false);
+        }
+        if skeleton_fallback
+            && let Entry::Slice(file, w, _, file_idx) = entries[0]
+            && w.has_symbol()
+        {
+            let skel = file_skeletons.get(file_idx).and_then(Option::as_ref);
+            if let Some(out) =
+                render_symbol_skeleton(file, w, skel, &single_header(file, w), chars, bytes)
+            {
+                return (out, true);
+            }
         }
     }
-    render_page(&entries, chars, bytes)
+    (render_page(&entries, chars, bytes), true)
 }
 
 fn render_page(entries: &[Entry<'_>], chars: usize, bytes: usize) -> String {
@@ -434,7 +466,13 @@ fn render_page(entries: &[Entry<'_>], chars: usize, bytes: usize) -> String {
 
 /// Reserve a continuation for every window; surplus goes first to entries that can
 /// finish within their share. Very small budgets still page the leading entry.
-fn render_fair(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Option<String> {
+fn render_fair(
+    entries: &[Entry<'_>],
+    file_skeletons: &[Option<SkeletonSource>],
+    chars: usize,
+    bytes: usize,
+    skeleton_fallback: bool,
+) -> Option<String> {
     let separators = entries.len().saturating_sub(1) * 2;
     let available_chars = chars.checked_sub(separators)?;
     let available_bytes = bytes.checked_sub((entries.len() - 1) * wire_bytes("\n\n"))?;
@@ -447,10 +485,13 @@ fn render_fair(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Option<Stri
         raw_chars.push(complete.as_ref().map_or(chars, |s| s.chars().count()));
         raw_bytes.push(complete.as_deref().map_or(bytes, wire_bytes));
         let hint = match entry {
-            Entry::Slice(file, w, _) if file.encoded_source.is_some() || w.has_symbol() => {
+            Entry::Slice(file, w, _, _) if skeleton_fallback && w.has_symbol() => {
+                format_skeleton_resume_hint(&file.display, w.start, w.end)
+            }
+            Entry::Slice(file, w, _, _) if file.encoded_source.is_some() || w.has_symbol() => {
                 file.resume_hint(w.start, w.end)
             }
-            Entry::Slice(file, w, _) => format!(
+            Entry::Slice(file, w, _, _) => format!(
                 "[{}: continue from start_line={}, end_line={}]",
                 file.display, w.start, w.end
             ),
@@ -481,8 +522,22 @@ fn render_fair(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Option<Stri
         entries.iter().zip(hints).zip(char_shares).zip(byte_shares)
     {
         let one = std::slice::from_ref(entry);
-        let page = render_whole_lines(one, char_cap, byte_cap, true)
-            .or_else(|| render_first_prefix(one, char_cap, byte_cap));
+        let page = if skeleton_fallback
+            && let Entry::Slice(file, w, _, file_idx) = *entry
+            && w.has_symbol()
+        {
+            if let Some(full) = render_whole_lines(one, char_cap, byte_cap, false) {
+                Some(full)
+            } else {
+                let skel = file_skeletons.get(file_idx).and_then(Option::as_ref);
+                render_symbol_skeleton(file, w, skel, &single_header(file, w), char_cap, byte_cap)
+                    .or_else(|| render_whole_lines(one, char_cap, byte_cap, true))
+                    .or_else(|| render_first_prefix(one, char_cap, byte_cap))
+            }
+        } else {
+            render_whole_lines(one, char_cap, byte_cap, true)
+                .or_else(|| render_first_prefix(one, char_cap, byte_cap))
+        };
         has_content |= page.is_some();
         let section = page.unwrap_or(hint);
         if wire_bytes(&section) > byte_cap || section.chars().count() > char_cap {
@@ -559,7 +614,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
         None
     };
     let (prefix, content, slice_line_meta, suffixes) = match first {
-        Entry::Slice(file, window, input) => {
+        Entry::Slice(file, window, input, _) => {
             let line = window.start;
             let prefix = format!(
                 "{} [rev:{}, {}L]\n{}",
@@ -587,7 +642,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
                 }
             } else if let Some(next) = entries.get(1) {
                 match next {
-                    Entry::Slice(next_file, next_win, next_input) => {
+                    Entry::Slice(next_file, next_win, next_input, _) => {
                         suffixes = next_slice_suffixes(
                             next_file,
                             next_win,
@@ -610,7 +665,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
         Entry::Error(err, _) => {
             let prefix = format!("== {} ==\nERROR: ", err.display);
             let mut suffixes = Vec::new();
-            if let Some(Entry::Slice(next_file, next_win, next_input)) = entries.get(1) {
+            if let Some(Entry::Slice(next_file, next_win, next_input, _)) = entries.get(1) {
                 suffixes = next_slice_suffixes(next_file, next_win, *next_input, entries.len() - 2);
             } else if let Some(more) = &more_suffix {
                 suffixes.push(format!("{more}]"));
@@ -641,7 +696,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
                             "\n[slices[{}] clipped to output budget ({bytes} bytes, {chars} chars){suffix}",
                             index
                         ),
-                        Entry::Slice(_, _, _) => String::new(),
+                        Entry::Slice(_, _, _, _) => String::new(),
                     },
                 }
             };
@@ -680,7 +735,7 @@ fn render_whole_lines(
     for (entry_idx, entry) in entries.iter().enumerate() {
         let remaining_after = entries.len() - 1 - entry_idx;
         match entry {
-            Entry::Slice(file, w, input) => {
+            Entry::Slice(file, w, input, _) => {
                 let base_loc = Location {
                     path: &file.display,
                     order: *input,

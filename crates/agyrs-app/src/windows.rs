@@ -38,7 +38,10 @@ pub fn run(args: Vec<String>) -> ! {
     agyrs_mcp::ipc::register_owned_process_alive(
         supervisor::reload_cli::is_owned_process_record_alive,
     );
-    if matches!(first, Some("session-start" | "hook-post-tool")) {
+    if matches!(
+        first,
+        Some("session-start" | "hook-pre-tool" | "hook-post-tool" | "hook-pre-invocation")
+    ) {
         run_code_entry(args);
     }
 
@@ -75,7 +78,14 @@ pub fn run(args: Vec<String>) -> ! {
     }
     if matches!(
         sub.as_str(),
-        "--version" | "-v" | "-V" | "--build-info" | "session-start" | "hook-post-tool"
+        "--version"
+            | "-v"
+            | "-V"
+            | "--build-info"
+            | "session-start"
+            | "hook-pre-tool"
+            | "hook-post-tool"
+            | "hook-pre-invocation"
     ) {
         let mut args = vec![if sub == "-v" { "--version".into() } else { sub }];
         args.extend(options.args);
@@ -126,6 +136,7 @@ pub fn run(args: Vec<String>) -> ! {
             runtime.block_on(session::serve(
                 registry,
                 options.workspace,
+                options.read_only_dirs,
                 options.ipc,
                 options.hot_reload_worker,
             ))

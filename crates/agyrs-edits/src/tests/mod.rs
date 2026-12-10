@@ -5,6 +5,7 @@ mod planning;
 mod proptest_invariants;
 mod regressions;
 mod revision_patch;
+mod symbol_and_format;
 mod transactions;
 mod validation;
 mod verify_and_syntax;

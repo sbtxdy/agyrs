@@ -704,6 +704,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone(), outside.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await

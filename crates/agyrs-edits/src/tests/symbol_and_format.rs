@@ -1,0 +1,310 @@
+use super::{TestDir, default_cfg};
+use crate::{EditServices, run_apply_edits_with_provider, run_apply_edits_with_services};
+use agyrs_core::AstAnalyzer;
+use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer_strict};
+use agyrs_core::rev::content_rev;
+use agyrs_outline::TreeSitterAstAnalyzer;
+use serde_json::json;
+use std::fs;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn replace_symbol_and_insert_symbol_before_after_preserve_eol_and_reject_conflicts() {
+    let dir = TestDir::new("symbol-ops");
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    let path = dir.path().join("lib.rs");
+
+    let initial = "\u{feff}pub fn alpha(x: i32) -> i32 {\r\n    x + 1\r\n}\r\n\r\npub fn beta(y: i32) -> i32 {\r\n    y * 2\r\n}\r\n";
+    fs::write(&path, initial.as_bytes()).expect("seed lib.rs");
+
+    // Multi-symbol edit on the same file: replace alpha + insert before beta + insert after beta.
+    let out = run_apply_edits_with_provider(
+        json!({
+            "edits": [
+                {
+                    "path": "lib.rs",
+                    "replace_symbol": "alpha",
+                    "replacement": "pub fn alpha(x: i32) -> i32 {\n    x + 10\n}"
+                },
+                {
+                    "path": "lib.rs",
+                    "insert_symbol": "beta",
+                    "insert": "before",
+                    "replacement": "// before beta"
+                },
+                {
+                    "path": "lib.rs",
+                    "insert_symbol": "beta",
+                    "insert": "after",
+                    "replacement": "pub fn gamma() -> i32 {\n    42\n}"
+                }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(!out.is_error, "multi symbol op failed: {}", out.text);
+
+    let after_bytes = fs::read(&path).expect("read lib.rs");
+    assert!(
+        after_bytes.starts_with(b"\xef\xbb\xbf"),
+        "UTF-8 BOM must be preserved"
+    );
+    let after_text = std::str::from_utf8(&after_bytes[3..]).expect("utf8");
+    let lf_count = after_text.matches('\n').count();
+    let crlf_count = after_text.matches("\r\n").count();
+    assert_eq!(
+        lf_count, crlf_count,
+        "all newlines must stay CRLF: {after_text:?}"
+    );
+    assert_eq!(
+        after_text,
+        "pub fn alpha(x: i32) -> i32 {\r\n    x + 10\r\n}\r\n\r\n// before beta\r\npub fn beta(y: i32) -> i32 {\r\n    y * 2\r\n}\r\npub fn gamma() -> i32 {\r\n    42\r\n}\r\n"
+    );
+
+    // Overlapping symbol operations on the same symbol must be rejected with [effects: none].
+    let overlap = run_apply_edits_with_provider(
+        json!({
+            "edits": [
+                {
+                    "path": "lib.rs",
+                    "replace_symbol": "beta",
+                    "replacement": "pub fn beta() {}"
+                },
+                {
+                    "path": "lib.rs",
+                    "insert_symbol": "beta",
+                    "insert": "before",
+                    "replacement": "// nope"
+                }
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(
+        overlap.is_error && overlap.text.contains("[effects: none]"),
+        "{}",
+        overlap.text
+    );
+
+    // Validation rejects mutually exclusive keys and mixing symbol ops with hunks on the same path.
+    for bad_edits in [
+        json!([{ "path": "lib.rs", "replace_symbol": "alpha", "target": "x", "replacement": "y" }]),
+        json!([{ "path": "lib.rs", "insert_symbol": "alpha", "replacement": "// doc" }]),
+        json!([{ "path": "lib.rs", "replace_symbol": "alpha", "insert_symbol": "beta", "insert": "before", "replacement": "x" }]),
+        json!([
+            { "path": "lib.rs", "replace_symbol": "alpha", "replacement": "pub fn alpha() {}" },
+            { "path": "lib.rs", "hunks": [{ "target": "y * 2", "replacement": "y * 3" }] }
+        ]),
+    ] {
+        let bad = run_apply_edits_with_provider(
+            json!({ "edits": bad_edits }),
+            dir.path(),
+            default_cfg(),
+            Some(Arc::clone(&analyzer)),
+        )
+        .await;
+        assert!(
+            bad.is_error,
+            "expected invalid symbol edit rejection: {}",
+            bad.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn format_flag_respects_profile_code_dry_run_preserves_bom_crlf_utf16_and_skips_on_error() {
+    let dir = TestDir::new("format-flag");
+    let bin_dir = dir.path().join("node_modules").join(".bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir .bin");
+    let biome_cmd = bin_dir.join("biome.cmd");
+    let flag_path = bin_dir.join("ran.flag");
+
+    fs::write(
+        &biome_cmd,
+        "@echo off\r\necho ran > \"%~dp0ran.flag\"\r\necho export const formatted = 1;\r\necho export const second = 2;\r\n",
+    )
+    .expect("write mock biome.cmd");
+
+    let ts_path = dir.path().join("subject.ts");
+    fs::write(&ts_path, b"\xef\xbb\xbfexport const raw=0;\r\n").expect("seed subject.ts");
+
+    // 1. `--profile code` (`command_execution_allowed: false`) rejects `format: true` when not dry_run.
+    let denied = run_apply_edits_with_services(
+        json!({
+            "format": true,
+            "edits": [{ "path": "subject.ts", "target": "raw=0", "replacement": "raw=1" }]
+        }),
+        dir.path(),
+        default_cfg(),
+        None,
+        EditServices {
+            command_execution_allowed: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        denied.is_error && denied.text.contains("[effects: none]"),
+        "expected profile code denial: {}",
+        denied.text
+    );
+    assert!(!flag_path.exists(), "formatter must not run when denied");
+    assert_eq!(
+        fs::read(&ts_path).expect("read untouched"),
+        b"\xef\xbb\xbfexport const raw=0;\r\n"
+    );
+
+    // 2. `format: true` + `dry_run: true` is allowed even under `--profile code` and skips spawning.
+    let dry = run_apply_edits_with_services(
+        json!({
+            "format": true,
+            "dry_run": true,
+            "edits": [{ "path": "subject.ts", "target": "raw=0", "replacement": "raw=1" }]
+        }),
+        dir.path(),
+        default_cfg(),
+        None,
+        EditServices {
+            command_execution_allowed: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        !dry.is_error,
+        "dry_run with format should succeed: {}",
+        dry.text
+    );
+    assert!(
+        dry.text.contains("[format: skipped in dry_run]"),
+        "missing dry_run format note: {}",
+        dry.text
+    );
+    assert!(!flag_path.exists(), "formatter must not run in dry_run");
+
+    // 3. Real `format: true` formats via workspace biome.cmd, preserves UTF-8 BOM + CRLF, and reports formatted rev.
+    let formatted_out = run_apply_edits_with_provider(
+        json!({
+            "format": true,
+            "edits": [{ "path": "subject.ts", "target": "raw=0", "replacement": "raw=1" }]
+        }),
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        !formatted_out.is_error,
+        "format edit failed: {}",
+        formatted_out.text
+    );
+    assert!(flag_path.exists(), "mock biome.cmd should have run");
+    let expected_norm = "export const formatted = 1;\nexport const second = 2;\n";
+    let expected_bytes = b"\xef\xbb\xbfexport const formatted = 1;\r\nexport const second = 2;\r\n";
+    assert_eq!(fs::read(&ts_path).expect("read formatted"), expected_bytes);
+    let expected_rev = content_rev(expected_norm);
+    assert!(
+        formatted_out
+            .text
+            .contains(&format!("[rev:{expected_rev}]")),
+        "reported rev must reflect formatted content ({expected_rev}): {}",
+        formatted_out.text
+    );
+
+    // 4. UTF-16LE with BOM + LF preservation when input was UTF-16LE + BOM + LF.
+    let u16_path = dir.path().join("u16.ts");
+    let u16_seed = encode_text_buffer_strict(
+        "export const u=1;\n",
+        DetectedEncoding::Utf16Le,
+        true,
+        "u16.ts",
+    )
+    .expect("encode utf16le");
+    fs::write(&u16_path, &u16_seed).expect("write u16.ts");
+    let u16_out = run_apply_edits_with_provider(
+        json!({
+            "format": true,
+            "edits": [{ "path": "u16.ts", "target": "u=1", "replacement": "u=2" }]
+        }),
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(!u16_out.is_error, "utf16 format failed: {}", u16_out.text);
+    let expected_u16 =
+        encode_text_buffer_strict(expected_norm, DetectedEncoding::Utf16Le, true, "u16.ts")
+            .expect("expected utf16le");
+    assert_eq!(fs::read(&u16_path).expect("read u16.ts"), expected_u16);
+
+    // 5. Failing formatter exits non-zero -> edit still commits pre-format bytes with `[format: skipped (...)]`.
+    fs::write(
+        &biome_cmd,
+        "@echo off\r\necho mock format syntax error 1>&2\r\nexit /b 2\r\n",
+    )
+    .expect("write failing biome.cmd");
+    let fallback_path = dir.path().join("fallback.ts");
+    fs::write(&fallback_path, "export const x=1;\n").expect("seed fallback.ts");
+    let skip_out = run_apply_edits_with_provider(
+        json!({
+            "format": true,
+            "edits": [{ "path": "fallback.ts", "target": "x=1", "replacement": "x=9" }]
+        }),
+        dir.path(),
+        default_cfg(),
+        None,
+    )
+    .await;
+    assert!(
+        !skip_out.is_error,
+        "formatter error must not fail edit: {}",
+        skip_out.text
+    );
+    assert!(
+        skip_out.text.contains("[format: skipped ("),
+        "expected skipped annotation: {}",
+        skip_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&fallback_path).expect("read fallback"),
+        "export const x=9;\n"
+    );
+}
+
+#[tokio::test]
+async fn api_impact_hint_recommends_analyze_diff_impact_and_keeps_cli_hint() {
+    let dir = TestDir::new("api-impact-hint");
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    fs::write(
+        dir.path().join("api.rs"),
+        "pub fn compute(val: i32) -> i32 {\n    val\n}\n",
+    )
+    .expect("seed api.rs");
+
+    let out = run_apply_edits_with_provider(
+        json!({
+            "edits": [{
+                "path": "api.rs",
+                "hunks": [{ "target": "val: i32", "replacement": "val: i64" }]
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("[api-impact:")
+            && out.text.contains("analyze(action: \"diff_impact\")")
+            && out.text.contains("agyrs diff-impact"),
+        "missing expected api-impact guidance: {}",
+        out.text
+    );
+}

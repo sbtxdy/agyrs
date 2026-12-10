@@ -16,8 +16,11 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs [MCP_OPTIONS]                                      Start unified MCP stdio server\n\
            agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
+           agyrs hook-pre-tool                                      PreToolUse read-only guard & snapshot hook (JSON stdin)\n\
            agyrs hook-post-tool                                     PostToolUse cache-invalidation hook (JSON stdin)\n\
+           agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
+           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 6-action AST analysis\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
            agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
@@ -92,6 +95,15 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) JSON to stdout.",
         ),
+        "hook-pre-tool" => Some(
+            "Usage: agyrs hook-pre-tool\n\
+             \n\
+             Reads PreToolUse hook JSON from stdin, enforces read-only directory policies, and captures\n\
+             pre-edit snapshots into PLUGIN_DATA. Writes `{\"decision\":\"allow\"}` or `{\"decision\":\"deny\",\"reason\":...}`.\n\
+             \n\
+             Options:\n\
+               -h, --help               Show this help",
+        ),
         "hook-post-tool" => Some(
             "Usage: agyrs hook-post-tool\n\
              \n\
@@ -99,6 +111,64 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              `agyrs mcp --ipc` session. Writes `{}` to stdout and fails open on errors.\n\
              \n\
              Options:\n\
+               -h, --help               Show this help",
+        ),
+        "hook-pre-invocation" => Some(
+            "Usage: agyrs hook-pre-invocation\n\
+             \n\
+             Reads PreInvocation hook JSON from stdin, delivers pending hook notices, and checks\n\
+             git drift on invocationNum=0. Writes `{}` or `injectSteps` JSON to stdout.\n\
+             \n\
+             Options:\n\
+               -h, --help               Show this help",
+        ),
+        "analyze" => Some(
+            "Usage: agyrs analyze --action <ACTION> [OPTIONS] [PATHS...]\n\
+                    agyrs analyze --json-stdin|--json-file <FILE> [OPTIONS]\n\
+             \n\
+             Unified static code analysis across 6 actions:\n\
+               diff_impact | dep_graph | affected_tests | symbol_refs | repo_map | pack_context\n\
+             \n\
+             Options:\n\
+               --action <ACTION>        Analysis action (or pass as first positional argument)\n\
+               -p, --path <PATH>        Target file or directory scope (repeatable; or positional [PATHS...])\n\
+               --base <REF>             Git ref or range (diff_impact/affected_tests/repo_map/pack_context)\n\
+               --staged, --cached       Inspect staged index changes\n\
+               --with-callers[=bool]    Include cross-file caller blast radius (diff_impact)\n\
+               --no-callers             Skip cross-file caller scan\n\
+               --with-tests[=bool]      Suggest affected tests (diff_impact)\n\
+               --max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)\n\
+               -d, --direction <DIR>    both (default) | deps | rdeps (dep_graph)\n\
+               --depth <N>              Dependency expansion hops (1..=5, default: 1)\n\
+               --cycles[=bool]          Run Tarjan SCC cycle detection (dep_graph)\n\
+               --no-cycles              Disable cycle detection\n\
+               --external[=bool]        Include external package imports (dep_graph)\n\
+               --exclude-tests[=bool]   Skip conventional test files\n\
+               --symbol <SYMBOL>        Target symbol name (symbol_refs)\n\
+               --def-file <FILE>        Defining file for symbol priority (symbol_refs)\n\
+               --imports[=bool]         Include import lines (symbol_refs)\n\
+               --no-imports             Hide import-only lines\n\
+               --max-results <N>        Max hits to return (1..=200, default: 40)\n\
+               --focus <PATH>           PageRank seed file or directory (repeatable; repo_map)\n\
+               --diff[=bool]            Seed from git diff (repo_map/pack_context)\n\
+               -m, --mode <MODE>        auto | signatures | names (repo_map)\n\
+               --max-files <N>          Max files to render (1..=200)\n\
+               --exported-only[=bool]   Prefer exported symbols only (repo_map)\n\
+               --all-symbols            Include non-exported symbols\n\
+               --include <GLOB>         Include glob filter (repeatable; pack_context)\n\
+               --exclude <GLOB>         Exclude glob filter (repeatable; pack_context)\n\
+               --from-deps[=<N>]        Expand dependency closure by N hops (1..=5, pack_context)\n\
+               --include-rdeps[=bool]   Also expand reverse dependents (pack_context)\n\
+               --compress <MODE>        none | deps | skeleton (pack_context)\n\
+               --line-numbers[=bool]    Prefix packed lines with numbers (pack_context)\n\
+               --no-line-numbers        Omit line numbers\n\
+               --cwd <DIR>              Repository root (default: current dir)\n\
+               --max-chars <N>          Character budget within max-bytes\n\
+               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
+               --json-file <FILE>       Read JSON payload ({action,...}) from file\n\
+               --json-stdin             Read JSON payload from stdin\n\
+               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
         "snapshot" => Some(
@@ -149,6 +219,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --path <FILE>            Limit diff or rollback to specific path(s) (repeatable)\n\
                --dry-run                Preview rollback without modifying disk\n\
                --force                  Overwrite manual changes on rollback\n\
+               --session-id <ID>        Optional checkpoint session scope ID\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --json-file <FILE>       Read checkpoint action JSON object from file\n\
                --json-stdin             Read checkpoint action JSON payload from stdin\n\
@@ -196,6 +267,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --kind <KIND>            Filter positional symbol slices by kind\n\
                -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
+               --skeleton-fallback      Return AST skeleton instead of truncated head when exceeding budget\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
@@ -217,7 +289,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                --fuzzy                  Rank file paths by basename, contiguous text and word initials (CLI only, top 5).\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
-               -t, --type <KIND>        text (default) | regex | glob | git\n\
+               -t, --type <KIND>        text (default) | regex | glob | git | fuzzy\n\\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\
                --kind <KIND>            Glob entry kind: file (default) | directory | all\n\
@@ -278,6 +350,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --dry-run                Validate and plan without modifying disk\n\
                --best-effort            Commit valid files even if others fail\n\
                --show-diff              Include compact unified diff in output\n\
+               --format                 Run project formatter on touched files after commit\n\
+               --session-id <ID>        Optional checkpoint session scope ID\n\
                --syntax-check <MODE>    Pre-commit AST syntax check: warn (default) | strict | off\n\
                --no-syntax-check        Shorthand for --syntax-check off\n\
                --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\

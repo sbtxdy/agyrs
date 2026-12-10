@@ -259,7 +259,7 @@ impl RepoHandle {
                         continue;
                     }
                     resolved_paths.push(upd.abs_path);
-                    state.files[upd.idx].fingerprint = upd.new_fp;
+                    state.files[upd.idx].fingerprint = loaded.fingerprint.unwrap_or(upd.new_fp);
                     state.files[upd.idx].decode_kind = loaded.decode_kind;
                     if let Some(text) = loaded.text {
                         let file_tri_est = loaded

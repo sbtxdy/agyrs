@@ -2,6 +2,7 @@
 
 pub(crate) mod cas;
 pub(crate) mod file_lock;
+pub(crate) mod formatter;
 pub(crate) mod fs_ops;
 pub(crate) mod identity;
 pub(crate) mod rollback;

@@ -1,0 +1,772 @@
+//! Antigravity lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreInvocation`, and `SessionStart` IPC parsing).
+
+mod ast_notice;
+mod git_drift;
+mod payload;
+
+#[cfg(test)]
+pub(crate) use payload::resolve_hook_post_tool_target;
+pub(crate) use payload::{
+    SESSION_START_STDIN_CAP, parse_session_start_ipc_context, read_hook_stdin,
+};
+
+use agyrs_core::SyntaxIssue;
+use agyrs_core::paths::{
+    canonicalize_best_effort, is_safe_private_storage_dir, normalize_msys_path,
+    resolve_checked_path, resolve_plugin_data_dir, short_path_hash, short_str_hash,
+    strip_windows_verbatim, to_posix_path,
+};
+use agyrs_edits::{
+    ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
+    commit_external_after_snapshot,
+};
+use ast_notice::{capture_pre_edit_ast, evaluate_post_edit_notice};
+use git_drift::{GitDriftFingerprint, compute_git_drift_fingerprint};
+use payload::{
+    HOOK_TOOL_STDIN_CAP, collect_safe_session_roots, extract_hook_conversation_id,
+    extract_hook_tool_name, hook_failed, resolve_hook_context_from_value,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::{Duration, timeout};
+
+const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
+const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const MAX_PENDING_SCAN_FILES: usize = 256;
+const MAX_NOTICE_LINES: usize = 6;
+const MAX_NOTICE_LINE_CHARS: usize = 320;
+const HOOK_STATE_DIR_NAME: &str = "hook-state";
+const ALLOW_JSON: &str = r#"{"decision":"allow"}"#;
+
+const PRE_TOOL_GUARDED_TOOLS: &[&str] = &[
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+];
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingHookState {
+    created_at_ms: u64,
+    ws_root: PathBuf,
+    target_path: PathBuf,
+    conversation_id: Option<String>,
+    before_snapshot: ExternalBeforeSnapshot,
+    before_syntax_issues: Option<Vec<SyntaxIssue>>,
+    before_exported_sigs: Option<Vec<(String, String)>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct NoticeQueue {
+    lines: Vec<String>,
+}
+
+fn resolve_safe_hook_state_dir(
+    ws_root: Option<&Path>,
+    state_dir_override: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = match state_dir_override {
+        Some(dir) => dir.to_path_buf(),
+        None => resolve_plugin_data_dir()?.join(HOOK_STATE_DIR_NAME),
+    };
+    if let Some(ws) = ws_root
+        && !is_safe_private_storage_dir(&dir, ws)
+    {
+        return None;
+    }
+    Some(dir)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hook state dir must be a real directory",
+        ));
+    }
+    Ok(())
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path missing parent directory",
+        ));
+    };
+    ensure_state_dir(parent)?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    write_bytes_atomic(path, &bytes)
+}
+
+fn consume_file_atomic(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let claimed = parent.join(format!("{file_name}.claim.{}.{seq}", std::process::id()));
+    fs::rename(path, &claimed).ok()?;
+    let text = fs::read_to_string(&claimed).ok();
+    let _ = fs::remove_file(&claimed);
+    text
+}
+
+fn cleanup_stale_pending_files(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.take(MAX_PENDING_SCAN_FILES).flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_pending = name_str.starts_with("pending-") && name_str.ends_with(".json");
+        let is_stale_tmp = name_str.contains(".tmp.") || name_str.contains(".claim.");
+        if !is_pending && !is_stale_tmp {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > PENDING_TTL)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn read_extra_read_only_dirs(state_dir: &Path, roots: &[&Path]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for root in roots {
+        let policy_path = state_dir.join(format!("policy-{}.json", short_path_hash(root)));
+        let Ok(meta) = fs::symlink_metadata(&policy_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&policy_path) else {
+            continue;
+        };
+        let Ok(arr) = serde_json::from_str::<Vec<String>>(&raw) else {
+            continue;
+        };
+        for item in arr {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_msys_path(trimmed);
+            let p = PathBuf::from(norm.as_ref());
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn normalized_target_key(path: &Path) -> String {
+    let canon = strip_windows_verbatim(canonicalize_best_effort(path));
+    let posix = to_posix_path(&canon.to_string_lossy());
+    if cfg!(windows) {
+        posix.to_ascii_lowercase()
+    } else {
+        posix
+    }
+}
+
+fn pending_keys_for(
+    conv_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    ws_root: &Path,
+    abs_target: &Path,
+) -> (Option<String>, String) {
+    let conv_part = conv_id.unwrap_or("");
+    let id_key = tool_call_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| short_str_hash(&format!("call\0{conv_part}\0{id}")));
+    let path_key = short_str_hash(&format!(
+        "path\0{conv_part}\0{}\0{}",
+        short_path_hash(ws_root),
+        normalized_target_key(abs_target)
+    ));
+    (id_key, path_key)
+}
+
+fn notice_conv_hash(conv_id: Option<&str>, ws_root: Option<&Path>) -> String {
+    if let Some(id) = conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+        short_str_hash(id)
+    } else if let Some(ws) = ws_root {
+        short_path_hash(ws)
+    } else {
+        short_str_hash("default")
+    }
+}
+
+fn clamp_notice_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= MAX_NOTICE_LINE_CHARS {
+        line.to_string()
+    } else {
+        let mut s: String = chars
+            .into_iter()
+            .take(MAX_NOTICE_LINE_CHARS.saturating_sub(3))
+            .collect();
+        s.push_str("...");
+        s
+    }
+}
+
+fn append_notice_line(state_dir: &Path, conv_hash: &str, line: String) {
+    let path = state_dir.join(format!("notice-{conv_hash}.json"));
+    let mut queue = consume_file_atomic(&path)
+        .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
+        .unwrap_or_default();
+    let clamped = clamp_notice_line(&line);
+    if !queue.lines.contains(&clamped) {
+        if queue.lines.len() >= MAX_NOTICE_LINES {
+            queue.lines.remove(0);
+        }
+        queue.lines.push(clamped);
+    }
+    let _ = write_json_atomic(&path, &queue);
+}
+
+pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path>) -> String {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return ALLOW_JSON.to_string();
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
+        return ALLOW_JSON.to_string();
+    };
+    if let Some(tool_name) = extract_hook_tool_name(&payload)
+        && !PRE_TOOL_GUARDED_TOOLS.contains(&tool_name)
+    {
+        return ALLOW_JSON.to_string();
+    }
+    let Some(ctx) = resolve_hook_context_from_value(&payload) else {
+        return ALLOW_JSON.to_string();
+    };
+
+    let state_dir = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override);
+    let extra_ro = if let Some(ref dir) = state_dir {
+        let mut policy_roots: Vec<&Path> = vec![ctx.ws_root.as_path()];
+        for r in &ctx.extra_roots {
+            policy_roots.push(r.as_path());
+        }
+        read_extra_read_only_dirs(dir, &policy_roots)
+    } else {
+        Vec::new()
+    };
+
+    if let Err(reason) = check_read_only_path(&ctx.ws_root, &ctx.target_path, &extra_ro) {
+        return json!({ "decision": "deny", "reason": reason }).to_string();
+    }
+
+    let Some(state_dir) = state_dir else {
+        return ALLOW_JSON.to_string();
+    };
+    cleanup_stale_pending_files(&state_dir);
+
+    let Ok(before_snapshot) = capture_external_before_blob(
+        &ctx.ws_root,
+        ctx.conversation_id.as_deref(),
+        &ctx.target_path,
+    ) else {
+        return ALLOW_JSON.to_string();
+    };
+
+    let abs_target = before_snapshot.path.clone();
+    let baseline = capture_pre_edit_ast(
+        &abs_target,
+        before_snapshot.existed,
+        before_snapshot.is_dir,
+        before_snapshot.link_target.is_some(),
+    );
+    let (id_key, path_key) = pending_keys_for(
+        ctx.conversation_id.as_deref(),
+        ctx.tool_call_id.as_deref(),
+        &ctx.ws_root,
+        &abs_target,
+    );
+    let key = id_key.unwrap_or(path_key);
+    let pending = PendingHookState {
+        created_at_ms: now_unix_ms(),
+        ws_root: ctx.ws_root,
+        target_path: abs_target,
+        conversation_id: ctx.conversation_id,
+        before_snapshot,
+        before_syntax_issues: baseline.issues,
+        before_exported_sigs: baseline.exported_sigs,
+    };
+    let _ = write_json_atomic(&state_dir.join(format!("pending-{key}.json")), &pending);
+    ALLOW_JSON.to_string()
+}
+
+fn consume_matching_pending(
+    state_dir: &Path,
+    conv_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    ws_root: &Path,
+    target_path: &Path,
+) -> Option<PendingHookState> {
+    let abs_target = if target_path.is_absolute() {
+        canonicalize_best_effort(target_path)
+    } else {
+        let joined = resolve_checked_path(&target_path.to_string_lossy(), ws_root).ok()?;
+        canonicalize_best_effort(&joined)
+    };
+    let (id_key, path_key) = pending_keys_for(conv_id, tool_call_id, ws_root, &abs_target);
+    if let Some(id_k) = id_key
+        && let Some(raw) = consume_file_atomic(&state_dir.join(format!("pending-{id_k}.json")))
+        && let Ok(parsed) = serde_json::from_str::<PendingHookState>(&raw)
+    {
+        return Some(parsed);
+    }
+    let raw = consume_file_atomic(&state_dir.join(format!("pending-{path_key}.json")))?;
+    serde_json::from_str::<PendingHookState>(&raw).ok()
+}
+
+fn finalize_pending_post_edit(dir: &Path, conv_override: Option<&str>, pending: PendingHookState) {
+    let eff_conv = conv_override.or(pending.conversation_id.as_deref());
+    let conv_hash = notice_conv_hash(eff_conv, Some(&pending.ws_root));
+    if let Some(notice) = evaluate_post_edit_notice(
+        &pending.ws_root,
+        &pending.target_path,
+        pending.before_syntax_issues.as_deref(),
+        pending.before_exported_sigs.as_deref(),
+    ) {
+        append_notice_line(dir, &conv_hash, notice);
+    }
+    let _ = commit_external_after_snapshot(
+        &pending.ws_root,
+        eff_conv,
+        &pending.target_path,
+        pending.before_snapshot,
+    );
+}
+
+pub(crate) async fn run_hook_post_tool_with(
+    raw: &str,
+    ipc_dir_override: Option<&Path>,
+    state_dir_override: Option<&Path>,
+) -> String {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+
+    if let Ok(payload) = serde_json::from_str::<Value>(trimmed) {
+        let Some(ctx) = resolve_hook_context_from_value(&payload) else {
+            return "{}".to_string();
+        };
+        let state_dir = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override);
+        if hook_failed(&payload["error"]) {
+            if let Some(ref dir) = state_dir {
+                let _ = consume_matching_pending(
+                    dir,
+                    ctx.conversation_id.as_deref(),
+                    ctx.tool_call_id.as_deref(),
+                    &ctx.ws_root,
+                    &ctx.target_path,
+                );
+            }
+            return "{}".to_string();
+        }
+        crate::ipc::client::notify_external_writes_in_dir(
+            &ctx.ws_root,
+            std::slice::from_ref(&ctx.target_path),
+            ipc_dir_override,
+        )
+        .await;
+        if let Some(ref dir) = state_dir
+            && let Some(pending) = consume_matching_pending(
+                dir,
+                ctx.conversation_id.as_deref(),
+                ctx.tool_call_id.as_deref(),
+                &ctx.ws_root,
+                &ctx.target_path,
+            )
+        {
+            finalize_pending_post_edit(dir, ctx.conversation_id.as_deref(), pending);
+        }
+        return "{}".to_string();
+    }
+
+    if let Some((ws_root, target_path)) = payload::resolve_hook_post_tool_target(trimmed) {
+        crate::ipc::client::notify_external_writes_in_dir(
+            &ws_root,
+            std::slice::from_ref(&target_path),
+            ipc_dir_override,
+        )
+        .await;
+        if let Some(dir) = resolve_safe_hook_state_dir(Some(&ws_root), state_dir_override)
+            && let Some(pending) =
+                consume_matching_pending(&dir, None, None, &ws_root, &target_path)
+        {
+            finalize_pending_post_edit(&dir, None, pending);
+        }
+    }
+    "{}".to_string()
+}
+
+pub(crate) async fn run_hook_pre_invocation_with(
+    raw: &str,
+    ipc_dir_override: Option<&Path>,
+    state_dir_override: Option<&Path>,
+) -> String {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
+        return "{}".to_string();
+    };
+    let invocation_num = payload.get("invocationNum").and_then(Value::as_u64);
+    let conv_id = extract_hook_conversation_id(&payload);
+    let ws_root = collect_safe_session_roots(&payload).into_iter().next();
+    let Some(state_dir) = resolve_safe_hook_state_dir(ws_root.as_deref(), state_dir_override)
+    else {
+        return "{}".to_string();
+    };
+    let conv_hash = notice_conv_hash(conv_id.as_deref(), ws_root.as_deref());
+
+    let mut notices = consume_file_atomic(&state_dir.join(format!("notice-{conv_hash}.json")))
+        .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
+        .map(|q| q.lines)
+        .unwrap_or_default();
+
+    if invocation_num == Some(0)
+        && let Some(ref ws) = ws_root
+        && let Some((repo_root, current_fp)) = compute_git_drift_fingerprint(ws)
+    {
+        let drift_path = state_dir.join(format!("drift-{conv_hash}.json"));
+        let prev_fp = fs::read_to_string(&drift_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<GitDriftFingerprint>(&raw).ok());
+        match prev_fp {
+            Some(prev) if prev != current_fp => {
+                let _ = write_json_atomic(&drift_path, &current_fp);
+                let _ = timeout(
+                    Duration::from_millis(40),
+                    crate::ipc::client::notify_external_writes_in_dir(
+                        &repo_root,
+                        std::slice::from_ref(&repo_root),
+                        ipc_dir_override,
+                    ),
+                )
+                .await;
+                notices.push(
+                    "[agyrs] External git/workspace state changed since the previous turn; re-check affected files before relying on prior reads."
+                        .to_string(),
+                );
+            }
+            Some(_) => {}
+            None => {
+                let _ = write_json_atomic(&drift_path, &current_fp);
+            }
+        }
+    }
+
+    if notices.is_empty() {
+        return "{}".to_string();
+    }
+    json!({
+        "injectSteps": [{
+            "systemMessage": {
+                "systemMessage": notices.join("\n")
+            }
+        }],
+        "terminationBehavior": ""
+    })
+    .to_string()
+}
+
+pub(crate) async fn run_hook_pre_tool_cli() -> String {
+    let raw = read_hook_stdin(Duration::from_millis(500), HOOK_TOOL_STDIN_CAP).await;
+    run_hook_pre_tool_sync(&raw, None)
+}
+
+pub(crate) async fn run_hook_post_tool_cli() -> String {
+    let raw = read_hook_stdin(Duration::from_millis(500), HOOK_TOOL_STDIN_CAP).await;
+    run_hook_post_tool_with(&raw, None, None).await
+}
+
+pub(crate) async fn run_hook_pre_invocation_cli() -> String {
+    let raw = read_hook_stdin(Duration::from_millis(500), SESSION_START_STDIN_CAP).await;
+    run_hook_pre_invocation_with(&raw, None, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agyrs_core::paths::normalize_lexical;
+
+    struct HookSandbox(PathBuf);
+
+    impl HookSandbox {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("agyrs-hook-{label}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create sandbox");
+            Self(dir)
+        }
+    }
+
+    impl Drop for HookSandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn pre_tool_fast_allows_non_edit_tools_and_denies_policy_read_only_dirs() {
+        let sb = HookSandbox::new("pre");
+        let ws = sb.0.join("repo");
+        let locked = ws.join("frozen");
+        let state = sb.0.join("state");
+        fs::create_dir_all(&locked).expect("mkdir locked");
+        fs::create_dir_all(&state).expect("mkdir state");
+        let target = locked.join("spec.md");
+        fs::write(&target, "locked").expect("write target");
+
+        let policy_path = state.join(format!("policy-{}.json", short_path_hash(&ws)));
+        write_json_atomic(&policy_path, &vec![locked.to_string_lossy().into_owned()])
+            .expect("write policy");
+
+        let non_edit = json!({
+            "cwd": ws,
+            "toolCall": { "id": "c1", "name": "read_file", "args": { "Path": target } }
+        })
+        .to_string();
+        assert_eq!(run_hook_pre_tool_sync(&non_edit, Some(&state)), ALLOW_JSON);
+
+        let blocked = json!({
+            "cwd": ws,
+            "toolCall": { "id": "c2", "name": "write_to_file", "args": { "TargetFile": target } }
+        })
+        .to_string();
+        let denied: Value =
+            serde_json::from_str(&run_hook_pre_tool_sync(&blocked, Some(&state))).expect("json");
+        assert_eq!(denied["decision"], "deny");
+        assert!(
+            denied["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("read-only directory")),
+            "unexpected deny reason: {denied}"
+        );
+
+        let git_edit = json!({
+            "cwd": ws,
+            "toolCall": { "id": "c3", "name": "edit_file", "args": { "path": ".git/config" } }
+        })
+        .to_string();
+        let denied_git: Value =
+            serde_json::from_str(&run_hook_pre_tool_sync(&git_edit, Some(&state))).expect("json");
+        assert_eq!(denied_git["decision"], "deny");
+        assert!(
+            denied_git["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains(".git"))
+        );
+
+        assert_eq!(
+            run_hook_pre_tool_sync("{bad json", Some(&state)),
+            ALLOW_JSON
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_post_and_pre_invocation_surface_syntax_sig_and_git_drift_notices() {
+        let sb = HookSandbox::new("flow");
+        let ws = sb.0.join("repo");
+        let state = sb.0.join("state");
+        fs::create_dir_all(ws.join(".git/refs/heads")).expect("mkdir .git");
+        fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        fs::create_dir_all(&state).expect("mkdir state");
+        fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+        fs::write(ws.join(".git/refs/heads/main"), "11111111111111111111\n").expect("write ref");
+        fs::write(ws.join(".git/index"), b"idx1").expect("write index");
+
+        let lib_rs = ws.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            "pub fn greet(name: &str) -> usize {\n    name.len()\n}\n",
+        )
+        .expect("write lib.rs");
+
+        // 1. Baseline PreInvocation on invocationNum=0 saves git fingerprint silently.
+        let pre_inv_0 = json!({
+            "invocationNum": 0,
+            "conversationId": "conv-flow",
+            "workspacePaths": [ws]
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_pre_invocation_with(&pre_inv_0, None, Some(&state)).await,
+            "{}"
+        );
+
+        // 2. Failed PostToolUse discards pending state without writing notices.
+        let fail_pre = json!({
+            "conversationId": "conv-flow",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "id": "call-fail",
+                "name": "edit_file",
+                "args": { "Path": lib_rs }
+            }
+        })
+        .to_string();
+        assert_eq!(run_hook_pre_tool_sync(&fail_pre, Some(&state)), ALLOW_JSON);
+        let fail_post = json!({
+            "conversationId": "conv-flow",
+            "workspacePaths": [ws],
+            "error": "edit failed",
+            "toolCall": {
+                "id": "call-fail",
+                "name": "edit_file",
+                "args": { "Path": lib_rs }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_post_tool_with(&fail_post, None, Some(&state)).await,
+            "{}"
+        );
+        assert_eq!(
+            run_hook_pre_invocation_with(&pre_inv_0, None, Some(&state)).await,
+            "{}"
+        );
+
+        // 3. PreToolUse snapshots before-state, then external edit breaks syntax & changes sig.
+        let pre_tool = json!({
+            "conversationId": "conv-flow",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "id": "call-1",
+                "name": "replace_file_content",
+                "args": { "AbsolutePath": lib_rs }
+            }
+        })
+        .to_string();
+        assert_eq!(run_hook_pre_tool_sync(&pre_tool, Some(&state)), ALLOW_JSON);
+
+        fs::write(
+            &lib_rs,
+            "pub fn greet(name: &str, ex: bool) -> usize {\n    (\n}\n",
+        )
+        .expect("write broken lib.rs");
+        let post_tool = json!({
+            "conversationId": "conv-flow",
+            "workspacePaths": [ws],
+            "toolCall": {
+                "id": "call-1",
+                "name": "replace_file_content",
+                "args": { "AbsolutePath": lib_rs }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_post_tool_with(&post_tool, None, Some(&state)).await,
+            "{}"
+        );
+
+        // 4. PreInvocation with invocationNum=1 consumes notice without triggering drift check.
+        fs::write(ws.join(".git/refs/heads/main"), "22222222222222222222\n").expect("bump ref");
+        let pre_inv_1 = json!({
+            "invocationNum": 1,
+            "conversationId": "conv-flow",
+            "workspacePaths": [ws]
+        })
+        .to_string();
+        let out_1: Value = serde_json::from_str(
+            &run_hook_pre_invocation_with(&pre_inv_1, None, Some(&state)).await,
+        )
+        .expect("json");
+        let msg_1 = out_1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("notice msg");
+        assert!(msg_1.contains("net-new syntax error"), "msg_1={msg_1}");
+        assert!(msg_1.contains("greet [sig changed]"), "msg_1={msg_1}");
+        assert!(!msg_1.contains("External git"), "msg_1={msg_1}");
+
+        // 5. Subsequent invocationNum=0 detects git ref drift and resets baseline.
+        let out_2: Value = serde_json::from_str(
+            &run_hook_pre_invocation_with(&pre_inv_0, None, Some(&state)).await,
+        )
+        .expect("json");
+        let msg_2 = out_2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("drift msg");
+        assert!(
+            msg_2.contains("External git/workspace state changed"),
+            "msg_2={msg_2}"
+        );
+        assert_eq!(
+            run_hook_pre_invocation_with(&pre_inv_0, None, Some(&state)).await,
+            "{}"
+        );
+    }
+
+    #[test]
+    fn parse_session_start_ipc_context_filters_unsafe_dirs_and_keeps_conversation_id() {
+        let sb = HookSandbox::new("sess");
+        let ws = sb.0.join("project");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        let win_dir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let raw = json!({
+            "conversationId": "conv-123",
+            "workspacePaths": [ws, win_dir, sb.0.join("missing")],
+            "cwd": ws
+        })
+        .to_string();
+        let (roots, cid) = parse_session_start_ipc_context(&raw);
+        assert_eq!(roots, vec![normalize_lexical(&ws)]);
+        assert_eq!(cid.as_deref(), Some("conv-123"));
+    }
+}

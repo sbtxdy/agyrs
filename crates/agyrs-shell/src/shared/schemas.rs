@@ -16,17 +16,17 @@ use crate::shared::tools::{
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
-const DESC_MERGE_STDERR: &str = "Merge stderr.";
-const DESC_STRIP_ANSI: &str = "Strip ANSI (default true).";
-const DESC_OUTPUT_ENC: &str = "Decoder for both streams.";
-const DESC_TAIL_LINES: &str = "Last N lines.";
-const DESC_FILTER_REGEX: &str = "RE2 filter.";
-const DESC_CONTEXT_LINES: &str = "Context lines.";
-const DESC_CASE_SENSITIVE: &str = "Case-sensitive (default true).";
-const DESC_INCLUDE_CMD: &str = "Include command.";
-const DESC_STDIN_FULL: &str = "UTF-8 stdin (<=1 MiB, closed after write).";
-const DESC_SHELL_FULL: &str = "bash (default)|pwsh|python (Windows).";
-const DESC_CWD_FULL: &str = "Working dir (abs path).";
+const DESC_MERGE_STDERR: &str = "Combine stderr into stdout.";
+const DESC_STRIP_ANSI: &str = "Strip ANSI escapes (default true).";
+const DESC_OUTPUT_ENC: &str = "Text decoding for both streams.";
+const DESC_TAIL_LINES: &str = "Return only the last N lines.";
+const DESC_FILTER_REGEX: &str = "RE2 regex line filter.";
+const DESC_CONTEXT_LINES: &str = "Context lines around matches.";
+const DESC_CASE_SENSITIVE: &str = "Case-sensitive matching (default true).";
+const DESC_INCLUDE_CMD: &str = "Include the original command.";
+const DESC_STDIN_FULL: &str = "UTF-8 stdin written then closed (<=1 MiB).";
+const DESC_SHELL_FULL: &str = "Shell runtime: bash (default), pwsh, or python.";
+const DESC_CWD_FULL: &str = "Working directory (absolute path).";
 
 struct Obj(Map<String, Value>);
 
@@ -105,12 +105,12 @@ impl Obj {
     }
 
     fn stream(self) -> Self {
-        self.enm("stream", &["stdout", "stderr", "both"], "Stream.")
+        self.enm("stream", &["stdout", "stderr", "both"], "Stream to read.")
     }
 
     fn offsets(self) -> Self {
-        self.int_min("offset_bytes", 0, "Stdout/merged offset.")
-            .int_min("stderr_offset_bytes", 0, "Stderr offset.")
+        self.int_min("offset_bytes", 0, "Byte offset in stdout or merged stream.")
+            .int_min("stderr_offset_bytes", 0, "Byte offset in stderr.")
     }
 
     fn timeout(self, desc: &str) -> Self {
@@ -118,7 +118,7 @@ impl Obj {
     }
 
     fn exec_target(self, timeout_desc: &str) -> Self {
-        self.nonempty("command", "Source.")
+        self.nonempty("command", "Command text to execute.")
             .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
             .p(
                 "stdin",
@@ -126,7 +126,7 @@ impl Obj {
             )
             .str("cwd", DESC_CWD_FULL)
             .timeout(timeout_desc)
-            .bool("login", "Bash login (-lc).")
+            .bool("login", "Run bash as login shell (-lc).")
     }
 
     fn finish(self, desc: Option<&str>, required: &[&str]) -> Value {
@@ -168,7 +168,7 @@ fn prop_arr(min: usize, max: usize, items: Value, desc: &str) -> Value {
 
 fn exec_options_schema() -> Value {
     Obj::new()
-        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, "Tail bytes.")
+        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, "Max trailing bytes.")
         .int("tail_lines", 1, MAX_TAIL_LINES as u64, DESC_TAIL_LINES)
         .str_len("filter_regex", 1, MAX_PATTERN_LENGTH, DESC_FILTER_REGEX)
         .int(
@@ -183,22 +183,22 @@ fn exec_options_schema() -> Value {
             "max_output_bytes",
             1,
             OUTPUT_CAP_BYTES as u64,
-            "Head bytes.",
+            "Max leading bytes.",
         )
         .bool("merge_stderr", DESC_MERGE_STDERR)
         .verify_compact(
-            "Build/test summary + first error; keeps log_id. Excludes filter_regex/tail_*.",
+            "Compact build/test summary + first error (keeps log_id; excludes filter_regex/tail_*).",
         )
         .bool(
             "digest",
-            "JSON/CSV/text digest; keeps log_id. Excludes verify_compact/filter_regex/tail_*.",
+            "JSON/CSV/text summary (keeps log_id; excludes verify_compact/filter_regex/tail_*).",
         )
         .enm(
             "encoding",
             &["auto", "utf-16le", "gb18030"],
             DESC_OUTPUT_ENC,
         )
-        .build_desc(&format!("Per-stream preview (1-{OUTPUT_CAP_BYTES} B)."))
+        .build_desc(&format!("Per-stream output preview limits (1-{OUTPUT_CAP_BYTES} B)."))
 }
 
 fn exec_options_schema_compact() -> Value {
@@ -206,7 +206,7 @@ fn exec_options_schema_compact() -> Value {
     if let Some(obj) = schema.as_object_mut() {
         obj.insert(
             "description".to_string(),
-            json!("Item overrides (same fields as top-level options)."),
+            json!("Per-item option overrides (same fields as top-level options)."),
         );
         if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
             for val in props.values_mut() {
@@ -228,18 +228,23 @@ fn job_start_options_schema() -> Value {
             &["auto", "utf-16le", "gb18030"],
             DESC_OUTPUT_ENC,
         )
-        .build_desc("Capture/decoding options.")
+        .build_desc("Stream capture and decoding options.")
 }
 
 fn log_options_schema() -> Value {
     Obj::new()
-        .int("tail_bytes", 1, OUTPUT_CAP_BYTES as u64, "Tail/page bytes.")
+        .int(
+            "tail_bytes",
+            1,
+            OUTPUT_CAP_BYTES as u64,
+            "Max trailing or page bytes.",
+        )
         .int("tail_lines", 1, MAX_TAIL_LINES as u64, DESC_TAIL_LINES)
         .str_len(
             "filter_regex",
             1,
             MAX_PATTERN_LENGTH,
-            "RE2 filter (forward from 0 unless tail_* set).",
+            "RE2 regex filter (scans forward from offset 0 unless tail_* is set).",
         )
         .int(
             "context_lines",
@@ -258,44 +263,44 @@ fn log_options_schema() -> Value {
             "max_matches",
             1,
             MAX_MATCHES_CAP as u64,
-            "Max matches (default 100).",
+            "Max regex matches to return (default 100).",
         )
-        .verify_compact("Build/test summary + first error. Excludes filter_regex/tail_*.")
+        .verify_compact("Compact build/test summary + first error (excludes filter_regex/tail_*).")
         .bool(
             "digest",
-            "JSON/CSV/text digest. Excludes verify_compact/filter_regex/tail_*/offsets.",
+            "JSON/CSV/text summary (excludes verify_compact/filter_regex/tail_*/offsets).",
         )
-        .build_desc("Byte page, tail, or RE2 filter.")
+        .build_desc("Byte paging, tailing, or RE2 filtering options.")
 }
 
 fn readiness_schema(include_wait_ms: bool, compact: bool, desc: &str) -> Value {
     let pick = |l: &'static str| if compact { "" } else { l };
     let abort_item = json!({ "type": "string", "minLength": 1, "maxLength": MAX_PATTERN_LENGTH });
     let mut obj = Obj::new()
-        .str_len("text", 1, MAX_PATTERN_LENGTH, pick("Literal or RE2 marker."))
-        .int("port", 1, u64::from(MAX_PORT), pick("Owned TCP port."))
+        .str_len("text", 1, MAX_PATTERN_LENGTH, pick("Literal or RE2 readiness marker."))
+        .int("port", 1, u64::from(MAX_PORT), pick("TCP port owned by the job."))
         .p(
             "abort_on_text",
             if compact {
                 json!({ "type": "array", "minItems": 1, "maxItems": MAX_ABORT_TEXT_ITEMS, "items": abort_item })
             } else {
-                prop_arr(1, MAX_ABORT_TEXT_ITEMS, abort_item, "Abort markers.")
+                prop_arr(1, MAX_ABORT_TEXT_ITEMS, abort_item, "Markers that abort waiting early.")
             },
         )
         .bool(
             "abort_on_error",
-            pick("Abort on first build/test/panic error."),
+            pick("Abort early on first build, test, or panic error."),
         )
-        .bool("line_end", pick("Match full line."))
-        .bool("regex", pick("RE2 mode."))
-        .enm("stream", &["stdout", "stderr", "both"], pick("Stream."))
+        .bool("line_end", pick("Match a full line."))
+        .bool("regex", pick("Interpret text as an RE2 regex."))
+        .enm("stream", &["stdout", "stderr", "both"], pick("Stream to watch."))
         .bool("case_sensitive", pick(DESC_CASE_SENSITIVE));
     if include_wait_ms {
         obj = obj.int(
             "wait_ms",
             1,
             MAX_JOB_WAIT_MS,
-            format!("Wait ms (default {DEFAULT_JOB_WAIT_MS})."),
+            format!("Max wait in ms (default {DEFAULT_JOB_WAIT_MS})."),
         );
     }
     obj.build_desc(desc)
@@ -323,10 +328,10 @@ fn tool_entry(
 /// Build base MCP `tools/list` definitions for all seven tools (without `_meta`, applied per [`ToolFilter`]).
 fn build_base_tool_definitions() -> Vec<Value> {
     let fg_timeout_desc = format!(
-        "Lifetime ms (default {DEFAULT_TIMEOUT_MS}). Handoff keeps only explicit timeouts."
+        "Timeout in ms (default {DEFAULT_TIMEOUT_MS}); handoff keeps only explicit timeouts."
     );
     let wait_ms_desc =
-        format!("Wait ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
+        format!("Max wait in ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 
     const NODE_ID_PATTERN: &str = "^[A-Za-z_][A-Za-z0-9_]*$";
     let node_id_item =
@@ -339,20 +344,20 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 "minLength": 1,
                 "maxLength": 32,
                 "pattern": NODE_ID_PATTERN,
-                "description": "Node ID ($OUT_<id>/$FILE_<id>).",
+                "description": "Node ID for $OUT_<id> / $FILE_<id>.",
             }),
         )
-        .bool("raw_file", "Raw stdout in FILE_<id>.")
-        .str_len("name", 1, 64, "Label.")
-        .nonempty("command", "Source.")
+        .bool("raw_file", "Expose raw stdout path as $FILE_<id>.")
+        .str_len("name", 1, 64, "Display label.")
+        .nonempty("command", "Command text to execute.")
         .p(
             "stdin",
-            json!({ "type": "string", "maxLength": MAX_STDIN_BYTES, "description": "Item UTF-8 stdin (closed after write)." }),
+            json!({ "type": "string", "maxLength": MAX_STDIN_BYTES, "description": "Per-item UTF-8 stdin (closed after write)." }),
         )
-        .str("cwd", "Item cwd override.")
-        .enm("shell", &RUNTIME_NAMES, "Item shell override.")
-        .timeout("Item lifetime ms.")
-        .bool("login", "Item bash login.")
+        .str("cwd", "Working directory override.")
+        .enm("shell", &RUNTIME_NAMES, "Shell runtime override.")
+        .timeout("Timeout in ms for this item.")
+        .bool("login", "Run bash as login shell (-lc).")
         .p("options", exec_options_schema_compact())
         .p(
             "after",
@@ -360,7 +365,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 1,
                 MAX_BATCH_COMMANDS - 1,
                 node_id_item.clone(),
-                "Wait for succeeded IDs.",
+                "Wait for these node IDs to succeed.",
             ),
         )
         .p(
@@ -369,7 +374,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 1,
                 MAX_BATCH_COMMANDS - 1,
                 node_id_item,
-                "Wait for settled IDs.",
+                "Wait for these node IDs to settle.",
             ),
         )
         .build_req(&["command"]);
@@ -377,7 +382,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_BATCH_COMMANDS,
-        "description": "Commands (optional DAG); item fields override defaults.",
+        "description": "Commands to run (optional DAG); item fields override defaults.",
         "items": batch_item,
     });
 
@@ -385,7 +390,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec",
             "Run foreground command",
-            "Run in a fresh shell. For builds use options.verify_compact (keeps log_id). On handoff use job_wait/log_read.",
+            "Run a command in a fresh shell. Use options.verify_compact for builds (keeps log_id); handoffs use job_wait/log_read.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target(&fg_timeout_desc)
@@ -394,14 +399,14 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     "foreground_wait_ms",
                     0,
                     FOREGROUND_MS,
-                    "Foreground wait ms before handoff as job_id.",
+                    "Max wait in ms before handing off as job_id.",
                 )
                 .build_req(&["command"]),
         ),
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-16 commands (concurrency 8, optional DAG via $OUT_<id>/$FILE_<id>). Failures set ok=false + failure_summary.",
+            "Run 1-16 commands in parallel (up to 8 concurrent; optional DAG via $OUT_<id>/$FILE_<id>). Failures set ok=false and failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
@@ -411,104 +416,104 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     MAX_CONCURRENCY as u64,
                     "Max concurrent commands.",
                 )
-                .bool("omit_passing_output", "Omit passing output (keeps log_id).")
-                .bool("fail_fast", "Abort in-flight & skip remaining items after a failure.")
+                .bool("omit_passing_output", "Omit output on passing items (keeps log_id).")
+                .bool("fail_fast", "Abort running items and skip remaining ones after a failure.")
                 .int(
                     "foreground_wait_ms",
                     QUEUE_FLOOR_MS + 1,
                     FOREGROUND_MS,
-                    "Shared wait budget ms.",
+                    "Shared foreground wait budget in ms.",
                 )
                 .str("cwd", DESC_CWD_FULL)
                 .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
                 .timeout(&fg_timeout_desc)
-                .bool("login", "Bash login (-lc).")
+                .bool("login", "Run bash as login shell (-lc).")
                 .p("options", exec_options_schema())
                 .build_req(&["commands"]),
         ),
         tool_entry(
             "job_start",
             "Start background job",
-            "Start background job returning job_id; optional text/port wait.",
+            "Start a background job returning job_id, with optional text/port readiness wait.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
-                .exec_target("Lifetime ms (omit for unlimited).")
+                .exec_target("Timeout in ms (omit for unlimited).")
                 .p("options", job_start_options_schema())
                 .p(
                     "ready",
-                    readiness_schema(true, false, "Startup text/port wait."),
+                    readiness_schema(true, false, "Optional startup text or port readiness check."),
                 )
                 .build_req(&["command"]),
         ),
         tool_entry(
             "log_read",
             "Read log",
-            "Read a snapshot, byte page, tail or RE2 matches by job_id or log_id.",
+            "Read a snapshot, byte page, tail, or RE2 matches by job_id or log_id.",
             READ_ONLY_ANNOTATIONS,
             Obj::new()
-                .nonempty("job_id", "Job ID.")
+                .nonempty("job_id", "Target job ID.")
                 .nonempty("log_id", "Retained log ID.")
                 .stream()
                 .offsets()
                 .p("options", log_options_schema())
                 .bool("include_command", DESC_INCLUDE_CMD)
-                .bool("include_output", "Include output (default true).")
+                .bool("include_output", "Include captured output (default true).")
                 .build(),
         ),
         tool_entry(
             "job_wait",
             "Wait for job",
-            "Wait for exit, output, or readiness (use log_read for snapshots/paging).",
+            "Wait for exit, new output, or readiness (use log_read for snapshots and paging).",
             READ_ONLY_ANNOTATIONS,
             Obj::new()
-                .nonempty("job_id", "Job ID.")
+                .nonempty("job_id", "Target job ID.")
                 .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
                 .offsets()
                 .p(
                     "ready",
-                    readiness_schema(false, true, "Text/port readiness; aborts early on exit or abort_on_error/abort_on_text."),
+                    readiness_schema(false, true, "Text/port readiness; aborts early on exit, abort_on_error, or abort_on_text."),
                 )
-                .bool("wait_for_output", "Wait for output written after this call begins.")
+                .bool("wait_for_output", "Wait for new output written after this call begins.")
                 .bool(
                     "include_output",
-                    "Include output (default !ready; auto-tail on fail/timeout).",
+                    "Include output (defaults to true unless ready is set; auto-tails on fail/timeout).",
                 )
-                .verify_compact("Compact exited build/test logs + first-error context.")
+                .verify_compact("Compact summary and first-error context for exited build/test logs.")
                 .build_req(&["job_id"]),
         ),
         tool_entry(
             "job_list",
             "List jobs",
-            "List session jobs and totals.",
+            "List session jobs and active counts.",
             READ_ONLY_ANNOTATIONS,
             Obj::new()
                 .enm(
                     "status",
                     &["running", "completed", "failed", "all"],
-                    "Status filter.",
+                    "Filter by status.",
                 )
-                .str("cwd", "Cwd filter.")
+                .str("cwd", "Filter by working directory.")
                 .bool("include_logs", "Include retained logs.")
                 .build(),
         ),
         tool_entry(
             "job_kill",
             "Stop job tree",
-            "Stop job tree (graceful_ms tries soft stop; discard frees metadata/spills).",
+            "Stop a job process tree (graceful_ms tries soft stop; discard frees metadata and logs).",
             MUTATING_ANNOTATIONS,
             Obj::new()
-                .nonempty("job_id", "Job ID.")
+                .nonempty("job_id", "Target job ID.")
                 .p(
                     "job_ids",
                     prop_arr(
                         1,
                         MAX_BATCH_COMMANDS,
                         json!({ "type": "string", "minLength": 1 }),
-                        "Distinct job IDs.",
+                        "Distinct job IDs to stop.",
                     ),
                 )
-                .int("graceful_ms", 0, MAX_GRACEFUL_MS, "Graceful wait ms.")
-                .bool("discard", "Free metadata/spills.")
+                .int("graceful_ms", 0, MAX_GRACEFUL_MS, "Graceful wait in ms before force kill.")
+                .bool("discard", "Free job metadata and spill logs.")
                 .build(),
         ),
     ]
@@ -613,7 +618,9 @@ mod tests {
         let job_wait = tool_definition_by_name("job_wait").expect("job_wait must exist");
         assert_eq!(
             job_wait["inputSchema"]["properties"]["include_output"]["description"],
-            json!("Include output (default !ready; auto-tail on fail/timeout).")
+            json!(
+                "Include output (defaults to true unless ready is set; auto-tails on fail/timeout)."
+            )
         );
     }
 

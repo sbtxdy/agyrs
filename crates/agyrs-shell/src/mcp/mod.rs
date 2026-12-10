@@ -1,5 +1,5 @@
 //! Tier 6 MCP stdio JSON-RPC 2.0 protocol server, seven-tool strict schemas, workspace
-//! `roots/list` resolver, rate-limited progress heartbeats, and `agyrs-shell-guide` prompt.
+//! `roots/list` resolver, rate-limited progress heartbeats, and `agyrs-edit-shell-guide` prompt.
 
 mod progress;
 mod resources;
@@ -9,6 +9,7 @@ mod server;
 mod stdio;
 mod workspace;
 mod workspace_roots;
+mod workspace_select;
 
 #[cfg(test)]
 pub(crate) use agyrs_core::mcp_proto::PROTOCOL_VERSION_2026;

@@ -16,6 +16,7 @@ use super::engine::{
 use super::glob_filter::{
     build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
 };
+pub(crate) use super::indexed_fuzzy::try_run_indexed_fuzzy;
 pub(crate) use super::indexed_glob::{
     align_indexed_sub_prefix, effective_repo_seed, eligible_repo_sub_prefix,
     eligible_repo_sub_prefix_fast, query_requires_cold_scan, try_run_indexed_glob,

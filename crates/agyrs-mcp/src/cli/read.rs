@@ -1,6 +1,7 @@
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, parse_encoding_flag, resolve_cli_cwd, split_flag,
-    take_int_flag, take_value, try_forward_cli_ipc, unknown_option_error,
+    CliOutcome, CommonCliFlags, insert_opt, parse_encoding_flag, parse_inline_bool_flag,
+    resolve_cli_cwd, split_flag, take_int_flag, take_value, try_forward_cli_ipc,
+    unknown_option_error,
 };
 use agyrs_outline::MAX_SLICE_CONTEXT_LINES;
 use serde_json::{Map, Value, json};
@@ -139,6 +140,7 @@ pub(super) async fn run_read_cli(
     let mut common = CommonCliFlags::new();
     let mut slices = Vec::new();
     let mut encoding = None;
+    let mut skeleton_fallback = None;
     let mut context_lines = None;
     let mut kind = None;
     let mut i = 0;
@@ -157,6 +159,9 @@ pub(super) async fn run_read_cli(
             "--encoding" => {
                 let raw = take_value(args, &mut i, inline, flag)?;
                 encoding = Some(parse_encoding_flag(&raw)?.1);
+            }
+            "--skeleton-fallback" => {
+                skeleton_fallback = Some(parse_inline_bool_flag(flag, inline)?);
             }
             "-C" | "--context" => {
                 context_lines = Some(take_int_flag(
@@ -211,6 +216,7 @@ pub(super) async fn run_read_cli(
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
     insert_opt(&mut payload, "encoding", encoding);
+    insert_opt(&mut payload, "skeleton_fallback", skeleton_fallback);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
     if let Some(out) =
@@ -504,5 +510,36 @@ mod tests {
             "stderr: {}",
             err.stderr
         );
+    }
+
+    #[tokio::test]
+    async fn run_read_cli_accepts_skeleton_fallback_flag() {
+        let dir = std::env::temp_dir().join(format!("agyrs-read-skel-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("big.rs");
+        let mut src = String::from("pub fn first_fn() -> usize { 1 }\n");
+        for i in 0..40 {
+            src.push_str(&format!("pub fn pad_{i}() -> usize {{ {i} }}\n"));
+        }
+        std::fs::write(&file, &src).expect("write");
+
+        let out = run_read_cli(
+            &[
+                "--cwd".into(),
+                dir.to_string_lossy().into_owned(),
+                "--skeleton-fallback".into(),
+                "--max-chars".into(),
+                "260".into(),
+                "big.rs".into(),
+            ],
+            None,
+        )
+        .await
+        .expect("read --skeleton-fallback ok");
+        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+        assert!(out.stdout.contains("first_fn"), "stdout: {}", out.stdout);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -118,6 +118,8 @@ fn take_edit_value(
                 | "--dry-run"
                 | "--best-effort"
                 | "--show-diff"
+                | "--format"
+                | "--session-id"
                 | "--strict-rev"
                 | "--syntax-check"
                 | "--no-syntax-check"
@@ -151,6 +153,8 @@ async fn prepare_apply_cli(
     let mut dry_run: Option<bool> = None;
     let mut best_effort: Option<bool> = None;
     let mut show_diff: Option<bool> = None;
+    let mut format: Option<bool> = None;
+    let mut session_id: Option<String> = None;
     let mut syntax_check: Option<SyntaxCheckMode> = None;
     let mut rollback_on_verify_fail: Option<bool> = None;
     let mut strict_rev: Option<bool> = None;
@@ -197,6 +201,12 @@ async fn prepare_apply_cli(
             }
             "--show-diff" => {
                 show_diff = Some(parse_inline_bool_flag("--show-diff", inline_val)?);
+            }
+            "--format" => {
+                format = Some(parse_inline_bool_flag("--format", inline_val)?);
+            }
+            "--session-id" => {
+                session_id = Some(take_edit_value(args, &mut i, inline_val, flag)?);
             }
             "--syntax-check" => {
                 syntax_check = Some(take_enum_flag(
@@ -306,11 +316,14 @@ async fn prepare_apply_cli(
         || ["verify", "verify_cwd"]
             .iter()
             .any(|key| ipc_payload.get(*key).is_some_and(|v| !v.is_null()));
-    if let Some(out) = agyrs_edits::check_verify_permission(
+    let format_requested =
+        format.unwrap_or_else(|| ipc_payload.get("format").and_then(Value::as_bool) == Some(true));
+    if let Some(out) = agyrs_edits::check_execution_permission(
         command_execution_allowed,
         dry_run
             .unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true)),
         verify_present,
+        format_requested,
     ) {
         return Ok(PrepareApplyOutcome::Immediate(
             CliOutcome::from_tool_output(out),
@@ -326,6 +339,12 @@ async fn prepare_apply_cli(
     }
     if let Some(val) = show_diff {
         ipc_payload.insert("show_diff".to_string(), json!(val));
+    }
+    if let Some(val) = format {
+        ipc_payload.insert("format".to_string(), json!(val));
+    }
+    if let Some(sid) = session_id {
+        ipc_payload.insert("session_id".to_string(), json!(sid));
     }
     if let Some(mode) = syntax_check {
         let mode_str = match mode {
@@ -910,6 +929,7 @@ mod tests {
                 initial_roots: Some(vec![ws.clone(), extra.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1083,6 +1103,7 @@ mod tests {
             endpoint: pipe_name.clone(),
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
+            roots_verified: true,
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
             build_profile: None,
@@ -1576,5 +1597,68 @@ mod tests {
         assert!(should_bypass_ipc_for_dir_policy(
             true, false, false, false, false
         ));
+    }
+
+    #[tokio::test]
+    async fn apply_cli_accepts_format_and_session_id_and_gates_format_permission() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-apply-format-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        fs::write(base.join("a.txt"), "old\n").expect("write");
+        let cwd = base.to_string_lossy().into_owned();
+
+        let PrepareApplyOutcome::Ready(ready) = prepare_apply_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd,
+                "--path",
+                "a.txt",
+                "--target",
+                "old",
+                "--replacement",
+                "new",
+                "--format",
+                "--session-id",
+                "cli-sess-1",
+            ]),
+            None,
+            true,
+        )
+        .await
+        .expect("prepare_apply_cli ready") else {
+            panic!("expected Ready");
+        };
+        assert!(ready.request.format);
+        assert_eq!(ready.request.session_id.as_deref(), Some("cli-sess-1"));
+        assert_eq!(ready.ipc_payload.get("format"), Some(&json!(true)));
+        assert_eq!(
+            ready.ipc_payload.get("session_id"),
+            Some(&json!("cli-sess-1"))
+        );
+
+        let PrepareApplyOutcome::Immediate(denied) = prepare_apply_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd,
+                "--path",
+                "a.txt",
+                "--target",
+                "old",
+                "--replacement",
+                "new",
+                "--format",
+            ]),
+            None,
+            false,
+        )
+        .await
+        .expect("prepare_apply_cli denied outcome") else {
+            panic!("expected Immediate denial");
+        };
+        assert_eq!(denied.exit_code, 1);
+        assert!(denied.stderr.contains("format"), "stderr={}", denied.stderr);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,8 +1,6 @@
 //! `quick_outline` domain request, parallel Rayon extraction, and budget packing.
 
-use agyrs_core::budget::{
-    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, json_string_encoded_len, slice_prefix_for_json_budget,
-};
+use agyrs_core::budget::{MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, json_string_encoded_len};
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, normalize_crlf_cow,
     read_text_file_bounded_auto_gb_with_meta,
@@ -24,17 +22,19 @@ use crate::dir_scan::{OutlineTarget, expand_outline_paths, expand_outline_paths_
 use crate::lang::{count_source_lines, split_normalized_lines};
 use crate::parse::missing_paths_error;
 use crate::render::budget_pack::{
-    LazySignatureSource, RenderedSection, assemble_budgeted_sections, format_symbol_line,
+    LazySignatureSource, RenderedSection, assemble_budgeted_sections,
+    assemble_budgeted_sections_with_status, format_symbol_line,
 };
 use crate::render::filter::{
     FlatSymbol, KindFilter, SymbolFilter, collect_available_kinds_into, count_symbols,
     filter_and_flatten_symbols,
 };
 use crate::render::names::{
-    assemble_names_sections, collect_names_by_kind, count_additional_names, format_names_groups,
-    is_scope_container_kind,
+    assemble_names_sections, assemble_names_sections_with_status, collect_names_by_kind,
+    count_additional_names, format_names_groups, is_scope_container_kind,
 };
 use crate::render::signatures::format_signature_item;
+use crate::render::spill_pack::{maybe_spill_outline, render_body_with_status};
 use crate::tool_notes::{
     DirOmittedNote, EmptyMatchNoteCtx, format_dir_omitted_note, format_empty_match_note,
 };
@@ -60,6 +60,8 @@ struct OutlineExecutionOpts {
     max_chars: usize,
     max_bytes: usize,
     mcp_response: bool,
+    spill_enabled: bool,
+    spill_max_chars: usize,
     workspace_engine: Option<&'static WorkspaceEngine>,
     dir_file_cap_override: Option<usize>,
 }
@@ -133,6 +135,8 @@ pub(crate) fn load_file_for_toctou_test(
         max_chars: 16 * 1024,
         max_bytes: 64 * 1024,
         mcp_response: false,
+        spill_enabled: false,
+        spill_max_chars: 0,
         workspace_engine: Some(engine),
         dir_file_cap_override: None,
     };
@@ -532,6 +536,8 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
     }
 
     let mut prefix = String::new();
+    let mut full_prefix = String::new();
+    let mut prefix_dropped = false;
     let mut rem_chars = opts.max_chars;
     let mut rem_bytes = if opts.mcp_response {
         opts.max_bytes
@@ -541,35 +547,45 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
     };
 
     if !all_failed && let Some(note) = opts.precedence_note {
-        push_prefix_line(
+        full_prefix.push_str(note);
+        if !push_prefix_line(
             &mut prefix,
             &mut rem_chars,
             &mut rem_bytes,
             opts.mcp_response,
             note,
-        );
+        ) {
+            prefix_dropped = true;
+        }
     }
     if !expanded.incomplete_reasons.is_empty() {
         let banner = format!(
             "[incomplete dir scan: {}; narrow 'paths' to inspect the rest]\n",
             expanded.incomplete_reasons.join("; ")
         );
-        push_prefix_line(
+        full_prefix.push_str(&banner);
+        if !push_prefix_line(
             &mut prefix,
             &mut rem_chars,
             &mut rem_bytes,
             opts.mcp_response,
             &banner,
-        );
+        ) {
+            prefix_dropped = true;
+        }
     }
     if used_auto_fallback {
-        push_prefix_line(
+        let auto_note = "[note: no exported symbols matched in directory; showing all symbols]\n";
+        full_prefix.push_str(auto_note);
+        if !push_prefix_line(
             &mut prefix,
             &mut rem_chars,
             &mut rem_bytes,
             opts.mcp_response,
-            "[note: no exported symbols matched in directory; showing all symbols]\n",
-        );
+            auto_note,
+        ) {
+            prefix_dropped = true;
+        }
     }
 
     let mut parsed_indices: Vec<usize> = Vec::new();
@@ -592,6 +608,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             ) {
                 return None;
             }
+            full_prefix.push_str(&base_line);
             let mut mapped: Vec<Option<String>> = vec![None; loaded.len()];
             for (orig_idx, short_rel) in parsed_indices.into_iter().zip(stripped) {
                 mapped[orig_idx] = Some(short_rel.to_string());
@@ -609,7 +626,9 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
     };
 
     let implicit_dir_exported_only = allow_auto_fallback && effective_exported_only;
-    let body = if effective_mode == OutlineRenderMode::Names {
+    let spill_chars = opts.spill_max_chars.max(1);
+    let spill_bytes = spill_chars.saturating_mul(4).max(opts.max_bytes);
+    let (body, degraded, full_body) = if effective_mode == OutlineRenderMode::Names {
         let include_nested_matches = opts.filter_matcher.is_some() || opts.kind_filter.is_some();
         let mut sections: Vec<String> = Vec::with_capacity(loaded.len());
         let mut matched_dir_files = 0usize;
@@ -690,9 +709,24 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             omitted_dir_kinds: &omitted_dir_kinds,
         });
 
-        render_body(rem_bytes, opts.mcp_response, |budget| {
-            assemble_names_sections(&sections, trailing_note.as_deref(), rem_chars, budget)
-        })
+        let (body, degraded) = render_body_with_status(rem_bytes, opts.mcp_response, |budget| {
+            assemble_names_sections_with_status(
+                &sections,
+                trailing_note.as_deref(),
+                rem_chars,
+                budget,
+            )
+        });
+        let full_body =
+            (!all_failed && opts.spill_enabled && (degraded || prefix_dropped)).then(|| {
+                assemble_names_sections(
+                    &sections,
+                    trailing_note.as_deref(),
+                    spill_chars,
+                    spill_bytes,
+                )
+            });
+        (body, degraded, full_body)
     } else {
         let is_filtered =
             opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
@@ -772,32 +806,29 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
             sections.push(RenderedSection::Static { full_text: note });
         }
 
-        render_body(rem_bytes, opts.mcp_response, |budget| {
-            assemble_budgeted_sections(&sections, rem_chars, budget)
-        })
+        let (body, degraded) = render_body_with_status(rem_bytes, opts.mcp_response, |budget| {
+            assemble_budgeted_sections_with_status(&sections, rem_chars, budget)
+        });
+        let full_body = (!all_failed && opts.spill_enabled && (degraded || prefix_dropped))
+            .then(|| assemble_budgeted_sections(&sections, spill_chars, spill_bytes));
+        (body, degraded, full_body)
     };
 
+    let mut text = format!("{prefix}{body}");
+    if !all_failed
+        && opts.spill_enabled
+        && (degraded || prefix_dropped)
+        && let Some(full_body) = full_body
+    {
+        let full_text = format!("{full_prefix}{full_body}");
+        text = maybe_spill_outline(text, &full_text, &opts.base_cwd, opts.max_bytes);
+    }
+
     ToolOutput {
-        text: format!("{prefix}{body}"),
+        text,
         is_error: all_failed,
         structured_content: None,
     }
-}
-
-/// Repack the original sections if JSON escaping would cause the transport to clip
-/// the rendered result. Every attempt derives its own omission counts. The final
-/// conservative cap also bounds work on adversarial, escape-heavy source text.
-fn render_body(max_bytes: usize, mcp_response: bool, render: impl Fn(usize) -> String) -> String {
-    let mut raw_budget = max_bytes;
-    for _ in 0..3 {
-        let body = render(raw_budget);
-        if !mcp_response || json_string_encoded_len(&body) - 2 <= max_bytes {
-            return body;
-        }
-        raw_budget = slice_prefix_for_json_budget(&body, max_bytes + 2).len();
-    }
-    // A single raw control byte can occupy six bytes as a JSON escape.
-    render(max_bytes / 6)
 }
 
 fn resolve_short_display<'a>(
@@ -873,6 +904,8 @@ async fn run_quick_outline_request_inner(
         max_chars,
         max_bytes,
         mcp_response,
+        spill_enabled: config.spill_enabled,
+        spill_max_chars: config.spill_max_chars,
         workspace_engine: config.workspace_engine,
         dir_file_cap_override,
     };

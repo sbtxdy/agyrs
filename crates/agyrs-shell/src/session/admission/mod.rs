@@ -2,6 +2,8 @@
 //! Windows directory normalization, runtime detection, child environment assembly,
 //! Windows native switch advice, and unified session failure auditing.
 
+mod policy;
+mod policy_targets;
 mod workspace;
 
 pub(crate) use workspace::posix_system_dir_hint;
@@ -25,6 +27,7 @@ use crate::shared::limits::{
 use serde_json::Value;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use workspace::resolve_cwd_stage;
@@ -52,6 +55,7 @@ pub struct AdmittedLaunch {
     pub cwd_verified: bool,
     pub env: Vec<(String, String)>,
     pub known_python_dir: Option<PathBuf>,
+    pub runtime_secret_values: Arc<[String]>,
     pub warnings: Vec<String>,
     pub audit_id: String,
     pub requested_timeout_ms: u64,
@@ -255,6 +259,15 @@ impl<'a> AdmissionAuditCtx<'a> {
         self.record_failure(out, "preflight-cancelled")
     }
 
+    pub(super) fn reject_host_approval_required(&self, reason: &str) -> AdmissionOutcome {
+        let hint = format!(
+            "Blocked high-risk command ({reason}). Re-run via built-in run_command so the host can request user approval."
+        );
+        let out = ExecOutcome::failure(ErrorCode::HostApprovalRequired, hint)
+            .with_audit_id(&self.req.audit_id);
+        self.record_failure(out, "preflight-policy")
+    }
+
     pub(super) fn reject_cwd_required(&self) -> AdmissionOutcome {
         let supplied = self
             .req
@@ -367,6 +380,7 @@ struct ResolvedRuntime {
     executable: PathBuf,
     env: Vec<(String, String)>,
     known_python_dir: Option<PathBuf>,
+    runtime_secret_values: Arc<[String]>,
 }
 
 async fn detect_host_runtime<T, F>(
@@ -459,6 +473,7 @@ async fn resolve_runtime_stage(
         executable,
         env: built.vars,
         known_python_dir,
+        runtime_secret_values: built.runtime_secret_values,
     })
 }
 
@@ -489,10 +504,22 @@ pub(crate) async fn probe_real_python_dir_for_env(
 /// Resolves workspace/CWD, detects the target runtime, constructs the sanitized child
 /// environment, attaches Windows Git Bash switch advice, and (for background requests)
 /// validates the working directory existence immediately.
+#[cfg(test)]
 pub async fn admit_execution(
     req: &AdmissionRequest,
     workspace: &dyn WorkspaceProvider,
     audit_target: &AuditTarget,
+    cancel: CancellationToken,
+    shutdown: CancellationToken,
+) -> AdmissionOutcome {
+    admit_execution_with_policy(req, workspace, audit_target, &[], cancel, shutdown).await
+}
+
+pub(crate) async fn admit_execution_with_policy(
+    req: &AdmissionRequest,
+    workspace: &dyn WorkspaceProvider,
+    audit_target: &AuditTarget,
+    read_only_dirs: &[PathBuf],
     cancel: CancellationToken,
     shutdown: CancellationToken,
 ) -> AdmissionOutcome {
@@ -533,6 +560,12 @@ pub async fn admit_execution(
             Err(rejected) => return rejected,
         };
     ctx.cwd_display = Some(cwd_display.clone());
+
+    if let Err(reason) =
+        policy::check_command_policy(&req.command, req.runtime, &cwd_path, read_only_dirs)
+    {
+        return ctx.reject_host_approval_required(&reason);
+    }
 
     let runtime_res =
         match resolve_runtime_stage(&mut ctx, cwd_probe_timeout, &cancel, &shutdown).await {
@@ -579,6 +612,7 @@ pub async fn admit_execution(
         cwd_verified,
         env: runtime_res.env,
         known_python_dir: runtime_res.known_python_dir,
+        runtime_secret_values: runtime_res.runtime_secret_values,
         warnings: ctx.warnings,
         audit_id: req.audit_id.clone(),
         requested_timeout_ms,

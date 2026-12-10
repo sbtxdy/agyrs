@@ -1,7 +1,10 @@
 //! Local IPC listener (Windows Named Pipe) attached to a resident `McpServer` or `UnifiedSession` via `CodeTools`.
 
-use super::connection::fallback_error;
+#[cfg(test)]
 pub(crate) use super::connection::handle_ipc_connection;
+use super::connection::{
+    SessionRegisteredCallback, fallback_error, handle_ipc_connection_with_session_hook,
+};
 #[cfg(test)]
 use super::read_bounded_ndjson_line_buf;
 use super::{
@@ -34,12 +37,28 @@ pub const IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS: u64 = 2;
 pub const IPC_SHUTDOWN_CANCEL_GRACE_SECS: u64 = 6;
 
 /// Options for configuring an IPC server instance (supports isolated directories in tests).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct IpcServerOptions {
     pub runtime_dir: Option<PathBuf>,
     pub initial_roots: Option<Vec<PathBuf>>,
     pub plugin_root: Option<PathBuf>,
     pub process_creation_100ns: Option<u64>,
+    pub on_session_registered: Option<SessionRegisteredCallback>,
+}
+
+impl std::fmt::Debug for IpcServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcServerOptions")
+            .field("runtime_dir", &self.runtime_dir)
+            .field("initial_roots", &self.initial_roots)
+            .field("plugin_root", &self.plugin_root)
+            .field("process_creation_100ns", &self.process_creation_100ns)
+            .field(
+                "on_session_registered",
+                &self.on_session_registered.as_ref().map(|_| "<callback>"),
+            )
+            .finish()
+    }
 }
 
 /// Active IPC listener handle. Call `shutdown().await` before `std::process::exit` to stop
@@ -245,6 +264,37 @@ impl SessionRootsState {
                 formatted_server.push(root);
             }
         }
+        let dynamic_active = self.active_roots.clone();
+        let mut formatted_active = Vec::with_capacity(dynamic_active.len());
+        for path in &dynamic_active {
+            if let Some(root) = self.format_safe_root(path) {
+                formatted_active.push(root);
+            }
+        }
+        let dynamic_tracked = self.tracked_roots.clone();
+        let mut formatted_tracked = Vec::with_capacity(dynamic_tracked.len());
+        for path in &dynamic_tracked {
+            if let Some(root) = self.format_safe_root(path) {
+                formatted_tracked.push(root);
+            }
+        }
+        let dynamic_extra = self.extra_roots.clone();
+        let mut formatted_extra = Vec::with_capacity(dynamic_extra.len());
+        for path in &dynamic_extra {
+            if let Some(root) = self.format_safe_root(path) {
+                formatted_extra.push(root);
+            }
+        }
+
+        let verified = self
+            .explicit_initial_roots
+            .as_ref()
+            .is_some_and(|r| !r.is_empty())
+            || !formatted_server.is_empty()
+            || !formatted_active.is_empty()
+            || !formatted_tracked.is_empty()
+            || !formatted_extra.is_empty();
+
         if let Some(explicit) = self.explicit_initial_roots.as_deref() {
             for root in explicit {
                 push_unique_root(&mut merged, root.clone());
@@ -253,31 +303,23 @@ impl SessionRootsState {
         for root in &formatted_server {
             push_unique_root(&mut merged, root.clone());
         }
-        if self.explicit_initial_roots.is_none() && formatted_server.is_empty() {
+        if !verified {
             for root in &self.fallback_initial_roots {
                 push_unique_root(&mut merged, root.clone());
             }
         }
-        let dynamic_active = self.active_roots.clone();
-        for path in &dynamic_active {
-            if let Some(root) = self.format_safe_root(path) {
-                push_unique_root(&mut merged, root);
-            }
+        for root in formatted_active {
+            push_unique_root(&mut merged, root);
         }
-        let dynamic_tracked = self.tracked_roots.clone();
-        for path in &dynamic_tracked {
-            if let Some(root) = self.format_safe_root(path) {
-                push_unique_root(&mut merged, root);
-            }
+        for root in formatted_tracked {
+            push_unique_root(&mut merged, root);
         }
-        let dynamic_extra = self.extra_roots.clone();
-        for path in &dynamic_extra {
-            if let Some(root) = self.format_safe_root(path) {
-                push_unique_root(&mut merged, root);
-            }
+        for root in formatted_extra {
+            push_unique_root(&mut merged, root);
         }
-        if self.record.roots != merged {
+        if self.record.roots != merged || self.record.roots_verified != verified {
             self.record.roots = merged;
+            self.record.roots_verified = verified;
             let _ = write_discovery_file_atomic(&self.discovery_path, &self.record);
         }
     }
@@ -297,6 +339,29 @@ impl SessionRootsSync {
         }
         st.extra_roots = roots.to_vec();
         st.flush_if_changed();
+    }
+
+    pub(crate) fn try_claim_or_match_roots(&self, incoming: &[PathBuf]) -> bool {
+        if incoming.is_empty() {
+            return false;
+        }
+        let mut st = self.state.lock();
+        if st.closed {
+            return false;
+        }
+        if !st.record.roots_verified {
+            st.active_roots = incoming.to_vec();
+            st.flush_if_changed();
+            return true;
+        }
+        incoming.iter().any(|inc| {
+            let inc_canon = canonicalize_best_effort(inc);
+            st.record.roots.iter().any(|existing| {
+                let ex_canon = canonicalize_best_effort(Path::new(existing));
+                rel_posix_under(&ex_canon, &inc_canon).is_some()
+                    || rel_posix_under(&inc_canon, &ex_canon).is_some()
+            })
+        })
     }
 
     pub(crate) fn sync_active_and_tracked_roots(
@@ -344,6 +409,7 @@ struct AcceptLoopContext {
     active_roots_rx: watch::Receiver<Vec<PathBuf>>,
     roots_sync: Arc<SessionRootsSync>,
     shutdown_token: CancellationToken,
+    on_session_registered: Option<SessionRegisteredCallback>,
 }
 
 fn unsafe_workspace_reason(dir: &Path, plugin_root: Option<&Path>) -> Option<String> {
@@ -430,34 +496,6 @@ fn format_safe_active_roots(roots: &[PathBuf], plugin_root: Option<&Path>) -> Ve
         .collect()
 }
 
-fn merge_discovery_roots(
-    explicit_initial_roots: Option<&[String]>,
-    fallback_initial_roots: &[String],
-    server_roots: &[PathBuf],
-    active_roots: &[PathBuf],
-    plugin_root: Option<&Path>,
-) -> Vec<String> {
-    let mut merged = Vec::new();
-    let formatted_server = format_safe_roots(server_roots, plugin_root);
-    if let Some(explicit) = explicit_initial_roots {
-        for root in explicit {
-            push_unique_root(&mut merged, root.clone());
-        }
-    }
-    for root in &formatted_server {
-        push_unique_root(&mut merged, root.clone());
-    }
-    if explicit_initial_roots.is_none() && formatted_server.is_empty() {
-        for root in fallback_initial_roots {
-            push_unique_root(&mut merged, root.clone());
-        }
-    }
-    for root in format_safe_active_roots(active_roots, plugin_root) {
-        push_unique_root(&mut merged, root);
-    }
-    merged
-}
-
 /// Starts the local IPC listener with explicit options (used by unit/integration tests).
 #[cfg(test)]
 pub async fn start_ipc_server_with_options(
@@ -522,14 +560,35 @@ pub async fn start_ipc_server_for_tools(
     let initial_server_roots = roots_rx.borrow().clone();
     let initial_active_roots = active_roots_rx.borrow().clone();
     let initial_tracked_roots = server.tracked_workspace_roots();
-    let mut initial_roots = merge_discovery_roots(
-        explicit_initial_roots.as_deref(),
-        &fallback_initial_roots,
-        &initial_server_roots,
-        &initial_active_roots,
-        options.plugin_root.as_deref(),
-    );
-    for root in format_safe_active_roots(&initial_tracked_roots, options.plugin_root.as_deref()) {
+    let formatted_server = format_safe_roots(&initial_server_roots, options.plugin_root.as_deref());
+    let formatted_active =
+        format_safe_active_roots(&initial_active_roots, options.plugin_root.as_deref());
+    let formatted_tracked =
+        format_safe_active_roots(&initial_tracked_roots, options.plugin_root.as_deref());
+    let initial_verified = explicit_initial_roots
+        .as_ref()
+        .is_some_and(|r| !r.is_empty())
+        || !formatted_server.is_empty()
+        || !formatted_active.is_empty()
+        || !formatted_tracked.is_empty();
+    let mut initial_roots = Vec::new();
+    if let Some(explicit) = explicit_initial_roots.as_deref() {
+        for root in explicit {
+            push_unique_root(&mut initial_roots, root.clone());
+        }
+    }
+    for root in formatted_server {
+        push_unique_root(&mut initial_roots, root);
+    }
+    if !initial_verified {
+        for root in &fallback_initial_roots {
+            push_unique_root(&mut initial_roots, root.clone());
+        }
+    }
+    for root in formatted_active {
+        push_unique_root(&mut initial_roots, root);
+    }
+    for root in formatted_tracked {
         push_unique_root(&mut initial_roots, root);
     }
 
@@ -549,6 +608,7 @@ pub async fn start_ipc_server_for_tools(
         endpoint: endpoint.clone(),
         token: token.clone(),
         roots: initial_roots,
+        roots_verified: initial_verified,
         created_at_ms,
         process_creation_100ns: options.process_creation_100ns,
         build_profile: Some(super::current_ipc_build_profile().to_string()),
@@ -588,6 +648,7 @@ pub async fn start_ipc_server_for_tools(
         sem: Arc::clone(&sem),
         in_flight: Arc::clone(&in_flight),
         shutdown_token: shutdown_token.clone(),
+        on_session_registered: options.on_session_registered,
     };
 
     #[cfg(test)]
@@ -636,25 +697,46 @@ fn update_active_discovery_roots(ctx: &mut AcceptLoopContext) {
     ctx.server.sync_ipc_roots();
 }
 
-fn spawn_connection_handler<S>(
-    stream: S,
+#[derive(Clone)]
+struct ConnSpawnCtx {
     server: Arc<CodeTools>,
-    roots_rx: watch::Receiver<Vec<PathBuf>>,
+    roots_sync: Arc<SessionRootsSync>,
     token: Arc<str>,
     sem: Arc<Semaphore>,
     in_flight: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
+    on_session_registered: Option<SessionRegisteredCallback>,
+}
+
+fn spawn_connection_handler<S>(
+    stream: S,
+    ctx: &ConnSpawnCtx,
+    roots_rx: watch::Receiver<Vec<PathBuf>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match sem.try_acquire_owned() {
+    let server = Arc::clone(&ctx.server);
+    let roots_sync = Arc::clone(&ctx.roots_sync);
+    let token = Arc::clone(&ctx.token);
+    let shutdown_token = ctx.shutdown_token.clone();
+    let on_session_registered = ctx.on_session_registered.as_ref().map(Arc::clone);
+    match Arc::clone(&ctx.sem).try_acquire_owned() {
         Ok(permit) => {
             // Increment before spawning so drain probes cannot observe 0 between accept and poll.
-            let guard = InFlightGuard::enter(&in_flight);
+            let guard = InFlightGuard::enter(&ctx.in_flight);
             tokio::spawn(async move {
                 let _permit = permit;
                 let _guard = guard;
-                handle_ipc_connection(stream, server, roots_rx, token, shutdown_token).await;
+                handle_ipc_connection_with_session_hook(
+                    stream,
+                    server,
+                    Some(roots_sync),
+                    roots_rx,
+                    token,
+                    shutdown_token,
+                    on_session_registered,
+                )
+                .await;
             });
         }
         Err(_) => {
@@ -678,12 +760,8 @@ struct IpcAcceptSource {
 impl IpcAcceptSource {
     async fn accept_one(
         &mut self,
-        server: &Arc<CodeTools>,
+        ctx: &ConnSpawnCtx,
         roots_rx: &watch::Receiver<Vec<PathBuf>>,
-        token: &Arc<str>,
-        sem: &Arc<Semaphore>,
-        in_flight: &Arc<AtomicUsize>,
-        shutdown_token: &CancellationToken,
     ) -> bool {
         use tokio::net::windows::named_pipe::ServerOptions;
         let Some(pipe) = self.current_pipe.as_mut() else {
@@ -697,15 +775,7 @@ impl IpcAcceptSource {
         let keep_going = next.is_some();
         let prev = std::mem::replace(&mut self.current_pipe, next);
         if connected && let Some(stream) = prev {
-            spawn_connection_handler(
-                stream,
-                Arc::clone(server),
-                roots_rx.clone(),
-                Arc::clone(token),
-                Arc::clone(sem),
-                Arc::clone(in_flight),
-                shutdown_token.clone(),
-            );
+            spawn_connection_handler(stream, ctx, roots_rx.clone());
         }
         keep_going
     }
@@ -715,6 +785,15 @@ async fn run_accept_loop(source: &mut IpcAcceptSource, ctx: &mut AcceptLoopConte
     let mut roots_open = true;
     let mut active_roots_open = true;
     let conn_roots_rx = ctx.roots_rx.clone();
+    let conn_ctx = ConnSpawnCtx {
+        server: Arc::clone(&ctx.server),
+        roots_sync: Arc::clone(&ctx.roots_sync),
+        token: Arc::clone(&ctx.token),
+        sem: Arc::clone(&ctx.sem),
+        in_flight: Arc::clone(&ctx.in_flight),
+        shutdown_token: ctx.shutdown_token.clone(),
+        on_session_registered: ctx.on_session_registered.as_ref().map(Arc::clone),
+    };
 
     loop {
         tokio::select! {
@@ -732,7 +811,7 @@ async fn run_accept_loop(source: &mut IpcAcceptSource, ctx: &mut AcceptLoopConte
                     active_roots_open = false;
                 }
             }
-            keep_going = source.accept_one(&ctx.server, &conn_roots_rx, &ctx.token, &ctx.sem, &ctx.in_flight, &ctx.shutdown_token) => {
+            keep_going = source.accept_one(&conn_ctx, &conn_roots_rx) => {
                 if !keep_going {
                     break;
                 }
@@ -778,6 +857,7 @@ mod tests {
                 initial_roots: None,
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1094,6 +1174,7 @@ mod tests {
                 initial_roots: Some(vec![root.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1194,6 +1275,7 @@ mod tests {
                 initial_roots: Some(vec![root.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await
@@ -1299,6 +1381,7 @@ mod tests {
                 initial_roots: Some(vec![root.clone()]),
                 plugin_root: None,
                 process_creation_100ns: None,
+                ..Default::default()
             },
         )
         .await

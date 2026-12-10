@@ -475,3 +475,40 @@ async fn real_git_bash_sees_canonical_uppercase_lang_lc_all_and_ci() {
         "LANG=en_US.UTF-8|LC_ALL=C.UTF-8|CI=verify-test"
     );
 }
+
+#[test]
+fn collects_runtime_secret_values_deduped_capped_and_min_len_8() {
+    let mut host = vec![
+        pair("SHORT_SECRET", "tiny7"),
+        pair("API_TOKEN", "secret-val-alpha"),
+        pair("DUP_TOKEN", "secret-val-alpha"),
+        pair("CUSTOM_URL", "https://user:pass1234@db.internal/app"),
+        pair("NORMAL_VAR", "ordinary_non_secret_value"),
+    ];
+    for idx in 0..70 {
+        host.push(pair(&format!("CRED_KEY_{idx}"), &format!("val_{idx:08}")));
+    }
+    let built = build_child_env_from(&host, None, None, false);
+    assert!(built.runtime_secret_values.len() <= 64);
+    assert!(!built.runtime_secret_values.iter().any(|v| v == "tiny7"));
+    assert!(
+        !built
+            .runtime_secret_values
+            .iter()
+            .any(|v| v == "ordinary_non_secret_value")
+    );
+    assert_eq!(
+        built
+            .runtime_secret_values
+            .iter()
+            .filter(|v| v.as_str() == "secret-val-alpha")
+            .count(),
+        1
+    );
+    assert!(
+        built
+            .runtime_secret_values
+            .iter()
+            .any(|v| v == "https://user:pass1234@db.internal/app")
+    );
+}

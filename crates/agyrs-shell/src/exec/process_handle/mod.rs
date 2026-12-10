@@ -126,6 +126,7 @@ pub(crate) struct ProcessHandleArgs {
     pub stderr_tap: Option<RawByteTap>,
     pub stdin_bytes: Option<Vec<u8>>,
     pub temp_script: Option<PathBuf>,
+    pub runtime_secret_values: Arc<[String]>,
 }
 
 /// Shared handle to a launched child process, its captured output channels, Job Object
@@ -137,6 +138,7 @@ pub struct ProcessHandle {
     pid: u32,
     runtime: Runtime,
     cwd: PathBuf,
+    runtime_secret_values: Arc<[String]>,
     merge_stderr: bool,
     stdout: OutputChannel,
     stderr: OutputChannel,
@@ -201,6 +203,7 @@ impl ProcessHandle {
             stderr_tap,
             stdin_bytes,
             temp_script,
+            runtime_secret_values,
         } = args;
 
         let stdout = OutputChannel::with_config(ChannelConfig {
@@ -237,6 +240,7 @@ impl ProcessHandle {
             pid: spawned.pid,
             runtime,
             cwd,
+            runtime_secret_values,
             merge_stderr,
             stdout,
             stderr,
@@ -355,6 +359,10 @@ impl ProcessHandle {
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn runtime_secret_values(&self) -> &Arc<[String]> {
+        &self.runtime_secret_values
     }
 
     pub fn merge_stderr(&self) -> bool {

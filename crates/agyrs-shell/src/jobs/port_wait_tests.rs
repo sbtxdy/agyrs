@@ -21,6 +21,7 @@ fn register_spawned(reg: &JobRegistry, spec: SpawnSpec, runtime: Runtime) -> Arc
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
+        runtime_secret_values: Arc::default(),
     })
     .unwrap();
     reg.register_job(JobRegistration {

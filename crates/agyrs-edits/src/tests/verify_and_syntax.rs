@@ -57,7 +57,7 @@ async fn two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code() 
     let cfg = ToolRuntimeConfig {
         inline_max_bytes: 2_400,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..default_cfg()
     };
     let out = run_apply_edits(
         json!({
@@ -281,7 +281,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
     let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 500,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..default_cfg()
     };
     let warn_diff = run_with_syntax(
         json!({ "syntax_check": true, "show_diff": true, "edits": warn_edits }),
@@ -303,7 +303,7 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
     let verify_cfg = ToolRuntimeConfig {
         inline_max_bytes: 800,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..default_cfg()
     };
     let warn_verify = run_with_syntax(
         json!({ "syntax_check": "warn", "verify": "echo warn-verify-ok", "edits": warn_edits }),
@@ -1065,7 +1065,7 @@ async fn inline_verify_job_handoff_preserves_warnings_sig_impact_and_diff() {
     let tight_cfg = ToolRuntimeConfig {
         inline_max_bytes: 2_000,
         call_timeout_secs: 30,
-        workspace_engine: None,
+        ..default_cfg()
     };
     let clipped = run_apply_edits_with_services(
         json!({

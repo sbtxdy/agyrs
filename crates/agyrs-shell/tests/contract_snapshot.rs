@@ -2,7 +2,7 @@
 //! `--tools`/`--eager-tools` filtering, strict inline JSON schemas
 //! (no `$ref`/`$defs`/`outputSchema`, `additionalProperties: false`, no JSON Schema `format`
 //! keywords; note that Gemini direct function-calling APIs may strip `additionalProperties`
-//! at the host adapter layer), annotations, and the embedded `agyrs-shell-guide` prompt.
+//! at the host adapter layer), annotations, and the embedded `agyrs-edit-shell-guide` prompt.
 
 use agyrs_shell::mcp::{tool_definitions, tool_definitions_for};
 use agyrs_shell::shared::tools::{
@@ -140,7 +140,7 @@ fn locks_public_7_tool_mcp_contract() {
     assert!(INSTRUCTIONS.contains("Windows native shell"));
     assert!(!INSTRUCTIONS.to_ascii_lowercase().contains("default shell"));
     let guide = shell_guide_body();
-    assert!(guide.starts_with("# agyrs-shell"));
+    assert!(guide.starts_with("# agyrs-edit-shell"));
     assert!(guide.contains("exec_batch"));
     assert!(guide.contains("log_read"));
 

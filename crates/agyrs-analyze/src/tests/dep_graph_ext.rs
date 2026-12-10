@@ -38,7 +38,7 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
         ToolRuntimeConfig {
             inline_max_bytes: cap,
             call_timeout_secs: 30,
-            workspace_engine: None,
+            ..ToolRuntimeConfig::default()
         },
         Arc::clone(&analyzer),
     )
@@ -84,7 +84,7 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
         ToolRuntimeConfig {
             inline_max_bytes: 900,
             call_timeout_secs: 30,
-            workspace_engine: None,
+            ..ToolRuntimeConfig::default()
         },
         analyzer,
     )

@@ -9,6 +9,7 @@ pub mod git;
 pub mod glob;
 pub mod glob_filter;
 pub mod indexed;
+pub(crate) mod indexed_fuzzy;
 pub(crate) mod indexed_glob;
 pub(crate) mod literal_counts;
 pub mod matcher;

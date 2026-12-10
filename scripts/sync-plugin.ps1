@@ -10,7 +10,7 @@
 param(
     [string]$PluginDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\agyrs"),
     [string]$BinaryPath = "",
-    [string]$ShellTools = "exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+    [string]$ShellTools = "exec,exec_batch,log_read",
     [string]$ShellEagerTools = "exec",
     [ValidateSet("eager", "lazy")]
     [string]$ToolLoading,
@@ -32,14 +32,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $DefaultCodeTools = @(
-    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint"
+    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze"
 )
-$DefaultCodeEagerTools = @("batch_search", "apply_edits")
+$DefaultCodeEagerTools = @("batch_search", "apply_edits", "quick_outline", "read_slices")
+$DefaultShellTools = @("exec", "exec_batch", "log_read")
 $DefaultShellEagerTools = @("exec")
 $ValidShellTools = @(
     "exec", "exec_batch", "log_read",
     "job_start", "job_wait", "job_list", "job_kill"
 )
+$RetiredSkillDirs = @("agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell")
 
 function Test-SameStringSet {
     param([string[]]$A, [string[]]$B)
@@ -660,7 +662,7 @@ function Render-McpConfigJson {
         $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
         return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
     }
-    $defaultCode = Read-ToolSelection $base ($DefaultCodeTools + $ValidShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
+    $defaultCode = Read-ToolSelection $base ($DefaultCodeTools + $DefaultShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
     $defaultCode.Enabled = @($defaultCode.Enabled | Where-Object { $_ -notin $ValidShellTools })
     $defaultCode.Eager = @($defaultCode.Eager | Where-Object { $_ -notin $ValidShellTools })
     $codeChoice = @{
@@ -716,9 +718,10 @@ function Render-McpConfigJson {
     if ($profile -ne "code") {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
-        $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "1"
+        $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "0"
         $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "9216"
-        $envMap["AGYRS_SHELL_SCRUB_ENV"] = "1"
+        $envMap["AGYRS_SHELL_SCRUB_ENV"] = "0"
+        $envMap["AGYRS_SHELL_REDACT_OUTPUT"] = "1"
     }
     if ($null -ne (Get-ConfigField $base env)) {
         foreach ($property in $base.env.PSObject.Properties) {
@@ -769,7 +772,7 @@ function Render-McpConfigJson {
     $hotEnvVal = if ($envMap.Contains("AGYRS_HOT_RELOAD")) { ([string]$envMap["AGYRS_HOT_RELOAD"]).Trim().ToLowerInvariant() } else { "" }
     $hotOptOut = $hotEnvVal -in @("0", "false", "no", "off")
     $extrasWithoutHotReload = @($extras | Where-Object { $_ -cne "--hot-reload" })
-    $allDefaultTools = @($DefaultCodeTools + $ValidShellTools)
+    $allDefaultTools = @($DefaultCodeTools + $DefaultShellTools)
     $allDefaultEager = @($DefaultCodeEagerTools + $DefaultShellEagerTools)
     $isDefaultAll = ($profile -eq "all") -and (-not $readOnlyMerged) `
         -and (Test-SameStringSet -A $enabled -B $allDefaultTools) `
@@ -933,10 +936,67 @@ function Get-PreservedMcpUpgradeHints {
         }
         $scrubRaw = Get-ConfigField $existingEnv AGYRS_SHELL_SCRUB_ENV
         if ($null -eq $scrubRaw -or [string]::IsNullOrWhiteSpace([string]$scrubRaw)) {
-            $hints += "missing AGYRS_SHELL_SCRUB_ENV=1"
+            $hints += "missing AGYRS_SHELL_SCRUB_ENV=0"
+        }
+        $redactRaw = Get-ConfigField $existingEnv AGYRS_SHELL_REDACT_OUTPUT
+        if ($null -eq $redactRaw -or [string]::IsNullOrWhiteSpace([string]$redactRaw)) {
+            $hints += "missing AGYRS_SHELL_REDACT_OUTPUT=1"
+        } elseif (([string]$redactRaw).Trim() -ne "1") {
+            $trimmedRedact = ([string]$redactRaw).Trim()
+            $hints += "AGYRS_SHELL_REDACT_OUTPUT=$trimmedRedact (default is 1)"
         }
     }
     return $hints
+}
+
+function Test-HookEventConfigured {
+    param($Node, [string]$EventName)
+    if ($null -eq $Node) { return $false }
+    if ($Node -is [System.Collections.IDictionary]) {
+        foreach ($k in $Node.Keys) {
+            if ($k -ceq $EventName -and @($Node[$k] | Where-Object { $null -ne $_ }).Count -gt 0) {
+                return $true
+            }
+            if (Test-HookEventConfigured -Node $Node[$k] -EventName $EventName) {
+                return $true
+            }
+        }
+    } elseif ($Node -is [pscustomobject]) {
+        foreach ($prop in $Node.PSObject.Properties) {
+            if ($prop.Name -ceq $EventName -and @($prop.Value | Where-Object { $null -ne $_ }).Count -gt 0) {
+                return $true
+            }
+            if (Test-HookEventConfigured -Node $prop.Value -EventName $EventName) {
+                return $true
+            }
+        }
+    } elseif ($Node -is [System.Collections.IEnumerable] -and -not ($Node -is [string])) {
+        foreach ($item in $Node) {
+            if (Test-HookEventConfigured -Node $item -EventName $EventName) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Get-PreservedHooksUpgradeHints {
+    param([string]$HooksPath)
+    $missing = @()
+    if (-not (Test-Path -LiteralPath $HooksPath -PathType Leaf)) {
+        return $missing
+    }
+    try {
+        $hooksDoc = Get-Content -LiteralPath $HooksPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return @("unparseable JSON")
+    }
+    foreach ($hookEvent in @("PreToolUse", "PostToolUse", "PreInvocation")) {
+        if (-not (Test-HookEventConfigured -Node $hooksDoc -EventName $hookEvent)) {
+            $missing += "missing $hookEvent"
+        }
+    }
+    return $missing
 }
 
 $ExplicitShellTools = $PSBoundParameters.ContainsKey("ShellTools")
@@ -960,7 +1020,7 @@ $beforeEntry = if ($DryRun -and $null -ne $existingConfig) {
 }
 $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
 $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
-$templateDefaults = Read-ToolSelection $template.mcpServers.agyrs ($DefaultCodeTools + $ValidShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
+$templateDefaults = Read-ToolSelection $template.mcpServers.agyrs ($DefaultCodeTools + $DefaultShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
 if ($PSBoundParameters.ContainsKey("ToolLoading")) {
     $selection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
     Set-ToolLoading $configDoc.mcpServers.agyrs $selection $ToolLoading
@@ -1037,9 +1097,23 @@ try {
         }
         if ($renderHooks) {
             Write-Host "[DryRun] Would render $SourceHooksTemplate -> $TargetHooksConfig" -ForegroundColor Yellow
+        } elseif (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
+            $hookHints = @(Get-PreservedHooksUpgradeHints -HooksPath $TargetHooksConfig)
+            if ($hookHints.Count -gt 0) {
+                Write-Host "[DryRun] NOTICE: Existing hooks.json was preserved without overwriting ($($hookHints -join '; ')). Pass -ForceTemplates to enable." -ForegroundColor Yellow
+            }
         }
         if (-not $SkipSkills) {
             Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
+            if ((Test-Path -LiteralPath $SourceSkillsDir -PathType Container) -and (Test-Path -LiteralPath $TargetSkillsDir -PathType Container)) {
+                $previewSourceSkills = @{}
+                Get-ChildItem -LiteralPath $SourceSkillsDir -Directory | ForEach-Object { $previewSourceSkills[$_.Name] = $true }
+                Get-ChildItem -LiteralPath $TargetSkillsDir -Directory | ForEach-Object {
+                    if (-not $previewSourceSkills.ContainsKey($_.Name) -or ($RetiredSkillDirs -contains $_.Name)) {
+                        Write-Host "[DryRun] Would remove stale skill: $($_.Name)"
+                    }
+                }
+            }
         }
         if ($SkipRules) {
             Write-Host "[DryRun] Skip rules (-SkipRules)"
@@ -1174,6 +1248,11 @@ try {
         Write-Host "==> Rendering hooks.json -> $TargetHooksConfig" -ForegroundColor Cyan
         $rendered = (Get-Content -LiteralPath $SourceHooksTemplate -Raw -Encoding UTF8).Replace("__AGYRS_BIN_CMD__", $jsonHookBin)
         Write-Utf8NoBom -Path $TargetHooksConfig -Content $rendered
+    } elseif (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
+        $hookHints = @(Get-PreservedHooksUpgradeHints -HooksPath $TargetHooksConfig)
+        if ($hookHints.Count -gt 0) {
+            Write-Host "NOTICE: Existing hooks.json was preserved without overwriting ($($hookHints -join '; ')). Pass -ForceTemplates or update hooks.json manually to enable." -ForegroundColor Yellow
+        }
     }
 
     if (-not $SkipSkills -and (Test-Path -LiteralPath $SourceSkillsDir)) {
@@ -1181,15 +1260,12 @@ try {
         [System.IO.Directory]::CreateDirectory($TargetSkillsDir) | Out-Null
         $sourceSkillNames = @{}
         Get-ChildItem -LiteralPath $SourceSkillsDir -Directory | ForEach-Object {
-            if ((-not $HasShell) -and ($_.Name -eq "agyrs-shell")) {
-                return
-            }
             $sourceSkillNames[$_.Name] = $true
             $destSkill = Join-Path $TargetSkillsDir $_.Name
             Sync-DirectoryInPlace -SourceDir $_.FullName -DestDir $destSkill
         }
         Get-ChildItem -LiteralPath $TargetSkillsDir -Directory | ForEach-Object {
-            if (-not $sourceSkillNames.ContainsKey($_.Name)) {
+            if (-not $sourceSkillNames.ContainsKey($_.Name) -or ($RetiredSkillDirs -contains $_.Name)) {
                 Write-Host "    Removing stale skill: $($_.Name)" -ForegroundColor DarkYellow
                 Remove-Item -LiteralPath $_.FullName -Recurse -Force
             }

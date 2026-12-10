@@ -10,6 +10,7 @@
 //! for terminal, script, and Skills+CLI usage.
 
 mod affected_tests;
+mod analyze;
 mod apply;
 mod checkpoint;
 mod dep_graph;
@@ -124,6 +125,7 @@ pub async fn run_cli_subcommand(
             }
         }
         "snapshot" => unwrap_outcome(snapshot::run_snapshot_cli(args).await),
+        "analyze" => unwrap_outcome(analyze::run_analyze_cli(args, stdin_override).await),
         "affected-tests" => {
             unwrap_outcome(affected_tests::run_affected_tests_cli(args, stdin_override).await)
         }

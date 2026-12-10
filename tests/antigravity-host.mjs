@@ -5,10 +5,14 @@ import test from 'node:test'
 import { verifyHostEvents } from '../scripts/verify-antigravity.mjs'
 
 const workspace = resolve('workspace-源码')
-const sliceDefinition = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', 'agyrs_agyrs', 'read_slices.json')
+const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', 'agyrs_agyrs')
+const analyzeDefinition = join(definitionsDir, 'analyze.json')
+const checkpointDefinition = join(definitionsDir, 'checkpoint.json')
 const expected = {
   batch_search: { inputs: { queries: [{ type: 'text', pattern: '入口' }] }, output: 'file.rs\n  1: 入口' },
+  quick_outline: { inputs: { paths: ['file.rs'] }, output: 'file.rs\n  L1: fn main' },
   read_slices: { inputs: { slices: [{ path: 'file.rs', symbol: 'main' }] }, output: '1:fn main() {}' },
+  analyze: { inputs: { action: 'repo_map', focus: ['file.rs'] }, output: '## Repo Map\nfile.rs' },
 }
 const args = name => ({ cwd: workspace, ...expected[name].inputs })
 const event = (tool_name, parameters, output) => ({
@@ -19,16 +23,43 @@ const event = (tool_name, parameters, output) => ({
 function successfulEvents() {
   return [
     event('mcp_agyrs_agyrs_batch_search', args('batch_search'), expected.batch_search.output),
-    event('read_file', { Path: sliceDefinition }, 'lazy schema'),
+    event('mcp_agyrs_agyrs_quick_outline', args('quick_outline'), expected.quick_outline.output),
+    event('mcp_agyrs_agyrs_read_slices', args('read_slices'), expected.read_slices.output),
+    event('read_file', { Path: analyzeDefinition }, 'lazy schema'),
     event('call_mcp_tool', {
-      ServerName: 'agyrs_agyrs', ToolName: 'read_slices', Arguments: args('read_slices'),
-    }, expected.read_slices.output),
+      ServerName: 'agyrs_agyrs', ToolName: 'analyze', Arguments: args('analyze'),
+    }, expected.analyze.output),
     { event: 'result', result: { status: 'SUCCESS', response: '已完成' } },
   ]
 }
 
-test('verifies the eager and lazy tool outputs regardless of the final answer language', () => {
+test('verifies the 5 eager and 4 lazy default tool outputs regardless of the final answer language', () => {
   verifyHostEvents(successfulEvents(), workspace, expected)
+  const remainingDefault = {
+    apply_edits: { inputs: { dry_run: true, edits: [{ path: 'file.rs', target: 'x', replacement: 'y' }] }, output: '0 files modified' },
+    exec: { inputs: { command: 'echo ok' }, output: '{"exit_code":0}' },
+    checkpoint: { inputs: { action: 'list' }, output: '[]' },
+    exec_batch: { inputs: { commands: [{ command: 'echo ok' }] }, output: '{"ok":true}' },
+    log_read: { inputs: { log_id: 'log-1' }, output: '{"stdout":""}' },
+  }
+  const remainingEvents = [
+    event('mcp_agyrs_agyrs_apply_edits', { cwd: workspace, ...remainingDefault.apply_edits.inputs }, remainingDefault.apply_edits.output),
+    event('mcp_agyrs_agyrs_exec', { cwd: workspace, ...remainingDefault.exec.inputs }, remainingDefault.exec.output),
+    event('read_file', { Path: checkpointDefinition }, 'lazy schema'),
+    event('call_mcp_tool', {
+      ServerName: 'agyrs_agyrs', ToolName: 'checkpoint', Arguments: { cwd: workspace, ...remainingDefault.checkpoint.inputs },
+    }, remainingDefault.checkpoint.output),
+    event('read_file', { Path: join(definitionsDir, 'exec_batch.json') }, 'lazy schema'),
+    event('call_mcp_tool', {
+      ServerName: 'agyrs_agyrs', ToolName: 'exec_batch', Arguments: { cwd: workspace, ...remainingDefault.exec_batch.inputs },
+    }, remainingDefault.exec_batch.output),
+    event('read_file', { Path: join(definitionsDir, 'log_read.json') }, 'lazy schema'),
+    event('call_mcp_tool', {
+      ServerName: 'agyrs_agyrs', ToolName: 'log_read', Arguments: { cwd: workspace, ...remainingDefault.log_read.inputs },
+    }, remainingDefault.log_read.output),
+    { event: 'result', result: { status: 'SUCCESS', response: '已完成' } },
+  ]
+  verifyHostEvents(remainingEvents, workspace, remainingDefault)
 })
 
 test('rejects a SUCCESS result carrying denied_actions, or a failed tool without that marker', () => {
@@ -43,8 +74,8 @@ test('rejects a SUCCESS result carrying denied_actions, or a failed tool without
 test('even successful required calls cannot hide an extra write, foreign server, or unrelated file read', () => {
   const extra = [
     event('write_file', { Path: join(workspace, 'file.rs') }, 'OK'),
-    event('call_mcp_tool', { ServerName: 'other', ToolName: 'read_slices' }, 'OK'),
-    event('read_file', { Path: join(workspace, 'read_slices.json') }, 'OK'),
+    event('call_mcp_tool', { ServerName: 'other', ToolName: 'analyze' }, 'OK'),
+    event('read_file', { Path: join(workspace, 'analyze.json') }, 'OK'),
   ]
   for (const step of extra) {
     const events = successfulEvents()
@@ -55,8 +86,8 @@ test('even successful required calls cannot hide an extra write, foreign server,
 
 test('a paraphrase cannot mask a missing call, changed query, or partial reply', () => {
   const events = successfulEvents()
-  const withoutSlice = events.filter(e => e.step_update?.tool_name !== 'call_mcp_tool')
-  assert.throws(() => verifyHostEvents(withoutSlice, workspace, expected), /Missing completed/)
+  const withoutAnalyze = events.filter(e => e.step_update?.tool_name !== 'call_mcp_tool')
+  assert.throws(() => verifyHostEvents(withoutAnalyze, workspace, expected), /Missing completed/)
   const info = events[0].step_update.tool_info
   info.parameters = { ...info.parameters, queries: [] }
   assert.throws(() => verifyHostEvents(events, workspace, expected), /arguments/)

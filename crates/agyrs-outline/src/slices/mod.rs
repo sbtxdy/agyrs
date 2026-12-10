@@ -1,5 +1,6 @@
 //! Mixed exact-line, hit-context, and qualified-symbol reads.
 mod decode;
+mod fallback;
 #[cfg(test)]
 mod proptest_tests;
 mod render;
@@ -17,6 +18,7 @@ use agyrs_core::paths::{
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
+use fallback::SkeletonSource;
 use rayon::prelude::*;
 use render::{FileResult, SliceError};
 use request::Selector;
@@ -29,7 +31,9 @@ use std::{
     sync::Arc,
 };
 pub(crate) use window::resolve_edit_symbol;
-use window::{Scan, Window, merge_members, merge_selectors};
+use window::{Scan, Window, merge_members, merge_selectors_with_window_cap};
+
+const MAX_COLLECT_SPILL_BYTES: usize = 4 * 1024 * 1024;
 
 pub use request::{MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS};
 pub(crate) use request::{ReadSlicesRequest, parse_read_slices_from_json};
@@ -58,6 +62,7 @@ fn normalized_arc(text: Arc<str>) -> Arc<str> {
 
 struct GroupOutcome {
     file: Option<FileResult>,
+    skeleton: Option<SkeletonSource>,
     errors: Vec<SliceError>,
 }
 
@@ -91,6 +96,8 @@ fn read_group(
     group: &Group,
     requested: Option<&(RequestedEncoding, String)>,
     cfg: ToolRuntimeConfig,
+    window_byte_cap: usize,
+    keep_skeleton_source: bool,
 ) -> GroupOutcome {
     let encoding = requested.map_or(RequestedEncoding::Auto, |(encoding, _)| *encoding);
     let path = &group.path;
@@ -99,6 +106,7 @@ fn read_group(
         Err(e) => {
             return GroupOutcome {
                 file: None,
+                skeleton: None,
                 errors: group_errors(
                     &group.display,
                     &group.items,
@@ -110,6 +118,7 @@ fn read_group(
     if !meta.is_file() {
         return GroupOutcome {
             file: None,
+            skeleton: None,
             errors: group_errors(&group.display, &group.items, "expected a regular file"),
         };
     }
@@ -152,6 +161,7 @@ fn read_group(
                     Err(e) => {
                         return GroupOutcome {
                             file: None,
+                            skeleton: None,
                             errors: group_errors(
                                 &group.display,
                                 &group.items,
@@ -176,6 +186,7 @@ fn read_group(
                     Err(e) => {
                         return GroupOutcome {
                             file: None,
+                            skeleton: None,
                             errors: group_errors(&group.display, &group.items, &e),
                         };
                     }
@@ -188,6 +199,7 @@ fn read_group(
             if source.contains('\0') {
                 return GroupOutcome {
                     file: None,
+                    skeleton: None,
                     errors: group_errors(&group.display, &group.items, "binary file contains NUL"),
                 };
             }
@@ -223,10 +235,14 @@ fn read_group(
         }
     }
     if active_items.is_empty() {
-        return GroupOutcome { file: None, errors };
+        return GroupOutcome {
+            file: None,
+            skeleton: None,
+            errors,
+        };
     }
 
-    let merged = merge_selectors(
+    let merged = merge_selectors_with_window_cap(
         &active_items,
         symbols.as_deref().unwrap_or_default(),
         text.as_deref().filter(|_| {
@@ -235,6 +251,7 @@ fn read_group(
                 && agyrs_core::lang::detect_file_lang(path)
                     == Some(agyrs_core::lang::FileLang::Rust)
         }),
+        window_byte_cap,
         cfg.inline_max_bytes,
     );
     for (order, message) in merged.errors {
@@ -246,7 +263,11 @@ fn read_group(
     }
     let windows = merged.windows;
     if windows.is_empty() {
-        return GroupOutcome { file: None, errors };
+        return GroupOutcome {
+            file: None,
+            skeleton: None,
+            errors,
+        };
     }
 
     let run_scan = |windows: Vec<Window>| -> Result<Scan, String> {
@@ -276,7 +297,11 @@ fn read_group(
         Ok(scan) => scan,
         Err(e) => {
             push_window_errors(&mut errors, &group.display, &windows, &e);
-            return GroupOutcome { file: None, errors };
+            return GroupOutcome {
+                file: None,
+                skeleton: None,
+                errors,
+            };
         }
     };
     let mut finished = scan.finish();
@@ -288,7 +313,7 @@ fn read_group(
         });
     }
     if let Some(members) = finished.rescan_members.take() {
-        let clean_windows = merge_members(members, cfg.inline_max_bytes);
+        let clean_windows = merge_members(members, window_byte_cap);
         match run_scan(clean_windows.clone()) {
             Ok(rescan) => {
                 let rerun = rescan.finish();
@@ -298,10 +323,23 @@ fn read_group(
             }
             Err(e) => {
                 push_window_errors(&mut errors, &group.display, &clean_windows, &e);
-                return GroupOutcome { file: None, errors };
+                return GroupOutcome {
+                    file: None,
+                    skeleton: None,
+                    errors,
+                };
             }
         }
     }
+    let skeleton = if keep_skeleton_source && wants_symbols {
+        text.zip(symbols).map(|(source, symbols)| SkeletonSource {
+            source,
+            symbols,
+            lang: agyrs_core::lang::detect_file_lang(path),
+        })
+    } else {
+        None
+    };
     let file = (!finished.windows.is_empty()).then_some(FileResult {
         display: group.display.clone(),
         encoded_source: requested.map(|(_, label)| {
@@ -314,7 +352,11 @@ fn read_group(
         lines: finished.lines,
         windows: finished.windows,
     });
-    GroupOutcome { file, errors }
+    GroupOutcome {
+        file,
+        skeleton,
+        errors,
+    }
 }
 
 fn execute(
@@ -364,22 +406,47 @@ fn execute(
             });
         group.items.push((index, slice.selector));
     }
+    let window_byte_cap = if cfg.spill_enabled {
+        cfg.spill_max_chars
+            .saturating_mul(4)
+            .clamp(cfg.inline_max_bytes, MAX_COLLECT_SPILL_BYTES)
+    } else {
+        cfg.inline_max_bytes
+    };
     let group_list: Vec<Group> = groups.into_values().collect();
     let outcomes: Vec<GroupOutcome> = if group_list.len() > 1 {
         group_list
             .par_iter()
-            .map(|group| read_group(group, request.encoding.as_ref(), cfg))
+            .map(|group| {
+                read_group(
+                    group,
+                    request.encoding.as_ref(),
+                    cfg,
+                    window_byte_cap,
+                    request.skeleton_fallback,
+                )
+            })
             .collect()
     } else {
         group_list
             .iter()
-            .map(|group| read_group(group, request.encoding.as_ref(), cfg))
+            .map(|group| {
+                read_group(
+                    group,
+                    request.encoding.as_ref(),
+                    cfg,
+                    window_byte_cap,
+                    request.skeleton_fallback,
+                )
+            })
             .collect()
     };
     let mut files = Vec::with_capacity(outcomes.len());
+    let mut skeletons = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
         if let Some(file) = outcome.file {
             files.push(file);
+            skeletons.push(outcome.skeleton);
         }
         errors.extend(outcome.errors);
     }
@@ -392,13 +459,46 @@ fn execute(
             .join("\n");
         return Err(combined);
     }
-    Ok(render::render(
+    let (mut inline_text, was_truncated) = render::render_with_options(
         &files,
+        &skeletons,
         &errors,
         &input_indices,
         max_chars,
         cfg.inline_max_bytes,
-    ))
+        request.skeleton_fallback,
+    );
+    if cfg.spill_enabled
+        && (was_truncated
+            || files
+                .iter()
+                .any(|f| f.windows.iter().any(Window::was_stopped)))
+    {
+        let spill_chars = cfg.spill_max_chars.max(1);
+        let spill_bytes = spill_chars
+            .saturating_mul(4)
+            .clamp(cfg.inline_max_bytes, MAX_COLLECT_SPILL_BYTES);
+        let (full_text, _) = render::render_with_options(
+            &files,
+            &skeletons,
+            &errors,
+            &input_indices,
+            spill_chars,
+            spill_bytes,
+            false,
+        );
+        if full_text != inline_text
+            && let Some(spilled) =
+                agyrs_core::spill::spill_large_output("read_slices", &cwd, &full_text)
+        {
+            inline_text = agyrs_core::spill::attach_spill_footer_within_budget(
+                &inline_text,
+                cfg.inline_max_bytes,
+                &spilled,
+            );
+        }
+    }
+    Ok(inline_text)
 }
 
 pub(crate) async fn run_read_slices_request(

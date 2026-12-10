@@ -13,6 +13,7 @@ pub(super) async fn run_checkpoint_cli(
     let mut paths = Vec::new();
     let mut dry: Option<bool> = None;
     let mut force: Option<bool> = None;
+    let mut session_id: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -20,6 +21,7 @@ pub(super) async fn run_checkpoint_cli(
             "--path" => paths.push(take_value(args, &mut i, inline, flag)?),
             "--dry-run" => dry = Some(parse_inline_bool_flag("--dry-run", inline)?),
             "--force" => force = Some(parse_inline_bool_flag("--force", inline)?),
+            "--session-id" => session_id = Some(take_value(args, &mut i, inline, flag)?),
             "-h" | "--help" => {
                 return Ok(CliOutcome::ok(
                     super::subcommand_help_text("checkpoint").unwrap_or_default(),
@@ -72,6 +74,9 @@ pub(super) async fn run_checkpoint_cli(
     }
     if let Some(val) = force {
         payload.insert("force".into(), json!(val));
+    }
+    if let Some(sid) = session_id {
+        payload.insert("session_id".into(), json!(sid));
     }
     if !paths.is_empty() {
         payload.insert("paths".into(), json!(paths));
@@ -144,6 +149,15 @@ mod tests {
             .await
             .expect_err("invalid --dry-run value must fail");
         assert_eq!(bad_bool.exit_code, 2);
+
+        let with_sid = run_checkpoint_cli(
+            &vec_s(&["--cwd", &cwd, "--no-ipc", "--session-id", "cp-s1", "list"]),
+            None,
+        )
+        .await
+        .expect("checkpoint --session-id parses cleanly");
+        assert_eq!(with_sid.exit_code, 1);
+        assert!(with_sid.stderr.contains("disabled by --no-ipc"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

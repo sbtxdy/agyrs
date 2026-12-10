@@ -1,0 +1,75 @@
+---
+name: agyrs-code-intel
+description: Read-only code intelligence via agyrs (SessionStart snapshot, batch_search w/ fuzzy & enclosing, quick_outline, read_slices w/ skeleton_fallback & spill, analyze 6 actions, CLI fallbacks). Use for multi-probe search, >800L AST navigation, or impact mapping.
+---
+
+# agyrs-code-intel
+
+Read-only reconnaissance, AST navigation, and zero-LSP static analysis via `mcpServers.agyrs` (`agyrs_agyrs`) or the `CLI:` binary path from `SessionStart`.
+
+## 1. SessionStart Snapshot First
+
+- Read the injected `[agyrs startup snapshot]` already in context before calling `ls`, `find`, or `git status`.
+- Extract `Workspace:`, `CLI:` (direct executable path), `Project:` manifests/scripts, `Layout (2 levels):`, and (in main sessions) `Git:` + `Diff:` summary.
+- Subagent sessions intentionally omit volatile `Git:`/`Diff:` lines so the static prefix stays byte-identical across KV caches.
+- In single-workspace setups, omit `cwd` on tool calls; pass absolute `cwd` only for multi-root, cross-directory, or explicit external targets.
+
+## 2. Parallel & Fuzzy Search (`batch_search`)
+
+Pack `1–20` independent queries into one `batch_search` call instead of sequential searches.
+
+- **Query types**: `"text"`, `"regex"`, `"glob"`, `"git"` (strictly read-only subcommands: `log`, `diff`, `show`, `status`, `branch -a`, `tag -l`), and `"fuzzy"` (typo-tolerant filename/symbol path ranking).
+- **Widen then narrow**: Run wide scans with `output_mode: "summary"` or `"count"` (combine with `enclosing: true` for per-file symbol hit counts) before `"content"`.
+- **Noise filters**: Use `glob` (`"*.rs,!tests/"`), `file_type`, `max_depth`, `exclude_tests: true`, `exclude_comments: true`, `exclude_strings: true`, `word_boundary: true`, and `multiline: true`.
+- **AST-aware hits**: Set `enclosing: true` and `enclosing_role: "def" | "ref"` to group matches by enclosing symbol. Set `definition_body: true` on short definitions to receive the body plus a 12-hex CAS `rev` (or a `read_slices` locator when larger).
+- **Spilled outputs**: When large output spills to disk (`[full output spilled (...): <path> — read ranges with read_file]`), read line ranges of the read-only spill file with built-in `read_file` (`StartLine`/`EndLine`) instead of re-running the search.
+
+```json
+{
+  "queries": [
+    { "type": "fuzzy", "pattern": "budget pack", "path": "crates/agyrs-outline" },
+    { "type": "text", "pattern": "build_static_snapshot_prefix", "enclosing": true, "definition_body": true },
+    { "type": "git", "pattern": "log -n 5 --oneline" }
+  ]
+}
+```
+
+## 3. Large-File AST Navigation (`quick_outline` → `read_slices`)
+
+Use built-in `read_file` in parallel for known files `<= 800` lines. For unfamiliar directories or `> 800`-line files:
+
+1. **`quick_outline`**: Discover structure first (`view: "auto" | "names" | "standard"`, `kinds`, `exported_only: true`, `signatures: true`, `filter`, or exact `symbols[]`). Note: `method` is filtered separately from `fn` in `kinds`.
+2. **`read_slices`**: Fetch exact line ranges (`start_line`/`end_line`, `line` + `radius`), AST `symbol` / `symbols[]`, `kind`, `context_lines`, and `encoding`.
+   - Every slice returns a 12-hex `rev` header (`# rev:<12hex>`) usable as `expected_rev` in `apply_edits`.
+   - **Multi-symbol balancing**: Passing multiple targets shares `max_chars` fairly; resume clipped items with the emitted `[resume slice: ...]` or `[resume request: ...]` hint.
+   - **`skeleton_fallback`**: When a requested symbol or slice would exceed budget or misses exact span rules, `read_slices` supports `skeleton_fallback` to emit a compact AST skeleton summary so you can target inner spans without wasting context.
+   - **Spill handling**: Large `read_slices` / `quick_outline` results that spill to a temp file report a `read_file` path + range instruction.
+
+## 4. Deep Intelligence (`analyze`)
+
+`analyze` is a lazy read-only MCP tool unifying 6 Tree-sitter & import-graph actions (`action` + `target` / options):
+
+| Action | Purpose & Key Parameters |
+| :--- | :--- |
+| `diff_impact` | AST diff summary, `[SIG CHANGED]` alerts, caller lookup (`with_callers`), merge-base `base` (`main...WORKTREE`), `staged`, `with_tests` |
+| `dep_graph` | Static import/reverse-dep graph (`direction: "both" \| "deps" \| "rdeps"`, `depth`, `detect_cycles`), resolves TS/JS config `extends`/`references` |
+| `affected_tests` | Maps target/changed files to impacted test files & runnable commands (reports compile-only gaps when 0 test cases exist) |
+| `symbol_refs` | AST definitions + import-ranked callers (`def_file`, `exclude_tests`) |
+| `repo_map` | Personalized PageRank over imports + AST skeletons (`focus`, `diff`, `mode: "auto" \| "signatures" \| "names"`, `max_files`) |
+| `pack_context` | Dependency-expanded / skeleton-compressed context bundle (`from_deps`, `compress: "none" \| "deps" \| "skeleton"`, `diff`, `include`/`exclude`) |
+
+## 5. Coverage Honesty Redline
+
+- If output contains `[incomplete scan: ...; matches are a lower bound]` (e.g., `> 8 MiB` files, unreadable entries, non-UTF-8 encoding, or cap truncation), **never** claim exhaustive coverage or "no other callers".
+- Narrow `path` / `glob`, pass explicit `encoding` (`gbk`/`gb18030`/`utf-16le`), or inspect a large file directly by setting `path` to that exact file (50 MiB direct cap).
+- Never scan repo-wide with `output_mode: "content"` before triaging with `summary`/`count`, and never read `> 800`-line files in serial 200-line `read_file` chunks.
+
+## 6. Read-Only CLI Fallbacks
+
+When working inside subagent shells or outside MCP, invoke the `CLI:` binary from `SessionStart` (automatically reuses resident `agyrs --ipc` index; pass `--no-ipc` to bypass):
+
+- `agyrs snapshot [DIR]` — generate a SessionStart snapshot payload directly.
+- `agyrs search` — run single or batched queries (`--fuzzy`, `--json-stdin`).
+- `agyrs outline <FILE_OR_DIR>` — print AST outline.
+- `agyrs read <FILE> --start <N> --end <M>` (or `--symbol <NAME>`) — emit sliced code + `rev`.
+- `agyrs analyze <ACTION>` (or `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`) — run static impact & graph queries from shell.

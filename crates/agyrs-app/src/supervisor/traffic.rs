@@ -36,6 +36,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         if plan.roots_list_changed {
             self.last_workspace_roots.clear();
             self.last_active_roots.clear();
+            self.last_session_default_root = None;
         }
 
         let mut worker_dead = false;

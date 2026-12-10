@@ -21,16 +21,16 @@ pub const INSTRUCTIONS: &str = concat!(
     "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.\n",
     "Pass cwd for project commands.\n",
     "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
-    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
+    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
 );
 
-pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-shell/SKILL.md");
+pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-edit-shell/SKILL.md");
 
 pub const SHELL_READ_ONLY_GUIDE_DESCRIPTION: &str =
     "Read-only rules for log_read, job_wait, job_list, and CLI diagnostics.";
 
 pub const READ_ONLY_SHELL_GUIDE: &str = "\
-# agyrs-shell (read-only mode)
+# agyrs-edit-shell (read-only mode)
 
 Read-only inspection for active background jobs, retained logs, and Windows diagnostics.
 
@@ -58,7 +58,7 @@ pub fn inspection_guide_body(filter: &ToolFilter) -> Cow<'static, str> {
     if filter.enabled_tools() == READ_ONLY_TOOLS {
         return Cow::Borrowed(READ_ONLY_SHELL_GUIDE);
     }
-    let mut body = String::from("# agyrs-shell\n\n## Tools\n");
+    let mut body = String::from("# agyrs-edit-shell\n\n## Tools\n");
     if filter.is_enabled("job_kill") {
         body.push_str("- `job_kill`: Stop selected jobs.\n");
     }
@@ -186,11 +186,11 @@ pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     }
     if can_exec {
         lines.push(format!(
-            "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` or read `skill://agyrs-shell/SKILL.md` for calling rules."
+            "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
         ));
     } else {
         lines.push(format!(
-            "{follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-shell-guide` for rules."
+            "{follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` for rules."
         ));
     }
     Cow::Owned(lines.join("\n"))
@@ -418,7 +418,7 @@ pub fn strip_frontmatter(raw: &str) -> &str {
     trimmed.trim()
 }
 
-/// Strip YAML frontmatter from the embedded SKILL.md for `prompts/get` (`agyrs-shell-guide`).
+/// Strip YAML frontmatter from the embedded SKILL.md for `prompts/get` (`agyrs-edit-shell-guide`).
 pub fn shell_guide_body() -> &'static str {
     strip_frontmatter(EMBEDDED_SKILL_MD)
 }
@@ -430,12 +430,11 @@ mod tests {
     #[test]
     fn strips_frontmatter_for_shell_guide() {
         let body = shell_guide_body();
-        assert!(body.starts_with("# agyrs-shell"));
-        assert!(!body.contains("\nname: agyrs-shell"));
+        assert!(body.starts_with("# agyrs-edit-shell"));
+        assert!(!body.contains("\nname: agyrs-edit-shell"));
 
-        let crlf_sample =
-            "---\r\nname: agyrs-shell\r\ndescription: demo\r\n---\r\n\r\n# agyrs-shell\r\nbody\r\n";
-        assert_eq!(strip_frontmatter(crlf_sample), "# agyrs-shell\r\nbody");
+        let crlf_sample = "---\r\nname: agyrs-edit-shell\r\ndescription: demo\r\n---\r\n\r\n# agyrs-edit-shell\r\nbody\r\n";
+        assert_eq!(strip_frontmatter(crlf_sample), "# agyrs-edit-shell\r\nbody");
     }
 
     #[test]

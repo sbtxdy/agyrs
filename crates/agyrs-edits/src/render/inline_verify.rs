@@ -37,6 +37,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) rollback_on_verify_fail: bool,
     pub(crate) commit_receipt: Option<CommitReceipt>,
     pub(crate) tx_id: Option<u64>,
+    pub(crate) tx_scope: Option<crate::journal::CheckpointScope>,
     pub(crate) plans: &'a [PlannedWrite],
     pub(crate) header: &'a str,
     pub(crate) applied_full: &'a str,
@@ -236,6 +237,7 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
     {
         let rollback_failures = {
             let tx_id = ctx.tx_id;
+            let tx_scope = ctx.tx_scope.clone();
             let lock_paths = collect_plan_lock_paths(ctx.plans);
             let plans_bg = ctx.plans.to_vec();
             let conflicts_bg = ctx.conflicts.clone();
@@ -258,7 +260,7 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
                         let failures =
                             rollback_committed_receipt(&receipt, &plans_bg, &conflicts_bg);
                         if failures.is_empty() {
-                            crate::journal::Recorded::discard(tx_id);
+                            crate::journal::Recorded::discard_for(tx_scope.as_ref(), tx_id);
                         }
                         if let Some(engine) = workspace_engine_bg
                             && !mutated_paths_bg.is_empty()

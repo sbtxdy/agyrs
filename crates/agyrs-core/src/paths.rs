@@ -912,6 +912,83 @@ pub fn resolve_tool_cwd(
     ))
 }
 
+fn validate_private_dir_candidate(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let norm = normalize_msys_path(trimmed);
+    if is_windows_drive_relative_path(&norm) || !is_full_abs_path(&norm) {
+        return None;
+    }
+    let clean = strip_windows_verbatim_if_short(
+        to_windows_io_path(&normalize_lexical(Path::new(norm.as_ref()))).into_owned(),
+    );
+    if let Ok(meta) = std::fs::symlink_metadata(&clean)
+        && (!meta.is_dir() || meta.file_type().is_symlink())
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+pub(crate) fn resolve_plugin_data_dir_with(
+    mut get_env: impl FnMut(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    for key in ["AGYRS_PLUGIN_DATA", "PLUGIN_DATA"] {
+        if let Some(raw) = get_env(key)
+            && let Some(dir) = validate_private_dir_candidate(&raw)
+        {
+            return Some(dir);
+        }
+    }
+    get_env("LOCALAPPDATA")
+        .and_then(|raw| validate_private_dir_candidate(&raw))
+        .map(|base| base.join("agyrs").join("data"))
+}
+
+/// Resolves the private plugin persistent data root (`AGYRS_PLUGIN_DATA` -> `PLUGIN_DATA` -> `%LOCALAPPDATA%\agyrs\data`).
+pub fn resolve_plugin_data_dir() -> Option<PathBuf> {
+    resolve_plugin_data_dir_with(|key| {
+        std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+    })
+}
+
+/// Ensures `storage_dir` resolves strictly outside `workspace_root` (catching junctions/symlinks).
+pub fn is_safe_private_storage_dir(storage_dir: &Path, workspace_root: &Path) -> bool {
+    let norm_storage = normalize_lexical(&strip_windows_verbatim(storage_dir.to_path_buf()));
+    let norm_ws = normalize_lexical(&strip_windows_verbatim(workspace_root.to_path_buf()));
+    if rel_posix_under(&norm_ws, &norm_storage).is_some() {
+        return false;
+    }
+    let canon_storage = canonicalize_best_effort(storage_dir);
+    let canon_ws = canonicalize_best_effort(workspace_root);
+    rel_posix_under(&canon_ws, &canon_storage).is_none()
+}
+
+/// Returns a deterministic 16-hex SHA-256 prefix for `raw`.
+pub fn short_str_hash(raw: &str) -> String {
+    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha256);
+    hash.update(raw.as_bytes());
+    let hex = hash
+        .try_finalize()
+        .map(|v| v.to_hex().to_string())
+        .unwrap_or_else(|_| "0000000000000000".to_string());
+    hex.chars().take(16).collect()
+}
+
+/// Returns a deterministic 16-hex SHA-256 key for a canonicalized path (case-folded on Windows).
+pub fn short_path_hash(path: &Path) -> String {
+    let canon = strip_windows_verbatim(canonicalize_best_effort(path));
+    let posix = to_posix_path(&canon.to_string_lossy());
+    let trimmed = posix.trim_end_matches('/');
+    if cfg!(windows) {
+        short_str_hash(&trimmed.to_ascii_lowercase())
+    } else {
+        short_str_hash(trimmed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,5 +1482,50 @@ mod tests {
             };
             prop_assert_eq!(file_uri_to_path(&bad_uri), None);
         }
+    }
+
+    #[test]
+    fn plugin_data_resolution_isolation_and_hashing() {
+        let base = std::env::temp_dir().join(format!("agyrs-paths-pdata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("repo");
+        let p1 = base.join("pdata1");
+        let p2 = base.join("pdata2");
+        let p3 = base.join("localapp");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        std::fs::create_dir_all(&p3).unwrap();
+
+        let resolved1 = resolve_plugin_data_dir_with(|k| match k {
+            "AGYRS_PLUGIN_DATA" => Some(p1.to_string_lossy().into_owned()),
+            "PLUGIN_DATA" => Some(p2.to_string_lossy().into_owned()),
+            "LOCALAPPDATA" => Some(p3.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        assert_eq!(resolved1.as_deref(), Some(p1.as_path()));
+
+        let resolved2 = resolve_plugin_data_dir_with(|k| match k {
+            "AGYRS_PLUGIN_DATA" => Some("relative/dir".to_string()),
+            "PLUGIN_DATA" => Some(p2.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        assert_eq!(resolved2.as_deref(), Some(p2.as_path()));
+
+        let resolved3 = resolve_plugin_data_dir_with(|k| match k {
+            "LOCALAPPDATA" => Some(p3.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        assert_eq!(resolved3, Some(p3.join("agyrs").join("data")));
+
+        assert!(is_safe_private_storage_dir(&p1, &ws));
+        assert!(!is_safe_private_storage_dir(&ws, &ws));
+        assert!(!is_safe_private_storage_dir(&ws.join("sub"), &ws));
+
+        let lower = PathBuf::from(ws.to_string_lossy().to_ascii_lowercase());
+        assert_eq!(short_path_hash(&ws), short_path_hash(&lower));
+        assert_eq!(short_str_hash("abc").len(), 16);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

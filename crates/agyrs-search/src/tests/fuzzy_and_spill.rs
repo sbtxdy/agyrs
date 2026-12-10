@@ -1,0 +1,242 @@
+//! Tests for `type: "fuzzy"` validation, cold/warm index parity, and `batch_search` result spilling.
+
+use super::TempWorkspace;
+use crate::parse::parse_single_query;
+use crate::{FuzzyFileSearch, QUERY_KEYS, run_batch_search};
+use agyrs_core::paths::resolve_plugin_data_dir;
+use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::{NoopAstAnalyzer, ToolRuntimeConfig};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+struct SpillFileGuard(Option<PathBuf>);
+
+fn set_ro_for_cleanup(path: &std::path::Path, ro: bool) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(ro);
+        let _ = std::fs::set_permissions(path, perms);
+    }
+}
+
+impl Drop for SpillFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            set_ro_for_cleanup(&path, false);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn extract_spill_path(text: &str) -> Option<PathBuf> {
+    let prefix = "[full output spilled (";
+    let start = text.find(prefix)?;
+    let rest = &text[start + prefix.len()..];
+    let after_meta = rest.split_once("): ")?.1;
+    let raw_path = after_meta.split_once(" — read ranges with read_file]")?.0;
+    Some(PathBuf::from(raw_path.trim()))
+}
+
+fn hot_engine() -> &'static WorkspaceEngine {
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    ENGINE.get_or_init(WorkspaceEngine::new_default)
+}
+
+#[test]
+fn fuzzy_rejects_inapplicable_text_fields_even_with_default_values() {
+    assert!(QUERY_KEYS.contains(&"type"));
+    let disallowed_cases: &[(&str, Value)] = &[
+        ("multiline", json!(false)),
+        ("context_lines", json!(0)),
+        ("word_boundary", json!(false)),
+        ("enclosing", json!(false)),
+        ("definition_body", json!(false)),
+        ("enclosing_role", json!("all")),
+        ("exclude_comments", json!(false)),
+        ("exclude_strings", json!(false)),
+        ("encoding", json!("auto")),
+        ("with_stats", json!(false)),
+        ("kind", json!("file")),
+        ("output_mode", json!("content")),
+        ("sort_by", json!("path")),
+        ("case_sensitive", json!(true)),
+    ];
+
+    for (field, val) in disallowed_cases {
+        let mut obj = json!({
+            "type": "fuzzy",
+            "pattern": "worker",
+        });
+        obj.as_object_mut()
+            .expect("object")
+            .insert((*field).to_string(), val.clone());
+        let err = parse_single_query(obj.as_object().expect("query object"))
+            .expect_err("disallowed field must be rejected for fuzzy");
+        assert!(
+            err.contains("fuzzy") && err.contains(field),
+            "expected clear error mentioning fuzzy and {field}, got: {err}"
+        );
+    }
+
+    let allowed = json!({
+        "type": "fuzzy",
+        "pattern": "worker",
+        "path": "src",
+        "glob": "*.rs",
+        "file_type": "rust",
+        "include_ignored": false,
+        "max_depth": 3,
+        "max_results": 10,
+        "max_line_chars": 120
+    });
+    let parsed = parse_single_query(allowed.as_object().expect("allowed query"))
+        .expect("allowed fuzzy fields should parse cleanly");
+    assert_eq!(parsed.pattern, "worker");
+    assert_eq!(parsed.max_results, 10);
+    assert_eq!(parsed.max_line_chars, 120);
+}
+
+#[tokio::test]
+async fn fuzzy_cold_and_indexed_engine_match_identically_with_filters() {
+    let ws = TempWorkspace::new("fuzzy-parity");
+    ws.write_file(".gitignore", "ignored_dir/\n");
+    ws.write_file("src/worker.rs", "pub fn work() {}\n");
+    ws.write_file("src/nested/deep/worker_helper.rs", "pub fn help() {}\n");
+    ws.write_file("src/worker.ts", "export const w = 1;\n");
+    ws.write_file("docs/worker_notes.md", "# notes\n");
+    ws.write_file("ignored_dir/worker_secret.rs", "pub fn secret() {}\n");
+
+    let queries = json!({
+        "queries": [
+            { "type": "fuzzy", "pattern": "worker", "file_type": "rust" },
+            { "type": "fuzzy", "pattern": "worker", "glob": "src/*.rs", "max_depth": 2 },
+            { "type": "fuzzy", "pattern": "wh", "path": "src", "file_type": "rust", "max_results": 5 }
+        ]
+    });
+
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let cold_out = run_batch_search(
+        queries.clone(),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!cold_out.is_error, "cold fuzzy failed: {}", cold_out.text);
+
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(hot_engine()));
+    let _warmup = run_batch_search(queries.clone(), &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+    let warm_out = run_batch_search(queries, &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+    assert!(!warm_out.is_error, "warm fuzzy failed: {}", warm_out.text);
+    assert_eq!(cold_out.text, warm_out.text);
+    assert!(warm_out.text.contains("src/worker.rs"), "{}", warm_out.text);
+    assert!(!warm_out.text.contains("worker.ts"), "{}", warm_out.text);
+    assert!(
+        !warm_out.text.contains("worker_secret.rs"),
+        "{}",
+        warm_out.text
+    );
+
+    // `include_ignored: true` must fall back cleanly to cold disk traversal.
+    let ignored_out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "fuzzy", "pattern": "secret", "include_ignored": true }
+            ]
+        }),
+        &ws.root,
+        hot_cfg,
+        analyzer,
+    )
+    .await;
+    assert!(!ignored_out.is_error, "{}", ignored_out.text);
+    assert!(
+        ignored_out.text.contains("ignored_dir/worker_secret.rs"),
+        "{}",
+        ignored_out.text
+    );
+}
+
+#[test]
+fn fuzzy_file_search_run_filtered_preserves_cli_and_supports_filters() {
+    let ws = TempWorkspace::new("fuzzy-cli-filtered");
+    ws.write_file("src/alpha_runner.rs", "fn a() {}\n");
+    ws.write_file("src/alpha_runner.ts", "export const a = 1;\n");
+    ws.write_file("docs/alpha_runner.md", "doc\n");
+
+    let searcher = FuzzyFileSearch {
+        pattern: "alpha",
+        path: None,
+        include_ignored: false,
+        max_depth: None,
+        max_results: 10,
+    };
+    let plain = searcher.run(&ws.root, 10).expect("plain run");
+    assert!(plain.contains("src/alpha_runner.rs"), "{plain}");
+    assert!(plain.contains("src/alpha_runner.ts"), "{plain}");
+
+    let filtered = searcher
+        .run_filtered(&ws.root, Some("src/**"), Some("rust"), 10)
+        .expect("filtered run");
+    assert!(filtered.contains("src/alpha_runner.rs"), "{filtered}");
+    assert!(!filtered.contains("src/alpha_runner.ts"), "{filtered}");
+    assert!(!filtered.contains("docs/alpha_runner.md"), "{filtered}");
+}
+
+#[tokio::test]
+async fn batch_search_spills_oversized_results_and_respects_budget() {
+    let ws = TempWorkspace::new("batch-spill");
+    for idx in 0..45 {
+        ws.write_file(
+            &format!("src/item_{idx:02}.rs"),
+            &format!("pub fn batch_spill_marker_{idx:02}() {{}}\n"),
+        );
+    }
+
+    let cfg = ToolRuntimeConfig {
+        inline_max_bytes: 900,
+        spill_enabled: true,
+        spill_max_chars: 32_000,
+        ..ToolRuntimeConfig::default()
+    };
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "batch_spill_marker", "max_results": 50 }
+            ]
+        }),
+        &ws.root,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.len() <= cfg.inline_max_bytes,
+        "inline bytes {} exceeded {}",
+        out.text.len(),
+        cfg.inline_max_bytes
+    );
+
+    if resolve_plugin_data_dir().is_some() {
+        assert!(
+            out.text.contains("[full output spilled ("),
+            "expected spill footer in:\n{}",
+            out.text
+        );
+        let spilled_path = extract_spill_path(&out.text).expect("extract spilled path");
+        let _cleanup = SpillFileGuard(Some(spilled_path.clone()));
+        let meta = std::fs::metadata(&spilled_path).expect("spilled file metadata");
+        assert!(
+            meta.permissions().readonly(),
+            "spilled file must be readonly"
+        );
+        let full = std::fs::read_to_string(&spilled_path).expect("read spilled file");
+        assert!(
+            full.contains("item_00.rs") && full.contains("item_44.rs"),
+            "{full}"
+        );
+    }
+}

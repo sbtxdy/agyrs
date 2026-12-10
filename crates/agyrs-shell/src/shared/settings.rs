@@ -8,7 +8,7 @@ pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 pub const BASH_SETTINGS: [&str; 2] = ["AGYRS_BASH", "AGYRS_SHELL_BASH"];
 
-pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
+pub const SETTING_DESCRIPTIONS: [(&str, &str); 16] = [
     (BASH_SETTINGS[0], "Bash path"),
     (BASH_SETTINGS[1], "Deprecated alias for AGYRS_BASH"),
     (
@@ -58,6 +58,14 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     (
         "AGYRS_SHELL_DIRECT_SPAWN",
         "0 or false disables direct .exe/.cmd/.bat fast path",
+    ),
+    (
+        "AGYRS_SHELL_HOST_APPROVAL_GATE",
+        "0 or false disables the built-in high-risk command approval gate",
+    ),
+    (
+        "AGYRS_SHELL_REDACT_OUTPUT",
+        "0 or false disables secret redaction in shell output previews",
     ),
 ];
 
@@ -142,6 +150,22 @@ pub fn is_direct_spawn_enabled() -> bool {
     #[cfg(test)]
     const CACHE: () = ();
     cached_bool_env(&CACHE, "AGYRS_SHELL_DIRECT_SPAWN", true)
+}
+
+pub fn is_host_approval_gate_enabled() -> bool {
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_HOST_APPROVAL_GATE", true)
+}
+
+pub fn is_redact_output_enabled() -> bool {
+    #[cfg(not(test))]
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    const CACHE: () = ();
+    cached_bool_env(&CACHE, "AGYRS_SHELL_REDACT_OUTPUT", true)
 }
 
 pub fn is_pathconv_enabled_from<'a, F>(get: F) -> bool
@@ -232,7 +256,9 @@ mod tests {
         assert_eq!(parse_bool_str("Off"), Some(false));
         assert_eq!(parse_bool_str(""), None);
         assert_eq!(parse_bool_str("banana"), None);
-        assert_eq!(SETTING_DESCRIPTIONS.len(), 14);
+        assert_eq!(SETTING_DESCRIPTIONS.len(), 16);
+        assert!(is_host_approval_gate_enabled());
+        assert!(is_redact_output_enabled());
     }
 
     #[test]

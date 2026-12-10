@@ -159,9 +159,12 @@ pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
         && let Some(results) = obj.get("results").and_then(Value::as_array)
         && !results.is_empty()
     {
-        return results
-            .iter()
-            .all(|item| item.get("error_code").and_then(Value::as_str) == Some("JOB_NOT_FOUND"));
+        return results.iter().all(|item| {
+            matches!(
+                item.get("error_code").and_then(Value::as_str),
+                Some("JOB_NOT_FOUND" | "HOST_APPROVAL_REQUIRED")
+            )
+        });
     }
     false
 }
@@ -307,6 +310,24 @@ mod tests {
         assert!(is_tool_level_error_payload(&json!({
             "error_code": "EXEC_CANCELLED",
             "message": "Execution cancelled."
+        })));
+        assert!(is_tool_level_error_payload(&json!({
+            "error_code": "HOST_APPROVAL_REQUIRED",
+            "hint": "Blocked high-risk command (git push)."
+        })));
+        assert!(is_tool_level_error_payload(&json!({
+            "ok": false,
+            "results": [
+                { "error_code": "HOST_APPROVAL_REQUIRED" },
+                { "error_code": "JOB_NOT_FOUND" }
+            ]
+        })));
+        assert!(!is_tool_level_error_payload(&json!({
+            "ok": false,
+            "results": [
+                { "exit_code": 0 },
+                { "error_code": "HOST_APPROVAL_REQUIRED" }
+            ]
         })));
     }
 }

@@ -26,7 +26,7 @@
 
 | 热态全文搜索（p50） | 36 文件变更影响面瘦身 | 跨文件故障注入容错 | 常驻 MCP 冷启与开销 |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>3 个常驻工具 · 默认内联预算 `9.8 KB`</sub> |
+| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：9 个 MCP 工具（5 常驻 + 4 懒加载）· 默认内联预算 `9.8 KB`</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-zh.gif" alt="原生工具 vs agy-fast v0.3.4 vs agyrs v2.0.0 实测对比：响应速度、上下文压缩、故障注入容错与双引擎能力" width="100%" />
@@ -42,7 +42,7 @@
 pwsh -File scripts/sync-plugin.ps1
 ```
 
-脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json` 并同步规则与技能至 `~/.gemini/config/plugins/agyrs/`。
+脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json`（4 项生命周期钩子）并同步规则与 2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）至 `~/.gemini/config/plugins/agyrs/`。
 
 ### 方式二：源码一键编译安装（Windows）
 
@@ -79,6 +79,8 @@ pwsh -File scripts/sync-plugin.ps1
       "tools": {
         "batch_search": { "eager": true },
         "apply_edits": { "eager": true },
+        "quick_outline": { "eager": true },
+        "read_slices": { "eager": true },
         "exec": { "eager": true }
       }
     }
@@ -86,8 +88,8 @@ pwsh -File scripts/sync-plugin.ps1
 }
 ```
 
-- 可选 `SessionStart` 钩子模板：[`plugin/hooks.template.json`](plugin/hooks.template.json)
-- 同步脚本全部参数（`-SkipShell`、`-ToolLoading`、`-DryRun`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
+- 4 项生命周期钩子模板（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation`）：[`plugin/hooks.template.json`](plugin/hooks.template.json)
+- 同步脚本全部参数（`-SkipShell`、`-ShellTools`、`-ToolLoading`、`-ScrubEnv`、`-PreserveEnv`、`-DryRun`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
 - 本地独立对账已装插件与源码指纹（仅适用于源码仓库；预编译 Release ZIP 不含 `Cargo.toml`，请去掉 `--check-source` 运行 `node scripts/verify-install.mjs` 或 `pwsh -File scripts/sync-plugin.ps1 -Verify`）：
 
 ```bash
@@ -106,7 +108,7 @@ node scripts/verify-install.mjs --check-source
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
 | **MCP 冷启 + 握手** | 无常驻（每次 `pwsh` ~276 ms） | `42.0 ms` | **`9.7 ms`**（快 **4.3×**） |
-| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前为 3 常驻 + 9 懒加载 = 12 工具，`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map` 与 `pack` 走 CLI + 热 IPC 复用） |
+| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前默认为 5 常驻 + 4 懒加载 = 9 个 MCP 工具，另可通过 `-ShellTools` 选装 `job_*`；`analyze` 在 MCP 中统一暴露 6 项静态分析，同时保留 CLI + 热 IPC 复用） |
 | **单路全文搜索**（`crates/`） | `pwsh+rg` `275.8 ms` / `34.5 KB` | 冷 `82.9 ms` / 热 `50.5 ms` / `3.2 KB` | 冷 `29.1 ms` / 热 **`1.6 ms`**（AST 去噪 **`2.7 ms`**） |
 | **4 路复合搜索**（文本+正则+glob+git） | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB`（无 AST） | **`42.8 ms`** / `~4.6–6.6 KB`（含 AST 去噪） |
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
@@ -115,9 +117,9 @@ node scripts/verify-install.mjs --check-source
 | **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **严格语法检查在落盘前拦截了错误。启用回滚后，编译校验失败会恢复原文件。** |
 | **51 个单测输出降噪**（`cargo test`） | 全量 `5.0 KB`（66 行） | `258 B`（误抓末尾 Doc-tests 报 `0 passed`） | **`425 B`**（准确聚合 `51 passed` + `log_read` 反查） |
 | **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
-| **后台作业、三壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py + `job_*` + 3 项诊断 + 脱敏审计** |
+| **后台作业、三壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py + 选装 `job_*` + 3 项诊断 + 输出脱敏** |
 
-> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**、`fuzzy` MCP 工具以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 用多出约 `1.4 KB` 的常驻上下文，换来了内存级搜索/大纲速度（6×–31×）、真正的 AST 精度、原子容错安全网、架构级分析与完整 Windows 终端治理。
+> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 提供内存级搜索/大纲速度（6×–31×）、真正的 AST 精度（`batch_search` `type: "fuzzy"`、`read_slices` `skeleton_fallback`、`apply_edits` `replace_symbol`/`insert_symbol`）、原子容错安全网、架构级 `analyze`、工作区外 `PLUGIN_DATA` 持久化、4 项生命周期钩子与完整 Windows 终端输出脱敏治理。
 
 ## 双引擎混合架构
 
@@ -131,42 +133,37 @@ node scripts/verify-install.mjs --check-source
   </picture>
 </p>
 
-- **常驻内存工作区引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。
-- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，直接提供 32 语言符号大纲、API 签名骨架、注释/字符串 AST 去噪、`agyrs diff-impact` 调用方影响面、`agyrs dep-graph` Tarjan 环检测、`agyrs refs` 导入优先级符号引用、`agyrs repo-map` PageRank 骨架图与 `agyrs pack` 依赖闭包打包。
-- **多文件原子事务编辑**：两阶段 CAS 提交、跨进程写锁、落盘前 Tree-sitter 检查（`syntax_check` 默认 `warn`，设为 `strict` 时拦截新增语法错误）、逆序回滚、UTF-16 BOM / CRLF 保真、默认 `cwd` 写入与 `verify_cwd` 隔离（支持 `--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1` 放行）、可配会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail` 默认 `false`，设为 `true` 时校验失败会撤回本次编辑）。
-- **原生 Windows 进程与句柄隔离**：三运行时干净冷启（零空闲预热进程）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object 清理孤儿树、布尔环境变量失败即闭（fail-closed）校验、按 profile 与只读权限作用域裁剪的 4 份 MCP Skill Prompt/Resource（`skill://agyrs-*/SKILL.md`）、自动凭据脱敏审计，以及亚毫秒级进程内端口/文件锁诊断。
+- **常驻内存与工作区外 `PLUGIN_DATA` 持久化引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。磁盘索引目录缓存（`AGYRS_INDEX_DISK_CACHE`，`PLUGIN_DATA/index-cache`）、`workspace + session` 回滚检查点（`PLUGIN_DATA`）与只读大结果转存文件（`PLUGIN_DATA/results`）均存于仓库外部，绝不向仓库写入 `.agyrs`。单根工作区调用可省略 `cwd`（仅多根工作区、跨目录或外部路径需传绝对 `cwd`）。
+- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，提供 32 语言符号大纲、`batch_search` `type: "fuzzy"` 模糊路径排序、`read_slices` `skeleton_fallback` 预算骨架回退、注释/字符串 AST 去噪，并通过懒加载 MCP 工具 `analyze` 统一提供 6 项静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`），同时保留同名 CLI 子命令与 `--ipc` 热缓存复用。
+- **多文件原子事务编辑**：两阶段 CAS 提交（`expected_rev`）、`replace_symbol` 与 `insert_symbol` 符号级编辑、跨进程写锁、受执行权限门控的落盘前 `format: true` 格式化（保留原编码/BOM/行尾）、Tree-sitter 检查（`syntax_check` 默认 `warn`，`strict` 拦截新增语法错误）、逆序回滚、默认 `cwd` 写入与 `verify_cwd` 隔离（`--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1`）、跨 `--hot-reload` 保留的 `PLUGIN_DATA` 会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail: true` 校验失败时撤回编辑，默认 `false`）。
+- **原生 Windows 进程、钩子与脱敏治理**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主 `run_command` 确认）、默认输出凭据脱敏（`AGYRS_SHELL_REDACT_OUTPUT=1`，子进程环境变量清洗 `AGYRS_SHELL_SCRUB_ENV` 默认 `"0"`，可通过 `-ScrubEnv` 开启）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按 profile 与只读权限作用域裁剪的 2 份整合 MCP Skill Prompt/Resource（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及亚毫秒级端口/文件锁 CLI 诊断。
 
 ## 工具能力一览
 
-完整参数、边界与内联 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
+默认统一暴露 **9 个 MCP 工具**（**5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**4 懒加载**：`analyze`、`checkpoint`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。完整参数、边界与 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
-### 代码引擎（`mcpServers.agyrs`）
+### 代码引擎与生命周期钩子（`mcpServers.agyrs`）
 
-| 工具（MCP / CLI） | 核心功能 | 关键特性 |
+| 工具 / 钩子（MCP / CLI） | 暴露形式 | 核心功能与关键特性 |
 | :--- | :--- | :--- |
-| `batch_search` / `agyrs search` | 文本、正则、Glob 与只读 Git 并行检索 | 进程内 ripgrep、MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref` 与注释/字符串去噪）、目录 Glob、自动 UTF-8/GB18030 回退、CLI `--fuzzy` 路径模糊排序 |
-| `read_slices` / `agyrs read` | 按路径分页读文件，也可指定行范围、命中行或符号名；同名候选附行范围 | 返回行号与内容版本；编辑时可传 `expected_rev` 或单文件统一补丁 `patch` |
-| `checkpoint` / `agyrs checkpoint` | 标记、查看或撤回当前会话的编辑 | `mark/list/diff/rollback`，支持按路径预演，手改文件默认报冲突 |
-| `agyrs affected-tests` | 根据路径或 Git 变更建议测试 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）；`diff-impact --with-tests` 也可查看建议；候选测试单独标记 |
-| `quick_outline` / `agyrs outline` | 符号大纲与 API 签名骨架 | Tree-sitter + 轻量格式、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`--signatures` |
-| `apply_edits` / `agyrs apply` | 多文件原子批改、重命名、新建与删除 | 扁平单 hunk 简写或 `hunks[]`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`syntax_check`、`strict_rev`、`verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、改后 `[api-impact]` 轻预警 |
-| `agyrs diff-impact` | AST 级 Git Diff 摘要与调用方影响面 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、纯 Rust `gix-odb` 直读（回退 `git cat-file --batch`）、支持 `ref`/`a..b`/`a...b`/`main...WORKTREE`、纳入未跟踪源码与构造函数调用方 |
-| `agyrs dep-graph` | 静态模块依赖图与循环依赖检测 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、增量图缓存、JS/TS monorepo 与 `tsconfig.json` `references`/`extends`、Rust/Py/Go/C/C++/Vue/Svelte、焦点作用域 Tarjan SCC |
-| `agyrs refs` | 零 LSP AST 定义发现与跨文件引用 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、自动发现定义与 `--def-file` 锚定、构造函数调用匹配、按导入关系分层排序（`--no-imports` / `--exclude-tests`） |
-| `agyrs repo-map` | Personalized PageRank 全仓 AST 骨架图 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、全局 / `--focus` / `--diff` 图排序、`DualBudget` 下的 `auto`/`signatures`/`names` 自适应降级骨架 |
-| `agyrs pack` | 带目录树与 Token 统计的依赖打包器 | 仅走 CLI（自动复用常驻 `--ipc` 热缓存）、路径/Glob/`--diff` + `--from-deps` 闭包、`--compress none\|deps\|skeleton`、跳过二进制与 lockfile、支持 `--out` 原子落盘 |
-| `agyrs verify` | 压缩噪声的构建/测试校验器 | 受控 `CI=1 NO_COLOR=1` 捕获、短通过原样保留、Cargo 多目标汇总、按根因折叠重复诊断，附多处源码上下文 |
-| `session-start` / `agyrs snapshot` | 毫秒级工作区速览（`SessionStart` 钩子） | 并发运行 `git log` 和 `git status`（拆分 `Modified`/`Untracked`）+ 项目清单与顶层目录树 + 规则超限预警 |
+| `batch_search` / `agyrs search` | MCP 常驻 | `text`、正则、`glob`、`fuzzy`（`type: "fuzzy"` / `--fuzzy`）与只读 Git 并行检索；MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref`、`definition_body`、注释/字符串去噪）、自动 UTF-8/GB18030 回退、超大结果转存 `PLUGIN_DATA/results` |
+| `quick_outline` / `agyrs outline` | MCP 常驻 | 32 语言 Tree-sitter + 轻量符号大纲、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`exported_only`、`signatures` |
+| `read_slices` / `agyrs read` | MCP 常驻 | 按路径分页、行范围、命中行或 AST `symbol`/`symbols[]` 读取并附 `rev` 版本头（供 `expected_rev` / `patch`）；`skeleton_fallback` 超预算时返回紧凑 AST 骨架；支持大片段转存提示 |
+| `apply_edits` / `agyrs apply` | MCP 常驻 | 多文件原子批改、重命名、新建与删除；`replace_symbol` / `insert_symbol`、`hunks[]`、`patch`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`format`、`syntax_check`、`strict_rev`、内联 `verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、`[api-impact]` 轻预警 |
+| `checkpoint` / `agyrs checkpoint` | MCP 懒加载 | 存于 `PLUGIN_DATA` 的 `workspace + session` 持久化撤回流水（`mark`/`list`/`diff`/`rollback`），经钩子纳管内置 `edit_file\|write_file` 改写、跨 `--hot-reload` 保留、手改冲突检测 |
+| `analyze` / `agyrs analyze` | MCP 懒加载 | 统一 6 项只读静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`），同时保留独立 CLI 子命令（`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map`、`pack`）自动复用常驻 `--ipc` 热缓存 |
+| `agyrs verify` | 仅 CLI | 压缩噪声的构建/测试校验器（受控 `CI=1 NO_COLOR=1` 捕获、Cargo 多目标汇总、按根因折叠并附多处源码上下文） |
+| `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、`PreInvocation` 挂起提醒与 Git 漂移提示 |
 
 ### Windows 终端与诊断引擎（`mcpServers.agyrs`）
 
-| 工具（MCP / CLI） | 核心功能 | 关键特性 |
+| 工具（MCP / CLI） | 暴露形式 | 核心功能与关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | 前台命令执行 | 支持 `bash`/`pwsh`/`python`、`direct_spawn` 直启（`AGYRS_SHELL_DIRECT_SPAWN`）、UTF-8/GB18030/UTF-16LE 流式防乱码、`options.verify_compact` 构建压噪与 `options.digest` 结构摘要。MCP 前台等待 `foreground_wait_ms` 到期或调用被取消时，可将仍在运行的命令交给后台。命令达到 `timeout_ms` 时会尝试终止进程树。一次性 CLI 等待命令结束，取消时终止进程树 |
-| `exec_batch` | 并行或串行命令门禁 | 并发执行、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）或串行门禁（`concurrency: 1`、`fail_fast` 主动中止在途项、`omit_passing_output`、逐项 `options` 覆盖、`verify_compact: "on_fail"`、`options.digest`） |
-| `log_read` | 日志快照、分页续读与 RE2 正则筛选 | 磁盘转存分页、动态紧凑首屏拟合、`options.verify_compact` / `options.digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
-| `job_start` / `job_wait` / `job_list` / `job_kill` | 托管后台作业生命周期 | `ready.text` / `ready.port`（内核 TCP 归属校验）、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理 |
-| `agyrs doctor` / `port-listeners` / `file-locks` | 原生只读体检与故障排查 | 原生 CLI 子命令（支持 `--json`），覆盖宿主环境、端口占用与文件锁 |
+| `exec` / `agyrs exec` | MCP 常驻 | 三壳干净冷启（`bash`/`pwsh`/`python`）、`direct_spawn` 直启、UTF-8/GB18030/UTF-16LE 流式防乱码、`AGYRS_SHELL_REDACT_OUTPUT=1` 默认输出脱敏（`AGYRS_SHELL_SCRUB_ENV=0` 默认）、`HOST_APPROVAL_REQUIRED` 安全拦截、`options.verify_compact` 与 `options.digest`；`foreground_wait_ms` 到期移交后台（启用 `job_wait` 时）或 `timeout_ms` 整树终止 |
+| `exec_batch` | MCP 懒加载 | 并发执行或串行门禁（`concurrency`、`fail_fast`、`omit_passing_output`）、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）、逐项 `options`（`verify_compact`、`digest`） |
+| `log_read` | MCP 懒加载 | 转存日志分页、动态紧凑首屏拟合、RE2 `filter_regex`、`verify_compact` / `digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
+| `job_start` / `job_wait` / `job_list` / `job_kill` | MCP 选装（`-ShellTools`） | 托管后台作业生命周期（`ready.text` / `ready.port` 内核校验、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理） |
+| `agyrs doctor` / `port-listeners` / `file-locks` | 仅 CLI | 原生只读脱敏 Windows 诊断（`--json`），覆盖宿主环境、TCP 端口占用与 Restart Manager 文件锁 |
 
 ## 双壳 CLI 速查
 
@@ -180,6 +177,7 @@ agyrs search -w --role def --code-only "resolve_tool_cwd" -p crates
 agyrs apply --json-file patch.json --dry-run --show-diff --syntax-check strict
 agyrs apply --path notes.txt --target old --replacement new
 agyrs checkpoint mark before-refactor
+agyrs analyze --action diff_impact --base main...WORKTREE --with-tests
 agyrs diff-impact --base main...WORKTREE --with-tests
 agyrs affected-tests crates/agyrs-core/src/lib.rs
 agyrs dep-graph crates/agyrs-core/src/lib.rs --direction both
@@ -206,23 +204,23 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 </details>
 
 <details>
-<summary><b>12 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
+<summary><b>默认 9 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
-默认常驻 `batch_search`、`apply_edits` 和 `exec`，其余 9 个工具按需加载；`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map` 与 `pack` 仅走 CLI 并自动复用常驻 `--ipc` 热缓存。Turn-0 门禁要求常驻工具 Schema 合计不超过 11,500 字节，初始前缀不超过 22,000 字节。代码工具内联输出默认 9,800 字节、Shell 紧凑首屏默认 9,216 字节（避免触发反重力 ~10 KB 截断线）。
+默认启用 **5 个常驻工具**（`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`）与 **4 个懒加载工具**（`analyze`、`checkpoint`、`exec_batch`、`log_read`）；`job_*` 需通过 `-ShellTools` 选装，`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map` 与 `pack` 也保留 CLI 子命令并自动复用常驻 `--ipc` 热缓存。2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）精简了 Turn-0 元数据开销。`scripts/prefix-budget.mjs` 强制约束：规则模板不超过 `3,000 B`、技能 frontmatter 合计不超过 `1,000 B`、稳定快照不超过 `4,000 B`、常驻工具 Schema 合计不超过 `14,000 B`、Turn-0 静态前缀总计不超过 `22,000 B`（默认全量 Schema 不超过 `28,000 B`）。代码工具内联输出默认 `9,800 B`（`AGYRS_MAX_INLINE_BYTES`）、Shell 紧凑首屏默认 `9,216 B`（`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`），超限结果转存为 `PLUGIN_DATA/results` 下的只读文件。
 
 </details>
 
 <details>
 <summary><b>装了 <code>agyrs</code> 后，还会用到内置 <code>read_file</code> / <code>edit_file</code> 吗？</b></summary>
 
-需要全文且已知文件不超过 800 行时，用 `read_file` 整读。已知行段用 `read_slices` 或 `read_file` 按范围读。长度未知时，先搜索符号或取大纲。普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令走原生 `run_command`；而多路检索、大文件大纲、跨文件原子重构、依赖查环、噪声构建压缩与后台终端托管则交给 `agyrs`。
+需要全文且已知文件不超过 800 行时，用 `read_file` 整读；已知行段用 `read_slices` 或 `read_file` 按范围读；长度未知时先搜索符号或取大纲。单根工作区可省略 `cwd`。普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令（经 `HOST_APPROVAL_REQUIRED` 移交）走原生 `run_command`；同时 `PreToolUse`/`PostToolUse` 钩子会将内置 `edit_file|write_file` 联动纳管到 `checkpoint` 与 `--ipc` 缓存失效中。
 
 </details>
 
 <details>
 <summary><b>正在运行 MCP 服务时如何安全升级 <code>agyrs.exe</code>？</b></summary>
 
-运行 `pwsh -File scripts/sync-plugin.ps1` 完成升级。需要核对安装文件和二进制指纹时，升级后再单独运行 `pwsh -File scripts/sync-plugin.ps1 -Verify`。脚本不会强杀运行中的宿主进程，而是通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置，并自动通知启用了 `--hot-reload`（Windows 模板默认开启；`-NoReload` 仅跳过本次同步发送 reload 信号，关闭常驻 `--hot-reload` 代理应在 `mcp_config.json` `env` 设置 `AGYRS_HOT_RELOAD=0`，重跑 `sync-plugin.ps1` 也会自动剥离 `args` 中的 `--hot-reload`）的常驻代理在空闲时无损蓝绿切换新进程，无需重启会话（也可通过 `agyrs reload --status` / `agyrs reload` 手动查看或触发）。
+运行 `pwsh -File scripts/sync-plugin.ps1` 完成升级，升级后运行 `pwsh -File scripts/sync-plugin.ps1 -Verify` 核对文件与二进制指纹。脚本通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置（若旧版 `mcp_config.json` 或 `hooks.json` 缺少 `AGYRS_SHELL_REDACT_OUTPUT=1` 或 `PreToolUse`/`PostToolUse`/`PreInvocation` 等新默认项会给出非破坏性 `NOTICE` 提示），自动清理已退役旧技能目录，并通知常驻 `--hot-reload` 代理在空闲时蓝绿切换新进程，而 `PLUGIN_DATA` 持久化检查点会跨重启保留（`-NoReload` 仅跳过本次信号，`AGYRS_HOT_RELOAD=0` 可关闭常驻代理，也可通过 `agyrs reload --status` / `agyrs reload` 手动控制）。
 
 </details>
 
