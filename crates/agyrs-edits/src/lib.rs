@@ -5,9 +5,11 @@ mod journal;
 #[cfg(test)]
 pub(crate) use journal::has_active_checkpoints;
 pub use journal::{
-    ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
+    CheckpointDiffPreview, CheckpointFileDiff, CheckpointLabelInfo, CheckpointTimeline,
+    CheckpointTxInfo, ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
     close_checkpoint_session, commit_external_after_snapshot, has_ephemeral_checkpoints,
-    register_workspace_session, run_checkpoint, run_checkpoint_with_services, sweep_orphan_tx_dirs,
+    inspect_checkpoint_diff, inspect_checkpoint_timeline, register_workspace_session,
+    run_checkpoint, run_checkpoint_with_services, sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;
@@ -29,7 +31,7 @@ use crate::parse::validation::prepare_request_batch;
 use crate::plan::planner::plan_batch_entries;
 use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_symbols};
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
-use crate::render::diff::build_plans_diff_section;
+use crate::render::diff::{build_apply_edits_ui_card, build_plans_diff_section};
 use crate::render::format::{
     PartialResultParams, format_abort_result, format_best_effort_partial_result,
     format_error_bullets_within_bytes, format_plan_summary_lines, format_write_failure_text,
@@ -719,6 +721,12 @@ async fn run_transaction(
             batch.dry_run,
             max_bytes,
         );
+        if batch.dry_run || batch.show_diff {
+            out = attach_ui_card(
+                out,
+                build_apply_edits_ui_card(&active_plans, batch.dry_run, tx.id()),
+            );
+        }
         return out;
     }
 
@@ -770,7 +778,7 @@ async fn run_transaction(
         .saturating_mul(1_000);
         let deadline = call_started
             + std::time::Duration::from_millis(batch.verify_timeout_ms.min(safe_budget_cap_ms));
-        return run_inline_verify(InlineVerifyContext {
+        let mut out = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             norm_base: &batch.norm_base,
             writable_roots: (!allow_outside_cwd).then_some(batch.writable_roots.as_slice()),
@@ -799,6 +807,13 @@ async fn run_transaction(
             mutated_paths,
         })
         .await;
+        if batch.show_diff {
+            out = attach_ui_card(
+                out,
+                build_apply_edits_ui_card(&active_plans, false, tx.id()),
+            );
+        }
+        return out;
     }
 
     let cleanup_warnings: &[String] = commit_receipt
@@ -818,7 +833,7 @@ async fn run_transaction(
         cleanup_warnings,
         max_bytes,
     });
-    with_edit_state(
+    let out = with_edit_state(
         out,
         if batch.dry_run || written_count == 0 {
             EditEffects::None
@@ -830,5 +845,21 @@ async fn run_transaction(
         } else {
             VerifyStatus::NotRun
         },
-    )
+    );
+    if batch.dry_run || batch.show_diff {
+        attach_ui_card(
+            out,
+            build_apply_edits_ui_card(&active_plans, batch.dry_run, tx.id()),
+        )
+    } else {
+        out
+    }
+}
+
+fn attach_ui_card(mut out: ToolOutput, card: serde_json::Value) -> ToolOutput {
+    let data = out
+        .structured_content
+        .get_or_insert_with(|| serde_json::json!({}));
+    data["ui_card"] = card;
+    out
 }

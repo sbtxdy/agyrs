@@ -2,6 +2,7 @@
 mod actions;
 mod capture;
 mod external;
+mod inspect;
 mod recorded;
 mod registry;
 mod restore;
@@ -27,6 +28,10 @@ pub use actions::{run_checkpoint, run_checkpoint_with_services};
 pub use external::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
     commit_external_after_snapshot,
+};
+pub use inspect::{
+    CheckpointDiffPreview, CheckpointFileDiff, CheckpointLabelInfo, CheckpointTimeline,
+    CheckpointTxInfo, inspect_checkpoint_diff, inspect_checkpoint_timeline,
 };
 pub(crate) use recorded::{Recorded, verify_inline_rollback};
 #[cfg(test)]

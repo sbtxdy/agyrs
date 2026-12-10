@@ -3,15 +3,14 @@
 pub(crate) mod cache;
 mod format;
 pub(crate) mod graph;
+mod query;
 pub(crate) mod resolve;
+mod ui_card;
+pub use query::{parse_dep_graph_from_json, query_dep_graph_structured, run_dep_graph};
 
 use crate::workspace_io::{
-    compute_analyze_budget, is_posix_path_in_dir, read_bounded_text, reject_unknown_keys,
-    resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
-};
-use agyrs_core::args::{
-    PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
-    with_validation_example,
+    compute_analyze_budget, is_posix_path_in_dir, read_bounded_text, resolve_canonical_paths,
+    validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::lang::{detect_file_lang, is_lockfile_path, test_base};
 use agyrs_core::paths::{
@@ -125,6 +124,7 @@ pub(super) struct DepGraphOpts {
     pub(super) max_chars: usize,
     pub(super) max_bytes: usize,
     pub(super) deadline: Instant,
+    pub(super) emit_ui_card: bool,
 }
 
 fn has_cargo_workspace_manifest(dir: &Path) -> bool {
@@ -560,6 +560,7 @@ pub(crate) fn reverse_dependents(
         max_chars: 0,
         max_bytes: 0,
         deadline,
+        emit_ui_card: false,
     };
     if engine
         .and_then(|engine| {
@@ -597,6 +598,7 @@ pub(crate) fn load_full_dep_graph(
         max_chars: 0,
         max_bytes: 0,
         deadline,
+        emit_ui_card: false,
     };
     if let Some(engine) = engine {
         let mut slot = None;
@@ -792,7 +794,14 @@ fn execute_disk_graph(
         FocusResolveOutcome::Ready { files, truncated } => (files, truncated),
         FocusResolveOutcome::Done(out) => return out,
         FocusResolveOutcome::Fallback => {
-            return ToolOutput::ok("No supported source files found under the provided path(s).");
+            let mut out =
+                ToolOutput::ok("No supported source files found under the provided path(s).");
+            if opts.emit_ui_card {
+                out.structured_content = Some(serde_json::json!({
+                    "ui_card": ui_card::build_empty_dep_graph_ui_card(&opts.root)
+                }));
+            }
+            return out;
         }
     };
 
@@ -815,106 +824,22 @@ fn execute_disk_graph(
         graph::bfs_collect(&focus_files, &built.reverse_edges, opts.depth, reached);
         return ToolOutput::ok("");
     }
-    ToolOutput::ok(render_dep_graph(
+    let out = ToolOutput::ok(render_dep_graph(
         &opts,
         &focus_files,
         &focus_set,
         focus_truncated,
         scan_truncated,
         built.as_view(),
-    ))
-}
-
-pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOutput> {
-    let Some(obj) = args.as_object() else {
-        return Err(ToolOutput::err(with_validation_example(
-            "Error: provide 1-20 file or directory paths in 'paths'.",
-            EXAMPLE_DEP_GRAPH,
-        )));
-    };
-
-    const TOP_LEVEL_KEYS: &[&str] = &[
-        "cwd",
-        "paths",
-        "direction",
-        "depth",
-        "detect_cycles",
-        "include_external",
-        "exclude_tests",
-        "max_chars",
-    ];
-    reject_unknown_keys(obj, TOP_LEVEL_KEYS, "dep_graph")?;
-
-    let Some(raw_paths_val) = obj.get("paths") else {
-        return Err(ToolOutput::err(with_validation_example(
-            "Error: provide 1-20 file or directory paths in 'paths'.",
-            EXAMPLE_DEP_GRAPH,
-        )));
-    };
-
-    let path_opts = PathListOptions {
-        tool_name: "dep_graph",
-        example_json: EXAMPLE_DEP_GRAPH,
-        fallback_advice: FALLBACK_ADVICE,
-        max_items: MAX_DEP_GRAPH_PATHS,
-        item_label: "path string",
-    };
-    let paths = match parse_path_list(raw_paths_val, &path_opts) {
-        Ok(p) if !p.is_empty() => p,
-        Ok(_) => {
-            return Err(ToolOutput::err(with_validation_example(
-                "Error: provide at least one file or directory path in 'paths'.",
-                EXAMPLE_DEP_GRAPH,
-            )));
-        }
-        Err(err) => return Err(ToolOutput::err(err)),
-    };
-
-    let direction = match obj.get("direction") {
-        None | Some(Value::Null) => DepDirection::Both,
-        Some(Value::String(s)) if s.trim().is_empty() => DepDirection::Both,
-        Some(Value::String(s)) => s.parse::<DepDirection>().map_err(|()| {
-            ToolOutput::err(with_validation_example(
-                &format!(
-                    "Error: invalid direction '{}'. Expected 'both', 'deps', or 'rdeps'.",
-                    s.trim().to_ascii_lowercase()
-                ),
-                EXAMPLE_DEP_GRAPH,
-            ))
-        })?,
-        Some(_) => {
-            return Err(ToolOutput::err(with_validation_example(
-                "Error: 'direction' must be 'both', 'deps', or 'rdeps'.",
-                EXAMPLE_DEP_GRAPH,
-            )));
-        }
-    };
-
-    let depth = parse_strict_optional_usize(obj.get("depth"), "depth")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(DEFAULT_DEP_GRAPH_DEPTH);
-    let detect_cycles = parse_strict_optional_bool(obj.get("detect_cycles"), "detect_cycles")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(true);
-    let include_external =
-        parse_strict_optional_bool(obj.get("include_external"), "include_external")
-            .map_err(ToolOutput::err)?
-            .unwrap_or(false);
-    let exclude_tests = parse_strict_optional_bool(obj.get("exclude_tests"), "exclude_tests")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(false);
-    let max_chars =
-        parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
-
-    Ok(DepGraphRequest {
-        paths,
-        direction,
-        depth,
-        detect_cycles,
-        include_external,
-        exclude_tests,
-        max_chars,
-    })
+    ));
+    ui_card::with_optional_dep_graph_ui_card(
+        out,
+        &opts,
+        &focus_files,
+        &focus_set,
+        scan_truncated,
+        built.as_view(),
+    )
 }
 
 pub async fn run_dep_graph_request(
@@ -922,6 +847,16 @@ pub async fn run_dep_graph_request(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    run_dep_graph_request_with_ui(request, base_cwd, config, ast_analyzer, false).await
+}
+
+async fn run_dep_graph_request_with_ui(
+    request: DepGraphRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+    emit_ui_card: bool,
 ) -> ToolOutput {
     let raw_paths = match validate_request_paths(
         &request.paths,
@@ -961,6 +896,7 @@ pub async fn run_dep_graph_request(
         max_chars: budget.chars,
         max_bytes: budget.bytes,
         deadline,
+        emit_ui_card,
     };
 
     let workspace_engine = config.workspace_engine;
@@ -975,19 +911,6 @@ pub async fn run_dep_graph_request(
     })
     .await
     .unwrap_or_else(|| ToolOutput::err("Internal error: dep_graph worker panicked."))
-}
-
-pub async fn run_dep_graph(
-    args: Value,
-    base_cwd: &Path,
-    config: ToolRuntimeConfig,
-    ast_analyzer: Arc<dyn AstAnalyzer>,
-) -> ToolOutput {
-    let request = match parse_dep_graph_from_json(&args) {
-        Ok(req) => req,
-        Err(err) => return err,
-    };
-    run_dep_graph_request(request, base_cwd, config, ast_analyzer).await
 }
 
 #[cfg(test)]
@@ -1099,6 +1022,7 @@ mod tests {
                     max_chars: 16_000,
                     max_bytes: 16_000,
                     deadline: Instant::now() + Duration::from_secs(10),
+                    emit_ui_card: false,
                 };
                 let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));
                 assert!(!out.is_error, "unexpected error: {}", out.text);
@@ -1140,6 +1064,7 @@ mod tests {
                 max_chars: 16_000,
                 max_bytes: 16_000,
                 deadline: Instant::now() + Duration::from_secs(10),
+                emit_ui_card: false,
             };
             let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));
             assert!(!out.is_error, "unexpected error: {}", out.text);

@@ -14,11 +14,13 @@ mod tests;
 
 pub use dep_graph::{
     DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH,
-    MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph, run_dep_graph_request,
+    MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, query_dep_graph_structured, run_dep_graph,
+    run_dep_graph_request,
 };
 pub use diff_impact::{
     DEFAULT_CALLERS_PER_SYMBOL, DiffImpactRequest, MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL,
-    parse_diff_impact_from_json, run_diff_impact, run_diff_impact_request,
+    parse_diff_impact_from_json, query_diff_impact_structured, run_diff_impact,
+    run_diff_impact_request,
 };
 pub use pack::{
     DEFAULT_PACK_FILES, MAX_PACK_FILES, MIN_PACK_FILES, PackCompressMode, PackRequest,

@@ -184,3 +184,69 @@ pub(crate) fn build_plans_diff_section(plans: &[PlannedWrite], max_diff_bytes: u
         format!("{prefix}{fitted}")
     }
 }
+
+/// Builds a bounded `ui_card` payload for `apply_edits` dry-run/preview cards (`<= 48 KiB`).
+pub(crate) fn build_apply_edits_ui_card(
+    plans: &[PlannedWrite],
+    dry_run: bool,
+    tx_id: Option<u64>,
+) -> serde_json::Value {
+    const MAX_CARD_FILES: usize = 40;
+    const MAX_FILE_DIFF_BYTES: usize = 6 * 1024;
+    const MAX_CARD_TOTAL_BYTES: usize = 44 * 1024;
+
+    let total = plans.len();
+    let unchanged = plans.iter().filter(|p| p.is_no_op).count();
+    let changed = total.saturating_sub(unchanged);
+    let mut files = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut card_truncated = false;
+
+    for plan in plans.iter().filter(|p| !p.is_no_op) {
+        if files.len() >= MAX_CARD_FILES || used_bytes >= MAX_CARD_TOTAL_BYTES {
+            card_truncated = true;
+            break;
+        }
+        let status = match plan.kind {
+            PlanKind::Delete => "deleted",
+            PlanKind::Rename => "renamed",
+            PlanKind::Write if plan.created => "created",
+            PlanKind::Write => "modified",
+        };
+        let raw_diff = build_plan_diff_block(plan).unwrap_or_default();
+        let rem = MAX_CARD_TOTAL_BYTES
+            .saturating_sub(used_bytes)
+            .min(MAX_FILE_DIFF_BYTES);
+        let (diff, file_truncated) = if raw_diff.len() > rem {
+            (
+                agyrs_core::budget::truncate_with_byte_notice(&raw_diff, rem),
+                true,
+            )
+        } else {
+            (raw_diff, false)
+        };
+        used_bytes = used_bytes.saturating_add(diff.len());
+        files.push(serde_json::json!({
+            "path": plan.rel_path,
+            "rename_to": plan.rename_rel_path,
+            "status": status,
+            "hunks": plan.hunk_count,
+            "line_delta": plan.line_delta,
+            "diff": diff,
+            "truncated": file_truncated,
+        }));
+    }
+
+    serde_json::json!({
+        "kind": "apply_edits_preview",
+        "dry_run": dry_run,
+        "tx_id": tx_id.map(|id| format!("t{id:03}")),
+        "summary": {
+            "total": total,
+            "changed": changed,
+            "unchanged": unchanged,
+        },
+        "files": files,
+        "truncated": card_truncated,
+    })
+}

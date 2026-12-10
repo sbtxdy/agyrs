@@ -157,11 +157,15 @@ pub(crate) async fn execute_analyze(
 
     let ws_root = canonicalize_best_effort(cwd);
     if let Some(spilled) = spill_large_output("analyze", &ws_root, &full_out.text) {
-        return ToolOutput::ok(attach_spill_footer_within_budget(
+        let mut out = ToolOutput::ok(attach_spill_footer_within_budget(
             &inline_out.text,
             cfg.inline_max_bytes,
             &spilled,
         ));
+        out.structured_content = full_out
+            .structured_content
+            .or(inline_out.structured_content);
+        return out;
     }
     inline_out
 }

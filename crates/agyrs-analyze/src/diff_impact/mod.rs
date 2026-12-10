@@ -10,6 +10,7 @@ pub(crate) mod git;
 mod odb;
 pub(crate) mod signature;
 pub(crate) mod symbols;
+mod ui_card;
 
 use crate::workspace_io::{
     compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd,
@@ -372,8 +373,12 @@ pub(crate) async fn run_diff_analysis(
                     max_chars,
                     max_bytes,
                 );
-                if let Some(cached) = engine.get_diff_cache(&key) {
-                    return ToolOutput::ok(cached);
+                if let Some((text, structured_content)) = engine.get_diff_cache_entry(&key) {
+                    return ToolOutput {
+                        text,
+                        is_error: false,
+                        structured_content,
+                    };
                 }
                 Some(key)
             } else {
@@ -820,13 +825,22 @@ pub(crate) async fn run_diff_analysis(
             unborn_staged_hint_if_needed(&repo_root, &scope_label, &repo_paths, deadline).await;
         msg.push_str(hint);
         let budgeted = append_checks(enforce_char_and_byte_budget(&msg, max_chars, max_bytes));
+        let structured = (!checks_only).then(|| {
+            serde_json::json!({
+                "ui_card": ui_card::build_empty_diff_impact_ui_card(&repo_root, &scope_label)
+            })
+        });
         if !diff_truncated
             && untracked_incomplete_reason.is_none()
             && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
         {
-            engine.put_diff_cache(key, budgeted.clone());
+            engine.put_diff_cache_entry(key, budgeted.clone(), structured.clone());
         }
-        return ToolOutput::ok(budgeted);
+        return ToolOutput {
+            text: budgeted,
+            is_error: false,
+            structured_content: structured,
+        };
     }
 
     let symbol_root = repo_root.clone();
@@ -857,6 +871,8 @@ pub(crate) async fn run_diff_analysis(
         }
         _ => CallerSource::Workspace(workspace_engine),
     };
+    let card_repo_root = repo_root.clone();
+    let card_scope_label = scope_label.clone();
     let compute_result = spawn_rayon(move || {
         let (caller_reports, caller_scan_truncated, skipped_caller_symbols, noise_skipped_symbols) =
             if let Some(collected) = collected {
@@ -893,21 +909,33 @@ pub(crate) async fn run_diff_analysis(
             max_chars,
             max_bytes,
         });
-        (
-            rendered,
-            caller_scan_truncated || diff_truncated || untracked_incomplete,
-        )
+        let truncated_any = caller_scan_truncated || diff_truncated || untracked_incomplete;
+        let card = (!checks_only).then(|| {
+            ui_card::build_diff_impact_ui_card(
+                &card_repo_root,
+                &card_scope_label,
+                &summaries,
+                &caller_reports,
+                truncated_any,
+            )
+        });
+        (rendered, truncated_any, card)
     })
     .await;
 
     match compute_result {
-        Some((text, is_truncated)) => {
+        Some((text, is_truncated, card)) => {
             let text = append_checks(text);
+            let structured = card.map(|c| serde_json::json!({ "ui_card": c }));
             if !is_truncated && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
             {
-                engine.put_diff_cache(key, text.clone());
+                engine.put_diff_cache_entry(key, text.clone(), structured.clone());
             }
-            ToolOutput::ok(text)
+            ToolOutput {
+                text,
+                is_error: false,
+                structured_content: structured,
+            }
         }
         None => ToolOutput::err("Internal error: diff_impact worker panicked."),
     }
@@ -924,6 +952,20 @@ pub async fn run_diff_impact(
         Err(err) => return err,
     };
     run_diff_impact_request(request, base_cwd, config, ast_analyzer).await
+}
+
+/// Structured `diff_impact` query for the MCP Apps workbench, retaining `ui_card` under higher text cap.
+pub async fn query_diff_impact_structured(
+    args: Value,
+    base_cwd: &Path,
+    mut config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    if config.inline_max_bytes < 48_000 {
+        config.inline_max_bytes = 48_000;
+    }
+    config.spill_enabled = false;
+    run_diff_impact(args, base_cwd, config, ast_analyzer).await
 }
 
 #[cfg(test)]
