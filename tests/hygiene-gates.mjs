@@ -12,6 +12,7 @@ import {
   checkWin32LintsLockstep,
   checkWorkspaceLibPubExports,
   extractProdEntries,
+  findProdAllowViolations,
   findProdExpectViolations,
   findUnreviewedSpawnLoops,
   loadCargoMetadataDeps,
@@ -213,6 +214,35 @@ test("cargo metadata prod dependency guard catches plain, aliased, subtable, and
   });
 });
 
+test("PROD_ALLOW allows only win32 unsafe_code with optional reason and blocks extras", () => {
+  const win32Mod = "crates/agyrs-win32/src/win32/mod.rs";
+  const withReason = '#![allow(unsafe_code, reason = "Tier 1 Windows FFI quarantine module")]\n';
+  assert.deepEqual(findProdAllowViolations(win32Mod, extractProdEntries(withReason)), []);
+
+  const bare = "#![allow(unsafe_code)]\n";
+  assert.deepEqual(findProdAllowViolations(win32Mod, extractProdEntries(bare)), []);
+
+  const extraLint = '#![allow(unsafe_code, reason = "ok", dead_code)]\n';
+  assert.equal(findProdAllowViolations(win32Mod, extractProdEntries(extraLint)).length, 1);
+
+  const cfgAttrAllow = "#[cfg_attr(all(), allow(unsafe_code))]\nfn bad() {}\n";
+  assert.equal(findProdAllowViolations(win32Mod, extractProdEntries(cfgAttrAllow)).length, 1);
+
+  const otherFile = '#![allow(unsafe_code, reason = "nope")]\n';
+  assert.equal(
+    findProdAllowViolations("crates/agyrs-win32/src/win32/spawn.rs", extractProdEntries(otherFile)).length,
+    1
+  );
+
+  const reversedReason = '#![allow(reason = "ok", unsafe_code)]\n';
+  assert.equal(findProdAllowViolations(win32Mod, extractProdEntries(reversedReason)).length, 1);
+
+  const outerAttr = '#[allow(unsafe_code, reason = "ok")]\nfn bad() {}\n';
+  assert.equal(findProdAllowViolations(win32Mod, extractProdEntries(outerAttr)).length, 1);
+
+  const spacedInnerAttr = "# ! [ allow ( dead_code ) ]\n";
+  assert.equal(findProdAllowViolations(win32Mod, extractProdEntries(spacedInnerAttr)).length, 1);
+});
 test("PROD_EXPECT allows only the single documented fs_ops readonly exemption and blocks others", () => {
   const whitelistedSrc = [
     "fn clear() {",

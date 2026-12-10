@@ -267,10 +267,41 @@ export function findUnreviewedSpawnLoops(rel, entries) {
   }
   return issues;
 }
+export function findProdAllowViolations(rel, prodEntries) {
+  const violations = [];
+  const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
+  for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*allow\s*\(/g)) {
+    if (
+      rel === "crates/agyrs-win32/src/win32/mod.rs" &&
+      hit.isInner &&
+      /^unsafe_code(?:\s*,\s*reason\s*=\s*,?)?$/.test(hit.args)
+    ) {
+      continue;
+    }
+    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
+    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
+    violations.push({
+      lineNo: entry.lineNo,
+      rawLine: entry.rawLine.trim(),
+      fix: "Remove #[allow(...)] in production code and fix the underlying lint/warning cleanly.",
+    });
+  }
+  for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*cfg_attr\s*\(/g)) {
+    if (!/\ballow\s*\(/.test(hit.args)) continue;
+    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
+    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
+    violations.push({
+      lineNo: entry.lineNo,
+      rawLine: entry.rawLine.trim(),
+      fix: "Remove #[cfg_attr(..., allow(...))] in production code and fix the underlying lint/warning cleanly.",
+    });
+  }
+  return violations;
+}
 export function findProdExpectViolations(rel, prodEntries) {
   const violations = [];
   const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
-  for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*expect\s*\(/g)) {
+  for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*expect\s*\(/g)) {
     if (
       rel === "crates/agyrs-edits/src/commit/fs_ops.rs" &&
       !hit.isInner &&
@@ -282,7 +313,7 @@ export function findProdExpectViolations(rel, prodEntries) {
     const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
     violations.push({ lineNo: entry.lineNo, rawLine: entry.rawLine.trim() });
   }
-  for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*cfg_attr\s*\(/g)) {
+  for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*cfg_attr\s*\(/g)) {
     if (!/\bexpect\s*\(/.test(hit.args)) continue;
     const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
     const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
@@ -1163,33 +1194,9 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
       }
 
       // Production #[allow(...)] check on stripped production code
-      // (only #![allow(unsafe_code)] in crates/agyrs-win32/src/win32/mod.rs is allowed).
-      const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
-      for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*allow\s*\(/g)) {
-        if (
-          rel === "crates/agyrs-win32/src/win32/mod.rs" &&
-          hit.isInner &&
-          hit.args === "unsafe_code"
-        ) {
-          continue;
-        }
-        const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
-        const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
-        addError(
-          "PROD_ALLOW",
-          `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
-          "Remove #[allow(...)] in production code and fix the underlying lint/warning cleanly."
-        );
-      }
-      for (const hit of findBalancedAttrs(prodCodeJoined, /#(!?)\s*\[\s*cfg_attr\s*\(/g)) {
-        if (!/\ballow\s*\(/.test(hit.args)) continue;
-        const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
-        const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
-        addError(
-          "PROD_ALLOW",
-          `${rel}:${entry.lineNo}: ${entry.rawLine.trim()}`,
-          "Remove #[cfg_attr(..., allow(...))] in production code and fix the underlying lint/warning cleanly."
-        );
+      // (only #![allow(unsafe_code[, reason = ...])] in crates/agyrs-win32/src/win32/mod.rs is allowed).
+      for (const violation of findProdAllowViolations(rel, prodEntries)) {
+        addError("PROD_ALLOW", `${rel}:${violation.lineNo}: ${violation.rawLine}`, violation.fix);
       }
 
       for (const violation of findProdExpectViolations(rel, prodEntries)) {
@@ -1201,6 +1208,7 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
       }
 
       // Check serde(deny_unknown_fields) combined with serde(flatten) on the same struct
+      const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
       for (const sm of prodCodeJoined.matchAll(
         /#\[serde\([^\]]*deny_unknown_fields[^\]]*\)\][\s\S]{0,300}?struct\s+([A-Za-z0-9_]+)\s*\{([\s\S]*?)\n\}/g
       )) {
