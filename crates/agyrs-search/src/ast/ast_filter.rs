@@ -285,7 +285,7 @@ impl<'a> AstBatchFilter<'a> {
         if self.run_enclosing && lines.iter().any(|l| l.is_match) {
             let loaded_symbols = entry.symbols(abs_path, self.query.encoding, self.analyzer);
             if loaded_symbols.is_some() || !self.analyzer.is_supported_path(abs_path) {
-                let symbols = loaded_symbols.as_deref().map_or(&[][..], Vec::as_slice);
+                let symbols = loaded_symbols.as_deref().unwrap_or(&[]);
                 lines.retain_mut(|line| {
                     if !line.is_match {
                         return true;

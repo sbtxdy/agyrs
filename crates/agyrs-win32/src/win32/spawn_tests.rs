@@ -84,7 +84,7 @@ fn spawn_process_captures_stdout_stderr_and_stdin() {
 
     // 1. Separate stdout + stderr, no stdin.
     let spec = SpawnSpec {
-        executable: cmd_exe.clone(),
+        executable: cmd_exe,
         args: vec![
             "/d".to_string(),
             "/c".to_string(),

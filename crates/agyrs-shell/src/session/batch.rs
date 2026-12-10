@@ -321,7 +321,7 @@ struct BatchSlot {
 
 struct BatchWorkerShared {
     svc: Arc<ExecutionService>,
-    items: Arc<Vec<PreparedBatchItem>>,
+    items: Arc<[PreparedBatchItem]>,
     results: Arc<Mutex<Vec<Option<BatchSlot>>>>,
     deferred: Arc<Mutex<HashMap<usize, DeferredScreenLog>>>,
     cursor: Arc<AtomicUsize>,
@@ -560,7 +560,7 @@ pub(crate) async fn run_batch_with_ctx(
         Arc::new(Mutex::new(HashMap::new()));
     let shared = Arc::new(BatchWorkerShared {
         svc: Arc::clone(service),
-        items: Arc::new(items.to_vec()),
+        items: Arc::from(items),
         results: Arc::clone(&results_slot),
         deferred: Arc::clone(&deferred_logs),
         cursor: Arc::new(AtomicUsize::new(0)),

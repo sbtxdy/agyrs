@@ -1087,7 +1087,7 @@ mod tests {
         std::fs::write(&file_b, "").expect("write b");
 
         assert_eq!(
-            infer_common_existing_dir(&[file_a.clone(), file_b.clone()], None),
+            infer_common_existing_dir(&[file_a.clone(), file_b], None),
             Some(base.clone())
         );
 
@@ -1095,7 +1095,7 @@ mod tests {
         // When two targets only share an unsafe ancestor (filesystem root), must return None
         // instead of silently returning the first target's directory.
         assert_eq!(
-            infer_common_existing_dir(&[file_a.clone(), fs_root.to_path_buf()], None),
+            infer_common_existing_dir(&[file_a, fs_root.to_path_buf()], None),
             None
         );
 

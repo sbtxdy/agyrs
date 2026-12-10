@@ -9,7 +9,7 @@ use crate::render::filter::{
 };
 
 pub(crate) struct EmptyMatchNoteCtx<'a> {
-    pub(crate) symbols: &'a Arc<Vec<OutlineSymbol>>,
+    pub(crate) symbols: &'a Arc<[OutlineSymbol]>,
     pub(crate) total_detected: usize,
     pub(crate) exported_only: bool,
     pub(crate) allow_auto_fallback: bool,

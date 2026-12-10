@@ -1341,7 +1341,7 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
     let ro_hit = verify_plans_boundaries_under_lock(
         plans.clone(),
         &LockBoundaryPolicy {
-            writable_roots: Some(&[(norm_ws.clone(), canon_ws.clone())]),
+            writable_roots: Some(&[(norm_ws, canon_ws)]),
             read_only_dirs: &[(norm_ro_writable, canon_ro_writable)],
         },
     );
@@ -1726,7 +1726,7 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     fs::write(&mid_src, orig_bytes).expect("seed mid.rs");
 
     let mut mid_case = PlannedWrite::new(PlanKind::Rename, mid_src.clone(), "mid.rs".to_string());
-    mid_case.rename_target_path = Some(mid_dest.clone());
+    mid_case.rename_target_path = Some(mid_dest);
     mid_case.rename_rel_path = Some("Mid.rs".to_string());
     mid_case.is_case_only_rename = true;
     mid_case.existed = true;

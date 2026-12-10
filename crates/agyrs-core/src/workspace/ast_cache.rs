@@ -52,24 +52,24 @@ impl FileFingerprint {
 /// Shared Arc-wrapped bundle returned from `FileAstCache`.
 #[derive(Debug, Clone, Default)]
 pub struct CachedAstBundle {
-    pub symbols: Option<Arc<Vec<OutlineSymbol>>>,
-    pub noise_spans: Option<Arc<Vec<NoiseSpan>>>,
-    pub imports: Option<Arc<Vec<ImportedModule>>>,
+    pub symbols: Option<Arc<[OutlineSymbol]>>,
+    pub noise_spans: Option<Arc<[NoiseSpan]>>,
+    pub imports: Option<Arc<[ImportedModule]>>,
 }
 
 /// Cached `quick_outline` file payload (auto-decoded UTF-8 text + extracted symbols).
 #[derive(Debug, Clone)]
 pub struct CachedOutlineEntry {
     pub source_text: Arc<str>,
-    pub symbols: Arc<Vec<OutlineSymbol>>,
+    pub symbols: Arc<[OutlineSymbol]>,
 }
 
 struct AstCacheEntry {
     fingerprint: FileFingerprint,
     source_text: Option<Arc<str>>,
-    symbols: Option<Arc<Vec<OutlineSymbol>>>,
-    noise_spans: Option<Arc<Vec<NoiseSpan>>>,
-    imports: Option<Arc<Vec<ImportedModule>>>,
+    symbols: Option<Arc<[OutlineSymbol]>>,
+    noise_spans: Option<Arc<[NoiseSpan]>>,
+    imports: Option<Arc<[ImportedModule]>>,
     approx_bytes: usize,
     last_used: u64,
 }
@@ -258,13 +258,13 @@ impl FileAstCache {
         // Parse completely outside the lock so all Rayon threads run concurrently.
         let computed = analyzer.analyze_bundle(abs_path, normalized_source, missing);
         if missing.symbols {
-            cached.symbols = Some(Arc::new(computed.symbols));
+            cached.symbols = Some(Arc::from(computed.symbols));
         }
         if missing.noise_spans {
-            cached.noise_spans = Some(Arc::new(computed.noise_spans));
+            cached.noise_spans = Some(Arc::from(computed.noise_spans));
         }
         if missing.imports {
-            cached.imports = Some(Arc::new(computed.imports));
+            cached.imports = Some(Arc::from(computed.imports));
         }
 
         self.store_bundle_by_key(cache_key, fingerprint, &cached);
@@ -289,13 +289,13 @@ impl FileAstCache {
 
         let computed = analyzer.analyze_bundle(abs_path, normalized_source, missing);
         if missing.symbols {
-            cached.symbols = Some(Arc::new(computed.symbols));
+            cached.symbols = Some(Arc::from(computed.symbols));
         }
         if missing.noise_spans {
-            cached.noise_spans = Some(Arc::new(computed.noise_spans));
+            cached.noise_spans = Some(Arc::from(computed.noise_spans));
         }
         if missing.imports {
-            cached.imports = Some(Arc::new(computed.imports));
+            cached.imports = Some(Arc::from(computed.imports));
         }
 
         self.store_bundle_by_key(cache_key, fingerprint, &cached);
@@ -392,7 +392,7 @@ impl FileAstCache {
         cache_key: PathBuf,
         fingerprint: FileFingerprint,
         source_text: Arc<str>,
-        symbols: Arc<Vec<OutlineSymbol>>,
+        symbols: Arc<[OutlineSymbol]>,
     ) {
         let now = self.next_clock();
         {
@@ -435,7 +435,7 @@ impl FileAstCache {
         abs_path: &Path,
         fingerprint: FileFingerprint,
         source_text: Arc<str>,
-        symbols: Arc<Vec<OutlineSymbol>>,
+        symbols: Arc<[OutlineSymbol]>,
     ) {
         let cache_key = normalize_ast_cache_key(abs_path);
         self.put_outline_by_key(cache_key, fingerprint, source_text, symbols);
@@ -447,7 +447,7 @@ impl FileAstCache {
         abs_path: &Path,
         fingerprint: FileFingerprint,
         source_text: Arc<str>,
-        symbols: Arc<Vec<OutlineSymbol>>,
+        symbols: Arc<[OutlineSymbol]>,
     ) {
         let cache_key = lexical_ast_cache_key(abs_path);
         self.put_outline_by_key(cache_key, fingerprint, source_text, symbols);
@@ -670,13 +670,13 @@ mod tests {
             &path_a,
             fp,
             Arc::clone(&payload),
-            Arc::new(vec![sample_symbol("a")]),
+            Arc::from([sample_symbol("a")]),
         );
         cache.put_outline(
             &path_b,
             fp,
             Arc::clone(&payload),
-            Arc::new(vec![sample_symbol("b")]),
+            Arc::from([sample_symbol("b")]),
         );
         // Touch A so B becomes the least-recently-used entry.
         assert!(cache.get_outline(&path_a, fp).is_some());
@@ -686,7 +686,7 @@ mod tests {
             &path_c,
             fp,
             Arc::clone(&payload),
-            Arc::new(vec![sample_symbol("c")]),
+            Arc::from([sample_symbol("c")]),
         );
 
         assert!(
@@ -727,7 +727,7 @@ mod tests {
             &path,
             fp1,
             Arc::from("fn v1() {}"),
-            Arc::new(vec![sample_symbol("v1")]),
+            Arc::from([sample_symbol("v1")]),
         );
         assert!(cache.get_outline(&path, fp1).is_some());
         assert!(cache.get_outline(&path, fp2).is_none());
@@ -810,7 +810,7 @@ mod tests {
             &messy_path,
             fp,
             Arc::from("pub fn hi() {}\n"),
-            Arc::new(vec![sample_symbol("hi")]),
+            Arc::from([sample_symbol("hi")]),
         );
 
         let canon_path = crate::paths::canonicalize_best_effort(&file);

@@ -537,7 +537,7 @@ fn ansi_block_fast_path_matches_exact_selection_with_context_and_osc_fallback() 
     let res = select_log_lines(
         &ch,
         &LineSelectParams {
-            filter_regex: Some(re.clone()),
+            filter_regex: Some(re),
             context_lines: 1,
             max_matches: 10,
             strip_ansi: true,
@@ -581,7 +581,7 @@ fn tail_selection_snapshot_matches_fresh_select_log_lines_across_budgets() {
     let ch = channel_with(payload.as_bytes());
     let re = compile_log_pattern("WARN #\\d+", false).expect("compile");
     let base_params = LineSelectParams {
-        filter_regex: Some(re.clone()),
+        filter_regex: Some(re),
         tail_bytes: Some(8192),
         context_lines: 1,
         max_matches: 100,

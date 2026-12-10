@@ -903,7 +903,7 @@ async fn batch_search_and_checkpoint_schema_keys_match_validator_whitelists_and_
         json!({ "queries": [search_null] }),
         &tmp,
         agyrs_core::ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        std::sync::Arc::clone(&analyzer),
     )
     .await;
     assert!(

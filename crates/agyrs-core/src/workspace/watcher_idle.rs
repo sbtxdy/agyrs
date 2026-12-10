@@ -96,7 +96,7 @@ mod tests {
         let fp = FileFingerprint::from_path(&file).expect("fingerprint");
         engine
             .ast_cache()
-            .put_outline(&file, fp, Arc::from("fn alpha() {}"), Arc::new(Vec::new()));
+            .put_outline(&file, fp, Arc::from("fn alpha() {}"), Arc::from([]));
         std::thread::sleep(idle * 2);
         assert!(
             repo.read_state().watcher_active,

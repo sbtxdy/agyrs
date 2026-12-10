@@ -691,16 +691,16 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             });
             let (noise_spans_arc, symbols_arc, imports_arc) = if let Some(cb) = cached_bundle {
                 (
-                    cb.noise_spans.unwrap_or_else(|| Arc::new(Vec::new())),
-                    cb.symbols.unwrap_or_else(|| Arc::new(Vec::new())),
-                    cb.imports.unwrap_or_else(|| Arc::new(Vec::new())),
+                    cb.noise_spans.unwrap_or_else(|| Arc::from([])),
+                    cb.symbols.unwrap_or_else(|| Arc::from([])),
+                    cb.imports.unwrap_or_else(|| Arc::from([])),
                 )
             } else {
                 let bundle = ast_analyzer.analyze_bundle(&wf.abs_path, &normalized, want);
                 (
-                    Arc::new(bundle.noise_spans),
-                    Arc::new(bundle.symbols),
-                    Arc::new(bundle.imports),
+                    Arc::from(bundle.noise_spans),
+                    Arc::from(bundle.symbols),
+                    Arc::from(bundle.imports),
                 )
             };
 

@@ -69,7 +69,7 @@ struct ParsedFileData {
     rel_display: String,
     from_dir: bool,
     normalized: Arc<str>,
-    symbols: Arc<Vec<OutlineSymbol>>,
+    symbols: Arc<[OutlineSymbol]>,
     line_count: usize,
     total_detected: usize,
 }
@@ -118,7 +118,7 @@ pub(crate) fn load_file_for_toctou_test(
     rel_display: String,
     pre_fp: Option<FileFingerprint>,
     engine: &'static WorkspaceEngine,
-) -> Option<(Arc<str>, Arc<Vec<OutlineSymbol>>)> {
+) -> Option<(Arc<str>, Arc<[OutlineSymbol]>)> {
     let opts = OutlineExecutionOpts {
         base_cwd: base_cwd.to_path_buf(),
         paths: vec![rel_display.clone()],
@@ -189,7 +189,7 @@ fn load_file_target(
         None
     };
 
-    let (normalized_arc, symbols_arc): (Arc<str>, Arc<Vec<OutlineSymbol>>) = if let Some(hit) =
+    let (normalized_arc, symbols_arc): (Arc<str>, Arc<[OutlineSymbol]>) = if let Some(hit) =
         cached_hit
     {
         (hit.source_text, hit.symbols)
@@ -202,7 +202,8 @@ fn load_file_target(
             Cow::Borrowed(_) => ram,
             Cow::Owned(s) => Arc::from(s),
         };
-        let symbols = Arc::new(analyzer.extract_symbols_from_str(&abs_path, &source_arc));
+        let symbols: Arc<[OutlineSymbol]> =
+            Arc::from(analyzer.extract_symbols_from_str(&abs_path, &source_arc));
         if let Some(fp) = cached_fp
             && let Some(engine) = opts.workspace_engine
         {
@@ -292,7 +293,8 @@ fn load_file_target(
             };
         }
 
-        let symbols = Arc::new(analyzer.extract_symbols_from_str(&abs_path, &normalized_str));
+        let symbols: Arc<[OutlineSymbol]> =
+            Arc::from(analyzer.extract_symbols_from_str(&abs_path, &normalized_str));
         let source_arc: Arc<str> = Arc::from(normalized_str);
         if opts.encoding == RequestedEncoding::Auto
             && let Some(engine) = opts.workspace_engine

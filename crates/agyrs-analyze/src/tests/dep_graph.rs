@@ -63,7 +63,7 @@ export const bVal = aVal + helper();
         "import { aVal } from './a';\nconsole.log(aVal);\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     let both = run_dep_graph(
         json!({
@@ -75,7 +75,7 @@ export const bVal = aVal + helper();
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!both.is_error, "unexpected error: {}", both.text);
@@ -112,7 +112,7 @@ export const bVal = aVal + helper();
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!deps_deep.is_error, "unexpected error: {}", deps_deep.text);
@@ -144,7 +144,7 @@ export const bVal = aVal + helper();
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!rdeps.is_error, "unexpected error: {}", rdeps.text);
@@ -168,7 +168,7 @@ export const bVal = aVal + helper();
         }),
         dir.path(),
         tight,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!budgeted.is_error);
@@ -180,7 +180,7 @@ export const bVal = aVal + helper();
         json!({ "paths": true }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(corrupted.is_error);
@@ -253,7 +253,7 @@ mod tests {
         "use crate::peer_a::a_val;\npub fn b_val() -> i32 { a_val() - 1 }\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_dep_graph(
         json!({
             "paths": ["src/lib.rs", "src/leaf.rs"],
@@ -316,14 +316,14 @@ async fn dep_graph_request_enforces_constraints_and_runs_typed_request() {
     dir.write("src/b.ts", "export const b = 1;\n");
 
     let cfg = ToolRuntimeConfig::default();
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // Empty paths and oversized path lists must be rejected even when bypassing JSON parsing.
     let empty = run_dep_graph_request(
         DepGraphRequest::default(),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(empty.is_error);
@@ -337,7 +337,7 @@ async fn dep_graph_request_enforces_constraints_and_runs_typed_request() {
         },
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(too_many.is_error && too_many.text.contains("limit exceeded"));

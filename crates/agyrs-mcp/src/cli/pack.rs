@@ -647,7 +647,10 @@ mod tests {
         let mut rw_perms = std::fs::metadata(&atomic_target)
             .expect("meta")
             .permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows test cleanup: clears readonly before removing temp dir"
+        )]
         rw_perms.set_readonly(false);
         let _ = std::fs::set_permissions(&atomic_target, rw_perms);
 
@@ -774,7 +777,7 @@ mod tests {
             &canon_bundle,
             fp_before,
             Arc::from("stale_outline"),
-            Arc::new(vec![]),
+            Arc::from([]),
         );
 
         // 1. CLI `--cwd` + relative `--out bundle.md` writes inside `ws` (never process cwd)

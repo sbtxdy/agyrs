@@ -287,14 +287,14 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
         .join("src/lib.rs")
         .to_string_lossy()
         .into_owned();
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // 1. base_cwd is repo_a, target is absolute path in repo_b.
     let from_repo_a = run_diff_impact(
         json!({ "paths": [&abs_b], "with_callers": false }),
         repo_a.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
@@ -314,7 +314,7 @@ async fn diff_impact_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_
         json!({ "paths": [&abs_b], "with_callers": false }),
         non_git.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
@@ -375,12 +375,12 @@ pub fn build_widget(id: u32) -> Widget {
     dir.write("Cargo.lock", "version = 3\n");
     std::fs::write(dir.path().join("src/blob.rs"), [0x00u8, 0x01, 0x02]).expect("write binary");
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let only_untracked = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(

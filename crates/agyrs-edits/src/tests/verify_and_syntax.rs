@@ -464,7 +464,7 @@ async fn strict_syntax_check_allows_fixing_error_in_file_with_over_20_preexistin
         }),
         dir.path(),
         default_cfg(),
-        Some(ts_analyzer.clone()),
+        Some(Arc::clone(&ts_analyzer)),
     )
     .await;
     assert!(
@@ -573,7 +573,7 @@ async fn sig_impact_handles_single_quoted_strings_python_comments_and_rust_lifet
         }),
         dir.path(),
         default_cfg(),
-        Some(analyzer.clone()),
+        Some(Arc::clone(&analyzer)),
     )
     .await;
     assert!(!ts_sig.is_error, "{}", ts_sig.text);
@@ -601,7 +601,7 @@ async fn sig_impact_handles_single_quoted_strings_python_comments_and_rust_lifet
         }),
         dir.path(),
         default_cfg(),
-        Some(analyzer.clone()),
+        Some(Arc::clone(&analyzer)),
     )
     .await;
     assert!(!py_comment_only.is_error, "{}", py_comment_only.text);
@@ -621,7 +621,7 @@ async fn sig_impact_handles_single_quoted_strings_python_comments_and_rust_lifet
         }),
         dir.path(),
         default_cfg(),
-        Some(analyzer.clone()),
+        Some(Arc::clone(&analyzer)),
     )
     .await;
     assert!(!py_real_change.is_error, "{}", py_real_change.text);
@@ -649,7 +649,7 @@ async fn sig_impact_handles_single_quoted_strings_python_comments_and_rust_lifet
         }),
         dir.path(),
         default_cfg(),
-        Some(analyzer.clone()),
+        Some(Arc::clone(&analyzer)),
     )
     .await;
     assert!(!rs_body_only.is_error, "{}", rs_body_only.text);
@@ -832,12 +832,9 @@ async fn dropped_inline_verify_rollback_still_notifies_workspace_engine_cache() 
     let repo = engine.get_or_create_repo(dir.path());
     repo.sync_if_needed(true);
     let orig_fp = FileFingerprint::from_path(&file).expect("orig fp");
-    engine.ast_cache().put_outline_canonical(
-        &file,
-        orig_fp,
-        Arc::from(orig_src),
-        Arc::new(Vec::new()),
-    );
+    engine
+        .ast_cache()
+        .put_outline_canonical(&file, orig_fp, Arc::from(orig_src), Arc::from([]));
 
     let (failing_tx, failing_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -884,7 +881,7 @@ async fn dropped_inline_verify_rollback_still_notifies_workspace_engine_cache() 
         &file,
         edited_fp,
         Arc::from(edited_src),
-        Arc::new(Vec::new()),
+        Arc::from([]),
     );
     let diff_key = "dropped-verify-rollback-cache-k".to_string();
     engine.put_diff_cache(diff_key.clone(), "stale-diff".to_string());

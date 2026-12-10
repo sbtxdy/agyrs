@@ -137,7 +137,7 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
     login_req.login = true;
     assert!(try_prepare_direct_spawn(&login_req).is_none());
 
-    let mut env_bash_env = env.clone();
+    let mut env_bash_env = env;
     env_bash_env.push(("BASH_ENV".to_string(), r"C:\tmp\rc.sh".to_string()));
     assert!(
         try_prepare_direct_spawn(&make_request(Runtime::Bash, "git status", env_bash_env))

@@ -123,7 +123,7 @@ fn read_group(
         .items
         .iter()
         .any(|(_, s)| matches!(s, Selector::Symbol { .. }));
-    let mut symbols: Option<Arc<Vec<OutlineSymbol>>> = None;
+    let mut symbols: Option<Arc<[OutlineSymbol]>> = None;
     let mut text = if let Some(entry) = cached {
         symbols = Some(entry.symbols);
         Some(entry.source_text)
@@ -191,13 +191,17 @@ fn read_group(
                     errors: group_errors(&group.display, &group.items, "binary file contains NUL"),
                 };
             }
-            let found = Arc::new(TreeSitterAstAnalyzer.extract_symbols_from_str(path, source));
+            let found: Arc<[OutlineSymbol]> =
+                Arc::from(TreeSitterAstAnalyzer.extract_symbols_from_str(path, source));
             if let Some(engine) = auto_engine
                 && FileFingerprint::from_path(path) == Some(fp)
             {
-                engine
-                    .ast_cache()
-                    .put_outline_canonical(path, fp, source.clone(), found.clone());
+                engine.ast_cache().put_outline_canonical(
+                    path,
+                    fp,
+                    Arc::clone(source),
+                    Arc::clone(&found),
+                );
             }
             symbols = Some(found);
         }
@@ -224,7 +228,7 @@ fn read_group(
 
     let merged = merge_selectors(
         &active_items,
-        symbols.as_deref().map(Vec::as_slice).unwrap_or_default(),
+        symbols.as_deref().unwrap_or_default(),
         text.as_deref().filter(|_| {
             symbol_load_error.is_none()
                 && wants_symbols
@@ -448,7 +452,7 @@ mod long_path_tests {
     fn read_slices_succeeds_in_long_verbatim_workspace_without_leaking_prefix() {
         let base = std::env::temp_dir().join(format!("agyrs-slices-long-{}", std::process::id()));
         let _cleanup = VerbatimCleanup(base.clone());
-        let mut long_ws = base.clone();
+        let mut long_ws = base;
         while long_ws.to_string_lossy().encode_utf16().count() < 245 {
             long_ws.push("workspace_segment_0123456789abcdef");
         }

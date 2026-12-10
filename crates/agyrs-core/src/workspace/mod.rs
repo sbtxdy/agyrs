@@ -1152,7 +1152,7 @@ mod tests {
         let delete_arg = if cfg!(windows) {
             PathBuf::from(canon_b.to_string_lossy().to_ascii_uppercase())
         } else {
-            file_b.clone()
+            file_b
         };
         let mut del_dirty = std::collections::HashSet::new();
         del_dirty.insert(delete_arg);
@@ -1771,7 +1771,7 @@ mod tests {
         .unwrap();
 
         let repo = RepoHandle::new(
-            canon_root.clone(),
+            canon_root,
             8 * 1024 * 1024,
             Arc::new(FileAstCache::new(1024 * 1024)),
             1,
@@ -1892,7 +1892,7 @@ mod tests {
         fs::write(&keep, "pub fn keep_stable() -> u32 { 2 }\n").unwrap();
 
         let repo = RepoHandle::new(
-            canon_root.clone(),
+            canon_root,
             8 * 1024 * 1024,
             Arc::new(FileAstCache::new(1024 * 1024)),
             1,
@@ -2002,7 +2002,7 @@ mod tests {
         fs::write(&moved_file, "pub fn edited_in_place_v4() -> u32 { 4 }\n").unwrap();
         repo.deliver_notify_event_for_test(Event {
             kind: EventKind::Modify(ModifyKind::Any),
-            paths: vec![gen_dir.clone()],
+            paths: vec![gen_dir],
             attrs: Default::default(),
         });
         repo.deliver_notify_event_for_test(Event {

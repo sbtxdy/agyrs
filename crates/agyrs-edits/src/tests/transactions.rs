@@ -640,7 +640,7 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
         }];
         engine
             .ast_cache()
-            .put_outline(&file, fp, Arc::from(src.as_str()), Arc::new(pre_syms));
+            .put_outline(&file, fp, Arc::from(src.as_str()), Arc::from(pre_syms));
         paths.push(file);
         edits.push(json!({
             "path": name,
@@ -696,7 +696,7 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
         let text = fs::read_to_string(file).expect("read post");
         engine
             .ast_cache()
-            .put_outline(file, fp, Arc::from(text), Arc::new(Vec::new()));
+            .put_outline(file, fp, Arc::from(text), Arc::from([]));
     }
     let warm_bytes_with_five = engine.ast_cache().approx_bytes();
     assert!(warm_bytes_with_five > 0);
@@ -956,7 +956,7 @@ fn partial_commit_rollback_failure_invalidates_workspace_ast_cache() {
         let fp = FileFingerprint::from_path(path).expect("fp");
         engine
             .ast_cache()
-            .put_outline(path, fp, Arc::from(src), Arc::new(Vec::new()));
+            .put_outline(path, fp, Arc::from(src), Arc::from([]));
     }
     assert!(engine.ast_cache().approx_bytes() > 0);
 

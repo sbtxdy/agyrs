@@ -30,7 +30,7 @@ async fn dep_graph_honors_subproject_cwd_and_keeps_enclosing_cargo_workspace() {
         "import { hi } from '@/util';\nexport const msg = hi();\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let fe_out = run_dep_graph(
         json!({
             "paths": ["src/app.ts"],
@@ -39,7 +39,7 @@ async fn dep_graph_honors_subproject_cwd_and_keeps_enclosing_cargo_workspace() {
         }),
         &mono.path().join("frontend"),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!fe_out.is_error, "unexpected error: {}", fe_out.text);
@@ -174,7 +174,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
         "import { sharedVal } from '@shared/common';\nimport { missing } from '@/only_a';\nexport const b = sharedVal + missing;\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out_a = run_dep_graph(
         json!({
             "paths": ["packages/a/src/a.ts"],
@@ -183,7 +183,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out_a.is_error, "unexpected error: {}", out_a.text);
@@ -201,7 +201,7 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out_b.is_error, "unexpected error: {}", out_b.text);
@@ -403,7 +403,7 @@ export const total = libVal + btn;
 ",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     let out_a = run_dep_graph(
         json!({
@@ -413,7 +413,7 @@ export const total = libVal + btn;
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out_a.is_error, "unexpected error: {}", out_a.text);
@@ -443,7 +443,7 @@ export const total = libVal + btn;
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out_b.is_error, "unexpected error: {}", out_b.text);
@@ -472,7 +472,7 @@ export const total = libVal + btn;
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out_web.is_error, "unexpected error: {}", out_web.text);
@@ -517,7 +517,7 @@ export const total = libVal + btn;
 
 #[tokio::test]
 async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspace_root() {
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // 1. pnpm workspace inside a git repo, invoked from `packages/app` subpackage cwd.
     let pnpm_repo = TempDirGuard::new("dep-graph-subpkg-cwd-pnpm");
@@ -545,7 +545,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
         }),
         &pnpm_repo.path().join("packages/app"),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!pnpm_out.is_error, "unexpected error: {}", pnpm_out.text);
@@ -612,7 +612,7 @@ async fn dep_graph_promotes_js_subpackage_cwd_to_enclosing_pnpm_and_npm_workspac
 async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
     let dir = TempDirGuard::new("dep-graph-checked-paths");
     dir.write("src/a.ts", "export const a = 1;\n");
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     if cfg!(windows) {
         for bad in ["C:foo", r"\foo", "/foo/bar"] {
@@ -620,7 +620,7 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
                 json!({ "paths": [bad], "direction": "deps" }),
                 dir.path(),
                 ToolRuntimeConfig::default(),
-                analyzer.clone(),
+                Arc::clone(&analyzer),
             )
             .await;
             assert!(
@@ -633,7 +633,7 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
                 json!({ "paths": ["src/a.ts"], "direction": "deps" }),
                 Path::new(bad),
                 ToolRuntimeConfig::default(),
-                analyzer.clone(),
+                Arc::clone(&analyzer),
             )
             .await;
             assert!(
@@ -648,7 +648,7 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
         json!({ "paths": ["src/a\0b.ts"], "direction": "deps" }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
@@ -708,7 +708,7 @@ async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_
         "import { ver } from '@app/target';\nexport const out = ver;\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
     let first = run_dep_graph(
@@ -719,7 +719,7 @@ async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_
         }),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!first.is_error, "unexpected error: {}", first.text);
@@ -770,7 +770,7 @@ async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_
         }),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!second.is_error, "unexpected error: {}", second.text);
@@ -828,7 +828,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
         "import { util } from '@alias/util';\nimport { refVal } from '@ref/ref_target';\nexport const sum = util + refVal;\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
     let first = run_dep_graph(
@@ -839,7 +839,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
         }),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!first.is_error, "unexpected error: {}", first.text);
@@ -883,7 +883,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
         }),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!second.is_error, "unexpected error: {}", second.text);
@@ -934,7 +934,7 @@ async fn dep_graph_cache_clears_edges_after_file_deletion_and_emptied_imports() 
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
     let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     let dir = TempDirGuard::new("dep-graph-cache-delete-clear");
     dir.write(
@@ -959,7 +959,7 @@ async fn dep_graph_cache_clears_edges_after_file_deletion_and_emptied_imports() 
         }),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!initial.is_error, "{}", initial.text);
@@ -988,7 +988,7 @@ async fn dep_graph_cache_clears_edges_after_file_deletion_and_emptied_imports() 
         }),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!after_clear.is_error, "{}", after_clear.text);
@@ -1049,7 +1049,7 @@ async fn dep_graph_invalidates_rendered_cache_when_out_of_repo_extended_config_c
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
     let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     let parent = TempDirGuard::new("dep-graph-outside-extends");
     parent.write(
@@ -1088,7 +1088,7 @@ async fn dep_graph_invalidates_rendered_cache_when_out_of_repo_extended_config_c
         }),
         &repo_dir,
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
@@ -1105,7 +1105,7 @@ async fn dep_graph_invalidates_rendered_cache_when_out_of_repo_extended_config_c
         }),
         &repo_dir,
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert_eq!(q1.text, q2.text);
@@ -1166,7 +1166,7 @@ async fn dep_graph_cache_falls_back_to_disk_for_explicit_gitignored_or_hidden_su
     static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
     let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     let dir = TempDirGuard::new("dep-graph-cache-ignored-fallback");
     run_git_sync(dir.path(), &["init"]);
@@ -1187,7 +1187,7 @@ async fn dep_graph_cache_falls_back_to_disk_for_explicit_gitignored_or_hidden_su
         json!({ "paths": ["src/main.ts"], "direction": "both" }),
         dir.path(),
         cfg,
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!warm.is_error, "{}", warm.text);
@@ -1197,7 +1197,7 @@ async fn dep_graph_cache_falls_back_to_disk_for_explicit_gitignored_or_hidden_su
             json!({ "paths": [sub], "direction": "both" }),
             dir.path(),
             cfg,
-            analyzer.clone(),
+            Arc::clone(&analyzer),
         )
         .await;
         assert!(!out.is_error, "{sub}: {}", out.text);

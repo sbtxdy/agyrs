@@ -912,7 +912,10 @@ mod writable_env_tests {
         fs::set_permissions(&src, src_ro_perms).expect("set src readonly");
         assert!(!should_abort_readonly_rename_err(&err_5, &dst_rw));
 
-        #[expect(clippy::permissions_set_readonly_false)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows test cleanup: clears readonly before removing temp dir"
+        )]
         {
             for p in [&dst_ro, &src] {
                 let mut rw_perms = fs::metadata(p).expect("meta").permissions();

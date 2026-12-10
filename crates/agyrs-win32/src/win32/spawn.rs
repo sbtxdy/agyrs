@@ -49,7 +49,7 @@ const ENV_BLOCK_CACHE_SLOTS: usize = 8;
 struct CachedEnvBlock {
     hash: u64,
     input: Vec<(String, String)>,
-    block: Arc<Vec<u16>>,
+    block: Arc<[u16]>,
 }
 
 static ENV_BLOCK_CACHE: LazyLock<Mutex<Vec<CachedEnvBlock>>> =
@@ -197,7 +197,7 @@ fn hash_env_pairs(env: &[(String, String)]) -> u64 {
     h
 }
 
-fn build_environment_block_cached(env: &[(String, String)]) -> io::Result<Arc<Vec<u16>>> {
+fn build_environment_block_cached(env: &[(String, String)]) -> io::Result<Arc<[u16]>> {
     let hash = hash_env_pairs(env);
     {
         let mut cache = ENV_BLOCK_CACHE.lock();
@@ -212,7 +212,7 @@ fn build_environment_block_cached(env: &[(String, String)]) -> io::Result<Arc<Ve
             return Ok(Arc::clone(&cache[0].block));
         }
     }
-    let block = Arc::new(build_environment_block(env)?);
+    let block: Arc<[u16]> = Arc::from(build_environment_block(env)?);
     let mut cache = ENV_BLOCK_CACHE.lock();
     if !cache
         .iter()

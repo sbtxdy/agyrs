@@ -25,7 +25,7 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
     }
 
     let cap = 1_400usize;
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_dep_graph(
         json!({
             "paths": ["src/hub.ts"],
@@ -40,7 +40,7 @@ async fn dep_graph_high_fan_in_hub_stays_non_empty_and_depth_one_hint_omits_set_
             call_timeout_secs: 30,
             workspace_engine: None,
         },
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
 
@@ -123,7 +123,7 @@ async fn dep_graph_probes_upward_to_git_or_workspace_root_when_cwd_is_leaf_dir()
 
     let leaf_cwd = git_dir.path().join("crates/core-lib/src");
     let abs_util = leaf_cwd.join("util.rs").to_string_lossy().into_owned();
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_dep_graph(
         json!({
             "paths": [abs_util],
@@ -133,7 +133,7 @@ async fn dep_graph_probes_upward_to_git_or_workspace_root_when_cwd_is_leaf_dir()
         }),
         &leaf_cwd,
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out.is_error, "unexpected error: {}", out.text);
@@ -214,7 +214,7 @@ async fn dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycl
         );
     }
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // 1. `direction: "deps"` with `detect_cycles: true` must only parse the 2 reachable files!
     let deps_out = run_dep_graph(
@@ -226,7 +226,7 @@ async fn dep_graph_deps_scans_only_reachable_subgraph_and_filters_unrelated_cycl
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!deps_out.is_error, "unexpected error: {}", deps_out.text);
@@ -410,7 +410,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
         "import { farX } from './far_x';\nexport const farY = farX;\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // 1. `rdeps` of `paths.ts` must NOT report cycles among downstream consumers that do not pass through `paths.ts`.
     let rdeps_out = run_dep_graph(
@@ -422,7 +422,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!rdeps_out.is_error, "unexpected error: {}", rdeps_out.text);
@@ -449,7 +449,7 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!deps_out.is_error, "unexpected error: {}", deps_out.text);
@@ -522,7 +522,7 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
         .join("src/entry.ts")
         .to_string_lossy()
         .into_owned();
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // Base cwd is repo_a, target path is an absolute path inside repo_b.
     let ok = run_dep_graph(
@@ -534,7 +534,7 @@ async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_re
         }),
         repo_a.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!ok.is_error, "unexpected error: {}", ok.text);

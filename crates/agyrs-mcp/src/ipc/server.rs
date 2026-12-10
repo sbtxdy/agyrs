@@ -590,8 +590,10 @@ pub async fn start_ipc_server_for_tools(
         shutdown_token: shutdown_token.clone(),
     };
 
+    #[cfg(test)]
+    let handle_endpoint = endpoint.clone();
     let mut source = IpcAcceptSource {
-        pipe_name: endpoint.clone(),
+        pipe_name: endpoint,
         current_pipe: Some(first_pipe),
     };
 
@@ -610,7 +612,7 @@ pub async fn start_ipc_server_for_tools(
 
     Ok(IpcServerHandle {
         #[cfg(test)]
-        endpoint,
+        endpoint: handle_endpoint,
         #[cfg(test)]
         token,
         discovery_path,

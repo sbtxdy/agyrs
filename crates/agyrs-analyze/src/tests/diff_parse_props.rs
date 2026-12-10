@@ -170,7 +170,7 @@ proptest! {
         segs in proptest::collection::vec(arb_clean_segment(), 1..5)
     ) {
         let joined = segs.join("/");
-        prop_assert_eq!(unquote_git_path(&joined), joined.clone());
+        prop_assert_eq!(&unquote_git_path(&joined), &joined);
         let quoted = format!("\"{joined}\"");
         prop_assert_eq!(unquote_git_path(&quoted), joined);
     }

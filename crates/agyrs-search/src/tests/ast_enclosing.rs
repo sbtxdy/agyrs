@@ -524,6 +524,7 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
         mutated: AtomicBool::new(false),
         new_src,
     });
+    let hook_analyzer = Arc::clone(&hook);
     let out = run_batch_search(
         json!({
             "queries": [{
@@ -535,7 +536,7 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
         }),
         &ws.root,
         ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
-        hook.clone(),
+        hook_analyzer,
     )
     .await;
     assert!(!out.is_error, "{}", out.text);

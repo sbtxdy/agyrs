@@ -468,10 +468,10 @@ async fn run_transaction(
                 () = cancel.cancelled() => {
                     return cancelled_before_commit_output(verify_status, max_bytes);
                 }
-                guard = commit_mutex().clone().lock_owned() => guard,
+                guard = Arc::clone(commit_mutex()).lock_owned() => guard,
             }
         } else {
-            commit_mutex().clone().lock_owned().await
+            Arc::clone(commit_mutex()).lock_owned().await
         };
         let cancel_bg = services.cancel.cloned();
         let phase2_outcome = tokio::task::spawn_blocking(move || {

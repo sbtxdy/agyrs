@@ -1580,7 +1580,7 @@ mod tests {
             &canon_junc_file,
             fp_junc,
             Arc::from("pub fn junc_v1() {}\n"),
-            Arc::new(vec![]),
+            Arc::from([]),
         );
         assert!(
             ast_cache
@@ -1625,7 +1625,7 @@ mod tests {
             &tail_path,
             fp_tail,
             Arc::from("pub fn b_44() {}\n"),
-            Arc::new(vec![]),
+            Arc::from([]),
         );
         let rels: Vec<String> = (0..45).map(|i| format!("batch_{i:02}.rs")).collect();
         let r_many = send_frame(json!({
@@ -2057,7 +2057,7 @@ mod tests {
         let canon_a = canonicalize_best_effort(&file_a);
         let fp_a = FileFingerprint::from_path(&canon_a).expect("stat a");
         let ast_cache = WorkspaceEngine::global().ast_cache();
-        ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("cached"), Arc::new(vec![]));
+        ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("cached"), Arc::from([]));
         assert!(ast_cache.get_outline_canonical(&canon_a, fp_a).is_some());
 
         notify_external_writes_in_dir(&ws, &[PathBuf::from("a.txt")], Some(&other_only_dir)).await;

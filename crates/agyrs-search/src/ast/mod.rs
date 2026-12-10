@@ -47,8 +47,8 @@ pub(crate) struct AstFileEntry {
     workspace_engine: Option<&'static WorkspaceEngine>,
     fingerprint: OnceLock<Option<FileFingerprint>>,
     source: OnceLock<Option<Arc<str>>>,
-    noise: OnceLock<Arc<Vec<NoiseSpan>>>,
-    symbols: OnceLock<Option<Arc<Vec<IndexedOutlineSymbol>>>>,
+    noise: OnceLock<Arc<[NoiseSpan]>>,
+    symbols: OnceLock<Option<Arc<[IndexedOutlineSymbol]>>>,
 }
 
 impl AstFileEntry {
@@ -164,7 +164,7 @@ impl AstFileEntry {
                 if need_symbols && let Some(syms) = cached.symbols.as_deref() {
                     let _ = self
                         .symbols
-                        .set(Some(Arc::new(flatten_outline_symbols(syms))));
+                        .set(Some(Arc::from(flatten_outline_symbols(syms))));
                     need_symbols = false;
                 }
                 if !need_noise && !need_symbols {
@@ -176,7 +176,7 @@ impl AstFileEntry {
 
         let Some(src) = self.source(abs_path, encoding, analyzer) else {
             if need_noise {
-                let _ = self.noise.set(Arc::new(Vec::new()));
+                let _ = self.noise.set(Arc::from([]));
             }
             if need_symbols {
                 let _ = self.symbols.set(None);
@@ -207,7 +207,7 @@ impl AstFileEntry {
             if need_symbols && let Some(syms) = cached.symbols.as_deref() {
                 let _ = self
                     .symbols
-                    .set(Some(Arc::new(flatten_outline_symbols(syms))));
+                    .set(Some(Arc::from(flatten_outline_symbols(syms))));
                 need_symbols = false;
             }
         }
@@ -225,18 +225,18 @@ impl AstFileEntry {
                 );
                 let _ = self
                     .noise
-                    .set(Arc::new(filter_non_empty_noise(bundle.noise_spans)));
+                    .set(Arc::from(filter_non_empty_noise(bundle.noise_spans)));
                 let _ = self
                     .symbols
-                    .set(Some(Arc::new(flatten_outline_symbols(&bundle.symbols))));
+                    .set(Some(Arc::from(flatten_outline_symbols(&bundle.symbols))));
             }
             (true, false) => {
                 let spans = analyzer.extract_noise_spans(abs_path, src);
-                let _ = self.noise.set(Arc::new(filter_non_empty_noise(spans)));
+                let _ = self.noise.set(Arc::from(filter_non_empty_noise(spans)));
             }
             (false, true) => {
                 let indexed = extract_indexed_symbols_from_source(abs_path, src, analyzer);
-                let _ = self.symbols.set(Some(Arc::new(indexed)));
+                let _ = self.symbols.set(Some(Arc::from(indexed)));
             }
             (false, false) => {}
         }
@@ -256,12 +256,12 @@ impl AstFileEntry {
         abs_path: &Path,
         encoding: RequestedEncoding,
         analyzer: &dyn AstAnalyzer,
-    ) -> Arc<Vec<NoiseSpan>> {
+    ) -> Arc<[NoiseSpan]> {
         self.load_artifacts(abs_path, encoding, analyzer, true, false);
         self.noise
             .get()
             .map(Arc::clone)
-            .unwrap_or_else(|| Arc::new(Vec::new()))
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     pub(crate) fn symbols(
@@ -269,7 +269,7 @@ impl AstFileEntry {
         abs_path: &Path,
         encoding: RequestedEncoding,
         analyzer: &dyn AstAnalyzer,
-    ) -> Option<Arc<Vec<IndexedOutlineSymbol>>> {
+    ) -> Option<Arc<[IndexedOutlineSymbol]>> {
         self.load_artifacts(abs_path, encoding, analyzer, false, true);
         self.symbols.get().cloned().flatten()
     }

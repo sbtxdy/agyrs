@@ -913,11 +913,8 @@ mod tests {
         let ren_dest_res = verify_plans_unchanged_on_disk(vec![rename_dest_race], &conflicts);
         assert_eq!(ren_dest_res.stale_count, 1);
 
-        let mut delete_absent = PlannedWrite::new(
-            PlanKind::Delete,
-            absent_file.clone(),
-            "never.txt".to_string(),
-        );
+        let mut delete_absent =
+            PlannedWrite::new(PlanKind::Delete, absent_file, "never.txt".to_string());
         delete_absent.existed = false;
         assert_eq!(
             verify_plans_unchanged_on_disk(vec![delete_absent], &conflicts).stale_count,
@@ -925,11 +922,8 @@ mod tests {
         );
 
         // 2. `verify_symlink_unchanged`: plan expecting symlink must fail when disk entry is regular file.
-        let mut link_expectation = PlannedWrite::new(
-            PlanKind::Write,
-            existing_file.clone(),
-            "already.txt".to_string(),
-        );
+        let mut link_expectation =
+            PlannedWrite::new(PlanKind::Write, existing_file, "already.txt".to_string());
         link_expectation.original_symlink_target = Some(PathBuf::from("other_target"));
         let link_res = verify_plans_unchanged_on_disk(vec![link_expectation], &conflicts);
         assert_eq!(link_res.stale_count, 1);
@@ -974,11 +968,7 @@ mod tests {
         // Control: when vacator matches disk, neither dependent is falsely marked stale.
         vac_delete.original_bytes = Some(b"old-disk".to_vec());
         let cas_ok = verify_plans_unchanged_on_disk(
-            vec![
-                vac_delete.clone(),
-                vacated_recreate.clone(),
-                child_under_vac.clone(),
-            ],
+            vec![vac_delete, vacated_recreate, child_under_vac],
             &conflicts,
         );
         assert_eq!(cas_ok.stale_count, 0, "errors={:?}", cas_ok.errors);
@@ -1061,11 +1051,8 @@ mod tests {
             ro_target.clone(),
             "ro_dir/locked.txt".to_string(),
         );
-        let mut toctou_vac_recreate = PlannedWrite::new(
-            PlanKind::Write,
-            ro_target.clone(),
-            "ro_dir/locked.txt".to_string(),
-        );
+        let mut toctou_vac_recreate =
+            PlannedWrite::new(PlanKind::Write, ro_target, "ro_dir/locked.txt".to_string());
         toctou_vac_recreate.existed = false;
         toctou_vac_recreate.dest_was_vacated_in_batch = true;
         let toctou_prop = verify_plans_boundaries_under_lock(
@@ -1133,7 +1120,7 @@ mod tests {
         );
 
         let mut hl_case_only_plain =
-            PlannedWrite::new(PlanKind::Rename, hl_src.clone(), "hl_src.txt".to_string());
+            PlannedWrite::new(PlanKind::Rename, hl_src, "hl_src.txt".to_string());
         hl_case_only_plain.is_case_only_rename = true;
         hl_case_only_plain.original_bytes = Some(b"hardlink-body".to_vec());
         hl_case_only_plain.rename_target_path = Some(root.join("HL_SRC.txt"));

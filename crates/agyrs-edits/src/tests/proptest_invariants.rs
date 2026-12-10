@@ -670,12 +670,12 @@ proptest! {
         let target_start = if ignore_indentation {
             format!("{target_indent}START_ANCHOR")
         } else {
-            start_line.clone()
+            start_line
         };
         let target_end = if ignore_indentation {
             format!("{target_indent}END_ANCHOR")
         } else {
-            end_line.clone()
+            end_line
         };
         let rep_raw = rep_bodies
             .iter()
@@ -921,7 +921,7 @@ proptest! {
                 delete: false,
                 rename_to_abs: Some(dst_abs.clone()),
                 rename_target_path: Some(dst_abs),
-                rename_rel_path: Some(dst_rel.clone()),
+                rename_rel_path: Some(dst_rel),
                 hunks: Vec::new(),
             });
         }

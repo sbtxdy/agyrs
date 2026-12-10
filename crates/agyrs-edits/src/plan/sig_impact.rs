@@ -68,7 +68,7 @@ pub(crate) fn prefetch_cached_old_symbols(
     plans: &[PlannedWrite],
     analyzer: &dyn AstAnalyzer,
     ast_cache: &FileAstCache,
-) -> Vec<Option<Arc<Vec<OutlineSymbol>>>> {
+) -> Vec<Option<Arc<[OutlineSymbol]>>> {
     let want = AstBundleRequest {
         symbols: true,
         noise_spans: false,
@@ -105,7 +105,7 @@ pub(crate) fn prefetch_cached_old_symbols(
 fn compute_plan_sig_deltas(
     plan: &PlannedWrite,
     analyzer: &dyn AstAnalyzer,
-    cached_old_syms: Option<&Vec<OutlineSymbol>>,
+    cached_old_syms: Option<&[OutlineSymbol]>,
 ) -> Vec<ExportedSigDelta> {
     let (Some(old_text), Some(new_text)) =
         (plan.diff_old_text.as_deref(), plan.diff_new_text.as_deref())
@@ -122,7 +122,7 @@ fn compute_plan_sig_deltas(
 
     let owned_old_syms;
     let old_syms: &[OutlineSymbol] = if let Some(cached) = cached_old_syms {
-        cached.as_slice()
+        cached
     } else {
         owned_old_syms = analyzer.extract_symbols_from_str(target_path, old_text);
         &owned_old_syms
@@ -213,7 +213,7 @@ fn add_external_candidate_counts(
 pub(crate) fn collect_exported_sig_deltas(
     plans: &[PlannedWrite],
     analyzer: &dyn AstAnalyzer,
-    cached_old_syms: &[Option<Arc<Vec<OutlineSymbol>>>],
+    cached_old_syms: &[Option<Arc<[OutlineSymbol]>>],
     engine: Option<&WorkspaceEngine>,
 ) -> Vec<ExportedSigDelta> {
     let candidates: Vec<(usize, &PlannedWrite)> = plans

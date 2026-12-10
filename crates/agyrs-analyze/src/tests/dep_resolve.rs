@@ -155,7 +155,7 @@ pub fn run() -> i32 {
 ",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_dep_graph(
         json!({
             "paths": ["crates/app-bin/src/main.rs"],
@@ -165,7 +165,7 @@ pub fn run() -> i32 {
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
 
@@ -506,7 +506,7 @@ export const out = fmt(add(1, 2)) + VERSION;
 ",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_dep_graph(
         json!({
             "paths": ["apps/web/src/main.ts"],
@@ -516,7 +516,7 @@ export const out = fmt(add(1, 2)) + VERSION;
         }),
         npm_dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out.is_error, "unexpected error: {}", out.text);
@@ -568,7 +568,7 @@ packages:
         }),
         pnpm_dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!pnpm_out.is_error, "unexpected error: {}", pnpm_out.text);
@@ -708,7 +708,7 @@ members = [
 
 #[tokio::test]
 async fn dep_graph_resolves_subdirectory_and_multi_module_go_mod() {
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // 1. Polyglot repository with `backend/go.mod` and NO root `go.mod`.
     let poly = TempDirGuard::new("dep-graph-polyglot-go-mod");
@@ -742,7 +742,7 @@ func main() {
         }),
         poly.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!poly_out.is_error, "unexpected error: {}", poly_out.text);
@@ -957,7 +957,7 @@ async fn dep_graph_discovers_python_monorepo_subpackages_end_to_end() {
     );
 
     static ENGINE: std::sync::OnceLock<WorkspaceEngine> = std::sync::OnceLock::new();
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
 
     for (label, cfg) in [
@@ -978,7 +978,7 @@ async fn dep_graph_discovers_python_monorepo_subpackages_end_to_end() {
             }),
             dir.path(),
             cfg,
-            analyzer.clone(),
+            Arc::clone(&analyzer),
         )
         .await;
         assert!(!out.is_error, "{label} unexpected error: {}", out.text);
@@ -1027,7 +1027,7 @@ mod plat;
     dir.write("src/foo.rs", "mod nested {\n    pub mod sub;\n}\n");
     dir.write("src/foo/nested/sub.rs", "pub fn s() -> u32 { 5 }\n");
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let lib_out = run_dep_graph(
         json!({
             "paths": ["src/lib.rs"],
@@ -1036,7 +1036,7 @@ mod plat;
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!lib_out.is_error, "unexpected error: {}", lib_out.text);

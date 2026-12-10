@@ -326,7 +326,7 @@ fn bash_mode_skips_com_and_resolves_sibling_or_later_exe() {
             DEFAULT_PATHEXT,
             DirectResolveMode::Pwsh,
         ),
-        Some(DirectTarget::NativeExe(only_com.clone()))
+        Some(DirectTarget::NativeExe(only_com))
     );
 
     // 2. Same directory with both `.com` and `.exe`: Bash ignores `.com` and matches `.exe`.
@@ -342,7 +342,7 @@ fn bash_mode_skips_com_and_resolves_sibling_or_later_exe() {
             DEFAULT_PATHEXT,
             DirectResolveMode::Bash,
         ),
-        Some(DirectTarget::NativeExe(both_exe.clone()))
+        Some(DirectTarget::NativeExe(both_exe))
     );
 
     // 3. Earlier dir has `.com`, later dir has `.exe`: Bash ignores earlier `.com` and hits `.exe`.
@@ -357,7 +357,7 @@ fn bash_mode_skips_com_and_resolves_sibling_or_later_exe() {
             DEFAULT_PATHEXT,
             DirectResolveMode::Bash,
         ),
-        Some(DirectTarget::NativeExe(split_exe.clone()))
+        Some(DirectTarget::NativeExe(split_exe))
     );
 
     // 4. Extensionless POSIX script still blocks Bash direct spawn even if `.com` / `.exe` exist.
@@ -405,7 +405,7 @@ fn invalidates_30s_cache_immediately_when_earlier_path_dir_mtime_changes() {
         DEFAULT_PATHEXT,
         DirectResolveMode::Bash,
     );
-    assert_eq!(first, Some(DirectTarget::NativeExe(old_exe.clone())));
+    assert_eq!(first, Some(DirectTarget::NativeExe(old_exe)));
 
     // Wait past Windows NTFS timestamp granularity, then add a new `.exe` to the earlier empty dir.
     std::thread::sleep(Duration::from_millis(40));
@@ -421,7 +421,7 @@ fn invalidates_30s_cache_immediately_when_earlier_path_dir_mtime_changes() {
     );
     assert_eq!(
         second,
-        Some(DirectTarget::NativeExe(mid_exe.clone())),
+        Some(DirectTarget::NativeExe(mid_exe)),
         "earlier PATH directory mtime change must invalidate 30s cache immediately"
     );
 
@@ -440,7 +440,7 @@ fn invalidates_30s_cache_immediately_when_earlier_path_dir_mtime_changes() {
     );
     assert_eq!(
         third,
-        Some(DirectTarget::NativeExe(first_exe.clone())),
+        Some(DirectTarget::NativeExe(first_exe)),
         "newly appearing earlier PATH directory must invalidate 30s cache immediately"
     );
 

@@ -327,7 +327,7 @@ fn cached_lossy_text_cannot_supply_an_edit_revision() {
         &path,
         FileFingerprint::from_path(&path).expect("fingerprint"),
         Arc::from("abc\u{fffd}"),
-        Arc::new(Vec::new()),
+        Arc::from([]),
     );
     let cfg = ToolRuntimeConfig {
         workspace_engine: Some(engine),

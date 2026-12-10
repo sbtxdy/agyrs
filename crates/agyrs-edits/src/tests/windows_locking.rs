@@ -687,11 +687,12 @@ async fn cas_reread_attributes_locks_acquired_after_planning_on_rename_source_or
             path: path.clone(),
             holder: OnceLock::new(),
         });
+        let lock_analyzer = Arc::clone(&lock);
         let out = run_apply_edits_with_services(
             json!({"edits":[{"path":"before.rs","rename_to":"after.rs","overwrite":true}]}),
             dir.path(),
             default_cfg(),
-            Some(lock.clone()),
+            Some(lock_analyzer),
             EditServices {
                 lock_diagnostics: Some(lock.as_ref()),
                 ..Default::default()

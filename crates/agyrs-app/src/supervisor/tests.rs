@@ -1923,7 +1923,8 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
             sha256: "sha_v1".into(),
         })),
     });
-    let mut host = ProxyHost::start(spawner.clone()).await;
+    let spawner_dyn = Arc::clone(&spawner);
+    let mut host = ProxyHost::start(spawner_dyn).await;
 
     write_framed(
         &mut host.writer,

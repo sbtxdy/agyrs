@@ -384,7 +384,7 @@ struct DagState {
 
 /// Concurrent DAG work scheduler driving `exec_batch` workers without lost wakeups.
 pub(crate) struct DagScheduler {
-    items: Arc<Vec<PreparedBatchItem>>,
+    items: Arc<[PreparedBatchItem]>,
     dependents: Vec<Vec<(usize, bool)>>,
     state: Mutex<DagState>,
     spill: Arc<Mutex<DagTempDir>>,
@@ -393,7 +393,7 @@ pub(crate) struct DagScheduler {
 }
 
 impl DagScheduler {
-    pub(crate) fn from_prepared(items: Arc<Vec<PreparedBatchItem>>) -> Self {
+    pub(crate) fn from_prepared(items: Arc<[PreparedBatchItem]>) -> Self {
         let n = items.len();
         let mut dependents = vec![Vec::new(); n];
         let mut remaining_deps = vec![0usize; n];
@@ -544,7 +544,8 @@ pub(crate) fn settle_dag_node_outcome(
             && let Some(sched) = scheduler
             && let Some(job) = registry.get_job(job_id)
         {
-            job.attach_runtime_guard(sched.spill.clone());
+            let guard = Arc::clone(&sched.spill);
+            job.attach_runtime_guard(guard);
         }
         return DagOutcome::HandedOff;
     }

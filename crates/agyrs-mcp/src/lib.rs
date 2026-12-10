@@ -651,7 +651,7 @@ mod contract_snapshot_tests {
         .to_string();
         assert_eq!(
             resolve_hook_post_tool_target(&p3),
-            Some((root_a.clone(), PathBuf::from("nowhere/ghost.rs")))
+            Some((root_a, PathBuf::from("nowhere/ghost.rs")))
         );
 
         // 4. Truncated mid-JSON scanner: ignores fake quoted keys, handles escaped quotes/backslashes.

@@ -196,7 +196,7 @@ fn dag_capture_rejects_incomplete_retention_for_after_and_after_any() {
             ..Default::default()
         };
         let items = crate::session::prepare_batch_items(&request).unwrap();
-        let scheduler = DagScheduler::from_prepared(Arc::new(items));
+        let scheduler = DagScheduler::from_prepared(Arc::from(items));
         let out = scheduler
             .capture_for(0)
             .unwrap()

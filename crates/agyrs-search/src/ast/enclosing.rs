@@ -288,7 +288,7 @@ pub fn annotate_enclosing_matches(
             if loaded_symbols.is_none() && analyzer.is_supported_path(&fm.abs_path) {
                 return (0, 0);
             }
-            let symbols = loaded_symbols.as_deref().map_or(&[][..], Vec::as_slice);
+            let symbols = loaded_symbols.as_deref().unwrap_or(&[]);
             let (mut defs, mut refs) = (0usize, 0usize);
             for line in &mut fm.lines {
                 if !line.is_match {

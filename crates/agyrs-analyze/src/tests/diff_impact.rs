@@ -208,12 +208,12 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
         "export function formatPrice(amount: number, currency: string): string {\n  return `${currency}${amount}`;\n}\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
 
@@ -250,7 +250,7 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
         json!({ "staged": true, "with_callers": false }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!staged_out.is_error, "staged error: {}", staged_out.text);
@@ -269,7 +269,7 @@ async fn diff_impact_detects_sig_changes_add_remove_callers_staged_and_rejects_h
             payload,
             dir.path(),
             ToolRuntimeConfig::default(),
-            analyzer.clone(),
+            Arc::clone(&analyzer),
         )
         .await;
         assert!(res.is_error, "expected error, got: {}", res.text);
@@ -322,12 +322,12 @@ async fn diff_impact_skips_lockfiles_and_filters_doc_config_from_caller_scans() 
         "pub fn compute_score(x: i32, weight: i32) -> i32 {\n    x * weight\n}\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
         json!({ "with_callers": true }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
 
@@ -396,7 +396,7 @@ async fn diff_impact_request_enforces_constraints_and_runs_typed_request() {
     run_git_sync(dir.path(), &["commit", "-m", "init"]);
 
     let cfg = ToolRuntimeConfig::default();
-    let noop = Arc::new(NoopAstAnalyzer);
+    let noop: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(NoopAstAnalyzer);
 
     // Direct typed requests must enforce all security and limit boundaries without JSON parsing.
     let bad_base = run_diff_impact_request(
@@ -406,7 +406,7 @@ async fn diff_impact_request_enforces_constraints_and_runs_typed_request() {
         },
         dir.path(),
         cfg,
-        noop.clone(),
+        Arc::clone(&noop),
     )
     .await;
     assert!(bad_base.is_error);
@@ -419,7 +419,7 @@ async fn diff_impact_request_enforces_constraints_and_runs_typed_request() {
         },
         dir.path(),
         cfg,
-        noop.clone(),
+        Arc::clone(&noop),
     )
     .await;
     assert!(bad_staged_range.is_error);
@@ -433,7 +433,7 @@ async fn diff_impact_request_enforces_constraints_and_runs_typed_request() {
         },
         dir.path(),
         cfg,
-        noop.clone(),
+        Arc::clone(&noop),
     )
     .await;
     assert!(too_many_paths.is_error && too_many_paths.text.contains("limit exceeded"));
@@ -456,12 +456,12 @@ async fn diff_impact_allows_dash_prefixed_paths() {
         "pub fn calc(a: i32, b: i32) -> i32 { a + b }\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
         json!({ "paths": ["-feature/mod.rs"], "with_callers": false }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out.is_error, "unexpected error: {}", out.text);
@@ -664,12 +664,12 @@ async fn diff_impact_extracts_common_base_dir_for_deep_multi_file_diff() {
         "pub fn flag() -> bool {\n    true\n}\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
         json!({ "with_callers": false }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
 

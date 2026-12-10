@@ -420,7 +420,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                     PackCompressMode::Skeleton => true,
                 };
 
-                let extract_pack_symbols = || -> Arc<Vec<OutlineSymbol>> {
+                let extract_pack_symbols = || -> Arc<[OutlineSymbol]> {
                     if let Some(eng) = args.workspace_engine
                         && let Some(fp) = fp
                     {
@@ -437,10 +437,10 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                                 },
                             )
                             .symbols
-                            .unwrap_or_else(|| Arc::new(Vec::new()))
+                            .unwrap_or_else(|| Arc::from([]))
                     } else {
                         let line_vec: Vec<&str> = normalized.split('\n').collect();
-                        Arc::new(args.ast_analyzer.extract_symbols_with_lines(
+                        Arc::from(args.ast_analyzer.extract_symbols_with_lines(
                             &abs,
                             &normalized,
                             &line_vec,

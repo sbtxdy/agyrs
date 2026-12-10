@@ -32,7 +32,7 @@ const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 struct CachedFileEntry {
     fingerprint: FileFingerprint,
-    imports: Arc<Vec<ImportedModule>>,
+    imports: Arc<[ImportedModule]>,
     edges: ResolvedFileEdges,
 }
 
@@ -243,7 +243,7 @@ fn extract_one_cached(
 
     // Fast path: check `FileAstCache` BEFORE reading file bytes from disk.
     // `task.abs_path` comes from `WorkspaceEngine::state.files` and is already canonical.
-    let imports_arc: Arc<Vec<ImportedModule>> = if let Some(cached_imports) = engine
+    let imports_arc: Arc<[ImportedModule]> = if let Some(cached_imports) = engine
         .ast_cache()
         .get_cached_bundle_canonical(&task.abs_path, task.fingerprint, WANT_IMPORTS)
         .and_then(|b| b.imports)
@@ -268,7 +268,7 @@ fn extract_one_cached(
                 task.rel_path.clone(),
                 Some(CachedFileEntry {
                     fingerprint: task.fingerprint,
-                    imports: Arc::new(Vec::new()),
+                    imports: Arc::from([]),
                     edges: ResolvedFileEdges::default(),
                 }),
             );
@@ -285,7 +285,7 @@ fn extract_one_cached(
                 WANT_IMPORTS,
             )
             .imports
-            .unwrap_or_else(|| Arc::new(Vec::new()))
+            .unwrap_or_else(|| Arc::from([]))
     };
 
     let edges = resolve_imports_to_edges(&task.rel_path, &imports_arc, resolver, true);
@@ -544,7 +544,7 @@ pub(super) fn execute_cached(
         };
 
         // Snapshot existing cached imports under lock WITHOUT advancing generations yet.
-        let reresolve_items: Option<Vec<(String, Arc<Vec<ImportedModule>>)>> = {
+        let reresolve_items: Option<Vec<(String, Arc<[ImportedModule]>)>> = {
             let guard = cache_ext.inner.lock();
             let same_stale_resolver = extra_configs_stale
                 && prev_resolver.as_ref().is_some_and(|prev| {
@@ -576,8 +576,7 @@ pub(super) fn execute_cached(
         };
 
         if let Some(items) = reresolve_items {
-            let recomputed: Vec<(String, Arc<Vec<ImportedModule>>, ResolvedFileEdges)> = if items
-                .len()
+            let recomputed: Vec<(String, Arc<[ImportedModule]>, ResolvedFileEdges)> = if items.len()
                 >= 16
             {
                 items
@@ -629,7 +628,7 @@ pub(super) fn execute_cached(
                 }
                 let mut recomputed_map: HashMap<
                     String,
-                    (Arc<Vec<ImportedModule>>, ResolvedFileEdges),
+                    (Arc<[ImportedModule]>, ResolvedFileEdges),
                 > = recomputed
                     .into_iter()
                     .map(|(rel, imports, edges)| (rel, (imports, edges)))
@@ -1599,7 +1598,7 @@ mod tests {
                 len: 10,
                 mtime_ns: 1,
             },
-            imports: Arc::new(Vec::new()),
+            imports: Arc::from([]),
             edges: ResolvedFileEdges {
                 locals: BTreeSet::from(["b.ts".to_string()]),
                 cycle_locals: BTreeSet::from(["b.ts".to_string()]),
@@ -1611,7 +1610,7 @@ mod tests {
                 len: 12,
                 mtime_ns: 2,
             },
-            imports: Arc::new(Vec::new()),
+            imports: Arc::from([]),
             edges: ResolvedFileEdges {
                 locals: BTreeSet::from(["b.ts".to_string()]),
                 cycle_locals: BTreeSet::new(),

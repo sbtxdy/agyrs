@@ -1933,7 +1933,7 @@ async fn checkpoint_dir_commit_failure_invalidates_workspace_ast_cache() {
         let fp = FileFingerprint::from_path(path).expect("fp");
         engine
             .ast_cache()
-            .put_outline(path, fp, Arc::from(src), Arc::new(Vec::new()));
+            .put_outline(path, fp, Arc::from(src), Arc::from([]));
     }
     assert!(engine.ast_cache().approx_bytes() > 0);
 
@@ -2228,7 +2228,7 @@ proptest! {
                     }
                     let path = canon_root.join(name);
                     let new_bytes = vec![fill; len];
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path.clone(), name.into());
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, name.into());
                     p.existed = false;
                     p.created = true;
                     p.new_bytes = new_bytes.clone();
@@ -2251,7 +2251,7 @@ proptest! {
                     if new_bytes == orig {
                         new_bytes.push(b'!');
                     }
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path.clone(), name.into());
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, name.into());
                     p.existed = true;
                     p.original_bytes = Some(orig);
                     p.new_bytes = new_bytes.clone();
@@ -2270,7 +2270,7 @@ proptest! {
                         continue;
                     };
                     let path = canon_root.join(name);
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Delete, path.clone(), name.into());
+                    let mut p = PlannedWrite::new(crate::types::PlanKind::Delete, path, name.into());
                     p.existed = true;
                     p.original_bytes = Some(orig);
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)

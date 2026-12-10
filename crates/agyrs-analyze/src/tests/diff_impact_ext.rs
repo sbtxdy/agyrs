@@ -376,12 +376,12 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
         "pub fn unstaged_fn(a: i32, b: i32) -> i32 { a + b }\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_diff_impact(
         json!({ "base": "main...WORKTREE", "with_callers": false }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
 
@@ -413,7 +413,7 @@ async fn diff_impact_supports_three_dot_worktree_excluding_upstream_commits() {
         json!({ "base": "main...WORKTREE", "staged": true }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
@@ -542,7 +542,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
         "export function resolveSlug(slug: string): string {\n  return slug;\n}\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let file_out = run_diff_impact(
         json!({
             "paths": ["src/app/[id]/page.tsx"],
@@ -550,7 +550,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!file_out.is_error, "unexpected error: {}", file_out.text);
@@ -567,7 +567,7 @@ async fn diff_impact_matches_dynamic_route_bracket_paths_literally() {
         }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!dir_out.is_error, "unexpected error: {}", dir_out.text);
@@ -632,7 +632,7 @@ fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_bud
         is_binary: false,
         is_untracked: false,
         skipped_reason: None,
-        changes: changes.clone(),
+        changes,
     }];
     let rendered = format_diff_impact_output(&DiffImpactRenderInput {
         scope_label: "HEAD..WORKTREE",
@@ -766,7 +766,7 @@ async fn diff_impact_caller_scan_discovers_monorepo_subpackage_manifests() {
     );
 
     static ENGINE: std::sync::OnceLock<WorkspaceEngine> = std::sync::OnceLock::new();
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
 
     for (label, cfg) in [
@@ -783,7 +783,7 @@ async fn diff_impact_caller_scan_discovers_monorepo_subpackage_manifests() {
             json!({ "with_callers": true, "max_callers_per_symbol": 1 }),
             dir.path(),
             cfg,
-            analyzer.clone(),
+            Arc::clone(&analyzer),
         )
         .await;
         assert!(!out.is_error, "{label} unexpected error: {}", out.text);

@@ -562,7 +562,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
     run_git_sync(dir.path(), &["add", "."]);
     run_git_sync(dir.path(), &["commit", "-m", "initial"]);
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     if cfg!(windows) {
         for bad in ["C:foo", r"\foo", "/foo/bar"] {
@@ -570,7 +570,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
                 json!({ "paths": [bad], "with_callers": false }),
                 dir.path(),
                 ToolRuntimeConfig::default(),
-                analyzer.clone(),
+                Arc::clone(&analyzer),
             )
             .await;
             assert!(
@@ -583,7 +583,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
                 json!({ "with_callers": false }),
                 Path::new(bad),
                 ToolRuntimeConfig::default(),
-                analyzer.clone(),
+                Arc::clone(&analyzer),
             )
             .await;
             assert!(
@@ -598,7 +598,7 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
         json!({ "paths": ["src/a\0b.rs"], "with_callers": false }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
@@ -816,12 +816,12 @@ async fn diff_impact_ts_parenthesized_arrow_return_body_edit_skips_caller_scan()
         "type A = { kind: 'a' };\ntype B = { kind: 'b' };\nexport const makeItem = (x: number): (A | B) => {\n  const ok = x >= 10;\n  return ok ? { kind: 'a' } : { kind: 'b' };\n};\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let body_out = run_diff_impact(
         json!({ "paths": ["src/arrow.ts"], "with_callers": true }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!body_out.is_error, "unexpected error: {}", body_out.text);
@@ -936,12 +936,12 @@ export class Vault {
 }
 ",
     );
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let body_out = run_diff_impact(
         json!({ "paths": ["src/vault.ts"], "with_callers": false }),
         dir.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!body_out.is_error, "unexpected error: {}", body_out.text);

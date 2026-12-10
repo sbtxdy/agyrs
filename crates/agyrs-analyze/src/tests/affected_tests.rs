@@ -512,14 +512,14 @@ async fn clean_worktree_reports_no_changes_for_affected_tests_and_diff_impact_wi
     run_git_sync(ws.path(), &["add", "."]);
     run_git_sync(ws.path(), &["commit", "-qm", "base"]);
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     for base in [None, Some("HEAD".to_string())] {
         let affected = run_affected_tests(
             Vec::new(),
             base,
             ws.path(),
             ToolRuntimeConfig::default(),
-            analyzer.clone(),
+            Arc::clone(&analyzer),
         )
         .await;
         assert!(!affected.is_error, "{}", affected.text);
@@ -585,14 +585,14 @@ async fn affected_tests_infers_external_repo_root_from_absolute_paths_and_reject
         .join("src/a.py")
         .to_string_lossy()
         .into_owned();
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     let ok = run_affected_tests(
         vec![abs_b_lib.clone(), abs_b_helper],
         None,
         repo_a.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!ok.is_error, "{}", ok.text);
@@ -646,7 +646,7 @@ async fn pytest_subprojects_cd_into_nearest_marker_directory() {
         "from calc import add\n",
     );
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
     let out = run_affected_tests(
         vec![
             "src/root_mod.py".into(),
@@ -657,7 +657,7 @@ async fn pytest_subprojects_cd_into_nearest_marker_directory() {
         None,
         ws.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out.is_error, "{}", out.text);
@@ -708,7 +708,7 @@ async fn pytest_subprojects_cd_into_nearest_marker_directory() {
 
 #[tokio::test]
 async fn js_ts_detects_bun_tsx_and_node_native_ts_runners() {
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // 1. Bun (`scripts.test`, `@types/bun`, `bunfig.toml` fallback) & `tsx` (`scripts.test`, `devDependencies`).
     let ws = TempDirGuard::new("affected-bun-tsx");
@@ -770,7 +770,7 @@ async fn js_ts_detects_bun_tsx_and_node_native_ts_runners() {
         None,
         ws.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!out.is_error, "{}", out.text);
@@ -889,7 +889,7 @@ async fn unborn_head_guides_to_staged_and_affected_tests_staged_finds_new_tests(
     );
     run_git_sync(ws.path(), &["add", "."]);
 
-    let analyzer = Arc::new(TreeSitterAstAnalyzer);
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
     // 1. `--base HEAD` on unborn repo returns an actionable `--staged` error.
     let err_head = run_diff_impact_request(
@@ -899,7 +899,7 @@ async fn unborn_head_guides_to_staged_and_affected_tests_staged_finds_new_tests(
         },
         ws.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(
@@ -913,7 +913,7 @@ async fn unborn_head_guides_to_staged_and_affected_tests_staged_finds_new_tests(
         DiffImpactRequest::default(),
         ws.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!hint_diff.is_error, "{}", hint_diff.text);
@@ -930,7 +930,7 @@ async fn unborn_head_guides_to_staged_and_affected_tests_staged_finds_new_tests(
         true,
         ws.path(),
         ToolRuntimeConfig::default(),
-        analyzer.clone(),
+        Arc::clone(&analyzer),
     )
     .await;
     assert!(!staged_tests.is_error, "{}", staged_tests.text);
@@ -993,7 +993,7 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
     let repo = engine.get_or_create_repo(ws.path());
     repo.sync_if_needed(true);
     let calls = Arc::new(AtomicUsize::new(0));
-    let analyzer = Arc::new(CountingAnalyzer {
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(CountingAnalyzer {
         inner: TreeSitterAstAnalyzer,
         calls: Arc::clone(&calls),
     });
@@ -1002,8 +1002,15 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
         ..Default::default()
     };
 
-    let first =
-        run_affected_tests_request(Vec::new(), None, false, ws.path(), cfg, analyzer.clone()).await;
+    let first = run_affected_tests_request(
+        Vec::new(),
+        None,
+        false,
+        ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
     assert!(!first.is_error, "{}", first.text);
     assert!(
         first.text.contains("vitest run ./test/a.test.ts"),

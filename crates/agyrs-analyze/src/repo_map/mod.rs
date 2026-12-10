@@ -272,7 +272,7 @@ fn collect_rendered_entries(
             .map(|node| {
                 let (abs, raw, fp) = read_source_entry(root, &node.rel_path, ram_map)?;
                 let normalized = normalize_crlf_cow(&raw);
-                let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) = engine
+                let symbols_arc: Arc<[OutlineSymbol]> = if let Some(eng) = engine
                     && let Some(fp) = fp
                 {
                     eng.ast_cache()
@@ -288,10 +288,10 @@ fn collect_rendered_entries(
                             },
                         )
                         .symbols
-                        .unwrap_or_else(|| Arc::new(Vec::new()))
+                        .unwrap_or_else(|| Arc::from([]))
                 } else {
                     let lines: Vec<&str> = normalized.split('\n').collect();
-                    Arc::new(ast_analyzer.extract_symbols_with_lines(&abs, &normalized, &lines))
+                    Arc::from(ast_analyzer.extract_symbols_with_lines(&abs, &normalized, &lines))
                 };
                 if symbols_arc.is_empty() {
                     return None;

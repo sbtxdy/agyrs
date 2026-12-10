@@ -179,7 +179,7 @@ async fn verify_queue_deadline_and_cancellation_stop_the_owned_tree() {
             r#"powershell.exe -NoProfile -Command '[IO.File]::WriteAllText("owner.pid", [string]$PID); Start-Sleep -Seconds 60'"#,
             Duration::from_secs(30),
         );
-        let svc = svc.clone();
+        let svc = Arc::clone(&svc);
         let cancel = cancel.clone();
         async move { svc.execute_inline_verify(req, cancel).await }
     });
@@ -277,7 +277,7 @@ async fn verify_in_flight_count_tracks_active_and_queued_verify_runs() {
 
     let cancel_first = CancellationToken::new();
     let first = tokio::spawn({
-        let svc = svc.clone();
+        let svc = Arc::clone(&svc);
         let req = request(&dir, "ping.exe -n 30 127.0.0.1", Duration::from_secs(20));
         let cancel = cancel_first.clone();
         async move { svc.execute_inline_verify(req, cancel).await }
@@ -293,7 +293,7 @@ async fn verify_in_flight_count_tracks_active_and_queued_verify_runs() {
 
     let cancel_second = CancellationToken::new();
     let second = tokio::spawn({
-        let svc = svc.clone();
+        let svc = Arc::clone(&svc);
         let req = request(&dir, "echo queued", Duration::from_secs(20));
         let cancel = cancel_second.clone();
         async move { svc.execute_inline_verify(req, cancel).await }

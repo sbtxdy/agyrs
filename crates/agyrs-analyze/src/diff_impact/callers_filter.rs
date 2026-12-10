@@ -324,12 +324,12 @@ pub(super) fn expand_one_hop_barrels(
                 want,
             );
             (
-                cb.symbols.unwrap_or_else(|| Arc::new(Vec::new())),
-                cb.imports.unwrap_or_else(|| Arc::new(Vec::new())),
+                cb.symbols.unwrap_or_else(|| Arc::from([])),
+                cb.imports.unwrap_or_else(|| Arc::from([])),
             )
         } else {
             let bundle = ast_analyzer.analyze_bundle(&abs_path, &normalized, want);
-            (Arc::new(bundle.symbols), Arc::new(bundle.imports))
+            (Arc::from(bundle.symbols), Arc::from(bundle.imports))
         };
 
         let is_python_init = barrel_rel.ends_with("__init__.py");

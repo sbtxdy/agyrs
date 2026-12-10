@@ -212,7 +212,7 @@ fn inserts_companion_dirs_before_system32_and_demotes_windowsapps_behind_real_py
     assert_eq!(built.get("MSYSTEM"), Some("UCRT64"));
 
     // Keeping WindowsApps order when opted in
-    let mut host_keep = host.clone();
+    let mut host_keep = host;
     host_keep.push(pair("AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER", "true"));
     let kept = build_child_env_from(
         &host_keep,
@@ -307,7 +307,7 @@ fn derives_msystem_from_primary_companion_subsystem_when_shim_dir_coexists() {
         ]
     );
 
-    let mut host_explicit = host.clone();
+    let mut host_explicit = host;
     host_explicit.push(pair("MSYSTEM", "CLANG64"));
     let preserved = build_child_env_from(&host_explicit, Some(&det_ucrt), None, true);
     assert_eq!(preserved.get("MSYSTEM"), Some("CLANG64"));

@@ -333,7 +333,7 @@ fn extract_defs_in_text(
 ) -> Vec<DiscoveredDef> {
     let normalized = normalize_crlf_cow(raw_text);
     let lines: Vec<&str> = normalized.split('\n').collect();
-    let symbols_arc: Arc<Vec<OutlineSymbol>> = if let Some(eng) = ctx.engine
+    let symbols_arc: Arc<[OutlineSymbol]> = if let Some(eng) = ctx.engine
         && let Some(fp) = fp
     {
         eng.ast_cache()
@@ -349,9 +349,9 @@ fn extract_defs_in_text(
                 },
             )
             .symbols
-            .unwrap_or_else(|| Arc::new(Vec::new()))
+            .unwrap_or_else(|| Arc::from([]))
     } else {
-        Arc::new(
+        Arc::from(
             ctx.ast_analyzer
                 .extract_symbols_with_lines(abs_path, &normalized, &lines),
         )

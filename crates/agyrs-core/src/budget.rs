@@ -1125,7 +1125,7 @@ mod tests {
                     "head truncation left open fence: max_bytes={max_bytes}, out={head_out:?}"
                 );
             } else {
-                prop_assert_eq!(head_out, s.clone());
+                prop_assert_eq!(&head_out, &s);
             }
 
             let ht_out = truncate_head_tail_fence_safe_bytes(&s, max_bytes);
