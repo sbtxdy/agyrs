@@ -1,7 +1,7 @@
 //! Multi-language static import / use / mod / include extractor powered by Tree-sitter.
 
 use agyrs_core::ImportedModule;
-use agyrs_core::lang::{FileLang, detect_file_lang};
+use agyrs_core::lang::{FileLang, detect_file_lang, is_rust_cfg_test_attr};
 use std::collections::HashSet;
 use std::path::Path;
 use tree_sitter::Node;
@@ -478,10 +478,30 @@ fn is_valid_rust_qualified_path(raw: &str) -> bool {
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+fn rust_has_cfg_test(node: Node<'_>, src: &[u8]) -> bool {
+    let mut prev = node.prev_named_sibling();
+    while let Some(sib) = prev {
+        match sib.kind() {
+            "attribute_item" => {
+                if is_rust_cfg_test_attr(node_text(sib, src)) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        prev = sib.prev_named_sibling();
+    }
+    false
+}
+
 fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule>) {
     let mut seen_specs: HashSet<String> = HashSet::new();
     walk_tree_preorder(root, |node| match node.kind() {
         "use_declaration" => {
+            if rust_has_cfg_test(node, src) {
+                return WalkControl::SkipChildren;
+            }
             let is_reexport = rust_has_visibility(node);
             let inline_depth = rust_inline_mod_depth(node);
             if let Some(arg) = node.child_by_field_name("argument") {
@@ -495,6 +515,9 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
             WalkControl::SkipChildren
         }
         "mod_item" => {
+            if rust_has_cfg_test(node, src) {
+                return WalkControl::SkipChildren;
+            }
             if rust_mod_has_body(node) {
                 return WalkControl::Continue;
             }
@@ -502,6 +525,22 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
                 push_import(out, spec, "mod", node, 0, false);
             }
             WalkControl::SkipChildren
+        }
+        "function_item"
+        | "impl_item"
+        | "struct_item"
+        | "enum_item"
+        | "trait_item"
+        | "const_item"
+        | "static_item"
+        | "type_item"
+        | "macro_definition"
+        | "extern_crate_declaration" => {
+            if rust_has_cfg_test(node, src) {
+                WalkControl::SkipChildren
+            } else {
+                WalkControl::Continue
+            }
         }
         "scoped_identifier" | "scoped_type_identifier" => {
             if !node

@@ -283,3 +283,29 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn writer_truncate_falls_back_to_compact_encoded_hint_under_tight_budget() {
+    let lines_vec: Vec<String> = (1..=30).map(|i| format!("row_{i:02}")).collect();
+    let mut file = make_file_result(
+        "deep/file.txt".to_string(),
+        &lines_vec,
+        vec![(0, Selector::Range(1, 30))],
+    )
+    .expect("file result");
+    let deep_abs = format!("C:/repo/{}file.txt", "nested_dir/".repeat(16));
+    file.encoded_source = Some((deep_abs, "gb18030".to_string()));
+
+    // Tight char budget (140): full [resume request: {...}] exceeds budget (~260 chars),
+    // while header + first rows + [slices[0]: L...-L30; top-level encoding=gb18030] fits cleanly.
+    let out = render(&[file], &[], &[0], 140, 300);
+    assert!(out.chars().count() <= 140, "out={out}");
+    assert!(
+        out.contains("[slices[0]: L") && out.contains("-L30; top-level encoding=gb18030]"),
+        "expected complete compact_encoded_hint fallback, got:\n{out}"
+    );
+    assert!(
+        !out.contains("[resume request:"),
+        "clipped long resume_hint must not leak:\n{out}"
+    );
+}

@@ -344,6 +344,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cycles[=true|false]    Run Tarjan SCC cycle detection (default: true)\n\
                --no-cycles              Disable Tarjan SCC cycle detection\n\
                --external               Include external/third-party package imports\n\
+               --exclude-tests          Skip conventional test files\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\

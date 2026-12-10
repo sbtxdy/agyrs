@@ -1018,11 +1018,11 @@ try {
         }
         Write-Host "[DryRun] Would swap $ReleaseExe -> $TargetExe" -ForegroundColor Yellow
         Write-Host "[DryRun] Would sync plugin manifest/assets/LICENSE -> $PluginDir" -ForegroundColor Yellow
-        if ($null -ne $renderedConfig) {
+        $changes = @(Get-ConfigFieldChanges -Before $beforeEntry -After $configDoc.mcpServers.agyrs)
+        if ($null -ne $renderedConfig -and ($null -eq $beforeEntry -or $changes.Count -gt 0 -or $ForceTemplates)) {
             $modeNote = if ($HasShell) { " (unified)" } else { " (code only)" }
             Write-Host "[DryRun] Would render $SourceMcpTemplate$modeNote -> $TargetMcpConfig" -ForegroundColor Yellow
         }
-        $changes = @(Get-ConfigFieldChanges -Before $beforeEntry -After $configDoc.mcpServers.agyrs)
         if ($changes.Count) {
             foreach ($change in $changes) { Write-Host "[DryRun] $change" }
         } else {

@@ -4,7 +4,7 @@ use crate::dep_graph::graph::tarjan_scc;
 use crate::{
     DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH, run_dep_graph, run_dep_graph_request,
 };
-use agyrs_core::ToolRuntimeConfig;
+use agyrs_core::{AstAnalyzer, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
 use std::sync::Arc;
@@ -350,6 +350,7 @@ async fn dep_graph_request_enforces_constraints_and_runs_typed_request() {
             depth: 99,
             detect_cycles: false,
             include_external: false,
+            exclude_tests: false,
             max_chars: None,
         },
         dir.path(),
@@ -528,4 +529,211 @@ async fn dep_graph_respects_antigravityignore() {
         ".antigravityignore file leaked into rdeps:\n{}",
         out.text
     );
+}
+
+#[tokio::test]
+async fn dep_graph_ignores_rust_cfg_test_imports_when_detecting_cycles() {
+    let dir = TempDirGuard::new("dep-graph-rust-cfg-test");
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    dir.write("src/lib.rs", "pub mod compactor;\npub mod template_fold;\n");
+    dir.write(
+        "src/compactor.rs",
+        "use crate::template_fold::fold;\npub fn run() -> usize { fold() }\n",
+    );
+    dir.write(
+        "src/template_fold.rs",
+        "\
+pub fn fold() -> usize { 1 }
+
+#[cfg(test)]
+mod tests {
+    use crate::compactor::run;
+
+    #[test]
+    fn t() {
+        assert_eq!(run(), 1);
+    }
+}
+",
+    );
+
+    let out = run_dep_graph(
+        json!({
+            "paths": ["src/compactor.rs", "src/template_fold.rs"],
+            "direction": "both",
+            "depth": 1,
+            "detect_cycles": true
+        }),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("Cycles: 0") && out.text.contains("Cycles: none"),
+        "cfg(test) test import must not create false cycle:\n{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("### src/template_fold.rs\n- Upstream (deps) (0): (none)"),
+        "template_fold.rs must not depend on compactor.rs in prod graph:\n{}",
+        out.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_exclude_tests_filters_test_files_across_disk_and_engine_cache() {
+    let dir = TempDirGuard::new("dep-graph-exclude-tests");
+    dir.write(
+        "src/prod.ts",
+        "import { util } from './util';\nexport const prod = util();\n",
+    );
+    dir.write("src/util.ts", "export const util = () => 1;\n");
+    dir.write(
+        "src/prod.test.ts",
+        "import { prod } from './prod';\nimport { cycleB } from './cycle_b.test';\nexport const t = () => prod + cycleB;\n",
+    );
+    dir.write(
+        "src/cycle_b.test.ts",
+        "import { t } from './prod.test';\nexport const cycleB = () => t;\n",
+    );
+
+    static ENGINE: std::sync::OnceLock<agyrs_core::workspace::WorkspaceEngine> =
+        std::sync::OnceLock::new();
+    let engine = ENGINE.get_or_init(agyrs_core::workspace::WorkspaceEngine::new_default);
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    let cached_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    for (label, cfg) in [
+        ("disk", ToolRuntimeConfig::default()),
+        ("cached", cached_cfg),
+    ] {
+        let with_tests = run_dep_graph(
+            json!({ "paths": ["src"], "direction": "both", "detect_cycles": true }),
+            dir.path(),
+            cfg,
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(!with_tests.is_error, "{label}: {}", with_tests.text);
+        assert!(
+            with_tests.text.contains("src/prod.test.ts")
+                && with_tests.text.contains("## Cycles (1 detected)"),
+            "{label}: expected test files and test cycle without exclude_tests:\n{}",
+            with_tests.text
+        );
+
+        let without_tests = run_dep_graph(
+            json!({
+                "paths": ["src"],
+                "direction": "both",
+                "detect_cycles": true,
+                "exclude_tests": true
+            }),
+            dir.path(),
+            cfg,
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(!without_tests.is_error, "{label}: {}", without_tests.text);
+        assert!(
+            without_tests.text.contains("exclude_tests: true")
+                && without_tests.text.contains("### src/prod.ts")
+                && without_tests.text.contains("Cycles: 0"),
+            "{label}: expected prod focus and zero cycles with exclude_tests:\n{}",
+            without_tests.text
+        );
+        assert!(
+            !without_tests.text.contains("prod.test.ts")
+                && !without_tests.text.contains("cycle_b.test.ts"),
+            "{label}: test files leaked into exclude_tests output:\n{}",
+            without_tests.text
+        );
+
+        // Verify cached render_key keeps exclude_tests=false and exclude_tests=true isolated.
+        let again_with_tests = run_dep_graph(
+            json!({ "paths": ["src"], "direction": "both", "detect_cycles": true }),
+            dir.path(),
+            cfg,
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(
+            again_with_tests.text.contains("src/prod.test.ts"),
+            "{label}: render cache collided across exclude_tests:\n{}",
+            again_with_tests.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_cached_exclude_tests_handles_outside_catalog_dir_with_test_and_prod_files() {
+    let dir = TempDirGuard::new("dep-graph-outside-catalog-exclude-tests");
+    dir.write(".gitignore", "ignored_mod/\n");
+    dir.write("src/lib.rs", "pub fn root_fn() -> i32 { 1 }\n");
+    // Lexicographically first file inside gitignored dir is a test file.
+    dir.write(
+        "ignored_mod/a_tests.rs",
+        "use super::b::helper;\n#[test]\nfn it_works() { assert_eq!(helper(), 1); }\n",
+    );
+    dir.write("ignored_mod/b.rs", "pub fn helper() -> i32 { 1 }\n");
+
+    static ENGINE: std::sync::OnceLock<agyrs_core::workspace::WorkspaceEngine> =
+        std::sync::OnceLock::new();
+    let engine = ENGINE.get_or_init(agyrs_core::workspace::WorkspaceEngine::new_default);
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    // Warm the WorkspaceEngine catalog (which excludes gitignored `ignored_mod/`).
+    let warm = run_dep_graph(
+        json!({ "paths": ["src/lib.rs"], "direction": "both" }),
+        dir.path(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!warm.is_error, "{}", warm.text);
+
+    let disk_out = run_dep_graph(
+        json!({
+            "paths": ["ignored_mod"],
+            "direction": "both",
+            "exclude_tests": true
+        }),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let cached_out = run_dep_graph(
+        json!({
+            "paths": ["ignored_mod"],
+            "direction": "both",
+            "exclude_tests": true
+        }),
+        dir.path(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        analyzer,
+    )
+    .await;
+
+    for (label, out) in [("disk", &disk_out), ("cached", &cached_out)] {
+        assert!(!out.is_error, "{label}: {}", out.text);
+        assert!(
+            out.text.contains("### ignored_mod/b.rs"),
+            "{label}: outside-catalog prod file missing:\n{}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("No supported source files")
+                && !out.text.contains("ignored_mod/a_tests.rs"),
+            "{label}: unexpected empty result or leaked test file:\n{}",
+            out.text
+        );
+    }
 }

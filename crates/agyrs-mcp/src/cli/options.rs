@@ -328,6 +328,17 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--paths" if subcmd == "checkpoint" => Some(
             "Hint: use repeatable '--path <FILE>' (or pass JSON via --json-stdin / --json-file <FILE>).",
         ),
+        "-p" | "--path"
+            if matches!(
+                subcmd,
+                "outline" | "diff-impact" | "dep-graph" | "affected-tests" | "read"
+            ) =>
+        {
+            Some(
+                "Hint: pass paths as positional arguments or via --json-stdin / --json-file <FILE>.",
+            )
+        }
+        "-p" if matches!(subcmd, "apply" | "checkpoint") => Some("Hint: use '--path <FILE>'."),
         "--outputMode" | "--output_mode" if subcmd == "search" => {
             Some("Hint: use '-m' / '--mode'.")
         }
@@ -410,7 +421,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--maxCallersPerSymbol" | "--max_callers_per_symbol" if subcmd == "diff-impact" => {
             Some("Hint: use '--max-callers <N>'.")
         }
-        "--detectCycles" | "--detect_cycles" if subcmd == "dep-graph" => {
+        "--detectCycles" | "--detect_cycles" | "--detect-cycles" if subcmd == "dep-graph" => {
             Some("Hint: use '--cycles' or '--no-cycles'.")
         }
         "--includeExternal" | "--include_external" if subcmd == "dep-graph" => {
@@ -424,7 +435,10 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
             Some("Hint: use '--max-files <N>'.")
         }
         "--excludeTests" | "--exclude_tests"
-            if matches!(subcmd, "search" | "refs" | "repo-map" | "pack") =>
+            if matches!(
+                subcmd,
+                "search" | "dep-graph" | "refs" | "repo-map" | "pack"
+            ) =>
         {
             Some("Hint: use '--exclude-tests'.")
         }
@@ -1000,6 +1014,19 @@ mod tests {
             ("search", "--excludeTests", "'--exclude-tests'"),
             ("search", "--definitionBody", "'--definition-body'"),
             ("search", "--definition_body", "'--definition-body'"),
+            (
+                "dep-graph",
+                "--detect-cycles",
+                "'--cycles' or '--no-cycles'",
+            ),
+            ("dep-graph", "--excludeTests", "'--exclude-tests'"),
+            ("dep-graph", "-p", "positional arguments"),
+            ("outline", "--path", "positional arguments"),
+            ("diff-impact", "-p", "positional arguments"),
+            ("affected-tests", "-p", "positional arguments"),
+            ("read", "-p", "positional arguments"),
+            ("apply", "-p", "'--path <FILE>'"),
+            ("checkpoint", "-p", "'--path <FILE>'"),
         ] {
             let outcome = unknown_option_error(subcmd, flag);
             assert_eq!(outcome.exit_code, 2, "subcmd={subcmd}, flag={flag}");

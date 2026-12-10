@@ -481,20 +481,27 @@ pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
 
 /// Explicit runner totals supplement cargo's per-target result lines in mixed logs.
 pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
-    if let Some(count) = line
+    let trimmed = line.trim();
+    if let Some(count) = trimmed
         .strip_prefix("# tests ")
-        .or_else(|| line.strip_prefix("ℹ tests "))
+        .or_else(|| trimmed.strip_prefix("ℹ tests "))
     {
         return count.parse().ok();
     }
-    if let Some(rest) = line.strip_prefix("collected ") {
+    if trimmed.starts_with("Summary ")
+        && let Some(caps) =
+            static_re!(r"^Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run\b").captures(trimmed)
+    {
+        return caps[1].parse().ok();
+    }
+    if let Some(rest) = trimmed.strip_prefix("collected ") {
         let (count, rest) = rest.split_once(' ')?;
         if matches!(rest.split_whitespace().next(), Some("item" | "items")) {
             return count.parse().ok();
         }
     }
     // Quiet pytest runs omit the collection line and report only a result summary.
-    let summary = line.trim_matches('=').trim();
+    let summary = trimmed.trim_matches('=').trim();
     if !summary.starts_with(|ch: char| ch.is_ascii_digit()) {
         return None;
     }
@@ -671,9 +678,21 @@ fn is_green_phase_line(trimmed: &str) -> bool {
     .is_match(trimmed)
 }
 
+const MAX_SUMMARY_LINE_CHARS: usize = 600;
+
+fn looks_like_json_payload(trimmed: &str) -> bool {
+    match trimmed.as_bytes().first() {
+        Some(b'{') => trimmed[1..].trim_start().starts_with('"'),
+        Some(b'[') => trimmed[1..].trim_start().starts_with(['{', '"']),
+        _ => false,
+    }
+}
+
 pub fn is_summary_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty()
+        || char_count_fast(trimmed) > MAX_SUMMARY_LINE_CHARS
+        || looks_like_json_payload(trimmed)
         || is_non_summary_progress_or_item_line(trimmed)
         || strip_monorepo_prefix(trimmed)
             .is_some_and(|(_, inner)| is_non_summary_progress_or_item_line(inner))

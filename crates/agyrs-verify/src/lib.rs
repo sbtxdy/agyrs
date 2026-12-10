@@ -4,6 +4,7 @@
 
 mod compactor;
 mod log_rules;
+mod passing;
 mod root_cause;
 pub mod runner;
 mod source_context;

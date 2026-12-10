@@ -218,9 +218,16 @@ fn resolve_dep_list(
     Ok(resolved)
 }
 
-/// Validate `id`, `after`, and `after_any` declarations across a batch and run Kahn cycle detection.
+/// Validate `id`, `after`, `after_any`, and `raw_file` declarations across a batch and run Kahn cycle detection.
 pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<ValidatedDag, String> {
     let n = items.len();
+    for (idx, item) in items.iter().enumerate() {
+        if item.raw_file == Some(true) && item.id.is_none() {
+            return Err(format!(
+                "commands[{idx}]: raw_file requires 'id' and at least one downstream dependent referencing it via 'after' or 'after_any'."
+            ));
+        }
+    }
     let has_dag = items
         .iter()
         .any(|it| it.id.is_some() || it.after.is_some() || it.after_any.is_some());
@@ -313,6 +320,15 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
             "commands dependency cycle detected involving: {}.",
             cycle_nodes.join(", ")
         ));
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.raw_file == Some(true) && !has_dependents[idx] {
+            let id = item.id.as_deref().unwrap_or("?");
+            return Err(format!(
+                "commands[{idx}]: raw_file has no effect because no downstream command depends on '{id}' via 'after' or 'after_any'."
+            ));
+        }
     }
 
     Ok(ValidatedDag {

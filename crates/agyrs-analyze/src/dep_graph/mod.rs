@@ -13,7 +13,7 @@ use agyrs_core::args::{
     PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
     with_validation_example,
 };
-use agyrs_core::lang::{detect_file_lang, is_lockfile_path};
+use agyrs_core::lang::{detect_file_lang, is_lockfile_path, test_base};
 use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, get_home_dir, infer_common_existing_dir,
     is_filesystem_root, is_full_abs_path, is_same_dir, rel_posix_under, resolve_checked_path,
@@ -93,6 +93,8 @@ pub struct DepGraphRequest {
     pub depth: usize,
     pub detect_cycles: bool,
     pub include_external: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_tests: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<usize>,
 }
@@ -105,6 +107,7 @@ impl Default for DepGraphRequest {
             depth: DEFAULT_DEP_GRAPH_DEPTH,
             detect_cycles: true,
             include_external: false,
+            exclude_tests: false,
             max_chars: None,
         }
     }
@@ -118,6 +121,7 @@ pub(super) struct DepGraphOpts {
     pub(super) depth: usize,
     pub(super) detect_cycles: bool,
     pub(super) include_external: bool,
+    pub(super) exclude_tests: bool,
     pub(super) max_chars: usize,
     pub(super) max_bytes: usize,
     pub(super) deadline: Instant,
@@ -458,7 +462,10 @@ pub(super) fn resolve_focus_paths<C>(
                     opts.root.display()
                 )));
             };
-            if rel.is_empty() || !is_dep_graph_source_path(&canon, ast_analyzer) {
+            if rel.is_empty()
+                || !is_dep_graph_source_path(&canon, ast_analyzer)
+                || (opts.exclude_tests && test_base(Path::new(&rel)).is_some())
+            {
                 continue;
             }
             if !on_file(ctx, &rel, canon) {
@@ -480,6 +487,9 @@ pub(super) fn resolve_focus_paths<C>(
             };
             let (mut dir_matches, dir_truncated) = on_dir(ctx, &dir_rel, &canon);
             focus_truncated |= dir_truncated;
+            if opts.exclude_tests {
+                dir_matches.retain(|rel| test_base(Path::new(rel)).is_none());
+            }
             dir_matches.sort_unstable();
             dir_matches.dedup();
             if dir_matches.len() > focus_cap {
@@ -546,6 +556,7 @@ pub(crate) fn reverse_dependents(
         depth: 3,
         detect_cycles: false,
         include_external: false,
+        exclude_tests: false,
         max_chars: 0,
         max_bytes: 0,
         deadline,
@@ -582,6 +593,7 @@ pub(crate) fn load_full_dep_graph(
         depth: 1,
         detect_cycles: false,
         include_external: false,
+        exclude_tests: false,
         max_chars: 0,
         max_bytes: 0,
         deadline,
@@ -828,6 +840,7 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         "depth",
         "detect_cycles",
         "include_external",
+        "exclude_tests",
         "max_chars",
     ];
     reject_unknown_keys(obj, TOP_LEVEL_KEYS, "dep_graph")?;
@@ -887,6 +900,9 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         parse_strict_optional_bool(obj.get("include_external"), "include_external")
             .map_err(ToolOutput::err)?
             .unwrap_or(false);
+    let exclude_tests = parse_strict_optional_bool(obj.get("exclude_tests"), "exclude_tests")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(false);
     let max_chars =
         parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
 
@@ -896,6 +912,7 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
         depth,
         detect_cycles,
         include_external,
+        exclude_tests,
         max_chars,
     })
 }
@@ -940,6 +957,7 @@ pub async fn run_dep_graph_request(
         depth,
         detect_cycles: request.detect_cycles,
         include_external: request.include_external,
+        exclude_tests: request.exclude_tests,
         max_chars: budget.chars,
         max_bytes: budget.bytes,
         deadline,
@@ -1077,6 +1095,7 @@ mod tests {
                     depth: 1,
                     detect_cycles: false,
                     include_external: false,
+                    exclude_tests: false,
                     max_chars: 16_000,
                     max_bytes: 16_000,
                     deadline: Instant::now() + Duration::from_secs(10),
@@ -1117,6 +1136,7 @@ mod tests {
                 depth: 1,
                 detect_cycles: false,
                 include_external: false,
+                exclude_tests: false,
                 max_chars: 16_000,
                 max_bytes: 16_000,
                 deadline: Instant::now() + Duration::from_secs(10),

@@ -259,6 +259,30 @@ fn is_summary_line_rejects_doc_tests_headers_and_per_test_lines() {
     assert!(is_summary_line("Duration  1.45s (transform 120ms)"));
     assert!(is_summary_line("✓ built in 1.23s"));
     assert!(is_summary_line("ok  \tgithub.com/org/pkg\t0.012s"));
+    assert!(is_summary_line("[INFO] BUILD SUCCESS"));
+    assert!(is_summary_line(
+        "     Summary [  38.471s] 1424 tests run: 1424 passed, 0 skipped"
+    ));
+    assert!(!is_summary_line(
+        r#"{"tools":[{"name":"ok","description":"error warning test"}]}"#
+    ));
+    assert!(!is_summary_line(r#"[{"name":"ok","error":false}]"#));
+    assert!(!is_summary_line(&format!(
+        "tests passed {}",
+        "x".repeat(650)
+    )));
+    assert_eq!(
+        other_runner_test_count("     Summary [   0.001s] 0 tests run: 0 passed, 0 skipped"),
+        Some(0)
+    );
+    assert_eq!(
+        other_runner_test_count("     Summary [   0.018s] 1 test run: 1 passed, 62 skipped"),
+        Some(1)
+    );
+    assert_eq!(
+        other_runner_test_count("     Summary [  38.471s] 1424 tests run: 1424 passed, 0 skipped"),
+        Some(1424)
+    );
 }
 
 #[test]

@@ -1,16 +1,18 @@
 //! Budget-aware report rendering for `dep_graph`.
 
 use super::graph::{
-    DepGraphView, DetectedCycle, bfs_layers, collect_deps_within_depth, collect_relevant_nodes,
-    detect_graph_cycles,
+    BuiltDependencyGraph, DepGraphView, DetectedCycle, bfs_layers, collect_deps_within_depth,
+    collect_relevant_nodes, detect_graph_cycles,
 };
 use super::{DepDirection, DepGraphOpts};
 use crate::workspace_io::{
     DualBudget, append_omitted_footer, compact_display, pack_lines_with_footer,
 };
+use agyrs_core::lang::test_base;
 use agyrs_core::paths::extract_common_base_dir;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
 const MAX_REPORTED_CYCLES: usize = 20;
 
@@ -411,6 +413,40 @@ fn pack_focus_nodes_section(
     out
 }
 
+fn is_test_rel(rel: &str) -> bool {
+    test_base(Path::new(rel)).is_some()
+}
+
+fn filter_edge_map(map: &BTreeMap<String, BTreeSet<String>>) -> BTreeMap<String, BTreeSet<String>> {
+    map.iter()
+        .filter(|(src, _)| !is_test_rel(src))
+        .filter_map(|(src, targets)| {
+            let kept: BTreeSet<String> = targets
+                .iter()
+                .filter(|dst| !is_test_rel(dst))
+                .cloned()
+                .collect();
+            (!kept.is_empty()).then(|| (src.clone(), kept))
+        })
+        .collect()
+}
+
+fn filter_test_nodes(graph: DepGraphView<'_>) -> BuiltDependencyGraph {
+    BuiltDependencyGraph {
+        forward_edges: filter_edge_map(graph.forward_edges),
+        cycle_forward_edges: filter_edge_map(graph.cycle_forward_edges),
+        reverse_edges: filter_edge_map(graph.reverse_edges),
+        external_edges: graph
+            .external_edges
+            .iter()
+            .filter(|(src, _)| !is_test_rel(src))
+            .map(|(src, exts)| (src.clone(), exts.clone()))
+            .collect(),
+        scanned_files: graph.scanned_files,
+        scan_truncated: false,
+    }
+}
+
 pub(super) fn render_dep_graph(
     opts: &DepGraphOpts,
     focus_files: &[String],
@@ -419,6 +455,10 @@ pub(super) fn render_dep_graph(
     scan_truncated: bool,
     graph: DepGraphView<'_>,
 ) -> String {
+    let filtered = opts.exclude_tests.then(|| filter_test_nodes(graph));
+    let graph = filtered
+        .as_ref()
+        .map_or(graph, BuiltDependencyGraph::as_view);
     let cycles = if opts.detect_cycles {
         let relevant_nodes = collect_relevant_nodes(focus_files, opts.direction, graph);
         let deps_within_depth =
@@ -469,8 +509,13 @@ fn format_dep_graph_output(
     } else {
         format!(" [{}]", caps_notes.join(", "))
     };
+    let exclude_note = if opts.exclude_tests {
+        ", exclude_tests: true"
+    } else {
+        ""
+    };
     let header = format!(
-        "Dependency Graph (direction: {}, depth: {})\nScanned: {} files | Focus: {} files | Local edges: {total_local_edges} | Cycles: {cycle_summary}{caps_suffix}",
+        "Dependency Graph (direction: {}, depth: {}{exclude_note})\nScanned: {} files | Focus: {} files | Local edges: {total_local_edges} | Cycles: {cycle_summary}{caps_suffix}",
         opts.direction.label(),
         opts.depth,
         graph.scanned_files,

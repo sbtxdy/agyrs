@@ -35,6 +35,7 @@ async fn prepare_dep_graph_cli(
     let mut depth: Option<usize> = None;
     let mut detect_cycles: Option<bool> = None;
     let mut include_external: Option<bool> = None;
+    let mut exclude_tests: Option<bool> = None;
     let mut common = CommonCliFlags::new();
     let mut after_double_dash = false;
     let mut i = 0;
@@ -86,6 +87,9 @@ async fn prepare_dep_graph_cli(
             "--external" | "--include-external" => {
                 include_external = Some(parse_inline_bool_flag(flag, inline_val)?);
             }
+            "--exclude-tests" => {
+                exclude_tests = Some(parse_inline_bool_flag(flag, inline_val)?);
+            }
             _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
             other if other.starts_with('-') => {
                 return Err(unknown_option_error("dep-graph", other));
@@ -133,6 +137,7 @@ async fn prepare_dep_graph_cli(
                 depth: DEFAULT_DEP_GRAPH_DEPTH,
                 detect_cycles: true,
                 include_external: false,
+                exclude_tests: false,
                 max_chars: None,
             },
             None,
@@ -150,6 +155,9 @@ async fn prepare_dep_graph_cli(
     }
     if let Some(ext) = include_external {
         request.include_external = ext;
+    }
+    if let Some(et) = exclude_tests {
+        request.exclude_tests = et;
     }
     if let Some(mc) = common.max_chars {
         request.max_chars = Some(mc);
@@ -217,9 +225,10 @@ mod tests {
                 &cwd,
                 "--cycles=false",
                 "--external=0",
+                "--exclude-tests=false",
                 "--json-stdin",
             ]),
-            Some(r#"{"paths":["src"],"detect_cycles":true,"include_external":true}"#),
+            Some(r#"{"paths":["src"],"detect_cycles":true,"include_external":true,"exclude_tests":true}"#),
         )
         .await
         .expect("dep-graph bool=false must override JSON") else {
@@ -227,6 +236,7 @@ mod tests {
         };
         assert!(!disabled.request.detect_cycles);
         assert!(!disabled.request.include_external);
+        assert!(!disabled.request.exclude_tests);
 
         let PrepareDepGraphOutcome::Ready(enabled) = prepare_dep_graph_cli(
             &vec_s(&[
@@ -234,6 +244,7 @@ mod tests {
                 &cwd,
                 "--cycles=1",
                 "--include-external=true",
+                "--exclude-tests",
                 "src",
             ]),
             None,
@@ -244,8 +255,14 @@ mod tests {
         };
         assert!(enabled.request.detect_cycles);
         assert!(enabled.request.include_external);
+        assert!(enabled.request.exclude_tests);
 
-        for bad in ["--no-cycles=false", "--cycles=maybe", "--external=yes"] {
+        for bad in [
+            "--no-cycles=false",
+            "--cycles=maybe",
+            "--external=yes",
+            "--exclude-tests=maybe",
+        ] {
             let err = prepare_dep_graph_cli(&vec_s(&["--cwd", &cwd, bad, "src"]), None)
                 .await
                 .err()

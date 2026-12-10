@@ -16,6 +16,7 @@ use super::{
 };
 use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text, walk_repo_files};
 use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::lang::test_base;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{FileFingerprint, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, ImportedModule, ToolOutput};
@@ -385,6 +386,7 @@ pub(super) fn execute_cached(
                 if matches.is_empty() && !dir_rel.is_empty() {
                     let dir_walk = walk_repo_files(canon, &opts.root, 1, opts.deadline, |p, _| {
                         is_dep_graph_source_path(p, ast_analyzer)
+                            && (!opts.exclude_tests || test_base(p).is_none())
                     });
                     if !dir_walk.files.is_empty() || dir_walk.truncated {
                         *outside_catalog = true;
@@ -403,7 +405,12 @@ pub(super) fn execute_cached(
                 }
                 (files, truncated)
             }
-            FocusResolveOutcome::Done(out) => return Some(out),
+            FocusResolveOutcome::Done(out) => {
+                if found_outside_catalog && !out.is_error {
+                    return None;
+                }
+                return Some(out);
+            }
             FocusResolveOutcome::Fallback => return None,
         }
     };
@@ -472,11 +479,12 @@ pub(super) fn execute_cached(
     // Fast path: if nothing in the repository changed since the last identical query, return
     // the verified rendered output directly (skipping Tarjan SCC and string formatting).
     let render_key = format!(
-        "{:?}|{}|{}|{}|{}|{}|{}|{:?}",
+        "{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}",
         opts.direction,
         opts.depth,
         opts.detect_cycles,
         opts.include_external,
+        opts.exclude_tests,
         opts.max_chars,
         opts.max_bytes,
         focus_truncated,
@@ -771,7 +779,10 @@ pub(super) fn execute_cached(
                 for rel in batch_rels {
                     if let Some(entry) = cache.files.get(&rel) {
                         for dst in &entry.edges.locals {
-                            if !parsed.contains(dst) {
+                            if !parsed.contains(dst)
+                                && (!opts.exclude_tests
+                                    || test_base(std::path::Path::new(dst)).is_none())
+                            {
                                 next_frontier.push(dst.clone());
                             }
                         }
@@ -1063,6 +1074,7 @@ mod tests {
                     depth: 2,
                     detect_cycles: true,
                     include_external: false,
+                    exclude_tests: false,
                     max_chars: 9000,
                     max_bytes: 9800,
                     deadline: Instant::now() + Duration::from_secs(10),
@@ -1135,6 +1147,7 @@ mod tests {
             depth: 2,
             detect_cycles: true,
             include_external: false,
+            exclude_tests: false,
             max_chars: 9000,
             max_bytes: 9800,
             deadline: Instant::now() + Duration::from_secs(10),

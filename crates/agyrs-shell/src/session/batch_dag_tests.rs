@@ -274,6 +274,38 @@ fn after_any_only_unknown_case_mismatch_empty_and_self_deps_error() {
 }
 
 #[test]
+fn validate_dag_graph_rejects_raw_file_without_id_or_downstream_dependents() {
+    let mut no_id = cmd_item(None, None, None);
+    no_id.raw_file = Some(true);
+    let err_no_id = validate_dag_graph(&[no_id]).unwrap_err();
+    assert!(
+        err_no_id.contains("raw_file") && err_no_id.contains("'id'"),
+        "unexpected error: {err_no_id}"
+    );
+
+    let mut no_deps = cmd_item(Some("producer"), None, None);
+    no_deps.raw_file = Some(true);
+    let err_no_deps = validate_dag_graph(&[no_deps, cmd_item(None, None, None)]).unwrap_err();
+    assert!(
+        err_no_deps.contains("raw_file") && err_no_deps.contains("producer"),
+        "unexpected error: {err_no_deps}"
+    );
+
+    let mut with_after = cmd_item(Some("producer"), None, None);
+    with_after.raw_file = Some(true);
+    assert!(
+        validate_dag_graph(&[
+            with_after.clone(),
+            cmd_item(None, Some(vec!["producer"]), None)
+        ])
+        .is_ok()
+    );
+    assert!(
+        validate_dag_graph(&[with_after, cmd_item(None, None, Some(vec!["producer"]))]).is_ok()
+    );
+}
+
+#[test]
 fn cycle_detection_error_names_exact_cycle_nodes_and_excludes_acyclic_root() {
     let graph = vec![
         cmd_item(Some("clean_root"), None, None),

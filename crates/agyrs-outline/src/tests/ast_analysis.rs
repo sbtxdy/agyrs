@@ -964,3 +964,59 @@ mod outer2 {
         );
     }
 }
+
+#[test]
+fn extract_imports_skips_rust_cfg_test_items() {
+    let analyzer = TreeSitterAstAnalyzer;
+    let rs_src = "\
+use crate::prod::KeepMe;
+
+pub fn prod_call() -> usize {
+    crate::prod_helper::value()
+}
+
+#[cfg(test)]
+use crate::mock::IgnoredUse;
+
+#[cfg(test)]
+mod external_test_mod;
+
+#[cfg(test)]
+#[allow(unused)]
+mod tests {
+    use super::*;
+    use crate::compactor::prepare_compact_command_output;
+
+    #[test]
+    fn unit_case() {
+        let _ = crate::runner::exec_it();
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+fn test_only_helper() {
+    let _ = crate::test_only::secret();
+}
+";
+    let imps = analyzer.extract_imports(Path::new("src/sample.rs"), rs_src);
+    assert_import(&imps, "crate::prod::KeepMe", "use", Some(false), Some(1));
+    assert_import(
+        &imps,
+        "crate::prod_helper::value",
+        "path",
+        Some(false),
+        Some(4),
+    );
+    for forbidden in [
+        "crate::mock::IgnoredUse",
+        "external_test_mod",
+        "crate::compactor::prepare_compact_command_output",
+        "crate::runner::exec_it",
+        "crate::test_only::secret",
+    ] {
+        assert!(
+            !imps.iter().any(|m| m.specifier == forbidden),
+            "cfg(test) import {forbidden:?} must be skipped: {imps:?}"
+        );
+    }
+}

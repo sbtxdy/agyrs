@@ -67,6 +67,7 @@ struct Location<'a> {
     kind: LocKind,
 }
 
+#[derive(Clone)]
 struct Boundary<'a> {
     bytes: usize,
     wire_bytes: usize,
@@ -75,6 +76,7 @@ struct Boundary<'a> {
     is_dangling_header: bool,
 }
 
+#[derive(Clone)]
 struct Writer<'a> {
     output: String,
     chars: usize,
@@ -244,10 +246,28 @@ impl<'a> Writer<'a> {
         true
     }
 
-    fn truncate(mut self, entries: &[Entry<'_>], mut loc: Location<'a>) -> Option<String> {
+    fn truncate(self, entries: &[Entry<'_>], loc: Location<'a>) -> Option<String> {
         if !self.allow_truncation {
             return None;
         }
+        let has_encoded = entries
+            .iter()
+            .any(|e| matches!(e, Entry::Slice(file, _, _) if file.encoded_source.is_some()));
+        if has_encoded {
+            if let Some(full) = self.clone().truncate_pass(entries, loc, false) {
+                return Some(full);
+            }
+            return self.truncate_pass(entries, loc, true);
+        }
+        self.truncate_pass(entries, loc, true)
+    }
+
+    fn truncate_pass(
+        mut self,
+        entries: &[Entry<'_>],
+        mut loc: Location<'a>,
+        allow_compact_encoded: bool,
+    ) -> Option<String> {
         loop {
             if loc.kind.is_omitted() {
                 while self
@@ -270,10 +290,16 @@ impl<'a> Writer<'a> {
             let prefix = if self.output.is_empty() { "" } else { "\n" };
             let notes = match (entries[loc.entry_idx], loc.kind) {
                 (
-                    Entry::Slice(file, w, _),
+                    Entry::Slice(file, w, input),
                     LocKind::SliceMid { line, .. } | LocKind::SliceOmitted { line },
                 ) if w.has_symbol() || file.encoded_source.is_some() => {
-                    vec![format!("{prefix}{}", file.resume_hint(line, w.end))]
+                    let mut notes = vec![format!("{prefix}{}", file.resume_hint(line, w.end))];
+                    if allow_compact_encoded
+                        && let Some(compact) = file.compact_encoded_hint(input, line, w.end)
+                    {
+                        notes.push(format!("{prefix}{compact}"));
+                    }
+                    notes
                 }
                 _ => format_truncation_notes(loc, prefix),
             };
@@ -313,6 +339,9 @@ impl<'a> Writer<'a> {
                 }
             }
             let Some(boundary) = self.boundaries.pop() else {
+                if !allow_compact_encoded {
+                    return None;
+                }
                 let fallback = notes.last().map(String::as_str).unwrap_or("");
                 return Some(
                     wire_prefix(slice_safe_chars(fallback, self.char_cap), self.byte_cap)

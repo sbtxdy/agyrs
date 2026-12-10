@@ -1,10 +1,12 @@
 //! Failure-line candidate compaction and budget-convergent command output rendering.
 
 use crate::log_rules::{
-    CargoTestResult, FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line,
-    is_summary_line, mark_warning_section_lines, normalize_and_fold_failure_lines,
-    normalize_terminal_output, other_runner_test_count, parse_cargo_test_result_line,
-    strip_benign_zero_counts,
+    FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line, mark_warning_section_lines,
+    normalize_and_fold_failure_lines, normalize_terminal_output,
+};
+use crate::passing::{
+    PASS_SUMMARY_MAX_CHARS, PASS_VERBATIM_MAX_CHARS, PASS_VERBATIM_MAX_LINES,
+    prepare_passing_output, render_passing_summary,
 };
 use crate::root_cause::{
     DiagnosticKind, collect_diagnostic_diff_lines, diagnostics, group_failure_lines, is_hint,
@@ -21,12 +23,6 @@ use agyrs_core::budget::{
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-
-const PASS_VERBATIM_MAX_LINES: usize = 20;
-const PASS_VERBATIM_MAX_CHARS: usize = 2_000;
-const PASS_SUMMARY_MAX_CHARS: usize = 1_200;
-const MAX_PASS_SUMMARY_LINES: usize = 8;
-const MAX_CARGO_EXTRA_SUMMARY_LINES: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparedKind {
@@ -655,191 +651,6 @@ pub(crate) fn format_exit_failure_label(exit_code: Option<i32>) -> String {
     )
 }
 
-fn is_actionable_passing_warning(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let cleaned = strip_benign_zero_counts(trimmed);
-    let lower = cleaned.to_ascii_lowercase();
-    if lower.contains("generated ") && lower.contains("warning") {
-        return false;
-    }
-    if lower.contains("experimentalwarning:") || lower.starts_with("(use `node --trace-warnings") {
-        return false;
-    }
-    lower.starts_with("warning:")
-        || lower.starts_with("warning[")
-        || lower.starts_with("warn:")
-        || lower.starts_with("[warn]")
-        || lower.starts_with("[warning]")
-        || lower.contains(": warning:")
-        || lower.contains(": warning[")
-        || lower.contains("deprecationwarning:")
-}
-
-fn format_passing_warning_banner(count: usize, first: &str) -> String {
-    let preview = if first.chars().count() <= 140 {
-        first.to_string()
-    } else {
-        format!("{}...", slice_safe_chars(first, 137))
-    };
-    if count == 1 {
-        format!("Warning (1): {preview}")
-    } else {
-        format!("Warnings ({count}, first): {preview}")
-    }
-}
-
-fn captured_output_has_gap(lines: &[&str]) -> bool {
-    lines.iter().any(|line| {
-        line.strip_prefix("...[truncated ")
-            .and_then(|rest| rest.strip_suffix(" bytes]..."))
-            .is_some_and(|count| count.parse::<u64>().is_ok_and(|n| n > 0))
-    })
-}
-
-fn prepare_passing_output(combined: &str, verbatim: bool) -> PreparedCommandOutput {
-    let lines: Vec<&str> = combined
-        .split('\n')
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return PreparedCommandOutput::plain(PreparedKind::PassEmpty, "OK");
-    }
-
-    let mut cargo_targets = 0usize;
-    let mut totals = CargoTestResult::default();
-    let mut saw_zero = false;
-    let mut saw_tests = false;
-    let mut other_summaries: Vec<&str> = Vec::new();
-    let mut warning_count = 0usize;
-    let mut first_warning: Option<String> = None;
-
-    for (idx, &line) in lines.iter().enumerate() {
-        if !verbatim && is_actionable_passing_warning(line) {
-            warning_count = warning_count.saturating_add(1);
-            if first_warning.is_none() {
-                let loc = lines
-                    .get(idx + 1)
-                    .and_then(|next| next.strip_prefix("--> "))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                first_warning = Some(match loc {
-                    Some(pos) => format!("{line} (at {pos})"),
-                    None => line.to_string(),
-                });
-            }
-        }
-        if let Some(res) = parse_cargo_test_result_line(line) {
-            cargo_targets += 1;
-            totals.passed = totals.passed.saturating_add(res.passed);
-            totals.failed = totals.failed.saturating_add(res.failed);
-            totals.ignored = totals.ignored.saturating_add(res.ignored);
-            totals.measured = totals.measured.saturating_add(res.measured);
-            totals.filtered = totals.filtered.saturating_add(res.filtered);
-        } else {
-            if let Some(count) = other_runner_test_count(line) {
-                saw_zero |= count == 0;
-                saw_tests |= count != 0;
-            }
-            if !verbatim && is_summary_line(line) {
-                other_summaries.push(line);
-            }
-        }
-    }
-
-    let out = if verbatim {
-        combined.to_owned()
-    } else if cargo_targets > 0 {
-        let unit = if cargo_targets == 1 {
-            "target"
-        } else {
-            "targets"
-        };
-        let mut s = format!(
-            "{cargo_targets} {unit}: {} passed, {} failed, {} ignored",
-            totals.passed, totals.failed, totals.ignored
-        );
-        if totals.measured > 0 {
-            let _ = write!(s, ", {} measured", totals.measured);
-        }
-        if totals.filtered > 0 {
-            let _ = write!(s, ", {} filtered out", totals.filtered);
-        }
-        let tail_start = other_summaries
-            .len()
-            .saturating_sub(MAX_CARGO_EXTRA_SUMMARY_LINES);
-        for line in &other_summaries[tail_start..] {
-            s.push('\n');
-            s.push_str(line);
-        }
-        s
-    } else {
-        let (label, source) = if !other_summaries.is_empty() {
-            ("earlier summary lines omitted", other_summaries.as_slice())
-        } else {
-            ("earlier lines omitted", lines.as_slice())
-        };
-        if source.len() <= MAX_PASS_SUMMARY_LINES {
-            source.join("\n")
-        } else {
-            let omitted = source.len() - MAX_PASS_SUMMARY_LINES;
-            format!("... [{omitted} {label}]\n{}", source[omitted..].join("\n"))
-        }
-    };
-
-    let mut banner = String::new();
-    if (saw_zero || cargo_targets > 0)
-        && !saw_tests
-        && totals.passed == 0
-        && totals.failed == 0
-        && totals.measured == 0
-        && !captured_output_has_gap(&lines)
-        && !lines
-            .iter()
-            .any(|line| crate::log_rules::is_unambiguous_test_pass_line(line))
-    {
-        banner.push_str("Warning: test summaries report zero tests run.\n");
-    }
-    if !verbatim && let Some(first) = first_warning {
-        banner.push_str(&format_passing_warning_banner(warning_count, &first));
-        banner.push('\n');
-    }
-    let banner_len = banner.len();
-    let body = if banner.is_empty() {
-        out
-    } else {
-        banner.push_str(&out);
-        banner
-    };
-    let kind = if verbatim {
-        PreparedKind::PassVerbatim
-    } else {
-        PreparedKind::PassSummary
-    };
-    let mut prepared = PreparedCommandOutput::plain(kind, body);
-    prepared.passing_banner_bytes = banner_len;
-    prepared
-}
-
-fn render_passing_summary(prepared: &PreparedCommandOutput, chars: usize, bytes: usize) -> String {
-    let (banner, body) = prepared.body_text.split_at(prepared.passing_banner_bytes);
-    let mut text = clip_head(banner, chars, bytes).to_owned();
-    let remaining_chars = chars.saturating_sub(text.chars().count());
-    let remaining_bytes = bytes.saturating_sub(text.len());
-    text.push_str(&enforce_char_and_byte_budget(
-        body,
-        remaining_chars,
-        remaining_bytes,
-    ));
-    if text.ends_with('\n') {
-        text.pop();
-    }
-    text
-}
-
 pub fn prepare_compact_command_output(
     stdout: &str,
     stderr: &str,
@@ -881,6 +692,7 @@ pub fn prepare_compact_command_output(
 
     let out = normalize_terminal_output(stdout);
     let err = normalize_terminal_output(stderr);
+    let split_at = (!out.is_empty() && !err.is_empty()).then_some(out.len());
     let combined = match (out.is_empty(), err.is_empty()) {
         (true, _) => err,
         (_, true) => out,
@@ -905,7 +717,25 @@ pub fn prepare_compact_command_output(
     }
     let verbatim = combined.split('\n').count() <= PASS_VERBATIM_MAX_LINES
         && combined.chars().count() <= PASS_VERBATIM_MAX_CHARS;
-    prepare_passing_output(&combined, verbatim)
+    let passing = match split_at {
+        Some(idx) => prepare_passing_output(
+            &[&combined[..idx], &combined[idx + 1..]],
+            &combined,
+            verbatim,
+        ),
+        None => prepare_passing_output(&[combined.as_str()], &combined, verbatim),
+    };
+    if passing.empty {
+        return PreparedCommandOutput::plain(PreparedKind::PassEmpty, "OK");
+    }
+    let kind = if passing.verbatim {
+        PreparedKind::PassVerbatim
+    } else {
+        PreparedKind::PassSummary
+    };
+    let mut prepared = PreparedCommandOutput::plain(kind, passing.body_text);
+    prepared.passing_banner_bytes = passing.banner_bytes;
+    prepared
 }
 
 pub fn render_prepared_to_bytes(
@@ -940,14 +770,22 @@ pub fn render_prepared_to_bytes(
         {
             prepared.body_text.clone()
         }
-        PreparedKind::PassVerbatim => render_passing_summary(
-            &prepare_passing_output(&prepared.body_text[prepared.passing_banner_bytes..], false),
+        PreparedKind::PassVerbatim => {
+            let raw_body = &prepared.body_text[prepared.passing_banner_bytes..];
+            let repacked = prepare_passing_output(&[raw_body], raw_body, false);
+            render_passing_summary(
+                &repacked.body_text,
+                repacked.banner_bytes,
+                main_c.min(PASS_SUMMARY_MAX_CHARS),
+                main_b,
+            )
+        }
+        PreparedKind::PassSummary => render_passing_summary(
+            &prepared.body_text,
+            prepared.passing_banner_bytes,
             main_c.min(PASS_SUMMARY_MAX_CHARS),
             main_b,
         ),
-        PreparedKind::PassSummary => {
-            render_passing_summary(prepared, main_c.min(PASS_SUMMARY_MAX_CHARS), main_b)
-        }
         PreparedKind::FailLines if fits(&prepared.body_text, main_c, main_b) => {
             prepared.body_text.clone()
         }
@@ -1671,6 +1509,137 @@ mod tests {
         assert!(
             cs_rendered.contains("src/Real.cs(22,3)"),
             "C# real error location dropped:\n{cs_rendered}"
+        );
+    }
+
+    #[test]
+    fn nextest_passing_summary_ignores_captured_test_output_and_flags_zero_tests() {
+        let mut nextest_log = String::new();
+        for i in 0..22 {
+            let _ = writeln!(nextest_log, "   Compiling dep_{i} v0.1.0");
+        }
+        nextest_log.push_str(concat!(
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.25s\n",
+            "────────────\n",
+            " Nextest run ID 12345678-1234-1234-1234-1234567890ab with nextest profile: default\n",
+            "    Starting 2 tests across 1 binary\n",
+            "────────────\n",
+            "     Summary [  38.471s] 1424 tests run: 1424 passed, 0 skipped\n",
+            "        PASS [   0.010s] (1/2) foo::bin unit_alpha\n",
+            "  stdout ───\n\n",
+            "    running 1 test\n",
+            "    test unit_alpha ... ok\n\n",
+            "    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 435 filtered out; finished in 0.01s\n",
+            "    Warning: test panicked; retrying in 1s.\n",
+        ));
+        let _ = writeln!(
+            nextest_log,
+            "    {{\"tools\":[{{\"name\":\"ok\",\"description\":\"{}\"}}]}}",
+            "error warning test ".repeat(800)
+        );
+        let _ = writeln!(
+            nextest_log,
+            "{{\"tools\":[{{\"name\":\"top_level\",\"description\":\"{}\"}}]}}",
+            "error warning test ".repeat(800)
+        );
+
+        let prepared = prepare_compact_command_output(&nextest_log, "", Some(0), false, None);
+        assert_eq!(prepared.kind, PreparedKind::PassSummary);
+        let rendered = render_prepared_to_bytes(&prepared, 4_000, 9_600);
+        assert!(
+            rendered.contains("Summary [  38.471s] 1424 tests run: 1424 passed, 0 skipped"),
+            "missing nextest Summary:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("targets:") && !rendered.contains("filtered out"),
+            "indented unit test result leaked into cargo targets:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Warnings (") && !rendered.contains("Warning (1):"),
+            "indented unit test warning leaked into passing banner:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("\"tools\""),
+            "long JSON payload leaked into summary:\n{rendered}"
+        );
+
+        let mut zero_log = String::new();
+        for i in 0..22 {
+            let _ = writeln!(zero_log, "   Compiling crate_{i} v0.1.0");
+        }
+        zero_log.push_str(concat!(
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.45s\n",
+            "────────────\n",
+            " Nextest run ID 12345678-1234-1234-1234-1234567890ab with nextest profile: default\n",
+            "    Starting 0 tests across 1 binary (42 tests skipped)\n",
+            "────────────\n",
+            "     Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n",
+        ));
+        let zero_prep = prepare_compact_command_output(&zero_log, "", Some(0), false, None);
+        assert!(
+            zero_prep
+                .body_text
+                .starts_with("Warning: test summaries report zero tests run.\n"),
+            "nextest 0 tests run must emit zero-tests warning:\n{}",
+            zero_prep.body_text
+        );
+
+        let mut singular_log = String::new();
+        for i in 0..22 {
+            let _ = writeln!(singular_log, "   Compiling crate_{i} v0.1.0");
+        }
+        singular_log.push_str(concat!(
+            "────────────\n",
+            "     Summary [   0.018s] 1 test run: 1 passed, 62 skipped\n",
+            "        PASS [   0.017s] (1/1) agyrs-verify single_case\n",
+            "  stdout ───\n\n",
+            "    running 1 test\n",
+            "    test single_case ... ok\n\n",
+            "    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 0.01s\n",
+        ));
+        let singular_prep = prepare_compact_command_output(&singular_log, "", Some(0), false, None);
+        assert!(
+            !singular_prep
+                .body_text
+                .contains("Warning: test summaries report zero tests run."),
+            "1 test run must not emit zero-tests warning:\n{}",
+            singular_prep.body_text
+        );
+        assert!(
+            singular_prep
+                .body_text
+                .contains("Summary [   0.018s] 1 test run: 1 passed, 62 skipped"),
+            "{}",
+            singular_prep.body_text
+        );
+
+        let mut split_log = String::new();
+        for i in 0..22 {
+            let _ = writeln!(split_log, "   Compiling crate_{i} v0.1.0");
+        }
+        split_log.push_str(concat!(
+            "────────────\n",
+            "     Summary [   0.020s] 2 tests run: 2 passed, 0 skipped\n",
+            "        PASS [   0.010s] (1/2) agyrs-verify starting_case\n",
+            "  stdout ───\n\n",
+            "    Starting mock server on 127.0.0.1:0\n",
+            "    test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        ));
+        let stderr_summary = "      Tests  12 passed (12)\n";
+        let split_prep =
+            prepare_compact_command_output(&split_log, stderr_summary, Some(0), false, None);
+        assert!(
+            !split_prep
+                .body_text
+                .contains("Warning: test summaries report zero tests run.")
+                && !split_prep.body_text.contains("targets:"),
+            "captured Starting line must not break nextest block masking:\n{}",
+            split_prep.body_text
+        );
+        assert!(
+            split_prep.body_text.contains("Tests  12 passed (12)"),
+            "stderr summary after stdout nextest block must not be masked:\n{}",
+            split_prep.body_text
         );
     }
 }
