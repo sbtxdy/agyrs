@@ -181,11 +181,15 @@ class McpClient {
 }
 
 async function s1McpFramingAndConcurrency() {
+  const isAppOnly = (t) => {
+    const vis = t?._meta?.ui?.visibility;
+    return Array.isArray(vis) && vis.length === 1 && vis[0] === "app";
+  };
   const client = new McpClient(RUST_BIN);
   try {
     await client.init();
     const list = await client.request("tools/list");
-    const names = list.result.tools.map((t) => t.name);
+    const names = list.result.tools.filter((t) => !isAppOnly(t)).map((t) => t.name);
     assert.deepEqual(names, [
       "batch_search",
       "apply_edits",
@@ -193,21 +197,34 @@ async function s1McpFramingAndConcurrency() {
       "read_slices",
       "checkpoint",
       "analyze",
+      "rename_symbol",
       "exec",
       "exec_batch",
       "log_read",
     ]);
+    assert.deepEqual(
+      list.result.tools.filter(isAppOnly).map((t) => t.name).sort(),
+      [
+        "ui_checkpoint_diff",
+        "ui_checkpoint_rollback",
+        "ui_checkpoint_timeline",
+        "ui_dep_graph",
+        "ui_diff_impact",
+        "ui_runtime_control",
+        "ui_workbench_overview",
+      ],
+    );
 
     const fullCatalogClient = new McpClient(RUST_BIN, [
       "mcp",
       "--tools",
-      "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+      "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
     ]);
     try {
       await fullCatalogClient.init();
       const fullList = await fullCatalogClient.request("tools/list");
       assert.deepEqual(
-        fullList.result.tools.map((t) => t.name),
+        fullList.result.tools.filter((t) => !isAppOnly(t)).map((t) => t.name),
         [
           "batch_search",
           "apply_edits",
@@ -215,6 +232,7 @@ async function s1McpFramingAndConcurrency() {
           "read_slices",
           "checkpoint",
           "analyze",
+          "rename_symbol",
           "exec",
           "exec_batch",
           "job_start",
@@ -844,13 +862,21 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     writeFile(wsDir, "README.md", "# S12 Workspace\n");
     writeFile(wsDir, "src/app.rs", "pub fn initial_symbol() -> i32 { 1 }\n");
 
-    // 1) Phase A1: `agyrs schema` matches MCP `tools/list` single-source definitions.
+    // 1) Phase A1: `agyrs schema` matches MCP `tools/list` single-source model tool definitions
+    //    (excluding `visibility: ["app"]` UI-only tools which have no CLI/model surface).
     const listedTools = await client.request("tools/list", {});
-    const mcpTools = listedTools.result?.tools || [];
+    const allMcpTools = listedTools.result?.tools || [];
+    const mcpTools = allMcpTools.filter(
+      (t) => !(t._meta?.ui?.visibility || []).includes("app"),
+    );
+    const appToolNames = allMcpTools
+      .filter((t) => (t._meta?.ui?.visibility || []).includes("app"))
+      .map((t) => t.name);
+    assert.ok(appToolNames.includes("ui_workbench_overview"), `missing ui_workbench_overview: ${JSON.stringify(appToolNames)}`);
     const schemaAll = runBin(["schema"], { cwd: wsDir });
     assert.equal(schemaAll.status, 0, schemaAll.stderr);
     const parsedAll = JSON.parse(schemaAll.stdout);
-    const expectedSubcmds = ["search", "apply", "outline", "read", "checkpoint", "analyze"];
+    const expectedSubcmds = ["search", "apply", "outline", "read", "checkpoint", "analyze", "rename-symbol"];
     assert.deepEqual(
       parsedAll.tools.slice(0, expectedSubcmds.length).map((t) => t.cli_subcommand),
       expectedSubcmds,
@@ -868,14 +894,24 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     assert.equal(schemaUnknown.status, 2);
     assert.ok(schemaUnknown.stderr.includes("batch_search"));
 
-    // Both embedded skill guides are exposed under default `all`; log templates are retired.
+    // Both embedded skill guides and MCP Apps UI views are exposed under default `all`; log templates are retired.
     const resList = await client.request("resources/list", {});
     const resources = resList.result?.resources || [];
+    const skillResources = resources.filter((r) => String(r.uri || "").startsWith("skill://"));
+    const uiResources = resources.filter((r) => String(r.uri || "").startsWith("ui://"));
     assert.deepEqual(
-      resources.map((r) => r.uri),
+      skillResources.map((r) => r.uri),
       [
         "skill://agyrs-code-intel/SKILL.md",
         "skill://agyrs-edit-shell/SKILL.md",
+      ],
+      JSON.stringify(resources),
+    );
+    assert.deepEqual(
+      uiResources.map((r) => r.uri),
+      [
+        "ui://agyrs/workbench",
+        "ui://agyrs/inline-card",
       ],
       JSON.stringify(resources),
     );

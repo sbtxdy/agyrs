@@ -94,7 +94,6 @@ dependencies = [
  "similar",
  "thiserror",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

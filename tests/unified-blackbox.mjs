@@ -21,7 +21,7 @@ const original = 'original\n'
 const edited = 'edited\n'
 const FULL_TOOLS_ARG = [
   '--tools',
-  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
+  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
 ]
 
 async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}) {
@@ -589,15 +589,16 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
     }
   }
 })
-test('default profile exposes 9 tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
+test('default profile exposes 10 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
   const { client: defaultClient } = await connect(t)
   const listed = (await defaultClient.listTools()).tools
+  const modelTools = listed.filter(tool => !(tool._meta?.ui?.visibility || []).includes('app'))
   assert.deepEqual(
-    listed.map(tool => tool.name),
-    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'exec', 'exec_batch', 'log_read'],
+    modelTools.map(tool => tool.name),
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'exec', 'exec_batch', 'log_read'],
   )
   assert.deepEqual(
-    listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
+    modelTools.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
     ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'exec'],
   )
   assert.deepEqual(
@@ -605,7 +606,9 @@ test('default profile exposes 9 tools, 5 eager, and 2 guides; --profile code --r
     ['agyrs-code-intel-guide', 'agyrs-edit-shell-guide'],
   )
   assert.deepEqual(
-    (await defaultClient.request('resources/list', {})).resources.map(r => r.uri),
+    (await defaultClient.request('resources/list', {})).resources
+      .map(r => r.uri)
+      .filter(uri => uri.startsWith('skill://')),
     ['skill://agyrs-code-intel/SKILL.md', 'skill://agyrs-edit-shell/SKILL.md'],
   )
 
@@ -626,7 +629,10 @@ test('default profile exposes 9 tools, 5 eager, and 2 guides; --profile code --r
     err => err.code === -32602,
   )
   const resList = await roCodeClient.request('resources/list', {})
-  assert.deepEqual(resList.resources.map(r => r.uri), ['skill://agyrs-code-intel/SKILL.md'])
+  assert.deepEqual(
+    resList.resources.map(r => r.uri).filter(uri => uri.startsWith('skill://')),
+    ['skill://agyrs-code-intel/SKILL.md'],
+  )
   const templates = await roCodeClient.request('resources/templates/list', {})
   assert.deepEqual(templates.resourceTemplates, [])
   await assert.rejects(
@@ -1341,4 +1347,154 @@ test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, che
     driftJson.injectSteps?.[0]?.systemMessage?.systemMessage || '',
     /External git\/workspace state changed/,
   )
+})
+
+test('MCP Apps ui:// resources, app-only workbench, inline ui_card, and AGYRS_MCP_APPS=0 toggle work end-to-end', options, async t => {
+  const { client, dir } = await connect(t)
+
+  const resources = await client.request('resources/list', {})
+  const uris = (resources.resources || []).map(r => r.uri)
+  assert.ok(uris.includes('ui://agyrs/workbench'), `missing workbench ui resource: ${JSON.stringify(uris)}`)
+  assert.ok(uris.includes('ui://agyrs/inline-card'), `missing inline-card ui resource: ${JSON.stringify(uris)}`)
+
+  for (const uri of ['ui://agyrs/workbench', 'ui://agyrs/inline-card']) {
+    const read = await client.request('resources/read', { uri })
+    const item = read.contents?.[0]
+    assert.equal(item?.mimeType, 'text/html;profile=mcp-app')
+    assert.ok(item?.text?.includes('<!doctype html>'))
+    assert.equal(item.text.includes('<script src='), false, `${uri} must not emit external script`)
+    assert.equal(item.text.includes('<link href='), false, `${uri} must not emit external link`)
+  }
+
+  const overview = await call(client, 'ui_workbench_overview', {})
+  assert.equal(Boolean(overview.isError), false, text(overview))
+  assert.ok(Array.isArray(overview.structuredContent?.workspace_status?.repos))
+  assert.ok(Array.isArray(overview.structuredContent?.lsp?.servers))
+  assert.ok(Array.isArray(overview.structuredContent?.checkpoints))
+
+  const dryPreview = await call(client, 'apply_edits', editRequest(dir, { dry_run: true, show_diff: true }))
+  assert.equal(Boolean(dryPreview.isError), false, text(dryPreview))
+  assert.equal(dryPreview.structuredContent?.ui_card?.kind, 'apply_edits_preview')
+  assert.equal(dryPreview.structuredContent?.ui_card?.dry_run, true)
+  assert.equal(dryPreview.structuredContent?.ui_card?.files?.[0]?.path, 'subject.txt')
+
+  const disabled = await connect(t, [], tmpdir(), { AGYRS_MCP_APPS: '0' })
+  const disabledTools = (await disabled.client.listTools()).tools || []
+  assert.equal(disabledTools.some(tool => tool._meta?.ui?.visibility), false)
+  assert.equal(disabledTools.some(tool => tool._meta?.ui?.resourceUri), false)
+  const disabledRes = (await disabled.client.request('resources/list', {})).resources || []
+  assert.equal(disabledRes.some(r => String(r.uri || '').startsWith('ui://')), false)
+  const deniedOverview = await call(disabled.client, 'ui_workbench_overview', {})
+  assert.equal(deniedOverview.isError, true)
+})
+
+test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + checkpoint rollback work end-to-end', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-lsp-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-lsp-state-'))
+  const mcpClient = new NativeStdioMcpClient({ name: 'lsp-e2e', version: '1' })
+  t.after(async () => {
+    try { await mcpClient.close() } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  const fileA = join(dir, 'src', 'a.ts')
+  const fileB = join(dir, 'src', 'b.ts')
+  writeFileSync(join(dir, 'tsconfig.json'), '{}')
+  writeFileSync(fileA, 'export function oldSym(): number {\n  return 1;\n}\n')
+  writeFileSync(fileB, 'import { oldSym } from "./a";\nexport const v = oldSym();\n')
+
+  const mockLsp = join(state, 'mock-ts-lsp.mjs')
+  writeFileSync(mockLsp, [
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'import { fileURLToPath, pathToFileURL } from "node:url";',
+    'let buf = Buffer.alloc(0);',
+    'const docs = new Map();',
+    'const send = (msg) => {',
+    '  const p = Buffer.from(JSON.stringify(msg), "utf8");',
+    '  process.stdout.write(Buffer.concat([Buffer.from(`Content-Length: ${p.length}\\r\\n\\r\\n`), p]));',
+    '};',
+    'const uriToFs = (u) => fileURLToPath(u);',
+    'const handle = (m) => {',
+    '  if (m.method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id: m.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 1, referencesProvider: true, renameProvider: { prepareProvider: true } } } });',
+    '  } else if (m.method === "textDocument/didOpen") {',
+    '    docs.set(m.params.textDocument.uri, m.params.textDocument.text);',
+    '    send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: m.params.textDocument.uri, diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } }, severity: 2, code: "TS001", source: "mock-ts", message: "mock warn" }] } });',
+    '  } else if (m.method === "textDocument/references") {',
+    '    const curUri = m.params.textDocument.uri;',
+    '    const curDir = path.dirname(uriToFs(curUri));',
+    '    const bUri = pathToFileURL(path.join(curDir, "b.ts")).href;',
+    '    send({ jsonrpc: "2.0", id: m.id, result: [{ uri: curUri, range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } } }, { uri: bUri, range: { start: { line: 1, character: 17 }, end: { line: 1, character: 23 } } }] });',
+    '  } else if (m.method === "textDocument/prepareRename") {',
+    '    send({ jsonrpc: "2.0", id: m.id, result: { range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } }, placeholder: "oldSym" } });',
+    '  } else if (m.method === "textDocument/rename") {',
+    '    const curUri = m.params.textDocument.uri;',
+    '    const curDir = path.dirname(uriToFs(curUri));',
+    '    const bUri = pathToFileURL(path.join(curDir, "b.ts")).href;',
+    '    const newName = m.params.newName;',
+    '    send({ jsonrpc: "2.0", id: m.id, result: { changes: {',
+    '      [curUri]: [{ range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } }, newText: newName }],',
+    '      [bUri]: [{ range: { start: { line: 0, character: 9 }, end: { line: 0, character: 15 } }, newText: newName }, { range: { start: { line: 1, character: 17 }, end: { line: 1, character: 23 } }, newText: newName }]',
+    '    } } });',
+    '  } else if (m.method === "shutdown") {',
+    '    send({ jsonrpc: "2.0", id: m.id, result: null });',
+    '  } else if (m.method === "exit") { process.exit(0); }',
+    '};',
+    'process.stdin.on("data", (chunk) => {',
+    '  buf = Buffer.concat([buf, chunk]);',
+    '  for (;;) {',
+    '    const sep = buf.indexOf("\\r\\n\\r\\n");',
+    '    if (sep === -1) break;',
+    '    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.slice(0, sep).toString("utf8"));',
+    '    if (!m) break;',
+    '    const len = Number(m[1]);',
+    '    if (buf.length < sep + 4 + len) break;',
+    '    const body = buf.slice(sep + 4, sep + 4 + len).toString("utf8");',
+    '    buf = buf.slice(sep + 4 + len);',
+    '    handle(JSON.parse(body));',
+    '  }',
+    '});',
+  ].join('\n'))
+
+  const lspEnv = buildIsolatedEnv(state, { AGYRS_LSP_TS_BIN: mockLsp, AGYRS_NO_IPC: '1' })
+  const lspCli = spawnSync(executable, ['lsp', '--cwd', dir], {
+    cwd: dir, env: lspEnv, encoding: 'utf8', windowsHide: true, timeout: 10_000,
+  })
+  assert.equal(lspCli.status, 0, lspCli.stderr)
+  assert.match(lspCli.stdout, /LSP proxy:.*servers=/)
+
+  const diagCli = spawnSync(executable, ['diagnostics', 'src/a.ts', '--cwd', dir], {
+    cwd: dir, env: lspEnv, encoding: 'utf8', windowsHide: true, timeout: 15_000,
+  })
+  assert.equal(diagCli.status, 0, diagCli.stderr)
+  assert.match(diagCli.stdout, /TS001/)
+
+  const refsCli = spawnSync(executable, ['semantic-refs', 'src/a.ts', '--line', '1', '--character', '16', '--cwd', dir], {
+    cwd: dir, env: lspEnv, encoding: 'utf8', windowsHide: true, timeout: 15_000,
+  })
+  assert.equal(refsCli.status, 0, refsCli.stderr)
+  assert.match(refsCli.stdout, /src\/b\.ts:2:18/)
+
+  await mcpClient.connect({
+    command: executable,
+    args: ['mcp', '--workspace', dir],
+    cwd: dir,
+    env: lspEnv,
+  })
+  const renamed = await call(mcpClient, 'rename_symbol', {
+    cwd: dir, path: 'src/a.ts', line: 1, character: 16, new_name: 'newSym',
+  })
+  assert.equal(Boolean(renamed.isError), false, text(renamed))
+  assert.match(readFileSync(fileA, 'utf8'), /export function newSym/)
+  assert.match(readFileSync(fileB, 'utf8'), /import \{ newSym \} from "\.\/a";\nexport const v = newSym\(\);/)
+
+  const rolledBack = await call(mcpClient, 'checkpoint', {
+    cwd: dir, action: 'rollback', target: 'last',
+  })
+  assert.equal(Boolean(rolledBack.isError), false, text(rolledBack))
+  assert.match(readFileSync(fileA, 'utf8'), /export function oldSym/)
+  assert.match(readFileSync(fileB, 'utf8'), /import \{ oldSym \} from "\.\/a";\nexport const v = oldSym\(\);/)
 })

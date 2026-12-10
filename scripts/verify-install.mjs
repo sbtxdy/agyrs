@@ -35,6 +35,7 @@ const DEFAULT_UNIFIED_TOOLS = [
   "log_read",
   "quick_outline",
   "read_slices",
+  "rename_symbol",
 ];
 const DEFAULT_CODE_TOOLS = [
   "analyze",
@@ -43,6 +44,16 @@ const DEFAULT_CODE_TOOLS = [
   "checkpoint",
   "quick_outline",
   "read_slices",
+  "rename_symbol",
+];
+const APP_ONLY_TOOLS = [
+  "ui_checkpoint_diff",
+  "ui_checkpoint_rollback",
+  "ui_checkpoint_timeline",
+  "ui_dep_graph",
+  "ui_diff_impact",
+  "ui_runtime_control",
+  "ui_workbench_overview",
 ];
 const LIFECYCLE_HOOKS = [
   ["agyrs-snapshot", "SessionStart", "session-start"],
@@ -344,15 +355,30 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     const replies = wire.trim().split(/\r?\n/).map((line) => JSON.parse(line));
     const tools = replies.find((reply) => reply.id === 2)?.result?.tools;
     if (!Array.isArray(tools) || !tools.length) throw new Error("tools/list returned no tools");
+    const isAppTool = (entry) => {
+      const vis = entry?._meta?.ui?.visibility;
+      return Array.isArray(vis) && vis.length === 1 && vis[0] === "app";
+    };
+    const modelTools = tools.filter((entry) => !isAppTool(entry));
+    const appTools = tools.filter(isAppTool);
     if (!hasExplicitTools && !readOnly) {
-      const actualNames = tools.map((entry) => entry.name).sort(ordinalCompare);
+      const actualNames = modelTools.map((entry) => entry.name).sort(ordinalCompare);
       const expectedNames = profile === "code" ? DEFAULT_CODE_TOOLS : profile === "all" ? DEFAULT_UNIFIED_TOOLS : null;
       if (expectedNames && JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
         throw new Error(`Expected ${expectedNames.length} default ${profile} tools [${expectedNames.join(", ")}], got [${actualNames.join(", ")}]`);
       }
+      const appsEnabled = !["0", "false", "no", "off"].includes(
+        String(server.env?.AGYRS_MCP_APPS ?? "").trim().toLowerCase(),
+      );
+      if (appsEnabled && (profile === "code" || profile === "all")) {
+        const actualAppNames = appTools.map((entry) => entry.name).sort(ordinalCompare);
+        if (JSON.stringify(actualAppNames) !== JSON.stringify(APP_ONLY_TOOLS)) {
+          throw new Error(`Expected ${APP_ONLY_TOOLS.length} app-only UI tools [${APP_ONLY_TOOLS.join(", ")}], got [${actualAppNames.join(", ")}]`);
+        }
+      }
     }
     for (const [name, settings] of Object.entries(server.tools ?? {})) {
-      const tool = tools.find((entry) => entry.name === name);
+      const tool = modelTools.find((entry) => entry.name === name);
       if (!tool || (settings.eager === true && tool._meta?.["anthropic/alwaysLoad"] !== true)) {
         throw new Error(`Configured tool '${name}' or its eager setting disagrees with tools/list`);
       }

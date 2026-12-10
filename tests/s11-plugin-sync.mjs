@@ -763,7 +763,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
         assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
         const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { env: isolatedEnv, encoding: "utf8" }));
-        assert.equal(defaultSchema.tools.length, 9);
+        assert.equal(defaultSchema.tools.length, 10);
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec", "quick_outline", "read_slices"]);

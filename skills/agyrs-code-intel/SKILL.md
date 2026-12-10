@@ -1,6 +1,6 @@
 ---
 name: agyrs-code-intel
-description: Read-only code intelligence via agyrs (SessionStart snapshot, batch_search w/ fuzzy & enclosing, quick_outline, read_slices w/ skeleton_fallback & spill, analyze 6 actions, CLI fallbacks). Use for multi-probe search, >800L AST navigation, or impact mapping.
+description: Read-only code intelligence via agyrs (SessionStart snapshot, batch_search w/ fuzzy & enclosing, quick_outline, read_slices w/ skeleton_fallback & spill, analyze 6 actions, lazy LSP diagnostics/semantic-refs CLI). Use for multi-probe search, >800L AST navigation, or impact mapping.
 ---
 
 # agyrs-code-intel
@@ -40,14 +40,14 @@ Use built-in `read_file` in parallel for known files `<= 800` lines. For unfamil
 
 1. **`quick_outline`**: Discover structure first (`view: "auto" | "names" | "standard"`, `kinds`, `exported_only: true`, `signatures: true`, `filter`, or exact `symbols[]`). Note: `method` is filtered separately from `fn` in `kinds`.
 2. **`read_slices`**: Fetch exact line ranges (`start_line`/`end_line`, `line` + `radius`), AST `symbol` / `symbols[]`, `kind`, `context_lines`, and `encoding`.
-   - Every slice returns a 12-hex `rev` header (`# rev:<12hex>`) usable as `expected_rev` in `apply_edits`.
+   - Every slice returns a `[rev:<12hex>, <N>L]` header (e.g. `== path [rev:<12hex>, 42L] ==`) usable as `expected_rev` in `apply_edits`.
    - **Multi-symbol balancing**: Passing multiple targets shares `max_chars` fairly; resume clipped items with the emitted `[resume slice: ...]` or `[resume request: ...]` hint.
    - **`skeleton_fallback`**: When a requested symbol or slice would exceed budget or misses exact span rules, `read_slices` supports `skeleton_fallback` to emit a compact AST skeleton summary so you can target inner spans without wasting context.
    - **Spill handling**: Large `read_slices` / `quick_outline` results that spill to a temp file report a `read_file` path + range instruction.
 
 ## 4. Deep Intelligence (`analyze`)
 
-`analyze` is a lazy read-only MCP tool unifying 6 Tree-sitter & import-graph actions (`action` + `target` / options):
+`analyze` is a lazy read-only MCP tool unifying 6 Tree-sitter & import-graph actions (`action` + `paths` / `symbol` / `focus` / options; strict closed schema with no `target` key):
 
 | Action | Purpose & Key Parameters |
 | :--- | :--- |
@@ -71,5 +71,7 @@ When working inside subagent shells or outside MCP, invoke the `CLI:` binary fro
 - `agyrs snapshot [DIR]` — generate a SessionStart snapshot payload directly.
 - `agyrs search` — run single or batched queries (`--fuzzy`, `--json-stdin`).
 - `agyrs outline <FILE_OR_DIR>` — print AST outline.
-- `agyrs read <FILE> --start <N> --end <M>` (or `--symbol <NAME>`) — emit sliced code + `rev`.
+- `agyrs read <FILE>:N-M` (or `<FILE>::<SYMBOL>`) — emit sliced code + `rev`.
 - `agyrs analyze <ACTION>` (or `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`) — run static impact & graph queries from shell.
+- `agyrs diagnostics <PATH...>` — lazy-start an installed LSP server (`rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright`, `gopls`) for live type diagnostics (`--json`).
+- `agyrs semantic-refs <FILE> --line <N> --column <C>` — query exact LSP cross-file references (`agyrs lsp --json` inspects/manages warm servers; disable via `AGYRS_LSP_DISABLE=1`).

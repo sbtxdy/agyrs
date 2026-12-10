@@ -9,6 +9,8 @@ import {
   checkAppBoolEnvLockstep,
   checkCliOnlyToolsLockstep,
   checkCrateDependencyBoundaries,
+  checkDocDriftPatterns,
+  checkEmbeddedHelpAndSchemaDocs,
   checkWin32LintsLockstep,
   checkWorkspaceLibPubExports,
   extractProdEntries,
@@ -352,7 +354,7 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
   );
   const appRefs = {
     rel: "crates/agyrs-app/src/options.rs",
-    text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD"',
+    text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD" "AGYRS_LSP_DISABLE" "AGYRS_MCP_APPS"',
   };
   const snapshotAllowed = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
@@ -471,4 +473,67 @@ test("UNUSED_LIB_PUB_EXPORT catches unused lib exports and allows cross-crate, t
   ]) {
     assert.ok(!locations.some((l) => l.includes(`'${okSym}'`)), `unexpected unused: ${okSym} -> ${JSON.stringify(issues)}`);
   }
+});
+
+test("STALE_DOC_REF catches drifted SVG counts, SECURITY.md defaults, and invalid Skill CLI/MCP params", () => {
+  const staleSvgIssues = checkDocDriftPatterns(
+    "docs/assets/architecture-en-dark.svg",
+    "<text>3 Eager + 9 Lazy</text>"
+  );
+  assert.equal(staleSvgIssues.length, 1);
+  assert.equal(staleSvgIssues[0].rule, "STALE_DOC_REF");
+
+  // Historical v2.0.0 measured footnote in README remains explicitly allowed.
+  assert.deepEqual(
+    checkDocDriftPatterns("README.md", "| v2.0.0 | 13.2 KB (3 eager + 9 lazy) |"),
+    []
+  );
+
+  const securityDrifted = [
+    "- All 12 MCP tools publish annotations.",
+    "- **In-memory caches only**: stays in memory.",
+    "- Plugin installs enable `AGYRS_SHELL_SCRUB_ENV=1` by default.",
+  ].join("\n");
+  const secIssues = checkDocDriftPatterns("SECURITY.md", securityDrifted);
+  assert.equal(secIssues.length, 3, JSON.stringify(secIssues));
+
+  const skillDrifted = [
+    "- `agyrs read <FILE> --start <N> --end <M>`",
+    "- `log_read` (`stream: \"stdout\" | \"stderr\" | \"combined\"`)",
+    "- header (`# rev:<12hex>`)",
+    "- `analyze` (`action` + `target` / options)",
+  ].join("\n");
+  const skillIssues = checkDocDriftPatterns("skills/agyrs-code-intel/SKILL.md", skillDrifted);
+  assert.equal(skillIssues.length, 4, JSON.stringify(skillIssues));
+});
+
+test("STALE_EMBEDDED_DOC catches broken help escapes, after-commit format docs, CLI-only fuzzy, and stale outline format count", () => {
+  const realHelp = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "agyrs-mcp", "src", "cli", "help.rs"),
+    "utf8"
+  );
+  const realTools = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "agyrs-mcp", "src", "tools.rs"),
+    "utf8"
+  );
+  const realOutlineCargo = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "agyrs-outline", "Cargo.toml"),
+    "utf8"
+  );
+  assert.deepEqual(
+    checkEmbeddedHelpAndSchemaDocs(realHelp, realTools, realOutlineCargo),
+    []
+  );
+
+  const badHelp = [
+    '               --fuzzy                  Rank paths (CLI only, top 5).\\n\\',
+    '               -t, --type <KIND>        text | fuzzy\\n\\\\',
+    '               --format                 Run project formatter on touched files after commit\\n\\',
+  ].join("\n");
+  const badTools = '                "format": s_bool("Format touched files after commit."),';
+  const badCargo = 'description = "Tree-sitter (18 languages) and lightweight (12 formats) AST extractor"';
+
+  const issues = checkEmbeddedHelpAndSchemaDocs(badHelp, badTools, badCargo);
+  assert.equal(issues.length, 5, JSON.stringify(issues));
+  assert.ok(issues.every((i) => i.rule === "STALE_EMBEDDED_DOC"));
 });

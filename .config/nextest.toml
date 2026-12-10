@@ -3,11 +3,27 @@
 msys2-serial = { max-threads = 1 }
 # Real Windows process-spawn / TCP table probes degrade under 32-way cross-process contention.
 win32-process-probes = { max-threads = 4 }
+# Cross-process advisory edit locks share 256 temp-dir hash slots; serialize lock-contention tests.
+edit-lock-tests = { max-threads = 1 }
+# Heavy NTFS atomic-commit & journal tests contend on Windows Defender/disk under 32-way runs.
+ntfs-commit-tests = { max-threads = 4 }
 
 [[profile.default.overrides]]
-filter = 'package(agyrs-shell) & test(/real_.*bash/)'
+filter = 'package(agyrs-edits) & (test(/windows_locking/) | test(/lock/))'
+test-group = 'edit-lock-tests'
+
+[[profile.default.overrides]]
+filter = 'package(agyrs-edits) & !(test(/windows_locking/) | test(/lock/))'
+test-group = 'ntfs-commit-tests'
+
+[[profile.default.overrides]]
+filter = 'package(agyrs-shell) & (test(/real_.*bash/) | test(/single_stream_handoff/) | test(/completed_hints_cover/) | test(/tracked_handles_after_drain/) | test(/settle_foreground_handoff/) | test(/closed_during_handoff/) | test(/foreground_cancel_keeps/) | test(/run_with_foreground_budget_abortable/) | test(/direct_spawn_/) | test(/inline_verify_child_process/))'
 test-group = 'msys2-serial'
 
 [[profile.default.overrides]]
-filter = 'package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))'
+filter = '(package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))) | package(agyrs-lsp) | (package(agyrs-app) & binary(cli_integration))'
 test-group = 'win32-process-probes'
+
+[[profile.default.overrides]]
+filter = 'package(agyrs-shell) & (test(/literal_ready_and_abort_match_overlong_single_lines_without_skipping/) | test(/literal_line_end_modes_and_case_insensitive_preserve_spelling/))'
+threads-required = "num-cpus"

@@ -1,9 +1,10 @@
 //! Unified connection lifetime. Both engines use the shell peer and its workspace resolver.
 use crate::edit_backend::{windows_edit_services, windows_output_compactor};
 use crate::registry::{Engine, Registry};
+pub(crate) use crate::session_helpers::observe_host_exit;
 use crate::session_helpers::{
-    WorkerRestoreReader, build_execution_config, dedup_root_strings, format_unknown_tool_error,
-    sync_hook_policy_for_roots,
+    WorkerRestoreReader, build_execution_config, build_unified_capabilities, dedup_root_strings,
+    format_unknown_tool_error, sync_hook_policy_for_roots,
 };
 use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
@@ -272,44 +273,15 @@ impl McpHandler for UnifiedSession {
 
     fn initialize_capabilities(&self) -> Value {
         let has_guides = !crate::guides::enabled_prompt_names(&self.registry).is_empty();
-        let has_ui_apps = self.registry.has_ui_apps();
-        let mut caps = if has_guides {
-            json!({
-                "tools": { "listChanged": self.worker_mode },
-                "prompts": { "listChanged": false },
-                "resources": { "subscribe": false, "listChanged": false },
-            })
-        } else if has_ui_apps {
-            json!({
-                "tools": { "listChanged": self.worker_mode },
-                "resources": { "subscribe": false, "listChanged": false },
-            })
-        } else {
-            json!({ "tools": { "listChanged": self.worker_mode } })
-        };
-        if self.has_shell()
-            && let Some(obj) = caps.as_object_mut()
-            && let Some(shell_caps) = self.shell.initialize_capabilities().as_object()
-        {
-            for (k, v) in shell_caps {
-                if k != "tools" {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        if has_ui_apps && let Some(obj) = caps.as_object_mut() {
-            let mut ext = obj
-                .get("extensions")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            ext.insert(
-                crate::ui_apps::UI_EXTENSION_ID.to_string(),
-                json!({ "mimeTypes": [crate::ui_apps::UI_MIME_TYPE] }),
-            );
-            obj.insert("extensions".to_string(), Value::Object(ext));
-        }
-        caps
+        let shell_caps = self
+            .has_shell()
+            .then(|| self.shell.initialize_capabilities());
+        build_unified_capabilities(
+            has_guides,
+            self.registry.has_ui_apps(),
+            self.worker_mode,
+            shell_caps,
+        )
     }
 
     fn drain_status(&self) -> Option<Value> {
@@ -483,22 +455,6 @@ impl McpHandler for UnifiedSession {
             }
         })
     }
-}
-
-pub(crate) fn observe_host_exit(
-    skip_forwarder: bool,
-) -> (
-    Option<agyrs_win32::win32::ParentExitWatch>,
-    CancellationToken,
-) {
-    let exit = CancellationToken::new();
-    let signal = exit.clone();
-    let watch = agyrs_win32::win32::watch_parent_exit(skip_forwarder, move || signal.cancel())
-        .unwrap_or_else(|err| {
-            eprintln!("Warning: unable to observe the MCP host process: {err}");
-            None
-        });
-    (watch, exit)
 }
 
 pub async fn serve(

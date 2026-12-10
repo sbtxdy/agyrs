@@ -1,7 +1,7 @@
 //! Session configuration, hook policy sync, and hot-reload stdio framing helpers.
 
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
+use tokio_util::sync::CancellationToken;
 
 const MAX_BOOTSTRAP_LINE_BYTES: usize = 256 * 1024;
 
@@ -103,6 +104,66 @@ pub(crate) fn dedup_root_strings<'a>(paths: impl IntoIterator<Item = &'a PathBuf
         }
     }
     out
+}
+
+pub(crate) fn build_unified_capabilities(
+    has_guides: bool,
+    has_ui_apps: bool,
+    worker_mode: bool,
+    shell_caps: Option<Value>,
+) -> Value {
+    let mut caps = if has_guides {
+        json!({
+            "tools": { "listChanged": worker_mode },
+            "prompts": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+        })
+    } else if has_ui_apps {
+        json!({
+            "tools": { "listChanged": worker_mode },
+            "resources": { "subscribe": false, "listChanged": false },
+        })
+    } else {
+        json!({ "tools": { "listChanged": worker_mode } })
+    };
+    if let Some(shell_map) = shell_caps.as_ref().and_then(Value::as_object)
+        && let Some(obj) = caps.as_object_mut()
+    {
+        for (k, v) in shell_map {
+            if k != "tools" {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if has_ui_apps && let Some(obj) = caps.as_object_mut() {
+        let mut ext = obj
+            .get("extensions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        ext.insert(
+            crate::ui_apps::UI_EXTENSION_ID.to_string(),
+            json!({ "mimeTypes": [crate::ui_apps::UI_MIME_TYPE] }),
+        );
+        obj.insert("extensions".to_string(), Value::Object(ext));
+    }
+    caps
+}
+
+pub(crate) fn observe_host_exit(
+    skip_forwarder: bool,
+) -> (
+    Option<agyrs_win32::win32::ParentExitWatch>,
+    CancellationToken,
+) {
+    let exit = CancellationToken::new();
+    let signal = exit.clone();
+    let watch = agyrs_win32::win32::watch_parent_exit(skip_forwarder, move || signal.cancel())
+        .unwrap_or_else(|err| {
+            eprintln!("Warning: unable to observe the MCP host process: {err}");
+            None
+        });
+    (watch, exit)
 }
 
 pub(crate) fn format_unknown_tool_error(name: &str) -> String {

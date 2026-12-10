@@ -1,6 +1,6 @@
 ---
 name: agyrs-edit-shell
-description: Atomic multi-file edits (apply_edits, checkpoint) and Windows shell/diagnostics (exec, exec_batch DAG, log_read, job_*, HOST_APPROVAL_REQUIRED -> run_command, CLI doctor/port-listeners/file-locks/apply/verify).
+description: Atomic multi-file edits (apply_edits, rename_symbol, checkpoint) and Windows shell/diagnostics (exec, exec_batch DAG, log_read, job_*, HOST_APPROVAL_REQUIRED -> run_command, CLI doctor/port-listeners/file-locks/apply/verify).
 ---
 
 # agyrs-edit-shell
@@ -13,7 +13,7 @@ Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/
 
 - **Modes** (flat `target`+`replacement` and `hunks[]` are mutually exclusive per file entry):
   - **Flat / `hunks[]`**: exact literal or `regex: true` (`$1`/`\1`), `end_target` whole-line range, `insert: "before" | "after"` whole lines, `start_line`/`end_line`, `ignore_indentation: true`.
-  - **Symbol edits**: `replace_symbol` and `insert_symbol` (`symbol` scope e.g. `Type::method`) target AST spans directly.
+  - **Symbol edits**: `replace_symbol: "<Name>"` (+ `replacement`) replaces an AST symbol directly, and `insert_symbol: "<Name>"` (+ `insert: "before" | "after"`, `replacement`) inserts around it (do not combine with `symbol` or `hunks[]`; use `symbol: "Type::method"` only to scope `target`+`replacement` hunks).
   - **`patch`**: single-file unified diff (`@@ @@` anchors unique context without line counts).
   - **Lifecycle ops**: `create`, `overwrite: true`, `delete: true`, `rename_to`.
 - **Safety & formatting**:
@@ -35,11 +35,12 @@ Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/
 | `[effects: unknown]` | Inspect disk / `git diff` / `checkpoint` before retrying. |
 | CAS conflict | Re-read from disk with `read_file` / `read_slices` first. Never patch via `sed`/`perl`/`python`. |
 
-## 2. Unified Time-Machine Checkpoints (`checkpoint`)
+## 2. Semantic Rename (`rename_symbol`) & Checkpoints (`checkpoint`)
 
-`checkpoint` (`action: "mark" | "list" | "diff" | "rollback"`) maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`.
+- **`rename_symbol`**: Queries an on-demand local LSP server (`rust-analyzer`, `typescript-language-server` / TS 7, `pyright`, `gopls`), maps its workspace edits into CAS-guarded `apply_edits` hunks (including `dry_run: true` preview and optional post-commit `verify` in unified mode), and participates in `checkpoint` rollback and resident IPC invalidation (`agyrs rename-symbol` in CLI).
+- **`checkpoint`** (`action: "mark" | "list" | "diff" | "rollback"`): Maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`. Also powers the embedded MCP Apps workbench (`ui://agyrs/workbench`, opt out via `AGYRS_MCP_APPS=0`) alongside collapsible inline diff/impact cards (`ui://agyrs/inline-card`) for `apply_edits` and `analyze`.
 
-- `PostToolUse` (`hook-post-tool`) records external built-in `edit_file` / `write_file` mutations into the same session timeline so `checkpoint` can diff or roll back both `apply_edits` and built-in edits together.
+- `PreToolUse` (`hook-pre-tool`) captures pre-edit snapshots and AST baselines, and `PostToolUse` (`hook-post-tool`) commits external built-in `edit_file` / `write_file` mutations into the same session timeline (plus IPC invalidation and syntax/API notices) so `checkpoint` can diff or roll back both `apply_edits` and built-in edits together.
 - Roll back with `target: "<tx_id>"`, `<label>`, or `"last"`, optionally scoped via `paths[]`, `dry_run: true`, or `force: true`.
 - **Workspace boundaries**: sibling workspace roots in multi-root sessions are auto-authorized; other external writes require `--writable-dir` / `AGYRS_WRITABLE_DIRS` or `AGYRS_ALLOW_OUTSIDE_CWD=1`. Never call `apply_edits` or `checkpoint(action: "rollback")` in read-only Plan Mode.
 
@@ -48,7 +49,7 @@ Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/
 - **Runtimes**: `bash` (Git Bash, default; `login: true`; `MSYS_NO_PATHCONV=1` default so `/flag` passes literally; use `cygpath -m`/`-w` for native args), `pwsh` (PowerShell 7), `python` (`-X utf8 -u`, `stdin` up to 1 MiB). Each invocation is a clean cold spawn; pass `cwd` for multi-root or external dirs.
 - **Compaction & digests (`exec`)**: Use `options.verify_compact` (`"always" | "on_fail" | "off"`) or `options.digest: true` for test/build/JSON/CSV summaries while retaining full output behind `log_id`. Also supports `filter_regex`, `tail_lines`, `tail_bytes`, `max_output_bytes`, `merge_stderr`, `strip_ansi`, and `encoding` (`auto`/`utf-16le`/`gb18030`).
 - **Parallel DAGs (`exec_batch`)**: Run `2–16` commands concurrently (`concurrency`, `fail_fast`) or chain dependencies via `id`, `after`, and `after_any`. Downstream steps read upstream results via `$OUT_<id>` (decoded UTF-8) or `$FILE_<id>` (set `raw_file: true` for exact bytes).
-- **Log paging (`log_read`)**: Page retained `log_id` streams (`stream: "stdout" | "stderr" | "combined"`, `offset_bytes`, `options` including `max_matches` + `tail_lines` + `filter_regex`, `verify_compact`, `digest`, `encoding`). Follow `read_hint` lines rather than guessing offsets.
+- **Log paging (`log_read`)**: Page retained `log_id` streams (`stream: "stdout" | "stderr" | "both"`, `offset_bytes`, `options` including `max_matches` + `tail_lines` + `filter_regex`, `verify_compact`, `digest`, `encoding`). Follow `read_hint` lines rather than guessing offsets.
 - **Safety gate & `HOST_APPROVAL_REQUIRED`**: High-risk/irreversible commands (`git push`, `reset --hard`, force deletes, protected/global config writes) or `ANTIGRAVITY_*` host-token commands return `HOST_APPROVAL_REQUIRED` — switch immediately to built-in `run_command` to trigger host confirmation. Long-lived background services/daemons also belong on `run_command` + `manage_task`.
 - **Output redaction & env**: `AGYRS_SHELL_REDACT_OUTPUT=1` is enabled by default to redact credentials/secrets in command output; `AGYRS_SHELL_SCRUB_ENV=0` by default (set `"1"` with `AGYRS_SHELL_PRESERVE_ENV` when scrubbed child env is required).
 - **Opt-in `job_*`**: `job_start`, `job_wait`, `job_list`, and `job_kill` are disabled unless enabled via `-ShellTools`. When present, continue handed-off `job_id`s with `job_wait` (never poll via `sleep`/`Start-Sleep`; explicit `timeout_ms` persists across handoff; retry `ready.text`/`ready.port` waits from the last safe byte offset).
