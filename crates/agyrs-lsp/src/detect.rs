@@ -1,0 +1,564 @@
+use crate::types::{LspDetectedServer, LspError, LspLanguage};
+use agyrs_core::paths::{canonicalize_best_effort, get_home_dir, rel_posix_under};
+use std::path::{Path, PathBuf};
+
+/// Resolves the project root for `file_or_dir` without crossing above `boundary_root`.
+pub fn find_project_root(file_or_dir: &Path, lang: LspLanguage, boundary_root: &Path) -> PathBuf {
+    let boundary = canonicalize_best_effort(boundary_root);
+    let canon = canonicalize_best_effort(file_or_dir);
+    let start_dir = if canon.is_file() {
+        canon.parent().unwrap_or(&boundary)
+    } else {
+        canon.as_path()
+    };
+
+    if rel_posix_under(&boundary, start_dir).is_none() {
+        return boundary;
+    }
+
+    let mut ancestors: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        if rel_posix_under(&boundary, dir).is_none() {
+            break;
+        }
+        ancestors.push(dir.to_path_buf());
+        if dir == boundary {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    match lang {
+        LspLanguage::Rust => {
+            let mut nearest_manifest: Option<PathBuf> = None;
+            for dir in &ancestors {
+                let manifest = dir.join("Cargo.toml");
+                if manifest.is_file() {
+                    if nearest_manifest.is_none() {
+                        nearest_manifest = Some(dir.clone());
+                    }
+                    if let Ok(text) = std::fs::read_to_string(&manifest)
+                        && text.contains("[workspace]")
+                    {
+                        return dir.clone();
+                    }
+                }
+            }
+            nearest_manifest.unwrap_or(boundary)
+        }
+        LspLanguage::TypeScript => {
+            for marker in ["tsconfig.json", "jsconfig.json"] {
+                if let Some(found) = ancestors.iter().find(|d| d.join(marker).is_file()) {
+                    return found.clone();
+                }
+            }
+            if let Some(found) = ancestors.iter().find(|d| d.join("package.json").is_file()) {
+                return found.clone();
+            }
+            boundary
+        }
+        LspLanguage::Python => {
+            for marker in [
+                "pyrightconfig.json",
+                "pyproject.toml",
+                "setup.py",
+                "setup.cfg",
+            ] {
+                if let Some(found) = ancestors.iter().find(|d| d.join(marker).is_file()) {
+                    return found.clone();
+                }
+            }
+            boundary
+        }
+        LspLanguage::Go => {
+            if let Some(found) = ancestors.iter().rev().find(|d| d.join("go.work").is_file()) {
+                return found.clone();
+            }
+            if let Some(found) = ancestors.iter().find(|d| d.join("go.mod").is_file()) {
+                return found.clone();
+            }
+            boundary
+        }
+    }
+}
+
+pub fn candidate_specs(lang: LspLanguage) -> &'static [(&'static str, &'static [&'static str])] {
+    match lang {
+        LspLanguage::Rust => &[("rust-analyzer", &[])],
+        LspLanguage::TypeScript => &[("typescript-language-server", &["--stdio"])],
+        LspLanguage::Python => &[
+            ("basedpyright-langserver", &["--stdio"]),
+            ("pyright-langserver", &["--stdio"]),
+        ],
+        LspLanguage::Go => &[("gopls", &[])],
+    }
+}
+
+/// Resolves the executable (and unwrapped Windows `.cmd` node target when applicable) for `lang`.
+pub fn resolve_language_server(
+    lang: LspLanguage,
+    project_root: &Path,
+) -> Result<LspDetectedServer, LspError> {
+    let specs = candidate_specs(lang);
+
+    if let Some(raw_override) = std::env::var_os(lang.env_override_var()) {
+        let trimmed = raw_override.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            let default_args: Vec<String> = specs
+                .first()
+                .map(|(_, args)| args.iter().map(|s| (*s).to_string()).collect())
+                .unwrap_or_default();
+            return resolve_explicit_override(lang, &trimmed, default_args, project_root);
+        }
+    }
+
+    let search_dirs = build_search_dirs(lang, project_root);
+    if lang == LspLanguage::TypeScript {
+        return resolve_typescript_server(project_root, &search_dirs);
+    }
+    for (bin_name, extra_args) in specs {
+        if let Some(exe_path) = find_windows_executable_in_dirs(bin_name, &search_dirs) {
+            let base_args: Vec<String> = extra_args.iter().map(|s| (*s).to_string()).collect();
+            return finalize_launch_spec(lang, bin_name, exe_path, base_args, project_root);
+        }
+    }
+
+    let tried = specs
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(LspError::ServerNotInstalled {
+        language: lang.as_str().to_string(),
+        tried,
+    })
+}
+
+fn resolve_typescript_server(
+    project_root: &Path,
+    search_dirs: &[PathBuf],
+) -> Result<LspDetectedServer, LspError> {
+    let ts_ls_exe = find_windows_executable_in_dirs("typescript-language-server", search_dirs);
+    let tsserver = find_tsserver_js(project_root, ts_ls_exe.as_deref());
+
+    if let Some(ref exe_path) = ts_ls_exe
+        && let Some((tsserver_path, is_local)) = tsserver
+    {
+        let mut srv = finalize_launch_spec(
+            LspLanguage::TypeScript,
+            "typescript-language-server",
+            exe_path.clone(),
+            vec!["--stdio".to_string()],
+            project_root,
+        )?;
+        if !is_local {
+            srv.tsserver_path = Some(tsserver_path);
+        }
+        return Ok(srv);
+    }
+
+    if let Some(tsgo) = find_windows_executable_in_dirs("tsgo", search_dirs) {
+        return finalize_launch_spec(
+            LspLanguage::TypeScript,
+            "tsgo",
+            tsgo,
+            vec!["--lsp".to_string(), "--stdio".to_string()],
+            project_root,
+        );
+    }
+
+    if let Some(native_tsc) = find_native_ts_lsp_exe(project_root) {
+        return finalize_launch_spec(
+            LspLanguage::TypeScript,
+            "typescript-native-lsp",
+            native_tsc,
+            vec!["--lsp".to_string(), "--stdio".to_string()],
+            project_root,
+        );
+    }
+
+    if let Some(exe_path) = ts_ls_exe {
+        return finalize_launch_spec(
+            LspLanguage::TypeScript,
+            "typescript-language-server",
+            exe_path,
+            vec!["--stdio".to_string()],
+            project_root,
+        );
+    }
+
+    Err(LspError::ServerNotInstalled {
+        language: LspLanguage::TypeScript.as_str().to_string(),
+        tried: "typescript-language-server, tsgo, typescript-native-lsp".to_string(),
+    })
+}
+
+fn find_tsserver_js(project_root: &Path, ts_ls_exe: Option<&Path>) -> Option<(PathBuf, bool)> {
+    let local = project_root
+        .join("node_modules")
+        .join("typescript")
+        .join("lib")
+        .join("tsserver.js");
+    if local.is_file() {
+        return Some((local, true));
+    }
+    if let Some(exe) = ts_ls_exe
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir
+            .join("node_modules")
+            .join("typescript")
+            .join("lib")
+            .join("tsserver.js");
+        if sibling.is_file() {
+            return Some((sibling, false));
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let global = PathBuf::from(appdata)
+            .join("npm")
+            .join("node_modules")
+            .join("typescript")
+            .join("lib")
+            .join("tsserver.js");
+        if global.is_file() {
+            return Some((global, false));
+        }
+    }
+    None
+}
+
+fn find_native_ts_lsp_exe(project_root: &Path) -> Option<PathBuf> {
+    let mut bases = vec![project_root.to_path_buf()];
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        bases.push(PathBuf::from(appdata).join("npm"));
+    }
+    for base in bases {
+        for arch in ["typescript-win32-x64", "typescript-win32-arm64"] {
+            for rel in [
+                base.join("node_modules")
+                    .join("typescript")
+                    .join("node_modules")
+                    .join("@typescript")
+                    .join(arch)
+                    .join("lib")
+                    .join("tsc.exe"),
+                base.join("node_modules")
+                    .join("@typescript")
+                    .join(arch)
+                    .join("lib")
+                    .join("tsc.exe"),
+            ] {
+                if rel.is_file() {
+                    return Some(rel);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_explicit_path(
+    lang: LspLanguage,
+    exe_or_script: &Path,
+    project_root: &Path,
+) -> Result<LspDetectedServer, LspError> {
+    let specs = candidate_specs(lang);
+    let base_args: Vec<String> = specs
+        .first()
+        .map(|(_, args)| args.iter().map(|s| (*s).to_string()).collect())
+        .unwrap_or_default();
+    let server_name = exe_or_script
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(lang.as_str())
+        .to_string();
+    finalize_launch_spec(
+        lang,
+        &server_name,
+        exe_or_script.to_path_buf(),
+        base_args,
+        project_root,
+    )
+}
+
+/// Probes all supported languages under `workspace_root` without launching processes.
+pub fn detect_available_servers(
+    workspace_root: &Path,
+) -> Vec<(LspLanguage, Option<LspDetectedServer>)> {
+    [
+        LspLanguage::Rust,
+        LspLanguage::TypeScript,
+        LspLanguage::Python,
+        LspLanguage::Go,
+    ]
+    .into_iter()
+    .map(|lang| {
+        let root = find_project_root(workspace_root, lang, workspace_root);
+        let detected = resolve_language_server(lang, &root).ok();
+        (lang, detected)
+    })
+    .collect()
+}
+
+fn resolve_explicit_override(
+    lang: LspLanguage,
+    raw: &str,
+    base_args: Vec<String>,
+    project_root: &Path,
+) -> Result<LspDetectedServer, LspError> {
+    let candidate = PathBuf::from(raw);
+    if candidate.components().count() > 1 || candidate.is_absolute() {
+        if !candidate.is_file() {
+            return Err(LspError::ServerNotInstalled {
+                language: lang.as_str().to_string(),
+                tried: raw.to_string(),
+            });
+        }
+        let server_name = candidate
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(lang.as_str())
+            .to_string();
+        return finalize_launch_spec(lang, &server_name, candidate, base_args, project_root);
+    }
+
+    let search_dirs = build_search_dirs(lang, project_root);
+    if let Some(exe_path) = find_windows_executable_in_dirs(raw, &search_dirs) {
+        return finalize_launch_spec(lang, raw, exe_path, base_args, project_root);
+    }
+    Err(LspError::ServerNotInstalled {
+        language: lang.as_str().to_string(),
+        tried: raw.to_string(),
+    })
+}
+
+fn finalize_launch_spec(
+    language: LspLanguage,
+    server_name: &str,
+    exe_path: PathBuf,
+    base_args: Vec<String>,
+    project_root: &Path,
+) -> Result<LspDetectedServer, LspError> {
+    let ext = exe_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("mjs" | "js" | "cjs") => {
+            let node =
+                find_node_executable(exe_path.parent()).ok_or_else(|| LspError::SpawnFailed {
+                    server: server_name.to_string(),
+                    reason: "node.exe not found on PATH to run JS LSP script".to_string(),
+                })?;
+            let mut args = vec![exe_path.to_string_lossy().into_owned()];
+            args.extend(base_args);
+            Ok(LspDetectedServer {
+                language,
+                server_name: server_name.to_string(),
+                program: node,
+                args,
+                project_root: project_root.to_path_buf(),
+                unwrapped_shim: Some(exe_path),
+                tsserver_path: None,
+            })
+        }
+        Some("cmd" | "bat") => {
+            if let Some((node, script)) = unwrap_npm_cmd_shim(&exe_path) {
+                let mut args = vec![script.to_string_lossy().into_owned()];
+                args.extend(base_args);
+                return Ok(LspDetectedServer {
+                    language,
+                    server_name: server_name.to_string(),
+                    program: node,
+                    args,
+                    project_root: project_root.to_path_buf(),
+                    unwrapped_shim: Some(exe_path),
+                    tsserver_path: None,
+                });
+            }
+            let comspec = std::env::var_os("COMSPEC")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+            let mut args = vec![
+                "/d".to_string(),
+                "/s".to_string(),
+                "/c".to_string(),
+                exe_path.to_string_lossy().into_owned(),
+            ];
+            args.extend(base_args);
+            Ok(LspDetectedServer {
+                language,
+                server_name: server_name.to_string(),
+                program: comspec,
+                args,
+                project_root: project_root.to_path_buf(),
+                unwrapped_shim: None,
+                tsserver_path: None,
+            })
+        }
+        _ => Ok(LspDetectedServer {
+            language,
+            server_name: server_name.to_string(),
+            program: exe_path,
+            args: base_args,
+            project_root: project_root.to_path_buf(),
+            unwrapped_shim: None,
+            tsserver_path: None,
+        }),
+    }
+}
+
+/// Parses standard npm-generated `.cmd` shims containing `"%dp0%\node_modules\...\file.(m|c)?js"`.
+pub fn unwrap_npm_cmd_shim(cmd_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let shim_dir = cmd_path.parent()?;
+    let content = std::fs::read_to_string(cmd_path).ok()?;
+    let script_rel = extract_dp0_js_target(&content)?;
+    let script_abs = canonicalize_best_effort(&shim_dir.join(script_rel));
+    if !script_abs.is_file() {
+        return None;
+    }
+    let node = find_node_executable(Some(shim_dir))?;
+    Some((node, script_abs))
+}
+
+fn extract_dp0_js_target(shim_text: &str) -> Option<String> {
+    for marker in ["%dp0%\\", "%dp0%/", "%~dp0\\", "%~dp0"] {
+        if let Some(idx) = shim_text.find(marker) {
+            let after = &shim_text[idx + marker.len()..];
+            let end = after.find(['"', '\'', '\r', '\n'])?;
+            let rel = after[..end].trim();
+            let lower = rel.to_ascii_lowercase();
+            if (lower.ends_with(".mjs") || lower.ends_with(".js") || lower.ends_with(".cjs"))
+                && !rel.contains('%')
+            {
+                return Some(rel.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_node_executable(preferred_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = preferred_dir {
+        let sibling = dir.join("node.exe");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("node.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn build_search_dirs(lang: LspLanguage, project_root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    match lang {
+        LspLanguage::TypeScript => dirs.push(project_root.join("node_modules").join(".bin")),
+        LspLanguage::Python => {
+            dirs.push(project_root.join(".venv").join("Scripts"));
+            dirs.push(project_root.join("venv").join("Scripts"));
+            dirs.push(project_root.join("node_modules").join(".bin"));
+        }
+        LspLanguage::Rust | LspLanguage::Go => {}
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(home) = get_home_dir() {
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join("go").join("bin"));
+        dirs.push(home.join(".local").join("bin"));
+    }
+    dirs
+}
+
+fn find_windows_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let has_known_ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "exe" | "cmd" | "bat" | "mjs" | "js" | "cjs"
+            )
+        });
+
+    for dir in dirs {
+        if has_known_ext {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+            continue;
+        }
+        for ext in [".exe", ".cmd", ".bat"] {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn unwrap_npm_cmd_shim_extracts_js_target_with_sibling_node() {
+        let dir = std::env::temp_dir().join(format!("agyrs-lsp-shim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mod_dir = dir.join("node_modules").join("demo-lsp");
+        fs::create_dir_all(&mod_dir).expect("create mod dir");
+        fs::write(dir.join("node.exe"), b"").expect("create fake node");
+        fs::write(mod_dir.join("cli.mjs"), b"// mock").expect("create cli.mjs");
+        let shim = dir.join("demo-lsp.cmd");
+        fs::write(
+            &shim,
+            "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\demo-lsp\\cli.mjs\" %*\r\n",
+        )
+        .expect("write shim");
+
+        let (node, script) = unwrap_npm_cmd_shim(&shim).expect("unwrap npm shim");
+        assert!(node.ends_with("node.exe"));
+        assert!(script.ends_with("cli.mjs"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_executable_lookup_ignores_extensionless_sh_wrapper() {
+        let dir = std::env::temp_dir().join(format!("agyrs-lsp-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(dir.join("typescript-language-server"), b"#!/bin/sh\n").expect("sh shim");
+        fs::write(dir.join("typescript-language-server.cmd"), b"@ECHO off\n").expect("cmd shim");
+
+        let found = find_windows_executable_in_dirs(
+            "typescript-language-server",
+            std::slice::from_ref(&dir),
+        )
+        .expect("find .cmd");
+        assert_eq!(
+            found.file_name().and_then(|s| s.to_str()),
+            Some("typescript-language-server.cmd")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

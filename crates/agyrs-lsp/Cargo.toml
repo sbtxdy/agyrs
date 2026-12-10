@@ -1,0 +1,22 @@
+[package]
+name = "agyrs-lsp"
+description = "On-demand lazy multi-language LSP proxy (rust-analyzer, typescript-language-server, pyright/basedpyright, gopls) for agyrs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agyrs-core.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

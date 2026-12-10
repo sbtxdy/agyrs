@@ -1,0 +1,552 @@
+use crate::client::LspClient;
+use crate::detect::{
+    detect_available_servers, find_project_root, resolve_explicit_path, resolve_language_server,
+};
+use crate::types::{
+    LspDetectedServer, LspDiagnostic, LspError, LspLanguage, LspLocation, LspRenamePlan,
+    LspServerState, LspServerStatusSnapshot, LspStatusSnapshot,
+};
+use agyrs_core::env_flags::env_var_is_truthy;
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+const DEFAULT_MAX_SERVERS: usize = 4;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn is_lsp_disabled() -> bool {
+    env_var_is_truthy("AGYRS_LSP_DISABLE")
+}
+
+struct ManagedSlot {
+    init_lock: AsyncMutex<()>,
+    client: Mutex<Option<Arc<LspClient>>>,
+    state: Mutex<LspServerState>,
+    last_error: Mutex<Option<String>>,
+    server_name: Mutex<String>,
+    last_used_tick: AtomicU64,
+    last_used_at: Mutex<Instant>,
+}
+
+impl ManagedSlot {
+    fn new(server_name: String, tick: u64) -> Self {
+        Self {
+            init_lock: AsyncMutex::new(()),
+            client: Mutex::new(None),
+            state: Mutex::new(LspServerState::Stopped),
+            last_error: Mutex::new(None),
+            server_name: Mutex::new(server_name),
+            last_used_tick: AtomicU64::new(tick),
+            last_used_at: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn touch(&self, tick: u64) {
+        self.last_used_tick.store(tick, Ordering::Relaxed);
+        *self.last_used_at.lock() = Instant::now();
+    }
+}
+
+/// Manages lazily started per-project/language LSP servers with LRU eviction and idle shutdown.
+pub struct LspManager {
+    slots: Mutex<HashMap<(PathBuf, LspLanguage), Arc<ManagedSlot>>>,
+    tick: AtomicU64,
+    max_servers: usize,
+    idle_timeout: Duration,
+    force_disabled: bool,
+    bin_overrides: HashMap<LspLanguage, PathBuf>,
+}
+
+impl LspManager {
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<LspManager> = OnceLock::new();
+        GLOBAL.get_or_init(Self::from_env)
+    }
+
+    pub fn new_ephemeral() -> Self {
+        Self::with_limits(
+            DEFAULT_MAX_SERVERS,
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+        )
+    }
+
+    pub fn from_env() -> Self {
+        let max_servers = std::env::var("AGYRS_LSP_MAX_SERVERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 16))
+            .unwrap_or(DEFAULT_MAX_SERVERS);
+        let idle_secs = std::env::var("AGYRS_LSP_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(5, 86_400))
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
+        Self::with_limits(max_servers, Duration::from_secs(idle_secs))
+    }
+
+    pub fn with_limits(max_servers: usize, idle_timeout: Duration) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            tick: AtomicU64::new(1),
+            max_servers: max_servers.max(1),
+            idle_timeout,
+            force_disabled: false,
+            bin_overrides: HashMap::new(),
+        }
+    }
+
+    pub fn with_overrides(
+        max_servers: usize,
+        idle_timeout: Duration,
+        force_disabled: bool,
+        bin_overrides: HashMap<LspLanguage, PathBuf>,
+    ) -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            tick: AtomicU64::new(1),
+            max_servers: max_servers.max(1),
+            idle_timeout,
+            force_disabled,
+            bin_overrides,
+        }
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.force_disabled || is_lsp_disabled()
+    }
+
+    fn resolve_server_for_slot(
+        &self,
+        lang: LspLanguage,
+        project_root: &Path,
+    ) -> Result<LspDetectedServer, LspError> {
+        if let Some(override_path) = self.bin_overrides.get(&lang) {
+            return resolve_explicit_path(lang, override_path, project_root);
+        }
+        resolve_language_server(lang, project_root)
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn get_or_start_client(
+        &self,
+        project_root: &Path,
+        lang: LspLanguage,
+        start_timeout: Duration,
+    ) -> Result<Arc<LspClient>, LspError> {
+        if self.is_disabled() {
+            return Err(LspError::Disabled);
+        }
+        self.evict_idle_clients().await;
+
+        let canon_root = canonicalize_best_effort(project_root);
+        let key = (canon_root.clone(), lang);
+        let tick = self.next_tick();
+
+        let slot = {
+            let mut map = self.slots.lock();
+            if let Some(existing) = map.get(&key) {
+                existing.touch(tick);
+                Arc::clone(existing)
+            } else {
+                let created = Arc::new(ManagedSlot::new(lang.as_str().to_string(), tick));
+                map.insert(key.clone(), Arc::clone(&created));
+                created
+            }
+        };
+
+        let fast_client = slot.client.lock().as_ref().cloned();
+        if let Some(existing_client) = fast_client
+            && !existing_client.is_dead()
+        {
+            slot.touch(self.next_tick());
+            return Ok(existing_client);
+        }
+
+        let _init_guard = slot.init_lock.lock().await;
+        let locked_client = slot.client.lock().as_ref().cloned();
+        if let Some(existing_client) = locked_client
+            && !existing_client.is_dead()
+        {
+            slot.touch(self.next_tick());
+            return Ok(existing_client);
+        }
+
+        let detected = self.resolve_server_for_slot(lang, &canon_root)?;
+        *slot.server_name.lock() = detected.server_name.clone();
+        *slot.state.lock() = LspServerState::Starting;
+        *slot.last_error.lock() = None;
+
+        match LspClient::start(detected, start_timeout).await {
+            Ok(client) => {
+                *slot.client.lock() = Some(Arc::clone(&client));
+                *slot.state.lock() = LspServerState::Ready;
+                slot.touch(self.next_tick());
+                self.enforce_lru_limit(&key).await;
+                Ok(client)
+            }
+            Err(err) => {
+                *slot.client.lock() = None;
+                *slot.state.lock() = LspServerState::Failed;
+                *slot.last_error.lock() = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn evict_idle_clients(&self) {
+        let now = Instant::now();
+        let victims: Vec<Arc<LspClient>> = {
+            let map = self.slots.lock();
+            let mut out = Vec::new();
+            for slot in map.values() {
+                let expired =
+                    now.saturating_duration_since(*slot.last_used_at.lock()) >= self.idle_timeout;
+                if expired && let Some(client) = slot.client.lock().take() {
+                    *slot.state.lock() = LspServerState::Stopped;
+                    out.push(client);
+                }
+            }
+            out
+        };
+        for client in victims {
+            client.shutdown().await;
+        }
+    }
+
+    async fn enforce_lru_limit(&self, keep_key: &(PathBuf, LspLanguage)) {
+        let victims: Vec<Arc<LspClient>> = {
+            let map = self.slots.lock();
+            let mut active: Vec<(&(PathBuf, LspLanguage), u64, &Arc<ManagedSlot>)> = map
+                .iter()
+                .filter_map(|(k, slot)| {
+                    if slot.client.lock().as_ref().is_some_and(|c| !c.is_dead()) {
+                        Some((k, slot.last_used_tick.load(Ordering::Relaxed), slot))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if active.len() <= self.max_servers {
+                Vec::new()
+            } else {
+                active.sort_by_key(|(_, tick, _)| *tick);
+                let mut excess = active.len() - self.max_servers;
+                let mut evicted = Vec::new();
+                for (k, _, slot) in active {
+                    if excess == 0 {
+                        break;
+                    }
+                    if k == keep_key {
+                        continue;
+                    }
+                    if let Some(client) = slot.client.lock().take() {
+                        *slot.state.lock() = LspServerState::Stopped;
+                        evicted.push(client);
+                        excess -= 1;
+                    }
+                }
+                evicted
+            }
+        };
+        for client in victims {
+            client.shutdown().await;
+        }
+    }
+
+    /// Queries diagnostics for a single file, returning `(server_name, diagnostics)`.
+    pub async fn diagnostics_for_file(
+        &self,
+        file: &Path,
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<(String, Vec<LspDiagnostic>), LspError> {
+        let lang = LspLanguage::from_path(file)
+            .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
+        let project_root = find_project_root(file, lang, boundary_root);
+        let client = self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .await?;
+        let server_name = client.detected().server_name.clone();
+        let diags = client
+            .diagnostics(file, timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT))
+            .await?;
+        Ok((server_name, diags))
+    }
+
+    /// Queries semantic references at 0-based `(line0, utf8_byte_col0)` returning `(server_name, locations)`.
+    pub async fn references_at(
+        &self,
+        file: &Path,
+        pos0: (u32, u32),
+        include_declaration: bool,
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<(String, Vec<LspLocation>), LspError> {
+        let lang = LspLanguage::from_path(file)
+            .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
+        let project_root = find_project_root(file, lang, boundary_root);
+        let client = self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .await?;
+        let server_name = client.detected().server_name.clone();
+        let locs = client
+            .references(
+                file,
+                pos0.0,
+                pos0.1,
+                include_declaration,
+                timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
+            )
+            .await?;
+        Ok((server_name, locs))
+    }
+
+    /// Computes a CAS-ready cross-file rename plan using LSP `prepareRename` + `rename`.
+    pub async fn prepare_and_rename(
+        &self,
+        file: &Path,
+        pos0: (u32, u32),
+        new_name: &str,
+        allowed_roots: &[PathBuf],
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<LspRenamePlan, LspError> {
+        let lang = LspLanguage::from_path(file)
+            .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
+        let project_root = find_project_root(file, lang, boundary_root);
+        let client = self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .await?;
+        client
+            .prepare_and_rename(
+                file,
+                pos0.0,
+                pos0.1,
+                new_name,
+                allowed_roots,
+                timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
+            )
+            .await
+    }
+
+    pub async fn warmup(
+        &self,
+        workspace_root: &Path,
+        lang: LspLanguage,
+    ) -> Result<LspServerStatusSnapshot, LspError> {
+        let project_root = find_project_root(workspace_root, lang, workspace_root);
+        let _client = self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .await?;
+        Ok(self.snapshot_for_slot(&project_root, lang))
+    }
+
+    pub async fn restart(
+        &self,
+        workspace_root: &Path,
+        lang: LspLanguage,
+    ) -> Result<LspServerStatusSnapshot, LspError> {
+        let project_root = find_project_root(workspace_root, lang, workspace_root);
+        self.stop(&project_root, lang).await;
+        self.warmup(&project_root, lang).await
+    }
+
+    pub async fn stop(&self, workspace_root: &Path, lang: LspLanguage) -> bool {
+        let canon_root = canonicalize_best_effort(workspace_root);
+        let found = {
+            let map = self.slots.lock();
+            map.iter()
+                .filter_map(|((slot_root, slot_lang), slot)| {
+                    if *slot_lang == lang
+                        && (slot_root == &canon_root
+                            || rel_posix_under(&canon_root, slot_root).is_some())
+                    {
+                        slot.client.lock().take().map(|c| (Arc::clone(slot), c))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let stopped = !found.is_empty();
+        for (slot, client) in found {
+            *slot.state.lock() = LspServerState::Stopped;
+            client.shutdown().await;
+        }
+        stopped
+    }
+
+    pub async fn notify_paths_changed(&self, paths: &[PathBuf]) {
+        if paths.is_empty() || self.is_disabled() {
+            return;
+        }
+        let active_clients: Vec<(PathBuf, Arc<LspClient>)> = {
+            let map = self.slots.lock();
+            map.iter()
+                .filter_map(|((root, _), slot)| {
+                    slot.client
+                        .lock()
+                        .as_ref()
+                        .filter(|c| !c.is_dead())
+                        .map(|c| (root.clone(), Arc::clone(c)))
+                })
+                .collect()
+        };
+        for (root, client) in active_clients {
+            let matching: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| {
+                    let canon = canonicalize_best_effort(p);
+                    rel_posix_under(&root, &canon).is_some()
+                })
+                .cloned()
+                .collect();
+            if !matching.is_empty() {
+                client.notify_files_changed(&matching).await;
+            }
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let clients: Vec<(Arc<ManagedSlot>, Arc<LspClient>)> = {
+            let map = self.slots.lock();
+            map.values()
+                .filter_map(|slot| slot.client.lock().take().map(|c| (Arc::clone(slot), c)))
+                .collect()
+        };
+        let futures = clients.into_iter().map(|(slot, client)| async move {
+            *slot.state.lock() = LspServerState::Stopped;
+            client.shutdown().await;
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(2_500), futures_join(futures)).await;
+    }
+
+    pub fn status_snapshot(&self, workspace_roots: &[PathBuf]) -> LspStatusSnapshot {
+        let disabled = self.is_disabled();
+        let mut servers: Vec<LspServerStatusSnapshot> = Vec::new();
+        let mut seen_keys: Vec<(PathBuf, LspLanguage)> = Vec::new();
+
+        {
+            let map = self.slots.lock();
+            for ((root, lang), slot) in map.iter() {
+                seen_keys.push((root.clone(), *lang));
+                servers.push(build_slot_snapshot(root, *lang, slot));
+            }
+        }
+
+        for ws_root in workspace_roots {
+            let canon_ws = canonicalize_best_effort(ws_root);
+            for (lang, detected_opt) in detect_available_servers(&canon_ws) {
+                let proj_root = detected_opt
+                    .as_ref()
+                    .map_or_else(|| canon_ws.clone(), |d| d.project_root.clone());
+                let already_listed = seen_keys.iter().any(|(r, l)| {
+                    *l == lang && (r == &proj_root || rel_posix_under(&canon_ws, r).is_some())
+                });
+                if already_listed {
+                    continue;
+                }
+                let server_name = detected_opt
+                    .as_ref()
+                    .map_or_else(|| lang.as_str().to_string(), |d| d.server_name.clone());
+                servers.push(LspServerStatusSnapshot {
+                    language: lang,
+                    server_name,
+                    project_root: to_posix_path(&proj_root.to_string_lossy()),
+                    installed: detected_opt.is_some(),
+                    state: LspServerState::Stopped,
+                    last_error: None,
+                    open_documents: 0,
+                    active_progress_tokens: 0,
+                    pid: None,
+                });
+            }
+        }
+
+        servers.sort_by(|a, b| {
+            a.project_root
+                .cmp(&b.project_root)
+                .then(a.language.cmp(&b.language))
+        });
+        LspStatusSnapshot {
+            disabled,
+            max_servers: self.max_servers,
+            idle_timeout_secs: self.idle_timeout.as_secs(),
+            servers,
+        }
+    }
+
+    fn snapshot_for_slot(&self, project_root: &Path, lang: LspLanguage) -> LspServerStatusSnapshot {
+        let canon = canonicalize_best_effort(project_root);
+        let map = self.slots.lock();
+        if let Some(slot) = map.get(&(canon.clone(), lang)) {
+            return build_slot_snapshot(&canon, lang, slot);
+        }
+        LspServerStatusSnapshot {
+            language: lang,
+            server_name: lang.as_str().to_string(),
+            project_root: to_posix_path(&canon.to_string_lossy()),
+            installed: resolve_language_server(lang, &canon).is_ok(),
+            state: LspServerState::Stopped,
+            last_error: None,
+            open_documents: 0,
+            active_progress_tokens: 0,
+            pid: None,
+        }
+    }
+}
+
+fn build_slot_snapshot(
+    project_root: &Path,
+    lang: LspLanguage,
+    slot: &ManagedSlot,
+) -> LspServerStatusSnapshot {
+    let client_opt = slot.client.lock().clone();
+    let installed = resolve_language_server(lang, project_root).is_ok() || client_opt.is_some();
+    let (state, open_documents, active_progress_tokens, pid) = match client_opt {
+        Some(client) if !client.is_dead() => {
+            let progress = client.active_progress_count();
+            let state = if progress > 0 {
+                LspServerState::Indexing
+            } else {
+                LspServerState::Ready
+            };
+            (state, client.open_doc_count(), progress, client.pid())
+        }
+        Some(_) => (LspServerState::Failed, 0, 0, None),
+        None => (*slot.state.lock(), 0, 0, None),
+    };
+    LspServerStatusSnapshot {
+        language: lang,
+        server_name: slot.server_name.lock().clone(),
+        project_root: to_posix_path(&project_root.to_string_lossy()),
+        installed,
+        state,
+        last_error: slot.last_error.lock().clone(),
+        open_documents,
+        active_progress_tokens,
+        pid,
+    }
+}
+
+async fn futures_join<I, F>(futures: I)
+where
+    I: IntoIterator<Item = F>,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    for fut in futures {
+        set.spawn(fut);
+    }
+    while set.join_next().await.is_some() {}
+}

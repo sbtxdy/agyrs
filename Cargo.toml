@@ -8,6 +8,7 @@ members = [
   "crates/agyrs-edits",
   "crates/agyrs-snapshot",
   "crates/agyrs-analyze",
+  "crates/agyrs-lsp",
   "crates/agyrs-mcp",
   "crates/agyrs-shell",
   "crates/agyrs-win32",
@@ -54,6 +55,7 @@ agyrs-outline = { version = "4.1.0", path = "crates/agyrs-outline" }
 agyrs-edits = { version = "4.1.0", path = "crates/agyrs-edits" }
 agyrs-snapshot = { version = "4.1.0", path = "crates/agyrs-snapshot" }
 agyrs-analyze = { version = "4.1.0", path = "crates/agyrs-analyze" }
+agyrs-lsp = { version = "4.1.0", path = "crates/agyrs-lsp" }
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "io-std", "io-util", "process", "time", "sync", "macros", "fs"] }
 rayon = "1.12"

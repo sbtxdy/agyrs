@@ -27,6 +27,7 @@ const CODE_ENGINE_CRATES = [
   "agyrs-edits",
   "agyrs-snapshot",
   "agyrs-analyze",
+  "agyrs-lsp",
   "agyrs-mcp",
 ];
 const CODE_ENGINE_CRATE_SET = new Set(CODE_ENGINE_CRATES);
@@ -233,6 +234,8 @@ const OWNED_SPAWN_LOOPS = new Map([
   ["agyrs-app/src/supervisor/mod.rs:run_proxy", "one host reader per proxy connection"],
   ["agyrs-app/src/supervisor/worker.rs:spawn_worker_reader", "one stream per worker generation"],
   ["agyrs-core/src/mcp_proto/mod.rs:run_with_output_shutdown", "one framed writer per transport"],
+  ["agyrs-lsp/src/transport.rs:spawn_stdout_reader", "one framed JSON-RPC reader per LSP child stdout"],
+  ["agyrs-lsp/src/transport.rs:spawn_stderr_reader", "one bounded ring stderr reader per LSP child"],
   ["agyrs-mcp/src/ipc/client.rs:notify_external_writes_in_dir", "finite invalidation chunks"],
   ["agyrs-shell/src/session/foreground.rs:finish_in_flight", "one descendant observer per handle"],
   ["agyrs-snapshot/src/tree.rs:prefetch_subdirs_parallel", "scoped workers process a finite tree"],
@@ -2313,69 +2316,186 @@ function checkDocDriftAndOrphans() {
     ...allScripts.filter((p) => toPosix(p) !== "scripts/check-hygiene.mjs"),
     ...walkFiles(path.join(ROOT, ".github", "ISSUE_TEMPLATE"), (_, n) => /\.ya?ml$/i.test(n)),
   ];
-  const stalePatterns = [
-    {
-      re: /\bcargo\s+test\s+--test\s+(?:architecture|contract_snapshot)\b/,
-      fix: "Pass `-p agyrs-shell` (e.g. `cargo test -p agyrs-shell --test architecture`) so the command works from workspace root.",
-    },
-    {
-      re: /\bcargo\s+test(?:\s+-p\s+agyrs-shell)?\s+win32::/,
-      fix: "Win32 FFI unit tests live in `agyrs-win32`; use `cargo test -p agyrs-win32`.",
-    },
-    {
-      re: /Windows Shell MCP server \(agyrs-shell\)/,
-      fix: "Windows uses the unified `agyrs` MCP service (`Unified Windows MCP server (agyrs)`).",
-    },
-    {
-      re: /(?<![A-Za-z0-9_/-])`src\/win32\/`/,
-      fix: "Win32 FFI lives in `crates/agyrs-win32/src/win32/`, not `src/win32/`.",
-    },
-    {
-      re: /diagnostics.*re-enabled on MCP/i,
-      fix: "Diagnostics are CLI-only (`agyrs doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
-    },
-    {
-      re: /\b(?:agyrs-code(?!-intel)|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
-      fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
-    },
-    {
-      re: /(?:skills\/agyrs-(?:recon|atomic-refactor|cli|shell)|skill:\/\/agyrs-(?:recon|atomic-refactor|cli|shell)|\bagyrs-(?:recon|atomic-refactor|cli|shell)-guide)\b/i,
-      fix: "Replace retired skill path/URI/guide references (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
-    },
-    {
-      re: /\bagyrs-(?:recon|atomic-refactor|cli)\b/i,
-      exclude: new Set(["scripts/sync-plugin.ps1", "scripts/verify-install.mjs"]),
-      fix: "Replace retired skill names (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
-    },
-    {
-      re: /\b(?:wsl[-_]doctor|WSL\s*2)\b|--check-wsl\b/i,
-      fix: "WSL 2 runtime and `wsl-doctor` were removed; describe only the 3 Windows runtimes (Git Bash, PowerShell 7, Python) and 3 CLI diagnostics (`doctor`, `port-listeners`, `file-locks`).",
-    },
-    {
-      re: /`(?:port_listeners|file_locks)`/,
-      only: new Set(["README.md", "README.zh-CN.md"]),
-      fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
-    },
-    {
-      re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec|maxChars|wordBoundary|outputMode|caseSensitive|dryRun|bestEffort|showDiff|rollbackOnVerifyFail|verifyTimeoutMs|maxVerifyChars|renameTo|endTarget|exportedOnly|withTests|withCallers|detectCycles|verifyCompact|tailLines|filterRegex)\b|\bverify\.cwd\b/,
-      fix: "Use v4 snake_case parameter names (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`, etc.) instead of retired v3 names.",
-    },
-  ];
 
   for (const targetFile of staleDocTargets) {
     const rel = toPosix(targetFile);
-    const lines = splitFileLines(readUtf8(targetFile));
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      for (const rule of stalePatterns) {
-        if (rule.exclude?.has(rel)) continue;
-        if (rule.only && !rule.only.has(rel)) continue;
-        if (rule.re.test(line)) {
-          addError("STALE_DOC_REF", `${rel}:${i + 1}: ${line.trim()}`, rule.fix);
-        }
+    for (const issue of checkDocDriftPatterns(rel, readUtf8(targetFile))) {
+      addError(issue.rule, issue.location, issue.fix);
+    }
+  }
+
+  // 6d. Ratchet stale wording and formatting slips in embedded CLI help, MCP schema, and crate metadata.
+  const helpPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "help.rs");
+  const toolsPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs");
+  const outlineCargoPath = path.join(ROOT, "crates", "agyrs-outline", "Cargo.toml");
+  if (fs.existsSync(helpPath) && fs.existsSync(toolsPath) && fs.existsSync(outlineCargoPath)) {
+    for (const issue of checkEmbeddedHelpAndSchemaDocs(
+      readUtf8(helpPath),
+      readUtf8(toolsPath),
+      readUtf8(outlineCargoPath)
+    )) {
+      addError(issue.rule, issue.location, issue.fix);
+    }
+  }
+}
+
+const STALE_DOC_PATTERNS = [
+  {
+    re: /\bcargo\s+test\s+--test\s+(?:architecture|contract_snapshot)\b/,
+    fix: "Pass `-p agyrs-shell` (e.g. `cargo test -p agyrs-shell --test architecture`) so the command works from workspace root.",
+  },
+  {
+    re: /\bcargo\s+test(?:\s+-p\s+agyrs-shell)?\s+win32::/,
+    fix: "Win32 FFI unit tests live in `agyrs-win32`; use `cargo test -p agyrs-win32`.",
+  },
+  {
+    re: /Windows Shell MCP server \(agyrs-shell\)/,
+    fix: "Windows uses the unified `agyrs` MCP service (`Unified Windows MCP server (agyrs)`).",
+  },
+  {
+    re: /(?<![A-Za-z0-9_/-])`src\/win32\/`/,
+    fix: "Win32 FFI lives in `crates/agyrs-win32/src/win32/`, not `src/win32/`.",
+  },
+  {
+    re: /diagnostics.*re-enabled on MCP/i,
+    fix: "Diagnostics are CLI-only (`agyrs doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
+  },
+  {
+    re: /\b(?:agyrs-code(?!-intel)|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
+    fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
+  },
+  {
+    re: /(?:skills\/agyrs-(?:recon|atomic-refactor|cli|shell)|skill:\/\/agyrs-(?:recon|atomic-refactor|cli|shell)|\bagyrs-(?:recon|atomic-refactor|cli|shell)-guide)\b/i,
+    fix: "Replace retired skill path/URI/guide references (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
+  },
+  {
+    re: /\bagyrs-(?:recon|atomic-refactor|cli)\b/i,
+    exclude: new Set(["scripts/sync-plugin.ps1", "scripts/verify-install.mjs"]),
+    fix: "Replace retired skill names (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
+  },
+  {
+    re: /\b(?:wsl[-_]doctor|WSL\s*2)\b|--check-wsl\b/i,
+    fix: "WSL 2 runtime and `wsl-doctor` were removed; describe only the 3 Windows runtimes (Git Bash, PowerShell 7, Python) and 3 CLI diagnostics (`doctor`, `port-listeners`, `file-locks`).",
+  },
+  {
+    re: /`(?:port_listeners|file_locks)`/,
+    only: new Set(["README.md", "README.zh-CN.md"]),
+    fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
+  },
+  {
+    re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec|maxChars|wordBoundary|outputMode|caseSensitive|dryRun|bestEffort|showDiff|rollbackOnVerifyFail|verifyTimeoutMs|maxVerifyChars|renameTo|endTarget|exportedOnly|withTests|withCallers|detectCycles|verifyCompact|tailLines|filterRegex)\b|\bverify\.cwd\b/,
+    fix: "Use v4 snake_case parameter names (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`, etc.) instead of retired v3 names.",
+  },
+  {
+    re: /\b3\s+(?:Eager|常驻)\s*\+\s*9\s+(?:Lazy|懒加载)\b/i,
+    exclude: new Set(["README.md", "README.zh-CN.md"]),
+    fix: "Default unified surface is 5 eager + 4 lazy (9 MCP tools, opt-in job_*).",
+  },
+  {
+    re: /\bAll\s+12\s+MCP\s+tools\b/i,
+    only: new Set(["SECURITY.md"]),
+    fix: "Catalog has 13 MCP tools (9 default + 4 opt-in job_*).",
+  },
+  {
+    re: /\bIn-memory\s+caches\s+only\b/i,
+    only: new Set(["SECURITY.md"]),
+    fix: "Document private external PLUGIN_DATA persistence (index-cache, checkpoints, spill files, hook-state) instead of claiming in-memory only.",
+  },
+  {
+    re: /enable\s+`?AGYRS_SHELL_SCRUB_ENV=1`?\s+by\s+default/i,
+    only: new Set(["SECURITY.md"]),
+    fix: "Plugin installs default to AGYRS_SHELL_REDACT_OUTPUT=1 and AGYRS_SHELL_SCRUB_ENV=0 (opt-in via -ScrubEnv).",
+  },
+  {
+    re: /\bagyrs\s+read\b[^\n]*(?:--start\b|--end\b|--symbol\b)/,
+    fix: "Use slice locators (`agyrs read <FILE>:N-M` or `<FILE>::<SYMBOL>`); `--start`/`--end`/`--symbol` do not exist.",
+  },
+  {
+    re: /\bstream:\s*"stdout"\s*\|\s*"stderr"\s*\|\s*"combined"/,
+    fix: '`log_read` stream enum is `"stdout" | "stderr" | "both"`, not `"combined"`.',
+  },
+  {
+    re: /# rev:<12hex>/,
+    fix: "`read_slices` emits `[rev:<12hex>, <N>L]` headers, not `# rev:<12hex>`.",
+  },
+  {
+    re: /\(`action`\s*\+\s*`target`(?:\s*\/\s*options)?\)/,
+    fix: "`analyze` uses `paths`/`symbol`/`focus` (strict closed schema with no `target` parameter).",
+  },
+];
+
+export function checkDocDriftPatterns(rel, text) {
+  const issues = [];
+  const lines = splitFileLines(text);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    for (const rule of STALE_DOC_PATTERNS) {
+      if (rule.exclude?.has(rel)) continue;
+      if (rule.only && !rule.only.has(rel)) continue;
+      if (rule.re.test(line)) {
+        issues.push({
+          rule: "STALE_DOC_REF",
+          location: `${rel}:${i + 1}: ${line.trim()}`,
+          fix: rule.fix,
+        });
       }
     }
   }
+  return issues;
+}
+
+export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSrc) {
+  const issues = [];
+  const helpLines = splitFileLines(helpSrc);
+  for (let i = 0; i < helpLines.length; i += 1) {
+    const line = helpLines[i];
+    if (/\\n\\\\$/.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "Remove stray trailing backslash after `\\n\\` in `help.rs` string literal.",
+      });
+    }
+    if (/--fuzzy[^\n]*CLI only/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "Update `agyrs search --fuzzy` help text to reflect MCP `type: \"fuzzy\"` support.",
+      });
+    }
+    if (/--format[^\n]*after commit/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "`--format` runs before commit in `apply_edits`; update help wording to `before commit`.",
+      });
+    }
+  }
+
+  const toolsLines = splitFileLines(toolsSrc);
+  for (let i = 0; i < toolsLines.length; i += 1) {
+    const line = toolsLines[i];
+    if (/"format"[^\n]*after commit/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/tools.rs:${i + 1}: ${line.trim()}`,
+        fix: "`apply_edits.format` formats planned writes before commit; update schema description.",
+      });
+    }
+  }
+
+  const cargoLines = splitFileLines(outlineCargoSrc);
+  for (let i = 0; i < cargoLines.length; i += 1) {
+    const line = cargoLines[i];
+    if (/lightweight \(12 formats\)/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-outline/Cargo.toml:${i + 1}: ${line.trim()}`,
+        fix: "Update `agyrs-outline` package description to `lightweight (14 formats)` (32 total languages).",
+      });
+    }
+  }
+  return issues;
 }
 
 function checkUtf8NoBomAndLf() {

@@ -437,6 +437,7 @@ const CODE_ENGINE_CRATES: &[&str] = &[
     "agyrs-edits",
     "agyrs-snapshot",
     "agyrs-analyze",
+    "agyrs-lsp",
     "agyrs-mcp",
 ];
 const WINDOWS_ONLY_CRATES: &[&str] = &["agyrs-shell", "agyrs-win32", "agyrs-app"];
