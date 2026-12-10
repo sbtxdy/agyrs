@@ -252,4 +252,251 @@ mod tests {
         ];
         assert!(apply_text_edits_to_string(src, &overlapping, PositionEncoding::Utf16).is_err());
     }
+
+    use proptest::prelude::*;
+
+    fn lite_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn arb_unicode_line() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            prop_oneof![
+                Just("a"),
+                Just("x_1"),
+                Just(" "),
+                Just("\t"),
+                Just("中"),
+                Just("文"),
+                Just("🦀"),
+                Just("😀"),
+                Just("é"),
+            ],
+            0..18,
+        )
+        .prop_map(|parts| parts.concat())
+    }
+
+    fn arb_unicode_lines() -> impl Strategy<Value = (String, Vec<String>)> {
+        (
+            proptest::collection::vec(arb_unicode_line(), 1..7),
+            proptest::collection::vec(prop_oneof![Just("\n"), Just("\r\n")], 0..6),
+            any::<bool>(),
+        )
+            .prop_map(|(lines, seps, trailing_eol)| {
+                let mut text = String::new();
+                for (idx, line) in lines.iter().enumerate() {
+                    text.push_str(line);
+                    if idx + 1 < lines.len() {
+                        let sep = seps.get(idx).copied().unwrap_or("\n");
+                        text.push_str(sep);
+                    }
+                }
+                if trailing_eol {
+                    let sep = seps.last().copied().unwrap_or("\n");
+                    text.push_str(sep);
+                }
+                (text, lines)
+            })
+    }
+
+    #[derive(Debug, Clone)]
+    struct PosEntry {
+        global_byte: usize,
+        line: u32,
+        byte_col: usize,
+    }
+
+    fn collect_line_positions(lines: &[String], text: &str) -> Vec<PosEntry> {
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        let bytes = text.as_bytes();
+        for (line_idx, line) in lines.iter().enumerate() {
+            for (b, _) in line.char_indices() {
+                out.push(PosEntry {
+                    global_byte: cursor + b,
+                    line: line_idx as u32,
+                    byte_col: b,
+                });
+            }
+            out.push(PosEntry {
+                global_byte: cursor + line.len(),
+                line: line_idx as u32,
+                byte_col: line.len(),
+            });
+            cursor += line.len();
+            if cursor < bytes.len() {
+                if bytes[cursor] == b'\r' && bytes.get(cursor + 1) == Some(&b'\n') {
+                    cursor += 2;
+                } else if bytes[cursor] == b'\n' {
+                    cursor += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn reference_apply_byte_edits(
+        original: &str,
+        mut byte_edits: Vec<(usize, usize, String)>,
+    ) -> String {
+        byte_edits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut out = String::with_capacity(original.len());
+        let mut cursor = 0usize;
+        for (start, end, replacement) in byte_edits {
+            out.push_str(&original[cursor..start]);
+            out.push_str(&replacement);
+            cursor = end;
+        }
+        out.push_str(&original[cursor..]);
+        out
+    }
+
+    proptest! {
+        #![proptest_config(lite_cfg())]
+
+        #[test]
+        fn prop_col_conversion_roundtrips_char_boundaries_and_is_monotonic(
+            line in arb_unicode_line(),
+            raw_cols in proptest::collection::vec(0u32..80, 1..8),
+        ) {
+            for enc in [PositionEncoding::Utf16, PositionEncoding::Utf8] {
+                let boundaries: Vec<usize> = line
+                    .char_indices()
+                    .map(|(idx, _)| idx)
+                    .chain(std::iter::once(line.len()))
+                    .collect();
+
+                let mut prev_lsp = 0u32;
+                for &b in &boundaries {
+                    let lsp_col = byte_col_to_lsp_col(&line, b, enc);
+                    prop_assert!(lsp_col >= prev_lsp);
+                    prev_lsp = lsp_col;
+                    prop_assert_eq!(lsp_col_to_byte_col(&line, lsp_col, enc), b);
+                }
+
+                // Arbitrary intermediate byte offsets clamp cleanly without breaking UTF-8 boundaries.
+                for probe_byte in 0..=line.len().saturating_add(4) {
+                    let lsp_col = byte_col_to_lsp_col(&line, probe_byte, enc);
+                    let back = lsp_col_to_byte_col(&line, lsp_col, enc);
+                    prop_assert!(back <= line.len());
+                    prop_assert!(line.is_char_boundary(back));
+                }
+
+                let mut sorted_cols = raw_cols.clone();
+                sorted_cols.sort_unstable();
+                let mut prev_byte = 0usize;
+                for col in sorted_cols {
+                    let b = lsp_col_to_byte_col(&line, col, enc);
+                    prop_assert!(b <= line.len());
+                    prop_assert!(line.is_char_boundary(b));
+                    prop_assert!(b >= prev_byte);
+                    prev_byte = b;
+                }
+                prop_assert_eq!(lsp_col_to_byte_col(&line, u32::MAX, enc), line.len());
+            }
+        }
+
+        #[test]
+        fn prop_line_col_to_byte_offset_matches_multiline_lf_crlf(
+            (text, lines) in arb_unicode_lines(),
+            probe_line in 0u32..10,
+            probe_col in 0u32..40,
+        ) {
+            let entries = collect_line_positions(&lines, &text);
+            for enc in [PositionEncoding::Utf16, PositionEncoding::Utf8] {
+                for entry in &entries {
+                    let slice = &lines[entry.line as usize];
+                    let lsp_col = byte_col_to_lsp_col(slice, entry.byte_col, enc);
+                    prop_assert_eq!(
+                        line_col_to_byte_offset(&text, entry.line, lsp_col, enc),
+                        Some(entry.global_byte)
+                    );
+                }
+                if let Some(off) = line_col_to_byte_offset(&text, probe_line, probe_col, enc) {
+                    prop_assert!(off <= text.len());
+                    prop_assert!(text.is_char_boundary(off));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_apply_text_edits_matches_reference_model_and_rejects_overlap(
+            (text, lines) in arb_unicode_lines(),
+            cut_seeds in proptest::collection::vec(0usize..1000, 2..12),
+            replacements in proptest::collection::vec(arb_unicode_line(), 1..6),
+            reverse_input in any::<bool>(),
+            use_utf8 in any::<bool>(),
+        ) {
+            let enc = if use_utf8 { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 };
+            let positions = collect_line_positions(&lines, &text);
+            prop_assume!(positions.len() >= 3);
+
+            // Pick strictly ascending pairs so adjacent/non-overlapping ranges and single
+            // zero-width insertions never share the exact same zero-width point.
+            let max_idx = positions.len() - 1;
+            let mut idxs: Vec<usize> = cut_seeds.into_iter().map(|s| s % (max_idx + 1)).collect();
+            idxs.sort_unstable();
+            idxs.dedup();
+            prop_assume!(idxs.len() >= 2);
+
+            let mut edits = Vec::new();
+            let mut byte_edits = Vec::new();
+            let mut pair_idx = 0usize;
+            while pair_idx + 1 < idxs.len() {
+                let a = &positions[idxs[pair_idx]];
+                let b = &positions[idxs[pair_idx + 1]];
+                let rep = replacements[edits.len() % replacements.len()].clone();
+                let start_char = byte_col_to_lsp_col(&lines[a.line as usize], a.byte_col, enc);
+                let end_char = byte_col_to_lsp_col(&lines[b.line as usize], b.byte_col, enc);
+                edits.push(RawTextEdit {
+                    start_line: a.line,
+                    start_char,
+                    end_line: b.line,
+                    end_char,
+                    new_text: rep.clone(),
+                });
+                byte_edits.push((a.global_byte, b.global_byte, rep));
+                pair_idx += 2;
+            }
+            prop_assume!(!edits.is_empty());
+
+            let expected = reference_apply_byte_edits(&text, byte_edits);
+            let mut input_edits = edits.clone();
+            if reverse_input {
+                input_edits.reverse();
+            }
+            let actual = apply_text_edits_to_string(&text, &input_edits, enc)
+                .expect("non-overlapping edits must succeed");
+            prop_assert_eq!(&actual, &expected);
+
+            // Adding a strictly overlapping edit spanning across two distinct boundaries must error.
+            if idxs.len() >= 3 {
+                let p0 = &positions[idxs[0]];
+                let p1 = &positions[idxs[1]];
+                let p2 = &positions[idxs[2]];
+                if p0.global_byte < p1.global_byte && p1.global_byte < p2.global_byte {
+                    let overlap_first = RawTextEdit {
+                        start_line: p0.line,
+                        start_char: byte_col_to_lsp_col(&lines[p0.line as usize], p0.byte_col, enc),
+                        end_line: p2.line,
+                        end_char: byte_col_to_lsp_col(&lines[p2.line as usize], p2.byte_col, enc),
+                        new_text: "X".into(),
+                    };
+                    let overlap_second = RawTextEdit {
+                        start_line: p1.line,
+                        start_char: byte_col_to_lsp_col(&lines[p1.line as usize], p1.byte_col, enc),
+                        end_line: p2.line,
+                        end_char: byte_col_to_lsp_col(&lines[p2.line as usize], p2.byte_col, enc),
+                        new_text: "Y".into(),
+                    };
+                    prop_assert!(apply_text_edits_to_string(&text, &[overlap_first, overlap_second], enc).is_err());
+                }
+            }
+        }
+    }
 }

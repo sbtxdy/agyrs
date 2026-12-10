@@ -87,6 +87,7 @@ version = "4.1.0"
 dependencies = [
  "agyrs-core",
  "parking_lot 0.13.0",
+ "proptest",
  "serde",
  "serde_json",
  "similar",

@@ -731,4 +731,202 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    use crate::position::{apply_text_edits_to_string, byte_col_to_lsp_col};
+    use proptest::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn lite_cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn arb_line_piece() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            prop_oneof![
+                Just("fn "),
+                Just("val"),
+                Just("中"),
+                Just("文"),
+                Just("🦀"),
+                Just(" "),
+                Just("123"),
+            ],
+            0..8,
+        )
+        .prop_map(|parts| parts.concat())
+    }
+
+    fn arb_file_lines() -> impl Strategy<Value = (String, Vec<String>)> {
+        (
+            proptest::collection::vec(arb_line_piece(), 1..5),
+            any::<bool>(),
+        )
+            .prop_map(|(lines, use_crlf)| {
+                let sep = if use_crlf { "\r\n" } else { "\n" };
+                let text = lines.join(sep);
+                (text, lines)
+            })
+    }
+
+    proptest! {
+        #![proptest_config(lite_cfg())]
+
+        #[test]
+        fn prop_workspace_edit_plan_tracks_cas_rev_and_noop_detection(
+            (original, lines) in arb_file_lines(),
+            line_idx_seed in 0usize..10,
+            start_seed in 0usize..20,
+            end_seed in 0usize..20,
+            replacement in arb_line_piece(),
+            use_utf8 in any::<bool>(),
+        ) {
+            let enc = if use_utf8 { PositionEncoding::Utf8 } else { PositionEncoding::Utf16 };
+            let line_idx = line_idx_seed % lines.len();
+            let target_line = &lines[line_idx];
+            let mut boundaries: Vec<usize> = target_line
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(target_line.len()))
+                .collect();
+            boundaries.dedup();
+            let a = boundaries[start_seed % boundaries.len()];
+            let b = boundaries[end_seed % boundaries.len()];
+            let (start_b, end_b) = if a <= b { (a, b) } else { (b, a) };
+
+            let start_char = byte_col_to_lsp_col(target_line, start_b, enc);
+            let end_char = byte_col_to_lsp_col(target_line, end_b, enc);
+
+            let seq = PROP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "agyrs-lsp-prop-{}-{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let file_path = canonicalize_best_effort(&dir.join("target.rs"));
+            std::fs::write(&file_path, &original).expect("seed target");
+
+            let uri = path_to_file_uri(&file_path).expect("file uri");
+            let raw_edit = json!({
+                "changes": {
+                    uri: [{
+                        "range": {
+                            "start": { "line": line_idx, "character": start_char },
+                            "end": { "line": line_idx, "character": end_char }
+                        },
+                        "newText": replacement
+                    }]
+                }
+            });
+
+            let expected_new_raw = apply_text_edits_to_string(
+                &original,
+                &[RawTextEdit {
+                    start_line: line_idx as u32,
+                    start_char,
+                    end_line: line_idx as u32,
+                    end_char,
+                    new_text: replacement,
+                }],
+                enc,
+            )
+            .expect("apply edit locally");
+
+            let old_lf = normalize_crlf_cow(&original).into_owned();
+            let new_lf = normalize_crlf_cow(&expected_new_raw).into_owned();
+            let expected_disk_rev = content_rev(&old_lf);
+            let raw_rev = content_rev(&original);
+
+            let parsed = WorkspaceEdit::parse(&raw_edit, std::slice::from_ref(&dir))
+                .expect("parse in-root edit");
+            let plan = workspace_edit_to_plan(
+                parsed,
+                enc,
+                std::slice::from_ref(&dir),
+                &HashMap::from([(
+                    file_path.clone(),
+                    DocumentRevision {
+                        version: 1,
+                        raw_rev,
+                    },
+                )]),
+                "mock",
+                LspLanguage::Rust,
+            )
+            .expect("plan conversion");
+
+            if old_lf == new_lf {
+                prop_assert!(plan.ops.is_empty());
+            } else {
+                prop_assert_eq!(plan.ops.len(), 1);
+                match &plan.ops[0] {
+                    LspWorkspaceFileOp::Modify {
+                        path,
+                        expected_rev,
+                        patch,
+                        edit_count,
+                    } => {
+                        prop_assert!(!old_lf.is_empty());
+                        prop_assert_eq!(path, &file_path);
+                        prop_assert_eq!(expected_rev, &expected_disk_rev);
+                        prop_assert_eq!(*edit_count, 1);
+                        prop_assert!(!patch.is_empty());
+                    }
+                    LspWorkspaceFileOp::Create {
+                        path,
+                        content,
+                        overwrite,
+                        expected_rev,
+                    } => {
+                        prop_assert!(old_lf.is_empty());
+                        prop_assert_eq!(path, &file_path);
+                        prop_assert_eq!(content, &new_lf);
+                        prop_assert!(*overwrite);
+                        prop_assert_eq!(expected_rev.as_deref(), Some(expected_disk_rev.as_str()));
+                    }
+                    other => prop_assert!(false, "unexpected op: {other:?}"),
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn prop_workspace_edit_rejects_outside_allowed_roots(
+            sub in "[a-z][a-z0-9_]{0,12}",
+            file_stem in "[a-z][a-z0-9_]{0,12}",
+        ) {
+            let seq = PROP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!(
+                "agyrs-lsp-bounds-{}-{}",
+                std::process::id(),
+                seq
+            ));
+            let allowed = base.join("inside");
+            let outside = base.join("outside").join(sub).join(format!("{file_stem}.rs"));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&allowed).expect("mkdir allowed");
+            let allowed_canon = canonicalize_best_effort(&allowed);
+
+            let outside_uri = path_to_file_uri(&outside).expect("outside uri");
+            let edit = json!({
+                "changes": {
+                    outside_uri: [{
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                        "newText": "// escape\n"
+                    }]
+                }
+            });
+
+            prop_assert!(WorkspaceEdit::parse(&edit, std::slice::from_ref(&allowed_canon)).is_err());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
 }

@@ -712,7 +712,8 @@ function checkRelativeAssetPath(fromDir, rawUrl, rule, sourceLabel) {
 }
 
 const REQUIRED_REGRESSION_TESTS = [
-  // Regression test anchors (moved out of prose in specs/NON_GOALS.md into executable guard)
+  // Frozen historical baseline (#1-#97): do not append new regression test names here;
+  // new behavior regressions are enforced by `cargo nextest`, `proptest`, and black-box E2E.
   { id: "#1", name: "wait_for_streams_drain_captures_late_pipe_bytes_without_lost_wakeup" },
   { id: "#2", name: "transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_permanent_failures" },
   { id: "#3", name: "local_apply_with_dir_policy_notifies_resident_ipc_cache" },
