@@ -1,8 +1,8 @@
-//! Request parsing and public `dep_graph` query entrypoints (including structured MCP App snapshots).
+//! Request parsing and public `dep_graph` query entrypoints.
 
 use super::{
     DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, EXAMPLE_DEP_GRAPH, FALLBACK_ADVICE,
-    MAX_DEP_GRAPH_PATHS, run_dep_graph_request_with_ui,
+    MAX_DEP_GRAPH_PATHS, run_dep_graph_request,
 };
 use crate::workspace_io::reject_unknown_keys;
 use agyrs_core::args::{
@@ -116,35 +116,5 @@ pub async fn run_dep_graph(
         Ok(req) => req,
         Err(err) => return err,
     };
-    run_dep_graph_request_with_ui(request, base_cwd, config, ast_analyzer, false).await
-}
-
-/// Structured `dep_graph` query for the MCP Apps workbench (defaults missing `paths` to `["."]`).
-pub async fn query_dep_graph_structured(
-    mut args: Value,
-    base_cwd: &Path,
-    mut config: ToolRuntimeConfig,
-    ast_analyzer: Arc<dyn AstAnalyzer>,
-) -> ToolOutput {
-    if let Some(obj) = args.as_object_mut() {
-        let missing_or_empty = match obj.get("paths") {
-            None | Some(Value::Null) => true,
-            Some(Value::Array(arr)) => arr.is_empty(),
-            _ => false,
-        };
-        if missing_or_empty {
-            obj.insert("paths".to_string(), serde_json::json!(["."]));
-        }
-    } else if args.is_null() {
-        args = serde_json::json!({ "paths": ["."] });
-    }
-    if config.inline_max_bytes < 48_000 {
-        config.inline_max_bytes = 48_000;
-    }
-    config.spill_enabled = false;
-    let request = match parse_dep_graph_from_json(&args) {
-        Ok(req) => req,
-        Err(err) => return err,
-    };
-    run_dep_graph_request_with_ui(request, base_cwd, config, ast_analyzer, true).await
+    run_dep_graph_request(request, base_cwd, config, ast_analyzer).await
 }

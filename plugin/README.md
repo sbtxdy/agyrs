@@ -4,12 +4,11 @@ This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`ass
 
 ## Default Surface
 
-- **10 default MCP tools** (plus 7 zero-token `visibility: ["app"]` MCP App tools `ui_*`, and optional `job_start`/`job_wait`/`job_list`/`job_kill` via `-ShellTools`):
+- **10 default MCP tools** (plus optional `job_start`/`job_wait`/`job_list`/`job_kill` via `-ShellTools`):
   - **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`
   - **5 lazy**: `analyze` (6 static intelligence actions), `checkpoint` (unified session rollback), `rename_symbol` (cross-file LSP + CAS edit), `exec_batch` (DAG runner), `log_read` (retained log paging)
-- **Embedded MCP Apps (`ui://agyrs/*`, opt out via `AGYRS_MCP_APPS=0`)**: Antigravity `aux_pane` workbench (`ui://agyrs/workbench` for checkpoint time-travel diff/rollback, interactive `dep_graph`/`diff_impact` source jumps & context pills, and index/LSP controls) plus collapsible inline preview cards (`ui://agyrs/inline-card`) for `apply_edits` and `analyze`.
 - **Lazy LSP Proxy CLI (`AGYRS_LSP_DISABLE=1` to opt out)**: Auto-detects `rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright` / `basedpyright`, and `gopls` on demand for `agyrs diagnostics`, `agyrs semantic-refs`, `agyrs lsp`, and atomic `rename_symbol`.
-- **2 consolidated skills**: `agyrs-code-intel` (snapshot, search, AST slicing, `analyze`, read-only & LSP CLI) and `agyrs-edit-shell` (atomic edits, `rename_symbol`, checkpoints, MCP Apps, Windows shell, diagnostics CLI).
+- **2 consolidated skills**: `agyrs-code-intel` (snapshot, search, AST slicing, `analyze`, read-only & LSP CLI) and `agyrs-edit-shell` (atomic edits, `rename_symbol`, checkpoints, Windows shell, diagnostics CLI).
 - **4 lifecycle hooks** (`hooks.template.json`): `SessionStart` (`session-start`), `PreToolUse` (`hook-pre-tool` on `edit_file|write_file`), `PostToolUse` (`hook-post-tool` on `edit_file|write_file`), and `PreInvocation` (`hook-pre-invocation`).
 - **Default MCP `env`**: `AGYRS_MAX_INLINE_BYTES=9800`, `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, `AGYRS_SHELL_REQUIRE_CWD=0`, `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216`, `AGYRS_SHELL_SCRUB_ENV=0` (opt in via `-ScrubEnv`), and `AGYRS_SHELL_REDACT_OUTPUT=1`.
 

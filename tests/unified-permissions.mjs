@@ -46,7 +46,6 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
   try {
     await client.init();
     const names = (await client.request("tools/list")).result.tools
-      .filter((tool) => !(tool._meta?.ui?.visibility || []).includes("app"))
       .map((tool) => tool.name);
     assert.deepEqual(names, ["apply_edits", "log_read"]);
     for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {

@@ -1,7 +1,4 @@
 //! Profile selection, dispatch ownership and CLI/schema metadata for one host.
-use crate::ui_apps::{
-    UI_APP_TOOL_SPECS, UI_INLINE_CARD_URI, UiToolSpec, find_ui_tool_spec, mcp_apps_enabled,
-};
 use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, resolve_inline_max_bytes};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::protocol::CodeTools;
@@ -51,20 +48,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn inline_ui_resource_uri(self, apps_enabled: bool) -> Option<&'static str> {
-        if apps_enabled && matches!(self.name, "apply_edits" | "analyze") {
-            Some(UI_INLINE_CARD_URI)
-        } else {
-            None
-        }
-    }
-
-    fn apply_meta(
-        value: &mut Value,
-        eager: bool,
-        inline_max_bytes: usize,
-        ui_resource_uri: Option<&str>,
-    ) {
+    fn apply_meta(value: &mut Value, eager: bool, inline_max_bytes: usize) {
         if let Some(map) = value.as_object_mut() {
             let mut meta = map
                 .get("_meta")
@@ -87,11 +71,6 @@ impl Entry {
             } else {
                 meta.remove("anthropic/maxResultSizeChars");
             }
-            if let Some(uri) = ui_resource_uri {
-                meta.insert("ui".into(), json!({ "resourceUri": uri }));
-            } else {
-                meta.remove("ui");
-            }
             if meta.is_empty() {
                 map.remove("_meta");
             } else {
@@ -100,20 +79,14 @@ impl Entry {
         }
     }
 
-    fn definition(
-        self,
-        eager: bool,
-        inline_max_bytes: usize,
-        can_execute: bool,
-        ui_resource_uri: Option<&str>,
-    ) -> Value {
+    fn definition(self, eager: bool, inline_max_bytes: usize, can_execute: bool) -> Value {
         let mut value = match self.engine {
             Engine::Code(spec) => spec.build_definition_for(inline_max_bytes, can_execute),
             Engine::Shell => {
                 tool_definition_by_name(self.name).expect("shell catalog entry has a schema")
             }
         };
-        Self::apply_meta(&mut value, eager, inline_max_bytes, ui_resource_uri);
+        Self::apply_meta(&mut value, eager, inline_max_bytes);
         value
     }
 
@@ -171,7 +144,6 @@ fn selection(flag: &str, csv: &str) -> Result<HashSet<String>, String> {
 pub struct Registry {
     enabled: Vec<Entry>,
     eager: HashSet<String>,
-    ui_tools: Vec<&'static UiToolSpec>,
 }
 
 impl Registry {
@@ -180,16 +152,6 @@ impl Registry {
         tools: Option<&str>,
         eager: Option<&str>,
         read_only: bool,
-    ) -> Result<Self, String> {
-        Self::select_with_apps(profile, tools, eager, read_only, mcp_apps_enabled())
-    }
-
-    pub fn select_with_apps(
-        profile: Profile,
-        tools: Option<&str>,
-        eager: Option<&str>,
-        read_only: bool,
-        apps_enabled: bool,
     ) -> Result<Self, String> {
         let filter = tools.map(|csv| selection("--tools", csv)).transpose()?;
         let enabled: Vec<_> = catalog()
@@ -225,32 +187,7 @@ impl Registry {
                 .map(|e| e.name.to_owned())
                 .collect(),
         };
-        let has_code = enabled.iter().any(|e| matches!(e.engine, Engine::Code(_)));
-        let ui_tools = if apps_enabled && profile != Profile::Shell && has_code {
-            UI_APP_TOOL_SPECS.iter().collect()
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            enabled,
-            eager,
-            ui_tools,
-        })
-    }
-
-    pub fn has_ui_apps(&self) -> bool {
-        !self.ui_tools.is_empty()
-    }
-
-    pub fn find_ui_tool(&self, raw: &str) -> Option<&'static UiToolSpec> {
-        if !self.has_ui_apps() {
-            return None;
-        }
-        let spec = find_ui_tool_spec(raw)?;
-        self.ui_tools
-            .iter()
-            .copied()
-            .find(|enabled| enabled.name == spec.name)
+        Ok(Self { enabled, eager })
     }
 
     pub fn find(&self, raw: &str) -> Option<Entry> {
@@ -309,45 +246,35 @@ impl Registry {
     pub fn definitions(&self) -> Vec<Value> {
         let inline_max_bytes = resolve_inline_max_bytes(None);
         let can_execute = self.can_execute();
-        let apps = self.has_ui_apps();
-        let mut defs: Vec<Value> = self
-            .enabled
+        self.enabled
             .iter()
             .map(|entry| {
                 entry.definition(
                     self.eager.contains(entry.name),
                     inline_max_bytes,
                     can_execute,
-                    entry.inline_ui_resource_uri(apps),
                 )
             })
-            .collect();
-        defs.extend(self.ui_tools.iter().map(|spec| spec.definition()));
-        defs
+            .collect()
     }
 
     pub fn definitions_reusing_code(&self, code: &CodeTools) -> Vec<Value> {
         let max_bytes = resolve_inline_max_bytes(None);
         let can_execute = self.can_execute();
-        let apps = self.has_ui_apps();
-        let mut defs: Vec<Value> = self
-            .enabled
+        self.enabled
             .iter()
             .map(|entry| {
                 let eager = self.eager.contains(entry.name);
-                let ui_uri = entry.inline_ui_resource_uri(apps);
                 if matches!(entry.engine, Engine::Code(_))
                     && let Some(def) = code.tool_definition(entry.name)
                 {
                     let mut value = def.clone();
-                    Entry::apply_meta(&mut value, eager, max_bytes, ui_uri);
+                    Entry::apply_meta(&mut value, eager, max_bytes);
                     return value;
                 }
-                entry.definition(eager, max_bytes, can_execute, ui_uri)
+                entry.definition(eager, max_bytes, can_execute)
             })
-            .collect();
-        defs.extend(self.ui_tools.iter().map(|spec| spec.definition()));
-        defs
+            .collect()
     }
 
     pub fn schema(&self, args: &[String]) -> CliOutcome {
@@ -395,14 +322,9 @@ impl Registry {
         }
         let inline_max_bytes = resolve_inline_max_bytes(None);
         let can_execute = self.can_execute();
-        let apps = self.has_ui_apps();
         let build = |e: &Entry| {
-            let mut value = e.definition(
-                self.eager.contains(e.name),
-                inline_max_bytes,
-                can_execute,
-                e.inline_ui_resource_uri(apps),
-            );
+            let mut value =
+                e.definition(self.eager.contains(e.name), inline_max_bytes, can_execute);
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
             }
@@ -692,35 +614,6 @@ mod tests {
             all_bytes <= MAX_UNIFIED_ALL_SCHEMA_BYTES,
             "unified default 10-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
         );
-        let app_defs = &definitions[defaults.enabled.len()..];
-        assert_eq!(app_defs.len(), 7);
-        for app_def in app_defs {
-            assert_eq!(app_def["_meta"]["ui"]["visibility"], json!(["app"]));
-        }
-        let apply_def = definitions
-            .iter()
-            .find(|d| d["name"] == "apply_edits")
-            .expect("apply_edits");
-        assert_eq!(apply_def["_meta"]["ui"]["resourceUri"], UI_INLINE_CARD_URI);
-        let analyze_def = definitions
-            .iter()
-            .find(|d| d["name"] == "analyze")
-            .expect("analyze");
-        assert_eq!(
-            analyze_def["_meta"]["ui"]["resourceUri"],
-            UI_INLINE_CARD_URI
-        );
-
-        let no_apps = Registry::select_with_apps(Profile::All, None, None, false, false)
-            .expect("no apps registry");
-        assert!(!no_apps.has_ui_apps());
-        let no_app_defs = no_apps.definitions();
-        assert_eq!(no_app_defs.len(), defaults.enabled.len());
-        let no_apps_apply = no_app_defs
-            .iter()
-            .find(|d| d["name"] == "apply_edits")
-            .expect("apply_edits without apps");
-        assert!(no_apps_apply["_meta"].get("ui").is_none());
     }
 
     #[test]
@@ -745,8 +638,7 @@ mod tests {
         let checkpoint = defaults.find("checkpoint").expect("checkpoint");
 
         let can_execute = defaults.can_execute();
-        let default_eager =
-            batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES, can_execute, None);
+        let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES, can_execute);
         assert_eq!(default_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert!(
             default_eager["_meta"]
@@ -754,17 +646,16 @@ mod tests {
                 .is_none(),
             "default inline budget must not inflate Turn-0 schema bytes"
         );
-        let default_lazy =
-            checkpoint.definition(false, DEFAULT_INLINE_MAX_BYTES, can_execute, None);
+        let default_lazy = checkpoint.definition(false, DEFAULT_INLINE_MAX_BYTES, can_execute);
         assert!(default_lazy.get("_meta").is_none());
 
-        let raised_eager = batch_search.definition(true, 65_536, can_execute, None);
+        let raised_eager = batch_search.definition(true, 65_536, can_execute);
         assert_eq!(raised_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert_eq!(
             raised_eager["_meta"]["anthropic/maxResultSizeChars"],
             65_536
         );
-        let raised_lazy = checkpoint.definition(false, 65_536, can_execute, None);
+        let raised_lazy = checkpoint.definition(false, 65_536, can_execute);
         assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
     }
 
@@ -843,7 +734,7 @@ mod tests {
         let all = Registry::select(Profile::All, Some(&all_names), None, false)
             .expect("all 14 catalog tools");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 14);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(
@@ -868,17 +759,13 @@ mod tests {
         );
         let all_json: Value = serde_json::from_str(&all_out.stdout).expect("valid schema json");
         let entries = all_json["tools"].as_array().expect("tools array");
-        let model_defs: Vec<_> = definitions
-            .into_iter()
-            .filter(|d| d["_meta"]["ui"]["visibility"].is_null())
-            .collect();
-        assert_eq!(entries.len(), model_defs.len());
+        assert_eq!(entries.len(), definitions.len());
         assert_eq!(entries.len(), 10);
 
         for ((entry, spec), def) in entries
             .iter()
             .zip(defaults.enabled.iter())
-            .zip(model_defs.iter())
+            .zip(definitions.iter())
         {
             assert_eq!(entry["name"], spec.name);
             assert_eq!(entry["description"], def["description"]);

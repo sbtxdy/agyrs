@@ -44,15 +44,6 @@ const EXPECTED_DEFAULT_TOOLS = [
   "read_slices",
   "rename_symbol",
 ];
-const EXPECTED_APP_ONLY_TOOLS = [
-  "ui_checkpoint_diff",
-  "ui_checkpoint_rollback",
-  "ui_checkpoint_timeline",
-  "ui_dep_graph",
-  "ui_diff_impact",
-  "ui_runtime_control",
-  "ui_workbench_overview",
-];
 const EXPECTED_EAGER_TOOLS = [
   "apply_edits",
   "batch_search",
@@ -60,11 +51,6 @@ const EXPECTED_EAGER_TOOLS = [
   "quick_outline",
   "read_slices",
 ];
-
-function isAppOnlyTool(tool) {
-  const vis = tool?._meta?.ui?.visibility;
-  return Array.isArray(vis) && vis.length === 1 && vis[0] === "app";
-}
 
 function sha256(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -316,10 +302,8 @@ function main() {
       let eagerBytes = 0;
       let allBytes = 0;
       const eagerNames = [];
-      const modelTools = run1.tools.filter((t) => !isAppOnlyTool(t));
-      const appOnlyTools = run1.tools.filter(isAppOnlyTool);
 
-      for (const tool of modelTools) {
+      for (const tool of run1.tools) {
         const serialized = JSON.stringify(tool);
         const bytes = Buffer.byteLength(serialized, "utf8");
         allBytes += bytes;
@@ -328,28 +312,11 @@ function main() {
           eagerNames.push(tool.name);
         }
       }
-      const actualToolNames = modelTools.map((t) => t.name).sort();
+      const actualToolNames = run1.tools.map((t) => t.name).sort();
       if (JSON.stringify(actualToolNames) !== JSON.stringify(EXPECTED_DEFAULT_TOOLS)) {
         failures.push(
           `Expected default MCP tools [${EXPECTED_DEFAULT_TOOLS.join(", ")}], got [${actualToolNames.join(", ")}]`,
         );
-      }
-      const actualAppNames = appOnlyTools.map((t) => t.name).sort();
-      if (JSON.stringify(actualAppNames) !== JSON.stringify(EXPECTED_APP_ONLY_TOOLS)) {
-        failures.push(
-          `Expected app-only UI tools [${EXPECTED_APP_ONLY_TOOLS.join(", ")}], got [${actualAppNames.join(", ")}]`,
-        );
-      }
-      const workbenchTool = appOnlyTools.find((t) => t.name === "ui_workbench_overview");
-      const entrypoints = workbenchTool?._meta?.["com.google.antigravity/ui"]?.entrypoints;
-      if (!Array.isArray(entrypoints) || entrypoints[0]?.type !== "aux_pane") {
-        failures.push("ui_workbench_overview missing com.google.antigravity/ui aux_pane entrypoint");
-      }
-      for (const inlineTool of ["apply_edits", "analyze"]) {
-        const found = modelTools.find((t) => t.name === inlineTool);
-        if (found?._meta?.ui?.resourceUri !== "ui://agyrs/inline-card") {
-          failures.push(`${inlineTool} missing _meta.ui.resourceUri = ui://agyrs/inline-card`);
-        }
       }
       const actualEagerSorted = [...eagerNames].sort();
       if (JSON.stringify(actualEagerSorted) !== JSON.stringify(EXPECTED_EAGER_TOOLS)) {
@@ -366,8 +333,7 @@ function main() {
 
       report.mcp = {
         bin: path.relative(ROOT, binPath).split(path.sep).join("/"),
-        toolCount: modelTools.length,
-        appOnlyCount: appOnlyTools.length,
+        toolCount: run1.tools.length,
         eagerTools: eagerNames,
         eagerBytes,
         allBytes,
@@ -457,7 +423,7 @@ function main() {
     );
     if (report.mcp) {
       console.log(
-        `  MCP   tools/list (${report.mcp.toolCount} model + ${report.mcp.appOnlyCount} app, ${report.mcp.eagerTools.length} eager)`.padEnd(46) +
+        `  MCP   tools/list (${report.mcp.toolCount} tools, ${report.mcp.eagerTools.length} eager)`.padEnd(46) +
           `eager ${report.mcp.eagerBytes} B / all ${report.mcp.allBytes} B  sha256=${report.mcp.toolsListSha256.slice(0, 12)}`,
       );
     }

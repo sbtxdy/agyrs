@@ -26,12 +26,10 @@ dependencies = [
 name = "agyrs-app"
 version = "4.1.0"
 dependencies = [
- "agyrs-analyze",
  "agyrs-core",
  "agyrs-edits",
  "agyrs-lsp",
  "agyrs-mcp",
- "agyrs-outline",
  "agyrs-shell",
  "agyrs-verify",
  "agyrs-win32",

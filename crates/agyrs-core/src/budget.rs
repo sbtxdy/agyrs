@@ -789,72 +789,6 @@ pub fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
     &text[..last_valid_end]
 }
 
-pub const APP_TOOL_MAX_WIRE_BYTES: usize = 512 * 1024;
-pub const UI_INLINE_STRUCTURED_MAX_BYTES: usize = 64 * 1024;
-
-/// Clamps `out.text` to `max_text_wire_bytes` independently of `structured_content`, then caps
-/// `structured_content` at `max_structured_bytes` by compacting/dropping only `ui_card` while
-/// preserving existing control metadata (`effects`, `verify_status`, `job_id`, `log_id`, `file_locks`).
-pub fn clamp_ui_tool_output(
-    mut out: ToolOutput,
-    max_text_wire_bytes: usize,
-    max_structured_bytes: usize,
-) -> ToolOutput {
-    let clamped_text = clamp_tool_output_to_wire_bytes(
-        ToolOutput {
-            text: out.text,
-            is_error: out.is_error,
-            structured_content: None,
-        },
-        max_text_wire_bytes,
-    );
-    out.text = clamped_text.text;
-
-    let Some(mut structured) = out.structured_content.take() else {
-        return out;
-    };
-    if serde_json::to_string(&structured).map_or(0, |s| s.len()) <= max_structured_bytes {
-        out.structured_content = Some(structured);
-        return out;
-    }
-
-    if let Some(obj) = structured.as_object_mut() {
-        if let Some(card) = obj.get_mut("ui_card").and_then(|v| v.as_object_mut()) {
-            card.insert("truncated".to_string(), serde_json::Value::Bool(true));
-            if let Some(files) = card.get_mut("files").and_then(|v| v.as_array_mut()) {
-                for f in files.iter_mut() {
-                    if let Some(fo) = f.as_object_mut() {
-                        fo.remove("diff_preview");
-                        fo.remove("diff");
-                        fo.insert("truncated".to_string(), serde_json::Value::Bool(true));
-                    }
-                }
-            }
-            for arr_key in ["callers", "nodes", "edges", "diagnostics", "refs"] {
-                if let Some(arr) = card.get_mut(arr_key).and_then(|v| v.as_array_mut())
-                    && arr.len() > 20
-                {
-                    arr.truncate(20);
-                }
-            }
-        }
-        if serde_json::to_string(&*obj).map_or(0, |s| s.len()) > max_structured_bytes {
-            obj.remove("ui_card");
-        }
-        if serde_json::to_string(&*obj).map_or(0, |s| s.len()) > max_structured_bytes {
-            const CONTROL_KEYS: &[&str] =
-                &["effects", "verify_status", "job_id", "log_id", "file_locks"];
-            obj.retain(|k, _| CONTROL_KEYS.contains(&k.as_str()));
-        }
-        if !obj.is_empty()
-            && serde_json::to_string(&*obj).map_or(0, |s| s.len()) <= max_structured_bytes
-        {
-            out.structured_content = Some(structured);
-        }
-    }
-    out
-}
-
 /// Clamps `out.text` so the serialized MCP JSON-RPC `tools/call` response stays within
 /// `max_wire_bytes` UTF-8 bytes even when source code contains dense quotes/backslashes/newlines.
 pub fn clamp_tool_output_to_wire_bytes(mut out: ToolOutput, max_wire_bytes: usize) -> ToolOutput {
@@ -1000,43 +934,6 @@ mod tests {
         let clamped_structured = clamp_tool_output_to_wire_bytes(with_huge_structured, 9_800);
         assert!(clamped_structured.structured_content.is_none());
         assert_eq!(clamped_structured.text, "primary error message");
-    }
-
-    #[test]
-    fn clamp_ui_tool_output_keeps_text_within_budget_and_preserves_control_fields() {
-        let long_text = "alpha line\n".repeat(1_500);
-        let mut out = ToolOutput::ok(long_text);
-        out.structured_content = Some(serde_json::json!({
-            "effects": { "written_files": ["a.rs"] },
-            "verify_status": "passed",
-            "ui_card": {
-                "kind": "apply_edits",
-                "files": [
-                    {
-                        "rel_path": "a.rs",
-                        "diff_preview": "+".repeat(90_000)
-                    }
-                ]
-            }
-        }));
-        let clamped = clamp_ui_tool_output(out, 9_800, UI_INLINE_STRUCTURED_MAX_BYTES);
-        let text_only_frame = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {
-                "content": [{ "type": "text", "text": clamped.text }],
-                "isError": clamped.is_error,
-                "resultType": "complete",
-            }
-        })
-        .to_string();
-        assert!(text_only_frame.len() <= 9_800);
-        let sc = clamped
-            .structured_content
-            .expect("control fields preserved");
-        assert_eq!(sc["verify_status"], "passed");
-        assert_eq!(sc["effects"]["written_files"][0], "a.rs");
-        assert!(sc["ui_card"]["truncated"] == true || sc.get("ui_card").is_none());
     }
 
     #[test]
@@ -1242,27 +1139,5 @@ mod tests {
                 prop_assert_eq!(ht_out, s);
             }
         }
-    }
-
-    #[test]
-    fn clamp_ui_tool_output_retains_control_metadata_when_dropping_ui_card() {
-        let out = ToolOutput {
-            text: "applied ok".to_string(),
-            is_error: false,
-            structured_content: Some(serde_json::json!({
-                "effects": "applied",
-                "verify_status": "passed",
-                "oversized_extra": "x".repeat(256),
-                "ui_card": { "kind": "apply_edits_preview", "files": [] }
-            })),
-        };
-        let clamped = clamp_ui_tool_output(out, 1024, 96);
-        let obj = clamped
-            .structured_content
-            .expect("control keys must survive ui_card drop");
-        assert_eq!(obj["effects"], "applied");
-        assert_eq!(obj["verify_status"], "passed");
-        assert!(obj.get("ui_card").is_none());
-        assert!(obj.get("oversized_extra").is_none());
     }
 }

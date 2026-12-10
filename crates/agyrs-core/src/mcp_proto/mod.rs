@@ -186,7 +186,7 @@ pub trait McpHandler: Send + Sync + 'static {
         Some((0, "private"))
     }
     fn is_public_resource(&self, uri: &str) -> bool {
-        uri.starts_with("skill://") || uri.starts_with("ui://")
+        uri.starts_with("skill://")
     }
     /// Internal supervisor-only drain probe (active only when running as a hot-reload worker).
     fn drain_status(&self) -> Option<Value> {

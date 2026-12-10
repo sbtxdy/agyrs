@@ -592,13 +592,12 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
 test('default profile exposes 10 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
   const { client: defaultClient } = await connect(t)
   const listed = (await defaultClient.listTools()).tools
-  const modelTools = listed.filter(tool => !(tool._meta?.ui?.visibility || []).includes('app'))
   assert.deepEqual(
-    modelTools.map(tool => tool.name),
+    listed.map(tool => tool.name),
     ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'exec', 'exec_batch', 'log_read'],
   )
   assert.deepEqual(
-    modelTools.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
+    listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
     ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'exec'],
   )
   assert.deepEqual(
@@ -606,9 +605,7 @@ test('default profile exposes 10 model tools, 5 eager, and 2 guides; --profile c
     ['agyrs-code-intel-guide', 'agyrs-edit-shell-guide'],
   )
   assert.deepEqual(
-    (await defaultClient.request('resources/list', {})).resources
-      .map(r => r.uri)
-      .filter(uri => uri.startsWith('skill://')),
+    (await defaultClient.request('resources/list', {})).resources.map(r => r.uri),
     ['skill://agyrs-code-intel/SKILL.md', 'skill://agyrs-edit-shell/SKILL.md'],
   )
 
@@ -630,7 +627,7 @@ test('default profile exposes 10 model tools, 5 eager, and 2 guides; --profile c
   )
   const resList = await roCodeClient.request('resources/list', {})
   assert.deepEqual(
-    resList.resources.map(r => r.uri).filter(uri => uri.startsWith('skill://')),
+    resList.resources.map(r => r.uri),
     ['skill://agyrs-code-intel/SKILL.md'],
   )
   const templates = await roCodeClient.request('resources/templates/list', {})
@@ -1347,97 +1344,6 @@ test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, che
     driftJson.injectSteps?.[0]?.systemMessage?.systemMessage || '',
     /External git\/workspace state changed/,
   )
-})
-
-test('MCP Apps ui:// resources, app-only workbench, inline ui_card, and AGYRS_MCP_APPS=0 toggle work end-to-end', options, async t => {
-  const { client, dir } = await connect(t)
-
-  const resources = await client.request('resources/list', {})
-  const uris = (resources.resources || []).map(r => r.uri)
-  assert.ok(uris.includes('ui://agyrs/workbench'), `missing workbench ui resource: ${JSON.stringify(uris)}`)
-  assert.ok(uris.includes('ui://agyrs/inline-card'), `missing inline-card ui resource: ${JSON.stringify(uris)}`)
-
-  for (const uri of ['ui://agyrs/workbench', 'ui://agyrs/inline-card']) {
-    const read = await client.request('resources/read', { uri })
-    const item = read.contents?.[0]
-    assert.equal(item?.mimeType, 'text/html;profile=mcp-app')
-    assert.deepEqual(item?._meta?.ui?.csp, { connectDomains: [], resourceDomains: [] })
-    assert.ok(item?.text?.includes('<!doctype html>'))
-    assert.equal(item.text.includes('<script src='), false, `${uri} must not emit external script`)
-    assert.equal(item.text.includes('<link href='), false, `${uri} must not emit external link`)
-  }
-
-  const overview = await call(client, 'ui_workbench_overview', {})
-  assert.equal(Boolean(overview.isError), false, text(overview))
-  assert.ok(Array.isArray(overview.structuredContent?.workspace_status?.repos))
-  assert.ok(Array.isArray(overview.structuredContent?.lsp?.servers))
-  assert.ok(Array.isArray(overview.structuredContent?.checkpoints))
-
-  const escapedControl = await call(client, 'ui_runtime_control', {
-    cwd: dir,
-    action: 'lsp_warmup',
-    path: '../outside/escape.ts',
-    language: 'typescript',
-  })
-  assert.equal(escapedControl.isError, true, text(escapedControl))
-
-  const dryPreview = await call(client, 'apply_edits', editRequest(dir, { dry_run: true, show_diff: true }))
-  assert.equal(Boolean(dryPreview.isError), false, text(dryPreview))
-  assert.equal(dryPreview.structuredContent?.ui_card?.kind, 'apply_edits_preview')
-  assert.equal(dryPreview.structuredContent?.ui_card?.dry_run, true)
-  assert.equal(dryPreview.structuredContent?.ui_card?.files?.[0]?.path, 'subject.txt')
-
-  const applied = await call(client, 'apply_edits', editRequest(dir))
-  assert.equal(Boolean(applied.isError), false, text(applied))
-  const timeline = (await call(client, 'ui_workbench_overview', {})).structuredContent
-  const target = timeline.checkpoints[0].rollback_target
-  assert.equal(target, timeline.checkpoint_meta.baseline)
-  const diff = await call(client, 'ui_checkpoint_diff', { target })
-  assert.equal(diff.structuredContent.ui_card.files[0].path, 'subject.txt')
-  const undo = await call(client, 'ui_checkpoint_rollback', { target, paths: ['subject.txt'] })
-  assert.equal(Boolean(undo.isError), false, text(undo))
-  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
-
-  const ro = await connect(t, ['--read-only'])
-  for (const action of ['clear_diff_cache', 'lsp_warmup']) {
-    const blocked = await call(ro.client, 'ui_runtime_control', {
-      cwd: ro.dir,
-      action,
-      language: 'typescript',
-    })
-    assert.equal(blocked.isError, true, text(blocked))
-    assert.match(text(blocked), /\[effects: none\]/)
-  }
-
-  const disabled = await connect(t, [], tmpdir(), { AGYRS_MCP_APPS: '0' })
-  const disabledTools = (await disabled.client.listTools()).tools || []
-  assert.equal(disabledTools.some(tool => tool._meta?.ui?.visibility), false)
-  assert.equal(disabledTools.some(tool => tool._meta?.ui?.resourceUri), false)
-  const disabledRes = (await disabled.client.request('resources/list', {})).resources || []
-  assert.equal(disabledRes.some(r => String(r.uri || '').startsWith('ui://')), false)
-  const deniedOverview = await call(disabled.client, 'ui_workbench_overview', {})
-  assert.equal(deniedOverview.isError, true)
-
-  const disabledDry = await call(disabled.client, 'apply_edits', editRequest(disabled.dir, { dry_run: true, show_diff: true }))
-  assert.equal(Boolean(disabledDry.isError), false, text(disabledDry))
-  assert.equal(disabledDry.structuredContent?.ui_card, undefined)
-
-  mkdirSync(join(disabled.dir, 'src'), { recursive: true })
-  writeFileSync(join(disabled.dir, 'src', 'app.rs'), 'pub fn app_val() -> i32 { 1 }\n')
-  for (const gitArgs of [
-    ['init'],
-    ['config', 'user.email', 'test@example.com'],
-    ['config', 'user.name', 'Test'],
-    ['add', 'subject.txt', 'src/app.rs'],
-    ['commit', '-m', 'init'],
-  ]) {
-    const g = spawnSync('git', gitArgs, { cwd: disabled.dir, encoding: 'utf8', windowsHide: true })
-    assert.equal(g.status, 0, g.stderr)
-  }
-  writeFileSync(join(disabled.dir, 'src', 'app.rs'), 'pub fn app_val(delta: i32) -> i32 { delta }\n')
-  const disabledImpact = await call(disabled.client, 'analyze', { cwd: disabled.dir, action: 'diff_impact' })
-  assert.equal(Boolean(disabledImpact.isError), false, text(disabledImpact))
-  assert.equal(disabledImpact.structuredContent?.ui_card, undefined)
 })
 
 test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + checkpoint rollback work end-to-end', options, async t => {

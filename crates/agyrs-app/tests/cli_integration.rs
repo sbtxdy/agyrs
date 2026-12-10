@@ -653,19 +653,9 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
         .collect();
     assert_eq!(def_lines.len(), 2);
     let def_tools = def_lines[1]["result"]["tools"].as_array().expect("tools");
-    let def_model_tools: Vec<&Value> = def_tools
-        .iter()
-        .filter(|t| t["_meta"]["ui"]["visibility"].is_null())
-        .collect();
-    let def_app_tools: Vec<&Value> = def_tools
-        .iter()
-        .filter(|t| t["_meta"]["ui"]["visibility"] == json!(["app"]))
-        .collect();
-    assert_eq!(def_model_tools.len(), 10);
-    assert_eq!(def_app_tools.len(), 7);
-    assert_eq!(def_tools.len(), 17);
+    assert_eq!(def_tools.len(), 10);
 
-    // Explicit `mcp --tools quick_outline,read_slices` registers those 2 model tools + 7 app-only tools.
+    // Explicit `mcp --tools quick_outline,read_slices` registers only those 2 tools.
     let mcp_out = run_bin(
         &["mcp", "--tools", "quick_outline,read_slices"],
         None,
@@ -682,34 +672,9 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
         .map(|l| serde_json::from_str(l).expect("valid json"))
         .collect();
     let tools = mcp_lines[1]["result"]["tools"].as_array().expect("tools");
-    let model_tools: Vec<&Value> = tools
-        .iter()
-        .filter(|t| t["_meta"]["ui"]["visibility"].is_null())
-        .collect();
-    assert_eq!(model_tools.len(), 2);
-    assert_eq!(model_tools[0]["name"], "quick_outline");
-    assert_eq!(model_tools[1]["name"], "read_slices");
-    assert_eq!(tools.len(), 9);
-
-    // Disabling AGYRS_MCP_APPS omits app-only tools and ui:// metadata completely.
-    let no_apps_out = run_bin_with_env(
-        &["mcp", "--tools", "quick_outline,read_slices"],
-        None,
-        Some(wire.as_bytes()),
-        &[("AGYRS_MCP_APPS", "0")],
-        &[],
-    );
-    assert_eq!(no_apps_out.status.code(), Some(0));
-    let no_apps_lines: Vec<Value> = stdout_str(&no_apps_out)
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("valid json"))
-        .collect();
-    let no_apps_tools = no_apps_lines[1]["result"]["tools"]
-        .as_array()
-        .expect("no-apps tools");
-    assert_eq!(no_apps_tools.len(), 2);
-    assert_eq!(no_apps_tools[0]["name"], "quick_outline");
-    assert_eq!(no_apps_tools[1]["name"], "read_slices");
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["name"], "quick_outline");
+    assert_eq!(tools[1]["name"], "read_slices");
 }
 
 #[test]
@@ -1639,8 +1604,6 @@ fn mcp_resources_protocol_end_to_end() {
         "\n",
         r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"file:///C:/sample.txt"}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"ui://agyrs/workbench"}}"#,
-        "\n",
     );
 
     let out = run_bin(
@@ -1653,7 +1616,7 @@ fn mcp_resources_protocol_end_to_end() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid json line"))
         .collect();
-    assert_eq!(replies.len(), 10, "replies: {replies:?}");
+    assert_eq!(replies.len(), 9, "replies: {replies:?}");
 
     let by_id = |id: i64| -> &Value {
         replies
@@ -1681,8 +1644,6 @@ fn mcp_resources_protocol_end_to_end() {
         vec![
             "skill://agyrs-code-intel/SKILL.md",
             "skill://agyrs-edit-shell/SKILL.md",
-            "ui://agyrs/workbench",
-            "ui://agyrs/inline-card",
         ]
     );
     assert_eq!(by_id(3)["result"]["resourceTemplates"], json!([]));
@@ -1701,15 +1662,6 @@ fn mcp_resources_protocol_end_to_end() {
             .as_str()
             .unwrap()
             .contains("read_slices")
-    );
-    assert_eq!(
-        by_id(10)["result"]["contents"][0]["mimeType"],
-        "text/html;profile=mcp-app"
-    );
-    assert!(
-        by_id(10)["result"]["contents"][0]["text"]
-            .as_str()
-            .is_some_and(|s| s.contains("<!doctype html>"))
     );
 }
 

@@ -38,7 +38,7 @@ Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/
 ## 2. Semantic Rename (`rename_symbol`) & Checkpoints (`checkpoint`)
 
 - **`rename_symbol`**: Queries an on-demand local LSP server (`rust-analyzer`, `typescript-language-server` / TS 7, `pyright`, `gopls`), maps its workspace edits into CAS-guarded `apply_edits` hunks (including `dry_run: true` preview and optional post-commit `verify` in unified mode), and participates in `checkpoint` rollback and resident IPC invalidation (`agyrs rename-symbol` in CLI).
-- **`checkpoint`** (`action: "mark" | "list" | "diff" | "rollback"`): Maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`. Also powers the embedded MCP Apps workbench (`ui://agyrs/workbench`, opt out via `AGYRS_MCP_APPS=0`) alongside collapsible inline diff/impact cards (`ui://agyrs/inline-card`) for `apply_edits` and `analyze`.
+- **`checkpoint`** (`action: "mark" | "list" | "diff" | "rollback"`): Maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`.
 
 - `PreToolUse` (`hook-pre-tool`) captures pre-edit snapshots and AST baselines, and `PostToolUse` (`hook-post-tool`) commits external built-in `edit_file` / `write_file` mutations into the same session timeline (plus IPC invalidation and syntax/API notices) so `checkpoint` can diff or roll back both `apply_edits` and built-in edits together.
 - Roll back with `target: "<tx_id>"`, `<label>`, or `"last"`, optionally scoped via `paths[]`, `dry_run: true`, or `force: true`.

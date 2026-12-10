@@ -10,8 +10,6 @@ mod registry;
 mod session;
 mod session_helpers;
 mod supervisor;
-mod ui_apps;
-mod ui_dispatch;
 mod windows;
 
 fn main() {

@@ -354,7 +354,7 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
   );
   const appRefs = {
     rel: "crates/agyrs-app/src/options.rs",
-    text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD" "AGYRS_LSP_DISABLE" "AGYRS_MCP_APPS"',
+    text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD" "AGYRS_LSP_DISABLE"',
   };
   const snapshotAllowed = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,

@@ -60,29 +60,7 @@ const MAX_DIFF_CACHE_ENTRIES: usize = 32;
 
 struct DiffCacheEntry {
     output: String,
-    structured_content: Option<serde_json::Value>,
     last_used: u64,
-}
-
-/// Snapshot of a single tracked repository inside `WorkspaceEngine`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct WorkspaceRepoStatus {
-    pub root: String,
-    pub file_count: usize,
-    pub loaded_content_bytes: usize,
-    pub trigram_bytes: usize,
-    pub watcher_active: bool,
-    pub disk_cache_enabled: bool,
-}
-
-/// Runtime status snapshot across `WorkspaceEngine` caches and tracked repositories.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct WorkspaceStatusSnapshot {
-    pub repos: Vec<WorkspaceRepoStatus>,
-    pub ast_cache_entries: usize,
-    pub ast_cache_bytes: usize,
-    pub total_memory_cap_bytes: usize,
-    pub diff_cache_entries: usize,
 }
 
 #[derive(Default)]
@@ -159,7 +137,6 @@ pub struct WorkspaceEngine {
     ast_cache: Arc<FileAstCache>,
     registry: Arc<RepoRegistry>,
     diff_cache: Mutex<DiffImpactCache>,
-    total_max_bytes: usize,
 }
 
 impl WorkspaceEngine {
@@ -192,7 +169,6 @@ impl WorkspaceEngine {
             ast_cache: Arc::new(FileAstCache::new(ast_budget)),
             registry: Arc::new(RepoRegistry::new(repo_budget, idle_timeout)),
             diff_cache: Mutex::new(DiffImpactCache::default()),
-            total_max_bytes,
         }
     }
 
@@ -205,7 +181,6 @@ impl WorkspaceEngine {
                 watcher_idle::DEFAULT_TIMEOUT,
             )),
             diff_cache: Mutex::new(DiffImpactCache::default()),
-            total_max_bytes: 1024 * 1024 + repo_budget,
         }
     }
 
@@ -336,31 +311,16 @@ impl WorkspaceEngine {
 
     /// Looks up a verified cached `diff_impact` response by composite freshness key.
     pub fn get_diff_cache(&self, key: &str) -> Option<String> {
-        self.get_diff_cache_entry(key).map(|(output, _)| output)
-    }
-
-    /// Looks up a verified cached `diff_impact` text and optional `structuredContent` payload.
-    pub fn get_diff_cache_entry(&self, key: &str) -> Option<(String, Option<serde_json::Value>)> {
         let mut cache = self.diff_cache.lock();
         cache.clock = cache.clock.wrapping_add(1);
         let now = cache.clock;
         let entry = cache.entries.get_mut(key)?;
         entry.last_used = now;
-        Some((entry.output.clone(), entry.structured_content.clone()))
+        Some(entry.output.clone())
     }
 
     /// Stores a verified `diff_impact` response under `key`.
     pub fn put_diff_cache(&self, key: String, output: String) {
-        self.put_diff_cache_entry(key, output, None);
-    }
-
-    /// Stores a verified `diff_impact` response and optional `structuredContent` payload under `key`.
-    pub fn put_diff_cache_entry(
-        &self,
-        key: String,
-        output: String,
-        structured_content: Option<serde_json::Value>,
-    ) {
         let mut cache = self.diff_cache.lock();
         cache.clock = cache.clock.wrapping_add(1);
         let now = cache.clock;
@@ -368,7 +328,6 @@ impl WorkspaceEngine {
             key,
             DiffCacheEntry {
                 output,
-                structured_content,
                 last_used: now,
             },
         );
@@ -381,61 +340,6 @@ impl WorkspaceEngine {
         {
             cache.entries.remove(&oldest_key);
         }
-    }
-
-    /// Clears all cached `diff_impact` responses and returns the evicted entry count.
-    pub fn clear_diff_cache(&self) -> usize {
-        let mut cache = self.diff_cache.lock();
-        let count = cache.entries.len();
-        cache.entries.clear();
-        count
-    }
-
-    /// Returns a point-in-time status snapshot of tracked repositories, AST cache, and diff cache.
-    pub fn status_snapshot(&self) -> WorkspaceStatusSnapshot {
-        let handles: Vec<Arc<RepoHandle>> = {
-            let repos = self.registry.repos.read();
-            repos
-                .values()
-                .filter(|handle| !handle.is_root_removed())
-                .cloned()
-                .collect()
-        };
-        let disk_cache_enabled = disk_cache::is_disk_cache_enabled();
-        let mut repos: Vec<WorkspaceRepoStatus> = handles
-            .into_iter()
-            .map(|handle| {
-                let st = handle.read_state();
-                WorkspaceRepoStatus {
-                    root: crate::paths::to_posix_path(&st.root.to_string_lossy()),
-                    file_count: st.files.len(),
-                    loaded_content_bytes: st.content_bytes,
-                    trigram_bytes: st.trigrams.as_ref().map_or(0, TrigramIndex::approx_bytes),
-                    watcher_active: st.watcher_active,
-                    disk_cache_enabled,
-                }
-            })
-            .collect();
-        repos.sort_by(|a, b| a.root.cmp(&b.root));
-        WorkspaceStatusSnapshot {
-            repos,
-            ast_cache_entries: self.ast_cache.entry_count(),
-            ast_cache_bytes: self.ast_cache.approx_bytes(),
-            total_memory_cap_bytes: self.total_max_bytes,
-            diff_cache_entries: self.diff_cache.lock().entries.len(),
-        }
-    }
-
-    /// Marks an already-tracked repository dirty for full rescan and synchronizes its catalog.
-    /// Never registers watchers for untracked paths.
-    pub fn refresh_tracked_repo(&self, root: &Path) -> bool {
-        let Some(handle) = self.get_tracked_repo(root) else {
-            return false;
-        };
-        handle.mark_full_rescan_dirty();
-        handle.sync_if_needed(false);
-        self.clear_diff_cache();
-        true
     }
 
     /// Looks up an already-tracked ancestor repository without creating a new entry.
@@ -650,18 +554,7 @@ mod tests {
             engine.put_diff_cache(format!("k{i}"), format!("v{i}"));
         }
         assert_eq!(engine.get_diff_cache("k39").as_deref(), Some("v39"));
-        let mut structured = serde_json::json!({"kind": "diff_impact"});
-        engine.put_diff_cache_entry("k-ui".into(), "v-ui".into(), Some(structured.clone()));
-        assert_eq!(
-            engine.get_diff_cache_entry("k-ui"),
-            Some(("v-ui".into(), Some(structured)))
-        );
-        assert!(engine.status_snapshot().diff_cache_entries >= 1);
-        assert!(engine.clear_diff_cache() >= 1);
-        assert!(engine.get_diff_cache("k-ui").is_none());
-        structured = serde_json::json!({"ok": true});
-        let _ = structured;
-        assert!(!engine.refresh_tracked_repo(Path::new(r"C:\nonexistent-agyrs-untracked")));
+        assert!(engine.get_diff_cache("k0").is_none());
     }
 
     #[test]

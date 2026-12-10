@@ -108,7 +108,6 @@ pub(crate) fn dedup_root_strings<'a>(paths: impl IntoIterator<Item = &'a PathBuf
 
 pub(crate) fn build_unified_capabilities(
     has_guides: bool,
-    has_ui_apps: bool,
     worker_mode: bool,
     shell_caps: Option<Value>,
 ) -> Value {
@@ -116,11 +115,6 @@ pub(crate) fn build_unified_capabilities(
         json!({
             "tools": { "listChanged": worker_mode },
             "prompts": { "listChanged": false },
-            "resources": { "subscribe": false, "listChanged": false },
-        })
-    } else if has_ui_apps {
-        json!({
-            "tools": { "listChanged": worker_mode },
             "resources": { "subscribe": false, "listChanged": false },
         })
     } else {
@@ -134,18 +128,6 @@ pub(crate) fn build_unified_capabilities(
                 obj.insert(k.clone(), v.clone());
             }
         }
-    }
-    if has_ui_apps && let Some(obj) = caps.as_object_mut() {
-        let mut ext = obj
-            .get("extensions")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        ext.insert(
-            crate::ui_apps::UI_EXTENSION_ID.to_string(),
-            json!({ "mimeTypes": [crate::ui_apps::UI_MIME_TYPE] }),
-        );
-        obj.insert("extensions".to_string(), Value::Object(ext));
     }
     caps
 }

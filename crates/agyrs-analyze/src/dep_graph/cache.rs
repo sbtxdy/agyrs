@@ -491,7 +491,6 @@ pub(super) fn execute_cached(
         focus_files,
     );
     if !extra_configs_stale
-        && !opts.emit_ui_card
         && matches!(sink, CachedGraphSink::Render)
         && cache.rendered_generation == snap_content_gen
         && cache.catalog_generation == snap_catalog_gen
@@ -829,15 +828,7 @@ pub(super) fn execute_cached(
                 snap_manifest_gen,
             );
         }
-        let out = ToolOutput::ok(output);
-        return Some(super::ui_card::with_optional_dep_graph_ui_card(
-            out,
-            opts,
-            &focus_files,
-            &focus_set,
-            scan_truncated,
-            built.as_view(),
-        ));
+        return Some(ToolOutput::ok(output));
     }
 
     let need_full_sync =
@@ -969,14 +960,7 @@ pub(super) fn execute_cached(
         scan_truncated,
         view,
     );
-    let out = super::ui_card::with_optional_dep_graph_ui_card(
-        ToolOutput::ok(output.clone()),
-        opts,
-        &focus_files,
-        &focus_set,
-        scan_truncated,
-        view,
-    );
+    let out = ToolOutput::ok(output.clone());
     if !scan_truncated && !had_transient_read_error {
         cache.store_rendered(
             render_key,
@@ -1094,7 +1078,6 @@ mod tests {
                     max_chars: 9000,
                     max_bytes: 9800,
                     deadline: Instant::now() + Duration::from_secs(10),
-                    emit_ui_card: false,
                 };
                 try_execute_dep_graph_cached(&opts, &analyzer, &engine)
                     .expect("cached dep_graph should succeed")
@@ -1168,7 +1151,6 @@ mod tests {
             max_chars: 9000,
             max_bytes: 9800,
             deadline: Instant::now() + Duration::from_secs(10),
-            emit_ui_card: false,
         }
     }
 

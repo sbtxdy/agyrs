@@ -16,12 +16,10 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-agyrs-analyze.workspace = true
 agyrs-core.workspace = true
 agyrs-edits.workspace = true
 agyrs-lsp.workspace = true
 agyrs-mcp = { path = "../agyrs-mcp" }
-agyrs-outline.workspace = true
 agyrs-shell = { path = "../agyrs-shell" }
 agyrs-verify.workspace = true
 agyrs-win32 = { path = "../agyrs-win32" }

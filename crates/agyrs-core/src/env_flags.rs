@@ -22,7 +22,6 @@ pub const APP_BOOL_ENV_VARS: &[&str] = &[
     "AGYRS_ALLOW_OUTSIDE_CWD",
     "AGYRS_INDEX_DISK_CACHE",
     "AGYRS_LSP_DISABLE",
-    "AGYRS_MCP_APPS",
 ];
 
 /// Parses a boolean environment variable value fail-closed.
@@ -68,11 +67,6 @@ pub fn validate_bool_env_vars(names: &[&str]) -> Result<(), String> {
 /// `1`, `true`, `yes`, or `on`. Unset, empty, `0`, `false`, `no`, `off`, or non-boolean values return `false`.
 pub fn env_var_is_truthy(name: &str) -> bool {
     matches!(read_optional_env_bool(name), Ok(Some(true)))
-}
-
-/// Returns `true` unless `AGYRS_MCP_APPS` explicitly parses to `false` (`0`/`false`/`no`/`off`).
-pub fn is_mcp_apps_enabled() -> bool {
-    !matches!(read_optional_env_bool("AGYRS_MCP_APPS"), Ok(Some(false)))
 }
 
 #[cfg(test)]

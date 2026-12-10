@@ -3,10 +3,7 @@
 pub use crate::roots::sibling_workspace_roots;
 use crate::roots::{MAX_ACTIVE_ROOTS, canonical_paths_eq, extract_candidate_roots_for_tool};
 use agyrs_core::ToolOutput;
-use agyrs_core::budget::{
-    APP_TOOL_MAX_WIRE_BYTES, UI_INLINE_STRUCTURED_MAX_BYTES, clamp_tool_output_to_wire_bytes,
-    clamp_ui_tool_output,
-};
+use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
 use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, resolve_inline_max_bytes};
 pub use agyrs_core::mcp_proto::{
     ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
@@ -675,37 +672,8 @@ where
     let _ = driver.run(BufReader::new(input), output, server).await;
 }
 
-pub fn tool_result_bounded(mut out: ToolOutput, max_wire_bytes: usize) -> Value {
-    if !agyrs_core::env_flags::is_mcp_apps_enabled()
-        && let Some(Value::Object(ref mut obj)) = out.structured_content
-    {
-        obj.remove("ui_card");
-        if obj.is_empty() {
-            out.structured_content = None;
-        }
-    }
-    let has_ui_card = out
-        .structured_content
-        .as_ref()
-        .and_then(|v| v.get("ui_card"))
-        .is_some();
-    let out = if has_ui_card {
-        clamp_ui_tool_output(out, max_wire_bytes, UI_INLINE_STRUCTURED_MAX_BYTES)
-    } else {
-        clamp_tool_output_to_wire_bytes(out, max_wire_bytes)
-    };
-    let mut value = json!({
-        "content": [{ "type": "text", "text": out.text }],
-        "isError": out.is_error,
-    });
-    if let Some(content) = out.structured_content {
-        value["structuredContent"] = content;
-    }
-    value
-}
-
-pub fn tool_result_app(out: ToolOutput) -> Value {
-    let out = clamp_ui_tool_output(out, APP_TOOL_MAX_WIRE_BYTES, APP_TOOL_MAX_WIRE_BYTES);
+pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
+    let out = clamp_tool_output_to_wire_bytes(out, max_wire_bytes);
     let mut value = json!({
         "content": [{ "type": "text", "text": out.text }],
         "isError": out.is_error,

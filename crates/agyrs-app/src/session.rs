@@ -276,12 +276,7 @@ impl McpHandler for UnifiedSession {
         let shell_caps = self
             .has_shell()
             .then(|| self.shell.initialize_capabilities());
-        build_unified_capabilities(
-            has_guides,
-            self.registry.has_ui_apps(),
-            self.worker_mode,
-            shell_caps,
-        )
+        build_unified_capabilities(has_guides, self.worker_mode, shell_caps)
     }
 
     fn drain_status(&self) -> Option<Value> {
@@ -349,32 +344,16 @@ impl McpHandler for UnifiedSession {
     }
 
     fn list_resources(&self) -> Value {
-        let mut res = crate::guides::list_resources(&self.registry);
-        if self.registry.has_ui_apps()
-            && let Some(arr) = res.get_mut("resources").and_then(Value::as_array_mut)
-        {
-            arr.extend(crate::ui_apps::list_ui_resources());
-        }
-        res
+        crate::guides::list_resources(&self.registry)
     }
     fn list_resource_templates(&self) -> Value {
         json!({ "resourceTemplates": [] })
     }
     fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
-        if self.registry.has_ui_apps()
-            && let Some(ui_res) = crate::ui_apps::read_ui_resource(uri)
-        {
-            return Ok(ui_res);
-        }
         crate::guides::read_resource(&self.registry, uri)
     }
 
     fn prepare_arguments(&self, name: &str, args: Value) -> Result<Value, RpcError> {
-        if let Some(ui_spec) = self.registry.find_ui_tool(name) {
-            return parse_tool_arguments_owned(ui_spec.name, args)
-                .map(Value::Object)
-                .map_err(RpcError::invalid_params);
-        }
         let Some(entry) = self.registry.find(name) else {
             // Defer disabled/retired/unknown tool errors to `call_tool` so all surfaces return a
             // consistent MCP `isError: true` payload (after verifying params.arguments shape).
@@ -394,21 +373,6 @@ impl McpHandler for UnifiedSession {
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
         Box::pin(async move {
-            if let Some(ui_spec) = self.registry.find_ui_tool(&name) {
-                let Value::Object(args) = args else {
-                    return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
-                };
-                let session_root = self.workspace_for(&ctx, true).await;
-                let ui_ctx = crate::ui_dispatch::UiSessionContext {
-                    code: &self.code,
-                    workspace: self.workspace.as_deref(),
-                    roots: self.roots_rx.borrow().clone(),
-                    session_root,
-                    can_edit: self.registry.can_edit(),
-                    worker_mode: self.worker_mode,
-                };
-                return crate::ui_dispatch::call_ui_tool(ui_ctx, ui_spec, args, ctx).await;
-            }
             let Some(entry) = self.registry.find(&name) else {
                 if Registry::is_shell_name(&name) {
                     // The shell session supplies the disabled-tool error for known shell tools.
@@ -789,8 +753,6 @@ mod tests {
             vec![
                 "skill://agyrs-code-intel/SKILL.md",
                 "skill://agyrs-edit-shell/SKILL.md",
-                "ui://agyrs/workbench",
-                "ui://agyrs/inline-card",
             ]
         );
         assert!(template_uris(&all.list_resource_templates()).is_empty());
@@ -836,8 +798,6 @@ mod tests {
             vec![
                 "skill://agyrs-code-intel/SKILL.md",
                 "skill://agyrs-edit-shell/SKILL.md",
-                "ui://agyrs/workbench",
-                "ui://agyrs/inline-card",
             ]
         );
         assert!(template_uris(&code.list_resource_templates()).is_empty());
@@ -982,15 +942,8 @@ mod tests {
         assert_eq!(modern["cacheScope"], "public");
         assert_eq!(
             legacy["tools"].as_array().map(Vec::len),
-            Some(session.list_tools().len())
+            Some(session.registry.tool_names().len())
         );
-        let model_count = legacy["tools"]
-            .as_array()
-            .expect("tools array")
-            .iter()
-            .filter(|t| t["_meta"]["ui"]["visibility"].is_null())
-            .count();
-        assert_eq!(model_count, session.registry.tool_names().len());
         session.shell.close().await;
     }
 
@@ -1262,9 +1215,8 @@ mod tests {
             .into_iter()
             .filter_map(|v| v["name"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(listed.len(), 17);
+        assert_eq!(listed.len(), 10);
         assert!(listed.contains(&"rename_symbol".to_string()));
-        assert!(listed.contains(&"ui_workbench_overview".to_string()));
         assert!(!listed.iter().any(|n| matches!(
             n.as_str(),
             "diff_impact"
@@ -1314,7 +1266,7 @@ mod tests {
         all.shell.close().await;
 
         let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
-        assert_eq!(code_ro.list_tools().len(), 11);
+        assert_eq!(code_ro.list_tools().len(), 4);
         assert!(code_ro.code.has_ipc_tool("diff_impact"));
         assert!(code_ro.code.has_ipc_tool("dep_graph"));
         assert!(code_ro.code.has_ipc_tool("affected_tests"));
@@ -1552,63 +1504,5 @@ mod tests {
             .expect("join");
         assert!(res.is_ok(), "serve_io failed: {res:?}");
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn mcp_apps_capabilities_resources_and_toggle_work_end_to_end() {
-        let (all, ctx) = test_session(Profile::All);
-        let caps = all.initialize_capabilities();
-        assert_eq!(
-            caps["extensions"][crate::ui_apps::UI_EXTENSION_ID]["mimeTypes"],
-            json!([crate::ui_apps::UI_MIME_TYPE])
-        );
-        let overview = all
-            .call_tool("ui_workbench_overview".to_string(), json!({}), ctx.clone())
-            .await;
-        assert_eq!(overview["isError"], json!(false), "{overview}");
-        assert!(overview["structuredContent"]["workspace_status"]["repos"].is_array());
-        assert!(overview["structuredContent"]["lsp"]["servers"].is_array());
-        assert!(overview["structuredContent"]["checkpoints"].is_array());
-
-        let (ro, ro_ctx) = test_session_with_options(Profile::All, true, false);
-        let ro_rb = ro
-            .call_tool(
-                "ui_checkpoint_rollback".to_string(),
-                json!({ "target": "t001" }),
-                ro_ctx,
-            )
-            .await;
-        assert_eq!(ro_rb["isError"], json!(true), "{ro_rb}");
-        let ro_msg = ro_rb["content"][0]["text"].as_str().unwrap_or("");
-        assert!(ro_msg.contains("[effects: none]"), "{ro_msg}");
-        ro.shell.close().await;
-
-        let (peer, _driver) = create_peer();
-        let no_apps_reg = Registry::select_with_apps(Profile::All, None, None, false, false)
-            .expect("no-apps registry");
-        let no_apps = UnifiedSession::new(peer, no_apps_reg, Some(std::env::temp_dir()), false);
-        assert!(
-            no_apps
-                .initialize_capabilities()
-                .get("extensions")
-                .is_none()
-        );
-        let no_apps_res = no_apps.list_resources();
-        let no_apps_uris = resource_uris(&no_apps_res);
-        assert!(
-            !no_apps_uris.iter().any(|u| u.starts_with("ui://")),
-            "{no_apps_uris:?}"
-        );
-        let ui_err = no_apps
-            .read_resource_async(crate::ui_apps::UI_WORKBENCH_URI, ctx.clone())
-            .await
-            .expect_err("disabled MCP Apps must not serve ui:// resources");
-        assert_eq!(ui_err.code, JSONRPC_RESOURCE_NOT_FOUND);
-        let ui_call = no_apps
-            .call_tool("ui_workbench_overview".to_string(), json!({}), ctx)
-            .await;
-        assert_eq!(ui_call["isError"], json!(true));
-        no_apps.shell.close().await;
-        all.shell.close().await;
     }
 }
