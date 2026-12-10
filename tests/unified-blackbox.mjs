@@ -1387,6 +1387,17 @@ test('MCP Apps ui:// resources, app-only workbench, inline ui_card, and AGYRS_MC
   assert.equal(dryPreview.structuredContent?.ui_card?.dry_run, true)
   assert.equal(dryPreview.structuredContent?.ui_card?.files?.[0]?.path, 'subject.txt')
 
+  const applied = await call(client, 'apply_edits', editRequest(dir))
+  assert.equal(Boolean(applied.isError), false, text(applied))
+  const timeline = (await call(client, 'ui_workbench_overview', {})).structuredContent
+  const target = timeline.checkpoints[0].rollback_target
+  assert.equal(target, timeline.checkpoint_meta.baseline)
+  const diff = await call(client, 'ui_checkpoint_diff', { target })
+  assert.equal(diff.structuredContent.ui_card.files[0].path, 'subject.txt')
+  const undo = await call(client, 'ui_checkpoint_rollback', { target, paths: ['subject.txt'] })
+  assert.equal(Boolean(undo.isError), false, text(undo))
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+
   const ro = await connect(t, ['--read-only'])
   for (const action of ['clear_diff_cache', 'lsp_warmup']) {
     const blocked = await call(ro.client, 'ui_runtime_control', {
@@ -1476,6 +1487,8 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
     '    const curDir = path.dirname(uriToFs(curUri));',
     '    const bUri = pathToFileURL(path.join(curDir, "b.ts")).href;',
     '    const newName = m.params.newName;',
+    '    if (newName === "raceSource") fs.writeFileSync(uriToFs(curUri), docs.get(curUri).replace("oldSym", "newVar"));',
+    '    if (newName === "raceSibling") fs.writeFileSync(uriToFs(bUri), fs.readFileSync(uriToFs(bUri), "utf8").replaceAll("oldSym", "newVar"));',
     '    send({ jsonrpc: "2.0", id: m.id, result: { changes: {',
     '      [curUri]: [{ range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } }, newText: newName }],',
     '      [bUri]: [{ range: { start: { line: 0, character: 9 }, end: { line: 0, character: 15 } }, newText: newName }, { range: { start: { line: 1, character: 17 }, end: { line: 1, character: 23 } }, newText: newName }]',
@@ -1538,4 +1551,17 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
   assert.equal(Boolean(rolledBack.isError), false, text(rolledBack))
   assert.match(readFileSync(fileA, 'utf8'), /export function oldSym/)
   assert.match(readFileSync(fileB, 'utf8'), /import \{ oldSym \} from "\.\/a";\nexport const v = oldSym\(\);/)
+  const originalA = readFileSync(fileA, 'utf8')
+  const originalB = readFileSync(fileB, 'utf8')
+  for (const newName of ['raceSource', 'raceSibling']) {
+    const rejected = await call(mcpClient, 'rename_symbol', {
+      cwd: dir, path: 'src/a.ts', line: 1, character: 16, new_name: newName, strict_rev: true,
+    })
+    assert.equal(rejected.isError, true, newName + ": " + text(rejected))
+    assert.match(text(rejected), /changed during rename/)
+    assert.equal(readFileSync(fileA, 'utf8'), newName === 'raceSource' ? originalA.replace('oldSym', 'newVar') : originalA)
+    assert.equal(readFileSync(fileB, 'utf8'), newName === 'raceSibling' ? originalB.replaceAll('oldSym', 'newVar') : originalB)
+    writeFileSync(fileA, originalA)
+    writeFileSync(fileB, originalB)
+  }
 })
