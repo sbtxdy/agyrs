@@ -535,6 +535,17 @@ impl McpServer {
     }
 }
 
+pub(crate) fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool {
+    matches!(
+        name,
+        "apply_edits" | "checkpoint" | "rename_symbol" | "diagnostics" | "semantic_refs"
+    ) || (name == "analyze"
+        && matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("diagnostics" | "semantic_refs")
+        ))
+}
+
 impl McpHandler for McpServer {
     fn on_initialize(&self, client_supports_roots: bool, _client_roots_list_changed: bool) {
         let mut st = self.roots_state.lock();
@@ -626,21 +637,13 @@ impl McpHandler for McpServer {
                 Value::Object(map) => map,
                 _ => Map::new(),
             };
-            if !ctx.modern_2026
-                && (should_request_roots_for_args(&args)
-                    || matches!(
-                        name.as_str(),
-                        "apply_edits" | "checkpoint" | "rename_symbol"
-                    ))
-            {
+            let needs_roots = tool_needs_workspace_roots(&name, &args);
+            if !ctx.modern_2026 && (should_request_roots_for_args(&args) || needs_roots) {
                 self.ensure_roots_if_needed(&ctx.peer, ctx.cancel.clone())
                     .await;
             }
             let default_root = self.default_workspace_root();
-            let client_workspace_roots = if matches!(
-                name.as_str(),
-                "apply_edits" | "checkpoint" | "rename_symbol"
-            ) {
+            let client_workspace_roots = if needs_roots {
                 self.client_workspace_roots()
             } else {
                 Vec::new()
@@ -1675,5 +1678,34 @@ mod tests {
         assert_eq!(sync_log[0], vec![expected_a, expected_b]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tool_needs_workspace_roots_matches_lsp_and_mutating_tools() {
+        let empty = Map::new();
+        for name in [
+            "apply_edits",
+            "checkpoint",
+            "rename_symbol",
+            "diagnostics",
+            "semantic_refs",
+        ] {
+            assert!(tool_needs_workspace_roots(name, &empty), "{name}");
+        }
+        assert!(!tool_needs_workspace_roots("batch_search", &empty));
+        assert!(!tool_needs_workspace_roots("analyze", &empty));
+
+        for action in ["diagnostics", "semantic_refs"] {
+            let map = json!({ "action": action })
+                .as_object()
+                .expect("obj")
+                .clone();
+            assert!(tool_needs_workspace_roots("analyze", &map), "{action}");
+        }
+        let non_lsp = json!({ "action": "symbol_refs" })
+            .as_object()
+            .expect("obj")
+            .clone();
+        assert!(!tool_needs_workspace_roots("analyze", &non_lsp));
     }
 }

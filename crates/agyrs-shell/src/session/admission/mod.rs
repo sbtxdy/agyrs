@@ -268,7 +268,7 @@ impl<'a> AdmissionAuditCtx<'a> {
         self.record_failure(out, "preflight-policy")
     }
 
-    pub(super) fn reject_cwd_required(&self) -> AdmissionOutcome {
+    pub(super) fn reject_cwd_required(&self, reason: Option<&str>) -> AdmissionOutcome {
         let supplied = self
             .req
             .cwd
@@ -277,10 +277,13 @@ impl<'a> AdmissionAuditCtx<'a> {
             .filter(|s| !s.is_empty());
         let stderr = match supplied {
             Some(s) => format!("The supplied cwd requires a workspace base: {s}"),
-            None => {
-                "No client workspace root is available and AGYRS_SHELL_REQUIRE_CWD=1 requires an explicit cwd."
-                    .to_string()
-            }
+            None => match reason {
+                Some(r) if r.starts_with("Multiple workspaces are active") => r.to_string(),
+                _ => {
+                    "No client workspace root is available and AGYRS_SHELL_REQUIRE_CWD=1 requires an explicit cwd."
+                        .to_string()
+                }
+            },
         };
         let hint = if supplied.is_some_and(|s| s.starts_with('/')) {
             "Use cygpath -w in Git Bash and pass the resulting absolute Windows cwd."

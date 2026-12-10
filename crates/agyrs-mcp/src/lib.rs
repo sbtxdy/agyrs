@@ -7,6 +7,7 @@ pub mod edit_services;
 mod hooks;
 pub use hooks::publish_hook_policy;
 pub mod ipc;
+mod lsp_pos;
 pub(crate) mod lsp_rename;
 pub(crate) mod lsp_tools;
 pub mod protocol;
@@ -67,6 +68,15 @@ pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
 
 pub fn build_git_sha() -> &'static str {
     env!("AGYRS_BUILD_GIT_SHA")
+}
+
+pub fn infer_tool_cwd_from_abs_targets(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+    plugin_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let targets = crate::roots::extract_abs_targets_for_tool(tool_name, args)?;
+    agyrs_core::paths::infer_common_existing_dir(&targets, plugin_root)
 }
 
 pub fn emit_cli_outcome_sync(outcome: CliOutcome) -> ! {

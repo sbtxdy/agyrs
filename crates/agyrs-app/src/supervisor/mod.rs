@@ -150,6 +150,7 @@ where
         last_workspace_roots: Vec::new(),
         last_active_roots: Vec::new(),
         last_session_default_root: None,
+        last_ambiguous_session_roots: Vec::new(),
         last_drift_check: Instant::now(),
         crash_times: VecDeque::new(),
     };

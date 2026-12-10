@@ -129,6 +129,7 @@ pub(super) struct ProxyCtx<W> {
     pub(super) last_workspace_roots: Vec<String>,
     pub(super) last_active_roots: Vec<String>,
     pub(super) last_session_default_root: Option<String>,
+    pub(super) last_ambiguous_session_roots: Vec<String>,
     pub(super) last_drift_check: Instant,
     pub(super) crash_times: VecDeque<Instant>,
 }
@@ -139,6 +140,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             workspace_roots: self.last_workspace_roots.clone(),
             active_roots: self.last_active_roots.clone(),
             session_default_root: self.last_session_default_root.clone(),
+            ambiguous_session_roots: self.last_ambiguous_session_roots.clone(),
         };
         if payload.is_empty() {
             None
@@ -154,10 +156,17 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         if let Some(active) = extract_root_list(val.get("active_roots")) {
             self.last_active_roots = active;
         }
+        if let Some(ambiguous) = extract_root_list(val.get("ambiguous_session_roots")) {
+            if !ambiguous.is_empty() {
+                self.last_session_default_root = None;
+            }
+            self.last_ambiguous_session_roots = ambiguous;
+        }
         if let Some(default_root) = val.get("session_default_root") {
             match default_root {
                 Value::String(s) if !s.trim().is_empty() => {
                     self.last_session_default_root = Some(s.clone());
+                    self.last_ambiguous_session_roots.clear();
                 }
                 Value::Null | Value::String(_) => {
                     self.last_session_default_root = None;
@@ -332,4 +341,116 @@ fn extract_root_list(val: Option<&Value>) -> Option<Vec<String>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::worker::WorkerIo;
+    use serde_json::json;
+    use std::pin::Pin;
+
+    struct NoopSpawner;
+    impl WorkerSpawner for NoopSpawner {
+        fn spawn_worker(
+            &self,
+        ) -> Pin<Box<dyn std::future::Future<Output = io::Result<WorkerIo>> + Send + '_>> {
+            Box::pin(async { Err(io::Error::other("noop")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn record_drain_status_preserves_and_clears_ambiguous_session_roots() {
+        let (worker_tx, _worker_rx) = mpsc::channel(4);
+        let mut ctx = ProxyCtx {
+            host_writer: tokio::io::sink(),
+            host_format: Some(WireFormat::Ndjson),
+            spawner: Arc::new(NoopSpawner),
+            control: None,
+            worker_tx,
+            active: ActiveWorker {
+                generation: 1,
+                stdin: Box::pin(tokio::io::sink()),
+                pid: 1,
+                sha256: None,
+                file_stamp: None,
+                shutdown: Box::new(|_| Box::pin(async {})),
+                reader_task: tokio::spawn(async {}),
+            },
+            next_gen: 1,
+            sup_seq: 0,
+            outbound_seq: 0,
+            first_host_frame: false,
+            bootstrap: BootstrapState::default(),
+            in_flight_client_reqs: HashSet::new(),
+            pending_init_reqs: HashSet::new(),
+            pending_tools_list_reqs: HashSet::new(),
+            reply_on_cancel_reqs: HashSet::new(),
+            outbound_worker_reqs: HashMap::new(),
+            pending_host_queue: VecDeque::new(),
+            state: ProxyState::Running,
+            swap_in_flight: None,
+            followup_reloads: Vec::new(),
+            active_exited_during_swap: false,
+            teardown_tasks: JoinSet::new(),
+            last_active_jobs: None,
+            last_has_checkpoints: false,
+            last_workspace_roots: Vec::new(),
+            last_active_roots: Vec::new(),
+            last_session_default_root: None,
+            last_ambiguous_session_roots: Vec::new(),
+            last_drift_check: Instant::now(),
+            crash_times: VecDeque::new(),
+        };
+
+        // 1. Ambiguous drainStatus populates last_ambiguous_session_roots and clears single default.
+        ctx.last_session_default_root = Some("d:/old".to_string());
+        ctx.record_drain_status(&json!({
+            "workspace_roots": [],
+            "active_roots": ["d:/a", "d:/b"],
+            "session_default_root": null,
+            "ambiguous_session_roots": ["d:/a", "D:/A", "d:/b"]
+        }));
+        assert_eq!(
+            ctx.cached_restore_roots(),
+            Some(RestoreRootsPayload {
+                workspace_roots: Vec::new(),
+                active_roots: vec!["d:/a".to_string(), "d:/b".to_string()],
+                session_default_root: None,
+                ambiguous_session_roots: vec!["d:/a".to_string(), "d:/b".to_string()],
+            })
+        );
+
+        // 2. Non-empty session_default_root clears last_ambiguous_session_roots.
+        ctx.record_drain_status(&json!({
+            "workspace_roots": [],
+            "active_roots": ["d:/single"],
+            "session_default_root": "d:/single"
+        }));
+        assert_eq!(
+            ctx.cached_restore_roots(),
+            Some(RestoreRootsPayload {
+                workspace_roots: Vec::new(),
+                active_roots: vec!["d:/single".to_string()],
+                session_default_root: Some("d:/single".to_string()),
+                ambiguous_session_roots: Vec::new(),
+            })
+        );
+
+        // 3. Re-entering ambiguous then receiving notifications/roots/list_changed clears all cached roots.
+        ctx.record_drain_status(&json!({
+            "ambiguous_session_roots": ["d:/a", "d:/b"]
+        }));
+        assert_eq!(ctx.last_ambiguous_session_roots.len(), 2);
+        let notif =
+            json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}).to_string();
+        ctx.handle_host_bytes(notif.as_bytes())
+            .await
+            .expect("handle roots/list_changed");
+        assert!(ctx.last_ambiguous_session_roots.is_empty());
+        assert!(ctx.last_session_default_root.is_none());
+        assert!(ctx.cached_restore_roots().is_none());
+
+        ctx.active.reader_task.abort();
+    }
 }

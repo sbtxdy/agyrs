@@ -4,7 +4,7 @@ use crate::registry::{Engine, Registry};
 pub(crate) use crate::session_helpers::observe_host_exit;
 use crate::session_helpers::{
     WorkerRestoreReader, build_execution_config, build_unified_capabilities, dedup_root_strings,
-    format_unknown_tool_error, sync_hook_policy_for_roots,
+    format_unknown_tool_error, resolve_ambiguous_roots_guard, sync_hook_policy_for_roots,
 };
 use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
@@ -192,6 +192,21 @@ impl UnifiedSession {
         true
     }
 
+    fn restore_worker_ambiguous_session_roots(&self, roots: Vec<PathBuf>) -> bool {
+        if !self.worker_mode || self.workspace.is_some() {
+            return false;
+        }
+        self.shell
+            .workspace()
+            .mark_session_default_root_ambiguous(roots);
+        let restored = self.shell.workspace().ambiguous_session_roots();
+        if restored.is_empty() {
+            return false;
+        }
+        self.sync_hook_policy_for_roots(&restored);
+        true
+    }
+
     fn has_code(&self) -> bool {
         !self.registry.code_names().is_empty()
     }
@@ -295,11 +310,12 @@ impl McpHandler for UnifiedSession {
         let active_snapshot = active_rx.borrow().clone();
         let tracked_roots = self.code.tracked_workspace_roots();
         let active_roots = dedup_root_strings(active_snapshot.iter().chain(tracked_roots.iter()));
-        let session_default_root = self
-            .shell
-            .workspace()
+        let workspace = self.shell.workspace();
+        let session_default_root = workspace
             .session_default_root()
             .map(|p| p.to_string_lossy().into_owned());
+        let ambiguous_roots = workspace.ambiguous_session_roots();
+        let ambiguous_session_roots = dedup_root_strings(ambiguous_roots.iter());
         Some(json!({
             "active_jobs": self.shell.execution().jobs().active_total(),
             "running_foreground": shell_fg + verify_pending + ipc_in_flight,
@@ -309,6 +325,7 @@ impl McpHandler for UnifiedSession {
             "workspace_roots": workspace_roots,
             "active_roots": active_roots,
             "session_default_root": session_default_root,
+            "ambiguous_session_roots": ambiguous_session_roots,
             "pid": std::process::id(),
             "build_git_sha": agyrs_mcp::build_git_sha(),
         }))
@@ -391,13 +408,36 @@ impl McpHandler for UnifiedSession {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
                     };
                     let needs_sibling_roots =
-                        matches!(entry.name, "apply_edits" | "checkpoint" | "rename_symbol");
-                    let root = self
+                        matches!(entry.name, "apply_edits" | "checkpoint" | "rename_symbol")
+                            || (entry.name == "analyze"
+                                && matches!(
+                                    args.get("action").and_then(Value::as_str),
+                                    Some("diagnostics" | "semantic_refs")
+                                ));
+                    let mut root = self
                         .workspace_for(
                             &ctx,
                             should_request_roots_for_args(&args) || needs_sibling_roots,
                         )
                         .await;
+                    if self.workspace.is_none()
+                        && root.is_none()
+                        && self.roots_rx.borrow().is_empty()
+                    {
+                        let ambiguous = self.shell.workspace().ambiguous_session_roots();
+                        match resolve_ambiguous_roots_guard(
+                            entry.name,
+                            &args,
+                            &ambiguous,
+                            self.plugin_root.as_deref(),
+                        ) {
+                            Ok(Some(inferred_root)) => root = Some(inferred_root),
+                            Ok(None) => {}
+                            Err(msg) => {
+                                return json!({"isError": true, "content": [{"type": "text", "text": msg}]});
+                            }
+                        }
+                    }
                     let client_workspace_roots = if needs_sibling_roots {
                         self.roots_rx.borrow().clone()
                     } else {
@@ -531,19 +571,8 @@ where
             let session_ref = Arc::clone(&session);
             options.on_session_registered = Some(Arc::new(move |roots, _conv_id| {
                 let has_verified_client_roots = !session_ref.roots_rx.borrow().is_empty();
-                if session_ref.workspace.is_none()
-                    && !has_verified_client_roots
-                    && roots.len() == 1
-                    && agyrs_core::paths::detect_unsafe_fallback_cwd(
-                        &roots[0],
-                        session_ref.plugin_root.as_deref(),
-                    )
-                    .is_none()
-                {
-                    session_ref
-                        .shell
-                        .workspace()
-                        .set_session_default_root(Some(roots[0].clone()));
+                if session_ref.workspace.is_none() && !has_verified_client_roots {
+                    session_ref.shell.workspace().register_session_roots(roots);
                 }
                 session_ref.sync_hook_policy_for_roots(roots);
             }));
@@ -593,10 +622,18 @@ where
         cleanup_shutdown.cancelled().await;
         shell.close().await;
     });
-    let restore_session = Arc::clone(&session);
-    let wrapped_reader = WorkerRestoreReader::new(reader, worker_mode, move |root| {
-        restore_session.restore_worker_session_default_root(root);
-    });
+    let restore_default = Arc::clone(&session);
+    let restore_ambiguous = Arc::clone(&session);
+    let wrapped_reader = WorkerRestoreReader::new(
+        reader,
+        worker_mode,
+        move |root| {
+            restore_default.restore_worker_session_default_root(root);
+        },
+        move |roots| {
+            restore_ambiguous.restore_worker_ambiguous_session_roots(roots);
+        },
+    );
     let result = driver
         .run_with_output_shutdown(wrapped_reader, writer, session, output_shutdown)
         .await;
@@ -1503,6 +1540,472 @@ mod tests {
             .expect("serve_io finish")
             .expect("join");
         assert!(res.is_ok(), "serve_io failed: {res:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn shared_worker_multi_root_guard_allows_single_blocks_ambiguous_and_permits_explicit_or_inferred()
+     {
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-session-multi-root-guard-{}",
+            std::process::id()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(repo_a.join("src")).expect("mkdir repo_a");
+        std::fs::create_dir_all(repo_b.join("src")).expect("mkdir repo_b");
+        let file_b = repo_b.join("src").join("lib.rs");
+        let diag_b = repo_b.join("src").join("note.txt");
+        std::fs::write(&file_b, "pub fn shared_guard_marker() -> usize { 1 }\n")
+            .expect("write file_b");
+        std::fs::write(&diag_b, "plain text diagnostic target\n").expect("write diag_b");
+
+        let (peer, _driver) = create_peer();
+        let registry = Registry::select(Profile::All, None, None, false).expect("valid profile");
+        let session = UnifiedSession::new(peer.clone(), registry, None, true);
+        let ctx = RequestContext {
+            cancel: CancellationToken::new(),
+            progress_token: None,
+            peer,
+            modern_2026: true,
+            entered_at: Instant::now(),
+        };
+
+        // 1. Single root pins session default without ambiguity; drain_status emits [].
+        session
+            .shell
+            .workspace()
+            .register_session_roots(std::slice::from_ref(&repo_a));
+        let single_drain = session.drain_status().expect("drain status");
+        assert_eq!(single_drain["ambiguous_session_roots"], json!([]));
+        assert_eq!(
+            single_drain["session_default_root"].as_str(),
+            Some(repo_a.to_string_lossy().as_ref())
+        );
+
+        let single_cp = session
+            .call_tool(
+                "checkpoint".to_string(),
+                json!({"action": "list"}),
+                ctx.clone(),
+            )
+            .await;
+        let single_cp_text = single_cp["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !single_cp_text.contains("multiple workspaces are active"),
+            "single root must allow omitted cwd: {single_cp}"
+        );
+
+        // 2. Registering second root flips state to ambiguous and clears session_default_root.
+        session
+            .shell
+            .workspace()
+            .register_session_roots(std::slice::from_ref(&repo_b));
+        let amb_drain = session.drain_status().expect("ambiguous drain status");
+        assert!(amb_drain["session_default_root"].is_null());
+        let amb_arr = amb_drain["ambiguous_session_roots"]
+            .as_array()
+            .expect("ambiguous_session_roots array");
+        assert_eq!(amb_arr.len(), 2);
+
+        // 3. Omitted/relative cwd without inferred abs targets must be rejected.
+        for (tool, args) in [
+            ("checkpoint", json!({"action": "list"})),
+            ("analyze", json!({"action": "repo_map"})),
+            (
+                "batch_search",
+                json!({"queries": [{"type": "text", "pattern": "shared_guard_marker", "path": "src"}]}),
+            ),
+            (
+                "read_slices",
+                json!({
+                    "cwd": "src",
+                    "slices": [{"path": file_b.to_string_lossy(), "start_line": 1, "end_line": 1}]
+                }),
+            ),
+        ] {
+            let res = session.call_tool(tool.to_string(), args, ctx.clone()).await;
+            assert_eq!(res["isError"], json!(true), "{tool}: {res}");
+            let txt = res["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                txt.contains("Error: multiple workspaces are active on this shared MCP server"),
+                "{tool}: {txt}"
+            );
+        }
+
+        // Shell exec with omitted cwd must return CWD_REQUIRED carrying multiple-workspace reason.
+        let exec_res = session
+            .call_tool(
+                "exec".to_string(),
+                json!({"command": "echo hi"}),
+                ctx.clone(),
+            )
+            .await;
+        assert_eq!(exec_res["isError"], json!(true), "{exec_res}");
+        let exec_payload: Value =
+            serde_json::from_str(exec_res["content"][0]["text"].as_str().unwrap_or("{}")).unwrap();
+        assert_eq!(exec_payload["error_code"], "CWD_REQUIRED", "{exec_payload}");
+        assert!(
+            exec_payload["stderr"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Multiple workspaces are active on this shared MCP server"),
+            "{exec_payload}"
+        );
+
+        // 4. Explicit absolute cwd and inferred absolute targets must pass through the guard.
+        let explicit_search = session
+            .call_tool(
+                "batch_search".to_string(),
+                json!({
+                    "cwd": repo_b.to_string_lossy(),
+                    "queries": [{"type": "text", "pattern": "shared_guard_marker"}]
+                }),
+                ctx.clone(),
+            )
+            .await;
+        let explicit_txt = explicit_search["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !explicit_txt.contains("multiple workspaces are active"),
+            "{explicit_search}"
+        );
+        assert!(
+            explicit_txt.contains("shared_guard_marker"),
+            "{explicit_search}"
+        );
+
+        let inferred_read = session
+            .call_tool(
+                "read_slices".to_string(),
+                json!({
+                    "slices": [{"path": file_b.to_string_lossy(), "start_line": 1, "end_line": 1}]
+                }),
+                ctx.clone(),
+            )
+            .await;
+        assert_eq!(inferred_read["isError"], json!(false), "{inferred_read}");
+        assert!(
+            inferred_read["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("shared_guard_marker"),
+            "{inferred_read}"
+        );
+
+        let inferred_diag = session
+            .call_tool(
+                "analyze".to_string(),
+                json!({
+                    "action": "diagnostics",
+                    "path": diag_b.to_string_lossy()
+                }),
+                ctx.clone(),
+            )
+            .await;
+        assert!(
+            !inferred_diag["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("multiple workspaces are active"),
+            "{inferred_diag}"
+        );
+
+        // Omitted cwd + absolute edit target in repo_b must resolve to repo_b (never fall back to safe process_cwd).
+        let inferred_edit = session
+            .call_tool(
+                "apply_edits".to_string(),
+                json!({
+                    "dry_run": true,
+                    "edits": [{
+                        "path": file_b.to_string_lossy(),
+                        "target": "shared_guard_marker",
+                        "replacement": "updated_guard_marker"
+                    }]
+                }),
+                ctx.clone(),
+            )
+            .await;
+        assert_eq!(inferred_edit["isError"], json!(false), "{inferred_edit}");
+        assert!(
+            inferred_edit["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Dry run validated 1 file(s)"),
+            "{inferred_edit}"
+        );
+
+        // Cross-repo targets spanning repo_a and repo_b under shared parent `base` must be rejected.
+        let file_a = repo_a.join("a.txt");
+        std::fs::write(&file_a, "marker_a\n").expect("write file_a");
+        let cross_repo_edit = session
+            .call_tool(
+                "apply_edits".to_string(),
+                json!({
+                    "dry_run": true,
+                    "edits": [
+                        {
+                            "path": file_a.to_string_lossy(),
+                            "target": "marker_a",
+                            "replacement": "marker_a_2"
+                        },
+                        {
+                            "path": file_b.to_string_lossy(),
+                            "target": "shared_guard_marker",
+                            "replacement": "marker_b_2"
+                        }
+                    ]
+                }),
+                ctx,
+            )
+            .await;
+        assert_eq!(cross_repo_edit["isError"], json!(true), "{cross_repo_edit}");
+        assert!(
+            cross_repo_edit["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Error: multiple workspaces are active on this shared MCP server"),
+            "{cross_repo_edit}"
+        );
+
+        session.shell.close().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn worker_restore_roots_preserves_ambiguous_roots_and_2025_client_roots_bypass_guard() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-session-ambiguous-restore-{}",
+            std::process::id()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&repo_a).expect("mkdir repo_a");
+        std::fs::create_dir_all(&repo_b).expect("mkdir repo_b");
+        let file_a = repo_a.join("a.txt");
+        std::fs::write(&file_a, "fn_a\n").expect("write a.txt");
+
+        // Part A: worker restoreRoots restores ambiguous_session_roots across reload.
+        {
+            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+            let (server_read, server_write) = tokio::io::split(server_io);
+            let (client_read, mut client_write) = tokio::io::split(client_io);
+            let mut client_reader = BufReader::new(client_read);
+            let registry =
+                Registry::select(Profile::All, None, None, false).expect("valid profile");
+            let exit = CancellationToken::new();
+            let serve_task = tokio::spawn(serve_io(
+                BufReader::new(server_read),
+                server_write,
+                registry,
+                None,
+                None,
+                true,
+                exit.clone(),
+            ));
+
+            let reqs = [
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"agyrs/restoreRoots",
+                    "params":{
+                        "workspace_roots":[],
+                        "active_roots":[],
+                        "ambiguous_session_roots":[repo_a.to_string_lossy(), repo_b.to_string_lossy()]
+                    }
+                }),
+                json!({"jsonrpc":"2.0","id":3,"method":"agyrs/drainStatus","params":{}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"checkpoint","arguments":{"action":"list"}}}),
+            ];
+            for req in reqs {
+                client_write
+                    .write_all(format!("{req}\n").as_bytes())
+                    .await
+                    .expect("write rpc");
+            }
+            client_write.flush().await.expect("flush");
+
+            let mut line = String::new();
+            let mut drain_reply = None;
+            let mut call_reply = None;
+            for _ in 0..4 {
+                line.clear();
+                let n = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client_reader.read_line(&mut line),
+                )
+                .await
+                .expect("reply timeout")
+                .expect("read line");
+                assert!(n > 0, "unexpected EOF");
+                let parsed: Value = serde_json::from_str(line.trim()).expect("valid json");
+                if parsed["id"] == 3 {
+                    drain_reply = Some(parsed);
+                } else if parsed["id"] == 4 {
+                    call_reply = Some(parsed);
+                }
+            }
+
+            let drain = drain_reply.expect("drainStatus reply");
+            assert!(drain["result"]["session_default_root"].is_null(), "{drain}");
+            let restored_amb = drain["result"]["ambiguous_session_roots"]
+                .as_array()
+                .expect("ambiguous_session_roots array");
+            assert_eq!(restored_amb.len(), 2, "{drain}");
+
+            let cp_res = call_reply.expect("checkpoint reply");
+            assert_eq!(cp_res["result"]["isError"], json!(true), "{cp_res}");
+            assert!(
+                cp_res["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("multiple workspaces are active"),
+                "{cp_res}"
+            );
+
+            drop(client_write);
+            drop(client_reader);
+            exit.cancel();
+            let res = tokio::time::timeout(Duration::from_secs(5), serve_task)
+                .await
+                .expect("serve_io finish")
+                .expect("join");
+            assert!(res.is_ok(), "serve_io failed: {res:?}");
+        }
+
+        // Part B: 2025 client supporting `roots/list` resolves `workspace_for` even on `analyze`
+        // (`diagnostics`/`semantic_refs`) with explicit `cwd` (proving `needs_sibling_roots`),
+        // and never gets blocked by stale `ambiguous_session_roots`.
+        {
+            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+            let (server_read, server_write) = tokio::io::split(server_io);
+            let (client_read, mut client_write) = tokio::io::split(client_io);
+            let mut client_reader = BufReader::new(client_read);
+            let registry =
+                Registry::select(Profile::All, None, None, false).expect("valid profile");
+            let exit = CancellationToken::new();
+            let serve_task = tokio::spawn(serve_io(
+                BufReader::new(server_read),
+                server_write,
+                registry,
+                None,
+                None,
+                true,
+                exit.clone(),
+            ));
+
+            for req in [
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{}}}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({
+                    "jsonrpc":"2.0","id":2,"method":"agyrs/restoreRoots",
+                    "params":{"workspace_roots":[],"active_roots":[],"ambiguous_session_roots":[repo_a.to_string_lossy(), repo_b.to_string_lossy()]}
+                }),
+            ] {
+                client_write
+                    .write_all(format!("{req}\n").as_bytes())
+                    .await
+                    .expect("write init");
+            }
+            client_write.flush().await.expect("flush init");
+
+            let mut line = String::new();
+            for _ in 0..2 {
+                line.clear();
+                let n = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client_reader.read_line(&mut line),
+                )
+                .await
+                .expect("init reply timeout")
+                .expect("read line");
+                assert!(n > 0);
+            }
+
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "analyze",
+                    "arguments": {
+                        "action": "semantic_refs",
+                        "cwd": repo_a.to_string_lossy(),
+                        "path": file_a.to_string_lossy(),
+                        "symbol": "fn_a"
+                    }
+                }
+            });
+            client_write
+                .write_all(format!("{call}\n").as_bytes())
+                .await
+                .expect("write analyze call");
+            client_write.flush().await.expect("flush analyze call");
+
+            let mut saw_roots_list = false;
+            let mut analyze_reply = None;
+            let uri_a = agyrs_core::paths::path_to_file_uri(&repo_a);
+            let uri_b = agyrs_core::paths::path_to_file_uri(&repo_b);
+            while analyze_reply.is_none() {
+                line.clear();
+                let n = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_reader.read_line(&mut line),
+                )
+                .await
+                .expect("rpc loop timeout")
+                .expect("read line");
+                assert!(n > 0, "unexpected EOF");
+                let msg: Value = serde_json::from_str(line.trim()).expect("valid json");
+                if msg.get("method").and_then(Value::as_str) == Some("roots/list") {
+                    saw_roots_list = true;
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "roots": [
+                                {"uri": uri_a, "name": "repo-a"},
+                                {"uri": uri_b, "name": "repo-b"}
+                            ]
+                        }
+                    });
+                    client_write
+                        .write_all(format!("{resp}\n").as_bytes())
+                        .await
+                        .expect("write roots/list reply");
+                    client_write.flush().await.expect("flush roots/list reply");
+                } else if msg.get("id") == Some(&json!(3)) {
+                    analyze_reply = Some(msg);
+                }
+            }
+
+            assert!(
+                saw_roots_list,
+                "analyze semantic_refs with explicit cwd must still request sibling roots on 2025 client"
+            );
+            let reply = analyze_reply.expect("analyze reply");
+            assert!(
+                !reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("multiple workspaces are active"),
+                "{reply}"
+            );
+
+            drop(client_write);
+            drop(client_reader);
+            exit.cancel();
+            let res = tokio::time::timeout(Duration::from_secs(5), serve_task)
+                .await
+                .expect("serve_io finish")
+                .expect("join");
+            assert!(res.is_ok(), "serve_io failed: {res:?}");
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

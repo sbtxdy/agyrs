@@ -1,16 +1,20 @@
 //! Lazy LSP-backed semantic tools (`rename_symbol`, `diagnostics`, `semantic_refs`, `lsp_status`)
 //! with Tree-sitter fallbacks and CAS-atomic write execution via `EditServices`.
 
-use crate::roots::sibling_workspace_roots;
+pub(crate) use crate::lsp_pos::resolve_pos0;
+use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
 use agyrs_analyze::run_symbol_refs;
 use agyrs_core::args::parse_maybe_json_array;
 use agyrs_core::budget::truncate_with_char_notice;
 use agyrs_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_bounded};
-use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
-use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
+use agyrs_core::paths::{
+    canonicalize_best_effort, is_full_abs_path, rel_posix_under, resolve_checked_path,
+};
+use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::{LspDiagnostic, LspDiagnosticSeverity, LspLanguage, LspManager};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,15 +131,59 @@ fn is_path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
-fn owning_root<'a>(abs_file: &Path, roots: &'a [PathBuf], fallback: &'a Path) -> &'a Path {
-    let canon = canonicalize_best_effort(abs_file);
-    for root in roots {
-        let canon_root = canonicalize_best_effort(root);
-        if canon == canon_root || rel_posix_under(&canon_root, &canon).is_some() {
-            return root.as_path();
+fn build_allowed_roots(cwd: &Path, client_workspace_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let sibling_roots = sibling_workspace_roots(cwd, client_workspace_roots);
+    let mut allowed_roots = Vec::with_capacity(1 + sibling_roots.len());
+    allowed_roots.push(cwd.to_path_buf());
+    allowed_roots.extend(sibling_roots);
+    allowed_roots
+}
+
+fn resolve_path_in_allowed_roots<'a>(
+    raw: &str,
+    cwd: &'a Path,
+    allowed_roots: &'a [PathBuf],
+) -> Result<(PathBuf, &'a Path), String> {
+    let abs = match resolve_checked_path(raw, cwd) {
+        Ok(p) => p,
+        Err(err) => {
+            if is_full_abs_path(raw)
+                && let Some(found) = allowed_roots
+                    .iter()
+                    .skip(1)
+                    .find_map(|root| resolve_checked_path(raw, root).ok())
+            {
+                found
+            } else {
+                return Err(err);
+            }
         }
+    };
+    let canon = canonicalize_best_effort(&abs);
+    let boundary = allowed_roots
+        .iter()
+        .find(|root| {
+            let canon_root = canonicalize_best_effort(root);
+            canon == canon_root || rel_posix_under(&canon_root, &canon).is_some()
+        })
+        .map_or(cwd, PathBuf::as_path);
+    Ok((abs, boundary))
+}
+
+async fn await_with_cancel<T>(
+    fut: impl Future<Output = T>,
+    cancel: Option<&CancellationToken>,
+    what: &str,
+) -> Result<T, ToolOutput> {
+    if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => Err(ToolOutput::err(format!("Cancelled while waiting for {what}."))),
+            res = fut => Ok(res),
+        }
+    } else {
+        Ok(fut.await)
     }
-    fallback
 }
 
 fn clamp_max_chars(text: String, max_chars: Option<usize>) -> String {
@@ -143,170 +191,6 @@ fn clamp_max_chars(text: String, max_chars: Option<usize>) -> String {
         Some(limit) if text.chars().count() > limit => truncate_with_char_notice(&text, limit),
         _ => text,
     }
-}
-
-fn utf16_col_to_byte_col(line_text: &str, utf16_col: usize) -> usize {
-    let mut acc = 0usize;
-    for (idx, ch) in line_text.char_indices() {
-        if acc >= utf16_col {
-            return idx;
-        }
-        let units = ch.len_utf16();
-        if acc.saturating_add(units) > utf16_col {
-            return idx;
-        }
-        acc += units;
-    }
-    line_text.len()
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-fn find_symbol_word_in_line(line: &str, sym: &str) -> Option<usize> {
-    if sym.is_empty() {
-        return None;
-    }
-    let bytes = line.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = line[start..].find(sym) {
-        let idx = start + rel;
-        let end = idx + sym.len();
-        let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
-        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        if left_ok && right_ok {
-            return Some(idx);
-        }
-        start = idx + 1;
-    }
-    None
-}
-
-fn find_outline_decl_line(symbols: &[OutlineSymbol], target: &str) -> Option<usize> {
-    let short = target.rsplit("::").next().unwrap_or(target);
-    let short = short.rsplit('.').next().unwrap_or(short);
-    for sym in symbols {
-        if sym.name == target || sym.name == short {
-            return Some(sym.decl_line_or_start());
-        }
-        if let Some(nested) = find_outline_decl_line(&sym.children, target) {
-            return Some(nested);
-        }
-    }
-    None
-}
-
-fn identifier_at(line: &str, byte_col: usize) -> Option<String> {
-    let bytes = line.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut idx = byte_col.min(bytes.len().saturating_sub(1));
-    if !is_ident_byte(bytes[idx]) && idx > 0 && is_ident_byte(bytes[idx - 1]) {
-        idx -= 1;
-    }
-    if !is_ident_byte(bytes[idx]) {
-        return None;
-    }
-    let mut start = idx;
-    while start > 0 && is_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < bytes.len() && is_ident_byte(bytes[end]) {
-        end += 1;
-    }
-    Some(line[start..end].to_string())
-}
-
-pub(crate) fn resolve_pos0(
-    file: &Path,
-    content: &str,
-    line_1based: Option<usize>,
-    char_0based_utf16: Option<usize>,
-    symbol: Option<&str>,
-    analyzer: &dyn AstAnalyzer,
-) -> Result<((u32, u32), Option<String>), String> {
-    let lines: Vec<&str> = content
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
-    if lines.is_empty() {
-        return Err(format!("Error: '{}' is empty.", file.display()));
-    }
-
-    if let Some(line1) = line_1based {
-        if line1 == 0 || line1 > lines.len() {
-            return Err(format!(
-                "Error: line {line1} out of range (1..={}) in '{}'.",
-                lines.len(),
-                file.display()
-            ));
-        }
-        let line_text = lines[line1 - 1];
-        let byte_col = if let Some(ch) = char_0based_utf16 {
-            utf16_col_to_byte_col(line_text, ch)
-        } else if let Some(sym) = symbol {
-            find_symbol_word_in_line(line_text, sym).ok_or_else(|| {
-                format!(
-                    "Error: symbol '{sym}' not found on line {line1} of '{}'.",
-                    file.display()
-                )
-            })?
-        } else {
-            line_text
-                .char_indices()
-                .find(|(_, c)| !c.is_whitespace())
-                .map_or(0, |(idx, _)| idx)
-        };
-        let detected = symbol
-            .map(str::to_string)
-            .or_else(|| identifier_at(line_text, byte_col));
-        return Ok((
-            (
-                u32::try_from(line1 - 1).unwrap_or(u32::MAX),
-                u32::try_from(byte_col).unwrap_or(u32::MAX),
-            ),
-            detected,
-        ));
-    }
-
-    let sym = symbol.ok_or_else(|| {
-        "Error: provide either 1-based 'line' (with optional 0-based 'character') or 'symbol'."
-            .to_string()
-    })?;
-    let ast_symbols = analyzer.extract_symbols_from_str(file, content);
-    if let Some(decl_line) = find_outline_decl_line(&ast_symbols, sym)
-        && decl_line >= 1
-        && decl_line <= lines.len()
-        && let Some(col) = find_symbol_word_in_line(lines[decl_line - 1], sym)
-    {
-        return Ok((
-            (
-                u32::try_from(decl_line - 1).unwrap_or(u32::MAX),
-                u32::try_from(col).unwrap_or(u32::MAX),
-            ),
-            Some(sym.to_string()),
-        ));
-    }
-
-    for (idx, line_text) in lines.iter().enumerate() {
-        if let Some(col) = find_symbol_word_in_line(line_text, sym) {
-            return Ok((
-                (
-                    u32::try_from(idx).unwrap_or(u32::MAX),
-                    u32::try_from(col).unwrap_or(u32::MAX),
-                ),
-                Some(sym.to_string()),
-            ));
-        }
-    }
-
-    Err(format!(
-        "Error: symbol '{sym}' not found in '{}'; pass explicit 1-based 'line' and 0-based 'character'.",
-        file.display()
-    ))
 }
 
 fn display_rel_path(cwd: &Path, abs_path: &Path) -> String {
@@ -393,16 +277,42 @@ fn format_lsp_diag(rel: &str, d: &LspDiagnostic) -> String {
     )
 }
 
+fn require_obj<'a>(args: &'a Value, tool: &str) -> Result<&'a Map<String, Value>, ToolOutput> {
+    args.as_object()
+        .ok_or_else(|| ToolOutput::err(format!("Error: {tool} arguments must be a JSON object.")))
+}
+
 pub async fn run_diagnostics_tool(
     args: Value,
     cwd: &Path,
     cfg: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
-    _cancel: Option<CancellationToken>,
+    cancel: Option<CancellationToken>,
 ) -> ToolOutput {
-    let Some(obj) = args.as_object() else {
-        return ToolOutput::err("Error: diagnostics arguments must be a JSON object.");
-    };
+    run_diagnostics_tool_with_roots(args, cwd, cfg, analyzer, cancel, &[]).await
+}
+
+pub(crate) async fn run_diagnostics_tool_with_roots(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
+    client_workspace_roots: &[PathBuf],
+) -> ToolOutput {
+    match run_diagnostics_inner(args, cwd, cfg, analyzer, cancel, client_workspace_roots).await {
+        Ok(out) | Err(out) => out,
+    }
+}
+
+async fn run_diagnostics_inner(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
+    client_workspace_roots: &[PathBuf],
+) -> Result<ToolOutput, ToolOutput> {
     const ALLOWED: &[&str] = &[
         "cwd",
         "path",
@@ -413,41 +323,34 @@ pub async fn run_diagnostics_tool(
         "max_chars",
         "action",
     ];
-    if let Err(err) = reject_unknown(obj, ALLOWED, "diagnostics") {
-        return ToolOutput::err(err);
-    }
-    let paths = match collect_diag_paths(obj) {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let min_sev = match opt_str(obj, "severity").and_then(parse_severity_filter) {
-        Ok(s) => s,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let max_results = match opt_usize(obj, "max_results", 1, MAX_RESULTS_CEILING) {
-        Ok(v) => v.unwrap_or(DEFAULT_DIAG_RESULTS),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let max_chars = match opt_usize(obj, "max_chars", 64, 200_000) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
+    let obj = require_obj(&args, "diagnostics")?;
+    reject_unknown(obj, ALLOWED, "diagnostics").map_err(ToolOutput::err)?;
+    let paths = collect_diag_paths(obj).map_err(ToolOutput::err)?;
+    let min_sev = opt_str(obj, "severity")
+        .and_then(parse_severity_filter)
+        .map_err(ToolOutput::err)?;
+    let max_results = opt_usize(obj, "max_results", 1, MAX_RESULTS_CEILING)
+        .map_err(ToolOutput::err)?
+        .unwrap_or(DEFAULT_DIAG_RESULTS);
+    let max_chars = opt_usize(obj, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
 
+    let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
     let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
     let mut lines_out = Vec::new();
     let mut json_items = Vec::new();
     let mut total_hits = 0usize;
 
     for raw in &paths {
-        let abs = match resolve_checked_path(raw, cwd) {
-            Ok(p) => p,
-            Err(e) => return ToolOutput::err(e),
-        };
+        let (abs, boundary_root) =
+            resolve_path_in_allowed_roots(raw, cwd, &allowed_roots).map_err(ToolOutput::err)?;
         let rel = display_rel_path(cwd, &abs);
-        match LspManager::global()
-            .diagnostics_for_file(&abs, cwd, Some(timeout_budget))
-            .await
-        {
+        let diag_res = await_with_cancel(
+            LspManager::global().diagnostics_for_file(&abs, boundary_root, Some(timeout_budget)),
+            cancel.as_ref(),
+            "LSP diagnostics",
+        )
+        .await?;
+        match diag_res {
             Ok((server_name, diags)) => {
                 let filtered: Vec<&LspDiagnostic> = diags
                     .iter()
@@ -461,27 +364,18 @@ pub async fn run_diagnostics_tool(
                     if total_hits < max_results {
                         lines_out.push(format!("  {}", format_lsp_diag(&rel, d)));
                         json_items.push(json!({
-                            "path": rel,
-                            "line": d.line,
-                            "column": d.column,
-                            "end_line": d.end_line,
-                            "end_column": d.end_column,
-                            "severity": d.severity.as_str(),
-                            "source": d.source,
-                            "code": d.code,
-                            "message": d.message,
-                            "mode": "lsp",
-                            "server": server_name,
+                            "path": rel, "line": d.line, "column": d.column,
+                            "end_line": d.end_line, "end_column": d.end_column,
+                            "severity": d.severity.as_str(), "source": d.source,
+                            "code": d.code, "message": d.message,
+                            "mode": "lsp", "server": server_name,
                         }));
                     }
                     total_hits += 1;
                 }
             }
             Err(err) => {
-                let source = match read_text_for_lsp(&abs) {
-                    Ok(s) => s,
-                    Err(e) => return ToolOutput::err(e),
-                };
+                let source = read_text_for_lsp(&abs).map_err(ToolOutput::err)?;
                 let report = analyzer.check_syntax(&abs, &source);
                 lines_out.push(format!(
                     "[{rel}] [fallback: tree-sitter syntax only; {err}] supported={} issues={}",
@@ -495,14 +389,9 @@ pub async fn run_diagnostics_tool(
                             issue.line, issue.column, issue.kind, issue.snippet
                         ));
                         json_items.push(json!({
-                            "path": rel,
-                            "line": issue.line,
-                            "column": issue.column,
-                            "severity": "error",
-                            "source": "tree-sitter",
-                            "code": issue.kind,
-                            "message": issue.snippet,
-                            "mode": "tree-sitter",
+                            "path": rel, "line": issue.line, "column": issue.column,
+                            "severity": "error", "source": "tree-sitter",
+                            "code": issue.kind, "message": issue.snippet, "mode": "tree-sitter",
                         }));
                     }
                     total_hits += 1;
@@ -516,15 +405,11 @@ pub async fn run_diagnostics_tool(
             "... truncated to {max_results} of {total_hits} diagnostics."
         ));
     }
-
-    ToolOutput {
+    Ok(ToolOutput {
         text: clamp_max_chars(lines_out.join("\n"), max_chars),
         is_error: false,
-        structured_content: Some(json!({
-            "total": total_hits,
-            "diagnostics": json_items
-        })),
-    }
+        structured_content: Some(json!({ "total": total_hits, "diagnostics": json_items })),
+    })
 }
 
 pub async fn run_semantic_refs_tool(
@@ -542,12 +427,22 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
     cwd: &Path,
     cfg: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
-    _cancel: Option<CancellationToken>,
+    cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
 ) -> ToolOutput {
-    let Some(obj) = args.as_object() else {
-        return ToolOutput::err("Error: semantic_refs arguments must be a JSON object.");
-    };
+    match run_semantic_refs_inner(args, cwd, cfg, analyzer, cancel, client_workspace_roots).await {
+        Ok(out) | Err(out) => out,
+    }
+}
+
+async fn run_semantic_refs_inner(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
+    client_workspace_roots: &[PathBuf],
+) -> Result<ToolOutput, ToolOutput> {
     const ALLOWED: &[&str] = &[
         "cwd",
         "path",
@@ -562,95 +457,74 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
         "exclude_tests",
         "action",
     ];
-    if let Err(err) = reject_unknown(obj, ALLOWED, "semantic_refs") {
-        return ToolOutput::err(err);
-    }
+    let obj = require_obj(&args, "semantic_refs")?;
+    reject_unknown(obj, ALLOWED, "semantic_refs").map_err(ToolOutput::err)?;
+    let raw_path = opt_str(obj, "path").map_err(ToolOutput::err)?;
+    let line = opt_usize(obj, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
+    let character = opt_usize(obj, "character", 0, usize::MAX).map_err(ToolOutput::err)?;
+    let symbol = opt_str(obj, "symbol")
+        .map_err(ToolOutput::err)?
+        .map(str::to_string);
+    let include_decl = opt_bool(obj, "include_declaration")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(true);
+    let max_results = opt_usize(obj, "max_results", 1, MAX_RESULTS_CEILING)
+        .map_err(ToolOutput::err)?
+        .unwrap_or(DEFAULT_REFS_RESULTS);
+    let max_chars = opt_usize(obj, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
 
-    let raw_path = match opt_str(obj, "path") {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let line = match opt_usize(obj, "line", 1, usize::MAX) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let character = match opt_usize(obj, "character", 0, usize::MAX) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let symbol = match opt_str(obj, "symbol") {
-        Ok(v) => v.map(str::to_string),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let include_decl = match opt_bool(obj, "include_declaration") {
-        Ok(v) => v.unwrap_or(true),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let max_results = match opt_usize(obj, "max_results", 1, MAX_RESULTS_CEILING) {
-        Ok(v) => v.unwrap_or(DEFAULT_REFS_RESULTS),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let max_chars = match opt_usize(obj, "max_chars", 64, 200_000) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-
-    let sibling_roots = sibling_workspace_roots(cwd, client_workspace_roots);
-    let mut allowed_roots = Vec::with_capacity(1 + sibling_roots.len());
-    allowed_roots.push(cwd.to_path_buf());
-    allowed_roots.extend(sibling_roots);
-
-    let single_paths_target: Option<String> = if raw_path.is_none() {
-        obj.get("paths")
-            .and_then(|v| parse_maybe_json_array(Some(v)).ok())
-            .filter(|arr| arr.len() == 1)
-            .and_then(|arr| {
-                arr[0]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-    } else {
-        None
-    };
+    let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
+    let single_paths_target: Option<String> = raw_path
+        .is_none()
+        .then(|| {
+            obj.get("paths")
+                .and_then(|v| parse_maybe_json_array(Some(v)).ok())
+                .filter(|arr| arr.len() == 1)
+                .and_then(|arr| {
+                    arr[0]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+        })
+        .flatten();
     let effective_path = raw_path.or(single_paths_target.as_deref());
 
     let mut fallback_reason = "provide 'path' for LSP semantic references".to_string();
     let mut resolved_symbol = symbol.clone();
 
     if let Some(path_str) = effective_path {
-        let abs = match resolve_checked_path(path_str, cwd) {
-            Ok(p) => p,
-            Err(e) => return ToolOutput::err(e),
-        };
-        let boundary_root = owning_root(&abs, &allowed_roots, cwd);
-        let (pos0, detected_sym) = match read_text_for_lsp(&abs).and_then(|text| {
-            resolve_pos0(
-                &abs,
-                &text,
-                line,
-                character,
-                symbol.as_deref(),
-                analyzer.as_ref(),
-            )
-        }) {
-            Ok(p) => p,
-            Err(e) => return ToolOutput::err(e),
-        };
+        let (abs, boundary_root) = resolve_path_in_allowed_roots(path_str, cwd, &allowed_roots)
+            .map_err(ToolOutput::err)?;
+        let (pos0, detected_sym) = read_text_for_lsp(&abs)
+            .and_then(|text| {
+                resolve_pos0(
+                    &abs,
+                    &text,
+                    line,
+                    character,
+                    symbol.as_deref(),
+                    analyzer.as_ref(),
+                )
+            })
+            .map_err(ToolOutput::err)?;
         if resolved_symbol.is_none() {
             resolved_symbol = detected_sym;
         }
         let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
-        match LspManager::global()
-            .references_at(
+        match await_with_cancel(
+            LspManager::global().references_at(
                 &abs,
                 pos0,
                 include_decl,
                 boundary_root,
                 Some(timeout_budget),
-            )
-            .await
+            ),
+            cancel.as_ref(),
+            "LSP semantic_refs",
+        )
+        .await?
         {
             Ok((server_name, locs)) => {
                 let total = locs.len();
@@ -663,10 +537,9 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
                 for loc in locs.iter().take(max_results) {
                     let rel = display_rel_path(cwd, &loc.path);
                     let snippet = if is_path_within_roots(&loc.path, &allowed_roots) {
-                        let text_opt = file_cache
+                        file_cache
                             .entry(loc.path.clone())
-                            .or_insert_with(|| read_text_for_lsp(&loc.path).ok());
-                        text_opt
+                            .or_insert_with(|| read_text_for_lsp(&loc.path).ok())
                             .as_deref()
                             .and_then(|s| {
                                 s.lines()
@@ -679,12 +552,8 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
                     };
                     lines_out.push(format!("  {rel}:{}:{}: {snippet}", loc.line, loc.column));
                     loc_items.push(json!({
-                        "path": rel,
-                        "line": loc.line,
-                        "column": loc.column,
-                        "end_line": loc.end_line,
-                        "end_column": loc.end_column,
-                        "snippet": snippet,
+                        "path": rel, "line": loc.line, "column": loc.column,
+                        "end_line": loc.end_line, "end_column": loc.end_column, "snippet": snippet,
                     }));
                 }
                 if total > max_results {
@@ -692,33 +561,29 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
                         "... truncated to {max_results} of {total} references."
                     ));
                 }
-                return ToolOutput {
+                return Ok(ToolOutput {
                     text: clamp_max_chars(lines_out.join("\n"), max_chars),
                     is_error: false,
                     structured_content: Some(json!({
-                        "mode": "lsp",
-                        "server": server_name,
-                        "total": total,
-                        "locations": loc_items,
+                        "mode": "lsp", "server": server_name, "total": total, "locations": loc_items,
                     })),
-                };
+                });
             }
-            Err(err) => {
-                fallback_reason = err.to_string();
-            }
+            Err(err) => fallback_reason = err.to_string(),
         }
     }
 
-    let Some(sym) = resolved_symbol else {
-        return ToolOutput::err(format!(
+    let sym = resolved_symbol.ok_or_else(|| {
+        ToolOutput::err(format!(
             "Error: LSP semantic_refs unavailable ({fallback_reason}) and no 'symbol' was provided for AST fallback."
-        ));
-    };
-
+        ))
+    })?;
     let mut fallback_args = Map::new();
     fallback_args.insert("symbol".to_string(), Value::String(sym));
-    if let Some(v) = obj.get("paths").filter(|v| !v.is_null()) {
-        fallback_args.insert("paths".to_string(), v.clone());
+    for key in ["paths", "exclude_tests"] {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            fallback_args.insert(key.to_string(), v.clone());
+        }
     }
     if let Some(df) = obj
         .get("def_file")
@@ -726,9 +591,6 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
         .or_else(|| obj.get("path").filter(|v| !v.is_null()))
     {
         fallback_args.insert("def_file".to_string(), df.clone());
-    }
-    if let Some(ex) = obj.get("exclude_tests").filter(|v| !v.is_null()) {
-        fallback_args.insert("exclude_tests".to_string(), ex.clone());
     }
     if let Some(mc) = max_chars {
         fallback_args.insert("max_chars".to_string(), json!(mc));
@@ -740,70 +602,92 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
         "[fallback: tree-sitter symbol_refs; {fallback_reason}]\n{}",
         out.text
     );
-    out
+    Ok(out)
 }
 
 pub async fn run_lsp_status_tool(args: Value, cwd: &Path) -> ToolOutput {
-    let Some(obj) = args.as_object() else {
-        return ToolOutput::err("Error: lsp_status arguments must be a JSON object.");
-    };
-    const ALLOWED: &[&str] = &["cwd", "action", "language", "path"];
-    if let Err(err) = reject_unknown(obj, ALLOWED, "lsp_status") {
-        return ToolOutput::err(err);
+    match run_lsp_status_inner(args, cwd).await {
+        Ok(out) | Err(out) => out,
     }
-    let action = match opt_str(obj, "action") {
-        Ok(Some(a)) => a,
-        Ok(None) => "status",
-        Err(e) => return ToolOutput::err(e),
-    };
-    let lang = match (opt_str(obj, "language"), opt_str(obj, "path")) {
-        (Ok(Some(raw)), _) => match LspLanguage::from_str_name(raw) {
-            Some(l) => Some(l),
-            None => return ToolOutput::err(format!("Error: unknown LSP language '{raw}'.")),
-        },
-        (Ok(None), Ok(Some(raw_path))) => LspLanguage::from_path(Path::new(raw_path)),
-        (Ok(None), Ok(None)) => None,
-        (Err(e), _) | (_, Err(e)) => return ToolOutput::err(e),
+}
+
+async fn run_lsp_status_inner(args: Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
+    const ALLOWED: &[&str] = &["cwd", "action", "language", "path"];
+    let obj = require_obj(&args, "lsp_status")?;
+    reject_unknown(obj, ALLOWED, "lsp_status").map_err(ToolOutput::err)?;
+    let action = opt_str(obj, "action")
+        .map_err(ToolOutput::err)?
+        .unwrap_or("status");
+    let abs_target = opt_str(obj, "path")
+        .map_err(ToolOutput::err)?
+        .map(|raw| resolve_checked_path(raw, cwd))
+        .transpose()
+        .map_err(ToolOutput::err)?;
+    if let Some(target) = abs_target.as_deref()
+        && rel_posix_under(
+            &canonicalize_best_effort(cwd),
+            &canonicalize_best_effort(target),
+        )
+        .is_none()
+    {
+        return Err(ToolOutput::err(format!(
+            "Error: path '{}' is outside workspace '{}'; pass matching 'cwd'.",
+            target.display(),
+            cwd.display()
+        )));
+    }
+    let lang = match opt_str(obj, "language").map_err(ToolOutput::err)? {
+        Some(raw) => Some(
+            LspLanguage::from_str_name(raw)
+                .ok_or_else(|| ToolOutput::err(format!("Error: unknown LSP language '{raw}'.")))?,
+        ),
+        None => abs_target.as_deref().and_then(LspLanguage::from_path),
     };
 
     let mgr = LspManager::global();
     match action {
         "status" => {}
-        "warmup" => {
-            let Some(l) = lang else {
-                return ToolOutput::err(
-                    "Error: lsp_status action 'warmup' requires 'language' or 'path'.",
-                );
+        "warmup" | "restart" => {
+            let l = lang.ok_or_else(|| {
+                ToolOutput::err(format!(
+                    "Error: lsp_status action '{action}' requires 'language' or 'path'."
+                ))
+            })?;
+            let res = match (action, abs_target.as_deref()) {
+                ("warmup", Some(t)) => mgr.warmup_at(t, cwd, l).await,
+                ("warmup", None) => mgr.warmup(cwd, l).await,
+                (_, Some(t)) => mgr.restart_at(t, cwd, l).await,
+                (_, None) => mgr.restart(cwd, l).await,
             };
-            if let Err(e) = mgr.warmup(cwd, l).await {
-                return ToolOutput::err(format!("Error: LSP warmup failed: {e}"));
-            }
+            res.map_err(|e| ToolOutput::err(format!("Error: LSP {action} failed: {e}")))?;
         }
-        "restart" => {
-            let Some(l) = lang else {
-                return ToolOutput::err(
-                    "Error: lsp_status action 'restart' requires 'language' or 'path'.",
-                );
-            };
-            if let Err(e) = mgr.restart(cwd, l).await {
-                return ToolOutput::err(format!("Error: LSP restart failed: {e}"));
+        "stop" => match (lang, abs_target.as_deref()) {
+            (Some(l), Some(t)) => {
+                mgr.stop_at(t, cwd, l).await;
             }
-        }
-        "stop" => {
-            if let Some(l) = lang {
+            (Some(l), None) => {
                 mgr.stop(cwd, l).await;
-            } else {
-                mgr.shutdown_all().await;
             }
-        }
+            (None, _) => mgr.shutdown_all().await,
+        },
         other => {
-            return ToolOutput::err(format!(
+            return Err(ToolOutput::err(format!(
                 "Error: unknown lsp_status action '{other}' (expected status, warmup, restart, or stop)."
-            ));
+            )));
         }
     }
 
-    let snap = mgr.status_snapshot(&[cwd.to_path_buf()]);
+    let mut roots = vec![cwd.to_path_buf()];
+    if let (Some(target), Some(l)) = (abs_target.as_deref(), lang) {
+        let project_root = agyrs_lsp::find_project_root(target, l, cwd);
+        if !canonical_paths_eq(
+            &canonicalize_best_effort(&project_root),
+            &canonicalize_best_effort(cwd),
+        ) {
+            roots.push(project_root);
+        }
+    }
+    let snap = mgr.status_snapshot(&roots);
     let mut lines = vec![format!(
         "LSP proxy: disabled={} max_servers={} idle_timeout={}s servers={}",
         snap.disabled,
@@ -827,23 +711,35 @@ pub async fn run_lsp_status_tool(args: Value, cwd: &Path) -> ToolOutput {
                 .map_or_else(String::new, |e| format!(" err={e}"))
         ));
     }
-    ToolOutput {
+    Ok(ToolOutput {
         text: lines.join("\n"),
         is_error: false,
         structured_content: serde_json::to_value(&snap).ok(),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LSP_TOOLS_TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let seq = LSP_TOOLS_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agyrs-lsp-tools-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
 
     #[tokio::test]
     async fn diagnostics_falls_back_to_tree_sitter_and_lsp_status_reports_snapshot() {
-        let dir = std::env::temp_dir().join(format!("agyrs-lsp-tools-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = temp_test_dir("diag-status");
         let bad_rs = dir.join("broken.rs");
         std::fs::write(&bad_rs, "pub fn broken( {\n").expect("write broken");
         let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
@@ -869,5 +765,105 @@ mod tests {
 
         LspManager::global().shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_supports_sibling_roots_and_cancellation() {
+        let base = temp_test_dir("multi-root-diag");
+        let root_a = base.join("root-a");
+        let root_b = base.join("root-b");
+        std::fs::create_dir_all(&root_a).expect("mkdir a");
+        std::fs::create_dir_all(&root_b).expect("mkdir b");
+        let file_a = root_a.join("a.rs");
+        let file_b = root_b.join("b.rs");
+        std::fs::write(&file_a, "pub fn a( {\n").expect("write a");
+        std::fs::write(&file_b, "pub fn b( {\n").expect("write b");
+
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+        let roots = vec![root_a.clone(), root_b.clone()];
+
+        let out = run_diagnostics_tool_with_roots(
+            json!({ "paths": ["a.rs", file_b] }),
+            &root_a,
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+            None,
+            &roots,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("a.rs"), "{}", out.text);
+        assert!(out.text.contains("b.rs"), "{}", out.text);
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let cancelled = run_diagnostics_tool_with_roots(
+            json!({ "path": "a.rs" }),
+            &root_a,
+            ToolRuntimeConfig::default(),
+            analyzer,
+            Some(token),
+            &roots,
+        )
+        .await;
+        assert!(cancelled.is_error);
+        assert!(cancelled.text.contains("Cancelled"), "{}", cancelled.text);
+
+        LspManager::global().shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lsp_status_with_nested_path_discovers_subproject_root() {
+        let dir = temp_test_dir("subproj-status");
+        let sub = dir.join("subcrate");
+        std::fs::create_dir_all(sub.join("src")).expect("mkdir subcrate/src");
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"subcrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(sub.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+
+        let out = run_lsp_status_tool(
+            json!({ "action": "status", "path": "subcrate/src/lib.rs" }),
+            &dir,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        let structured = out.structured_content.expect("structured snapshot");
+        let servers = structured["servers"].as_array().expect("servers array");
+        assert!(
+            servers.iter().any(|s| {
+                s["project_root"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("/subcrate"))
+            }),
+            "expected nested subcrate project_root in snapshot: {structured}"
+        );
+
+        LspManager::global().shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lsp_status_rejects_external_path_outside_cwd() {
+        let base = temp_test_dir("ext-status");
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        std::fs::create_dir_all(&repo_a).expect("mkdir repo-a");
+        std::fs::create_dir_all(repo_b.join("src")).expect("mkdir repo-b/src");
+        let ext_file = repo_b.join("src/lib.rs");
+        std::fs::write(&ext_file, "pub fn ext() {}\n").expect("write ext lib.rs");
+
+        let out = run_lsp_status_tool(
+            json!({ "action": "warmup", "path": ext_file.to_string_lossy() }),
+            &repo_a,
+        )
+        .await;
+        assert!(out.is_error, "{}", out.text);
+        assert!(out.text.contains("is outside workspace"), "{}", out.text);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

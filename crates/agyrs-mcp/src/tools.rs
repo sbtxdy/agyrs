@@ -163,12 +163,13 @@ async fn dispatch_tool(
         }
         "analyze" => match args.get("action").and_then(Value::as_str) {
             Some("diagnostics") => {
-                crate::lsp_tools::run_diagnostics_tool(
+                crate::lsp_tools::run_diagnostics_tool_with_roots(
                     args,
                     &cwd,
                     cfg,
                     ctx.analyzer,
                     ctx.call.cancel,
+                    &ctx.call.client_workspace_roots,
                 )
                 .await
             }
@@ -186,8 +187,15 @@ async fn dispatch_tool(
             _ => run_analyze(args, &cwd, cfg, ctx.analyzer).await,
         },
         "diagnostics" => {
-            crate::lsp_tools::run_diagnostics_tool(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel)
-                .await
+            crate::lsp_tools::run_diagnostics_tool_with_roots(
+                args,
+                &cwd,
+                cfg,
+                ctx.analyzer,
+                ctx.call.cancel,
+                &ctx.call.client_workspace_roots,
+            )
+            .await
         }
         "semantic_refs" => {
             crate::lsp_tools::run_semantic_refs_tool_with_roots(
@@ -405,7 +413,10 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
             s_bool("Include external imports (dep_graph)."),
         ),
         ("exclude_tests", s_bool("Skip test files.")),
-        ("symbol", s_str("Target symbol (symbol_refs).")),
+        (
+            "symbol",
+            s_str("Target symbol (symbol_refs/semantic_refs)."),
+        ),
         ("def_file", s_str("Defining file (symbol_refs).")),
         ("include_imports", s_bool("Include imports (symbol_refs).")),
         (
@@ -413,7 +424,7 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
             s_int(
                 MIN_REFS_RESULTS,
                 Some(MAX_REFS_RESULTS),
-                "Max results (symbol_refs).",
+                "Max results (symbol_refs/diagnostics/semantic_refs).",
             ),
         ),
         ("focus", s_str_array(None, 200, "Focus seeds (repo_map).")),

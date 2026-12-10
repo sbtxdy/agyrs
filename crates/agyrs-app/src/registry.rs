@@ -385,9 +385,13 @@ impl Registry {
                             cli: "port-listeners",
                         }),
                         "file_locks" => Some(MovedHint::CliOnly { cli: "file-locks" }),
-                        "diagnostics" => Some(MovedHint::CliOnly { cli: "diagnostics" }),
-                        "semantic_refs" => Some(MovedHint::CliOnly {
+                        "diagnostics" => Some(MovedHint::Analyze {
+                            cli: "diagnostics",
+                            action: "diagnostics",
+                        }),
+                        "semantic_refs" => Some(MovedHint::Analyze {
                             cli: "semantic-refs",
+                            action: "semantic_refs",
                         }),
                         "lsp" | "lsp_status" => Some(MovedHint::CliOnly { cli: "lsp" }),
                         _ => None,
@@ -888,19 +892,24 @@ mod tests {
         let apply_ok = code.schema(&to_args(&["apply_edits"]));
         assert_eq!(apply_ok.exit_code, 0, "stderr={}", apply_ok.stderr);
 
-        for (target, expected_cli, expect_analyze) in [
-            ("diff_impact", "diff-impact", true),
-            ("dep_graph", "dep-graph", true),
-            ("affected_tests", "affected-tests", true),
-            ("affected-tests", "affected-tests", true),
-            ("symbol_refs", "refs", true),
-            ("refs", "refs", true),
-            ("repo_map", "repo-map", true),
-            ("pack_context", "pack", true),
-            ("pack", "pack", true),
-            ("doctor", "doctor", false),
-            ("port_listeners", "port-listeners", false),
-            ("file_locks", "file-locks", false),
+        for (target, expected_cli, expected_action) in [
+            ("diff_impact", "diff-impact", Some("diff_impact")),
+            ("dep_graph", "dep-graph", Some("dep_graph")),
+            ("affected_tests", "affected-tests", Some("affected_tests")),
+            ("affected-tests", "affected-tests", Some("affected_tests")),
+            ("symbol_refs", "refs", Some("symbol_refs")),
+            ("refs", "refs", Some("symbol_refs")),
+            ("repo_map", "repo-map", Some("repo_map")),
+            ("pack_context", "pack", Some("pack_context")),
+            ("pack", "pack", Some("pack_context")),
+            ("diagnostics", "diagnostics", Some("diagnostics")),
+            ("semantic_refs", "semantic-refs", Some("semantic_refs")),
+            ("semantic-refs", "semantic-refs", Some("semantic_refs")),
+            ("doctor", "doctor", None),
+            ("port_listeners", "port-listeners", None),
+            ("file_locks", "file-locks", None),
+            ("lsp", "lsp", None),
+            ("lsp_status", "lsp", None),
         ] {
             let moved = code.schema(&to_args(&[target]));
             assert_eq!(moved.exit_code, 2, "target={target}");
@@ -911,12 +920,20 @@ mod tests {
                 "target={target}, stderr={}",
                 moved.stderr
             );
-            assert_eq!(
-                moved.stderr.contains("MCP `analyze`"),
-                expect_analyze,
-                "target={target}, stderr={}",
-                moved.stderr
-            );
+            match expected_action {
+                Some(action) => assert!(
+                    moved
+                        .stderr
+                        .contains(&format!("(or MCP `analyze` with action '{action}')")),
+                    "target={target}, stderr={}",
+                    moved.stderr
+                ),
+                None => assert!(
+                    !moved.stderr.contains("MCP `analyze`"),
+                    "target={target}, stderr={}",
+                    moved.stderr
+                ),
+            }
         }
     }
 }

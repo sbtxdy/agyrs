@@ -1,0 +1,289 @@
+use crate::transport::LspTransport;
+use crate::types::{LspError, LspLanguage};
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const CONTENT_MODIFIED_ERR: i64 = -32801;
+
+pub(crate) fn ensure_alive(
+    transport: &LspTransport,
+    server_name: &str,
+    method: &str,
+    detail: &str,
+) -> Result<(), LspError> {
+    if transport.is_dead() {
+        return Err(LspError::Protocol {
+            method: method.into(),
+            message: format!("LSP server {server_name} {detail}"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) async fn wait_for_initial_ready(
+    transport: &LspTransport,
+    server_name: &str,
+    language: LspLanguage,
+    initial_ready_settled: &AtomicBool,
+    deadline: tokio::time::Instant,
+) -> Result<bool, LspError> {
+    ensure_alive(transport, server_name, "wait_for_ready", "has exited")?;
+    if initial_ready_settled.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+
+    let progress_notify = transport.progress_notify();
+    {
+        let notified = progress_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        ensure_alive(transport, server_name, "wait_for_ready", "has exited")?;
+
+        if transport.active_progress_count() == 0 && !transport.saw_progress() {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let max_grace = if language == LspLanguage::Rust {
+                Duration::from_millis(400)
+            } else {
+                Duration::from_millis(150)
+            };
+            let grace = (rem / 4).min(max_grace);
+            if !grace.is_zero() {
+                let _ = tokio::time::timeout(grace, notified).await;
+            }
+            ensure_alive(transport, server_name, "wait_for_ready", "has exited")?;
+            if transport.active_progress_count() == 0 && !transport.saw_progress() {
+                initial_ready_settled.store(true, Ordering::Release);
+                return Ok(true);
+            }
+        }
+    }
+
+    let settled = wait_for_progress_quiet(transport, server_name, deadline).await?;
+    if settled {
+        initial_ready_settled.store(true, Ordering::Release);
+    }
+    Ok(settled)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgressSettle {
+    Settled,
+    IdleNoActivity,
+    TimedOut,
+}
+
+pub(crate) async fn wait_for_progress_settle(
+    transport: &LspTransport,
+    server_name: &str,
+    deadline: tokio::time::Instant,
+    idle_probe: Duration,
+) -> Result<ProgressSettle, LspError> {
+    let progress_notify = transport.progress_notify();
+    let mut saw_activity = false;
+    {
+        let notified = progress_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        ensure_alive(
+            transport,
+            server_name,
+            "wait_for_progress",
+            "exited while settling progress",
+        )?;
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(if transport.active_progress_count() > 0 {
+                ProgressSettle::TimedOut
+            } else {
+                ProgressSettle::IdleNoActivity
+            });
+        }
+        if transport.active_progress_count() > 0 {
+            saw_activity = true;
+        } else {
+            let probe = idle_probe.min(remaining);
+            if !probe.is_zero() && tokio::time::timeout(probe, notified).await.is_ok() {
+                saw_activity = true;
+            }
+            ensure_alive(
+                transport,
+                server_name,
+                "wait_for_progress",
+                "exited while settling progress",
+            )?;
+            if transport.active_progress_count() > 0 {
+                saw_activity = true;
+            }
+        }
+    }
+
+    if !saw_activity {
+        return Ok(ProgressSettle::IdleNoActivity);
+    }
+    let quiet = wait_for_progress_quiet(transport, server_name, deadline).await?;
+    Ok(if quiet {
+        ProgressSettle::Settled
+    } else {
+        ProgressSettle::TimedOut
+    })
+}
+
+async fn wait_for_progress_quiet(
+    transport: &LspTransport,
+    server_name: &str,
+    deadline: tokio::time::Instant,
+) -> Result<bool, LspError> {
+    let progress_notify = transport.progress_notify();
+    let mut quiet_since: Option<tokio::time::Instant> = None;
+
+    loop {
+        let notified = progress_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        ensure_alive(
+            transport,
+            server_name,
+            "wait_for_progress",
+            "exited while indexing",
+        )?;
+
+        let now = tokio::time::Instant::now();
+        if transport.active_progress_count() > 0 {
+            quiet_since = None;
+            if now >= deadline {
+                return Ok(false);
+            }
+            let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
+            continue;
+        }
+
+        let since = *quiet_since.get_or_insert(now);
+        let quiet_target = since + Duration::from_millis(250);
+        if now >= quiet_target {
+            return Ok(true);
+        }
+        if now >= deadline {
+            return Ok(false);
+        }
+        let wait_dur = quiet_target.min(deadline).saturating_duration_since(now);
+        if tokio::time::timeout(wait_dur, notified).await.is_ok() {
+            quiet_since = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RetryBudget {
+    pub(crate) started_at: Instant,
+    pub(crate) deadline: tokio::time::Instant,
+    pub(crate) total_timeout: Duration,
+}
+
+pub(crate) async fn request_with_cold_invalid_params_retry(
+    transport: &LspTransport,
+    server_name: &str,
+    method: &str,
+    params: Value,
+    budget: RetryBudget,
+    settled_retry_used: &mut bool,
+) -> Result<Value, LspError> {
+    match request_with_retry(
+        transport,
+        method,
+        params.clone(),
+        budget.deadline,
+        budget.total_timeout,
+    )
+    .await
+    {
+        Err(orig_err @ LspError::Rpc { code: -32602, .. })
+            if !*settled_retry_used
+                && (transport.active_progress_count() > 0
+                    || budget.started_at.elapsed() < Duration::from_secs(5)) =>
+        {
+            *settled_retry_used = true;
+            match wait_for_progress_settle(
+                transport,
+                server_name,
+                budget.deadline,
+                Duration::from_millis(300),
+            )
+            .await?
+            {
+                ProgressSettle::TimedOut => {
+                    return Err(indexing_timeout(method, budget.total_timeout));
+                }
+                ProgressSettle::IdleNoActivity => {
+                    if tokio::time::Instant::now() >= budget.deadline {
+                        return Err(orig_err);
+                    }
+                }
+                ProgressSettle::Settled => {
+                    if tokio::time::Instant::now() >= budget.deadline {
+                        return Err(indexing_timeout(method, budget.total_timeout));
+                    }
+                }
+            }
+            request_with_retry(
+                transport,
+                method,
+                params,
+                budget.deadline,
+                budget.total_timeout,
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+pub(crate) async fn request_with_retry(
+    transport: &LspTransport,
+    method: &str,
+    params: Value,
+    deadline: tokio::time::Instant,
+    total_timeout: Duration,
+) -> Result<Value, LspError> {
+    let mut backoff_ms = 50u64;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(LspError::Timeout {
+                method: method.to_string(),
+                timeout_ms: timeout_ms(total_timeout),
+            });
+        }
+        match transport.request(method, params.clone(), remaining).await {
+            Ok(v) => return Ok(v),
+            Err(LspError::Rpc {
+                code: CONTENT_MODIFIED_ERR,
+                ..
+            }) => {
+                let rem_after = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let sleep_for = Duration::from_millis(backoff_ms).min(rem_after);
+                if sleep_for.is_zero() {
+                    return Err(LspError::Timeout {
+                        method: method.to_string(),
+                        timeout_ms: timeout_ms(total_timeout),
+                    });
+                }
+                tokio::time::sleep(sleep_for).await;
+                backoff_ms = (backoff_ms * 2).min(400);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(crate) fn timeout_ms(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn indexing_timeout(method: &str, timeout: Duration) -> LspError {
+    LspError::Timeout {
+        method: format!("{method} (server still indexing)"),
+        timeout_ms: timeout_ms(timeout),
+    }
+}

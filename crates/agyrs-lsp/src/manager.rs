@@ -390,9 +390,11 @@ impl LspManager {
         lang: LspLanguage,
     ) -> Result<LspServerStatusSnapshot, LspError> {
         let project_root = find_project_root(target, lang, boundary_root);
-        let _client = self
+        let client = self
             .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
             .await?;
+        let deadline = tokio::time::Instant::now() + DEFAULT_START_TIMEOUT;
+        let _ = client.wait_for_initial_ready(deadline).await?;
         Ok(self.snapshot_for_slot(&project_root, lang))
     }
 
@@ -413,6 +415,11 @@ impl LspManager {
         let project_root = find_project_root(target, lang, boundary_root);
         self.stop(&project_root, lang).await;
         self.warmup_at(&project_root, boundary_root, lang).await
+    }
+
+    pub async fn stop_at(&self, target: &Path, boundary_root: &Path, lang: LspLanguage) -> bool {
+        let project_root = find_project_root(target, lang, boundary_root);
+        self.stop(&project_root, lang).await
     }
 
     pub async fn stop(&self, workspace_root: &Path, lang: LspLanguage) -> bool {

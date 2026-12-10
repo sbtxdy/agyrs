@@ -427,9 +427,11 @@ pub fn unwrap_npm_cmd_shim(cmd_path: &Path) -> Option<(PathBuf, PathBuf)> {
 
 fn extract_dp0_js_target(shim_text: &str) -> Option<String> {
     for marker in ["%dp0%\\", "%dp0%/", "%~dp0\\", "%~dp0"] {
-        if let Some(idx) = shim_text.find(marker) {
-            let after = &shim_text[idx + marker.len()..];
-            let end = after.find(['"', '\'', '\r', '\n'])?;
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = shim_text[search_from..].find(marker) {
+            let after_start = search_from + rel_idx + marker.len();
+            let after = &shim_text[after_start..];
+            let end = after.find(['"', '\'', '\r', '\n']).unwrap_or(after.len());
             let rel = after[..end].trim();
             let lower = rel.to_ascii_lowercase();
             if (lower.ends_with(".mjs") || lower.ends_with(".js") || lower.ends_with(".cjs"))
@@ -437,6 +439,7 @@ fn extract_dp0_js_target(shim_text: &str) -> Option<String> {
             {
                 return Some(rel.to_string());
             }
+            search_from = after_start;
         }
     }
     None
@@ -539,6 +542,47 @@ mod tests {
         let (node, script) = unwrap_npm_cmd_shim(&shim).expect("unwrap npm shim");
         assert!(node.ends_with("node.exe"));
         assert!(script.ends_with("cli.mjs"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unwrap_npm_cmd_shim_skips_node_exe_header_in_real_npm_shim() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-lsp-real-npm-shim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mod_dir = dir.join("node_modules").join("basedpyright");
+        fs::create_dir_all(&mod_dir).expect("create mod dir");
+        fs::write(dir.join("node.exe"), b"").expect("create fake node");
+        fs::write(mod_dir.join("langserver.index.js"), b"// mock").expect("create langserver");
+        let shim = dir.join("basedpyright-langserver.cmd");
+        let real_shim = concat!(
+            "@ECHO off\r\n",
+            "GOTO start\r\n",
+            ":find_dp0\r\n",
+            "SET dp0=%~dp0\r\n",
+            "EXIT /b\r\n",
+            ":start\r\n",
+            "SETLOCAL\r\n",
+            "CALL :find_dp0\r\n",
+            "\r\n",
+            "IF EXIST \"%dp0%\\node.exe\" (\r\n",
+            "  SET \"_prog=%dp0%\\node.exe\"\r\n",
+            ") ELSE (\r\n",
+            "  SET \"_prog=node\"\r\n",
+            "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n",
+            ")\r\n",
+            "\r\n",
+            "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\basedpyright\\langserver.index.js\" %*\r\n",
+        );
+        fs::write(&shim, real_shim).expect("write real npm shim");
+
+        let (node, script) = unwrap_npm_cmd_shim(&shim).expect("unwrap real npm shim");
+        assert!(node.ends_with("node.exe"));
+        assert!(script.ends_with("langserver.index.js"));
+        assert_eq!(
+            extract_dp0_js_target("@\"%~dp0\\cli.mjs"),
+            Some("cli.mjs".to_string())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

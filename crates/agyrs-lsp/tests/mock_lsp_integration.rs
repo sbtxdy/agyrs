@@ -1,7 +1,7 @@
 use agyrs_lsp::{
     LspDetectedServer, LspDiagnostic, LspDiagnosticSeverity, LspError, LspLanguage, LspLocation,
     LspManager, LspRenamePlan, LspServerState, LspServerStatusSnapshot, LspStatusSnapshot,
-    LspWorkspaceFileOp, is_lsp_disabled, resolve_language_server,
+    LspWorkspaceFileOp, find_project_root, is_lsp_disabled, resolve_language_server,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -788,6 +788,764 @@ process.stdin.on("data", (chunk) => {
             .unwrap_err();
         assert!(matches!(err, LspError::Timeout { .. }), "{err:?}");
     }
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn workspace_folders_and_progress_indexing_wait_before_serving_queries() {
+    let root = temp_dir("progress-folders");
+    let sub = root.join("pkg");
+    let src = sub.join("src");
+    fs::create_dir_all(&src).expect("create src");
+    fs::write(sub.join("tsconfig.json"), "{}").expect("tsconfig");
+    let a_ts = src.join("a.ts");
+    let b_ts = src.join("b.ts");
+    fs::write(
+        &a_ts,
+        "export function oldSym() {}\nconst err = TYPE_ERR;\n",
+    )
+    .expect("write a.ts");
+    fs::write(
+        &b_ts,
+        "import { oldSym } from './a';\nconst v = oldSym();\n",
+    )
+    .expect("write b.ts");
+
+    assert_eq!(
+        find_project_root(&a_ts, LspLanguage::TypeScript, &root),
+        agyrs_core::paths::canonicalize_best_effort(&sub)
+    );
+
+    let folders_log = root.join("workspace_folders_reply.json");
+    let script = root.join("progress_folders_lsp.mjs");
+    let script_body = format!(
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+import {{ fileURLToPath, pathToFileURL }} from "node:url";
+
+const foldersLog = {folders_path:?};
+let buffer = Buffer.alloc(0);
+let ready = false;
+const docs = new Map();
+
+function send(msg) {{
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${{payload.length}}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}}
+
+function handleMsg(msg) {{
+  if (msg.id === 9001 && !msg.method) {{
+    fs.writeFileSync(foldersLog, JSON.stringify(msg.result), "utf8");
+    return;
+  }}
+  if (msg.method === "initialize") {{
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{
+        capabilities: {{
+          positionEncoding: "utf-16",
+          textDocumentSync: 1,
+          diagnosticProvider: {{ interFileDependencies: false, workspaceDiagnostics: false }},
+          referencesProvider: true,
+          renameProvider: {{ prepareProvider: true }},
+        }},
+      }},
+    }});
+    return;
+  }}
+  if (msg.method === "initialized") {{
+    send({{ jsonrpc: "2.0", id: 9001, method: "workspace/workspaceFolders", params: null }});
+    send({{ jsonrpc: "2.0", id: 9002, method: "window/workDoneProgress/create", params: {{ token: "idx-cold" }} }});
+    send({{ jsonrpc: "2.0", method: "$/progress", params: {{ token: "idx-cold", value: {{ kind: "begin", title: "indexing" }} }} }});
+    setTimeout(() => {{
+      ready = true;
+      send({{ jsonrpc: "2.0", method: "$/progress", params: {{ token: "idx-cold", value: {{ kind: "end" }} }} }});
+    }}, 160);
+    return;
+  }}
+  if (msg.method === "textDocument/didOpen") {{
+    const td = msg.params.textDocument;
+    docs.set(td.uri, {{ version: td.version, text: td.text }});
+    return;
+  }}
+  if (msg.method === "textDocument/diagnostic") {{
+    const items = ready
+      ? [{{
+          range: {{ start: {{ line: 1, character: 12 }}, end: {{ line: 1, character: 20 }} }},
+          severity: 1,
+          code: "IDX_READY",
+          source: "mock-ts",
+          message: "Indexed type error",
+        }}]
+      : [];
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ kind: "full", items }} }});
+    return;
+  }}
+  if (msg.method === "textDocument/references") {{
+    if (!ready) {{
+      send({{ jsonrpc: "2.0", id: msg.id, result: [] }});
+      return;
+    }}
+    const aUri = msg.params.textDocument.uri;
+    const bUri = pathToFileURL(path.join(path.dirname(fileURLToPath(aUri)), "b.ts")).href;
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: [
+        {{ uri: aUri, range: {{ start: {{ line: 0, character: 16 }}, end: {{ line: 0, character: 22 }} }} }},
+        {{ uri: bUri, range: {{ start: {{ line: 1, character: 10 }}, end: {{ line: 1, character: 16 }} }} }},
+      ],
+    }});
+    return;
+  }}
+  if (msg.method === "textDocument/prepareRename") {{
+    if (!ready) {{
+      send({{ jsonrpc: "2.0", id: msg.id, error: {{ code: -32602, message: "indexing" }} }});
+      return;
+    }}
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{
+        range: {{ start: {{ line: 0, character: 16 }}, end: {{ line: 0, character: 22 }} }},
+        placeholder: "oldSym",
+      }},
+    }});
+    return;
+  }}
+  if (msg.method === "textDocument/rename") {{
+    if (!ready) {{
+      send({{ jsonrpc: "2.0", id: msg.id, error: {{ code: -32602, message: "indexing" }} }});
+      return;
+    }}
+    const aUri = msg.params.textDocument.uri;
+    const bUri = pathToFileURL(path.join(path.dirname(fileURLToPath(aUri)), "b.ts")).href;
+    const newName = msg.params.newName;
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{
+        changes: {{
+          [aUri]: [{{ range: {{ start: {{ line: 0, character: 16 }}, end: {{ line: 0, character: 22 }} }}, newText: newName }}],
+          [bUri]: [{{ range: {{ start: {{ line: 1, character: 10 }}, end: {{ line: 1, character: 16 }} }}, newText: newName }}],
+        }},
+      }},
+    }});
+    return;
+  }}
+  if (msg.method === "shutdown") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: null }});
+    return;
+  }}
+  if (msg.method === "exit") {{
+    process.exit(0);
+  }}
+}}
+
+process.stdin.on("data", (chunk) => {{
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {{
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    handleMsg(JSON.parse(body));
+  }}
+}});
+"#,
+        folders_path = folders_log.to_string_lossy().into_owned()
+    );
+    fs::write(&script, script_body).expect("write progress_folders_lsp");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::TypeScript, script.clone());
+
+    let mgr_diag = LspManager::with_overrides(1, Duration::from_secs(60), false, ov.clone());
+    let (_, diags) = mgr_diag
+        .diagnostics_for_file(&a_ts, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("diagnostics after indexing");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code.as_deref(), Some("IDX_READY"));
+
+    let folders_raw = fs::read_to_string(&folders_log).expect("folders reply written");
+    let folders_json: serde_json::Value =
+        serde_json::from_str(&folders_raw).expect("parse workspaceFolders reply");
+    let arr = folders_json
+        .as_array()
+        .expect("workspaceFolders must be an array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["name"].as_str(), Some("pkg"));
+    let uri = arr[0]["uri"].as_str().expect("folder uri");
+    assert!(uri.starts_with("file:///"), "unexpected uri: {uri}");
+    assert!(
+        uri.to_ascii_lowercase().ends_with("/pkg"),
+        "uri should target pkg subproject: {uri}"
+    );
+    assert!(
+        mgr_diag
+            .stop_at(&a_ts, &root, LspLanguage::TypeScript)
+            .await
+    );
+    mgr_diag.shutdown_all().await;
+
+    let mgr_refs = LspManager::with_overrides(1, Duration::from_secs(60), false, ov.clone());
+    let (_, locs) = mgr_refs
+        .references_at(&a_ts, (0, 16), true, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("references after indexing");
+    assert_eq!(locs.len(), 2);
+    mgr_refs.shutdown_all().await;
+
+    let mgr_ren = LspManager::with_overrides(1, Duration::from_secs(60), false, ov);
+    let plan = mgr_ren
+        .prepare_and_rename(
+            &a_ts,
+            (0, 16),
+            "newSym",
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("rename after indexing");
+    assert_eq!(plan.file_count, 2);
+    mgr_ren.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn never_ending_progress_returns_timeout_within_budget() {
+    let root = temp_dir("stuck-progress");
+    fs::write(root.join("tsconfig.json"), "{}").expect("tsconfig");
+    let a_ts = root.join("a.ts");
+    fs::write(&a_ts, "export function oldSym() {}\n").expect("write a.ts");
+
+    let script = root.join("stuck_progress_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+let buffer = Buffer.alloc(0);
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          capabilities: {
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+            referencesProvider: true,
+            renameProvider: { prepareProvider: true },
+          },
+        },
+      });
+    } else if (msg.method === "initialized") {
+      send({ jsonrpc: "2.0", id: 1, method: "window/workDoneProgress/create", params: { token: "stuck" } });
+      send({ jsonrpc: "2.0", method: "$/progress", params: { token: "stuck", value: { kind: "begin", title: "stuck" } } });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+    )
+    .expect("write stuck_progress_lsp");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::TypeScript, script);
+    let mgr = LspManager::with_overrides(1, Duration::from_secs(60), false, ov);
+    let budget = Duration::from_millis(300);
+
+    let diag_err = mgr
+        .diagnostics_for_file(&a_ts, &root, Some(budget))
+        .await
+        .expect_err("stuck progress diagnostics must timeout");
+    assert!(
+        matches!(diag_err, LspError::Timeout { .. }),
+        "expected Timeout, got {diag_err:?}"
+    );
+
+    let refs_start = std::time::Instant::now();
+    let refs_err = mgr
+        .references_at(&a_ts, (0, 16), true, &root, Some(budget))
+        .await
+        .expect_err("stuck progress references must timeout");
+    assert!(
+        matches!(refs_err, LspError::Timeout { .. }),
+        "expected Timeout, got {refs_err:?}"
+    );
+    assert!(
+        refs_start.elapsed() < Duration::from_millis(1200),
+        "references exceeded shared budget: {:?}",
+        refs_start.elapsed()
+    );
+
+    let ren_start = std::time::Instant::now();
+    let ren_err = mgr
+        .prepare_and_rename(
+            &a_ts,
+            (0, 16),
+            "newSym",
+            std::slice::from_ref(&root),
+            &root,
+            Some(budget),
+        )
+        .await
+        .expect_err("stuck progress rename must timeout");
+    assert!(
+        matches!(ren_err, LspError::Timeout { .. }),
+        "expected Timeout, got {ren_err:?}"
+    );
+    assert!(
+        ren_start.elapsed() < Duration::from_millis(1200),
+        "rename exceeded shared budget: {:?}",
+        ren_start.elapsed()
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cold_empty_refs_and_invalid_params_retry_after_settle() {
+    let root = temp_dir("cold-retry");
+    fs::write(root.join("tsconfig.json"), "{}").expect("tsconfig");
+    let a_ts = root.join("a.ts");
+    fs::write(&a_ts, "export function oldSym() {}\n").expect("write a.ts");
+
+    let script = root.join("cold_retry_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+let buffer = Buffer.alloc(0);
+let refCalls = 0;
+let prepCalls = 0;
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          capabilities: {
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            referencesProvider: true,
+            renameProvider: { prepareProvider: true },
+          },
+        },
+      });
+    } else if (msg.method === "textDocument/references") {
+      refCalls += 1;
+      if (refCalls === 1) {
+        send({ jsonrpc: "2.0", id: msg.id, result: [] });
+      } else {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: [{ uri: msg.params.textDocument.uri, range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } } }],
+        });
+      }
+    } else if (msg.method === "textDocument/prepareRename") {
+      prepCalls += 1;
+      if (prepCalls === 1) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "cold" } });
+      } else {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } }, placeholder: "oldSym" },
+        });
+      }
+    } else if (msg.method === "textDocument/rename") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          changes: {
+            [msg.params.textDocument.uri]: [{ range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } }, newText: msg.params.newName }],
+          },
+        },
+      });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+    )
+    .expect("write cold_retry_lsp");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::TypeScript, script);
+    let mgr = LspManager::with_overrides(1, Duration::from_secs(60), false, ov);
+
+    let (_, locs) = mgr
+        .references_at(&a_ts, (0, 16), true, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("references should retry empty cold response");
+    assert_eq!(locs.len(), 1);
+
+    let plan = mgr
+        .prepare_and_rename(
+            &a_ts,
+            (0, 16),
+            "newSym",
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("prepareRename should retry cold -32602");
+    assert_eq!(plan.file_count, 1);
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn prepare_and_rename_resyncs_modified_open_sibling_and_catches_concurrent_race() {
+    let root = temp_dir("sibling-resync");
+    let src = root.join("src");
+    fs::create_dir_all(&src).expect("create src");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("Cargo.toml");
+    let a_rs = src.join("a.rs");
+    let b_rs = src.join("b.rs");
+    let c_rs = src.join("c.rs");
+    fs::write(&a_rs, "pub fn old_sym() {}\n").expect("write a.rs");
+    fs::write(&b_rs, "pub fn caller() { crate::old_sym(); }\n").expect("write b.rs");
+    fs::write(&c_rs, "pub fn stale_removed() {}\n").expect("write c.rs");
+
+    let script = root.join("rust_sibling_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+let buffer = Buffer.alloc(0);
+const docs = new Map();
+
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+
+function findDocEntry(targetUri) {
+  if (docs.has(targetUri)) return [targetUri, docs.get(targetUri)];
+  const low = targetUri.toLowerCase();
+  for (const [k, v] of docs.entries()) {
+    if (k.toLowerCase() === low) return [k, v];
+  }
+  return [targetUri, undefined];
+}
+
+function findSymEdit(docText, newName) {
+  const lines = docText.split(/\r?\n/);
+  const edits = [];
+  for (let i = 0; i < lines.length; i++) {
+    const idx = lines[i].indexOf("old_sym");
+    if (idx !== -1) {
+      edits.push({
+        range: { start: { line: i, character: idx }, end: { line: i, character: idx + 7 } },
+        newText: newName,
+      });
+    }
+  }
+  return edits;
+}
+
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          capabilities: {
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            renameProvider: { prepareProvider: true },
+          },
+        },
+      });
+    } else if (msg.method === "textDocument/didOpen") {
+      const td = msg.params.textDocument;
+      docs.set(td.uri, { version: td.version, text: td.text });
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: { uri: td.uri, version: td.version, diagnostics: [] },
+      });
+    } else if (msg.method === "textDocument/didChange") {
+      const td = msg.params.textDocument;
+      const text = msg.params.contentChanges[0].text;
+      docs.set(td.uri, { version: td.version, text });
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: { uri: td.uri, version: td.version, diagnostics: [] },
+      });
+    } else if (msg.method === "textDocument/didClose") {
+      docs.delete(msg.params.textDocument.uri);
+    } else if (msg.method === "textDocument/prepareRename") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          range: { start: { line: msg.params.position.line, character: msg.params.position.character }, end: { line: msg.params.position.line, character: msg.params.position.character + 7 } },
+          placeholder: "old_sym",
+        },
+      });
+    } else if (msg.method === "textDocument/rename") {
+      const aUri = msg.params.textDocument.uri;
+      const bPath = path.join(path.dirname(fileURLToPath(aUri)), "b.rs");
+      const [bUri, bDoc] = findDocEntry(pathToFileURL(bPath).href);
+      const aDoc = docs.get(aUri);
+      const newName = msg.params.newName;
+      const docChanges = [
+        { textDocument: { uri: aUri, version: aDoc.version }, edits: findSymEdit(aDoc.text, newName) },
+        { textDocument: { uri: bUri, version: bDoc.version }, edits: findSymEdit(bDoc.text, newName) },
+      ];
+      if (newName === "race_sibling") {
+        fs.writeFileSync(bPath, bDoc.text.replaceAll("old_sym", "raced_sym"), "utf8");
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { documentChanges: docChanges } });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+    )
+    .expect("write rust_sibling_lsp");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::Rust, script);
+    let mgr = LspManager::with_overrides(1, Duration::from_secs(60), false, ov);
+
+    // Pre-open b.rs and c.rs in open_docs.
+    mgr.diagnostics_for_file(&b_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("open b.rs");
+    mgr.diagnostics_for_file(&c_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("open c.rs");
+
+    // Mutate b.rs (shifting lines) and delete c.rs externally without notify_paths_changed.
+    fs::write(
+        &b_rs,
+        "// external line 1\n// external line 2\npub fn caller() { crate::old_sym(); }\n",
+    )
+    .expect("externally mutate b.rs");
+    fs::remove_file(&c_rs).expect("delete c.rs");
+
+    let plan = mgr
+        .prepare_and_rename(
+            &a_rs,
+            (0, 7),
+            "new_sym",
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("prepare_and_rename should resync pre-opened b.rs and close deleted c.rs");
+    assert_eq!(plan.file_count, 2);
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        LspWorkspaceFileOp::Modify { path, patch, .. }
+        if path.ends_with("b.rs") && patch.contains("+pub fn caller() { crate::new_sym(); }")
+    )));
+
+    let snap = mgr.status_snapshot(std::slice::from_ref(&root));
+    let rust_srv = snap
+        .servers
+        .iter()
+        .find(|s| s.language == LspLanguage::Rust)
+        .expect("rust snapshot");
+    assert_eq!(rust_srv.open_documents, 2);
+
+    // Concurrent modification of b.rs DURING textDocument/rename must still fail.
+    let race_err = mgr
+        .prepare_and_rename(
+            &a_rs,
+            (0, 7),
+            "race_sibling",
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("concurrent edit during rename must fail");
+    assert!(
+        matches!(race_err, LspError::CannotRename(ref msg) if msg.contains("changed during rename")),
+        "expected CannotRename(changed during rename), got {race_err:?}"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn tight_budget_without_progress_preserves_empty_references_and_rpc_invalid_params() {
+    let root = temp_dir("idle_tight_budget");
+    let a_rs = root.join("src").join("a.rs");
+    fs::create_dir_all(a_rs.parent().unwrap()).expect("mkdir src");
+    fs::write(&a_rs, "pub fn a() {}\n").expect("write a.rs");
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("Cargo.toml");
+
+    // Slow initialize (~180ms) consumes most of a 250ms request timeout with zero $/progress.
+    let script = root.join("idle_slow_init_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+let buf = Buffer.alloc(0);
+function send(msg) {
+  const body = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, body]));
+}
+function feed(chunk) {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const idx = buf.indexOf("\r\n\r\n");
+    if (idx === -1) break;
+    const hdr = buf.slice(0, idx).toString("ascii");
+    const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+    const len = m ? parseInt(m[1], 10) : 0;
+    const total = idx + 4 + len;
+    if (buf.length < total) break;
+    const msg = JSON.parse(buf.slice(idx + 4, total).toString("utf8"));
+    buf = buf.slice(total);
+    if (msg.method === "initialize") {
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            capabilities: {
+              positionEncoding: "utf-16",
+              textDocumentSync: 1,
+              referencesProvider: true,
+              renameProvider: { prepareProvider: true }
+            }
+          }
+        });
+      }, 180);
+    } else if (msg.method === "textDocument/references") {
+      send({ jsonrpc: "2.0", id: msg.id, result: [] });
+    } else if (msg.method === "textDocument/prepareRename") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "not a symbol" } });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+}
+process.stdin.on("data", feed);
+"#,
+    )
+    .expect("write idle_slow_init_lsp");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::Rust, script);
+    let mgr = LspManager::with_overrides(1, Duration::from_secs(60), false, ov);
+
+    // 250ms budget: initialize (~180ms) + request leaves <300ms for idle probe with 0 progress.
+    let (_, refs) = mgr
+        .references_at(&a_rs, (0, 7), true, &root, Some(Duration::from_millis(250)))
+        .await
+        .expect("idle tight-deadline empty references must not turn into indexing timeout");
+    assert!(refs.is_empty(), "expected genuine empty refs, got {refs:?}");
+
+    // Warm server with 120ms budget (<300ms idle probe) still preserves genuine -32602.
+    let err = mgr
+        .prepare_and_rename(
+            &a_rs,
+            (0, 7),
+            "b",
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_millis(120)),
+        )
+        .await
+        .expect_err("genuine -32602 must be preserved");
+    assert!(
+        matches!(err, LspError::Rpc { code: -32602, ref message } if message.contains("not a symbol")),
+        "expected Rpc(-32602) not a symbol, got {err:?}"
+    );
+
     mgr.shutdown_all().await;
     let _ = fs::remove_dir_all(&root);
 }

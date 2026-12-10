@@ -3,7 +3,10 @@
 //! and fallback warning deduplication.
 
 use super::workspace_roots::collect_roots;
-use super::workspace_select::{WorkspaceOutcome, WorkspaceSelectInput, select_workspace_with};
+use super::workspace_select::{
+    SessionDefaultRootState, WorkspaceOutcome, WorkspaceSelectInput, root_dedup_key,
+    select_workspace_with,
+};
 use crate::env::shared_stat_info;
 use crate::session::{WorkspaceDefault, WorkspaceError, WorkspaceFuture, WorkspaceProvider};
 use crate::shared::limits::{
@@ -70,7 +73,7 @@ struct ResolverInner {
     fetcher: RootsFetcher,
     explicit_workspace: Option<PathBuf>,
     plugin_root: Option<PathBuf>,
-    session_default_root: RwLock<Option<PathBuf>>,
+    session_default_root: RwLock<SessionDefaultRootState>,
     supports_roots: AtomicBool,
     roots_list_changed: AtomicBool,
     ttl: Duration,
@@ -93,11 +96,17 @@ impl ResolverInner {
         fallback_reason: &str,
     ) -> WorkspaceOutcome {
         let (configured_default, require_cwd) = self.read_fallback_env();
-        let session_default_root = self.session_default_root.read().clone();
+        let (session_default_root, ambiguous_session_roots) =
+            match &*self.session_default_root.read() {
+                SessionDefaultRootState::Unset => (None, Vec::new()),
+                SessionDefaultRootState::Single(path) => (Some(path.clone()), Vec::new()),
+                SessionDefaultRootState::Ambiguous(roots) => (None, roots.clone()),
+            };
         select_workspace_with(WorkspaceSelectInput {
             available,
             explicit_workspace: self.explicit_workspace.as_deref(),
             session_default_root: session_default_root.as_deref(),
+            ambiguous_session_roots: &ambiguous_session_roots,
             plugin_root: self.plugin_root.as_deref(),
             fallback_reason,
             configured_default: &configured_default,
@@ -178,7 +187,7 @@ impl McpWorkspaceResolver {
                 fetcher,
                 explicit_workspace,
                 plugin_root,
-                session_default_root: RwLock::new(None),
+                session_default_root: RwLock::new(SessionDefaultRootState::Unset),
                 supports_roots: AtomicBool::new(supports_roots),
                 roots_list_changed: AtomicBool::new(false),
                 ttl,
@@ -196,27 +205,57 @@ impl McpWorkspaceResolver {
         }
     }
 
+    fn clear_cached_selection(&self) {
+        let mut st = self.inner.state.lock();
+        st.cached = None;
+        st.warned_fallback = None;
+    }
+
     /// Set or clear the session-inferred single default root fallback.
     pub fn set_session_default_root(&self, root: Option<PathBuf>) {
-        let changed = {
-            let mut guard = self.inner.session_default_root.write();
-            if *guard == root {
-                false
-            } else {
-                *guard = root;
-                true
-            }
-        };
+        let changed = self
+            .inner
+            .session_default_root
+            .write()
+            .set_single_or_unset(root);
         if changed {
-            let mut st = self.inner.state.lock();
-            st.cached = None;
-            st.warned_fallback = None;
+            self.clear_cached_selection();
         }
     }
 
     /// Read the currently pinned session-inferred default root fallback, if any.
     pub fn session_default_root(&self) -> Option<PathBuf> {
-        self.inner.session_default_root.read().clone()
+        self.inner.session_default_root.read().single()
+    }
+
+    /// Register session-discovered roots on a shared MCP worker. Single roots pin `Single(r)`;
+    /// multiple distinct safe roots transition the fallback state to `Ambiguous(...)`.
+    pub fn register_session_roots(&self, roots: &[PathBuf]) {
+        let changed = self
+            .inner
+            .session_default_root
+            .write()
+            .register_roots(roots, self.inner.plugin_root.as_deref());
+        if changed {
+            self.clear_cached_selection();
+        }
+    }
+
+    /// Force the session fallback state to `Ambiguous` for the validated non-empty roots.
+    pub fn mark_session_default_root_ambiguous(&self, roots: Vec<PathBuf>) {
+        let changed = self
+            .inner
+            .session_default_root
+            .write()
+            .mark_ambiguous(roots, self.inner.plugin_root.as_deref());
+        if changed {
+            self.clear_cached_selection();
+        }
+    }
+
+    /// Return conflicting session roots when in ambiguous state, or empty otherwise.
+    pub fn ambiguous_session_roots(&self) -> Vec<PathBuf> {
+        self.inner.session_default_root.read().ambiguous()
     }
 
     /// Update client MCP `capabilities.roots` support and `listChanged` notification support.
@@ -613,14 +652,6 @@ async fn run_lookup(inner: Arc<ResolverInner>, lookup: Arc<InFlightLookup>) {
     let _ = lookup.done_tx.send(signal);
 }
 
-fn root_dedup_key(path: &Path) -> String {
-    let mut normalized = path.to_string_lossy().replace('/', "\\");
-    while normalized.len() > 3 && normalized.ends_with('\\') {
-        normalized.pop();
-    }
-    normalized.to_ascii_lowercase()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +680,7 @@ mod tests {
             available,
             explicit_workspace,
             session_default_root: None,
+            ambiguous_session_roots: &[],
             plugin_root: None,
             fallback_reason,
             configured_default: &configured_default_cwd(),
@@ -1202,6 +1234,109 @@ mod tests {
         assert!(after.configured);
         assert!(!after.cwd_required);
         assert!(after.fallback_reason.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn register_session_roots_reuses_single_and_marks_cross_root_ambiguous() {
+        let base = std::env::temp_dir().join(format!("gbm-ws-reg-{}", uuid::Uuid::new_v4()));
+        let plugin_dir = base.join("plugin");
+        let missing = base.join("missing");
+        let file_entry = base.join("not_dir.txt");
+        let mut roots = Vec::new();
+        for idx in 0..10 {
+            let dir = base.join(format!("repo-{idx}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            roots.push(dir);
+        }
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(&file_entry, b"x").unwrap();
+
+        let fetcher: RootsFetcher = Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) }));
+        let resolver = McpWorkspaceResolver::with_ttls_workspace_and_plugin(
+            fetcher,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            None,
+            Some(plugin_dir.clone()),
+        );
+        resolver
+            .set_fallback_env_for_test(Some(roots[9].to_string_lossy().into_owned()), Some(false));
+
+        // Unsafe/missing/non-dir inputs are ignored.
+        resolver.register_session_roots(&[plugin_dir, missing, file_entry, PathBuf::from(r"C:\")]);
+        assert!(resolver.session_default_root().is_none());
+        assert!(resolver.ambiguous_session_roots().is_empty());
+
+        // Single safe root pins `Single`, and case/slash variant reuses `Single`.
+        resolver.register_session_roots(std::slice::from_ref(&roots[0]));
+        assert_eq!(resolver.session_default_root().as_ref(), Some(&roots[0]));
+        assert!(resolver.ambiguous_session_roots().is_empty());
+
+        let dup_0 = PathBuf::from(format!(
+            "{}/",
+            roots[0].to_string_lossy().replace('\\', "/").to_uppercase()
+        ));
+        resolver.register_session_roots(std::slice::from_ref(&dup_0));
+        assert_eq!(resolver.session_default_root().as_ref(), Some(&roots[0]));
+        assert!(resolver.ambiguous_session_roots().is_empty());
+
+        let single_out = resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_out.path, roots[0]);
+        assert!(!single_out.cwd_required);
+
+        // Distinct second root transitions to `Ambiguous`, invalidates cached Single, and requires explicit cwd.
+        resolver.register_session_roots(std::slice::from_ref(&roots[1]));
+        assert!(resolver.session_default_root().is_none());
+        assert_eq!(
+            resolver.ambiguous_session_roots(),
+            vec![roots[0].clone(), roots[1].clone()]
+        );
+
+        let amb_out = resolver
+            .resolve_default_no_roots(
+                Duration::from_secs(2),
+                CancellationToken::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(amb_out.cwd_required);
+        assert!(
+            amb_out
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("Multiple workspaces are active")),
+            "{amb_out:?}"
+        );
+
+        // Merging more roots deduplicates and caps at 8.
+        resolver.register_session_roots(&roots);
+        let capped = resolver.ambiguous_session_roots();
+        assert_eq!(capped.len(), 8);
+
+        // Explicit `mark_session_default_root_ambiguous` replaces state (even with 1 remaining valid dir).
+        resolver.set_session_default_root(Some(roots[0].clone()));
+        assert!(resolver.ambiguous_session_roots().is_empty());
+        resolver.mark_session_default_root_ambiguous(vec![
+            dup_0,
+            roots[2].clone(),
+            roots[2].clone(),
+        ]);
+        assert_eq!(resolver.ambiguous_session_roots().len(), 2);
+        resolver.mark_session_default_root_ambiguous(vec![roots[3].clone()]);
+        assert_eq!(resolver.ambiguous_session_roots(), vec![roots[3].clone()]);
+        assert!(resolver.session_default_root().is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

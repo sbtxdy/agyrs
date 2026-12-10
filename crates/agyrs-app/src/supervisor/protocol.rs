@@ -18,6 +18,8 @@ pub struct RestoreRootsPayload {
     pub active_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_default_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_session_roots: Vec<String>,
 }
 
 impl RestoreRootsPayload {
@@ -25,6 +27,7 @@ impl RestoreRootsPayload {
         self.workspace_roots.is_empty()
             && self.active_roots.is_empty()
             && self.session_default_root.is_none()
+            && self.ambiguous_session_roots.is_empty()
     }
 }
 
@@ -570,4 +573,45 @@ pub fn ensure_list_changed_capability(obj: &mut Map<String, Value>) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_roots_payload_omits_empty_ambiguous_and_serializes_non_empty() {
+        let empty = RestoreRootsPayload::default();
+        assert!(empty.is_empty());
+
+        let only_amb = RestoreRootsPayload {
+            ambiguous_session_roots: vec!["d:/a".to_string(), "d:/b".to_string()],
+            ..RestoreRootsPayload::default()
+        };
+        assert!(!only_amb.is_empty());
+        let val = serde_json::to_value(&only_amb).expect("serialize");
+        assert_eq!(
+            val,
+            json!({
+                "workspace_roots": [],
+                "active_roots": [],
+                "ambiguous_session_roots": ["d:/a", "d:/b"],
+            })
+        );
+
+        let non_amb = RestoreRootsPayload {
+            workspace_roots: vec![],
+            active_roots: vec!["d:/root-a".to_string()],
+            session_default_root: None,
+            ambiguous_session_roots: Vec::new(),
+        };
+        let val_non_amb = serde_json::to_value(&non_amb).expect("serialize");
+        assert_eq!(
+            val_non_amb,
+            json!({
+                "workspace_roots": [],
+                "active_roots": ["d:/root-a"],
+            })
+        );
+    }
 }

@@ -2,6 +2,7 @@
 //! UTF-16/UTF-8 coordinate conversion, pull/push diagnostics, and CAS rename planning.
 
 mod client;
+mod client_ready;
 mod detect;
 mod diag_parse;
 mod edit_plan;
@@ -10,7 +11,7 @@ mod position;
 mod transport;
 mod types;
 
-pub use detect::resolve_language_server;
+pub use detect::{find_project_root, resolve_language_server};
 pub use manager::{LspManager, is_lsp_disabled};
 pub use types::{
     LspDetectedServer, LspDiagnostic, LspDiagnosticSeverity, LspError, LspLanguage, LspLocation,

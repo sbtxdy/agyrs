@@ -460,8 +460,13 @@ async fn run_transaction(
             return cancelled_before_commit_output(verify_status, max_bytes);
         }
         let format_ws = batch.canon_base.clone();
+        let extra_format_roots = services.extra_writable_dirs.to_vec();
         let format_outcome = tokio::task::spawn_blocking(move || {
-            crate::commit::formatter::format_planned_writes(&mut active_plans, &format_ws);
+            crate::commit::formatter::format_planned_writes(
+                &mut active_plans,
+                &format_ws,
+                &extra_format_roots,
+            );
             active_plans
         })
         .await;

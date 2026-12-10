@@ -2,8 +2,173 @@
 
 use crate::session::WorkspaceDefault;
 use crate::shared::win_path::{has_drive_root_prefix, is_bare_drive, is_network_path};
-use agyrs_core::paths::detect_unsafe_fallback_cwd;
+use agyrs_core::paths::{
+    canonicalize_best_effort, detect_unsafe_fallback_cwd, strip_windows_verbatim,
+};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+const MAX_AMBIGUOUS_SESSION_ROOTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) enum SessionDefaultRootState {
+    #[default]
+    Unset,
+    Single(PathBuf),
+    Ambiguous(Vec<PathBuf>),
+}
+
+impl SessionDefaultRootState {
+    pub(super) fn set_single_or_unset(&mut self, root: Option<PathBuf>) -> bool {
+        let next = match root {
+            Some(path) => Self::Single(path),
+            None => Self::Unset,
+        };
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
+    pub(super) fn single(&self) -> Option<PathBuf> {
+        match self {
+            Self::Single(path) => Some(path.clone()),
+            Self::Unset | Self::Ambiguous(_) => None,
+        }
+    }
+
+    pub(super) fn ambiguous(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Ambiguous(roots) => roots.clone(),
+            Self::Unset | Self::Single(_) => Vec::new(),
+        }
+    }
+
+    pub(super) fn register_roots(&mut self, roots: &[PathBuf], plugin_root: Option<&Path>) -> bool {
+        let valid = filter_valid_session_roots(roots, plugin_root);
+        if valid.is_empty() {
+            return false;
+        }
+        if valid.len() > 1 {
+            let mut merged = Vec::new();
+            let mut seen = HashSet::new();
+            match &*self {
+                Self::Unset => {}
+                Self::Single(existing) => {
+                    if seen.insert(canonical_root_key(existing)) {
+                        merged.push(existing.clone());
+                    }
+                }
+                Self::Ambiguous(list) => {
+                    for existing in list {
+                        if merged.len() >= MAX_AMBIGUOUS_SESSION_ROOTS {
+                            break;
+                        }
+                        if seen.insert(canonical_root_key(existing)) {
+                            merged.push(existing.clone());
+                        }
+                    }
+                }
+            }
+            for (root, key) in valid {
+                if merged.len() >= MAX_AMBIGUOUS_SESSION_ROOTS {
+                    break;
+                }
+                if seen.insert(key) {
+                    merged.push(root);
+                }
+            }
+            let next = Self::Ambiguous(merged);
+            if *self == next {
+                return false;
+            }
+            *self = next;
+            return true;
+        }
+        let Some((root, key)) = valid.into_iter().next() else {
+            return false;
+        };
+        match self {
+            Self::Unset => {
+                *self = Self::Single(root);
+                true
+            }
+            Self::Single(existing) => {
+                if canonical_root_key(existing) == key {
+                    false
+                } else {
+                    *self = Self::Ambiguous(vec![existing.clone(), root]);
+                    true
+                }
+            }
+            Self::Ambiguous(list) => {
+                if list.len() >= MAX_AMBIGUOUS_SESSION_ROOTS
+                    || list
+                        .iter()
+                        .any(|existing| canonical_root_key(existing) == key)
+                {
+                    false
+                } else {
+                    list.push(root);
+                    true
+                }
+            }
+        }
+    }
+
+    pub(super) fn mark_ambiguous(
+        &mut self,
+        roots: Vec<PathBuf>,
+        plugin_root: Option<&Path>,
+    ) -> bool {
+        let valid: Vec<PathBuf> = filter_valid_session_roots(&roots, plugin_root)
+            .into_iter()
+            .map(|(p, _)| p)
+            .take(MAX_AMBIGUOUS_SESSION_ROOTS)
+            .collect();
+        if valid.is_empty() {
+            return false;
+        }
+        let next = Self::Ambiguous(valid);
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
+fn filter_valid_session_roots(
+    roots: &[PathBuf],
+    plugin_root: Option<&Path>,
+) -> Vec<(PathBuf, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in roots {
+        if !p.is_dir() || detect_unsafe_fallback_cwd(p, plugin_root).is_some() {
+            continue;
+        }
+        let key = canonical_root_key(p);
+        if seen.insert(key.clone()) {
+            out.push((p.clone(), key));
+        }
+    }
+    out
+}
+
+fn canonical_root_key(path: &Path) -> String {
+    let canon = strip_windows_verbatim(canonicalize_best_effort(path));
+    root_dedup_key(&canon)
+}
+
+pub(super) fn root_dedup_key(path: &Path) -> String {
+    let mut normalized = path.to_string_lossy().replace('/', "\\");
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct WorkspaceOutcome {
@@ -34,6 +199,7 @@ pub(super) struct WorkspaceSelectInput<'a> {
     pub(super) available: Option<PathBuf>,
     pub(super) explicit_workspace: Option<&'a Path>,
     pub(super) session_default_root: Option<&'a Path>,
+    pub(super) ambiguous_session_roots: &'a [PathBuf],
     pub(super) plugin_root: Option<&'a Path>,
     pub(super) fallback_reason: &'a str,
     pub(super) configured_default: &'a str,
@@ -64,6 +230,23 @@ pub(super) fn select_workspace_with_proc_cwd(
             fallback_reason: None,
             configured: true,
             cwd_required: false,
+        };
+    }
+
+    if !input.ambiguous_session_roots.is_empty() {
+        let roots_display = input
+            .ambiguous_session_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return WorkspaceOutcome {
+            path: proc_cwd.to_path_buf(),
+            fallback_reason: Some(format!(
+                "Multiple workspaces are active on this shared MCP server ({roots_display}); pass an explicit absolute 'cwd'."
+            )),
+            configured: false,
+            cwd_required: true,
         };
     }
 
@@ -146,6 +329,7 @@ mod tests {
             available: av,
             explicit_workspace: ex,
             session_default_root: sd,
+            ambiguous_session_roots: &[],
             plugin_root: pr,
             fallback_reason: "no roots",
             configured_default: cfg_def,
@@ -234,6 +418,73 @@ mod tests {
             );
             assert!(r5c_home.cwd_required);
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ambiguous_session_roots_overrides_fallbacks_but_yields_to_available_and_explicit() {
+        let base = std::env::temp_dir().join(format!("agyrs-ws-amb-{}", Uuid::new_v4()));
+        let avail = base.join("avail");
+        let explicit = base.join("explicit");
+        let session_def = base.join("session_def");
+        let safe_proc = base.join("safe_project");
+        for d in [&avail, &explicit, &session_def, &safe_proc] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let amb = vec![avail.clone(), session_def.clone()];
+
+        let r_avail = select_workspace_with_proc_cwd(
+            WorkspaceSelectInput {
+                available: Some(avail.clone()),
+                explicit_workspace: Some(&explicit),
+                session_default_root: Some(&session_def),
+                ambiguous_session_roots: &amb,
+                plugin_root: None,
+                fallback_reason: "no roots",
+                configured_default: r"D:\cfg_def",
+                require_cwd: false,
+            },
+            &safe_proc,
+        );
+        assert_eq!(r_avail.path, avail);
+        assert!(!r_avail.cwd_required);
+
+        let r_exp = select_workspace_with_proc_cwd(
+            WorkspaceSelectInput {
+                available: None,
+                explicit_workspace: Some(&explicit),
+                session_default_root: Some(&session_def),
+                ambiguous_session_roots: &amb,
+                plugin_root: None,
+                fallback_reason: "no roots",
+                configured_default: r"D:\cfg_def",
+                require_cwd: false,
+            },
+            &safe_proc,
+        );
+        assert_eq!(r_exp.path, explicit);
+        assert!(!r_exp.cwd_required);
+
+        let r_amb = select_workspace_with_proc_cwd(
+            WorkspaceSelectInput {
+                available: None,
+                explicit_workspace: None,
+                session_default_root: Some(&session_def),
+                ambiguous_session_roots: &amb,
+                plugin_root: None,
+                fallback_reason: "no roots",
+                configured_default: r"D:\cfg_def",
+                require_cwd: false,
+            },
+            &safe_proc,
+        );
+        assert!(r_amb.cwd_required);
+        assert!(!r_amb.configured);
+        let reason = r_amb.fallback_reason.as_deref().unwrap_or("");
+        assert!(reason.starts_with("Multiple workspaces are active on this shared MCP server ("));
+        assert!(reason.contains(&avail.display().to_string()));
+        assert!(reason.contains(&session_def.display().to_string()));
 
         let _ = std::fs::remove_dir_all(&base);
     }

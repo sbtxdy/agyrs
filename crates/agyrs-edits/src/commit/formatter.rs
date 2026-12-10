@@ -5,7 +5,7 @@ use agyrs_core::encoding::{
     DetectedEncoding, RequestedEncoding, decode_text_buffer_with_gb_fallback,
     encode_text_buffer_strict,
 };
-use agyrs_core::paths::strip_windows_verbatim;
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, strip_windows_verbatim};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -16,12 +16,15 @@ use std::time::{Duration, Instant};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FORMATTER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FORMATTER_STDERR_BYTES: u64 = 8 * 1024;
+const MAX_FORMAT_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_EDITION_ANCESTOR_DEPTH: usize = 16;
+const RUST_EDITION_WHITELIST: &[&str] = &["2015", "2018", "2021", "2024"];
 
 struct FormatterCommand {
     label: &'static str,
     program: OsString,
     args: Vec<OsString>,
-    fallback_on_not_found: Option<(OsString, Vec<OsString>, &'static str)>,
+    fallbacks: Vec<(OsString, Vec<OsString>, &'static str)>,
 }
 
 enum RunFormatterResult {
@@ -33,6 +36,267 @@ fn clean_cli_path(path: &Path) -> PathBuf {
     strip_windows_verbatim(path.to_path_buf())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoSection {
+    Package,
+    WorkspacePackage,
+    Other,
+}
+
+enum CargoEditionSpec {
+    Literal(String),
+    Invalid,
+    WorkspaceInherit,
+}
+
+#[derive(Default)]
+struct ParsedCargoToml {
+    has_package: bool,
+    package_edition: Option<CargoEditionSpec>,
+    workspace_edition: Option<CargoEditionSpec>,
+}
+
+fn read_small_toml(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FORMAT_CONFIG_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn strip_toml_quotes(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        Some(&trimmed[1..trimmed.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn rustfmt_config_sets_edition(path: &Path) -> bool {
+    let Some(raw) = read_small_toml(path) else {
+        return false;
+    };
+    for (idx, line) in raw.lines().enumerate() {
+        let line = if idx == 0 {
+            line.trim_start_matches('\u{FEFF}')
+        } else {
+            line
+        };
+        let code = strip_toml_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if let Some((lhs, _)) = code.split_once('=')
+            && lhs.trim() == "edition"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_cargo_edition_spec(raw_rhs: &str) -> CargoEditionSpec {
+    let rhs = raw_rhs.trim();
+    if let Some(inner) = strip_toml_quotes(rhs) {
+        if RUST_EDITION_WHITELIST.contains(&inner) {
+            return CargoEditionSpec::Literal(inner.to_string());
+        }
+        return CargoEditionSpec::Invalid;
+    }
+    if let Some(table) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        for entry in table.split(',') {
+            if let Some((k, v)) = entry.split_once('=')
+                && k.trim() == "workspace"
+                && v.trim() == "true"
+            {
+                return CargoEditionSpec::WorkspaceInherit;
+            }
+        }
+    }
+    CargoEditionSpec::Invalid
+}
+
+fn parse_cargo_toml_editions(path: &Path) -> Option<ParsedCargoToml> {
+    let raw = read_small_toml(path)?;
+    let mut parsed = ParsedCargoToml::default();
+    let mut section = CargoSection::Other;
+
+    for (idx, line) in raw.lines().enumerate() {
+        let line = if idx == 0 {
+            line.trim_start_matches('\u{FEFF}')
+        } else {
+            line
+        };
+        let code = strip_toml_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with("[[") {
+            section = CargoSection::Other;
+            continue;
+        }
+        if let Some(inner) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            && !inner.contains(['"', '\'', '[', ']'])
+        {
+            let header = inner.trim();
+            if header == "package" {
+                section = CargoSection::Package;
+                parsed.has_package = true;
+            } else if let Some((a, b)) = header.split_once('.')
+                && a.trim() == "workspace"
+                && b.trim() == "package"
+            {
+                section = CargoSection::WorkspacePackage;
+            } else {
+                section = CargoSection::Other;
+            }
+            continue;
+        }
+        let Some((raw_lhs, raw_rhs)) = code.split_once('=') else {
+            continue;
+        };
+        let lhs = raw_lhs.trim();
+        match section {
+            CargoSection::Package => {
+                if lhs == "edition" {
+                    parsed.package_edition = Some(parse_cargo_edition_spec(raw_rhs));
+                } else if let Some((a, b)) = lhs.split_once('.')
+                    && a.trim() == "edition"
+                    && b.trim() == "workspace"
+                {
+                    parsed.package_edition = Some(if raw_rhs.trim() == "true" {
+                        CargoEditionSpec::WorkspaceInherit
+                    } else {
+                        CargoEditionSpec::Invalid
+                    });
+                }
+            }
+            CargoSection::WorkspacePackage => {
+                if lhs == "edition" {
+                    parsed.workspace_edition = Some(parse_cargo_edition_spec(raw_rhs));
+                }
+            }
+            CargoSection::Other => {}
+        }
+    }
+    Some(parsed)
+}
+
+fn collect_ancestor_dirs(target_path: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    let boundary = canonicalize_best_effort(workspace_root);
+    let abs_target = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        boundary.join(target_path)
+    };
+    let Some(parent) = abs_target.parent() else {
+        return Vec::new();
+    };
+    let start_dir = canonicalize_best_effort(parent);
+    if rel_posix_under(&boundary, &start_dir).is_none() {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    let mut cur = Some(start_dir.as_path());
+    while let Some(dir) = cur
+        && dirs.len() < MAX_EDITION_ANCESTOR_DEPTH
+    {
+        let Some(rel) = rel_posix_under(&boundary, dir) else {
+            break;
+        };
+        dirs.push(dir.to_path_buf());
+        if rel.is_empty() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    dirs
+}
+
+fn detect_rust_edition(target_path: &Path, workspace_root: &Path) -> Option<String> {
+    let canon_ws = canonicalize_best_effort(workspace_root);
+    for cfg_name in ["rustfmt.toml", ".rustfmt.toml"] {
+        let cfg_path = canon_ws.join(cfg_name);
+        if cfg_path.is_file() && rustfmt_config_sets_edition(&cfg_path) {
+            return None;
+        }
+    }
+    let ancestors = collect_ancestor_dirs(target_path, workspace_root);
+
+    for (idx, dir) in ancestors.iter().enumerate() {
+        let cargo_path = dir.join("Cargo.toml");
+        if !cargo_path.is_file() {
+            continue;
+        }
+        let Some(parsed) = parse_cargo_toml_editions(&cargo_path) else {
+            continue;
+        };
+        if !parsed.has_package {
+            continue;
+        }
+        return match parsed.package_edition {
+            Some(CargoEditionSpec::Literal(ed)) => Some(ed),
+            Some(CargoEditionSpec::Invalid) | None => None,
+            Some(CargoEditionSpec::WorkspaceInherit) => {
+                match parsed.workspace_edition {
+                    Some(CargoEditionSpec::Literal(ed)) => return Some(ed),
+                    Some(CargoEditionSpec::Invalid | CargoEditionSpec::WorkspaceInherit) => {
+                        return None;
+                    }
+                    None => {}
+                }
+                for anc in &ancestors[idx + 1..] {
+                    let anc_cargo = anc.join("Cargo.toml");
+                    if anc_cargo.is_file()
+                        && let Some(anc_parsed) = parse_cargo_toml_editions(&anc_cargo)
+                        && let Some(ws_ed) = anc_parsed.workspace_edition
+                    {
+                        return match ws_ed {
+                            CargoEditionSpec::Literal(ed) => Some(ed),
+                            CargoEditionSpec::Invalid | CargoEditionSpec::WorkspaceInherit => None,
+                        };
+                    }
+                }
+                None
+            }
+        };
+    }
+    None
+}
+
 fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<FormatterCommand> {
     let ext = target_path
         .extension()
@@ -40,16 +304,23 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
         .map(str::to_ascii_lowercase)?;
     let abs_clean = clean_cli_path(target_path);
     match ext.as_str() {
-        "rs" => Some(FormatterCommand {
-            label: "rustfmt",
-            program: OsString::from("rustfmt"),
-            args: vec![OsString::from("--emit"), OsString::from("stdout")],
-            fallback_on_not_found: None,
-        }),
+        "rs" => {
+            let mut args = Vec::new();
+            if let Some(edition) = detect_rust_edition(target_path, workspace_root) {
+                args.push(OsString::from("--edition"));
+                args.push(OsString::from(edition));
+            }
+            args.push(OsString::from("--emit"));
+            args.push(OsString::from("stdout"));
+            Some(FormatterCommand {
+                label: "rustfmt",
+                program: OsString::from("rustfmt"),
+                args,
+                fallbacks: Vec::new(),
+            })
+        }
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "css" | "md" => {
             let local_bin = workspace_root.join("node_modules").join(".bin");
-            let local_biome = clean_cli_path(&local_bin.join("biome.cmd"));
-            let local_prettier = clean_cli_path(&local_bin.join("prettier.cmd"));
             let biome_args = vec![
                 OsString::from("format"),
                 OsString::from("--stdin-file-path"),
@@ -59,32 +330,31 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
                 OsString::from("--stdin-filepath"),
                 abs_clean.as_os_str().to_os_string(),
             ];
-            if local_biome.is_file() {
-                Some(FormatterCommand {
-                    label: "biome",
-                    program: local_biome.into_os_string(),
-                    args: biome_args,
-                    fallback_on_not_found: None,
-                })
-            } else if local_prettier.is_file() {
-                Some(FormatterCommand {
-                    label: "prettier",
-                    program: local_prettier.into_os_string(),
-                    args: prettier_args,
-                    fallback_on_not_found: None,
-                })
-            } else {
-                Some(FormatterCommand {
-                    label: "biome",
-                    program: OsString::from("biome.cmd"),
-                    args: biome_args,
-                    fallback_on_not_found: Some((
-                        OsString::from("prettier.cmd"),
-                        prettier_args,
-                        "prettier",
-                    )),
-                })
+            let local_candidates = [
+                ("biome.exe", "biome", &biome_args),
+                ("biome.cmd", "biome", &biome_args),
+                ("prettier.cmd", "prettier", &prettier_args),
+            ];
+            for (bin, label, args) in local_candidates {
+                let candidate = clean_cli_path(&local_bin.join(bin));
+                if candidate.is_file() {
+                    return Some(FormatterCommand {
+                        label,
+                        program: candidate.into_os_string(),
+                        args: args.clone(),
+                        fallbacks: Vec::new(),
+                    });
+                }
             }
+            Some(FormatterCommand {
+                label: "biome",
+                program: OsString::from("biome.exe"),
+                args: biome_args.clone(),
+                fallbacks: vec![
+                    (OsString::from("biome.cmd"), biome_args, "biome"),
+                    (OsString::from("prettier.cmd"), prettier_args, "prettier"),
+                ],
+            })
         }
         "py" => Some(FormatterCommand {
             label: "ruff",
@@ -95,13 +365,13 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
                 abs_clean.into_os_string(),
                 OsString::from("-"),
             ],
-            fallback_on_not_found: None,
+            fallbacks: Vec::new(),
         }),
         "go" => Some(FormatterCommand {
             label: "gofmt",
             program: OsString::from("gofmt"),
             args: Vec::new(),
-            fallback_on_not_found: None,
+            fallbacks: Vec::new(),
         }),
         _ => None,
     }
@@ -238,27 +508,27 @@ fn execute_formatter(
     match run_single_command(&spec.program, &spec.args, spec.label, &clean_ws, utf8_input) {
         Ok(res) => (res, spec.label),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if let Some((ref fb_prog, ref fb_args, fb_label)) = spec.fallback_on_not_found {
+            let mut missing_labels = vec![spec.label];
+            for (fb_prog, fb_args, fb_label) in &spec.fallbacks {
                 match run_single_command(fb_prog, fb_args, fb_label, &clean_ws, utf8_input) {
-                    Ok(res) => (res, fb_label),
-                    Err(fb_err) if fb_err.kind() == io::ErrorKind::NotFound => (
-                        RunFormatterResult::Skipped(format!(
-                            "{} / {fb_label} not found",
-                            spec.label
-                        )),
-                        fb_label,
-                    ),
-                    Err(fb_err) => (
-                        RunFormatterResult::Skipped(format!("{fb_label} failed: {fb_err}")),
-                        fb_label,
-                    ),
+                    Ok(res) => return (res, *fb_label),
+                    Err(fb_err) if fb_err.kind() == io::ErrorKind::NotFound => {
+                        if !missing_labels.contains(fb_label) {
+                            missing_labels.push(*fb_label);
+                        }
+                    }
+                    Err(fb_err) => {
+                        return (
+                            RunFormatterResult::Skipped(format!("{fb_label} failed: {fb_err}")),
+                            *fb_label,
+                        );
+                    }
                 }
-            } else {
-                (
-                    RunFormatterResult::Skipped(format!("{} not found", spec.label)),
-                    spec.label,
-                )
             }
+            (
+                RunFormatterResult::Skipped(format!("{} not found", missing_labels.join(" / "))),
+                spec.label,
+            )
         }
         Err(err) => (
             RunFormatterResult::Skipped(format!("{} spawn failed: {err}", spec.label)),
@@ -304,7 +574,32 @@ fn requested_encoding_hint(encoding: DetectedEncoding) -> RequestedEncoding {
     }
 }
 
-fn format_single_plan(plan: &mut PlannedWrite, workspace_root: &Path) {
+fn effective_format_root<'a>(
+    target_path: &Path,
+    workspace_root: &'a Path,
+    extra_roots: &'a [PathBuf],
+) -> &'a Path {
+    let abs_target = if target_path.is_absolute() {
+        canonicalize_best_effort(target_path)
+    } else {
+        canonicalize_best_effort(&workspace_root.join(target_path))
+    };
+    let canon_ws = canonicalize_best_effort(workspace_root);
+    if rel_posix_under(&canon_ws, &abs_target).is_some() {
+        return workspace_root;
+    }
+    extra_roots
+        .iter()
+        .filter_map(|r| {
+            let canon_r = canonicalize_best_effort(r);
+            rel_posix_under(&canon_r, &abs_target)
+                .map(|_| (r.as_path(), canon_r.components().count()))
+        })
+        .max_by_key(|(_, depth)| *depth)
+        .map_or(workspace_root, |(root, _)| root)
+}
+
+fn format_single_plan(plan: &mut PlannedWrite, workspace_root: &Path, extra_roots: &[PathBuf]) {
     if plan.kind == PlanKind::Delete || plan.is_no_op || plan.restore_link.is_some() {
         return;
     }
@@ -322,7 +617,8 @@ fn format_single_plan(plan: &mut PlannedWrite, workspace_root: &Path) {
         .rename_target_path
         .as_deref()
         .unwrap_or(&plan.write_target_path);
-    let Some(spec) = select_formatter(target_path, workspace_root) else {
+    let effective_root = effective_format_root(target_path, workspace_root, extra_roots);
+    let Some(spec) = select_formatter(target_path, effective_root) else {
         return;
     };
 
@@ -356,7 +652,7 @@ fn format_single_plan(plan: &mut PlannedWrite, workspace_root: &Path) {
         new_decoded.raw_content.clone()
     };
 
-    let (outcome, tool_label) = execute_formatter(&spec, workspace_root, &utf8_input);
+    let (outcome, tool_label) = execute_formatter(&spec, effective_root, &utf8_input);
     let stdout_bytes = match outcome {
         RunFormatterResult::Formatted(bytes) => bytes,
         RunFormatterResult::Skipped(reason) => {
@@ -416,8 +712,343 @@ fn format_single_plan(plan: &mut PlannedWrite, workspace_root: &Path) {
 }
 
 /// Runs best-effort pre-commit formatting on planned non-delete text writes outside any file locks.
-pub(crate) fn format_planned_writes(plans: &mut [PlannedWrite], workspace_root: &Path) {
+pub(crate) fn format_planned_writes(
+    plans: &mut [PlannedWrite],
+    workspace_root: &Path,
+    extra_roots: &[PathBuf],
+) {
     for plan in plans {
-        format_single_plan(plan, workspace_root);
+        format_single_plan(plan, workspace_root, extra_roots);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-fmt-{tag}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir temp ws");
+        dir
+    }
+
+    #[test]
+    fn detect_rust_edition_direct_package_and_whitelist() {
+        let root = temp_ws("direct");
+        let sub = root.join("crates").join("pkg");
+        std::fs::create_dir_all(sub.join("src")).expect("mkdir src");
+        let target = sub.join("src/lib.rs");
+        std::fs::write(&target, "pub fn f() {}\n").expect("write lib.rs");
+
+        // Direct [package] edition with trailing comment, ignoring later sections.
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nedition = \"2024\" # rust 2024\n\n[package.metadata]\nedition = \"2015\"\n",
+        )
+        .expect("write Cargo.toml");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // Single-quoted edition in whitelist is accepted.
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nedition = '2021'\n",
+        )
+        .expect("write Cargo.toml");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2021"));
+
+        // Non-whitelist values must never be forwarded to rustfmt CLI.
+        for bad in ["2099", "future", "2024 --check", ""] {
+            std::fs::write(
+                sub.join("Cargo.toml"),
+                format!("[package]\nname = \"pkg\"\nedition = \"{bad}\"\n"),
+            )
+            .expect("write invalid edition");
+            assert_eq!(detect_rust_edition(&target, &root), None, "bad={bad}");
+        }
+
+        // Unquoted or missing edition does not fabricate an edition.
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nedition = 2024\n",
+        )
+        .expect("write unquoted");
+        assert_eq!(detect_rust_edition(&target, &root), None);
+
+        // Must stop at workspace_root boundary and not leak into parent directory Cargo.toml.
+        let inner_ws = root.join("inner");
+        std::fs::create_dir_all(inner_ws.join("src")).expect("mkdir inner/src");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"outer\"\nedition = \"2018\"\n",
+        )
+        .expect("write outer");
+        assert_eq!(
+            detect_rust_edition(&inner_ws.join("src/main.rs"), &inner_ws),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_rust_edition_inherits_workspace_and_same_file_workspace_package() {
+        let root = temp_ws("inherit");
+        let member = root.join("crates").join("child");
+        std::fs::create_dir_all(member.join("src")).expect("mkdir member/src");
+        let target = member.join("src/lib.rs");
+        std::fs::write(&target, "pub fn c() {}\n").expect("write lib.rs");
+
+        // 1. Ancestor [workspace.package] inheritance via `edition.workspace = true`.
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/child\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+        )
+        .expect("write ws Cargo.toml");
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"child\"\nedition.workspace = true\n",
+        )
+        .expect("write member Cargo.toml");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // 2. Inline table `edition = { workspace = true }` also inherits from ancestor.
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"child\"\nedition = { workspace = true }\n",
+        )
+        .expect("write inline workspace inherit");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // 3. Inline table `edition = { workspace = false }` must NOT inherit.
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"child\"\nedition = { workspace = false }\n",
+        )
+        .expect("write false workspace inherit");
+        assert_eq!(detect_rust_edition(&target, &root), None);
+
+        // 4. Same-file [package] + [workspace.package] overrides ancestor.
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"child\"\nedition.workspace = true\n\n[workspace.package]\nedition = \"2021\"\n",
+        )
+        .expect("write same-file workspace.package");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2021"));
+
+        // 5. Same-file invalid workspace edition stops without leaking to ancestor.
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"child\"\nedition.workspace = true\n\n[workspace.package]\nedition = \"2099\"\n",
+        )
+        .expect("write invalid same-file workspace.package");
+        assert_eq!(detect_rust_edition(&target, &root), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_rust_edition_respects_rustfmt_toml_override() {
+        let root = temp_ws("rustfmt-cfg");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(sub.join("src")).expect("mkdir sub/src");
+        let target = sub.join("src/lib.rs");
+        std::fs::write(&target, "fn x() {}\n").expect("write lib.rs");
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"sub\"\nedition = \"2024\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        // Commented-out edition or unrelated options in rustfmt.toml must not suppress detection.
+        let rf_path = root.join("rustfmt.toml");
+        std::fs::write(&rf_path, "max_width = 100\n# edition = \"2018\"\n")
+            .expect("write rustfmt.toml");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // Non-comment edition in rustfmt.toml suppresses Cargo.toml detection.
+        std::fs::write(&rf_path, "max_width = 100\nedition = \"2018\" # override\n")
+            .expect("write rustfmt.toml override");
+        assert_eq!(detect_rust_edition(&target, &root), None);
+        let _ = std::fs::remove_file(&rf_path);
+
+        // Subcrate rustfmt.toml setting edition is ignored because stdin rustfmt runs with cwd = workspace_root.
+        let sub_rf_path = sub.join("rustfmt.toml");
+        std::fs::write(&sub_rf_path, "edition = \"2021\"\n").expect("write sub rustfmt.toml");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // Hidden .rustfmt.toml in workspace_root suppresses detection.
+        let dot_rf_path = root.join(".rustfmt.toml");
+        std::fs::write(&dot_rf_path, "edition = \"2021\"\n").expect("write .rustfmt.toml");
+        assert_eq!(detect_rust_edition(&target, &root), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_planned_writes_resolves_sibling_extra_root_for_edition_and_local_bin() {
+        let base = temp_ws("sibling-fmt");
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        std::fs::create_dir_all(&repo_a).expect("mkdir repo-a");
+        std::fs::create_dir_all(repo_b.join("src")).expect("mkdir repo-b/src");
+        std::fs::write(
+            repo_b.join("Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write repo-b Cargo.toml");
+        let rs_b = repo_b.join("src/lib.rs");
+        std::fs::write(&rs_b, "pub fn b() {}\n").expect("write lib.rs");
+
+        assert_eq!(
+            effective_format_root(&rs_b, &repo_a, std::slice::from_ref(&repo_b)),
+            repo_b.as_path()
+        );
+        assert_eq!(
+            detect_rust_edition(
+                &rs_b,
+                effective_format_root(&rs_b, &repo_a, std::slice::from_ref(&repo_b))
+            )
+            .as_deref(),
+            Some("2024")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn js_formatter_prefers_biome_exe_and_aggregates_missing_fallbacks() {
+        let root = temp_ws("biome-exe");
+        let bin = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).expect("mkdir .bin");
+        let ts_file = root.join("app.ts");
+        std::fs::write(&ts_file, "export const x = 1;\n").expect("write app.ts");
+
+        // No local tools -> global chain biome.exe -> biome.cmd -> prettier.cmd.
+        let global_spec = select_formatter(&ts_file, &root).expect("global ts formatter");
+        assert_eq!(global_spec.program, OsString::from("biome.exe"));
+        assert_eq!(global_spec.fallbacks.len(), 2);
+        assert_eq!(global_spec.fallbacks[0].0, OsString::from("biome.cmd"));
+        assert_eq!(global_spec.fallbacks[1].0, OsString::from("prettier.cmd"));
+
+        // Local prettier.cmd < local biome.cmd < local biome.exe.
+        let prettier_cmd = bin.join("prettier.cmd");
+        std::fs::write(&prettier_cmd, "@echo off\r\n").expect("write prettier.cmd");
+        let s1 = select_formatter(&ts_file, &root).expect("local prettier");
+        assert_eq!(s1.label, "prettier");
+        assert!(s1.fallbacks.is_empty());
+
+        let biome_cmd = bin.join("biome.cmd");
+        std::fs::write(&biome_cmd, "@echo off\r\n").expect("write biome.cmd");
+        let s2 = select_formatter(&ts_file, &root).expect("local biome.cmd");
+        assert_eq!(s2.program, clean_cli_path(&biome_cmd).into_os_string());
+
+        let biome_exe = bin.join("biome.exe");
+        std::fs::write(&biome_exe, b"").expect("write biome.exe");
+        let s3 = select_formatter(&ts_file, &root).expect("local biome.exe");
+        assert_eq!(s3.program, clean_cli_path(&biome_exe).into_os_string());
+
+        // Multi-fallback execution: missing primaries fall through to working cmd and aggregate missing labels if all fail.
+        let all_missing = FormatterCommand {
+            label: "biome",
+            program: OsString::from("agyrs-missing-biome-1.exe"),
+            args: Vec::new(),
+            fallbacks: vec![
+                (
+                    OsString::from("agyrs-missing-biome-2.cmd"),
+                    Vec::new(),
+                    "biome",
+                ),
+                (
+                    OsString::from("agyrs-missing-prettier.cmd"),
+                    Vec::new(),
+                    "prettier",
+                ),
+            ],
+        };
+        let (res, _) = execute_formatter(&all_missing, &root, "export const x = 1;\n");
+        match res {
+            RunFormatterResult::Skipped(msg) => {
+                assert_eq!(msg, "biome / prettier not found");
+            }
+            RunFormatterResult::Formatted(_) => panic!("expected skipped"),
+        }
+
+        // Missing primary + first fallback falls through to second fallback.
+        let hit_last = FormatterCommand {
+            label: "biome",
+            program: OsString::from("agyrs-missing-biome-1.exe"),
+            args: Vec::new(),
+            fallbacks: vec![
+                (
+                    OsString::from("agyrs-missing-biome-2.cmd"),
+                    Vec::new(),
+                    "biome",
+                ),
+                (
+                    clean_cli_path(&biome_cmd).into_os_string(),
+                    Vec::new(),
+                    "biome",
+                ),
+            ],
+        };
+        std::fs::write(&biome_cmd, "@echo off\r\necho formatted_ok\r\n").expect("write mock cmd");
+        let (res2, label2) = execute_formatter(&hit_last, &root, "input\n");
+        assert_eq!(label2, "biome");
+        match res2 {
+            RunFormatterResult::Formatted(bytes) => {
+                assert!(String::from_utf8_lossy(&bytes).contains("formatted_ok"));
+            }
+            RunFormatterResult::Skipped(msg) => panic!("expected formatted, got skipped: {msg}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_rust_2024_let_chains_when_rustfmt_is_available() {
+        let Ok(probe) = Command::new("rustfmt")
+            .arg("--version")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return;
+        };
+        if !probe.status.success() {
+            return;
+        }
+
+        let root = temp_ws("rust2024");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo2024\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write Cargo.toml");
+
+        let rs_file = root.join("src/lib.rs");
+        let raw_code = "pub fn pair(a: Option<i32>, b: Option<i32>) -> i32 { if let Some(x) = a && let Some(y) = b { x + y } else { 0 } }\n";
+        std::fs::write(&rs_file, raw_code).expect("write lib.rs");
+
+        let mut plan = PlannedWrite::new(PlanKind::Write, rs_file, "src/lib.rs".to_string());
+        plan.original_bytes = Some(raw_code.as_bytes().to_vec());
+        plan.new_bytes = raw_code.as_bytes().to_vec();
+        plan.diff_old_text = Some(raw_code.to_string());
+
+        format_planned_writes(std::slice::from_mut(&mut plan), &root, &[]);
+        assert!(
+            plan.match_notes.iter().any(|n| n == "formatted: rustfmt"),
+            "expected rustfmt success with --edition 2024, got notes: {:?}",
+            plan.match_notes
+        );
+        let formatted = plan.diff_new_text.as_deref().expect("diff_new_text");
+        assert!(formatted.contains("&& let Some(y) = b"), "{formatted}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

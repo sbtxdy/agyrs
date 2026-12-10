@@ -1,10 +1,10 @@
 //! Session configuration, hook policy sync, and hot-reload stdio framing helpers.
 
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -165,31 +165,120 @@ pub(crate) fn format_unknown_tool_error(name: &str) -> String {
                 .to_string()
         }
         "diff_impact" => {
-            "MCP error -32602: Tool 'diff_impact' not found; moved to CLI: run 'agyrs diff-impact --base HEAD' (or '--base main...WORKTREE')."
+            "MCP error -32602: Tool 'diff_impact' not found; moved to CLI: run 'agyrs diff-impact --base HEAD' (or '--base main...WORKTREE') (or MCP `analyze` with action 'diff_impact')."
                 .to_string()
         }
         "dep_graph" => {
-            "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both'."
+            "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both' (or MCP `analyze` with action 'dep_graph')."
                 .to_string()
         }
         "affected_tests" => {
-            "MCP error -32602: Tool 'affected_tests' not found; moved to CLI: run 'agyrs affected-tests --base HEAD' (or '<PATHS...>')."
+            "MCP error -32602: Tool 'affected_tests' not found; moved to CLI: run 'agyrs affected-tests --base HEAD' (or '<PATHS...>') (or MCP `analyze` with action 'affected_tests')."
                 .to_string()
         }
         "symbol_refs" | "refs" => {
-            "MCP error -32602: Tool 'symbol_refs' not found; moved to CLI: run 'agyrs refs <SYMBOL>'."
+            "MCP error -32602: Tool 'symbol_refs' not found; moved to CLI: run 'agyrs refs <SYMBOL>' (or MCP `analyze` with action 'symbol_refs')."
                 .to_string()
         }
         "repo_map" => {
-            "MCP error -32602: Tool 'repo_map' not found; moved to CLI: run 'agyrs repo-map'."
+            "MCP error -32602: Tool 'repo_map' not found; moved to CLI: run 'agyrs repo-map' (or MCP `analyze` with action 'repo_map')."
                 .to_string()
         }
         "pack_context" | "pack" => {
-            "MCP error -32602: Tool 'pack_context' not found; moved to CLI: run 'agyrs pack <PATHS...>/'."
-                .replace("/'.", "'.")
+            "MCP error -32602: Tool 'pack_context' not found; moved to CLI: run 'agyrs pack <PATHS...>' (or MCP `analyze` with action 'pack_context')."
+                .to_string()
+        }
+        "diagnostics" => {
+            "MCP error -32602: Tool 'diagnostics' not found; moved to CLI: run 'agyrs diagnostics <PATHS...>' (or MCP `analyze` with action 'diagnostics')."
+                .to_string()
+        }
+        "semantic_refs" => {
+            "MCP error -32602: Tool 'semantic_refs' not found; moved to CLI: run 'agyrs semantic-refs <PATH> [SYMBOL]' (or MCP `analyze` with action 'semantic_refs')."
+                .to_string()
+        }
+        "lsp" | "lsp_status" => {
+            "MCP error -32602: Tool 'lsp_status' not found; moved to CLI: run 'agyrs lsp status'."
+                .to_string()
         }
         _ => format!("MCP error -32602: Tool {name} not found"),
     }
+}
+
+pub(crate) fn resolve_ambiguous_roots_guard(
+    tool_name: &str,
+    args: &Map<String, Value>,
+    ambiguous_roots: &[PathBuf],
+    plugin_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if ambiguous_roots.is_empty() {
+        return Ok(None);
+    }
+    let cwd_missing_or_blank = match args.get("cwd") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                true
+            } else {
+                let is_home =
+                    trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\");
+                if agyrs_core::paths::is_full_abs_path(trimmed) || is_home {
+                    return Ok(None);
+                }
+                false
+            }
+        }
+        Some(_) => false,
+    };
+    let err_msg = || {
+        let roots_display = ambiguous_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Error: multiple workspaces are active on this shared MCP server ({roots_display}); pass an explicit absolute 'cwd'."
+        )
+    };
+    if !cwd_missing_or_blank {
+        return Err(err_msg());
+    }
+    let Some(inferred) = agyrs_mcp::infer_tool_cwd_from_abs_targets(tool_name, args, plugin_root)
+    else {
+        return Err(err_msg());
+    };
+    let canon_inferred = agyrs_core::paths::canonicalize_best_effort(&inferred);
+    if let Some(matched) = ambiguous_roots
+        .iter()
+        .filter(|r| {
+            agyrs_core::paths::rel_posix_under(
+                &agyrs_core::paths::canonicalize_best_effort(r),
+                &canon_inferred,
+            )
+            .is_some()
+        })
+        .max_by_key(|r| {
+            agyrs_core::paths::canonicalize_best_effort(r)
+                .components()
+                .count()
+        })
+    {
+        return Ok(Some(matched.clone()));
+    }
+    let spanned_roots = ambiguous_roots
+        .iter()
+        .filter(|r| {
+            agyrs_core::paths::rel_posix_under(
+                &canon_inferred,
+                &agyrs_core::paths::canonicalize_best_effort(r),
+            )
+            .is_some()
+        })
+        .count();
+    if spanned_roots >= 2 {
+        return Err(err_msg());
+    }
+    Ok(Some(inferred))
 }
 
 fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
@@ -212,6 +301,7 @@ fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
 pub(crate) struct WorkerRestoreReader<R> {
     inner: R,
     on_default_root: Box<dyn FnMut(PathBuf) + Send>,
+    on_ambiguous_roots: Box<dyn FnMut(Vec<PathBuf>) + Send>,
     intercepting: bool,
     line_buf: Vec<u8>,
     line_pos: usize,
@@ -222,10 +312,12 @@ impl<R> WorkerRestoreReader<R> {
         inner: R,
         intercepting: bool,
         on_default_root: impl FnMut(PathBuf) + Send + 'static,
+        on_ambiguous_roots: impl FnMut(Vec<PathBuf>) + Send + 'static,
     ) -> Self {
         Self {
             inner,
             on_default_root: Box::new(on_default_root),
+            on_ambiguous_roots: Box::new(on_ambiguous_roots),
             intercepting,
             line_buf: Vec::new(),
             line_pos: 0,
@@ -247,7 +339,21 @@ impl<R> WorkerRestoreReader<R> {
         };
         let method = val.get("method").and_then(Value::as_str);
         if method == Some("agyrs/restoreRoots") {
-            if let Some(root_str) = val
+            let ambiguous: Vec<PathBuf> = val
+                .pointer("/params/ambiguous_session_roots")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !ambiguous.is_empty() {
+                (self.on_ambiguous_roots)(ambiguous);
+            } else if let Some(root_str) = val
                 .pointer("/params/session_default_root")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -340,5 +446,138 @@ impl<R: AsyncBufRead + Unpin> AsyncBufRead for WorkerRestoreReader<R> {
         } else {
             Pin::new(&mut me.inner).consume(amt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[test]
+    fn format_unknown_tool_error_covers_all_8_analyze_actions_and_cli_only_tools() {
+        for (raw, expected_cli, expected_action) in [
+            ("diff_impact", "agyrs diff-impact", "diff_impact"),
+            (
+                "agyrs_agyrs_diff-impact",
+                "agyrs diff-impact",
+                "diff_impact",
+            ),
+            ("dep_graph", "agyrs dep-graph", "dep_graph"),
+            ("affected_tests", "agyrs affected-tests", "affected_tests"),
+            ("symbol_refs", "agyrs refs", "symbol_refs"),
+            ("refs", "agyrs refs", "symbol_refs"),
+            ("repo_map", "agyrs repo-map", "repo_map"),
+            ("pack_context", "agyrs pack", "pack_context"),
+            ("pack", "agyrs pack", "pack_context"),
+            ("diagnostics", "agyrs diagnostics <PATHS...>", "diagnostics"),
+            (
+                "agyrs_agyrs_diagnostics",
+                "agyrs diagnostics <PATHS...>",
+                "diagnostics",
+            ),
+            (
+                "semantic_refs",
+                "agyrs semantic-refs <PATH> [SYMBOL]",
+                "semantic_refs",
+            ),
+            (
+                "semantic-refs",
+                "agyrs semantic-refs <PATH> [SYMBOL]",
+                "semantic_refs",
+            ),
+        ] {
+            let msg = format_unknown_tool_error(raw);
+            assert!(msg.contains("moved to CLI"), "{raw}: {msg}");
+            assert!(msg.contains(expected_cli), "{raw}: {msg}");
+            assert!(
+                msg.contains(&format!(
+                    "(or MCP `analyze` with action '{expected_action}')"
+                )),
+                "{raw}: {msg}"
+            );
+        }
+
+        for (raw, expected_cli) in [
+            ("lsp", "agyrs lsp status"),
+            ("lsp_status", "agyrs lsp status"),
+            ("agyrs_agyrs_lsp-status", "agyrs lsp status"),
+            ("doctor", "agyrs doctor --json"),
+            ("port_listeners", "agyrs port-listeners <PORT> --json"),
+            ("file_locks", "agyrs file-locks <PATH> --json"),
+        ] {
+            let msg = format_unknown_tool_error(raw);
+            assert!(msg.contains("moved to CLI"), "{raw}: {msg}");
+            assert!(msg.contains(expected_cli), "{raw}: {msg}");
+            assert!(!msg.contains("MCP `analyze`"), "{raw}: {msg}");
+        }
+
+        let fallback = format_unknown_tool_error("totally_unknown_tool");
+        assert_eq!(
+            fallback,
+            "MCP error -32602: Tool totally_unknown_tool not found"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_restore_reader_parses_ambiguous_and_single_default_roots() {
+        let amb_line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "agyrs/restoreRoots",
+            "params": {
+                "workspace_roots": [],
+                "active_roots": [],
+                "ambiguous_session_roots": ["D:\\repo-a", "D:\\repo-b"]
+            }
+        });
+        let single_line = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "agyrs/restoreRoots",
+            "params": {
+                "workspace_roots": [],
+                "active_roots": [],
+                "session_default_root": "D:\\single"
+            }
+        });
+
+        let amb_bytes = format!("{amb_line}\n").into_bytes();
+        let got_default_1 = Arc::new(Mutex::new(Vec::new()));
+        let got_amb_1 = Arc::new(Mutex::new(Vec::new()));
+        let d1 = Arc::clone(&got_default_1);
+        let a1 = Arc::clone(&got_amb_1);
+        let mut r1 = WorkerRestoreReader::new(
+            BufReader::new(std::io::Cursor::new(amb_bytes)),
+            true,
+            move |p| d1.lock().push(p),
+            move |v| a1.lock().push(v),
+        );
+        let mut out = String::new();
+        r1.read_line(&mut out).await.expect("read amb line");
+        assert!(got_default_1.lock().is_empty());
+        assert_eq!(
+            *got_amb_1.lock(),
+            vec![vec![
+                PathBuf::from(r"D:\repo-a"),
+                PathBuf::from(r"D:\repo-b")
+            ]]
+        );
+
+        let single_bytes = format!("{single_line}\n").into_bytes();
+        let got_default_2 = Arc::new(Mutex::new(Vec::new()));
+        let got_amb_2 = Arc::new(Mutex::new(Vec::new()));
+        let d2 = Arc::clone(&got_default_2);
+        let a2 = Arc::clone(&got_amb_2);
+        let mut r2 = WorkerRestoreReader::new(
+            BufReader::new(std::io::Cursor::new(single_bytes)),
+            true,
+            move |p| d2.lock().push(p),
+            move |v| a2.lock().push(v),
+        );
+        out.clear();
+        r2.read_line(&mut out).await.expect("read single line");
+        assert_eq!(*got_default_2.lock(), vec![PathBuf::from(r"D:\single")]);
+        assert!(got_amb_2.lock().is_empty());
     }
 }

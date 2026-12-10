@@ -191,7 +191,7 @@ pub(super) async fn resolve_cwd_stage(
     };
 
     if ws.cwd_required {
-        return Err(ctx.reject_cwd_required());
+        return Err(ctx.reject_cwd_required(ws.fallback_reason.as_deref()));
     }
 
     let resolved = normalize_windows_cwd(raw_input, Some(&ws.path))

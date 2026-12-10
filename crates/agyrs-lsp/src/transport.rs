@@ -1,5 +1,7 @@
 use crate::types::{LspDetectedServer, LspError};
-use agyrs_core::paths::{canonicalize_best_effort, file_uri_to_path, to_posix_path};
+use agyrs_core::paths::{
+    canonicalize_best_effort, file_uri_to_path, path_to_file_uri, to_posix_path,
+};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,8 +35,11 @@ pub struct LspTransport {
     pending: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, PublishedUriDiagnostics>>>,
     diag_seq: Arc<AtomicU64>,
+    workspace_folders: Value,
     diag_notify: Arc<Notify>,
     progress_tokens: Arc<Mutex<HashSet<String>>>,
+    saw_progress: Arc<AtomicBool>,
+    progress_notify: Arc<Notify>,
     stderr_ring: Arc<Mutex<VecDeque<String>>>,
     dead: Arc<AtomicBool>,
     reader_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -84,8 +89,19 @@ impl LspTransport {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics = Arc::new(Mutex::new(HashMap::new()));
         let diag_seq = Arc::new(AtomicU64::new(0));
+        let folder_name = detected
+            .project_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace");
+        let workspace_folders = match path_to_file_uri(&detected.project_root) {
+            Some(root_uri) => json!([{ "uri": root_uri, "name": folder_name }]),
+            None => Value::Null,
+        };
         let diag_notify = Arc::new(Notify::new());
         let progress_tokens = Arc::new(Mutex::new(HashSet::new()));
+        let saw_progress = Arc::new(AtomicBool::new(false));
+        let progress_notify = Arc::new(Notify::new());
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_LIMIT)));
         let dead = Arc::new(AtomicBool::new(false));
 
@@ -98,8 +114,11 @@ impl LspTransport {
             pending,
             diagnostics,
             diag_seq,
+            workspace_folders,
             diag_notify,
             progress_tokens,
+            saw_progress,
+            progress_notify,
             stderr_ring,
             dead,
             reader_handles: Mutex::new(Vec::with_capacity(2)),
@@ -122,6 +141,14 @@ impl LspTransport {
 
     pub fn active_progress_count(&self) -> usize {
         self.progress_tokens.lock().len()
+    }
+
+    pub fn saw_progress(&self) -> bool {
+        self.saw_progress.load(Ordering::Acquire)
+    }
+
+    pub fn progress_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.progress_notify)
     }
 
     pub fn diag_notify(&self) -> Arc<Notify> {
@@ -269,6 +296,7 @@ impl LspTransport {
         }
         self.progress_tokens.lock().clear();
         self.diag_notify.notify_waiters();
+        self.progress_notify.notify_waiters();
     }
 
     async fn handle_message(&self, msg: Value) {
@@ -294,9 +322,18 @@ impl LspTransport {
                 }
             }
             (true, Some(req_method)) => {
+                if req_method == "window/workDoneProgress/create" {
+                    self.saw_progress.store(true, Ordering::Release);
+                    self.progress_notify.notify_waiters();
+                }
                 let req_id = msg["id"].clone();
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                let reply = build_server_request_reply(req_id, req_method, &params);
+                let reply = build_server_request_reply(
+                    req_id,
+                    req_method,
+                    &params,
+                    &self.workspace_folders,
+                );
                 let _ = self.write_json(&reply).await;
             }
             (false, Some(notif_method)) => {
@@ -349,6 +386,10 @@ impl LspTransport {
                         _ => {}
                     }
                 }
+                if matches!(kind, Some("begin" | "end")) {
+                    self.saw_progress.store(true, Ordering::Release);
+                    self.progress_notify.notify_waiters();
+                }
                 self.diag_notify.notify_waiters();
             }
             _ => {}
@@ -364,7 +405,12 @@ fn normalize_uri_key(raw: &str) -> String {
     raw.to_ascii_lowercase()
 }
 
-fn build_server_request_reply(id: Value, method: &str, params: &Value) -> Value {
+fn build_server_request_reply(
+    id: Value,
+    method: &str,
+    params: &Value,
+    workspace_folders: &Value,
+) -> Value {
     match method {
         "window/workDoneProgress/create"
         | "client/registerCapability"
@@ -387,7 +433,7 @@ fn build_server_request_reply(id: Value, method: &str, params: &Value) -> Value 
         "workspace/workspaceFolders" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": Value::Null,
+            "result": workspace_folders,
         }),
         "workspace/applyEdit" => json!({
             "jsonrpc": "2.0",

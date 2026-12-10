@@ -1,3 +1,4 @@
+use crate::client_ready::{self, ProgressSettle, indexing_timeout, timeout_ms};
 use crate::diag_parse::{parse_diagnostics_for_file, parse_pos};
 use crate::edit_plan::{DocumentRevision, WorkspaceEdit, workspace_edit_to_plan};
 use crate::position::{
@@ -16,11 +17,11 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_SYNC_DOC_BYTES: u64 = 16 * 1024 * 1024;
-const CONTENT_MODIFIED_ERR: i64 = -32801;
 
 #[derive(Debug, Clone)]
 struct OpenDocState {
@@ -57,6 +58,8 @@ pub struct LspClient {
     caps: ServerCapabilitiesSummary,
     open_docs: Mutex<HashMap<PathBuf, OpenDocState>>,
     doc_sync_lock: AsyncMutex<()>,
+    started_at: Instant,
+    initial_ready_settled: AtomicBool,
 }
 
 impl LspClient {
@@ -164,6 +167,8 @@ impl LspClient {
             },
             open_docs: Mutex::new(HashMap::new()),
             doc_sync_lock: AsyncMutex::new(()),
+            started_at: Instant::now(),
+            initial_ready_settled: AtomicBool::new(false),
         }))
     }
 
@@ -218,8 +223,15 @@ impl LspClient {
 
     async fn close_document(&self, path: &Path) -> Option<String> {
         let _guard = self.doc_sync_lock.lock().await;
+        self.close_document_inner(path).await
+    }
+
+    async fn close_document_inner(&self, path: &Path) -> Option<String> {
         let canon = canonicalize_best_effort(path);
-        let removed = self.open_docs.lock().remove(&canon)?;
+        let removed = {
+            let mut docs = self.open_docs.lock();
+            docs.remove(&canon).or_else(|| docs.remove(path))
+        }?;
         let _ = self
             .transport
             .notify(
@@ -414,73 +426,184 @@ impl LspClient {
         }
     }
 
+    pub async fn wait_for_initial_ready(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, LspError> {
+        client_ready::wait_for_initial_ready(
+            &self.transport,
+            &self.detected.server_name,
+            self.detected.language,
+            &self.initial_ready_settled,
+            deadline,
+        )
+        .await
+    }
+
+    fn ensure_alive(&self, method: &str, detail: &str) -> Result<(), LspError> {
+        client_ready::ensure_alive(&self.transport, &self.detected.server_name, method, detail)
+    }
+
+    async fn wait_for_progress_settle(
+        &self,
+        deadline: tokio::time::Instant,
+        idle_probe: Duration,
+    ) -> Result<ProgressSettle, LspError> {
+        client_ready::wait_for_progress_settle(
+            &self.transport,
+            &self.detected.server_name,
+            deadline,
+            idle_probe,
+        )
+        .await
+    }
+
+    async fn request_with_retry(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: tokio::time::Instant,
+        total_timeout: Duration,
+    ) -> Result<Value, LspError> {
+        client_ready::request_with_retry(&self.transport, method, params, deadline, total_timeout)
+            .await
+    }
+
+    async fn request_with_cold_invalid_params_retry(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: tokio::time::Instant,
+        total_timeout: Duration,
+        settled_retry_used: &mut bool,
+    ) -> Result<Value, LspError> {
+        client_ready::request_with_cold_invalid_params_retry(
+            &self.transport,
+            &self.detected.server_name,
+            method,
+            params,
+            client_ready::RetryBudget {
+                started_at: self.started_at,
+                deadline,
+                total_timeout,
+            },
+            settled_retry_used,
+        )
+        .await
+    }
+
     pub async fn diagnostics(
         &self,
         path: &Path,
         timeout: Duration,
     ) -> Result<Vec<LspDiagnostic>, LspError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (uri, version, raw_content, before_seq) = self.sync_document_tracked(path).await?;
+        let ready = self.wait_for_initial_ready(deadline).await?;
 
-        if self.caps.supports_pull_diagnostics {
-            let pull_res = self
-                .request_with_retry(
-                    "textDocument/diagnostic",
-                    json!({ "textDocument": { "uri": uri } }),
-                    timeout,
-                )
-                .await;
-            match pull_res {
-                Ok(val) => {
-                    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                        return Ok(parse_diagnostics_for_file(
-                            path,
-                            items,
-                            Some(&raw_content),
-                            self.caps.position_encoding,
-                        ));
-                    }
-                }
-                Err(LspError::Rpc { code: -32601, .. }) => {}
-                Err(err) => return Err(err),
-            }
+        if self.caps.supports_pull_diagnostics
+            && let Some(diags) = self
+                .pull_diagnostics(path, &uri, &raw_content, deadline, timeout, ready)
+                .await?
+        {
+            return Ok(diags);
         }
 
         let notify = self.transport.diag_notify();
-        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(published) = self.transport.get_published_diagnostics(&uri) {
-                let fresh = published.sequence > before_seq
-                    && published.version.is_none_or(|v| v == version);
-                if fresh {
-                    return Ok(parse_diagnostics_for_file(
-                        path,
-                        &published.raw_items,
-                        Some(&raw_content),
-                        self.caps.position_encoding,
-                    ));
-                }
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(published) = self.transport.get_published_diagnostics(&uri)
+                && published.sequence > before_seq
+                && published.version.is_none_or(|v| v == version)
+            {
+                return Ok(parse_diagnostics_for_file(
+                    path,
+                    &published.raw_items,
+                    Some(&raw_content),
+                    self.caps.position_encoding,
+                ));
             }
-            if self.is_dead() {
-                return Err(LspError::Protocol {
-                    method: "publishDiagnostics".into(),
-                    message: format!(
-                        "LSP server {} exited before publishing diagnostics",
-                        self.detected.server_name
-                    ),
-                });
-            }
+            self.ensure_alive("publishDiagnostics", "exited before publishing diagnostics")?;
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
             }
-            let wait_for = (deadline - now).min(Duration::from_millis(250));
-            let _ = tokio::time::timeout(wait_for, notify.notified()).await;
+            let _ =
+                tokio::time::timeout((deadline - now).min(Duration::from_millis(250)), notified)
+                    .await;
         }
 
         Err(LspError::Timeout {
             method: "publishDiagnostics".into(),
-            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            timeout_ms: timeout_ms(timeout),
         })
+    }
+
+    async fn pull_diagnostics(
+        &self,
+        path: &Path,
+        uri: &str,
+        raw_content: &str,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+        ready: bool,
+    ) -> Result<Option<Vec<LspDiagnostic>>, LspError> {
+        if !ready {
+            return Err(indexing_timeout("textDocument/diagnostic", timeout));
+        }
+        let params = json!({ "textDocument": { "uri": uri } });
+        for attempt in 0..2 {
+            let val = match self
+                .request_with_retry("textDocument/diagnostic", params.clone(), deadline, timeout)
+                .await
+            {
+                Ok(v) => v,
+                Err(LspError::Rpc { code: -32601, .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let Some(items) = val.get("items").and_then(|v| v.as_array()) else {
+                return Ok(None);
+            };
+            if items.is_empty() && self.active_progress_count() > 0 {
+                if attempt == 0 {
+                    match self
+                        .wait_for_progress_settle(deadline, Duration::from_millis(250))
+                        .await?
+                    {
+                        ProgressSettle::TimedOut => {
+                            return Err(indexing_timeout("textDocument/diagnostic", timeout));
+                        }
+                        ProgressSettle::IdleNoActivity => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Ok(Some(parse_diagnostics_for_file(
+                                    path,
+                                    items,
+                                    Some(raw_content),
+                                    self.caps.position_encoding,
+                                )));
+                            }
+                        }
+                        ProgressSettle::Settled => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(indexing_timeout("textDocument/diagnostic", timeout));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                return Err(indexing_timeout("textDocument/diagnostic", timeout));
+            }
+            return Ok(Some(parse_diagnostics_for_file(
+                path,
+                items,
+                Some(raw_content),
+                self.caps.position_encoding,
+            )));
+        }
+        Ok(None)
     }
 
     pub async fn references(
@@ -491,28 +614,62 @@ impl LspClient {
         include_declaration: bool,
         timeout: Duration,
     ) -> Result<Vec<LspLocation>, LspError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (uri, _ver, raw_content, _) = self.sync_document_tracked(path).await?;
+        if !self.wait_for_initial_ready(deadline).await? {
+            return Err(indexing_timeout("textDocument/references", timeout));
+        }
         let lsp_col = to_lsp_col(
             &raw_content,
             line0,
             utf8_byte_col0,
             self.caps.position_encoding,
         );
-        let result = self
-            .request_with_retry(
-                "textDocument/references",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": line0, "character": lsp_col },
-                    "context": { "includeDeclaration": include_declaration }
-                }),
-                timeout,
-            )
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line0, "character": lsp_col },
+            "context": { "includeDeclaration": include_declaration }
+        });
+        let mut result = self
+            .request_with_retry("textDocument/references", params.clone(), deadline, timeout)
             .await?;
+
+        if result.as_array().is_none_or(Vec::is_empty)
+            && (self.active_progress_count() > 0
+                || (include_declaration && self.started_at.elapsed() < Duration::from_secs(5)))
+        {
+            let should_retry = match self
+                .wait_for_progress_settle(deadline, Duration::from_millis(300))
+                .await?
+            {
+                ProgressSettle::TimedOut => {
+                    return Err(indexing_timeout("textDocument/references", timeout));
+                }
+                ProgressSettle::IdleNoActivity => tokio::time::Instant::now() < deadline,
+                ProgressSettle::Settled => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(indexing_timeout("textDocument/references", timeout));
+                    }
+                    true
+                }
+            };
+            if should_retry {
+                result = self
+                    .request_with_retry("textDocument/references", params, deadline, timeout)
+                    .await?;
+                if result.as_array().is_none_or(Vec::is_empty) && self.active_progress_count() > 0 {
+                    return Err(indexing_timeout("textDocument/references", timeout));
+                }
+            }
+        }
 
         let Some(items) = result.as_array() else {
             return Ok(Vec::new());
         };
+        Ok(self.parse_reference_locations(items))
+    }
+
+    fn parse_reference_locations(&self, items: &[Value]) -> Vec<LspLocation> {
         let mut out = Vec::with_capacity(items.len());
         let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
         for item in items {
@@ -526,10 +683,9 @@ impl LspClient {
             let Some(range) = item.get("range") else {
                 continue;
             };
-            let Some((sl, sc)) = parse_pos(range.get("start")) else {
-                continue;
-            };
-            let Some((el, ec)) = parse_pos(range.get("end")) else {
+            let (Some((sl, sc)), Some((el, ec))) =
+                (parse_pos(range.get("start")), parse_pos(range.get("end")))
+            else {
                 continue;
             };
             let text_opt = file_cache
@@ -560,7 +716,7 @@ impl LspClient {
                 end_column,
             });
         }
-        Ok(out)
+        out
     }
 
     pub async fn prepare_and_rename(
@@ -571,23 +727,38 @@ impl LspClient {
         allowed_roots: &[PathBuf],
         timeout: Duration,
     ) -> Result<LspRenamePlan, LspError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
         let (uri, version, raw_content, _) = self.sync_document_inner(path).await?;
         let source = canonicalize_best_effort(path);
-        let raw_rev = content_rev(&raw_content);
-        if cursor_rev.is_some_and(|expected| expected != raw_rev) {
+        if cursor_rev.is_some_and(|expected| expected != content_rev(&raw_content)) {
             return Err(LspError::CannotRename(format!(
                 "{} changed after resolving rename position; retry",
                 source.display()
             )));
         }
+
+        let other_open: Vec<PathBuf> = {
+            let docs = self.open_docs.lock();
+            docs.keys().filter(|p| *p != &source).cloned().collect()
+        };
+        for other in other_open {
+            if other.is_file() {
+                if self.sync_document_inner(&other).await.is_err() && !other.is_file() {
+                    let _ = self.close_document_inner(&other).await;
+                }
+            } else {
+                let _ = self.close_document_inner(&other).await;
+            }
+        }
+
         let mut revisions: HashMap<_, _> = self
             .open_docs
             .lock()
             .iter()
-            .map(|(path, doc)| {
+            .map(|(p, doc)| {
                 (
-                    path.clone(),
+                    p.clone(),
                     DocumentRevision {
                         version: doc.version,
                         raw_rev: doc.rev.clone(),
@@ -595,22 +766,30 @@ impl LspClient {
                 )
             })
             .collect();
+
+        if !self.wait_for_initial_ready(deadline).await? {
+            return Err(indexing_timeout("textDocument/rename", timeout));
+        }
+
         let lsp_col = to_lsp_col(
             &raw_content,
             line0,
             utf8_byte_col0,
             self.caps.position_encoding,
         );
+        let mut settled_retry_used = false;
 
         if self.caps.supports_prepare_rename {
             let prep = self
-                .request_with_retry(
+                .request_with_cold_invalid_params_retry(
                     "textDocument/prepareRename",
                     json!({
                         "textDocument": { "uri": uri },
                         "position": { "line": line0, "character": lsp_col },
                     }),
+                    deadline,
                     timeout,
+                    &mut settled_retry_used,
                 )
                 .await;
             match prep {
@@ -633,13 +812,15 @@ impl LspClient {
             "position": { "line": line0, "character": lsp_col },
             "newName": new_name,
         });
-        let request = || async {
-            let value = self
-                .request_with_retry("textDocument/rename", params.clone(), timeout)
-                .await?;
-            WorkspaceEdit::parse(&value, allowed_roots)
-        };
-        let mut edit = request().await?;
+        let mut edit = self
+            .request_rename_edit(
+                params.clone(),
+                allowed_roots,
+                deadline,
+                timeout,
+                &mut settled_retry_used,
+            )
+            .await?;
         let mut synchronized_inputs = false;
         for path in edit.existing_inputs() {
             if revisions.contains_key(path) {
@@ -656,7 +837,15 @@ impl LspClient {
             );
         }
         if synchronized_inputs {
-            edit = request().await?;
+            edit = self
+                .request_rename_edit(
+                    params,
+                    allowed_roots,
+                    deadline,
+                    timeout,
+                    &mut settled_retry_used,
+                )
+                .await?;
         }
         // The initiating document may have no edits (e.g. a rename from an
         // import site). Its cursor must still identify the original symbol.
@@ -678,46 +867,24 @@ impl LspClient {
         )
     }
 
-    async fn request_with_retry(
+    async fn request_rename_edit(
         &self,
-        method: &str,
         params: Value,
-        timeout: Duration,
-    ) -> Result<Value, LspError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut backoff_ms = 50u64;
-        loop {
-            let now = tokio::time::Instant::now();
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                return Err(LspError::Timeout {
-                    method: method.to_string(),
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                });
-            }
-            match self
-                .transport
-                .request(method, params.clone(), remaining)
-                .await
-            {
-                Ok(v) => return Ok(v),
-                Err(LspError::Rpc {
-                    code: CONTENT_MODIFIED_ERR,
-                    ..
-                }) => {
-                    let sleep_for = Duration::from_millis(backoff_ms).min(remaining);
-                    if sleep_for.is_zero() {
-                        return Err(LspError::Timeout {
-                            method: method.to_string(),
-                            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                        });
-                    }
-                    tokio::time::sleep(sleep_for).await;
-                    backoff_ms = (backoff_ms * 2).min(400);
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        allowed_roots: &[PathBuf],
+        deadline: tokio::time::Instant,
+        total_timeout: Duration,
+        settled_retry_used: &mut bool,
+    ) -> Result<WorkspaceEdit, LspError> {
+        let value = self
+            .request_with_cold_invalid_params_retry(
+                "textDocument/rename",
+                params,
+                deadline,
+                total_timeout,
+                settled_retry_used,
+            )
+            .await?;
+        WorkspaceEdit::parse(&value, allowed_roots)
     }
 }
 

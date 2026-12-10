@@ -377,3 +377,78 @@ async fn admit_execution_with_policy_blocks_high_risk_and_allows_quoted_echo() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn ambiguous_reason_overrides_omitted_cwd_stderr_without_changing_other_cases() {
+    let reason = "Multiple workspaces are active on this shared MCP server (D:\\a, D:\\b); pass an explicit absolute 'cwd'.";
+    let ws = StaticWorkspaceProvider::with_default(WorkspaceDefault {
+        path: std::env::temp_dir(),
+        fallback_reason: Some(reason.to_string()),
+        configured: false,
+        cwd_required: true,
+        warn_fallback: false,
+        freshly_verified: false,
+    });
+
+    let omitted = admit_execution(
+        &sample_req("echo ok", None),
+        &ws,
+        &AuditTarget::Disabled,
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    match omitted {
+        AdmissionOutcome::Rejected(v) => {
+            assert_eq!(v["error_code"], "CWD_REQUIRED");
+            assert_eq!(v["stderr"], reason);
+        }
+        AdmissionOutcome::Admitted(_) => panic!("expected CWD_REQUIRED"),
+    }
+
+    let relative = admit_execution(
+        &sample_req("echo ok", Some("rel/sub")),
+        &ws,
+        &AuditTarget::Disabled,
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    match relative {
+        AdmissionOutcome::Rejected(v) => {
+            assert_eq!(v["error_code"], "CWD_REQUIRED");
+            assert_eq!(
+                v["stderr"],
+                "The supplied cwd requires a workspace base: rel/sub"
+            );
+        }
+        AdmissionOutcome::Admitted(_) => panic!("expected CWD_REQUIRED"),
+    }
+
+    let ws_require_cwd = StaticWorkspaceProvider::with_default(WorkspaceDefault {
+        path: std::env::temp_dir(),
+        fallback_reason: Some("The client supplied no workspace roots.".to_string()),
+        configured: false,
+        cwd_required: true,
+        warn_fallback: false,
+        freshly_verified: false,
+    });
+    let req_cwd_out = admit_execution(
+        &sample_req("echo ok", None),
+        &ws_require_cwd,
+        &AuditTarget::Disabled,
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    match req_cwd_out {
+        AdmissionOutcome::Rejected(v) => {
+            assert_eq!(v["error_code"], "CWD_REQUIRED");
+            assert_eq!(
+                v["stderr"],
+                "No client workspace root is available and AGYRS_SHELL_REQUIRE_CWD=1 requires an explicit cwd."
+            );
+        }
+        AdmissionOutcome::Admitted(_) => panic!("expected CWD_REQUIRED"),
+    }
+}

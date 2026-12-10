@@ -5,7 +5,9 @@ use super::{
     FrameReadError, IPC_PROTOCOL_VERSION, IPC_SERVER_READ_TIMEOUT_SECS, MAX_IPC_FRAME_BYTES,
     constant_time_eq, is_forwardable_tool, read_bounded_ndjson_line_buf, write_ndjson_value,
 };
-use crate::protocol::{CodeTools, IpcDispatchRejection, ToolCallOverrides};
+use crate::protocol::{
+    CodeTools, IpcDispatchRejection, ToolCallOverrides, tool_needs_workspace_roots,
+};
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use agyrs_core::paths::{
     canonicalize_best_effort, detect_unsafe_fallback_cwd, normalize_abs_target,
@@ -141,12 +143,11 @@ async fn dispatch_call_frame(
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .map(|n| n.clamp(1, MAX_IPC_CALL_TIMEOUT_SECS));
-    let client_workspace_roots =
-        if matches!(tool_name, "apply_edits" | "checkpoint" | "rename_symbol") {
-            roots_rx.borrow().clone()
-        } else {
-            Vec::new()
-        };
+    let client_workspace_roots = if tool_needs_workspace_roots(tool_name, &args) {
+        roots_rx.borrow().clone()
+    } else {
+        Vec::new()
+    };
 
     match server
         .call_ipc(
@@ -486,4 +487,56 @@ pub(crate) async fn handle_ipc_connection_with_session_hook<S>(
     )
     .await;
     let _ = write_ndjson_value(&mut write_half, &resp).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::RegisteredTool;
+    use agyrs_core::ToolOutput;
+
+    #[tokio::test]
+    async fn dispatch_call_frame_forwards_roots_for_lsp_tools_and_analyze_lsp_actions() {
+        let (_tx, roots_rx) =
+            watch::channel(vec![PathBuf::from("C:/ws-a"), PathBuf::from("C:/ws-b")]);
+        let mk_tool = |name: &str| RegisteredTool {
+            name: name.to_string(),
+            definition: json!({ "name": name }),
+            handler: Arc::new(|_args, _cwd, overrides| {
+                Box::pin(async move {
+                    ToolOutput::ok(format!("roots={}", overrides.client_workspace_roots.len()))
+                })
+            }),
+        };
+        let tools = CodeTools::new(vec![mk_tool("analyze"), mk_tool("batch_search")], false)
+            .with_ipc_only_tools(vec![mk_tool("diagnostics"), mk_tool("semantic_refs")]);
+        let cancel = CancellationToken::new();
+
+        for (tool, args, expected) in [
+            ("diagnostics", json!({}), "roots=2"),
+            ("semantic_refs", json!({}), "roots=2"),
+            ("analyze", json!({ "action": "diagnostics" }), "roots=2"),
+            ("analyze", json!({ "action": "semantic_refs" }), "roots=2"),
+            ("analyze", json!({ "action": "symbol_refs" }), "roots=0"),
+            ("batch_search", json!({}), "roots=0"),
+        ] {
+            let frame = json!({
+                "v": IPC_PROTOCOL_VERSION,
+                "token": "tok",
+                "tool": tool,
+                "arguments": args
+            });
+            let reply = dispatch_call_frame(
+                frame.as_object().expect("obj"),
+                &tools,
+                &roots_rx,
+                true,
+                "tok",
+                cancel.clone(),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["text"], expected, "tool={tool} reply={reply}");
+        }
+    }
 }
