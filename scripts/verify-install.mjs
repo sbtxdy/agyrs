@@ -44,7 +44,12 @@ const DEFAULT_CODE_TOOLS = [
   "quick_outline",
   "read_slices",
 ];
-const EXPECTED_LIFECYCLE_HOOKS = ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation"];
+const LIFECYCLE_HOOKS = [
+  ["agyrs-snapshot", "SessionStart", "session-start"],
+  ["agyrs-guard", "PreToolUse", "hook-pre-tool", "edit_file|write_file"],
+  ["agyrs-invalidate", "PostToolUse", "hook-post-tool", "edit_file|write_file"],
+  ["agyrs-notice", "PreInvocation", "hook-pre-invocation"],
+];
 
 const NORMALIZED_TEXT_EXTS = new Set([
   ".md",
@@ -266,20 +271,34 @@ function normalizeComparePath(p) {
   return path.resolve(p).toLowerCase();
 }
 
-function hasHookEventConfigured(node, eventName) {
-  if (!node || typeof node !== "object") return false;
-  if (Array.isArray(node)) {
-    return node.some((item) => hasHookEventConfigured(item, eventName));
+function verifyHooks(hooksPath, binary, errors, diagnostics) {
+  const before = errors.length;
+  const doc = readJsonNoBom(hooksPath, errors, "hooks.json");
+  if (errors.length > before) return;
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    errors.push("hooks.json must contain an object with lifecycle hook registrations");
+    return;
   }
-  for (const [key, value] of Object.entries(node)) {
-    if (key === eventName && Array.isArray(value) && value.length > 0) {
-      return true;
+  if (JSON.stringify(doc).includes("__AGYRS_BIN_CMD__")) {
+    errors.push("hooks.json still contains unrendered __AGYRS_BIN_CMD__ placeholder");
+  }
+  const exe = /\s/.test(binary) ? `"${binary}"` : binary;
+  for (const [group, event, subcommand, matcher] of LIFECYCLE_HOOKS) {
+    const entries = doc[group]?.[event];
+    if (!Array.isArray(entries) || !entries.length) {
+      diagnostics.push(`hooks.json is missing ${group}.${event}`);
+      continue;
     }
-    if (hasHookEventConfigured(value, eventName)) {
-      return true;
+    const matching = matcher ? entries.filter((entry) => entry?.matcher === matcher) : entries;
+    if (!matching.length) {
+      diagnostics.push(`hooks.json ${event} requires matcher '${matcher}'`);
+      continue;
+    }
+    const commands = matcher ? matching.flatMap((entry) => entry.hooks ?? []) : matching;
+    if (!commands.some((entry) => entry?.type === "command" && entry.command === `${exe} ${subcommand}`)) {
+      diagnostics.push(`hooks.json ${event} must invoke the installed binary with '${subcommand}'`);
     }
   }
-  return false;
 }
 
 // Force the MCP command and issue only initialize/tools-list. A bad registration fails
@@ -636,18 +655,7 @@ function main() {
       (manifest?.rules_customized ? warnings : errors).push("Installed tool routing rules use a legacy service prefix");
     }
     const hooksPath = path.join(pluginDir, "hooks.json");
-    if (fs.existsSync(hooksPath)) {
-      if (fs.readFileSync(hooksPath, "utf8").includes("__AGYRS_BIN_CMD__")) {
-        errors.push("hooks.json still contains unrendered __AGYRS_BIN_CMD__ placeholder");
-      }
-      const hooksDoc = readJsonNoBom(hooksPath, errors, "hooks.json");
-      if (hooksDoc) {
-        const missingHooks = EXPECTED_LIFECYCLE_HOOKS.filter((ev) => !hasHookEventConfigured(hooksDoc, ev));
-        if (missingHooks.length > 0) {
-          warnings.push(`hooks.json is missing lifecycle hook(s): ${missingHooks.join(", ")} (re-run with -ForceTemplates to upgrade)`);
-        }
-      }
-    }
+    verifyHooks(hooksPath, expectedBin, errors, manifest?.hooks_customized === true ? warnings : errors);
     const binDir = path.join(pluginDir, "bin");
     if (fs.existsSync(binDir)) {
       const staleOld = fs.readdirSync(binDir).filter((n) => n.includes(".old."));

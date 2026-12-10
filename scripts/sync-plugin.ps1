@@ -512,16 +512,21 @@ function Read-ToolSelection {
     }
     $profile = "all"
     $remaining = @()
+    $readOnlyArgs = @()
     $workspace = $null
     $readOnly = $false
     $argv = @((Get-ConfigField $Server args) | Where-Object { $null -ne $_ })
     for ($i = 0; $i -lt $argv.Count; $i++) {
         $option, $value = $argv[$i] -split "=", 2
-        if ($option -in @("--tools", "--eager-tools", "--profile", "--workspace")) {
+        if ($option -in @("--tools", "--eager-tools", "--profile", "--workspace", "--read-only-dir", "--writable-dir")) {
             if ($null -eq $value) {
                 $i++
                 if ($i -ge $argv.Count) { throw "Missing value for $option in mcp_config.json" }
                 $value = $argv[$i]
+            }
+            if ($option -in @("--read-only-dir", "--writable-dir")) {
+                $remaining += @($option, $value)
+                if ($option -eq "--read-only-dir") { $readOnlyArgs += @($option, $value) }
             }
             if ($option -eq "--workspace") { $workspace = $value }
             if ($option -eq "--profile") { $profile = $value }
@@ -557,6 +562,7 @@ function Read-ToolSelection {
         Enabled = $enabled
         Eager = $eager
         OtherArgs = $remaining
+        ReadOnlyArgs = $readOnlyArgs
         Profile = $profile
         ReadOnly = $readOnly
         Workspace = $workspace
@@ -677,7 +683,13 @@ function Render-McpConfigJson {
     }
     $sourceEntry = $null
     $readOnlyMerged = $false
-    if ($Existing -and $unified -and -not $ReplaceTemplates) {
+    if ($Existing -and $unified -and $ReplaceTemplates) {
+        # Tool defaults may change on upgrade. Keep the anchor and access restrictions.
+        $current = Read-ToolSelection $unified @() @()
+        $readOnlyMerged = $current.ReadOnly
+        $codeChoice.OtherArgs = $current.ReadOnlyArgs
+        $codeChoice.Workspace = $current.Workspace
+    } elseif ($Existing -and $unified) {
         $current = Read-ToolSelection $unified (@($defaultCode.Enabled) + $ShellToolList) (@($defaultCode.Eager) + $ShellEagerList)
         $codeChoice.Enabled = @($current.Enabled | Where-Object { $_ -in $defaultCode.Enabled -and $current.Profile -ne "shell" })
         $shellChoice.Enabled = @($current.Enabled | Where-Object { $_ -in $ValidShellTools -and $current.Profile -ne "code" })
@@ -738,6 +750,10 @@ function Render-McpConfigJson {
             }
             $envMap[$property.Name] = $property.Value
         }
+    }
+    if ($ReplaceTemplates) {
+        $existingDirs = Get-ConfigField (Get-ConfigField $unified env) AGYRS_READ_ONLY_DIRS
+        if ($null -ne $existingDirs) { $envMap["AGYRS_READ_ONLY_DIRS"] = $existingDirs }
     }
     if ($ShellBashPath) { $envMap["AGYRS_BASH"] = $ShellBashPath }
     elseif ($profile -ne "code" -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
@@ -991,7 +1007,7 @@ function Get-PreservedHooksUpgradeHints {
     } catch {
         return @("unparseable JSON")
     }
-    foreach ($hookEvent in @("PreToolUse", "PostToolUse", "PreInvocation")) {
+    foreach ($hookEvent in @("SessionStart", "PreToolUse", "PostToolUse", "PreInvocation")) {
         if (-not (Test-HookEventConfigured -Node $hooksDoc -EventName $hookEvent)) {
             $missing += "missing $hookEvent"
         }
@@ -1061,7 +1077,10 @@ try {
 
     $hookCmdBin = if ($TargetExe -match '\s') { "`"$TargetExe`"" } else { $TargetExe }
     $jsonHookBin = ConvertTo-JsonStringContent -Value $hookCmdBin
-    $renderHooks = ((Test-Path -LiteralPath $SourceHooksTemplate) -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)))
+    $defaultHooks = if (Test-Path -LiteralPath $SourceHooksTemplate -PathType Leaf) {
+        (Get-Content -LiteralPath $SourceHooksTemplate -Raw -Encoding UTF8).Replace("__AGYRS_BIN_CMD__", $jsonHookBin)
+    }
+    $renderHooks = ($null -ne $defaultHooks -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)))
 
     if ($DryRun) {
         if ($AutoDetectedSiblingBinary) {
@@ -1244,11 +1263,13 @@ try {
         Sync-DirectoryInPlace -SourceDir $SourceAssetsDir -DestDir $TargetAssetsDir
     }
 
+    $hooksCustomized = $false
     if ($renderHooks) {
         Write-Host "==> Rendering hooks.json -> $TargetHooksConfig" -ForegroundColor Cyan
-        $rendered = (Get-Content -LiteralPath $SourceHooksTemplate -Raw -Encoding UTF8).Replace("__AGYRS_BIN_CMD__", $jsonHookBin)
-        Write-Utf8NoBom -Path $TargetHooksConfig -Content $rendered
+        Write-Utf8NoBom -Path $TargetHooksConfig -Content $defaultHooks
     } elseif (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
+        $installedHooks = Get-Content -LiteralPath $TargetHooksConfig -Raw -Encoding UTF8
+        $hooksCustomized = ($installedHooks -replace "\r\n", "`n") -cne ($defaultHooks -replace "\r\n", "`n")
         $hookHints = @(Get-PreservedHooksUpgradeHints -HooksPath $TargetHooksConfig)
         if ($hookHints.Count -gt 0) {
             Write-Host "NOTICE: Existing hooks.json was preserved without overwriting ($($hookHints -join '; ')). Pass -ForceTemplates or update hooks.json manually to enable." -ForegroundColor Yellow
@@ -1369,6 +1390,7 @@ try {
         binaries = $binariesMap
         bundle_sha256 = $bundleFp.bundle_sha256
         rules_customized = $RulesCustomized
+        hooks_customized = $hooksCustomized
         managed_files = $bundleFp.files
     }
     $manifestJson = ($installManifestObj | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"

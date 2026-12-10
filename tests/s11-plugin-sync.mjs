@@ -468,6 +468,7 @@ export async function s11PluginPackagingAndSync({
       "--json",
     ]);
     const customVerify = JSON.parse(customVerifyRaw);
+    assert.ok(customVerify.warnings.some((warning) => warning.includes("agyrs-guard.PreToolUse")));
     assert.equal(
       customVerify.ok,
       true,
@@ -529,6 +530,11 @@ export async function s11PluginPackagingAndSync({
     }
 
     // 4. Force-templates + force-rules overwrites custom configs/rules and cleans up prior Windows `.old.*` backups.
+    const protectedConfig = JSON.parse(customMcp);
+    const beforeForce = protectedConfig.mcpServers[serviceName];
+    beforeForce.env.AGYRS_READ_ONLY_DIRS = baseTmp;
+    beforeForce.args.push("--read-only-dir", baseTmp, `--read-only-dir=${pluginDir}`);
+    fs.writeFileSync(mcpConfigPath, JSON.stringify(protectedConfig));
     runSync({
       repoRoot,
       pluginDir,
@@ -540,6 +546,9 @@ export async function s11PluginPackagingAndSync({
 
     const { parsed: reRenderedMcp } = readJsonNoBom(mcpConfigPath);
     assert.equal(reRenderedMcp.mcpServers[serviceName].command, targetBin);
+    assert.equal(reRenderedMcp.mcpServers[serviceName].env.AGYRS_READ_ONLY_DIRS, baseTmp);
+    assert.deepEqual(reRenderedMcp.mcpServers[serviceName].args.slice(-4),
+      ["--read-only-dir", baseTmp, "--read-only-dir", pluginDir]);
     const { raw: reRenderedHooksRaw, parsed: reRenderedHooks } = readJsonNoBom(hooksConfigPath);
     assert.ok(!reRenderedHooksRaw.includes("__AGYRS_BIN_CMD__"));
     assert.equal(
@@ -805,6 +814,24 @@ export async function s11PluginPackagingAndSync({
         );
 
         const codeSkillInUnified = unifiedCodeSkillPath;
+        const hookPath = path.join(unifiedDir, "hooks.json");
+        const badHooks = [
+          [null, "Missing hooks.json"],
+          ["null", "must contain an object"],
+          [unifiedHooksRaw.replace("hook-post-tool", "wrong-subcommand"), "hook-post-tool"],
+          [unifiedHooksRaw.replace("edit_file|write_file", "write_file"), "requires matcher"],
+          [unifiedHooksRaw.replace("agyrs.exe", "other.exe"), "session-start"],
+        ];
+        try {
+          for (const [contents, message] of badHooks) {
+            if (contents === null) fs.unlinkSync(hookPath);
+            else fs.writeFileSync(hookPath, contents);
+            assert.throws(() => runVerifyInstall(["--plugin-dir", unifiedDir, "--json"]),
+              (err) => JSON.parse(err.stdout).errors.some((error) => error.includes(message)));
+          }
+        } finally {
+          fs.writeFileSync(hookPath, unifiedHooksRaw);
+        }
         const origCodeSkill = fs.readFileSync(codeSkillInUnified, "utf8");
         fs.writeFileSync(codeSkillInUnified, `${origCodeSkill}\n<!-- tampered -->\n`, "utf8");
         let tamperErr = null;
