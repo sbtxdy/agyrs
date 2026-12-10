@@ -6,7 +6,7 @@ This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`ass
 
 - **10 default MCP tools** (plus optional `job_start`/`job_wait`/`job_list`/`job_kill` via `-ShellTools`):
   - **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`
-  - **5 lazy**: `analyze` (6 static intelligence actions), `checkpoint` (unified session rollback), `rename_symbol` (cross-file LSP + CAS edit), `exec_batch` (DAG runner), `log_read` (retained log paging)
+  - **5 lazy**: `analyze` (8 actions: 6 static + LSP `diagnostics`/`semantic_refs`), `checkpoint` (unified session rollback), `rename_symbol` (cross-file LSP + CAS edit), `exec_batch` (DAG runner), `log_read` (retained log paging)
 - **Lazy LSP Proxy CLI (`AGYRS_LSP_DISABLE=1` to opt out)**: Auto-detects `rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright` / `basedpyright`, and `gopls` on demand for `agyrs diagnostics`, `agyrs semantic-refs`, `agyrs lsp`, and atomic `rename_symbol`.
 - **2 consolidated skills**: `agyrs-code-intel` (snapshot, search, AST slicing, `analyze`, read-only & LSP CLI) and `agyrs-edit-shell` (atomic edits, `rename_symbol`, checkpoints, Windows shell, diagnostics CLI).
 - **4 lifecycle hooks** (`hooks.template.json`): `SessionStart` (`session-start`), `PreToolUse` (`hook-pre-tool` on `edit_file|write_file`), `PostToolUse` (`hook-post-tool` on `edit_file|write_file`), and `PreInvocation` (`hook-pre-invocation`).

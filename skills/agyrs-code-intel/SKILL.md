@@ -1,6 +1,6 @@
 ---
 name: agyrs-code-intel
-description: Read-only code intelligence via agyrs (SessionStart snapshot, batch_search w/ fuzzy & enclosing, quick_outline, read_slices w/ skeleton_fallback & spill, analyze 6 actions, lazy LSP diagnostics/semantic-refs CLI). Use for multi-probe search, >800L AST navigation, or impact mapping.
+description: Read-only code intelligence via agyrs (SessionStart snapshot, batch_search w/ fuzzy & enclosing, quick_outline, read_slices w/ skeleton_fallback & spill, analyze 8 actions, lazy LSP diagnostics/semantic-refs CLI). Use for multi-probe search, >800L AST navigation, or impact mapping.
 ---
 
 # agyrs-code-intel
@@ -47,7 +47,7 @@ Use built-in `read_file` in parallel for known files `<= 800` lines. For unfamil
 
 ## 4. Deep Intelligence (`analyze`)
 
-`analyze` is a lazy read-only MCP tool unifying 6 Tree-sitter & import-graph actions (`action` + `paths` / `symbol` / `focus` / options; strict closed schema with no `target` key):
+`analyze` is a lazy read-only MCP tool unifying 8 actions (6 Tree-sitter & import-graph actions plus 2 lazy-LSP actions); call it with `action` + `paths` / `path` / `symbol` / `focus` / options (strict closed schema with no `target` key):
 
 | Action | Purpose & Key Parameters |
 | :--- | :--- |
@@ -57,6 +57,8 @@ Use built-in `read_file` in parallel for known files `<= 800` lines. For unfamil
 | `symbol_refs` | AST definitions + import-ranked callers (`def_file`, `exclude_tests`) |
 | `repo_map` | Personalized PageRank over imports + AST skeletons (`focus`, `diff`, `mode: "auto" \| "signatures" \| "names"`, `max_files`) |
 | `pack_context` | Dependency-expanded / skeleton-compressed context bundle (`from_deps`, `compress: "none" \| "deps" \| "skeleton"`, `diff`, `include`/`exclude`) |
+| `diagnostics` | Lazy-LSP type diagnostics for `path` / `paths` (`severity`); falls back to Tree-sitter syntax errors and flags the fallback on the first line |
+| `semantic_refs` | LSP references at `path` + `line` + `character` (0-based UTF-16), `include_declaration`; falls back to AST `symbol_refs` (pass `symbol`) |
 
 ## 5. Coverage Honesty Redline
 
@@ -73,5 +75,5 @@ When working inside subagent shells or outside MCP, invoke the `CLI:` binary fro
 - `agyrs outline <FILE_OR_DIR>` — print AST outline.
 - `agyrs read <FILE>:N-M` (or `<FILE>::<SYMBOL>`) — emit sliced code + `rev`.
 - `agyrs analyze <ACTION>` (or `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`) — run static impact & graph queries from shell.
-- `agyrs diagnostics <PATH...>` — lazy-start an installed LSP server (`rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright`, `gopls`) for live type diagnostics (`--json`).
-- `agyrs semantic-refs <FILE> --line <N> --column <C>` — query exact LSP cross-file references (`agyrs lsp --json` inspects/manages warm servers; disable via `AGYRS_LSP_DISABLE=1`).
+- `agyrs diagnostics <PATH...>` — lazy-start an installed LSP server (`rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright`, `gopls`) for live type diagnostics (`--severity`).
+- `agyrs semantic-refs <FILE> --line <N> --character <C>` — query exact LSP cross-file references (`--character` is a 0-based UTF-16 column; `agyrs lsp status|warmup|restart|stop` inspects/manages warm servers; disable via `AGYRS_LSP_DISABLE=1`).

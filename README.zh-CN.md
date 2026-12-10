@@ -26,7 +26,7 @@
 
 | 热态全文搜索（p50） | 36 文件变更影响面瘦身 | 跨文件故障注入容错 | 常驻 MCP 冷启与开销 |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：9 个 MCP 工具（5 常驻 + 4 懒加载）· 默认内联预算 `9.8 KB`</sub> |
+| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：10 个 MCP 工具（5 常驻 + 5 懒加载）· 默认内联预算 `9.8 KB`</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-zh.gif" alt="原生工具 vs agy-fast v0.3.4 vs agyrs v2.0.0 实测对比：响应速度、上下文压缩、故障注入容错与双引擎能力" width="100%" />
@@ -108,7 +108,7 @@ node scripts/verify-install.mjs --check-source
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
 | **MCP 冷启 + 握手** | 无常驻（每次 `pwsh` ~276 ms） | `42.0 ms` | **`9.7 ms`**（快 **4.3×**） |
-| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前默认为 5 常驻 + 4 懒加载 = 9 个 MCP 工具，另可通过 `-ShellTools` 选装 `job_*`；`analyze` 在 MCP 中统一暴露 6 项静态分析，同时保留 CLI + 热 IPC 复用） |
+| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前默认为 5 常驻 + 5 懒加载 = 10 个 MCP 工具，另可通过 `-ShellTools` 选装 `job_*`；`analyze` 在 MCP 中统一暴露 8 项分析（6 项静态 + 2 项懒启 LSP），同时保留 CLI + 热 IPC 复用） |
 | **单路全文搜索**（`crates/`） | `pwsh+rg` `275.8 ms` / `34.5 KB` | 冷 `82.9 ms` / 热 `50.5 ms` / `3.2 KB` | 冷 `29.1 ms` / 热 **`1.6 ms`**（AST 去噪 **`2.7 ms`**） |
 | **4 路复合搜索**（文本+正则+glob+git） | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB`（无 AST） | **`42.8 ms`** / `~4.6–6.6 KB`（含 AST 去噪） |
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
@@ -134,13 +134,13 @@ node scripts/verify-install.mjs --check-source
 </p>
 
 - **常驻内存与工作区外 `PLUGIN_DATA` 持久化引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。磁盘索引目录缓存（`AGYRS_INDEX_DISK_CACHE`，`PLUGIN_DATA/index-cache`）、`workspace + session` 回滚检查点（`PLUGIN_DATA`）与只读大结果转存文件（`PLUGIN_DATA/results`）均存于仓库外部，绝不向仓库写入 `.agyrs`。单根工作区调用可省略 `cwd`（仅多根工作区、跨目录或外部路径需传绝对 `cwd`）。
-- **零 LSP 代码理解**：内置 Tree-sitter 语法与轻量扫描器，提供 32 语言符号大纲、`batch_search` `type: "fuzzy"` 模糊路径排序、`read_slices` `skeleton_fallback` 预算骨架回退、注释/字符串 AST 去噪，并通过懒加载 MCP 工具 `analyze` 统一提供 6 项静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`），同时保留同名 CLI 子命令与 `--ipc` 热缓存复用。
+- **Tree-sitter 代码理解 + 按需懒启 LSP**：内置 Tree-sitter 语法与轻量扫描器，提供 32 语言符号大纲、`batch_search` `type: "fuzzy"` 模糊路径排序、`read_slices` `skeleton_fallback` 预算骨架回退、注释/字符串 AST 去噪，并通过懒加载 MCP 工具 `analyze` 统一提供 6 项静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`）与 2 项懒启 LSP 分析（`diagnostics`、`semantic_refs`，本机无可用 LSP 时降级至 Tree-sitter/AST），同时保留同名 CLI 子命令与 `--ipc` 热缓存复用；`rename_symbol` 将本机 LSP 重命名结果转为 CAS `apply_edits` 原子提交。
 - **多文件原子事务编辑**：两阶段 CAS 提交（`expected_rev`）、`replace_symbol` 与 `insert_symbol` 符号级编辑、跨进程写锁、受执行权限门控的落盘前 `format: true` 格式化（保留原编码/BOM/行尾）、Tree-sitter 检查（`syntax_check` 默认 `warn`，`strict` 拦截新增语法错误）、逆序回滚、默认 `cwd` 写入与 `verify_cwd` 隔离（`--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1`）、跨 `--hot-reload` 保留的 `PLUGIN_DATA` 会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail: true` 校验失败时撤回编辑，默认 `false`）。
 - **原生 Windows 进程、钩子与脱敏治理**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主 `run_command` 确认）、默认输出凭据脱敏（`AGYRS_SHELL_REDACT_OUTPUT=1`，子进程环境变量清洗 `AGYRS_SHELL_SCRUB_ENV` 默认 `"0"`，可通过 `-ScrubEnv` 开启）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按 profile 与只读权限作用域裁剪的 2 份整合 MCP Skill Prompt/Resource（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及亚毫秒级端口/文件锁 CLI 诊断。
 
 ## 工具能力一览
 
-默认统一暴露 **9 个 MCP 工具**（**5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**4 懒加载**：`analyze`、`checkpoint`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。完整参数、边界与 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
+默认统一暴露 **10 个 MCP 工具**（**5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**5 懒加载**：`analyze`、`checkpoint`、`rename_symbol`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。完整参数、边界与 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ### 代码引擎与生命周期钩子（`mcpServers.agyrs`）
 
@@ -151,7 +151,8 @@ node scripts/verify-install.mjs --check-source
 | `read_slices` / `agyrs read` | MCP 常驻 | 按路径分页、行范围、命中行或 AST `symbol`/`symbols[]` 读取并附 `rev` 版本头（供 `expected_rev` / `patch`）；`skeleton_fallback` 超预算时返回紧凑 AST 骨架；支持大片段转存提示 |
 | `apply_edits` / `agyrs apply` | MCP 常驻 | 多文件原子批改、重命名、新建与删除；`replace_symbol` / `insert_symbol`、`hunks[]`、`patch`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`format`、`syntax_check`、`strict_rev`、内联 `verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、`[api-impact]` 轻预警 |
 | `checkpoint` / `agyrs checkpoint` | MCP 懒加载 | 存于 `PLUGIN_DATA` 的 `workspace + session` 持久化撤回流水（`mark`/`list`/`diff`/`rollback`），经钩子纳管内置 `edit_file\|write_file` 改写、跨 `--hot-reload` 保留、手改冲突检测 |
-| `analyze` / `agyrs analyze` | MCP 懒加载 | 统一 6 项只读静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`），同时保留独立 CLI 子命令（`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map`、`pack`）自动复用常驻 `--ipc` 热缓存 |
+| `analyze` / `agyrs analyze` | MCP 懒加载 | 统一 8 项只读分析：6 项静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`）与懒启 LSP 的 `diagnostics` / `semantic_refs`（无 LSP 时降级 Tree-sitter/AST），同时保留独立 CLI 子命令（`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map`、`pack`、`diagnostics`、`semantic-refs`）自动复用常驻 `--ipc` 热缓存 |
+| `rename_symbol` / `agyrs rename-symbol` | MCP 懒加载 | 按需懒启本机 LSP（`rust-analyzer`、`typescript-language-server` / TS 7、`pyright` / `basedpyright`、`gopls`）做跨文件语义重命名，结果转为 CAS `apply_edits` 原子提交（支持 `dry_run` 与可选 `verify`），纳入 `checkpoint` 撤回；无 LSP 时拒绝盲改。`agyrs lsp status\|warmup\|restart\|stop` 管理常驻 LSP（`AGYRS_LSP_DISABLE=1` 关闭） |
 | `agyrs verify` | 仅 CLI | 压缩噪声的构建/测试校验器（受控 `CI=1 NO_COLOR=1` 捕获、Cargo 多目标汇总、按根因折叠并附多处源码上下文） |
 | `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、外部编辑记入 `checkpoint` 与 AST 提醒入队、`PreInvocation` 挂起提醒与 Git 漂移提示 |
 
@@ -204,9 +205,9 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 </details>
 
 <details>
-<summary><b>默认 9 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
+<summary><b>默认 10 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
-默认启用 **5 个常驻工具**（`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`）与 **4 个懒加载工具**（`analyze`、`checkpoint`、`exec_batch`、`log_read`）；`job_*` 需通过 `-ShellTools` 选装，`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map` 与 `pack` 也保留 CLI 子命令并自动复用常驻 `--ipc` 热缓存。2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）精简了 Turn-0 元数据开销。`scripts/prefix-budget.mjs` 强制约束：规则模板不超过 `3,000 B`、技能 frontmatter 合计不超过 `1,000 B`、稳定快照不超过 `4,000 B`、常驻工具 Schema 合计不超过 `14,000 B`、Turn-0 静态前缀总计不超过 `22,000 B`（默认全量 Schema 不超过 `28,000 B`）。代码工具内联输出默认 `9,800 B`（`AGYRS_MAX_INLINE_BYTES`）、Shell 紧凑首屏默认 `9,216 B`（`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`），超限结果转存为 `PLUGIN_DATA/results` 下的只读文件。
+默认启用 **5 个常驻工具**（`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`）与 **5 个懒加载工具**（`analyze`、`checkpoint`、`rename_symbol`、`exec_batch`、`log_read`）；`job_*` 需通过 `-ShellTools` 选装，`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map`、`pack`、`diagnostics` 与 `semantic-refs` 也保留 CLI 子命令并自动复用常驻 `--ipc` 热缓存。2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）精简了 Turn-0 元数据开销。`scripts/prefix-budget.mjs` 强制约束：规则模板不超过 `3,000 B`、技能 frontmatter 合计不超过 `1,000 B`、稳定快照不超过 `4,000 B`、常驻工具 Schema 合计不超过 `14,000 B`、Turn-0 静态前缀总计不超过 `22,000 B`（默认全量 Schema 不超过 `28,000 B`）。代码工具内联输出默认 `9,800 B`（`AGYRS_MAX_INLINE_BYTES`）、Shell 紧凑首屏默认 `9,216 B`（`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`），超限结果转存为 `PLUGIN_DATA/results` 下的只读文件。
 
 </details>
 
