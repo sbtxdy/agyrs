@@ -5,6 +5,7 @@ type TabKey = 'checkpoints' | 'graph' | 'runtime';
 
 interface TimelineTx {
   tx_id: string;
+  rollback_target: string;
   label?: string;
   file_count?: number;
   paths?: string[];
@@ -56,8 +57,8 @@ const root = document.getElementById('app') ?? document.body;
 
 let activeTab: TabKey = 'checkpoints';
 let overview: OverviewPayload | null = null;
-let selectedTarget: string | null = null;
-let selectedDiffFiles: DiffFileCard[] = [];
+let diffRequest = 0;
+let preview: { tx: TimelineTx; files: DiffFileCard[] } | null = null;
 let pendingRollback: { target: string; paths?: string[] } | null = null;
 let graphMode: 'impact' | 'dep' = 'impact';
 let impactData: Record<string, unknown> | null = null;
@@ -97,18 +98,22 @@ async function refreshOverview(): Promise<void> {
   renderActiveTab();
 }
 
-async function loadCheckpointDiff(target: string): Promise<void> {
-  selectedTarget = target;
+async function loadCheckpointDiff(tx: TimelineTx): Promise<void> {
+  const request = ++diffRequest;
+  const target = tx.rollback_target;
+  preview = null;
   pendingRollback = null;
-  showStatus(`Loading diff for ${target}...`);
+  renderActiveTab();
+  showStatus(`Loading diff from ${tx.tx_id}...`);
   const res = await bridge.callTool('ui_checkpoint_diff', { target });
+  if (request !== diffRequest) return;
   if (!res.ok) {
     showStatus(res.text || 'Failed to load checkpoint diff', 'err');
     return;
   }
   const card = (res.structured?.ui_card as Record<string, unknown> | undefined) ?? res.structured;
-  selectedDiffFiles = Array.isArray(card?.files) ? (card.files as DiffFileCard[]) : [];
-  showStatus(`Loaded diff for ${target} (${selectedDiffFiles.length} file(s))`, 'ok');
+  preview = { tx, files: Array.isArray(card?.files) ? (card.files as DiffFileCard[]) : [] };
+  showStatus(`Loaded diff from ${tx.tx_id} (${preview.files.length} file(s))`, 'ok');
   renderActiveTab();
 }
 
@@ -124,8 +129,10 @@ async function executeRollback(target: string, paths: string[] | undefined, dryR
   pendingRollback = null;
   showStatus(res.text.split('\n')[0] || 'Rollback finished', 'ok');
   if (!dryRun) {
+    ++diffRequest;
+    preview = null;
+    renderActiveTab();
     await refreshOverview();
-    if (selectedTarget) await loadCheckpointDiff(selectedTarget);
   }
 }
 
@@ -163,18 +170,18 @@ function renderCheckpointsTab(host: HTMLElement): void {
     const diffBtn = el('button', 'btn', 'View Diff');
     diffBtn.type = 'button';
     diffBtn.addEventListener('click', () => {
-      void loadCheckpointDiff(tx.tx_id);
+      void loadCheckpointDiff(tx);
     });
     const dryBtn = el('button', 'btn', 'Dry-run');
     dryBtn.type = 'button';
     dryBtn.addEventListener('click', () => {
-      void executeRollback(tx.tx_id, undefined, true);
+      void executeRollback(tx.rollback_target, undefined, true);
     });
     const rbBtn = el('button', 'btn btn-danger', 'Rollback batch');
     rbBtn.type = 'button';
     rbBtn.disabled = readOnly;
     rbBtn.addEventListener('click', () => {
-      pendingRollback = { target: tx.tx_id };
+      pendingRollback = { target: tx.rollback_target };
       renderActiveTab();
     });
     actions.append(diffBtn, dryBtn, rbBtn);
@@ -188,8 +195,8 @@ function renderCheckpointsTab(host: HTMLElement): void {
   if (pendingRollback) {
     const bar = el('div', 'confirm-bar');
     const scope = pendingRollback.paths?.length
-      ? `${pendingRollback.paths.join(', ')} at ${pendingRollback.target}`
-      : `entire batch since ${pendingRollback.target}`;
+      ? `${pendingRollback.paths.join(', ')} to ${pendingRollback.target}`
+      : `all transactions after ${pendingRollback.target}`;
     bar.appendChild(el('span', undefined, `Confirm rollback of ${scope}?`));
     const btns = el('div', 'controls');
     const confirmBtn = el('button', 'btn btn-danger', 'Confirm Rollback');
@@ -210,16 +217,17 @@ function renderCheckpointsTab(host: HTMLElement): void {
     host.appendChild(bar);
   }
 
-  if (selectedTarget) {
-    const title = el('div', 'title-row', `Diff for ${selectedTarget}`);
+  if (preview) {
+    const { tx, files } = preview;
+    const title = el('div', 'title-row', `Changes from ${tx.tx_id} through latest`);
     host.appendChild(title);
     host.appendChild(
-      renderDiffFiles(selectedDiffFiles, bridge, {
+      renderDiffFiles(files, bridge, {
         baseRoot: overview?.workspace_roots?.[0],
-        expandedByDefault: selectedDiffFiles.length <= 3,
+        expandedByDefault: files.length <= 3,
         readOnly,
         onRollbackFile: (relPath) => {
-          pendingRollback = { target: selectedTarget!, paths: [relPath] };
+          pendingRollback = { target: tx.rollback_target, paths: [relPath] };
           renderActiveTab();
         },
       }),

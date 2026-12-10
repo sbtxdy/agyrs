@@ -21,6 +21,7 @@ pub struct CheckpointLabelInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointTxInfo {
     pub id: String,
+    pub rollback_target: String,
     pub time_ms: u128,
     pub path_count: usize,
     pub paths: Vec<String>,
@@ -75,13 +76,15 @@ pub fn inspect_checkpoint_timeline(
         }
 
         let mut transactions = Vec::new();
-        for tx in s
+        let mut recent = s
             .records
             .iter()
             .rev()
-            .filter(|r| r.root == canon_cwd && r.id >= s.floor)
-            .take(MAX_TIMELINE_TXS)
-        {
+            .filter(|r| r.root == canon_cwd && r.id > s.floor)
+            .peekable();
+        while transactions.len() < MAX_TIMELINE_TXS {
+            let Some(tx) = recent.next() else { break };
+            let previous = recent.peek().map_or(s.floor, |tx| tx.id);
             let mut paths = Vec::new();
             for change in &tx.changes {
                 let rel = rel_posix_under(&canon_cwd, &change.after_path)
@@ -94,6 +97,7 @@ pub fn inspect_checkpoint_timeline(
             let tx_labels = by_tx_labels.remove(&tx.id).unwrap_or_default();
             transactions.push(CheckpointTxInfo {
                 id: format!("t{:03}", tx.id),
+                rollback_target: format!("t{previous:03}"),
                 time_ms: tx.time_ms,
                 path_count: tx.changes.len(),
                 paths,

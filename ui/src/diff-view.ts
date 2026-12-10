@@ -102,7 +102,7 @@ export function renderDiffFiles(
       rbBtn.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        options.onRollbackFile?.(f.path);
+        options.onRollbackFile?.(f.rename_to ?? f.path);
       });
       right.appendChild(rbBtn);
     }

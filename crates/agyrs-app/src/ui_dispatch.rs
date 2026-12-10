@@ -134,6 +134,7 @@ fn format_timeline_entries(timeline: &CheckpointTimeline) -> Vec<Value> {
             };
             json!({
                 "tx_id": tx.id,
+                "rollback_target": tx.rollback_target,
                 "time_ms": tx.time_ms,
                 "label": tx.labels.first(),
                 "labels": tx.labels,
