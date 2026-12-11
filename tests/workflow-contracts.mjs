@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { buildIsolatedEnv } from './sandbox-env.mjs'
+import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/release/agyrs.exe'))
+const defaultBudget = 9800
+
+function scratch(parent) {
+  const base = realpathSync.native(parent)
+  const path = mkdtempSync(join(base, 'agyrs-contract-'))
+  return {
+    path,
+    remove() {
+      assert.equal(realpathSync.native(path), path)
+      rmSync(path, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    },
+  }
+}
+
+async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
+  const state = scratch(tmpdir())
+  const files = layout ? scratch(join(root, 'target')) : state
+  const client = new NativeStdioMcpClient({ name: 'workflow-contracts', version: '1' }, { timeoutMs: 15000 })
+  context.after(async () => {
+    try { await client.close() } finally {
+      if (files !== state) files.remove()
+      state.remove()
+    }
+  })
+  const cwd = join(files.path, layout ?? 'project')
+  if (layout === 'junction') {
+    const target = join(files.path, 'tests', '.project')
+    mkdirSync(target, { recursive: true })
+    symlinkSync(target, cwd, 'junction')
+  } else {
+    mkdirSync(cwd, { recursive: true })
+  }
+  if (layout) mkdirSync(join(cwd, '.git'))
+  const env = buildIsolatedEnv(state.path, {
+    AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1', AGYRS_HOT_RELOAD: '0',
+    AGYRS_INDEX_DISK_CACHE: '1',
+  })
+  await client.connect({ command: executable, args: ['mcp', '--workspace', cwd], cwd, env })
+
+  async function call(name, args, expectError = false) {
+    const id = client.nextId
+    const result = await client.callTool({ name, arguments: args })
+    const text = result.content.map(entry => entry.text).join('\n')
+    assert.equal(Boolean(result.isError), expectError, `${name}: ${text}`)
+    const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }))
+    assert.ok(bytes <= wireLimit, `${name}: ${bytes} bytes on the wire`)
+    if (!expectError && args.max_chars != null) {
+      assert.ok([...text].length <= args.max_chars, `${name}: exceeded ${args.max_chars} characters`)
+    }
+    return text
+  }
+
+  function cli(args, expectedStatus = 0, input) {
+    const result = spawnSync(executable, args, { cwd, env, input, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    assert.ifError(result.error)
+    assert.equal(result.status, expectedStatus, `${args.join(' ')}: ${result.stderr || result.stdout}`)
+    return (expectedStatus ? result.stderr : result.stdout).trimEnd()
+  }
+
+  return { client, cwd, env, call, cli }
+}
+
+for (const [encoding, budget] of [[undefined, defaultBudget], ['utf-16le', 1500], ['gb18030', 1100]]) {
+  test(`read_slices replays bounded ${encoding ?? 'utf-8'} pages and preserves complete spills`, async context => {
+    const { call, cwd, env } = await workspace(context)
+    const path = '分页.txt'
+    const lines = Array.from({ length: 144 }, (_, index) => `中文 ${index + 1}\t"C:\\src\\app" ${'\\"'.repeat(13)}`)
+    const source = lines.join('\r\n')
+    const bytes = encoding === 'gb18030'
+      ? Buffer.from(source.replaceAll('中文', '\xd6\xd0\xce\xc4'), 'latin1')
+      : Buffer.from(source, encoding === 'utf-16le' ? 'utf16le' : 'utf8')
+    writeFileSync(join(cwd, path), bytes)
+    const expected = lines.map((line, index) => `${index + 1}:${line}`).slice(2, -2)
+    const end = lines.length - 2
+    let request = { encoding, slices: [{ path, start_line: 3, end_line: end }] }
+    let pages = 0
+    let offset = 0
+    while (offset < expected.length) {
+      const body = await call('read_slices', { ...request, max_chars: budget })
+      const rows = body.match(/^\d+:.*$/gm) ?? []
+      assert.ok(rows.length > 0, `no progress: ${body}`)
+      assert.deepEqual(rows, expected.slice(offset, offset + rows.length))
+      pages++
+      if (offset + rows.length === expected.length) {
+        assert.doesNotMatch(body, /\[resume (slice|request):/)
+        break
+      }
+      const spill = body.match(/\[full output spilled \([^)]+\): (.+) — read ranges with read_file\]$/u)?.[1]
+      assert.ok(spill, body.slice(-450))
+      assert.equal(dirname(dirname(realpathSync.native(spill))), realpathSync.native(join(env.AGYRS_PLUGIN_DATA, 'results')))
+      assert.deepEqual(readFileSync(spill, 'utf8').match(/^\d+:.*$/gm), expected.slice(offset))
+      offset += rows.length
+      const hint = body.match(/\[resume (slice|request): (\{.*\})\]$/m)
+      assert.ok(hint, body.slice(-450))
+      const payload = JSON.parse(hint[2])
+      request = hint[1] === 'slice' ? { slices: [payload] } : payload
+      assert.equal(request.encoding, encoding)
+      assert.equal(request.slices.length, 1)
+      assert.equal(request.slices[0].start_line, offset + 3)
+      assert.equal(request.slices[0].end_line, end)
+    }
+    assert.ok(pages > 1, 'fixture must exercise continuation')
+  })
+}
+
+test('read CLI and MCP agree on the documented minimum character budget', async context => {
+  const { client, cwd, call, cli } = await workspace(context)
+  const { tools } = await client.listTools()
+  const limit = tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars
+  assert.equal(limit.minimum, 64)
+  assert.equal(limit.maximum, defaultBudget)
+  assert.match(cli(['read', '--help']), /--max-chars .*minimum: 64\b/)
+  writeFileSync(join(cwd, 'a.txt'), 'ok\n')
+  const slices = [{ path: 'a.txt' }]
+  for (const budget of [limit.minimum, limit.maximum]) {
+    assert.match(await call('read_slices', { slices, max_chars: budget }), /1:ok/)
+    assert.match(cli(['read', 'a.txt', '--no-ipc', '--max-chars', String(budget)]), /1:ok/)
+  }
+  assert.match(await call('read_slices', { slices, max_chars: 63 }, true), /max_chars.*64/)
+  assert.match(cli(['read', 'a.txt', '--no-ipc', '--max-chars', '63'], 2), /max_chars.*64/)
+})
+
+test('analysis defaults and bounds match real CLI, MCP, help and skill examples', async context => {
+  const wireLimit = 65536
+  const { client, cwd, call, cli } = await workspace(context, { wireLimit })
+  const { tools } = await client.listTools()
+  const { max_chars: chars, max_results: results } = tools.find(tool => tool.name === 'analyze').inputSchema.properties
+  assert.deepEqual([chars.minimum, chars.maximum], [64, wireLimit])
+  assert.deepEqual([results.minimum, results.maximum], [1, 200])
+  const skill = readFileSync(join(root, 'skills/agyrs-code-intel/SKILL.md'), 'utf8')
+  assert.match(skill, /`agyrs diagnostics .*--max-chars/)
+  assert.match(skill, /`agyrs semantic-refs --symbol .*--scope/)
+  assert.match(skill, /--max-chars`?\s*\(64[–-]200000\).*default to 60 results/)
+  assert.match(cli(['analyze', '--help']), /--max-results .*symbol_refs: 40, semantic_refs\/diagnostics: 60/)
+
+  writeFileSync(join(cwd, 'refs.ts'), 'function marker() {}\n' + 'marker()\n'.repeat(201))
+  writeFileSync(join(cwd, 'bad.ts'), Array.from({ length: 201 }, (_, index) => `let value${index} = ;\n`).join(''))
+  const references = /^- refs\.ts:\d+\s+marker\(\)/gm
+  assert.equal((await call('analyze', { action: 'symbol_refs', symbol: 'marker' })).match(references)?.length, 40)
+  for (const [command, args, params, hit] of [
+    ['semantic-refs', ['--symbol', 'marker', '--scope', '.'], { action: 'semantic_refs', symbol: 'marker', paths: ['.'] }, references],
+    ['diagnostics', ['bad.ts'], { action: 'diagnostics', paths: ['bad.ts'] }, /\[error syntax\]/g],
+  ]) {
+    const help = cli([command, '--help'])
+    assert.match(help, /--max-chars .*64\.\.=200000/)
+    assert.match(help, /--max-results .*1\.\.=200, default: 60/)
+    const base = [command, '--no-ipc', ...args]
+    for (const [limit, expected] of [[undefined, 60], [results.minimum, 1], [results.maximum, 200]]) {
+      const flags = limit == null ? [] : ['--max-results', String(limit)]
+      const output = cli([...base, ...flags])
+      const body = await call('analyze', { ...params, max_results: limit })
+      assert.equal(output.match(hit)?.length, expected, `${command} CLI max_results=${limit}`)
+      assert.equal(body.match(hit)?.length, expected, `${command} MCP max_results=${limit}`)
+    }
+    for (const budget of [chars.minimum, 200000]) {
+      const output = cli([...base, '--max-chars', String(budget)])
+      const body = await call('analyze', { ...params, max_chars: Math.min(budget, chars.maximum) })
+      assert.ok(output.length && [...output].length <= budget && body.length, `${command} max_chars=${budget}`)
+    }
+    for (const [field, value] of [['max_chars', 63], ['max_chars', 200001], ['max_results', 0], ['max_results', 201]]) {
+      const flag = field.replace('_', '-')
+      assert.match(cli([...base, `--${flag}`, String(value)], 2), new RegExp(`${field}|${flag}`))
+      assert.match(await call('analyze', { ...params, [field]: value }, true), new RegExp(field))
+    }
+  }
+})
+
+test('Windows scoped searches use the same disk spelling in CLI and resident MCP', async context => {
+  const { cwd, call, cli } = await workspace(context, { layout: 'project' })
+  mkdirSync(join(cwd, 'src/Lib'), { recursive: true })
+  writeFileSync(join(cwd, 'src/Lib/Main.ts'), 'export const marker = 1\n')
+  const queries = [
+    { type: 'text', pattern: 'marker', path: 'SRC/lib' },
+    { type: 'glob', pattern: '*.ts', path: 'sRC/Lib' },
+    { type: 'fuzzy', pattern: 'main', path: 'SrC/LIB' },
+    { type: 'text', pattern: 'marker', path: 'SRC/lib/main.ts' },
+  ]
+  const cold = cli(['search', '--no-ipc', '--json-stdin'], 0, JSON.stringify({ queries }))
+  const first = await call('batch_search', { queries })
+  const warm = await call('batch_search', { queries })
+  for (const body of [cold, first, warm]) {
+    const sections = body.split(/^## Query /m).slice(1)
+    assert.equal(sections.length, queries.length)
+    for (const section of sections) assert.match(section, /^src\/Lib\/Main\.ts$/m)
+  }
+})
+
+for (const layout of ['project', 'tests/.project', 'junction']) {
+  test(`Windows ${layout}: outline, search and references follow edits and rollback`, async context => {
+    const { cwd, call, env } = await workspace(context, { layout })
+    const source = name => `export function ${name}() { return 1 }\nexport const run = ${name}()`
+    const path = 'src/Main.ts'
+    mkdirSync(join(cwd, 'src'))
+    mkdirSync(join(cwd, 'tests'))
+    writeFileSync(join(cwd, path), source('cachedAlpha') + '\n')
+    writeFileSync(join(cwd, 'tests/other.ts'), 'cachedAlpha()\ncachedBravo()\n')
+
+    async function snapshot(name) {
+      const scope = { cwd: `${cwd}\\src\\..` }
+      const outline = await call('quick_outline', { ...scope, paths: ['.'] })
+      const query = { type: 'text', pattern: 'cached', exclude_tests: true }
+      const search = await call('batch_search', { ...scope, queries: [query] })
+      const refs = await call('analyze', { ...scope, action: 'symbol_refs', symbol: name, exclude_tests: true })
+      assert.match(outline, /^## src\/Main\.ts /m)
+      assert.ok(outline.includes(`function: ${name}`), outline)
+      assert.match(search, /^src\/Main\.ts$/m)
+      assert.ok(search.includes(`export function ${name}()`), search)
+      assert.ok(refs.includes(`src/Main.ts:L1 [function] ${name}`), refs)
+      assert.ok(refs.includes(`src/Main.ts:2  export const run = ${name}()`), refs)
+      assert.doesNotMatch(`${search}\n${refs}`, /other\.ts/)
+      const scoped = await call('batch_search', { ...scope, queries: [{ ...query, path: 'SRC' }] })
+      assert.match(scoped, /^src\/Main\.ts$/m)
+      for (const output of [outline, search, refs, scoped]) {
+        assert.ok(output.includes(name), output)
+        assert.ok(!output.includes(name === 'cachedAlpha' ? 'cachedBravo' : 'cachedAlpha'), output)
+      }
+      return { outline, search, refs, scoped }
+    }
+
+    const cold = await snapshot('cachedAlpha')
+    assert.deepEqual(await snapshot('cachedAlpha'), cold)
+    const cache = join(env.AGYRS_PLUGIN_DATA, 'index-cache')
+    const saved = () => existsSync(cache) && readdirSync(cache).some(file => !file.startsWith('.') && file.endsWith('.bin'))
+    for (let attempt = 0; attempt < 100 && !saved(); attempt++) await delay(20)
+    assert.ok(saved(), 'outline followed by full search must persist the index')
+
+    await call('checkpoint', { action: 'mark', label: 'before-edit' })
+    await call('apply_edits', { edits: [{ path, target: source('cachedAlpha'), replacement: source('cachedBravo') }] })
+    assert.equal(readFileSync(join(cwd, path), 'utf8'), source('cachedBravo') + '\n')
+    await snapshot('cachedBravo')
+    await call('checkpoint', { action: 'rollback', target: 'before-edit' })
+    assert.equal(readFileSync(join(cwd, path), 'utf8'), source('cachedAlpha') + '\n')
+    assert.deepEqual(await snapshot('cachedAlpha'), cold)
+  })
+}

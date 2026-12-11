@@ -65,6 +65,57 @@ function text(result) {
   return result.content.map(entry => entry.text || '').join('\n')
 }
 
+test('escaped MCP results preserve complete spill paths and continuation notes', options, async t => {
+  const { client, dir } = await connect(t)
+  const source = Array.from({ length: 400 }, (_, index) =>
+    `pub fn spill_item_${index}(input: &str, count: usize) -> &'static str { "C:\\\\src\\\\quoted\\\\file.rs" }\n`,
+  ).join('')
+  writeFileSync(join(dir, 'dense.rs'), source)
+  for (const [name, args, note] of [
+    ['read_slices', { slices: [{ path: 'dense.rs' }] }, /\[resume slice:/],
+    ['read_slices', { slices: [{ path: 'dense.rs' }], max_chars: 1500 }, /\[resume slice:/],
+    ['batch_search', { queries: [{ type: 'text', pattern: 'spill_item_', max_results: 200 }] }, /\[truncated:/],
+    ['quick_outline', { paths: ['dense.rs'], signatures: true, max_chars: 9800 }, /omitted|more|truncated/],
+  ]) {
+    const result = await call(client, name, args)
+    const body = text(result)
+    assert.equal(Boolean(result.isError), false, body)
+    assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 1, result })) <= 9800, name)
+    assert.ok([...body].length <= (args.max_chars ?? 9800), name)
+    assert.match(body, note)
+    const path = body.match(/\[full output spilled \([^)]+\): (.+) — read ranges with read_file\]$/u)?.[1]
+    assert.ok(path && existsSync(path), `${name}: ${body.slice(-350)}`)
+    if (name === 'read_slices') {
+      const last = Number(body.match(/truncated at L(\d+)\//)?.[1])
+      assert.ok(last > 0 && body.includes(`fn spill_item_${last - 1}(`), body.slice(-450))
+    }
+  }
+  const tiny = await call(client, 'read_slices', { slices: [{ path: 'dense.rs' }], max_chars: 64 })
+  assert.ok([...text(tiny)].length <= 64 && (text(tiny).includes('max_chars') || existsSync(text(tiny))), text(tiny))
+})
+
+test('shell first call publishes hook policies for all client roots', options, async t => {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-root-policy-'))
+  const roots = ['first', 'second'].map(name => join(state, name))
+  for (const dir of roots) mkdirSync(join(dir, 'protected'), { recursive: true })
+  const client = new NativeStdioMcpClient({ name: 'roots-policy', version: '1' }, { capabilities: { roots: { listChanged: true } } })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+  client.setRequestHandler('roots/list', async () => ({ roots: roots.map(dir => ({ uri: pathToFileURL(dir).href })) }))
+  const args = ['mcp', ...roots.flatMap(dir => ['--read-only-dir', join(dir, 'protected')])]
+  await client.connect({ command: executable, args, cwd: state, env: buildIsolatedEnv(state) })
+  const result = await call(client, 'exec', { command: 'echo ready' })
+  assert.equal(Boolean(result.isError), false, text(result))
+  const policyDir = join(state, 'plugin-data', 'hook-state')
+  const policies = readdirSync(policyDir).filter(name => /^policy-.*\.json$/.test(name))
+  assert.equal(policies.length, 2)
+  const paths = policies.flatMap(name => JSON.parse(readFileSync(join(policyDir, name), 'utf8')).owners.flatMap(owner => owner.dirs))
+  for (const dir of roots) assert.ok(paths.some(path => path.endsWith(join(dir, 'protected'))), JSON.stringify(paths))
+})
+
 async function shell(client, name, args) {
   const result = await call(client, name, args)
   assert.equal(Boolean(result.isError), false, text(result))
