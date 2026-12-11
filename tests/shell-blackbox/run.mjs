@@ -17,11 +17,9 @@ const repoRoot = resolve(here, '..', '..')
 const binPath = process.env.AGYRS_SHELL_BIN || join(repoRoot, 'target', 'debug', 'agyrs.exe')
 assert.ok(existsSync(binPath), `Missing compiled binary at ${binPath}. Run cargo build first.`)
 
-const unified = !/agyrs-shell(?:\.exe)?$/i.test(binPath)
 const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill'
 const shellSurface = ['--tools', shellNames, '--eager-tools', 'exec,exec_batch,log_read']
 function shellProfile(args = []) {
-  if (!unified) return args
   return ['--profile', 'shell', ...(args.length ? args : shellSurface)]
 }
 
@@ -62,7 +60,7 @@ test('1. MCP stdio handshake, 7 tools, eager _meta, inline schemas, and prompt',
   const session = await openClient()
   try {
     const info = session.client.getServerVersion()
-    assert.equal(info?.name, unified ? 'agyrs' : 'agyrs-shell')
+    assert.equal(info?.name, 'agyrs')
     const instructions = session.client.getInstructions() || ''
     assert.match(instructions, /Windows native shell/)
     assert.doesNotMatch(instructions, /default shell/i)
@@ -159,7 +157,7 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       const retired = await session.call(retiredTool, {})
       assert.equal(retired.raw.isError, true)
       assert.match(retired.text, /-32602/)
-      if (unified && retiredHints[retiredTool]) {
+      if (retiredHints[retiredTool]) {
         assert.match(retired.text, retiredHints[retiredTool])
       }
     }
@@ -738,7 +736,7 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
   })
   assert.equal(buildInfoRes.status, 0, buildInfoRes.stderr)
   const buildInfo = JSON.parse(buildInfoRes.stdout.trim())
-  assert.equal(buildInfo.name, unified ? 'agyrs' : 'agyrs-shell')
+  assert.equal(buildInfo.name, 'agyrs')
   assert.match(buildInfo.version || '', /^\d+\.\d+\.\d+$/)
   assert.ok(typeof buildInfo.git_sha === 'string' && buildInfo.git_sha.length > 0)
   assert.ok(typeof buildInfo.profile === 'string' && buildInfo.profile.length > 0)
@@ -747,7 +745,7 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
   for (const badArgs of [
     ['--tools', ''],
     ['--tools', 'doctor', '--eager-tools', 'exec'],
-    unified ? ['mcp', '--tools', 'exec', 'unexpected'] : ['--tools', 'exec', 'doctor'],
+    ['mcp', '--tools', 'exec', 'unexpected'],
     ['--build-info', '--tools', 'exec'],
   ]) {
     const res = spawnSync(binPath, badArgs, {
@@ -756,12 +754,12 @@ test('15. --tools and --eager-tools subset exposed tools, control eager metadata
       timeout: 10_000,
       env: buildIsolatedEnv(auditHome),
     })
-    assert.equal(res.status, unified ? 2 : 1, `expected usage error for args ${JSON.stringify(badArgs)}, got ${res.status}`)
+    assert.equal(res.status, 2, `expected usage error for args ${JSON.stringify(badArgs)}, got ${res.status}`)
   }
 })
 
 test('16. CLI schema introspection and exec named/positional/stdin JSON modes with mutual exclusion', async () => {
-  // 1) `agyrs-shell schema` matches MCP `tools/list` single-source inline schemas.
+  // 1) `agyrs --profile shell schema` matches MCP `tools/list` single-source inline schemas.
   const session = await openClient()
   let mcpTools
   try {
@@ -797,10 +795,10 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
     timeout: 10_000,
     env: buildIsolatedEnv(auditHome),
   })
-  assert.equal(unknownSchema.status, unified ? 2 : 1)
+  assert.equal(unknownSchema.status, 2)
   assert.match(unknownSchema.stderr, /exec_batch/)
 
-  // 2) `agyrs-shell exec` named flags, positional JSON, and --stdin-json execute equivalently.
+  // 2) `agyrs exec` named flags, positional JSON, and --stdin-json execute equivalently.
   const named = spawnSync(
     binPath,
     ['exec', '--shell', 'bash', '--cwd', repoRoot, '--command', 'printf "named-ok"', '--pretty'],

@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { s10Audit20261201 } from "./s10-audit-2026-12-01.mjs";
+import { NativeStdioMcpClient } from "./shell-blackbox/client.mjs";
 import { unifiedExecutionPermissions } from "./unified-permissions.mjs";
 import { s11PluginPackagingAndSync } from "./s11-plugin-sync.mjs";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
@@ -86,97 +86,33 @@ function runBin(args, { cwd = RUST_ROOT, input = undefined, timeout = 60_000, en
   }
 }
 
-class McpClient {
+class McpClient extends NativeStdioMcpClient {
   constructor(bin, args = [], env = {}) {
-    this.child = spawn(bin, args, {
-      env: buildIsolatedEnv(BB_STATE_DIR, env),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    this.nextId = 1;
-    this.pending = new Map();
-    this.buf = "";
-    this.stderr = "";
-
-    this.child.stdout.setEncoding("utf8");
-    this.child.stdout.on("data", (chunk) => {
-      this.buf += chunk;
-      let idx;
-      while ((idx = this.buf.indexOf("\n")) !== -1) {
-        const line = this.buf.slice(0, idx).trim();
-        this.buf = this.buf.slice(idx + 1);
-        if (!line) continue;
-        const msg = JSON.parse(line);
-        if (msg.id !== undefined && this.pending.has(msg.id)) {
-          const { resolve } = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          resolve(msg);
-        }
-      }
-    });
-    this.child.stderr.setEncoding("utf8");
-    this.child.stderr.on("data", (chunk) => {
-      this.stderr += chunk;
-    });
-  }
-
-  request(method, params = {}) {
-    const id = this.nextId++;
-    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`MCP request timed out: ${method} (id=${id})`));
-      }, 30_000);
-      this.pending.set(id, {
-        resolve: (msg) => {
-          clearTimeout(timer);
-          resolve(msg);
-        },
-      });
-      this.child.stdin.write(payload);
-    });
-  }
-
-  notify(method, params = {}) {
-    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    super({ name: "blackbox-stress", version: "1.0" }, { protocolVersion: "2025-03-26", timeoutMs: 30_000 });
+    this._bin = bin;
+    this._args = args;
+    this._env = env;
   }
 
   async init() {
-    const res = await this.request("initialize", {
-      protocolVersion: "2025-03-26",
-      capabilities: {},
-      clientInfo: { name: "blackbox-stress", version: "1.0" },
+    await this.connect({
+      command: this._bin,
+      args: this._args,
+      env: buildIsolatedEnv(BB_STATE_DIR, this._env),
     });
-    assert.equal(res.result.serverInfo.name, "agyrs");
-    this.notify("notifications/initialized");
-    return res;
+    assert.equal(this.getServerVersion()?.name, "agyrs");
   }
 
   async callTool(name, args) {
-    const res = await this.request("tools/call", { name, arguments: args });
-    assert.ok(res.result, `tools/call ${name} missing result: ${JSON.stringify(res)}`);
-    const text = res.result.content?.[0]?.text ?? "";
-    const isError = Boolean(res.result.isError);
+    const res = await super.callTool({ name, arguments: args });
+    assert.ok(res, `tools/call ${name} missing result`);
+    const text = res.content?.[0]?.text ?? "";
+    const isError = Boolean(res.isError);
     assert.ok(
       Buffer.byteLength(text, "utf8") <= 9_800,
       `${name} exceeded 9800B ceiling: ${Buffer.byteLength(text, "utf8")}B`,
     );
     return { text, isError };
-  }
-
-  async close() {
-    this.child.stdin.end();
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.child.kill();
-        resolve();
-      }, 3_000);
-      this.child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
   }
 }
 
@@ -184,8 +120,8 @@ async function s1McpFramingAndConcurrency() {
   const client = new McpClient(RUST_BIN);
   try {
     await client.init();
-    const list = await client.request("tools/list");
-    const names = list.result.tools.map((t) => t.name);
+    const list = await client.listTools();
+    const names = list.tools.map((t) => t.name);
     assert.deepEqual(names, [
       "batch_search",
       "apply_edits",
@@ -206,9 +142,9 @@ async function s1McpFramingAndConcurrency() {
     ]);
     try {
       await fullCatalogClient.init();
-      const fullList = await fullCatalogClient.request("tools/list");
+      const fullList = await fullCatalogClient.listTools();
       assert.deepEqual(
-        fullList.result.tools.map((t) => t.name),
+        fullList.tools.map((t) => t.name),
         [
           "batch_search",
           "apply_edits",
@@ -249,7 +185,7 @@ async function s1McpFramingAndConcurrency() {
     const concurrent40Ms = +(performance.now() - t0).toFixed(1);
     assert.equal(pings.length, 40);
     for (const p of pings) {
-      assert.ok(p.result !== undefined);
+      assert.ok(p !== undefined);
     }
 
     // Content-Length batch + malformed NDJSON recovery on fresh short-lived stdio exchange.
@@ -838,6 +774,119 @@ async function s9RegressionsAndNewFeatures(client) {
   }
 }
 
+function initGitRepo(repoDir) {
+  fs.mkdirSync(repoDir, { recursive: true });
+  const git = (args) =>
+    execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  git(["init", "-b", "main"]);
+  git(["config", "user.email", "audit@example.com"]);
+  git(["config", "user.name", "AuditTest"]);
+  return git;
+}
+
+function toMsysPath(winPath) {
+  const normalized = path.resolve(winPath).replace(/\\/g, "/");
+  const match = /^([A-Za-z]):\/(.*)$/.exec(normalized);
+  return match ? `/${match[1].toLowerCase()}/${match[2]}` : normalized;
+}
+
+async function s10CrossToolAndMsysCli(client) {
+  const dir = makeTmpDir("cross-tool-msys");
+  try {
+    // 1. Cross-tool real-binary chain: apply_edits -> read_slices -> diff-impact -> batch_search(git diff)
+    const repoA = path.join(dir, "repo-a");
+    const gitA = initGitRepo(repoA);
+    writeFile(
+      repoA,
+      "src/lib.rs",
+      'pub struct Config { pub name: String }\nimpl Config {\n    pub fn new(name: &str) -> Self { Self { name: name.into() } }\n    pub fn default() -> Self { Self::new("x") }\n}\n',
+    );
+    writeFile(repoA, "src/app.rs", 'use crate::Config;\npub fn boot() -> Config { Config::new("prod") }\n');
+    gitA(["add", "."]);
+    gitA(["commit", "-m", "init"]);
+
+    const editRes = await client.callTool("apply_edits", {
+      cwd: repoA,
+      edits: [
+        {
+          path: "src/lib.rs",
+          hunks: [
+            {
+              target:
+                'pub struct Config { pub name: String }\nimpl Config {\n    pub fn new(name: &str) -> Self { Self { name: name.into() } }\n    pub fn default() -> Self { Self::new("x") }\n}',
+              replacement:
+                'pub struct Config { pub name: String, pub id: u32 }\nimpl Config {\n    pub fn new(name: &str, id: u32) -> Self { Self { name: name.into(), id } }\n    pub fn default(id: u32) -> Self { Self::new("x", id) }\n}',
+            },
+          ],
+        },
+        { path: "src/newmod.rs", create: "pub fn brand_new_helper(v: i32) -> i32 { v + 1 }\n" },
+      ],
+    });
+    assert.equal(editRes.isError, false, editRes.text);
+
+    const readBack = await client.callTool("read_slices", {
+      cwd: repoA,
+      slices: [{ path: "src/lib.rs", symbol: "Config::new" }],
+    });
+    assert.equal(readBack.isError, false, readBack.text);
+    assert.ok(readBack.text.includes("id: u32"), readBack.text);
+
+    const di = runBin(["diff-impact"], { cwd: repoA });
+    assert.equal(di.status, 0, di.stderr);
+    assert.ok(di.stdout.includes("src/app.rs"), `missing Rust Config::new caller:\n${di.stdout}`);
+    assert.ok(di.stdout.includes("[skipped: noise name]"), `missing noise skip marker:\n${di.stdout}`);
+    assert.ok(di.stdout.includes("src/newmod.rs") && di.stdout.includes("brand_new_helper"), `missing untracked symbol:\n${di.stdout}`);
+
+    const gitDiff = await client.callTool("batch_search", {
+      cwd: repoA,
+      queries: [{ type: "git", pattern: "diff -- src/lib.rs" }],
+    });
+    assert.equal(gitDiff.isError, false, gitDiff.text);
+    assert.ok(gitDiff.text.includes("diff --git") && gitDiff.text.includes("id: u32"), gitDiff.text);
+
+    // 2. Cross-cwd absolute-path CLI dep-graph (Rust qualified-path rdep + cycle isolation)
+    const repoB = path.join(dir, "repo-b");
+    const gitB = initGitRepo(repoB);
+    writeFile(repoB, "Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n');
+    writeFile(repoB, "src/lib.rs", "pub mod paths;\npub mod caller;\npub mod cyc_a;\npub mod cyc_b;\n");
+    writeFile(repoB, "src/paths.rs", "pub fn normalize() {}\n");
+    writeFile(repoB, "src/caller.rs", "pub fn run() { crate::paths::normalize(); }\n");
+    writeFile(repoB, "src/cyc_a.rs", "use crate::cyc_b::b;\npub fn a() { b(); }\n");
+    writeFile(repoB, "src/cyc_b.rs", "use crate::cyc_a::a;\npub fn b() { a(); }\n");
+    gitB(["add", "."]);
+    gitB(["commit", "-m", "init"]);
+
+    const dg = runBin(
+      ["dep-graph", path.join(repoB, "src/paths.rs"), "--direction", "rdeps", "--cycles"],
+      { cwd: repoA },
+    );
+    assert.equal(dg.status, 0, dg.stderr);
+    assert.ok(dg.stdout.includes("src/caller.rs"), `missing qualified-path rdep:\n${dg.stdout}`);
+    assert.ok(!dg.stdout.includes("cyc_a.rs"), `unrelated cycle leaked into rdeps:\n${dg.stdout}`);
+
+    // 3. Real-binary verify short output retention & Windows MSYS `/d/...` CLI paths + snapshot split
+    const vShort = runBin(["verify", "node", "-e", "console.log('line1\\nline2\\nline3\\nline4')"], { cwd: dir });
+    assert.equal(vShort.status, 0, vShort.stderr);
+    assert.ok(vShort.stdout.includes("line1") && vShort.stdout.includes("line4"), vShort.stdout);
+
+    const msysOut = runBin(["outline", toMsysPath(path.join(repoA, "src/lib.rs"))], { cwd: dir });
+    assert.equal(msysOut.status, 0, msysOut.stderr);
+    assert.ok(msysOut.stdout.includes("Config") && msysOut.stdout.includes("new"), msysOut.stdout);
+
+    const msysSnap = runBin(["snapshot", toMsysPath(repoA)], { cwd: dir });
+    assert.equal(msysSnap.status, 0, msysSnap.stderr);
+    assert.ok(msysSnap.stdout.includes("Modified (1):") && msysSnap.stdout.includes("Untracked (1):"), msysSnap.stdout);
+
+    return { ok: true };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function s12SchemaResourcesAndIpcBridge(client) {
   const t0 = performance.now();
   const wsDir = makeTmpDir("s12-ws");
@@ -847,8 +896,8 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     writeFile(wsDir, "src/app.rs", "pub fn initial_symbol() -> i32 { 1 }\n");
 
     // 1) Phase A1: `agyrs schema` matches MCP `tools/list` single-source tool definitions.
-    const listedTools = await client.request("tools/list", {});
-    const mcpTools = listedTools.result?.tools || [];
+    const listedTools = await client.listTools();
+    const mcpTools = listedTools.tools || [];
     const schemaAll = runBin(["schema"], { cwd: wsDir });
     assert.equal(schemaAll.status, 0, schemaAll.stderr);
     const parsedAll = JSON.parse(schemaAll.stdout);
@@ -872,7 +921,7 @@ async function s12SchemaResourcesAndIpcBridge(client) {
 
     // Both embedded skill guides are exposed under default `all`; log templates are retired.
     const resList = await client.request("resources/list", {});
-    const resources = resList.result?.resources || [];
+    const resources = resList.resources || [];
     assert.deepEqual(
       resources.map((r) => r.uri),
       [
@@ -884,21 +933,23 @@ async function s12SchemaResourcesAndIpcBridge(client) {
     const editShellSkill = await client.request("resources/read", {
       uri: "skill://agyrs-edit-shell/SKILL.md",
     });
-    assert.match(editShellSkill.result?.contents?.[0]?.text || "", /agyrs-edit-shell/);
+    assert.match(editShellSkill.contents?.[0]?.text || "", /agyrs-edit-shell/);
     const resTpls = await client.request("resources/templates/list", {});
-    const templates = resTpls.result?.resourceTemplates.map((t) => t.uriTemplate);
+    const templates = resTpls.resourceTemplates.map((t) => t.uriTemplate);
     assert.deepEqual(templates, []);
 
-    const retiredLog = await client.request("resources/read", { uri: "agyrs-shell://logs/log-1" });
-    assert.equal(retiredLog.error?.code, -32002);
-
-    const unknownSkill = await client.request("resources/read", { uri: "skill://agyrs-unknown/SKILL.md" });
-    assert.equal(unknownSkill.error?.code, -32002);
-
-    const badUri = await client.request("resources/read", { uri: "file:///etc/passwd" });
-    assert.equal(badUri.error?.code, -32002);
-    const emptyUri = await client.request("resources/read", { uri: "" });
-    assert.equal(emptyUri.error?.code, -32602);
+    for (const [uri, expectedCode] of [
+      ["agyrs-shell://logs/log-1", -32002],
+      ["skill://agyrs-unknown/SKILL.md", -32002],
+      ["file:///etc/passwd", -32002],
+      ["", -32602],
+    ]) {
+      await assert.rejects(
+        () => client.request("resources/read", { uri }),
+        (err) => err?.code === expectedCode,
+        `expected MCP error ${expectedCode} for resources/read ${JSON.stringify(uri)}`,
+      );
+    }
 
     // 3) Phase C: Opt-in `--ipc` host bridge, write-through invalidation, fallback, and cleanup.
     let host = null;
@@ -1047,7 +1098,7 @@ async function main() {
       s5 = await s5DiffImpactAstAndCallers(client);
       s6 = await s6DepGraphCyclesAndNonCodeExclusion(client);
       s9 = await s9RegressionsAndNewFeatures(client);
-      s10 = await s10Audit20261201(client, { makeTmpDir, writeFile, runBin });
+      s10 = await s10CrossToolAndMsysCli(client);
       s12 = await s12SchemaResourcesAndIpcBridge(client);
     } finally {
       await client.close();
@@ -1076,7 +1127,7 @@ async function main() {
         s7_session_start_hook: s7,
         s8_cli_dual_shell_contracts: s8,
         s9_regressions_and_new_features: s9,
-        s10_audit_2026_12_01: s10,
+        s10_cross_tool_and_msys_cli: s10,
         s11_plugin_packaging_and_sync: s11,
         s12_schema_resources_and_ipc: s12,
         unified_execution_permissions: permissions,
@@ -1096,7 +1147,7 @@ async function main() {
       console.log(`  S7 session-start p50 / max    : ${s7.p50Ms} ms / ${s7.maxMs} ms`);
       console.log(`  S8 CLI dual-shell contracts   : ${s8.version}`);
       console.log(`  S9 regressions B1-B11/U1-6/F1-5: ok`);
-      console.log(`  S10 audit 2026-12-01 #1-#19+NF: ok`);
+      console.log(`  S10 cross-tool + MSYS + verify: ok`);
       console.log(`  S11 plugin sync (${s11.platform}${s11.lockedHotSwapTested ? ", locked hot-swap" : ""}): ${s11.elapsedMs} ms`);
       console.log(`  S12 schema + resources + IPC  : ${s12.elapsedMs} ms`);
     }

@@ -5,6 +5,8 @@ export class NativeStdioMcpClient {
   constructor(clientInfo, opts = {}) {
     this.clientInfo = clientInfo
     this.capabilities = opts.capabilities || {}
+    this.protocolVersion = opts.protocolVersion || '2024-11-05'
+    this.timeoutMs = opts.timeoutMs || 0
     this.proc = null
     this.rl = null
     this.nextId = 1
@@ -119,7 +121,7 @@ export class NativeStdioMcpClient {
     })
 
     const init = await this.request('initialize', {
-      protocolVersion: '2024-11-05',
+      protocolVersion: this.protocolVersion,
       capabilities: this.capabilities,
       clientInfo: this.clientInfo,
     })
@@ -131,14 +133,17 @@ export class NativeStdioMcpClient {
   request(method, params = {}, reqOpts = {}) {
     const id = this.nextId++
     const signal = reqOpts?.signal
+    const timeoutMs = reqOpts?.timeoutMs ?? this.timeoutMs
     return new Promise((resolveReq, rejectReq) => {
       if (signal?.aborted) {
         rejectReq(signal.reason || new Error('Request aborted'))
         return
       }
+      let timer = null
       const onAbort = () => {
         if (!this.pending.has(id)) return
         this.pending.delete(id)
+        cleanup()
         try {
           this._writeFrame({
             jsonrpc: '2.0',
@@ -149,7 +154,16 @@ export class NativeStdioMcpClient {
         rejectReq(signal.reason || new Error('Request aborted'))
       }
       const cleanup = () => {
+        if (timer) clearTimeout(timer)
         if (signal) signal.removeEventListener('abort', onAbort)
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.has(id)) return
+          this.pending.delete(id)
+          cleanup()
+          rejectReq(new Error(`MCP request timed out: ${method} (id=${id})`))
+        }, timeoutMs)
       }
       if (signal) signal.addEventListener('abort', onAbort, { once: true })
       this.pending.set(id, { resolve: resolveReq, reject: rejectReq, cleanup })
@@ -168,6 +182,10 @@ export class NativeStdioMcpClient {
       ? { jsonrpc: '2.0', method, params }
       : { jsonrpc: '2.0', method }
     this._writeFrame(frame)
+  }
+
+  notify(method, params) {
+    return this.notification({ method, params })
   }
 
   listTools() {

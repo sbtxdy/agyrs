@@ -47,9 +47,17 @@ const FORBIDDEN_BUCKET_NAMES = new Set([
 ]);
 
 const errors = [];
+const rsFileCache = new Map();
+const crateSrcRsCache = new Map();
 
 function addError(rule, location, fix) {
   errors.push(`[${rule}] ${location}\n  -> Fix: ${fix}`);
+}
+
+function addIssues(issues) {
+  for (const issue of issues) {
+    addError(issue.rule, issue.location, issue.fix);
+  }
 }
 
 function toPosix(p) {
@@ -58,6 +66,79 @@ function toPosix(p) {
 
 function readUtf8(filePath) {
   return fs.readFileSync(filePath, "utf8");
+}
+
+function lineIndexAt(text, offset) {
+  let count = 0;
+  for (let i = 0; i < offset; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+function getRsFile(filePath) {
+  const abs = path.resolve(filePath);
+  let entry = rsFileCache.get(abs);
+  if (!entry) {
+    const raw = readUtf8(abs);
+    let stripped = null;
+    let prodEntries = null;
+    let prodCodeJoined = null;
+    let prodRawJoined = null;
+    entry = {
+      abs,
+      rel: toPosix(abs),
+      raw,
+      get stripped() {
+        return (stripped ??= stripRustLex(raw, { maskStrings: true }));
+      },
+      get prodEntries() {
+        return (prodEntries ??= extractProdEntriesFrom(raw, this.stripped));
+      },
+      get prodCodeJoined() {
+        return (prodCodeJoined ??= this.prodEntries.map((e) => e.codeLine).join("\n"));
+      },
+      get prodRawJoined() {
+        return (prodRawJoined ??= this.prodEntries.map((e) => e.rawLine).join("\n"));
+      },
+    };
+    rsFileCache.set(abs, entry);
+  }
+  return entry;
+}
+
+function getRsFileCache() {
+  return rsFileCache;
+}
+
+function getSrcRsFiles(srcDir) {
+  const absDir = path.resolve(srcDir);
+  let list = crateSrcRsCache.get(absDir);
+  if (!list) {
+    list = walkFiles(absDir, (_, n) => n.endsWith(".rs")).map((abs) => ({
+      abs,
+      rel: toPosix(abs),
+      relInSrc: path.relative(absDir, abs).split(path.sep),
+      testOnly: isTestOnlyRs(abs, absDir),
+    }));
+    crateSrcRsCache.set(absDir, list);
+  }
+  return list;
+}
+
+function getManagedDocFiles() {
+  return [
+    path.join(ROOT, "AGENTS.md"),
+    path.join(ROOT, "README.md"),
+    path.join(ROOT, "README.zh-CN.md"),
+    path.join(ROOT, "CONTRIBUTING.md"),
+    path.join(ROOT, "SECURITY.md"),
+    path.join(ROOT, "CHANGELOG.md"),
+    ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
+  ].filter((p) => fs.existsSync(p));
 }
 
 function splitFileLines(text) {
@@ -266,63 +347,54 @@ export function findUnreviewedSpawnLoops(rel, entries) {
       exceptions.add(key);
       continue;
     }
-    issues.push(entries[prefix.split("\n").length - 1].lineNo);
+    issues.push(entries[lineIndexAt(source, call.index)].lineNo);
   }
   return issues;
 }
-export function findProdAllowViolations(rel, prodEntries) {
+
+function findDisallowedProdAttrs(prodEntries, attrName, isAllowed, fixFor) {
   const violations = [];
   const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
-  for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*allow\s*\(/g)) {
-    if (
-      rel === "crates/agyrs-win32/src/win32/mod.rs" &&
-      hit.isInner &&
-      /^unsafe_code(?:\s*,\s*reason\s*=\s*,?)?$/.test(hit.args)
-    ) {
-      continue;
-    }
-    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
-    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
-    violations.push({
-      lineNo: entry.lineNo,
-      rawLine: entry.rawLine.trim(),
-      fix: "Remove #[allow(...)] in production code and fix the underlying lint/warning cleanly.",
-    });
+  const pushViolation = (hit, kind) => {
+    const entry = prodEntries[lineIndexAt(prodCodeJoined, hit.index)] ?? { lineNo: 1, rawLine: hit.raw };
+    const item = { lineNo: entry.lineNo, rawLine: entry.rawLine.trim() };
+    if (fixFor) item.fix = fixFor(kind);
+    violations.push(item);
+  };
+  for (const hit of findBalancedAttrs(prodCodeJoined, new RegExp(`#\\s*(!?)\\s*\\[\\s*${attrName}\\s*\\(`, "g"))) {
+    if (!isAllowed(hit)) pushViolation(hit, "direct");
   }
+  const nestedRe = new RegExp(`\\b${attrName}\\s*\\(`);
   for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*cfg_attr\s*\(/g)) {
-    if (!/\ballow\s*\(/.test(hit.args)) continue;
-    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
-    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
-    violations.push({
-      lineNo: entry.lineNo,
-      rawLine: entry.rawLine.trim(),
-      fix: "Remove #[cfg_attr(..., allow(...))] in production code and fix the underlying lint/warning cleanly.",
-    });
+    if (nestedRe.test(hit.args)) pushViolation(hit, "cfg_attr");
   }
   return violations;
 }
+
+export function findProdAllowViolations(rel, prodEntries) {
+  return findDisallowedProdAttrs(
+    prodEntries,
+    "allow",
+    (hit) =>
+      rel === "crates/agyrs-win32/src/win32/mod.rs" &&
+      hit.isInner &&
+      /^unsafe_code(?:\s*,\s*reason\s*=\s*,?)?$/.test(hit.args),
+    (kind) =>
+      kind === "cfg_attr"
+        ? "Remove #[cfg_attr(..., allow(...))] in production code and fix the underlying lint/warning cleanly."
+        : "Remove #[allow(...)] in production code and fix the underlying lint/warning cleanly."
+  );
+}
+
 export function findProdExpectViolations(rel, prodEntries) {
-  const violations = [];
-  const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
-  for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*expect\s*\(/g)) {
-    if (
+  return findDisallowedProdAttrs(
+    prodEntries,
+    "expect",
+    (hit) =>
       rel === "crates/agyrs-edits/src/commit/fs_ops.rs" &&
       !hit.isInner &&
       /^clippy::permissions_set_readonly_false(?:\s*,\s*reason\s*=[\s\S]*)?$/.test(hit.args)
-    ) {
-      continue;
-    }
-    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
-    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
-    violations.push({ lineNo: entry.lineNo, rawLine: entry.rawLine.trim() });
-  }
-  for (const hit of findBalancedAttrs(prodCodeJoined, /#\s*(!?)\s*\[\s*cfg_attr\s*\(/g)) {
-    if (!/\bexpect\s*\(/.test(hit.args)) continue;
-    const entryIdx = prodCodeJoined.slice(0, hit.index).split("\n").length - 1;
-    const entry = prodEntries[entryIdx] ?? { lineNo: 1, rawLine: hit.raw };
-    violations.push({ lineNo: entry.lineNo, rawLine: entry.rawLine.trim() });
-  }
-  return violations;
+  );
 }
 
 function parseTomlKeyValues(tomlText, sectionName) {
@@ -393,134 +465,131 @@ function isTestOnlyRs(filePath, srcDir) {
 }
 
 /**
- * Strips Rust comments, strings, raw strings, and char literals while preserving
- * exact line breaks so line numbers remain 1:1 with the source file.
+ * Returns the exclusive end index of a Rust string, raw string (`r"..."`, `r#"..."#`,
+ * `br#"..."#`, `cr#"..."#`), or char literal (`'a'`, `'\n'`, `'\u{...}'`, preserving
+ * lifetimes like `'a` / `'static`) starting at `i`, or -1 if `src[i]` does not start one.
  */
-function stripRustCommentsAndStrings(src) {
+function findRustLiteralEnd(src, i) {
+  const n = src.length;
+  const ch = src[i];
+  const next = i + 1 < n ? src[i + 1] : "";
+  const isRawPrefix =
+    (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) &&
+    (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]));
+  if (isRawPrefix) {
+    let j = ch === "r" ? i + 1 : i + 2;
+    let hashes = 0;
+    while (j < n && src[j] === "#") {
+      hashes += 1;
+      j += 1;
+    }
+    if (j < n && src[j] === '"') {
+      j += 1;
+      while (j < n) {
+        if (src[j] === '"') {
+          let matched = 0;
+          while (matched < hashes && j + 1 + matched < n && src[j + 1 + matched] === "#") {
+            matched += 1;
+          }
+          if (matched === hashes) return j + 1 + hashes;
+        }
+        j += 1;
+      }
+      return n;
+    }
+  }
+  if (ch === '"') {
+    let j = i + 1;
+    while (j < n) {
+      if (src[j] === "\\") {
+        j = Math.min(n, j + 2);
+        continue;
+      }
+      if (src[j] === '"') return j + 1;
+      j += 1;
+    }
+    return n;
+  }
+  if (ch === "'") {
+    if (next === "\\" && i + 2 < n && src[i + 2] !== "\n") {
+      let j = i + 3;
+      while (j < n && src[j] !== "\n") {
+        const c = src[j];
+        j += 1;
+        if (c === "'") break;
+      }
+      return j;
+    }
+    if (i + 2 < n && src[i + 2] === "'" && next !== "\n") {
+      return i + 3;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Strips Rust comments (and optionally strings/raw strings/char literals when
+ * `maskStrings` is true) while preserving exact line breaks so line numbers stay 1:1.
+ */
+function stripRustLex(src, { maskStrings = true } = {}) {
   const out = [];
   const n = src.length;
   let i = 0;
+  let plainStart = 0;
+  const flushPlain = (end) => {
+    if (end > plainStart) out.push(src.slice(plainStart, end));
+  };
 
   while (i < n) {
     const ch = src[i];
     const next = i + 1 < n ? src[i + 1] : "";
 
-    // Line comment
     if (ch === "/" && next === "/") {
+      flushPlain(i);
+      const start = i;
       i += 2;
-      while (i < n && src[i] !== "\n") {
-        out.push(" ");
-        i++;
-      }
+      while (i < n && src[i] !== "\n") i += 1;
+      out.push(" ".repeat(i - start));
+      plainStart = i;
       continue;
     }
 
-    // Nested block comment
     if (ch === "/" && next === "*") {
+      flushPlain(i);
+      const start = i;
       let depth = 1;
-      out.push(" ", " ");
       i += 2;
       while (i < n && depth > 0) {
         if (src[i] === "/" && i + 1 < n && src[i + 1] === "*") {
-          depth++;
-          out.push(" ", " ");
+          depth += 1;
           i += 2;
         } else if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") {
-          depth--;
-          out.push(" ", " ");
+          depth -= 1;
           i += 2;
         } else {
-          out.push(src[i] === "\n" ? "\n" : " ");
-          i++;
+          i += 1;
         }
       }
+      out.push(src.slice(start, i).replace(/[^\n]/g, " "));
+      plainStart = i;
       continue;
     }
 
-    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
-    const isRawPrefix =
-      (ch === "r" ||
-        ((ch === "b" || ch === "c") && next === "r")) &&
-      (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]));
-    if (isRawPrefix) {
-      let j = ch === "r" ? i + 1 : i + 2;
-      let hashes = 0;
-      while (j < n && src[j] === "#") {
-        hashes++;
-        j++;
+    const litEnd = findRustLiteralEnd(src, i);
+    if (litEnd !== -1) {
+      if (maskStrings) {
+        flushPlain(i);
+        out.push(src.slice(i, litEnd).replace(/[^\n]/g, " "));
+        plainStart = litEnd;
       }
-      if (j < n && src[j] === '"') {
-        const prefixLen = j + 1 - i;
-        for (let k = 0; k < prefixLen; k++) out.push(" ");
-        i = j + 1;
-        while (i < n) {
-          if (src[i] === '"') {
-            let matched = 0;
-            while (matched < hashes && i + 1 + matched < n && src[i + 1 + matched] === "#") {
-              matched++;
-            }
-            if (matched === hashes) {
-              for (let k = 0; k < 1 + hashes; k++) out.push(" ");
-              i += 1 + hashes;
-              break;
-            }
-          }
-          out.push(src[i] === "\n" ? "\n" : " ");
-          i++;
-        }
-        continue;
-      }
-    }
-
-    // Normal or byte/c string literal
-    if (ch === '"') {
-      out.push(" ");
-      i++;
-      while (i < n) {
-        if (src[i] === "\\") {
-          out.push(" ");
-          i++;
-          if (i < n) {
-            out.push(src[i] === "\n" ? "\n" : " ");
-            i++;
-          }
-          continue;
-        }
-        if (src[i] === '"') {
-          out.push(" ");
-          i++;
-          break;
-        }
-        out.push(src[i] === "\n" ? "\n" : " ");
-        i++;
-      }
+      i = litEnd;
       continue;
     }
 
-    // Char literal ('a', '\n', '\u{...}') — avoid swallowing lifetimes ('a, 'static)
-    if (ch === "'") {
-      if (next === "\\") {
-        out.push(" ", " ");
-        i += 2;
-        while (i < n && src[i] !== "\n") {
-          const c = src[i];
-          out.push(" ");
-          i++;
-          if (c === "'") break;
-        }
-        continue;
-      }
-      if (i + 2 < n && src[i + 2] === "'" && next !== "\n") {
-        out.push(" ", " ", " ");
-        i += 3;
-        continue;
-      }
-    }
-
-    out.push(ch);
-    i++;
+    i += 1;
   }
 
+  flushPlain(n);
   return out.join("");
 }
 
@@ -530,8 +599,12 @@ function stripRustCommentsAndStrings(src) {
  * trailing `mod tests { ... }`) without truncating production code that follows.
  */
 export function extractProdEntries(rawText) {
+  return extractProdEntriesFrom(rawText, stripRustLex(rawText, { maskStrings: true }));
+}
+
+function extractProdEntriesFrom(rawText, strippedText) {
   const rawLines = splitFileLines(rawText);
-  const codeLines = splitFileLines(stripRustCommentsAndStrings(rawText));
+  const codeLines = splitFileLines(strippedText);
   const entries = [];
 
   let skipping = false;
@@ -817,12 +890,11 @@ function checkRequiredRegressionTests() {
   const rsFiles = walkFiles(path.join(ROOT, "crates"), (_, name) => name.endsWith(".rs"));
   for (const rsFile of rsFiles) {
     if (remaining.size === 0) break;
-    const raw = readUtf8(rsFile);
-    if (![...remaining].some((name) => raw.includes(name))) continue;
-    const stripped = stripRustCommentsAndStrings(raw);
+    const cached = getRsFile(rsFile);
+    if (![...remaining].some((name) => cached.raw.includes(name))) continue;
     // Match a function together with its contiguous outer attributes.
     const annotatedFunctions = /((?:#\s*\[[^\[\]]*\]\s*)+)(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)\s*\(/g;
-    for (const [, attributes, name] of stripped.matchAll(annotatedFunctions)) {
+    for (const [, attributes, name] of cached.stripped.matchAll(annotatedFunctions)) {
       const registered = /#\s*\[\s*(?:tokio\s*::\s*)?test\s*(?:\([^)]*\)\s*)?\]/.test(attributes);
       const ignored = /#\s*\[\s*ignore\s*(?:=\s*)?\]/.test(attributes);
       if (registered && !ignored) remaining.delete(name);
@@ -846,17 +918,15 @@ function checkRequiredRegressionTests() {
 function checkEnforcedNonGoals() {
   // 1. agyrs-core must stay free of MCP tool schema / registry definitions.
   const coreSchemaRe = /\b(?:ToolSpec|TOOL_SPECS|ToolAnnotations)\b|"inputSchema"|"anthropic\/alwaysLoad"/;
-  const coreSrcDir = path.join(ROOT, "crates", "agyrs-core", "src");
-  for (const rs of walkFiles(coreSrcDir, (_, n) => n.endsWith(".rs"))) {
-    if (isTestOnlyRs(rs, coreSrcDir)) continue;
-    const rel = toPosix(rs);
-    for (const { lineNo, rawLine } of extractProdEntries(readUtf8(rs))) {
+  for (const f of getSrcRsFiles(path.join(ROOT, "crates", "agyrs-core", "src"))) {
+    if (f.testOnly) continue;
+    for (const { lineNo, rawLine } of getRsFile(f.abs).prodEntries) {
       const trimmed = rawLine.trim();
       if (trimmed.startsWith("//")) continue;
       if (coreSchemaRe.test(rawLine)) {
         addError(
           "CORE_NO_TOOL_SCHEMAS",
-          `${rel}:${lineNo}: ${trimmed}`,
+          `${f.rel}:${lineNo}: ${trimmed}`,
           "Keep MCP tool schemas, ToolSpec, and ToolAnnotations out of L0 agyrs-core (define them in agyrs-mcp or agyrs-shell)."
         );
       }
@@ -864,15 +934,13 @@ function checkEnforcedNonGoals() {
   }
 
   // 2. One-shot CLI modules under crates/agyrs-mcp/src/cli must keep workspace_engine = None.
-  const cliSrcDir = path.join(ROOT, "crates", "agyrs-mcp", "src", "cli");
-  for (const rs of walkFiles(cliSrcDir, (_, n) => n.endsWith(".rs"))) {
-    if (isTestOnlyRs(rs, cliSrcDir)) continue;
-    const rel = toPosix(rs);
-    for (const { lineNo, rawLine, codeLine } of extractProdEntries(readUtf8(rs))) {
+  for (const f of getSrcRsFiles(path.join(ROOT, "crates", "agyrs-mcp", "src"))) {
+    if (f.testOnly || f.relInSrc[0] !== "cli") continue;
+    for (const { lineNo, rawLine, codeLine } of getRsFile(f.abs).prodEntries) {
       if (/\bWorkspaceEngine::global\b|\bworkspace_engine\s*:\s*Some\s*\(/.test(codeLine)) {
         addError(
           "CLI_NO_WORKSPACE_ENGINE",
-          `${rel}:${lineNo}: ${rawLine.trim()}`,
+          `${f.rel}:${lineNo}: ${rawLine.trim()}`,
           "Keep one-shot CLI calls on workspace_engine = None; reuse warm RAM indexes only via explicit `agyrs mcp --ipc`."
         );
       }
@@ -889,12 +957,9 @@ function checkEnforcedNonGoals() {
     const srcDir = path.join(allCratesDir, crateName, "src");
     if (!fs.existsSync(srcDir)) continue;
 
-    for (const rs of walkFiles(srcDir, (_, n) => n.endsWith(".rs"))) {
-      if (isTestOnlyRs(rs, srcDir)) continue;
-      const rel = toPosix(rs);
-      const rawText = readUtf8(rs);
-      const prodEntries = extractProdEntries(rawText);
-      const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
+    for (const f of getSrcRsFiles(srcDir)) {
+      if (f.testOnly) continue;
+      const { rel, prodEntries, prodCodeJoined } = getRsFile(f.abs);
 
       for (const { lineNo, rawLine } of prodEntries) {
         const trimmed = rawLine.trim();
@@ -949,16 +1014,16 @@ function checkEnforcedNonGoals() {
 
   // 4. MCP stdio server modules must never call print! / println! in production code.
   const mcpServerFiles = [
-    ...walkFiles(path.join(ROOT, "crates", "agyrs-shell", "src", "mcp"), (_, n) => n.endsWith(".rs")),
+    ...getSrcRsFiles(path.join(ROOT, "crates", "agyrs-shell", "src"))
+      .filter((f) => !f.testOnly && f.relInSrc[0] === "mcp")
+      .map((f) => f.abs),
     path.join(ROOT, "crates", "agyrs-mcp", "src", "protocol.rs"),
     path.join(ROOT, "crates", "agyrs-app", "src", "session.rs"),
   ];
   for (const rs of mcpServerFiles) {
     if (!fs.existsSync(rs)) continue;
-    const srcDir = path.join(ROOT, "crates", path.relative(path.join(ROOT, "crates"), rs).split(path.sep)[0], "src");
-    if (isTestOnlyRs(rs, srcDir)) continue;
-    const rel = toPosix(rs);
-    for (const { lineNo, rawLine, codeLine } of extractProdEntries(readUtf8(rs))) {
+    const { rel, prodEntries } = getRsFile(rs);
+    for (const { lineNo, rawLine, codeLine } of prodEntries) {
       if (/\b(?:print|println)!\s*\(/.test(codeLine)) {
         addError(
           "NO_STDOUT_PRINT_IN_MCP_SERVER",
@@ -972,10 +1037,7 @@ function checkEnforcedNonGoals() {
   // 5. Binary entrypoints must intercept CONSOLE_BREAK_HELPER_ARG before initializing Tokio,
   //    and CLI exit paths must flush stdio and call std::process::exit.
   for (const rel of ["crates/agyrs-app/src/windows.rs"]) {
-    const abs = path.join(ROOT, ...rel.split("/"));
-    const prodCode = extractProdEntries(readUtf8(abs))
-      .map((e) => e.codeLine)
-      .join("\n");
+    const prodCode = getRsFile(path.join(ROOT, ...rel.split("/"))).prodCodeJoined;
     const breakIdx = prodCode.indexOf("CONSOLE_BREAK_HELPER_ARG");
     const runtimeMatch = prodCode.match(/\b(?:tokio::runtime::|build_cli_runtime\s*\(|build_mcp_runtime\s*\()/);
     const runtimeIdx = runtimeMatch ? runtimeMatch.index : -1;
@@ -995,9 +1057,7 @@ function checkEnforcedNonGoals() {
     }
   }
   const mcpLibRel = "crates/agyrs-mcp/src/lib.rs";
-  const mcpLibProd = extractProdEntries(readUtf8(path.join(ROOT, ...mcpLibRel.split("/"))))
-    .map((e) => e.codeLine)
-    .join("\n");
+  const mcpLibProd = getRsFile(path.join(ROOT, ...mcpLibRel.split("/"))).prodCodeJoined;
   if (!mcpLibProd.includes(".flush()") || !mcpLibProd.includes("std::process::exit(")) {
     addError(
       "CLI_FLUSH_AND_EXIT",
@@ -1008,9 +1068,7 @@ function checkEnforcedNonGoals() {
 
   // 6. All async audit writes must go through audit::spawn_audit_append (barrier-registered).
   const auditModRel = "crates/agyrs-shell/src/audit/mod.rs";
-  const auditModProd = extractProdEntries(readUtf8(path.join(ROOT, ...auditModRel.split("/"))))
-    .map((e) => e.codeLine)
-    .join("\n");
+  const auditModProd = getRsFile(path.join(ROOT, ...auditModRel.split("/"))).prodCodeJoined;
   if (/\bappend_audit_to\b/.test(auditModProd)) {
     addError(
       "AUDIT_SPAWN_BARRIER_ONLY",
@@ -1018,16 +1076,13 @@ function checkEnforcedNonGoals() {
       "Export only spawn_audit_append from audit/mod.rs so every async audit write registers with the flush barrier synchronously."
     );
   }
-  const shellSrcDir = path.join(ROOT, "crates", "agyrs-shell", "src");
-  for (const rs of walkFiles(shellSrcDir, (_, n) => n.endsWith(".rs"))) {
-    if (isTestOnlyRs(rs, shellSrcDir)) continue;
-    const rel = toPosix(rs);
-    if (rel === "crates/agyrs-shell/src/audit/storage.rs") continue;
-    for (const { lineNo, rawLine, codeLine } of extractProdEntries(readUtf8(rs))) {
+  for (const f of getSrcRsFiles(path.join(ROOT, "crates", "agyrs-shell", "src"))) {
+    if (f.testOnly || f.rel === "crates/agyrs-shell/src/audit/storage.rs") continue;
+    for (const { lineNo, rawLine, codeLine } of getRsFile(f.abs).prodEntries) {
       if (/\bappend_audit_to\b/.test(codeLine)) {
         addError(
           "AUDIT_SPAWN_BARRIER_ONLY",
-          `${rel}:${lineNo}: ${rawLine.trim()}`,
+          `${f.rel}:${lineNo}: ${rawLine.trim()}`,
           "Call audit::spawn_audit_append instead of append_audit_to so flush_audit barrier registration stays synchronous."
         );
       }
@@ -1035,22 +1090,8 @@ function checkEnforcedNonGoals() {
   }
 }
 
-function checkMarkdownLinksAndSpecs() {
-  const mdFiles = [
-    path.join(ROOT, "AGENTS.md"),
-    path.join(ROOT, "README.md"),
-    path.join(ROOT, "README.zh-CN.md"),
-    path.join(ROOT, "CONTRIBUTING.md"),
-    path.join(ROOT, "SECURITY.md"),
-    path.join(ROOT, "CHANGELOG.md"),
-    ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
-  ];
-
-  for (const md of mdFiles) {
-    if (!fs.existsSync(md)) continue;
+function checkMarkdownLinksAndSpecs(managedDocFiles) {
+  for (const md of managedDocFiles) {
     const text = readUtf8(md);
     const rel = toPosix(md);
     const mdDir = path.dirname(md);
@@ -1102,27 +1143,19 @@ function checkMarkdownLinksAndSpecs() {
 // 3. Crate dependency boundaries & Rust production code hygiene
 // ---------------------------------------------------------------------------
 function checkCratesAndRustHygiene(members, rootCargoText) {
-  const cargoDepsByCrate = loadCargoMetadataDeps(ROOT);
-  for (const issue of checkCrateDependencyBoundaries(members, cargoDepsByCrate)) {
-    addError(issue.rule, issue.location, issue.fix);
-  }
+  addIssues(checkCrateDependencyBoundaries(members, loadCargoMetadataDeps(ROOT)));
   const win32CargoPath = path.join(ROOT, "crates", "agyrs-win32", "Cargo.toml");
   if (fs.existsSync(win32CargoPath)) {
-    for (const issue of checkWin32LintsLockstep(rootCargoText, readUtf8(win32CargoPath))) {
-      addError(issue.rule, issue.location, issue.fix);
-    }
+    addIssues(checkWin32LintsLockstep(rootCargoText, readUtf8(win32CargoPath)));
   }
 
   for (const member of members) {
     const crateName = path.basename(member);
-    const crateDir = path.join(ROOT, member);
-    const srcDir = path.join(crateDir, "src");
+    const srcDir = path.join(ROOT, member, "src");
     if (!fs.existsSync(srcDir)) continue;
 
-    for (const rs of walkFiles(srcDir, (_, n) => n.endsWith(".rs"))) {
-      const rel = toPosix(rs);
-      const relInSrc = path.relative(srcDir, rs).split(path.sep);
-      const testOnly = isTestOnlyRs(rs, srcDir);
+    for (const f of getSrcRsFiles(srcDir)) {
+      const { abs, rel, relInSrc, testOnly } = f;
 
       // Check forbidden bucket names (both files & dirs in src/)
       if (relInSrc.some((seg) => FORBIDDEN_BUCKET_NAMES.has(seg.toLowerCase()))) {
@@ -1143,8 +1176,7 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
         );
       }
 
-      const rawText = readUtf8(rs);
-      const prodEntries = extractProdEntries(rawText);
+      const { prodEntries, prodCodeJoined } = getRsFile(abs);
 
       for (const line of findUnreviewedSpawnLoops(rel, prodEntries)) {
         addError("UNREVIEWED_SPAWN_LOOP", `${rel}:${line}`,
@@ -1186,19 +1218,10 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
             );
           }
         }
-
-        if (/\.unwrap\(\)/.test(trimmedCode)) {
-          const key = `${rel}:${lineNo}`;
-          addError(
-            "PROD_UNWRAP",
-            `${key}: ${rawLine.trim()}`,
-            "Avoid bare .unwrap() in production paths; handle None/Err via if-let, match, ?, or a documented invariant."
-          );
-        }
       }
 
-      // Production #[allow(...)] check on stripped production code
-      // (only #![allow(unsafe_code[, reason = ...])] in crates/agyrs-win32/src/win32/mod.rs is allowed).
+      // Production #[allow(...)] / #[expect(...)] checks on stripped production code
+      // (clippy::unwrap_used = "deny" is enforced across all crates + WIN32_LINTS_LOCKSTEP).
       for (const violation of findProdAllowViolations(rel, prodEntries)) {
         addError("PROD_ALLOW", `${rel}:${violation.lineNo}: ${violation.rawLine}`, violation.fix);
       }
@@ -1212,7 +1235,6 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
       }
 
       // Check serde(deny_unknown_fields) combined with serde(flatten) on the same struct
-      const prodCodeJoined = prodEntries.map((e) => e.codeLine).join("\n");
       for (const sm of prodCodeJoined.matchAll(
         /#\[serde\([^\]]*deny_unknown_fields[^\]]*\)\][\s\S]{0,300}?struct\s+([A-Za-z0-9_]+)\s*\{([\s\S]*?)\n\}/g
       )) {
@@ -1355,20 +1377,14 @@ function checkIntraCrateModuleCycles(crateName, srcDir) {
   }
 
   const adj = new Map([...mods].map((m) => [m, new Set()]));
-  for (const m of mods) {
-    const dirPath = path.join(srcDir, m);
-    const files =
-      fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()
-        ? walkFiles(dirPath, (_, n) => n.endsWith(".rs"))
-        : [path.join(srcDir, `${m}.rs`)];
-    for (const f of files) {
-      if (!fs.existsSync(f) || isTestOnlyRs(f, srcDir)) continue;
-      const prodEntries = extractProdEntries(readUtf8(f));
-      const prodCode = prodEntries.map((e) => e.codeLine).join("\n");
-      for (const target of extractCrateTargets(prodCode)) {
-        if (mods.has(target) && target !== m) {
-          adj.get(m).add(target);
-        }
+  for (const f of getSrcRsFiles(srcDir)) {
+    if (f.testOnly) continue;
+    const top = f.relInSrc[0];
+    const m = f.relInSrc.length === 1 ? top.slice(0, -3) : top;
+    if (!mods.has(m)) continue;
+    for (const target of extractCrateTargets(getRsFile(f.abs).prodCodeJoined)) {
+      if (mods.has(target) && target !== m) {
+        adj.get(m).add(target);
       }
     }
   }
@@ -1461,13 +1477,17 @@ function diffSets(actualIterable, expectedIterable) {
   return { ok: missing.length === 0 && extra.length === 0, missing, extra };
 }
 
+function formatSetDiff(diff) {
+  const details = [];
+  if (diff.missing.length > 0) details.push(`missing=[${diff.missing.join(", ")}]`);
+  if (diff.extra.length > 0) details.push(`extra=[${diff.extra.join(", ")}]`);
+  return details.join("; ");
+}
+
 function assertExactStringSet(rule, location, actualIterable, expectedIterable, fix) {
   const diff = diffSets(actualIterable, expectedIterable);
   if (!diff.ok) {
-    const details = [];
-    if (diff.missing.length > 0) details.push(`missing=[${diff.missing.join(", ")}]`);
-    if (diff.extra.length > 0) details.push(`extra=[${diff.extra.join(", ")}]`);
-    addError(rule, `${location} (${details.join("; ")})`, fix);
+    addError(rule, `${location} (${formatSetDiff(diff)})`, fix);
   }
 }
 
@@ -1478,11 +1498,11 @@ function loadRustSsot() {
   const shellToolsRel = "crates/agyrs-shell/src/shared/tools.rs";
   const appRegistryRel = "crates/agyrs-app/src/registry.rs";
 
-  const coreLimitsSrc = readUtf8(path.join(ROOT, ...coreLimitsRel.split("/")));
-  const shellLimitsSrc = readUtf8(path.join(ROOT, ...shellLimitsRel.split("/")));
-  const codeToolsSrc = readUtf8(path.join(ROOT, ...codeToolsRel.split("/")));
-  const shellToolsSrc = readUtf8(path.join(ROOT, ...shellToolsRel.split("/")));
-  const appRegistrySrc = readUtf8(path.join(ROOT, ...appRegistryRel.split("/")));
+  const coreLimitsSrc = getRsFile(path.join(ROOT, ...coreLimitsRel.split("/"))).raw;
+  const shellLimitsSrc = getRsFile(path.join(ROOT, ...shellLimitsRel.split("/"))).raw;
+  const codeToolsSrc = getRsFile(path.join(ROOT, ...codeToolsRel.split("/"))).raw;
+  const shellToolsSrc = getRsFile(path.join(ROOT, ...shellToolsRel.split("/"))).raw;
+  const appRegistrySrc = getRsFile(path.join(ROOT, ...appRegistryRel.split("/"))).raw;
 
   const defaultInlineMaxBytes = parseRustConstInt(coreLimitsSrc, "DEFAULT_INLINE_MAX_BYTES", coreLimitsRel);
 
@@ -1574,7 +1594,7 @@ function loadRustSsot() {
     );
   }
 
-  const analyzeActionMatch = stripRustCommentsOnly(codeToolsSrc).match(
+  const analyzeActionMatch = stripRustLex(codeToolsSrc, { maskStrings: false }).match(
     /fn\s+build_analyze_definition\b[\s\S]*?\(\s*"action"\s*,\s*s_enum\s*\(\s*&\[([\s\S]*?)\]/
   );
   const analyzeActions = analyzeActionMatch
@@ -1612,13 +1632,10 @@ export function checkCliOnlyToolsLockstep(ipcOnlyCodeTools, psCliOnlyTools) {
   const expected = [...ipcOnlyCodeTools, "doctor", "port_listeners", "file_locks"];
   const diff = diffSets(psCliOnlyTools, expected);
   if (diff.ok) return [];
-  const details = [];
-  if (diff.missing.length > 0) details.push(`missing=[${diff.missing.join(", ")}]`);
-  if (diff.extra.length > 0) details.push(`extra=[${diff.extra.join(", ")}]`);
   return [
     {
       rule: "SYNC_CLI_ONLY_DRIFT",
-      location: `scripts/sync-plugin.ps1 $CliOnlyTools disagrees with Rust SSOT (${details.join("; ")})`,
+      location: `scripts/sync-plugin.ps1 $CliOnlyTools disagrees with Rust SSOT (${formatSetDiff(diff)})`,
       fix: "Align $CliOnlyTools in scripts/sync-plugin.ps1 with crates/agyrs-mcp/src/tools.rs IPC_ONLY_CODE_TOOL_SPECS + diagnostics.",
     },
   ];
@@ -1626,116 +1643,6 @@ export function checkCliOnlyToolsLockstep(ipcOnlyCodeTools, psCliOnlyTools) {
 
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function findRustLiteralEnd(src, i) {
-  const n = src.length;
-  const ch = src[i];
-  const next = i + 1 < n ? src[i + 1] : "";
-  const isRawPrefix =
-    (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) &&
-    (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]));
-  if (isRawPrefix) {
-    let j = ch === "r" ? i + 1 : i + 2;
-    let hashes = 0;
-    while (j < n && src[j] === "#") {
-      hashes += 1;
-      j += 1;
-    }
-    if (j < n && src[j] === '"') {
-      j += 1;
-      while (j < n) {
-        if (src[j] === '"') {
-          let matched = 0;
-          while (matched < hashes && j + 1 + matched < n && src[j + 1 + matched] === "#") {
-            matched += 1;
-          }
-          if (matched === hashes) {
-            return j + 1 + hashes;
-          }
-        }
-        j += 1;
-      }
-      return n;
-    }
-  }
-  if (ch === '"') {
-    let j = i + 1;
-    while (j < n) {
-      if (src[j] === "\\") {
-        j = Math.min(n, j + 2);
-        continue;
-      }
-      if (src[j] === '"') {
-        return j + 1;
-      }
-      j += 1;
-    }
-    return n;
-  }
-  if (ch === "'") {
-    if (next === "\\" && i + 2 < n) {
-      let j = i + 3;
-      while (j < n && src[j] !== "\n") {
-        const c = src[j];
-        j += 1;
-        if (c === "'") break;
-      }
-      return j;
-    }
-    if (i + 2 < n && src[i + 2] === "'" && next !== "\n") {
-      return i + 3;
-    }
-  }
-  return -1;
-}
-
-function stripRustCommentsOnly(src) {
-  const out = [];
-  const n = src.length;
-  let i = 0;
-  while (i < n) {
-    const ch = src[i];
-    const next = i + 1 < n ? src[i + 1] : "";
-    if (ch === "/" && next === "/") {
-      out.push(" ", " ");
-      i += 2;
-      while (i < n && src[i] !== "\n") {
-        out.push(" ");
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      let depth = 1;
-      out.push(" ", " ");
-      i += 2;
-      while (i < n && depth > 0) {
-        if (src[i] === "/" && i + 1 < n && src[i + 1] === "*") {
-          depth += 1;
-          out.push(" ", " ");
-          i += 2;
-        } else if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") {
-          depth -= 1;
-          out.push(" ", " ");
-          i += 2;
-        } else {
-          out.push(src[i] === "\n" ? "\n" : " ");
-          i += 1;
-        }
-      }
-      continue;
-    }
-    const litEnd = findRustLiteralEnd(src, i);
-    if (litEnd !== -1) {
-      out.push(src.slice(i, litEnd));
-      i = litEnd;
-      continue;
-    }
-    out.push(ch);
-    i += 1;
-  }
-  return out.join("");
 }
 
 function extractBalancedBraceBlock(src, openBraceIdx) {
@@ -1809,8 +1716,9 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
     }
   }
 
-  const registryProd = stripRustCommentsOnly(
-    extractProdEntries(registrySrc ?? "").map((e) => e.rawLine).join("\n")
+  const registryProd = stripRustLex(
+    extractProdEntries(registrySrc ?? "").map((e) => e.rawLine).join("\n"),
+    { maskStrings: false }
   );
   const movedMatch = registryProd.match(
     /\blet\s+moved\s*=\s*match\b[^{]*\{|\bmatch\s+normalized\.as_str\(\)\s*\{/
@@ -1873,8 +1781,9 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
     }
   }
 
-  const sessionProd = stripRustCommentsOnly(
-    extractProdEntries(sessionHelpersSrc ?? "").map((e) => e.rawLine).join("\n")
+  const sessionProd = stripRustLex(
+    extractProdEntries(sessionHelpersSrc ?? "").map((e) => e.rawLine).join("\n"),
+    { maskStrings: false }
   );
   const fnMatch = sessionProd.match(/\bfn\s+format_unknown_tool_error\b[^{]*\{/);
   const fnBody = fnMatch
@@ -2006,24 +1915,25 @@ function extractPubUseLeaves(stmt) {
       i++;
     }
     const inner = s.slice(brace + 1, i - 1);
-    let start = 0;
-    let innerDepth = 0;
-    for (let k = 0; k < inner.length; k++) {
-      if (inner[k] === "{") innerDepth++;
-      else if (inner[k] === "}") innerDepth--;
-      else if (inner[k] === "," && innerDepth === 0) {
-        parseTree(inner.slice(start, k));
-        start = k + 1;
-      }
+    for (const part of splitTopLevelCommas(inner)) {
+      parseTree(part);
     }
-    parseTree(inner.slice(start));
   }
   parseTree(m[1].trim());
   return out;
 }
 
-function collectTopLevelLibExports(libText) {
-  const prodEntries = extractProdEntries(libText);
+function braceDelta(str) {
+  let delta = 0;
+  for (const ch of str) {
+    if (ch === "{") delta++;
+    else if (ch === "}") delta--;
+  }
+  return delta;
+}
+
+function collectTopLevelLibExports(libText, preEntries = null) {
+  const prodEntries = preEntries ?? extractProdEntries(libText);
   const exports = [];
   let depth = 0;
   let stmt = "";
@@ -2032,10 +1942,7 @@ function collectTopLevelLibExports(libText) {
   for (const { lineNo, codeLine } of prodEntries) {
     const trimmed = codeLine.trim();
     if (!stmt && trimmed) stmtLine = lineNo;
-    for (const ch of codeLine) {
-      if (ch === "{") depth++;
-      else if (ch === "}") depth--;
-    }
+    depth += braceDelta(codeLine);
     if (trimmed) {
       stmt += (stmt ? " " : "") + trimmed;
     }
@@ -2089,11 +1996,7 @@ function extractPubDeclSigs(prodCode) {
       const braceIdx = buf.indexOf("{");
       if (braceIdx !== -1 && !buf.slice(0, braceIdx).includes(";")) {
         const header = buf.slice(0, braceIdx).trim();
-        let dDelta = 0;
-        for (const ch of buf) {
-          if (ch === "{") dDelta++;
-          else if (ch === "}") dDelta--;
-        }
+        const dDelta = braceDelta(buf);
         if (dDelta > 0) {
           depth += dDelta;
           implCtx = { header, braceDepth: depth };
@@ -2112,20 +2015,14 @@ function extractPubDeclSigs(prodCode) {
     if (isPubBlock) {
       let buf = l;
       let j = i;
-      let bDepth = 0;
-      let sawBrace = false;
-      for (const ch of buf) {
-        if (ch === "{") { bDepth++; sawBrace = true; }
-        else if (ch === "}") bDepth--;
-      }
+      let bDepth = braceDelta(buf);
+      let sawBrace = buf.includes("{");
       while (j + 1 < lines.length && !(sawBrace ? bDepth === 0 : buf.includes(";"))) {
         j++;
         const nextLine = lines[j].trim();
         buf += " " + nextLine;
-        for (const ch of nextLine) {
-          if (ch === "{") { bDepth++; sawBrace = true; }
-          else if (ch === "}") bDepth--;
-        }
+        bDepth += braceDelta(nextLine);
+        if (nextLine.includes("{")) sawBrace = true;
         if (buf.length > 4000) break;
       }
       sigs.push(buf);
@@ -2137,11 +2034,7 @@ function extractPubDeclSigs(prodCode) {
       let buf = l;
       let j = i;
       const isFn = /^pub\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\b/.test(l);
-      let dDelta = 0;
-      for (const ch of buf) {
-        if (ch === "{") dDelta++;
-        else if (ch === "}") dDelta--;
-      }
+      let dDelta = braceDelta(buf);
       while (
         j + 1 < lines.length &&
         !buf.includes(";") &&
@@ -2151,10 +2044,7 @@ function extractPubDeclSigs(prodCode) {
         j++;
         const nextLine = lines[j].trim();
         buf += " " + nextLine;
-        for (const ch of nextLine) {
-          if (ch === "{") dDelta++;
-          else if (ch === "}") dDelta--;
-        }
+        dDelta += braceDelta(nextLine);
         if (buf.length > 1500) break;
       }
       sigs.push(inImplTop ? `${implCtx.header} ${buf}` : buf);
@@ -2194,11 +2084,11 @@ export function checkWorkspaceLibPubExports(crateFiles, extraConsumerTexts = [])
   for (const [crateName, files] of byCrate) {
     const libFile = files.find((f) => f.rel.endsWith("/src/lib.rs"));
     if (!libFile) continue;
-    const exports = collectTopLevelLibExports(libFile.text);
+    const exports = collectTopLevelLibExports(libFile.text, libFile.prodEntries ?? null);
     if (exports.length === 0) continue;
 
     const consumerChunks = extraJoined ? [extraJoined] : [];
-    const cratePubSigs = [];
+    const cratePubSigTokenSets = [];
     for (const [otherCrate, otherFiles] of byCrate) {
       for (const f of otherFiles) {
         const isOwnConsumer =
@@ -2208,15 +2098,17 @@ export function checkWorkspaceLibPubExports(crateFiles, extraConsumerTexts = [])
         if (otherCrate !== crateName || isOwnConsumer) {
           consumerChunks.push(f.text);
         } else if (f.rel.includes("/src/") && !isTestOnlyRs(f.rel, `crates/${crateName}/src`)) {
-          const prodCode = extractProdEntries(f.text).map((e) => e.codeLine).join("\n");
-          cratePubSigs.push(...extractPubDeclSigs(prodCode));
+          const prodCode = f.prodCode ?? extractProdEntries(f.text).map((e) => e.codeLine).join("\n");
+          for (const sig of extractPubDeclSigs(prodCode)) {
+            cratePubSigTokenSets.push(new Set(sig.match(/[A-Za-z0-9_]+/g) ?? []));
+          }
         }
       }
     }
-    const consumerText = consumerChunks.join("\n");
+    const consumerTokens = new Set(consumerChunks.join("\n").match(/[A-Za-z0-9_]+/g) ?? []);
     const used = new Set();
     for (const { sym } of exports) {
-      if (new RegExp(`\\b${sym}\\b`).test(consumerText)) used.add(sym);
+      if (consumerTokens.has(sym)) used.add(sym);
     }
 
     const typeCandidates = exports.filter((e) => isPascal(e.sym) && !used.has(e.sym));
@@ -2225,10 +2117,13 @@ export function checkWorkspaceLibPubExports(crateFiles, extraConsumerTexts = [])
       changed = false;
       for (const { sym } of typeCandidates) {
         if (used.has(sym)) continue;
-        const symRe = new RegExp(`\\b${sym}\\b`);
-        const reachable = cratePubSigs.some(
-          (sig) => symRe.test(sig) && [...used].some((u) => new RegExp(`\\b${u}\\b`).test(sig))
-        );
+        const reachable = cratePubSigTokenSets.some((tokens) => {
+          if (!tokens.has(sym)) return false;
+          for (const u of used) {
+            if (tokens.has(u)) return true;
+          }
+          return false;
+        });
         if (reachable) {
           used.add(sym);
           changed = true;
@@ -2272,7 +2167,7 @@ function checkReachableExitsAndProvenance(ssot) {
       );
       continue;
     }
-    const content = readUtf8(buildRs);
+    const content = getRsFile(buildRs).raw;
     for (const envKey of requiredBuildEnvs) {
       if (!content.includes(`cargo:rustc-env=${envKey}=`)) {
         addError(
@@ -2285,7 +2180,7 @@ function checkReachableExitsAndProvenance(ssot) {
   }
   const appBuildRs = path.join(ROOT, "crates", "agyrs-app", "build.rs");
   const appManifest = path.join(ROOT, "crates", "agyrs-app", "agyrs.exe.manifest");
-  if (!fs.existsSync(appBuildRs) || !readUtf8(appBuildRs).includes("agyrs.exe.manifest")) {
+  if (!fs.existsSync(appBuildRs) || !getRsFile(appBuildRs).raw.includes("agyrs.exe.manifest")) {
     addError(
       "APP_MANIFEST_EMBED_MISSING",
       "crates/agyrs-app/build.rs must embed agyrs.exe.manifest",
@@ -2304,18 +2199,15 @@ function checkReachableExitsAndProvenance(ssot) {
   const hiddenDiagHintRe =
     /"[^"\n]*\b(?:via|use|call|run)\s+`?(?:doctor|file_locks|port_listeners|diff_impact|dep_graph|affected_tests|symbol_refs|repo_map|pack_context)`?\b[^"\n]*"/i;
   for (const crateName of CODE_ENGINE_CRATES) {
-    const srcDir = path.join(ROOT, "crates", crateName, "src");
-    for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
-      if (isTestOnlyRs(rs, srcDir)) continue;
-      const rel = toPosix(rs);
-      const prodEntries = extractProdEntries(readUtf8(rs));
-      for (const { lineNo, rawLine } of prodEntries) {
+    for (const f of getSrcRsFiles(path.join(ROOT, "crates", crateName, "src"))) {
+      if (f.testOnly) continue;
+      for (const { lineNo, rawLine } of getRsFile(f.abs).prodEntries) {
         const trimmed = rawLine.trim();
         if (trimmed.startsWith("//")) continue;
         if (hiddenDiagHintRe.test(rawLine)) {
           addError(
             "UNREACHABLE_EXIT_HINT",
-            `${rel}:${lineNo}: ${trimmed}`,
+            `${f.rel}:${lineNo}: ${trimmed}`,
             "Guide callers to the always-reachable CLI `agyrs <diag> --json` instead of a hidden default MCP diagnostic tool."
           );
         }
@@ -2332,43 +2224,20 @@ function checkReachableExitsAndProvenance(ssot) {
     const tpl = JSON.parse(readUtf8(winTplPath));
     const agyrsSrv = tpl?.mcpServers?.agyrs ?? {};
     const env = agyrsSrv.env ?? {};
-    if (ssot.defaultInlineMaxBytes !== null && env.AGYRS_MAX_INLINE_BYTES !== String(ssot.defaultInlineMaxBytes)) {
-      addError(
-        "TEMPLATE_LIMIT_DRIFT",
-        `plugin/mcp_config.template.json AGYRS_MAX_INLINE_BYTES=${JSON.stringify(env.AGYRS_MAX_INLINE_BYTES)} (SSOT ${ssot.defaultInlineMaxBytes})`,
-        `Set AGYRS_MAX_INLINE_BYTES to "${ssot.defaultInlineMaxBytes}" in plugin/mcp_config.template.json.`
-      );
-    }
-    if (
-      ssot.defaultPluginPreviewBytes !== null &&
-      env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES !== String(ssot.defaultPluginPreviewBytes)
-    ) {
-      addError(
-        "TEMPLATE_LIMIT_DRIFT",
-        `plugin/mcp_config.template.json AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=${JSON.stringify(env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES)} (SSOT ${ssot.defaultPluginPreviewBytes})`,
-        `Set AGYRS_SHELL_DEFAULT_PREVIEW_BYTES to "${ssot.defaultPluginPreviewBytes}" in plugin/mcp_config.template.json.`
-      );
-    }
-    if (env.AGYRS_SHELL_SCRUB_ENV !== "0") {
-      addError(
-        "TEMPLATE_SCRUB_ENV_DRIFT",
-        `plugin/mcp_config.template.json AGYRS_SHELL_SCRUB_ENV=${JSON.stringify(env.AGYRS_SHELL_SCRUB_ENV)} (expected "0")`,
-        'Keep AGYRS_SHELL_SCRUB_ENV set to "0" by default in plugin/mcp_config.template.json.'
-      );
-    }
-    if (env.AGYRS_SHELL_REDACT_OUTPUT !== "1") {
-      addError(
-        "TEMPLATE_REDACT_OUTPUT_DRIFT",
-        `plugin/mcp_config.template.json AGYRS_SHELL_REDACT_OUTPUT=${JSON.stringify(env.AGYRS_SHELL_REDACT_OUTPUT)} (expected "1")`,
-        'Keep AGYRS_SHELL_REDACT_OUTPUT set to "1" by default in plugin/mcp_config.template.json.'
-      );
-    }
-    if (env.AGYRS_SHELL_REQUIRE_CWD !== "0") {
-      addError(
-        "TEMPLATE_REQUIRE_CWD_DRIFT",
-        `plugin/mcp_config.template.json AGYRS_SHELL_REQUIRE_CWD=${JSON.stringify(env.AGYRS_SHELL_REQUIRE_CWD)} (expected "0")`,
-        'Keep AGYRS_SHELL_REQUIRE_CWD set to "0" by default in plugin/mcp_config.template.json.'
-      );
+    for (const [rule, key, expectedVal, label] of [
+      ["TEMPLATE_LIMIT_DRIFT", "AGYRS_MAX_INLINE_BYTES", ssot.defaultInlineMaxBytes !== null ? String(ssot.defaultInlineMaxBytes) : null, "SSOT"],
+      ["TEMPLATE_LIMIT_DRIFT", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", ssot.defaultPluginPreviewBytes !== null ? String(ssot.defaultPluginPreviewBytes) : null, "SSOT"],
+      ["TEMPLATE_SCRUB_ENV_DRIFT", "AGYRS_SHELL_SCRUB_ENV", "0", "expected"],
+      ["TEMPLATE_REDACT_OUTPUT_DRIFT", "AGYRS_SHELL_REDACT_OUTPUT", "1", "expected"],
+      ["TEMPLATE_REQUIRE_CWD_DRIFT", "AGYRS_SHELL_REQUIRE_CWD", "0", "expected"],
+    ]) {
+      if (expectedVal !== null && env[key] !== expectedVal) {
+        addError(
+          rule,
+          `plugin/mcp_config.template.json ${key}=${JSON.stringify(env[key])} (${label} ${label === "SSOT" ? expectedVal : JSON.stringify(expectedVal)})`,
+          `Set ${key} to "${expectedVal}" in plugin/mcp_config.template.json.`
+        );
+      }
     }
     const tplTools = Object.keys(agyrsSrv.tools ?? {});
     const unifiedSet = new Set(expectedUnifiedTools);
@@ -2425,62 +2294,26 @@ function checkReachableExitsAndProvenance(ssot) {
       );
     }
 
-    const psDefaultCode = parsePsStringArray(syncRaw, "DefaultCodeTools", "scripts/sync-plugin.ps1");
-    if (psDefaultCode) {
-      assertExactStringSet(
-        "SYNC_TOOL_DRIFT",
-        "scripts/sync-plugin.ps1 $DefaultCodeTools disagrees with Rust SSOT",
-        psDefaultCode,
-        ssot.codeTools,
-        "Align $DefaultCodeTools in scripts/sync-plugin.ps1 with crates/agyrs-mcp/src/tools.rs TOOL_SPECS."
-      );
-    }
-    const psDefaultCodeEager = parsePsStringArray(syncRaw, "DefaultCodeEagerTools", "scripts/sync-plugin.ps1");
-    if (psDefaultCodeEager) {
-      assertExactStringSet(
-        "SYNC_EAGER_DRIFT",
-        "scripts/sync-plugin.ps1 $DefaultCodeEagerTools disagrees with Rust SSOT",
-        psDefaultCodeEager,
-        ssot.codeEager,
-        "Align $DefaultCodeEagerTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs."
-      );
-    }
-    const psDefaultShellEager = parsePsStringArray(syncRaw, "DefaultShellEagerTools", "scripts/sync-plugin.ps1");
-    if (psDefaultShellEager) {
-      assertExactStringSet(
-        "SYNC_EAGER_DRIFT",
-        "scripts/sync-plugin.ps1 $DefaultShellEagerTools disagrees with Rust SSOT",
-        psDefaultShellEager,
-        ssot.shellEager,
-        "Align $DefaultShellEagerTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs."
-      );
-    }
-    const psDefaultShellTools = parsePsStringArray(syncRaw, "DefaultShellTools", "scripts/sync-plugin.ps1");
-    if (psDefaultShellTools) {
-      assertExactStringSet(
-        "SYNC_TOOL_DRIFT",
-        "scripts/sync-plugin.ps1 $DefaultShellTools disagrees with Rust SSOT",
-        psDefaultShellTools,
-        ssot.defaultUnifiedShellTools,
-        "Align $DefaultShellTools in scripts/sync-plugin.ps1 with crates/agyrs-app/src/registry.rs DEFAULT_UNIFIED_SHELL_TOOLS."
-      );
-    }
-    const psValidShell = parsePsStringArray(syncRaw, "ValidShellTools", "scripts/sync-plugin.ps1");
-    if (psValidShell) {
-      assertExactStringSet(
-        "SYNC_TOOL_DRIFT",
-        "scripts/sync-plugin.ps1 $ValidShellTools disagrees with Rust SSOT",
-        psValidShell,
-        ssot.shellTools,
-        "Align $ValidShellTools in scripts/sync-plugin.ps1 with crates/agyrs-shell/src/shared/tools.rs TOOL_NAMES."
-      );
-    }
-    const psCliOnly = parsePsStringArray(syncRaw, "CliOnlyTools", "scripts/sync-plugin.ps1");
-    if (psCliOnly) {
-      for (const issue of checkCliOnlyToolsLockstep(ssot.ipcOnlyCodeTools, psCliOnly)) {
-        addError(issue.rule, issue.location, issue.fix);
+    for (const [varName, rule, expectedList, ssotRef] of [
+      ["DefaultCodeTools", "SYNC_TOOL_DRIFT", ssot.codeTools, "crates/agyrs-mcp/src/tools.rs TOOL_SPECS"],
+      ["DefaultCodeEagerTools", "SYNC_EAGER_DRIFT", ssot.codeEager, "crates/agyrs-app/src/registry.rs"],
+      ["DefaultShellEagerTools", "SYNC_EAGER_DRIFT", ssot.shellEager, "crates/agyrs-app/src/registry.rs"],
+      ["DefaultShellTools", "SYNC_TOOL_DRIFT", ssot.defaultUnifiedShellTools, "crates/agyrs-app/src/registry.rs DEFAULT_UNIFIED_SHELL_TOOLS"],
+      ["ValidShellTools", "SYNC_TOOL_DRIFT", ssot.shellTools, "crates/agyrs-shell/src/shared/tools.rs TOOL_NAMES"],
+    ]) {
+      const parsed = parsePsStringArray(syncRaw, varName, "scripts/sync-plugin.ps1");
+      if (parsed) {
+        assertExactStringSet(
+          rule,
+          `scripts/sync-plugin.ps1 $${varName} disagrees with Rust SSOT`,
+          parsed,
+          expectedList,
+          `Align $${varName} in scripts/sync-plugin.ps1 with ${ssotRef}.`
+        );
       }
     }
+    const psCliOnly = parsePsStringArray(syncRaw, "CliOnlyTools", "scripts/sync-plugin.ps1");
+    if (psCliOnly) addIssues(checkCliOnlyToolsLockstep(ssot.ipcOnlyCodeTools, psCliOnly));
 
     if (ssot.defaultPluginPreviewBytes !== null) {
       const expectedPreview = String(ssot.defaultPluginPreviewBytes);
@@ -2538,11 +2371,20 @@ function checkReachableExitsAndProvenance(ssot) {
 // ---------------------------------------------------------------------------
 // 6. Orphan docs/scripts and stale doc patterns
 // ---------------------------------------------------------------------------
-function checkDocDriftAndOrphans() {
+function checkDocDriftAndOrphans(managedDocFiles) {
+  const textCache = new Map();
+  const readCached = (p) => {
+    let text = textCache.get(p);
+    if (text === undefined) {
+      text = readUtf8(p);
+      textCache.set(p, text);
+    }
+    return text;
+  };
   const indexDocs = ["AGENTS.md", "README.md", "README.zh-CN.md", "CONTRIBUTING.md"]
     .map((rel) => path.join(ROOT, rel))
     .filter((p) => fs.existsSync(p));
-  const indexCorpus = indexDocs.map((p) => readUtf8(p)).join("\n");
+  const indexCorpus = indexDocs.map(readCached).join("\n");
 
   // 6a. Every evergreen doc under docs/ must be indexed from root AGENTS/README/CONTRIBUTING.
   for (const docFile of walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md"))) {
@@ -2561,26 +2403,13 @@ function checkDocDriftAndOrphans() {
   const isTestScript = (name) => /\.(?:test|spec)\.[a-z0-9]+$/i.test(name);
   const allScripts = walkFiles(path.join(ROOT, "scripts"), (_, n) => scriptExts.test(n));
 
-  const managedDocFiles = [
-    path.join(ROOT, "AGENTS.md"),
-    path.join(ROOT, "README.md"),
-    path.join(ROOT, "README.zh-CN.md"),
-    path.join(ROOT, "CONTRIBUTING.md"),
-    path.join(ROOT, "SECURITY.md"),
-    path.join(ROOT, "CHANGELOG.md"),
-    ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
-  ].filter((p) => fs.existsSync(p));
-
   const refSources = [
     ...managedDocFiles,
     ...walkFiles(path.join(ROOT, ".github", "workflows"), (_, n) => /\.ya?ml$/i.test(n)),
     ...walkFiles(path.join(ROOT, "tests"), (_, n) => /\.(?:m?js|ps1|sh)$/i.test(n)),
     ...allScripts.filter((p) => toPosix(p) !== "scripts/check-hygiene.mjs"),
   ];
-  const refEntries = refSources.map((p) => ({ rel: toPosix(p), text: readUtf8(p) }));
+  const refEntries = refSources.map((p) => ({ rel: toPosix(p), text: readCached(p) }));
 
   for (const scriptFile of allScripts) {
     const base = path.basename(scriptFile);
@@ -2615,10 +2444,7 @@ function checkDocDriftAndOrphans() {
   ];
 
   for (const targetFile of staleDocTargets) {
-    const rel = toPosix(targetFile);
-    for (const issue of checkDocDriftPatterns(rel, readUtf8(targetFile))) {
-      addError(issue.rule, issue.location, issue.fix);
-    }
+    addIssues(checkDocDriftPatterns(toPosix(targetFile), readCached(targetFile)));
   }
 
   // 6d. Ratchet stale wording and formatting slips in embedded CLI help, MCP schema, and crate metadata.
@@ -2626,13 +2452,13 @@ function checkDocDriftAndOrphans() {
   const toolsPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs");
   const outlineCargoPath = path.join(ROOT, "crates", "agyrs-outline", "Cargo.toml");
   if (fs.existsSync(helpPath) && fs.existsSync(toolsPath) && fs.existsSync(outlineCargoPath)) {
-    for (const issue of checkEmbeddedHelpAndSchemaDocs(
-      readUtf8(helpPath),
-      readUtf8(toolsPath),
-      readUtf8(outlineCargoPath)
-    )) {
-      addError(issue.rule, issue.location, issue.fix);
-    }
+    addIssues(
+      checkEmbeddedHelpAndSchemaDocs(
+        getRsFile(helpPath).raw,
+        getRsFile(toolsPath).raw,
+        readUtf8(outlineCargoPath)
+      )
+    );
   }
 }
 
@@ -2973,65 +2799,70 @@ function checkJsSyntax() {
 }
 
 function runCli() {
+  getRsFileCache().clear();
+  crateSrcRsCache.clear();
   const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
   const members = parseWorkspaceMembers(rootCargo);
+  const managedDocFiles = getManagedDocFiles();
   const rustSsot = loadRustSsot();
   checkDocsAndManifests(members);
-  checkMarkdownLinksAndSpecs();
+  checkMarkdownLinksAndSpecs(managedDocFiles);
   checkCratesAndRustHygiene(members, rootCargo);
   checkWindowsScripts();
   checkTestSandboxIsolation();
   checkJsSyntax();
   checkUtf8NoBomAndLf();
   checkReachableExitsAndProvenance(rustSsot);
-  const envFlagsRel = "crates/agyrs-core/src/env_flags.rs";
-  const envFlagsSrc = readUtf8(path.join(ROOT, ...envFlagsRel.split("/")));
+  const envFlagsSrc = getRsFile(path.join(ROOT, "crates", "agyrs-core", "src", "env_flags.rs")).raw;
   const boolProdSources = [];
   for (const crateName of members.map((m) => path.basename(m))) {
-    const srcDir = path.join(ROOT, "crates", crateName, "src");
-    for (const rs of walkFiles(srcDir, (_, name) => name.endsWith(".rs"))) {
-      if (isTestOnlyRs(rs, srcDir)) continue;
-      const prodText = extractProdEntries(readUtf8(rs))
-        .map((e) => e.rawLine)
-        .join("\n");
-      boolProdSources.push({ rel: toPosix(rs), text: prodText });
+    for (const f of getSrcRsFiles(path.join(ROOT, "crates", crateName, "src"))) {
+      if (f.testOnly) continue;
+      boolProdSources.push({ rel: f.rel, text: getRsFile(f.abs).prodRawJoined });
     }
   }
-  for (const issue of checkAppBoolEnvLockstep(envFlagsSrc, boolProdSources)) {
-    addError(issue.rule, issue.location, issue.fix);
-  }
+  addIssues(checkAppBoolEnvLockstep(envFlagsSrc, boolProdSources));
   const analyzeRuleEntries = [
     "plugin/rules/AGENTS.windows.md",
     "plugin/rules/AGENTS.windows-code.md",
   ].map((rel) => ({ rel, text: readUtf8(path.join(ROOT, ...rel.split("/"))) }));
-  const registrySrc = readUtf8(path.join(ROOT, "crates", "agyrs-app", "src", "registry.rs"));
-  const sessionHelpersSrc = readUtf8(
+  const registrySrc = getRsFile(path.join(ROOT, "crates", "agyrs-app", "src", "registry.rs")).raw;
+  const sessionHelpersSrc = getRsFile(
     path.join(ROOT, "crates", "agyrs-app", "src", "session_helpers.rs")
+  ).raw;
+  addIssues(
+    checkAnalyzeActionLockstep(
+      rustSsot.analyzeActions,
+      analyzeRuleEntries,
+      registrySrc,
+      sessionHelpersSrc
+    )
   );
-  for (const issue of checkAnalyzeActionLockstep(
-    rustSsot.analyzeActions,
-    analyzeRuleEntries,
-    registrySrc,
-    sessionHelpersSrc
-  )) {
-    addError(issue.rule, issue.location, issue.fix);
-  }
   const crateRsFiles = [];
   for (const member of members) {
     const crateName = path.basename(member);
     const crateDir = path.join(ROOT, member);
     for (const rs of walkFiles(crateDir, (_, name) => name.endsWith(".rs"))) {
-      crateRsFiles.push({ crateName, rel: toPosix(rs), text: readUtf8(rs) });
+      const cached = getRsFile(rs);
+      crateRsFiles.push({
+        crateName,
+        rel: cached.rel,
+        text: cached.raw,
+        get prodEntries() {
+          return cached.prodEntries;
+        },
+        get prodCode() {
+          return cached.prodCodeJoined;
+        },
+      });
     }
   }
   const scriptConsumers = [
     ...walkFiles(path.join(ROOT, "scripts"), (_, name) => /\.(mjs|ps1|py)$/.test(name)),
     ...walkFiles(path.join(ROOT, "tests"), (full, name) => /\.(mjs|ps1|py)$/.test(name) && path.basename(full) !== "hygiene-gates.mjs"),
   ].map((p) => readUtf8(p));
-  for (const issue of checkWorkspaceLibPubExports(crateRsFiles, scriptConsumers)) {
-    addError(issue.rule, issue.location, issue.fix);
-  }
-  checkDocDriftAndOrphans();
+  addIssues(checkWorkspaceLibPubExports(crateRsFiles, scriptConsumers));
+  checkDocDriftAndOrphans(managedDocFiles);
 
   if (errors.length > 0) {
     console.error(`agyrs hygiene check FAILED (${errors.length} issue(s)):\n`);

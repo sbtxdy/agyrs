@@ -45,7 +45,7 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
   const proof = path.join(cwd, "proof.txt");
   try {
     await client.init();
-    const names = (await client.request("tools/list")).result.tools
+    const names = (await client.listTools()).tools
       .map((tool) => tool.name);
     assert.deepEqual(names, ["apply_edits", "log_read"]);
     for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
