@@ -282,27 +282,13 @@ pub(crate) fn parse_and_normalize_input_edits(
         };
         let expected_rev = optional_string("expected_rev");
         let patch = optional_string("patch");
-        let has_replace_symbol = entry_obj
-            .get("replace_symbol")
-            .is_some_and(|v| !v.is_null());
-        let has_insert_symbol = entry_obj.get("insert_symbol").is_some_and(|v| !v.is_null());
-        let replace_symbol = match entry_obj.get("replace_symbol") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            Some(_) => {
-                entry_errors.push("'replace_symbol' must be a non-empty string".to_string());
-                None
-            }
-        };
-        let insert_symbol = match entry_obj.get("insert_symbol") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            Some(_) => {
-                entry_errors.push("'insert_symbol' must be a non-empty string".to_string());
-                None
-            }
-        };
-        let has_symbol_op = has_replace_symbol || has_insert_symbol;
+        let mut symbol_keys = ["replace_symbol", "insert_symbol", "delete_symbol"]
+            .into_iter()
+            .filter(|key| entry_obj.get(*key).is_some_and(|value| !value.is_null()));
+        let symbol_key = symbol_keys.next();
+        let has_symbol_op = symbol_key.is_some();
+        let mut replace_symbol = None;
+        let mut insert_symbol = None;
         let has_other_op = patch.is_some()
             || create.is_some()
             || delete
@@ -312,15 +298,24 @@ pub(crate) fn parse_and_normalize_input_edits(
         let has_patch_conflicting_hunks = entry_obj
             .get("hunks")
             .is_some_and(|v| !v.is_null() && !matches!(v, Value::Array(arr) if arr.is_empty()));
-        if has_replace_symbol && has_insert_symbol {
-            entry_errors
-                .push("'replace_symbol' and 'insert_symbol' cannot be combined".to_string());
-        } else if has_symbol_op {
-            let op_name = if has_replace_symbol {
-                "replace_symbol"
+        if let Some(op_name) = symbol_key {
+            if let Some(other) = symbol_keys.next() {
+                entry_errors.push(format!("'{op_name}' and '{other}' cannot be combined"));
+            }
+            let selector = entry_obj[op_name]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            if selector.is_none() {
+                entry_errors.push(format!("'{op_name}' must be a non-empty string"));
+            }
+            let has_insert_symbol = op_name == "insert_symbol";
+            if has_insert_symbol {
+                insert_symbol = selector;
             } else {
-                "insert_symbol"
-            };
+                replace_symbol = selector;
+            }
             if patch.is_some() {
                 entry_errors.push(format!("'{op_name}' cannot be combined with 'patch'"));
             }
@@ -330,20 +325,15 @@ pub(crate) fn parse_and_normalize_input_edits(
             if delete {
                 entry_errors.push(format!("'{op_name}' cannot be combined with 'delete'"));
             }
-            if has_patch_conflicting_hunks {
-                entry_errors.push(format!("'{op_name}' cannot be combined with 'hunks'"));
-            }
             for k in &active_flat_keys {
-                let allowed = if has_replace_symbol {
-                    *k == "replacement"
-                } else {
-                    matches!(*k, "replacement" | "insert")
-                };
+                let allowed = (*k == "replacement" && op_name != "delete_symbol")
+                    || (*k == "insert" && has_insert_symbol);
                 if !allowed {
                     entry_errors.push(format!("'{op_name}' cannot be combined with '{k}'"));
                 }
             }
             let sym_replacement = match entry_obj.get("replacement") {
+                _ if op_name == "delete_symbol" => Some(String::new()),
                 Some(Value::String(s)) => Some(s.clone()),
                 _ => {
                     entry_errors.push(format!("'{op_name}' requires a 'replacement' string"));
@@ -366,7 +356,7 @@ pub(crate) fn parse_and_normalize_input_edits(
                 None
             };
             if let Some(replacement) = sym_replacement
-                && (has_replace_symbol || sym_insert.is_some())
+                && (!has_insert_symbol || sym_insert.is_some())
             {
                 normalized_hunks.push(EditHunk {
                     replacement,
@@ -434,8 +424,7 @@ pub(crate) fn parse_and_normalize_input_edits(
         }
         if let Some(raw_hunks) = entry_obj.get("hunks")
             && !(raw_hunks.is_null() && has_other_op)
-            && !has_effective_flat_hunk
-            && !has_symbol_op
+            && (!has_effective_flat_hunk || has_symbol_op)
         {
             match decode_json_array_or_corrupt(Some(raw_hunks)) {
                 Err(JsonArrayDecodeError::Corrupted(value)) => {
@@ -493,7 +482,7 @@ pub(crate) fn parse_and_normalize_input_edits(
                     if hunk_corrupted {
                         continue;
                     }
-                    normalized_hunks = resolved;
+                    normalized_hunks.extend(resolved);
                 }
             }
         }

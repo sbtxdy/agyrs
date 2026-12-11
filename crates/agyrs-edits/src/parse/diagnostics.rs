@@ -44,6 +44,7 @@ pub const EDIT_ENTRY_KEYS: &[&str] = &[
     "rename_to",
     "replace_symbol",
     "insert_symbol",
+    "delete_symbol",
     "target",
     "replacement",
     "end_target",

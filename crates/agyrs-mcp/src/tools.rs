@@ -660,11 +660,12 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "insert_symbol".to_string(),
         s_str("Insert before/after named AST symbol."),
     );
+    edit_item_props.insert("delete_symbol".into(), s_str("Delete named AST symbol."));
     json!({
         "name": "apply_edits",
         "title": "Apply atomic edits",
         "description": format!(
-            "Apply atomic CAS edits across files via target+replacement, hunks[], or patch. Supports end_target=whole-line range, insert=before|after (whole-line), symbol edits, and optional verify ({DEFAULT_VERIFY_TIMEOUT_MS}ms/{default_verify_chars}c); {inline_max_bytes}B max."
+            "Atomic CAS: mix disjoint hunks[] and symbol edits on one snapshot, or use patch. end_target=whole-line range, insert=before|after (whole-line). Optional verify ({DEFAULT_VERIFY_TIMEOUT_MS}ms/{default_verify_chars}c); {inline_max_bytes}B max."
         ),
         "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {

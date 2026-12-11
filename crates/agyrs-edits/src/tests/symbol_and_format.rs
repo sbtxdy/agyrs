@@ -92,15 +92,13 @@ async fn replace_symbol_and_insert_symbol_before_after_preserve_eol_and_reject_c
         overlap.text
     );
 
-    // Validation rejects mutually exclusive keys and mixing symbol ops with hunks on the same path.
     for bad_edits in [
         json!([{ "path": "lib.rs", "replace_symbol": "alpha", "target": "x", "replacement": "y" }]),
         json!([{ "path": "lib.rs", "insert_symbol": "alpha", "replacement": "// doc" }]),
         json!([{ "path": "lib.rs", "replace_symbol": "alpha", "insert_symbol": "beta", "insert": "before", "replacement": "x" }]),
-        json!([
-            { "path": "lib.rs", "replace_symbol": "alpha", "replacement": "pub fn alpha() {}" },
-            { "path": "lib.rs", "hunks": [{ "target": "y * 2", "replacement": "y * 3" }] }
-        ]),
+        json!([{ "path": "lib.rs", "delete_symbol": "alpha", "replacement": "" }]),
+        json!([{ "path": "lib.rs", "delete_symbol": "alpha", "replace_symbol": "gamma", "replacement": "" }]),
+        json!([{ "path": "lib.rs", "delete_symbol": "alpha", "hunks": [{"start_line": 2, "replacement": ""}] }]),
     ] {
         let bad = run_apply_edits_with_provider(
             json!({ "edits": bad_edits }),
@@ -114,6 +112,84 @@ async fn replace_symbol_and_insert_symbol_before_after_preserve_eol_and_reject_c
             "expected invalid symbol edit rejection: {}",
             bad.text
         );
+    }
+}
+
+#[tokio::test]
+async fn mixed_symbol_and_text_edits_share_one_revision_and_preserve_bom_and_eol() {
+    let dir = TestDir::new("mixed-symbols");
+    let path = dir.path().join("lib.rs");
+    let initial = "fn alpha() {}\nfn beta() {}\nfn gamma() {}\nfn delta() {}\n";
+    let expected = "fn renamed() {}\nfn added() {}\nfn beta() {}\nfn changed() {}\n";
+    let encoded = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n"));
+    fs::write(&path, encoded(initial)).unwrap();
+    for dry_run in [true, false] {
+        let result = run_apply_edits_with_provider(
+            json!({"dry_run": dry_run, "strict_rev": true, "edits": [
+                {"path":"lib.rs", "expected_rev":content_rev(initial),
+                 "replace_symbol":"alpha", "replacement":"fn renamed() {}",
+                 "hunks":[{"target":"delta", "replacement":"changed"}]},
+                {"path":"lib.rs", "insert_symbol":"beta", "insert":"before", "replacement":"fn added() {}"},
+                {"path":"lib.rs", "delete_symbol":"gamma"}
+            ]}),
+            dir.path(),
+            default_cfg(),
+            Some(Arc::new(TreeSitterAstAnalyzer)),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.text);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            encoded(if dry_run { initial } else { expected })
+        );
+        if !dry_run {
+            assert_eq!(
+                result.structured_content.unwrap()["revisions"]["lib.rs"],
+                content_rev(expected)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_symbol_edits_reject_overlaps_chaining_and_stale_snapshot_atomically() {
+    let dir = TestDir::new("mixed-symbols-errors");
+    let path = dir.path().join("lib.rs");
+    let initial = "fn alpha() {}\nfn beta() {}\n";
+    fs::write(&path, initial).unwrap();
+    for (symbol, hunk, reason) in [
+        (
+            json!({"delete_symbol":"alpha"}),
+            json!({"target":"alpha", "replacement":"changed"}),
+            "overlap",
+        ),
+        (
+            json!({"replace_symbol":"alpha", "replacement":"fn new_name() {}"}),
+            json!({"target":"new_name", "replacement":"changed"}),
+            "not found",
+        ),
+        (
+            json!({"delete_symbol":"alpha", "expected_rev":"000000000000"}),
+            json!({"target":"beta", "replacement":"changed"}),
+            "expected_rev",
+        ),
+    ] {
+        let mut entry = symbol;
+        entry["path"] = json!("lib.rs");
+        let result = run_apply_edits_with_provider(
+            json!({"edits":[entry, {"path":"lib.rs", "hunks":[hunk]}, {"path":"other.rs", "create":""}]}),
+            dir.path(),
+            default_cfg(),
+            Some(Arc::new(TreeSitterAstAnalyzer)),
+        )
+        .await;
+        assert!(
+            result.is_error && result.text.contains(reason),
+            "{}",
+            result.text
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+        assert!(!dir.path().join("other.rs").exists());
     }
 }
 

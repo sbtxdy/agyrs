@@ -494,6 +494,7 @@ pub(crate) fn plan_hunks_for_content(
     display_path: &str,
     stale_rev: Option<&str>,
     strict_rev: bool,
+    symbol_spans: Vec<(MatchSpan, String)>,
 ) -> HunkPlanResult {
     let line_starts = compute_line_starts(normalized_content);
     let mut planned_spans: Vec<PlannedSpan> = Vec::new();
@@ -685,6 +686,13 @@ pub(crate) fn plan_hunks_for_content(
         return HunkPlanResult::failed(normalized_content, errors);
     }
 
+    for (span, note) in symbol_spans {
+        planned_spans.push(PlannedSpan {
+            span,
+            patch_changes: None,
+        });
+        match_notes.push(note);
+    }
     planned_spans.sort_by_key(|p| (p.span.start, p.span.end, p.span.hunk_index));
 
     let (mut prev_max_end, mut prev_max_hunk) = (0usize, 0usize);
@@ -692,10 +700,17 @@ pub(crate) fn plan_hunks_for_content(
         let curr = &entry.span;
         if i > 0 && curr.start < prev_max_end {
             let line = offset_to_line(&line_starts, curr.start);
+            let label = |index: usize| {
+                if index < hunks.len() {
+                    format!("hunk #{}", index + 1)
+                } else {
+                    format!("symbol operation #{}", index - hunks.len() + 1)
+                }
+            };
             errors.push(format!(
-                "{display_path}: hunk #{} and hunk #{} overlap near line {line}. {OVERLAP_HUNK_NOTE}",
-                prev_max_hunk + 1,
-                curr.hunk_index + 1
+                "{display_path}: {} and {} overlap near line {line}. {OVERLAP_HUNK_NOTE}",
+                label(prev_max_hunk),
+                label(curr.hunk_index)
             ));
         }
         if i == 0 || curr.end > prev_max_end {

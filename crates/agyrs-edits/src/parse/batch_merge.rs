@@ -360,36 +360,36 @@ fn validate_single_entry(
                 "{rel_path}: '{op_name}' must be a non-empty string"
             ));
         }
-        if entry.hunks.len() != 1 {
+        let mut payloads = entry.hunks.into_iter();
+        let Some(payload) = payloads.next() else {
             return Err(format!(
                 "{rel_path}: '{op_name}' requires a single 'replacement' payload"
             ));
-        }
-        let h = &entry.hunks[0];
-        if h.patch_anchor.is_some()
-            || !h.target.is_empty()
-            || h.end_target.is_some()
-            || h.start_line.is_some()
-            || h.end_line.is_some()
-            || h.symbol.is_some()
-            || h.replace_all
-            || h.ignore_indentation
-            || h.regex
-            || h.regex_flags.is_some()
+        };
+        if payload.patch_anchor.is_some()
+            || !payload.target.is_empty()
+            || payload.end_target.is_some()
+            || payload.start_line.is_some()
+            || payload.end_line.is_some()
+            || payload.symbol.is_some()
+            || payload.replace_all
+            || payload.ignore_indentation
+            || payload.regex
+            || payload.regex_flags.is_some()
         {
             return Err(format!(
                 "{rel_path}: '{op_name}' cannot be combined with hunk matching fields"
             ));
         }
         let kind = if has_replace_symbol {
-            if h.insert.is_some() {
+            if payload.insert.is_some() {
                 return Err(format!(
                     "{rel_path}: 'replace_symbol' cannot be combined with 'insert'"
                 ));
             }
             SymbolEditKind::Replace
         } else {
-            let Some(mode) = h.insert else {
+            let Some(mode) = payload.insert else {
                 return Err(format!(
                     "{rel_path}: 'insert_symbol' requires 'insert' to be \"before\" or \"after\""
                 ));
@@ -397,11 +397,11 @@ fn validate_single_entry(
             SymbolEditKind::Insert(mode)
         };
         (
-            Vec::new(),
+            payloads.collect(),
             vec![SymbolEditOp {
                 symbol: trimmed_sym.to_owned(),
                 kind,
-                replacement: h.replacement.clone(),
+                replacement: payload.replacement,
             }],
         )
     } else if let Some(patch) = entry.patch {
@@ -427,7 +427,7 @@ fn validate_single_entry(
 
     if !has_create && !has_text_edits && !has_delete && !has_rename {
         return Err(format!(
-            "{rel_path}: must specify 'hunks', 'replace_symbol', 'insert_symbol', 'create', 'delete: true', or 'rename_to'"
+            "{rel_path}: must specify 'hunks', 'replace_symbol', 'insert_symbol', 'delete_symbol', 'create', 'delete: true', or 'rename_to'"
         ));
     }
     if has_delete && (has_create || has_text_edits || has_rename) {
@@ -579,11 +579,16 @@ pub(crate) fn merge_and_validate_entries(
         let has_delete = entry.delete;
         let has_rename = entry.rename_target_path.is_some();
         if let Some(existing) = merged_by_path.get_mut(&entry.path_key) {
-            if (!existing.hunks.is_empty() && !entry.symbol_ops.is_empty())
-                || (!existing.symbol_ops.is_empty() && !entry.hunks.is_empty())
+            if (existing
+                .hunks
+                .iter()
+                .any(|hunk| hunk.patch_anchor.is_some())
+                && !entry.symbol_ops.is_empty())
+                || (!existing.symbol_ops.is_empty()
+                    && entry.hunks.iter().any(|hunk| hunk.patch_anchor.is_some()))
             {
                 errors.push(format!(
-                    "{}: duplicate entries cannot mix symbol edits with 'hunks' or 'patch'",
+                    "{}: duplicate entries cannot mix symbol edits with 'patch'",
                     entry.rel_path
                 ));
                 continue;

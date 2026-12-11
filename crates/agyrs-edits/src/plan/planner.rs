@@ -6,9 +6,9 @@ use crate::commit::fs_ops::{
 };
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::LockConflicts;
-use crate::plan::diagnostics::{compute_line_starts, get_content_line_count, offset_to_line};
+use crate::plan::diagnostics::{compute_line_starts, get_content_line_count};
 use crate::plan::eol_splice::apply_spans_lossless_bytes;
-use crate::plan::hunk_plan::{HunkPlanResult, count_lines, plan_hunks_for_content};
+use crate::plan::hunk_plan::{count_lines, plan_hunks_for_content};
 use crate::plan::matcher::get_line_info;
 use crate::plan::rename_plan::plan_rename_batch;
 use crate::types::{
@@ -107,12 +107,12 @@ fn scoped_hunks<'a>(
     Ok(std::borrow::Cow::Owned(hunks))
 }
 
-fn plan_symbol_ops_for_content(
+fn resolve_symbol_spans(
     src_path: &Path,
     normalized_original: &str,
     item: &MergedEditEntry,
     options: HunkOptions<'_>,
-) -> Result<HunkPlanResult, Vec<String>> {
+) -> Result<Vec<(MatchSpan, String)>, Vec<String>> {
     let rev_error = |msg: String| {
         vec![format!(
             "{}: {msg} [rev:{}]",
@@ -137,7 +137,6 @@ fn plan_symbol_ops_for_content(
 
     let mut resolved_ops = Vec::with_capacity(item.symbol_ops.len());
     let mut spans = Vec::with_capacity(item.symbol_ops.len());
-    let mut match_notes = Vec::with_capacity(item.symbol_ops.len());
 
     for (idx, op) in item.symbol_ops.iter().enumerate() {
         let (start_line, end_line) = analyzer
@@ -171,7 +170,12 @@ fn plan_symbol_ops_for_content(
                     };
                     (start_info.start, e, norm_rep.into_owned())
                 };
-                (s, e, r, "replace-symbol".to_string())
+                let action = if r.is_empty() {
+                    "delete-symbol"
+                } else {
+                    "replace-symbol"
+                };
+                (s, e, r, action.to_owned())
             }
             SymbolEditKind::Insert(InsertMode::Before) => {
                 let start_info = get_line_info(normalized_original, &line_starts, start_line);
@@ -214,13 +218,15 @@ fn plan_symbol_ops_for_content(
             kind: op.kind,
             symbol: op.symbol.clone(),
         });
-        spans.push(MatchSpan {
-            start: span_start,
-            end: span_end,
-            replacement: span_rep,
-            hunk_index: idx,
-        });
-        match_notes.push(note);
+        spans.push((
+            MatchSpan {
+                start: span_start,
+                end: span_end,
+                replacement: span_rep,
+                hunk_index: item.hunks.len() + idx,
+            },
+            note,
+        ));
     }
 
     for a in 0..resolved_ops.len() {
@@ -238,39 +244,7 @@ fn plan_symbol_ops_for_content(
         }
     }
 
-    spans.sort_by_key(|s| (s.start, s.end, s.hunk_index));
-    let (mut prev_max_end, mut prev_max_idx) = (0usize, 0usize);
-    for (i, curr) in spans.iter().enumerate() {
-        if i > 0 && curr.start < prev_max_end {
-            let line = offset_to_line(&line_starts, curr.start);
-            return Err(rev_error(format!(
-                "symbol operations '{}' and '{}' overlap near line {line}",
-                resolved_ops[prev_max_idx].symbol, resolved_ops[curr.hunk_index].symbol
-            )));
-        }
-        if i == 0 || curr.end > prev_max_end {
-            prev_max_end = curr.end;
-            prev_max_idx = curr.hunk_index;
-        }
-    }
-
-    let applied_matches = spans.len();
-    let mut out = String::with_capacity(normalized_original.len());
-    let mut cursor = 0usize;
-    for span in &spans {
-        out.push_str(&normalized_original[cursor..span.start]);
-        out.push_str(&span.replacement);
-        cursor = span.end;
-    }
-    out.push_str(&normalized_original[cursor..]);
-
-    Ok(HunkPlanResult {
-        new_normalized: out,
-        applied_matches,
-        spans,
-        errors: Vec::new(),
-        match_notes,
-    })
+    Ok(spans)
 }
 
 pub(crate) fn read_and_plan_text_hunks(
@@ -354,45 +328,40 @@ pub(crate) fn read_and_plan_text_hunks(
             item.rel_path
         )]);
     }
-    let planned = if !item.symbol_ops.is_empty() {
-        if !item.hunks.is_empty() {
-            return Err(vec![format!(
-                "{}: cannot combine symbol operations with 'hunks'",
-                item.rel_path
-            )]);
-        }
+    let symbol_spans = if item.symbol_ops.is_empty() {
+        Vec::new()
+    } else {
         if stale.is_some() {
             check_whole_file_rev(item, Some(&normalized_original)).map_err(|err| vec![err])?;
         }
-        plan_symbol_ops_for_content(src_path, &normalized_original, item, options)?
-    } else {
-        let hunks = scoped_hunks(src_path, &normalized_original, item, options)?;
-        let mut planned = plan_hunks_for_content(
-            &normalized_original,
-            &hunks,
-            &item.rel_path,
-            stale.as_ref().map(|(_, rev)| rev.as_str()),
-            options.strict_rev,
-        );
-        if let Some((old, current)) = &stale {
-            planned
-                .match_notes
-                .push(format!("rebased: {old} -> {current}"));
-        }
-        if !planned.errors.is_empty() {
-            if stale.is_none() {
-                let rev = agyrs_core::rev::content_rev(&normalized_original);
-                for err in &mut planned.errors {
-                    err.insert_str(
-                        err.find('\n').unwrap_or(err.len()),
-                        &format!(" [rev:{rev}]"),
-                    );
-                }
-            }
-            return Err(planned.errors);
-        }
-        planned
+        resolve_symbol_spans(src_path, &normalized_original, item, options)?
     };
+    let hunks = scoped_hunks(src_path, &normalized_original, item, options)?;
+    let mut planned = plan_hunks_for_content(
+        &normalized_original,
+        &hunks,
+        &item.rel_path,
+        stale.as_ref().map(|(_, rev)| rev.as_str()),
+        options.strict_rev,
+        symbol_spans,
+    );
+    if let Some((old, current)) = &stale {
+        planned
+            .match_notes
+            .push(format!("rebased: {old} -> {current}"));
+    }
+    if !planned.errors.is_empty() {
+        if stale.is_none() {
+            let rev = agyrs_core::rev::content_rev(&normalized_original);
+            for err in &mut planned.errors {
+                err.insert_str(
+                    err.find('\n').unwrap_or(err.len()),
+                    &format!(" [rev:{rev}]"),
+                );
+            }
+        }
+        return Err(planned.errors);
+    }
 
     let normalized_unchanged = planned.new_normalized == normalized_original;
     let (new_bytes, is_no_op) = if !normalized_unchanged {
