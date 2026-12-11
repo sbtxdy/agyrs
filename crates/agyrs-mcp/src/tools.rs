@@ -634,7 +634,10 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         s_bool("Allow create to overwrite."),
     );
     edit_item_props.insert("expected_rev".into(), s_str("12-hex rev for CAS check."));
-    edit_item_props.insert("patch".into(), s_str("Single-file unified diff."));
+    edit_item_props.insert(
+        "patch".into(),
+        s_str("Single-file diff; prefer count-free @@ or @@ <anchor> headers."),
+    );
     edit_item_props.insert("delete".to_string(), s_bool("Delete file at path."));
     edit_item_props.insert("rename_to".to_string(), s_str("Rename/move destination."));
     edit_item_props.insert(

@@ -34,7 +34,7 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn is_anchor_prefix_match(file_body: &str, anchor_body: &str) -> bool {
+pub(crate) fn is_anchor_prefix_match(file_body: &str, anchor_body: &str) -> bool {
     if file_body == anchor_body {
         return true;
     }

@@ -14,8 +14,8 @@ Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/
 - **Modes** (flat `target`+`replacement` and `hunks[]` are mutually exclusive per file entry):
   - **Flat / `hunks[]`**: exact literal or `regex: true` (`$1`/`\1`), `end_target` whole-line range, `insert: "before" | "after"` whole lines, `start_line`/`end_line`, `ignore_indentation: true`.
   - **Symbol edits**: `replace_symbol: "<Name>"` (+ `replacement`) replaces an AST symbol directly, and `insert_symbol: "<Name>"` (+ `insert: "before" | "after"`, `replacement`) inserts around it (do not combine with `symbol` or `hunks[]`; use `symbol: "Type::method"` only to scope `target`+`replacement` hunks).
-  - **`patch`**: single-file unified diff (`@@ @@` anchors unique context without line counts).
-  - **Lifecycle ops**: `create`, `overwrite: true`, `delete: true`, `rename_to`.
+  - **`patch`**: single-file diff (prefer count-free `@@` / `@@ <anchor>` / `@@ @@` headers; supports optional `ignore_indentation: true` for deterministic whitespace/indent fallback).
+  - **Lifecycle ops**: `create`, `overwrite: true` (emits a non-blocking warning when shrinking large files or adding truncation placeholders), `delete: true`, `rename_to`.
 - **Safety & formatting**:
   - `expected_rev`: 12-hex rev from `read_slices`/`batch_search`; unique stale hunks auto-rebase unless `strict_rev: true`.
   - `dry_run: true` + `show_diff: true`: preview before committing `>= 3` files, renames/deletes, or structural refactors.

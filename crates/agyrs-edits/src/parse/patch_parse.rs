@@ -1,9 +1,22 @@
-//! Parse a single unified diff into exact, whole-line replacements.
-use crate::types::{EditHunk, PatchAnchor};
+//! Parse a single-file unified or count-free (`@@` / `@@ <anchor>`) patch into whole-line edits.
+use crate::types::{EditHunk, PatchAnchor, PatchChange};
 
 const NO_NEWLINE: &str = r"\ No newline at end of file";
 const MULTI_FILE: &str =
     "patch contains multiple file sections; split them into separate edits[] entries";
+const BAD_HEADER: &str = "patch expected @@ -old[,len] +new[,len] @@ or @@ [anchor] header";
+
+enum PatchHeader {
+    Counted {
+        start: usize,
+        old_len: usize,
+        new_len: usize,
+    },
+    CountFree {
+        anchor: Option<String>,
+        required: bool,
+    },
+}
 
 fn parse_range(field: &str, sign: char) -> Option<(usize, usize)> {
     let range = field.strip_prefix(sign)?;
@@ -21,6 +34,52 @@ fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
     let (start, old_len) = parse_range(old, '-')?;
     let (_, new_len) = parse_range(new, '+')?;
     Some((start, old_len, new_len))
+}
+
+fn looks_like_malformed_counted_header(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    let before_close = trimmed.split_once(" @@").map_or(trimmed, |(left, _)| left);
+    (trimmed.contains(" @@") && (before_close.starts_with('-') || before_close.starts_with('+')))
+        || (before_close.starts_with('-')
+            && before_close
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_digit)
+            && before_close.contains(" +"))
+}
+
+fn parse_header(line: &str) -> Result<PatchHeader, &'static str> {
+    if line == "@@" || line == "@@ @@" {
+        return Ok(PatchHeader::CountFree {
+            anchor: None,
+            required: false,
+        });
+    }
+    if let Some(rest) = line.strip_prefix("@@ @@ ") {
+        let trimmed = rest.trim();
+        return Ok(PatchHeader::CountFree {
+            anchor: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            required: false,
+        });
+    }
+    if let Some((start, old_len, new_len)) = hunk_header(line) {
+        return Ok(PatchHeader::Counted {
+            start,
+            old_len,
+            new_len,
+        });
+    }
+    if let Some(rest) = line.strip_prefix("@@ ") {
+        if looks_like_malformed_counted_header(rest) {
+            return Err(BAD_HEADER);
+        }
+        let trimmed = rest.trim();
+        return Ok(PatchHeader::CountFree {
+            anchor: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            required: !trimmed.is_empty(),
+        });
+    }
+    Err(BAD_HEADER)
 }
 
 fn is_git_extended_header(line: &str) -> bool {
@@ -67,13 +126,36 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
         if header.starts_with("--- ") || header.starts_with("diff --git ") {
             return Err(MULTI_FILE.into());
         }
-        let bounds = if header == "@@ @@" || header.starts_with("@@ @@ ") {
-            None
-        } else {
-            Some(
-                hunk_header(header)
-                    .ok_or("patch expected @@ -old[,len] +new[,len] @@ or @@ @@ header")?,
-            )
+        let mut context_anchors = Vec::new();
+        let mut anchors_required = false;
+        let bounds = match parse_header(header)? {
+            PatchHeader::Counted {
+                start,
+                old_len,
+                new_len,
+            } => Some((start, old_len, new_len)),
+            PatchHeader::CountFree { anchor, required } => {
+                anchors_required = required;
+                if let Some(a) = anchor {
+                    context_anchors.push(a);
+                }
+                while let Some(&next) = lines.peek() {
+                    if let Ok(PatchHeader::CountFree {
+                        anchor: next_anchor,
+                        required: next_req,
+                    }) = parse_header(next)
+                    {
+                        lines.next();
+                        anchors_required |= next_req;
+                        if let Some(a) = next_anchor {
+                            context_anchors.push(a);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                None
+            }
         };
         if matches!(bounds, Some((_, 0, _))) {
             return Err("patch needs context or a deleted line to anchor each hunk".into());
@@ -81,7 +163,7 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
         let (mut old, mut new) = (String::new(), String::new());
         let (mut old_count, mut new_count) = (0, 0);
         let mut changes = Vec::new();
-        let mut change_start = None;
+        let mut change_start: Option<(usize, usize, usize)> = None;
         loop {
             if let Some((_, old_len, new_len)) = bounds {
                 if old_count == old_len && new_count == new_len {
@@ -126,11 +208,15 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
                 _ => return Err("patch hunk body or declared line counts are invalid".into()),
             };
             if use_old && use_new {
-                if let Some((old_start, new_start)) = change_start.take() {
-                    changes.push((old_start..old.len(), new_start..new.len()));
+                if let Some((old_start, new_start, old_line_start)) = change_start.take() {
+                    changes.push(PatchChange {
+                        old_bytes: old_start..old.len(),
+                        new_bytes: new_start..new.len(),
+                        old_lines: old_line_start..old_count,
+                    });
                 }
             } else {
-                change_start.get_or_insert((old.len(), new.len()));
+                change_start.get_or_insert((old.len(), new.len(), old_count));
             }
             let at_eof = lines.next_if(|s| *s == NO_NEWLINE).is_some();
             for (include, buf, count, limit, eof) in [
@@ -165,12 +251,18 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
         if old.is_empty() {
             return Err("patch has no source text to anchor the hunk".into());
         }
-        if let Some((old_start, new_start)) = change_start {
-            changes.push((old_start..old.len(), new_start..new.len()));
+        if let Some((old_start, new_start, old_line_start)) = change_start {
+            changes.push(PatchChange {
+                old_bytes: old_start..old.len(),
+                new_bytes: new_start..new.len(),
+                old_lines: old_line_start..old_count,
+            });
         }
         hunks.push(EditHunk {
             patch_anchor: Some(PatchAnchor {
                 old_start: bounds.map(|(start, _, _)| start),
+                context_anchors,
+                anchors_required,
                 changes,
             }),
             target: old,

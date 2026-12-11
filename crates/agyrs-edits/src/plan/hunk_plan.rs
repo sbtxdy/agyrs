@@ -5,7 +5,7 @@ use crate::plan::closest_region::{
     TargetMissHintContext, build_target_miss_hint, find_closest_region_inline_diff,
 };
 use crate::plan::diagnostics::{
-    compute_line_starts, detect_eof_trailing_newline_mismatch_hint,
+    compute_line_starts, detect_eof_trailing_newline_mismatch_hint, detect_whitespace_mismatch,
     detect_whitespace_mismatch_exact, format_ambiguous_match_snippets, format_match_line_range,
     get_content_line_count, get_line_window_offsets, offset_to_line,
 };
@@ -141,16 +141,27 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>, global_offsets: &
     })
 }
 
-fn build_exact_not_found_hints(ctx: &HunkMatchContext<'_>) -> String {
+fn build_exact_not_found_hints(ctx: &HunkMatchContext<'_>, suggest_ignore_indent: bool) -> String {
     let ws_hint = if !ctx.hunk.ignore_indentation {
-        detect_whitespace_mismatch_exact(
-            ctx.normalized_content,
-            ctx.norm_target,
-            0,
-            ctx.normalized_content.len(),
-            false,
-            ctx.line_starts,
-        )
+        if suggest_ignore_indent {
+            detect_whitespace_mismatch(
+                ctx.normalized_content,
+                ctx.norm_target,
+                0,
+                ctx.normalized_content.len(),
+                false,
+                ctx.line_starts,
+            )
+        } else {
+            detect_whitespace_mismatch_exact(
+                ctx.normalized_content,
+                ctx.norm_target,
+                0,
+                ctx.normalized_content.len(),
+                false,
+                ctx.line_starts,
+            )
+        }
     } else {
         None
     }
@@ -318,8 +329,8 @@ fn resolve_single_hunk(
     if !stale && let Some(raw_end_target) = ctx.hunk.end_target.as_deref() {
         return match_anchored_range_hunk(ctx, raw_end_target);
     }
-    let outcome = if stale || ctx.hunk.patch_anchor.is_some() {
-        crate::plan::strict_match::match_exact(ctx, stale)
+    let outcome = if stale {
+        crate::plan::strict_match::match_exact(ctx, true)
     } else if ctx.hunk.regex {
         match_regex_hunk(ctx)
     } else {
@@ -472,6 +483,11 @@ fn hunk_matches_prior_replacement(
     false
 }
 
+struct PlannedSpan {
+    span: MatchSpan,
+    patch_changes: Option<Vec<MatchSpan>>,
+}
+
 pub(crate) fn plan_hunks_for_content(
     normalized_content: &str,
     hunks: &[EditHunk],
@@ -480,7 +496,8 @@ pub(crate) fn plan_hunks_for_content(
     strict_rev: bool,
 ) -> HunkPlanResult {
     let line_starts = compute_line_starts(normalized_content);
-    let mut spans = Vec::new();
+    let mut planned_spans: Vec<PlannedSpan> = Vec::new();
+    let mut prior_spans: Vec<MatchSpan> = Vec::new();
     let mut errors = Vec::new();
     let mut match_notes = Vec::new();
 
@@ -567,19 +584,54 @@ pub(crate) fn plan_hunks_for_content(
             has_range,
             range_note: &range_note,
         };
-        match resolve_single_hunk(&ctx, stale_rev.is_some(), strict_rev) {
-            SingleHunkOutcome::Matched {
-                spans: matched,
-                notes,
-            } => {
-                spans.extend(matched);
+        let outcome: Result<(Vec<PlannedSpan>, Vec<String>), String> =
+            if hunk.patch_anchor.is_some() {
+                match crate::plan::strict_match::match_patch(&ctx, stale_rev.is_some()) {
+                    crate::plan::strict_match::PatchMatchOutcome::Matched {
+                        full_span,
+                        change_spans,
+                        notes,
+                    } => Ok((
+                        vec![PlannedSpan {
+                            span: full_span,
+                            patch_changes: Some(change_spans),
+                        }],
+                        notes,
+                    )),
+                    crate::plan::strict_match::PatchMatchOutcome::Error(err) => Err(err),
+                }
+            } else {
+                match resolve_single_hunk(&ctx, stale_rev.is_some(), strict_rev) {
+                    SingleHunkOutcome::Matched { spans, notes } => Ok((
+                        spans
+                            .into_iter()
+                            .map(|span| PlannedSpan {
+                                span,
+                                patch_changes: None,
+                            })
+                            .collect(),
+                        notes,
+                    )),
+                    SingleHunkOutcome::Error(err) => Err(err),
+                }
+            };
+        match outcome {
+            Ok((matched, notes)) => {
+                for entry in matched {
+                    if let Some(changes) = &entry.patch_changes {
+                        prior_spans.extend(changes.iter().cloned());
+                    } else {
+                        prior_spans.push(entry.span.clone());
+                    }
+                    planned_spans.push(entry);
+                }
                 for note in notes {
                     if !match_notes.contains(&note) {
                         match_notes.push(note);
                     }
                 }
             }
-            SingleHunkOutcome::Error(mut err) => {
+            Err(mut err) => {
                 if let Some(rev) = stale_rev {
                     let near = hunk
                         .patch_anchor
@@ -592,7 +644,7 @@ pub(crate) fn plan_hunks_for_content(
                         near,
                     );
                     let mismatch_hints = if err.contains("exact target text not found") {
-                        build_exact_not_found_hints(&ctx)
+                        build_exact_not_found_hints(&ctx, false)
                     } else {
                         String::new()
                     };
@@ -603,7 +655,7 @@ pub(crate) fn plan_hunks_for_content(
                             .patch_anchor
                             .as_ref()
                             .and_then(|anchor| anchor.old_start);
-                        let mismatch_hints = build_exact_not_found_hints(&ctx);
+                        let mismatch_hints = build_exact_not_found_hints(&ctx, true);
                         let snippet = crate::plan::closest_region::revision_context(
                             normalized_content,
                             &norm_target,
@@ -614,7 +666,7 @@ pub(crate) fn plan_hunks_for_content(
                     if idx > 0
                         && hunk_matches_prior_replacement(
                             normalized_content,
-                            &spans,
+                            &prior_spans,
                             hunk,
                             &norm_target,
                             &err,
@@ -633,10 +685,11 @@ pub(crate) fn plan_hunks_for_content(
         return HunkPlanResult::failed(normalized_content, errors);
     }
 
-    spans.sort_by_key(|s| (s.start, s.end, s.hunk_index));
+    planned_spans.sort_by_key(|p| (p.span.start, p.span.end, p.span.hunk_index));
 
     let (mut prev_max_end, mut prev_max_hunk) = (0usize, 0usize);
-    for (i, curr) in spans.iter().enumerate() {
+    for (i, entry) in planned_spans.iter().enumerate() {
+        let curr = &entry.span;
         if i > 0 && curr.start < prev_max_end {
             let line = offset_to_line(&line_starts, curr.start);
             errors.push(format!(
@@ -657,24 +710,14 @@ pub(crate) fn plan_hunks_for_content(
 
     // Keep whole-context spans for ambiguity and overlap checks. Only changed
     // line runs need encoding, so adjacent mixed CRLF/LF context stays byte-identical.
-    let applied_matches = spans.len();
-    if hunks.iter().any(|h| h.patch_anchor.is_some()) {
-        let mut changes = Vec::new();
-        for span in spans {
-            if let Some(anchor) = &hunks[span.hunk_index].patch_anchor {
-                for (old, new) in &anchor.changes {
-                    changes.push(MatchSpan {
-                        start: span.start + old.start,
-                        end: span.start + old.end,
-                        replacement: span.replacement[new.clone()].to_string(),
-                        hunk_index: span.hunk_index,
-                    });
-                }
-            } else {
-                changes.push(span);
-            }
+    let applied_matches = planned_spans.len();
+    let mut spans = Vec::with_capacity(planned_spans.len());
+    for entry in planned_spans {
+        if let Some(changes) = entry.patch_changes {
+            spans.extend(changes);
+        } else {
+            spans.push(entry.span);
         }
-        spans = changes;
     }
     let mut out = String::with_capacity(normalized_content.len());
     let mut cursor = 0usize;

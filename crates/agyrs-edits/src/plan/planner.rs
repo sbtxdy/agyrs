@@ -682,6 +682,102 @@ fn inspect_existing_create_target(
     })
 }
 
+const OVERWRITE_PLACEHOLDER_MIN_OLD_LINES: usize = 30;
+const OVERWRITE_PLACEHOLDER_MIN_DROP_LINES: usize = 10;
+const OVERWRITE_SHRINK_MIN_OLD_LINES: usize = 100;
+
+fn is_truncation_placeholder_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed == "..." || trimmed == "…" {
+        return true;
+    }
+    let body = if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("/*") {
+        rest.strip_suffix("*/").unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix('*')
+        && rest.starts_with([' ', '\t'])
+    {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("--") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("<!--") {
+        rest.strip_suffix("-->").unwrap_or(rest)
+    } else if let Some(rest) = trimmed.strip_prefix(';') {
+        rest
+    } else {
+        return false;
+    }
+    .trim();
+
+    if body == "..." || body == "…" {
+        return true;
+    }
+    if !(body.contains("...") || body.contains('…')) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    [
+        "rest of",
+        "existing",
+        "unchanged",
+        "omitted",
+        "remaining",
+        "same as before",
+        "keep ",
+        "more code",
+        "other ",
+        "previous",
+        "truncat",
+        "elided",
+        "snip",
+        "其余",
+        "省略",
+        "保持不变",
+        "同上",
+        "以下略",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn detect_overwrite_truncation_warning(old_text: &str, new_text: &str) -> Option<String> {
+    let old_lines = count_lines(old_text);
+    let new_lines = count_lines(new_text);
+    if new_lines >= old_lines {
+        return None;
+    }
+    let dropped = old_lines - new_lines;
+    if old_lines >= OVERWRITE_PLACEHOLDER_MIN_OLD_LINES
+        && dropped >= OVERWRITE_PLACEHOLDER_MIN_DROP_LINES
+        && new_lines.saturating_mul(5) <= old_lines.saturating_mul(4)
+    {
+        let existing: HashSet<&str> = old_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| is_truncation_placeholder_line(l))
+            .collect();
+        let has_new_placeholder = new_text
+            .lines()
+            .map(str::trim)
+            .any(|l| is_truncation_placeholder_line(l) && !existing.contains(l));
+        if has_new_placeholder {
+            return Some(format!(
+                "warning: overwrite shrank {old_lines}->{new_lines} lines with truncation placeholder; verify no unintended truncation"
+            ));
+        }
+    }
+    if old_lines >= OVERWRITE_SHRINK_MIN_OLD_LINES && new_lines.saturating_mul(2) < old_lines {
+        let drop_pct = (dropped * 100) / old_lines;
+        return Some(format!(
+            "warning: overwrite shrank {old_lines}->{new_lines} lines (-{drop_pct}%); verify no unintended truncation"
+        ));
+    }
+    None
+}
+
 pub(crate) fn plan_create_entry(
     item: &MergedEditEntry,
     plans: &mut Vec<PlannedWrite>,
@@ -759,6 +855,12 @@ pub(crate) fn plan_create_entry(
     plan.line_delta = count_lines(create_body) as isize - old_lines;
     plan.created = !info.exists;
     plan.replace_symlink_entry = true;
+    if info.exists
+        && let Some(ref old) = old_text
+        && let Some(warn) = detect_overwrite_truncation_warning(old, create_body)
+    {
+        plan.match_notes.push(warn);
+    }
     plan.diff_old_text = info.exists.then_some(old_text).flatten();
     plan.diff_new_text = Some(create_body.to_string());
     plans.push(plan);

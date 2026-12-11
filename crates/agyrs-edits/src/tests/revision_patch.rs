@@ -963,15 +963,15 @@ async fn patch_mismatch_without_expected_rev_emits_exact_diagnostics_and_context
     let orig = "fn main() {\n\tlet count = 2;\n}\n";
     fs::write(&path, orig).expect("seed app.rs");
 
-    // 1. Whitespace mismatch emits `Whitespace mismatch` + `Current lines` without `ignore_indentation: true`.
+    // 1. Whitespace mismatch emits `Whitespace mismatch` + `Current lines` and suggests `ignore_indentation: true`.
     let ws_patch = "@@ -1,3 +1,3 @@\n fn main() {\n-    let count = 2;\n+    let count = 3;\n }\n";
     let ws_err = apply(&dir, json!({"path": "app.rs", "patch": ws_patch})).await;
     assert!(
         ws_err.is_error
             && ws_err.text.contains("Whitespace mismatch")
             && ws_err.text.contains("Current lines")
-            && !ws_err.text.contains("ignore_indentation: true"),
-        "expected patch whitespace mismatch diagnostic without ignore_indentation hint, got: {}",
+            && ws_err.text.contains("ignore_indentation: true"),
+        "expected patch whitespace mismatch diagnostic with ignore_indentation hint, got: {}",
         ws_err.text
     );
 
@@ -1136,4 +1136,504 @@ async fn symbol_scope_outside_match_diagnostics_omit_start_end_line_advice() {
         manual_range_miss.text
     );
     assert_eq!(fs::read_to_string(&path).expect("unchanged"), source);
+}
+
+#[tokio::test]
+async fn codex_style_count_free_patch_and_nested_context_anchors() {
+    let dir = TestDir::new("codex-patch-anchors");
+    let path = dir.path().join("lib.rs");
+    let source = concat!(
+        "struct A;\n",
+        "struct B;\n",
+        "impl A {\n",
+        "    fn f() {\n",
+        "        same();\n",
+        "    }\n",
+        "    fn g() {\n",
+        "        same();\n",
+        "    }\n",
+        "}\n",
+        "impl B {\n",
+        "    fn f() {\n",
+        "        same();\n",
+        "        only_b();\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&path, source).expect("seed lib.rs");
+
+    // 1. Nested `@@ impl B` + `@@ fn f()` anchors disambiguate `same()` without line counts.
+    let nested = apply(
+        &dir,
+        json!({
+            "path": "lib.rs",
+            "patch": "@@ impl B\n@@ fn f()\n-        same();\n+        done_b();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !nested.is_error,
+        "nested anchor patch failed: {}",
+        nested.text
+    );
+    assert!(
+        fs::read_to_string(&path)
+            .expect("read")
+            .contains("impl B {\n    fn f() {\n        done_b();\n"),
+        "expected impl B::f updated"
+    );
+
+    // 2. Single-level `@@ impl A` stays bounded to impl A and refuses to cross into impl B.
+    let cross_block = apply(
+        &dir,
+        json!({
+            "path": "lib.rs",
+            "patch": "@@ impl A\n-        only_b();\n+        oops();\n"
+        }),
+    )
+    .await;
+    assert!(
+        cross_block.is_error && cross_block.text.contains("within patch anchor 'impl A'"),
+        "anchor must not cross into another block: {}",
+        cross_block.text
+    );
+
+    // 3. Ambiguity inside an anchor block (`same()` appears in both A::f and A::g) is still rejected.
+    let ambig_in_block = apply(
+        &dir,
+        json!({
+            "path": "lib.rs",
+            "patch": "@@ impl A\n-        same();\n+        oops();\n"
+        }),
+    )
+    .await;
+    assert!(
+        ambig_in_block.is_error && ambig_in_block.text.contains("ambiguous"),
+        "ambiguous match inside anchor must fail: {}",
+        ambig_in_block.text
+    );
+
+    // 4. Bare `@@` works for unique hunks, and missing explicit `@@ <anchor>` fails cleanly.
+    let bare = apply(
+        &dir,
+        json!({
+            "path": "lib.rs",
+            "patch": "@@\n-        only_b();\n+        updated_b();\n"
+        }),
+    )
+    .await;
+    assert!(!bare.is_error, "bare @@ patch failed: {}", bare.text);
+
+    let missing_anchor = apply(
+        &dir,
+        json!({
+            "path": "lib.rs",
+            "patch": "@@ impl NonExistent\n-        updated_b();\n+        oops();\n"
+        }),
+    )
+    .await;
+    assert!(
+        missing_anchor.is_error
+            && missing_anchor
+                .text
+                .contains("patch anchor 'impl NonExistent' not found"),
+        "missing explicit anchor must fail: {}",
+        missing_anchor.text
+    );
+
+    // 5. Soft `@@ @@ <note>` stays backward-compatible when the hunk body is globally unique.
+    let soft_note = apply(
+        &dir,
+        json!({
+            "path": "lib.rs",
+            "patch": "@@ @@ descriptive note not in file\n-        updated_b();\n+        final_b();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !soft_note.is_error,
+        "soft @@ @@ note should still allow globally unique hunk: {}",
+        soft_note.text
+    );
+
+    // 6. Malformed counted headers are still rejected instead of treated as anchors.
+    for bad in [
+        "@@ -1,abc +1,1 @@\n-struct A;\n+struct X;\n",
+        "@@ -1 +1\n-struct A;\n+struct X;\n",
+    ] {
+        let err = apply(&dir, json!({"path": "lib.rs", "patch": bad})).await;
+        assert!(err.is_error, "malformed counted header must fail: {bad}");
+    }
+
+    // 7. Stale expected_rev ignores `@@ <anchor>` disambiguation and enforces globally unique context.
+    let stale_ambig = apply(
+        &dir,
+        json!({
+            "path": "lib.rs",
+            "expected_rev": "000000000000",
+            "patch": "@@ impl A\n@@ fn g()\n-        same();\n+        stale_oops();\n"
+        }),
+    )
+    .await;
+    assert!(
+        stale_ambig.is_error && stale_ambig.text.contains("ambiguous"),
+        "stale rev must not rely on anchor disambiguation: {}",
+        stale_ambig.text
+    );
+}
+
+#[tokio::test]
+async fn codex_patch_anchors_support_ini_markdown_and_allman_blocks() {
+    let dir = TestDir::new("codex-patch-block-kinds");
+
+    // INI sections
+    let ini = dir.path().join("cfg.ini");
+    fs::write(&ini, "[primary]\ntimeout=30\n\n[secondary]\ntimeout=30\n").expect("write ini");
+    let out = apply(
+        &dir,
+        json!({"path": "cfg.ini", "patch": "@@ [primary]\n-timeout=30\n+timeout=60\n"}),
+    )
+    .await;
+    assert!(!out.is_error, "ini anchor failed: {}", out.text);
+    assert_eq!(
+        fs::read_to_string(&ini).expect("read ini"),
+        "[primary]\ntimeout=60\n\n[secondary]\ntimeout=30\n"
+    );
+
+    // Markdown headings
+    let md = dir.path().join("doc.md");
+    fs::write(&md, "## Alpha\nstatus: draft\n\n## Beta\nstatus: draft\n").expect("write md");
+    let out = apply(
+        &dir,
+        json!({"path": "doc.md", "patch": "@@ ## Alpha\n-status: draft\n+status: final\n"}),
+    )
+    .await;
+    assert!(!out.is_error, "markdown anchor failed: {}", out.text);
+    assert_eq!(
+        fs::read_to_string(&md).expect("read md"),
+        "## Alpha\nstatus: final\n\n## Beta\nstatus: draft\n"
+    );
+
+    // Allman-style C blocks
+    let c_file = dir.path().join("demo.c");
+    fs::write(
+        &c_file,
+        "void foo()\n{\n    work();\n}\nvoid bar()\n{\n    work();\n}\n",
+    )
+    .expect("write c");
+    let out = apply(
+        &dir,
+        json!({"path": "demo.c", "patch": "@@ void foo()\n-    work();\n+    fast_work();\n"}),
+    )
+    .await;
+    assert!(!out.is_error, "Allman anchor failed: {}", out.text);
+    assert_eq!(
+        fs::read_to_string(&c_file).expect("read c"),
+        "void foo()\n{\n    fast_work();\n}\nvoid bar()\n{\n    work();\n}\n"
+    );
+
+    // Multiline Rust and Python function signatures stay bounded to their own bodies.
+    let rs_sig = dir.path().join("sig.rs");
+    fs::write(
+        &rs_sig,
+        concat!(
+            "fn alpha<T>(\n",
+            "    a: T,\n",
+            ")\n",
+            "where\n",
+            "    T: Copy,\n",
+            "{\n",
+            "    same();\n",
+            "}\n",
+            "fn beta(\n",
+            "    b: usize,\n",
+            ") -> usize {\n",
+            "    same();\n",
+            "    b\n",
+            "}\n",
+        ),
+    )
+    .expect("write sig.rs");
+    let out = apply(
+        &dir,
+        json!({"path": "sig.rs", "patch": "@@ fn alpha<T>(\n-    same();\n+    alpha_work();\n"}),
+    )
+    .await;
+    assert!(
+        !out.is_error,
+        "multiline Rust sig anchor failed: {}",
+        out.text
+    );
+    let sig_content = fs::read_to_string(&rs_sig).expect("read sig.rs");
+    assert!(
+        sig_content.contains("alpha_work();\n}\nfn beta(")
+            && sig_content.contains(") -> usize {\n    same();\n"),
+        "expected only alpha body updated:\n{sig_content}"
+    );
+
+    let py_sig = dir.path().join("sig.py");
+    fs::write(
+        &py_sig,
+        concat!(
+            "def first(\n",
+            "    x: int,\n",
+            ") -> int:\n",
+            "    return x\n",
+            "\n",
+            "def second(\n",
+            "    x: int,\n",
+            ") -> int:\n",
+            "    return x\n",
+        ),
+    )
+    .expect("write sig.py");
+    let out = apply(
+        &dir,
+        json!({"path": "sig.py", "patch": "@@ def first(\n-    return x\n+    return x + 1\n"}),
+    )
+    .await;
+    assert!(
+        !out.is_error,
+        "multiline Python sig anchor failed: {}",
+        out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&py_sig).expect("read sig.py"),
+        "def first(\n    x: int,\n) -> int:\n    return x + 1\n\ndef second(\n    x: int,\n) -> int:\n    return x\n"
+    );
+}
+
+#[tokio::test]
+async fn patch_opt_in_ignore_indentation_handles_trailing_ws_reindent_and_preserves_context() {
+    let dir = TestDir::new("patch-ignore-indent");
+
+    // 1. Trailing whitespace fallback preserves unedited context bytes and CRLF.
+    let ws_file = dir.path().join("ws.txt");
+    fs::write(&ws_file, b"keep  \r\nold   \r\nend\t\r\n").expect("write ws");
+    let patch_tw = "@@\n keep\n-old\n+new\n end\n";
+    let strict_err = apply(&dir, json!({"path": "ws.txt", "patch": patch_tw})).await;
+    assert!(strict_err.is_error, "default patch must stay exact");
+    let tw_ok = apply(
+        &dir,
+        json!({"path": "ws.txt", "patch": patch_tw, "ignore_indentation": true}),
+    )
+    .await;
+    assert!(
+        !tw_ok.is_error && tw_ok.text.contains("[trailing-ws normalized]"),
+        "opt-in trailing-ws patch failed: {}",
+        tw_ok.text
+    );
+    assert_eq!(
+        fs::read(&ws_file).expect("read ws"),
+        b"keep  \r\nnew\r\nend\t\r\n"
+    );
+
+    // 2. Indentation re-indent works for modified lines and pure insertions, preserving untouched context.
+    let rs_file = dir.path().join("app.rs");
+    fs::write(
+        &rs_file,
+        "fn main() {\r\n\tif ok {\r\n\t\told_call();\r\n\t\tkeep();\r\n\t}\r\n}\r\n",
+    )
+    .expect("write rs");
+    let space_patch = concat!(
+        "@@ fn main()\n",
+        "   if ok {\n",
+        "-    old_call();\n",
+        "+    new_call();\n",
+        "+    extra_call();\n",
+        "     keep();\n",
+        "   }\n",
+    );
+    let indent_ok = apply(
+        &dir,
+        json!({"path": "app.rs", "patch": space_patch, "ignore_indentation": true}),
+    )
+    .await;
+    assert!(
+        !indent_ok.is_error && indent_ok.text.contains("[indent-adjusted]"),
+        "opt-in indent patch failed: {}",
+        indent_ok.text
+    );
+    assert_eq!(
+        fs::read(&rs_file).expect("read rs"),
+        b"fn main() {\r\n\tif ok {\r\n\t\tnew_call();\r\n\t\textra_call();\r\n\t\tkeep();\r\n\t}\r\n}\r\n"
+    );
+
+    // Pure insertion in 4-space file using 2-space patch re-indents from adjacent context.
+    let ins_file = dir.path().join("ins.rs");
+    fs::write(
+        &ins_file,
+        "fn run() {\n    if ok {\n        keep();\n    }\n}\n",
+    )
+    .expect("write ins");
+    let ins_patch = "@@\n   if ok {\n+    added();\n     keep();\n   }\n";
+    let ins_ok = apply(
+        &dir,
+        json!({"path": "ins.rs", "patch": ins_patch, "ignore_indentation": true}),
+    )
+    .await;
+    assert!(
+        !ins_ok.is_error && ins_ok.text.contains("[indent-adjusted]"),
+        "pure insertion reindent patch failed: {}",
+        ins_ok.text
+    );
+    assert_eq!(
+        fs::read_to_string(&ins_file).expect("read ins"),
+        "fn run() {\n    if ok {\n        added();\n        keep();\n    }\n}\n"
+    );
+
+    // 3. Stale expected_rev + patch + ignore_indentation: true is strictly rejected.
+    let stale_err = apply(
+        &dir,
+        json!({
+            "path": "ins.rs",
+            "expected_rev": "000000000000",
+            "patch": ins_patch,
+            "ignore_indentation": true
+        }),
+    )
+    .await;
+    assert!(
+        stale_err.is_error && stale_err.text.contains("ignore_indentation"),
+        "stale rev must reject patch ignore_indentation: {}",
+        stale_err.text
+    );
+
+    // 4. Other flat hunk keys remain exclusive with patch, and non-bool ignore_indentation fails cleanly.
+    let bad_combo = apply(
+        &dir,
+        json!({"path": "ins.rs", "patch": ins_patch, "regex": true}),
+    )
+    .await;
+    assert!(
+        bad_combo.is_error && bad_combo.text.contains("'patch' is exclusive"),
+        "patch + regex must fail: {}",
+        bad_combo.text
+    );
+    let bad_type = apply(
+        &dir,
+        json!({"path": "ins.rs", "patch": ins_patch, "ignore_indentation": "yes"}),
+    )
+    .await;
+    assert!(
+        bad_type.is_error
+            && bad_type
+                .text
+                .contains("'ignore_indentation' must be a boolean"),
+        "non-bool ignore_indentation must fail: {}",
+        bad_type.text
+    );
+}
+
+#[tokio::test]
+async fn overwrite_emits_non_blocking_truncation_warning_without_false_positives() {
+    let dir = TestDir::new("overwrite-truncation-warn");
+
+    // 1. Large file (>=100 lines) shrunk by >50% emits non-blocking warning in dry_run and apply.
+    let big = dir.path().join("big.rs");
+    let big_src: String = (1..=120).map(|i| format!("let x_{i} = {i};\n")).collect();
+    fs::write(&big, &big_src).expect("seed big.rs");
+    let short_src: String = (1..=30).map(|i| format!("let x_{i} = {i};\n")).collect();
+    let dry = run_apply_edits(
+        json!({
+            "dry_run": true,
+            "edits": [{"path": "big.rs", "create": short_src, "overwrite": true}]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(
+        !dry.is_error
+            && dry
+                .text
+                .contains("warning: overwrite shrank 120->30 lines (-75%)"),
+        "expected dry_run shrink warning: {}",
+        dry.text
+    );
+    let applied = apply(
+        &dir,
+        json!({"path": "big.rs", "create": short_src, "overwrite": true}),
+    )
+    .await;
+    assert!(
+        !applied.is_error
+            && applied
+                .text
+                .contains("warning: overwrite shrank 120->30 lines (-75%)"),
+        "expected non-blocking shrink warning: {}",
+        applied.text
+    );
+    assert_eq!(fs::read_to_string(&big).expect("written"), short_src);
+
+    // 2. Medium file (>=30 lines) shrunk with newly added ellipsis placeholder comment warns.
+    let med = dir.path().join("med.ts");
+    let med_src: String = (1..=40)
+        .map(|i| format!("export const v{i} = {i};\n"))
+        .collect();
+    fs::write(&med, &med_src).expect("seed med.ts");
+    let truncated =
+        "export const v1 = 1;\n// ... rest of existing code unchanged\nexport const v40 = 40;\n";
+    let ph_warn = apply(
+        &dir,
+        json!({"path": "med.ts", "create": truncated, "overwrite": true}),
+    )
+    .await;
+    assert!(
+        !ph_warn.is_error
+            && ph_warn
+                .text
+                .contains("warning: overwrite shrank 40->3 lines with truncation placeholder"),
+        "expected placeholder truncation warning: {}",
+        ph_warn.text
+    );
+
+    // 3. No false positives: pre-existing placeholder, moderate shrink, small file, or brand-new file.
+    let existing_ph = dir.path().join("doc.rs");
+    let doc_src = format!(
+        "// ... existing example\n{}",
+        (1..=40)
+            .map(|i| format!("let a_{i} = {i};\n"))
+            .collect::<String>()
+    );
+    fs::write(&existing_ph, &doc_src).expect("seed doc.rs");
+    let no_new_ph = apply(
+        &dir,
+        json!({
+            "path": "doc.rs",
+            "create": "// ... existing example\nlet a_1 = 1;\n",
+            "overwrite": true
+        }),
+    )
+    .await;
+    assert!(
+        !no_new_ph.is_error && !no_new_ph.text.contains("warning: overwrite shrank"),
+        "pre-existing placeholder should not trigger warning: {}",
+        no_new_ph.text
+    );
+
+    let moderate = dir.path().join("moderate.rs");
+    fs::write(&moderate, &big_src).expect("seed moderate.rs");
+    let mod_new: String = (1..=80).map(|i| format!("let x_{i} = {i};\n")).collect();
+    let mod_out = apply(
+        &dir,
+        json!({"path": "moderate.rs", "create": mod_new, "overwrite": true}),
+    )
+    .await;
+    assert!(
+        !mod_out.is_error && !mod_out.text.contains("warning: overwrite shrank"),
+        "moderate shrink without placeholder should not warn: {}",
+        mod_out.text
+    );
+
+    let fresh = apply(
+        &dir,
+        json!({"path": "new.rs", "create": "// ... rest of file\n"}),
+    )
+    .await;
+    assert!(
+        !fresh.is_error && !fresh.text.contains("warning: overwrite shrank"),
+        "new file creation should never emit overwrite shrink warning: {}",
+        fresh.text
+    );
 }

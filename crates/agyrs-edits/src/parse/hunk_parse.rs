@@ -14,6 +14,7 @@ pub(crate) struct ParsedJsonEdit {
     pub(crate) path: Option<String>,
     pub(crate) expected_rev: Option<String>,
     pub(crate) patch: Option<String>,
+    pub(crate) ignore_indentation: bool,
     pub(crate) hunks: Vec<EditHunk>,
     pub(crate) create: Option<String>,
     pub(crate) overwrite: bool,
@@ -363,15 +364,27 @@ pub(crate) fn parse_and_normalize_input_edits(
                 });
             }
         }
+        let patch_ignore_indentation = if patch.is_some() {
+            parse_bool_field(entry_obj, "ignore_indentation", &mut entry_errors)
+        } else {
+            false
+        };
+        let has_patch_conflicting_flat =
+            active_flat_keys.iter().any(|k| *k != "ignore_indentation");
+        let has_effective_flat_hunk =
+            has_flat_hunk && !(patch.is_some() && !has_patch_conflicting_flat);
         if patch.is_some()
-            && (has_flat_hunk || has_patch_conflicting_hunks || create.is_some() || delete)
+            && (has_patch_conflicting_flat
+                || has_patch_conflicting_hunks
+                || create.is_some()
+                || delete)
         {
             entry_errors.push(
                 "'patch' is exclusive with flat hunk fields, 'hunks', 'create', and 'delete'"
                     .to_string(),
             );
         }
-        if has_flat_hunk && !has_symbol_op {
+        if has_effective_flat_hunk && !has_symbol_op {
             let listed_keys = active_flat_keys
                 .iter()
                 .map(|k| format!("'{k}'"))
@@ -410,7 +423,7 @@ pub(crate) fn parse_and_normalize_input_edits(
         }
         if let Some(raw_hunks) = entry_obj.get("hunks")
             && !(raw_hunks.is_null() && has_other_op)
-            && !has_flat_hunk
+            && !has_effective_flat_hunk
             && !has_symbol_op
         {
             match decode_json_array_or_corrupt(Some(raw_hunks)) {
@@ -477,6 +490,7 @@ pub(crate) fn parse_and_normalize_input_edits(
         parsed_edits.push(ParsedJsonEdit {
             path,
             patch,
+            ignore_indentation: patch_ignore_indentation,
             expected_rev,
             hunks: normalized_hunks,
             create,

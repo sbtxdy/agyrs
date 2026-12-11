@@ -410,11 +410,14 @@ fn validate_single_entry(
                 "{rel_path}: 'patch' cannot be combined with 'hunks', 'create', or 'delete'"
             ));
         }
-        (
-            crate::parse::patch_parse::parse_patch(&patch)
-                .map_err(|err| format!("{rel_path}: {err}"))?,
-            Vec::new(),
-        )
+        let mut parsed_hunks = crate::parse::patch_parse::parse_patch(&patch)
+            .map_err(|err| format!("{rel_path}: {err}"))?;
+        if entry.ignore_indentation {
+            for h in &mut parsed_hunks {
+                h.ignore_indentation = true;
+            }
+        }
+        (parsed_hunks, Vec::new())
     } else {
         (entry.hunks, Vec::new())
     };

@@ -467,6 +467,7 @@ pub fn parse_apply_edits_from_json(
             path: raw_path,
             expected_rev: entry.expected_rev,
             patch: entry.patch,
+            ignore_indentation: entry.ignore_indentation,
             hunks: entry.hunks,
             create: entry.create,
             overwrite: entry.overwrite,

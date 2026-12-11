@@ -340,7 +340,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Applies 1..=100 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
-             Each entry accepts expected_rev from read/apply. A single-file unified diff in patch replaces hunks[].\n\
+             Each entry accepts expected_rev from read/apply. A single-file diff in patch (prefer count-free @@ or @@ <anchor>, optional ignore_indentation) replaces hunks[].\n\
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\

@@ -90,12 +90,25 @@ impl InsertMode {
     }
 }
 
+/// One contiguous modified run within a parsed patch hunk.
+#[derive(Debug, Clone)]
+pub(crate) struct PatchChange {
+    pub(crate) old_bytes: std::ops::Range<usize>,
+    pub(crate) new_bytes: std::ops::Range<usize>,
+    pub(crate) old_lines: std::ops::Range<usize>,
+}
+
 /// Verified coordinates from a parsed unified diff. Context lines anchor the match
 /// but are excluded from the byte ranges written to disk.
 #[derive(Debug, Clone)]
 pub(crate) struct PatchAnchor {
     pub(crate) old_start: Option<usize>,
-    pub(crate) changes: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    /// Context anchor lines from `@@ <anchor>` / `@@ @@ <anchor>` headers (trimmed, non-empty).
+    pub(crate) context_anchors: Vec<String>,
+    /// True for Codex-style `@@ <anchor>` headers where anchors must resolve explicitly.
+    /// False for `@@ @@ <note>` headers where an unmatched trailing note falls back on unique hunks.
+    pub(crate) anchors_required: bool,
+    pub(crate) changes: Vec<PatchChange>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,6 +182,7 @@ pub struct FileEditInput {
     pub path: String,
     pub expected_rev: Option<String>,
     pub patch: Option<String>,
+    pub ignore_indentation: bool,
     pub hunks: Vec<EditHunk>,
     pub create: Option<String>,
     pub overwrite: bool,
