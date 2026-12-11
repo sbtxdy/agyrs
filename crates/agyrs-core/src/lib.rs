@@ -14,9 +14,11 @@ pub mod mcp_proto;
 pub mod paths;
 mod paths_uri;
 pub mod process;
+mod process_win_env;
 pub mod rayon_bridge;
 pub mod rev;
 pub mod spill;
+pub mod terminal_norm;
 pub mod toml;
 pub mod workspace;
 

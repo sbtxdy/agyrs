@@ -9,16 +9,16 @@ use agyrs_core::encoding::{
     BoundedTextRead, BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded,
     read_text_file_bounded_auto_gb_with_meta,
 };
-use agyrs_core::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME;
+use agyrs_core::ignore_rules::build_repo_walk_builder;
 use agyrs_core::limits::{DEFAULT_ANALYZE_MIN_MAX_CHARS, compute_default_max_chars};
 use agyrs_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, has_windows_ntfs_ads,
-    is_windows_drive_relative_path, is_windows_reserved_device_path, join_posix, parent_posix,
-    rel_posix_under, resolve_checked_path, validate_existing_dir,
+    canonicalize_best_effort, find_git_root, has_windows_ntfs_ads, is_windows_drive_relative_path,
+    is_windows_reserved_device_path, join_posix, parent_posix, rel_posix_under,
+    resolve_checked_path, validate_existing_dir,
 };
 use agyrs_core::workspace::FileFingerprint;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -312,36 +312,7 @@ where
     let canon_walk_root = canonicalize_best_effort(walk_root);
     let canon_rel_base = canonicalize_best_effort(rel_base);
     let in_git_repo = find_git_root(&canon_walk_root).is_some();
-    let walk_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
-
-    let mut builder = WalkBuilder::new(&canon_walk_root);
-    builder
-        .threads(walk_threads)
-        .max_depth(Some(MAX_WALK_DEPTH))
-        .follow_links(false)
-        .hidden(true)
-        .ignore(true)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(in_git_repo)
-        .parents(in_git_repo)
-        .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
-        .require_git(in_git_repo);
-
-    builder.filter_entry(move |entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-            let name = entry.file_name().to_string_lossy();
-            if DEFAULT_IGNORE_DIRS.contains(&name.as_ref()) {
-                return false;
-            }
-        }
-        true
-    });
+    let builder = build_repo_walk_builder(&canon_walk_root, MAX_WALK_DEPTH, in_git_repo);
 
     let collected_batches: Arc<Mutex<Vec<Vec<WalkedFile>>>> = Arc::new(Mutex::new(Vec::new()));
     let truncated = Arc::new(AtomicBool::new(false));

@@ -169,7 +169,7 @@ async fn send_invalidate_chunk(
         "cwd": cwd,
         "paths": paths,
     });
-    let mut stream = connect_endpoint(endpoint, connect_deadline).await.ok()?;
+    let mut stream = connect_named_pipe(endpoint, connect_deadline).await.ok()?;
     let rem_write = connect_deadline.saturating_duration_since(Instant::now());
     if rem_write.is_zero() {
         return None;
@@ -358,7 +358,7 @@ fn maybe_reclaim_stale_discovery(candidate: &IpcCandidate) {
     );
 }
 
-async fn connect_endpoint(
+pub async fn connect_named_pipe(
     endpoint: &str,
     deadline: Instant,
 ) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, ErrorKind> {
@@ -569,7 +569,7 @@ where
 
 async fn try_candidate(candidate: &IpcCandidate, req: IpcCallRequest<'_>) -> CandidateAttempt {
     let deadline = Instant::now() + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS);
-    let stream = match connect_endpoint(&candidate.endpoint, deadline).await {
+    let stream = match connect_named_pipe(&candidate.endpoint, deadline).await {
         Ok(s) => s,
         Err(ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
             return CandidateAttempt::DeadEndpoint;
@@ -726,7 +726,7 @@ async fn send_register_session_one(
     conversation_id: Option<&str>,
     deadline: Instant,
 ) -> bool {
-    let Ok(mut stream) = connect_endpoint(&candidate.endpoint, deadline).await else {
+    let Ok(mut stream) = connect_named_pipe(&candidate.endpoint, deadline).await else {
         return false;
     };
     let mut frame = json!({

@@ -16,13 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 const MSYS_TOOLS_BUDGET: Duration = Duration::from_millis(500);
 
-static WSL_BASH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)[\\/](?:windows[\\/](?:system32|sysnative|syswow64)|microsoft[\\/]windowsapps(?:[\\/][^\\/]+)?)[\\/]bash\.exe$",
-    )
-    .expect("valid static WSL bash regex")
-});
-
 static GIT_BIN_BASH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[\\/]git[\\/]bin[\\/]bash\.exe$").expect("valid static git bin regex")
 });
@@ -40,7 +33,7 @@ pub(super) fn invalidate_cache_by_path(target_lower: &str) {
 
 /// Returns `true` when `path` points at a Windows WSL `bash.exe` shim rather than MSYS2 git-bash.
 pub fn is_wsl_bash_path(path: &Path) -> bool {
-    WSL_BASH_RE.is_match(&path.to_string_lossy())
+    agyrs_core::process::is_wsl_bash_shim_path(path)
 }
 
 /// Returns `true` when `path` points at Git for Windows' `Git\bin\bash.exe` wrapper.

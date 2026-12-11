@@ -96,37 +96,6 @@ fn patterns() -> &'static LocationPatterns {
     })
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_file_uri_path(raw: &str) -> String {
-    if !raw.contains('%') {
-        return raw.to_string();
-    }
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            decoded.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(decoded).unwrap_or_else(|_| raw.to_string())
-}
-
 fn normalize_raw_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|c| matches!(c, '\'' | '"' | '`'));
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -140,21 +109,15 @@ fn normalize_raw_path(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("file:///") {
-        let decoded = decode_file_uri_path(rest);
-        if decoded.is_empty() || decoded.contains('\0') {
+    if lower.starts_with("file:///") {
+        if let Some(win_path) = agyrs_core::paths::file_uri_to_path(trimmed) {
+            return Some(win_path.to_string_lossy().into_owned());
+        }
+        let rest = &trimmed[8..];
+        if rest.is_empty() || rest.contains('\0') {
             return None;
         }
-        // On Windows `file:///D:/repo/a.ts` -> `D:/repo/a.ts`; on Unix preserve leading `/`.
-        let is_win_drive = decoded.as_bytes().get(1) == Some(&b':')
-            && decoded
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic);
-        if is_win_drive {
-            return Some(decoded);
-        }
-        return Some(format!("/{decoded}"));
+        return Some(format!("/{rest}"));
     }
     Some(trimmed.to_string())
 }

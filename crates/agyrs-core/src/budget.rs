@@ -677,76 +677,20 @@ pub fn clamp_output_to_bytes(mut output: ToolOutput, max_bytes: usize) -> ToolOu
     output
 }
 
-/// Matches standard ANSI CSI, OSC, and 2-byte ESC escape sequences at the start of `rest`.
-/// Returns the matched byte length (always ending on an ASCII UTF-8 boundary).
-fn match_ansi_escape_len(rest: &str) -> Option<usize> {
-    let bytes = rest.as_bytes();
-    if bytes.len() < 2 || bytes[0] != 0x1B {
-        return None;
-    }
-
-    match bytes[1] {
-        // CSI: ESC '[' [0-?]* [ -/]* [@-~]
-        b'[' => {
-            let mut i = 2;
-            while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
-                i += 1;
-            }
-            while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
-                Some(i + 1)
-            } else {
-                None
-            }
-        }
-        // OSC: ESC ']' [^\x07\x1B]* (\x07 | ESC '\\')
-        b']' => {
-            let mut i = 2;
-            while i < bytes.len() && bytes[i] != 0x07 && bytes[i] != 0x1B {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == 0x07 {
-                Some(i + 1)
-            } else if i + 1 < bytes.len() && bytes[i] == 0x1B && bytes[i + 1] == b'\\' {
-                Some(i + 2)
-            } else {
-                None
-            }
-        }
-        // 2-byte ESC sequences: ESC [@-Z\\-_]
-        0x40..=0x5A | 0x5C..=0x5F => Some(2),
-        _ => None,
-    }
-}
-
-/// Strips ANSI CSI, OSC, and 2-byte ESC escape sequences from `text`.
-pub fn strip_ansi(text: &str) -> String {
-    if !text.as_bytes().contains(&0x1B) {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if text.as_bytes()[i] == 0x1B
-            && let Some(skip_len) = match_ansi_escape_len(&text[i..])
-        {
-            i += skip_len;
-            continue;
-        }
-        let Some(ch) = text[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+pub use crate::terminal_norm::strip_ansi;
 
 /// Conservative UTF-8 byte overhead reserved for the JSON-RPC `tools/call` envelope
 /// (`{"jsonrpc":"2.0","id":...,"result":{"content":[{"type":"text","text":""}],"isError":false,"resultType":"complete"}}`).
 pub const MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES: usize = 192;
+
+/// Computes the UTF-8 byte length of a single JSON-escaped character (without surrounding quotes).
+pub fn json_char_escaped_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
 
 /// Computes the exact UTF-8 byte length of `serde_json::to_string(text)` (including outer quotes)
 /// without allocating.

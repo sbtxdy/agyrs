@@ -111,13 +111,89 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(
     Ok(ReadFrame::Message(format))
 }
 
-pub(super) enum BoundedLine {
+pub enum BoundedLine {
     Eof,
     Line,
     TooLarge,
 }
 
-pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+pub enum ContentLengthFrame {
+    Eof,
+    Message(Vec<u8>),
+    UnexpectedEof,
+    InvalidHeader(String),
+    TooLarge(usize),
+}
+
+pub async fn read_content_length_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    max_header_bytes: usize,
+) -> io::Result<ContentLengthFrame> {
+    let mut content_length: Option<usize> = None;
+    let mut header_buf = Vec::new();
+    let mut saw_any_header = false;
+    let mut total_header_bytes = 0usize;
+
+    loop {
+        header_buf.clear();
+        match read_bounded_line(reader, &mut header_buf, max_header_bytes).await? {
+            BoundedLine::Eof => {
+                return Ok(if saw_any_header {
+                    ContentLengthFrame::UnexpectedEof
+                } else {
+                    ContentLengthFrame::Eof
+                });
+            }
+            BoundedLine::TooLarge => {
+                return Ok(ContentLengthFrame::InvalidHeader(
+                    "Header line exceeds maximum length".to_string(),
+                ));
+            }
+            BoundedLine::Line => {}
+        }
+        saw_any_header = true;
+        total_header_bytes = total_header_bytes.saturating_add(header_buf.len());
+        if total_header_bytes > max_header_bytes {
+            return Ok(ContentLengthFrame::InvalidHeader(
+                "Total header block exceeds maximum length".to_string(),
+            ));
+        }
+        let Ok(line) = std::str::from_utf8(&header_buf) else {
+            return Ok(ContentLengthFrame::InvalidHeader(
+                "Non-UTF-8 header line".to_string(),
+            ));
+        };
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((key, val)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("Content-Length")
+        {
+            let Ok(len) = val.trim().parse::<usize>() else {
+                return Ok(ContentLengthFrame::InvalidHeader(format!(
+                    "Invalid Content-Length header: {val}"
+                )));
+            };
+            content_length = Some(len);
+        }
+    }
+
+    let Some(len) = content_length else {
+        return Ok(ContentLengthFrame::InvalidHeader(
+            "Missing Content-Length header".to_string(),
+        ));
+    };
+    if len > max_bytes {
+        return Ok(ContentLengthFrame::TooLarge(len));
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).await?;
+    Ok(ContentLengthFrame::Message(body))
+}
+
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,

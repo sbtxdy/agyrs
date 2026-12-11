@@ -2,10 +2,13 @@
 
 mod config_guard;
 
-pub use crate::process::{ExecOutput, exec_binary_async, find_windows_git_bash};
+pub use crate::process::{
+    ExecOutput, RawExecOutput, exec_binary_async, exec_binary_raw_async, find_windows_git_bash,
+};
 pub use config_guard::{
-    HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV, ResolvedGitDirs, exec_hardened_git_async,
-    hardened_git_env_for_dir, read_bounded_utf8_file, resolve_git_dirs_from_entry,
+    HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV, ResolvedGitDirs, build_hardened_git_args,
+    exec_hardened_git_async, exec_hardened_git_raw_async, hardened_git_env_for_dir,
+    read_bounded_utf8_file, resolve_git_dirs_from_entry,
 };
 
 const READONLY_GIT_SUBCOMMANDS: &[&str] = &[

@@ -1,5 +1,7 @@
 //! Shared workspace ignore filenames and bounded root-level matching.
 
+use crate::paths::{DEFAULT_IGNORE_DIRS, find_git_root, rel_posix_under};
+use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::fs::File;
 use std::io::Read;
@@ -99,6 +101,101 @@ impl RootIgnore {
             .matched_path_or_any_parents(&target, is_dir)
             .is_ignore()
     }
+}
+
+/// Default worker thread count for parallel repository directory walks (`2..=8`).
+pub fn default_walk_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+}
+
+/// Builds a standard parallel repository [`WalkBuilder`] honoring `.gitignore`, `.ignore`,
+/// `.antigravityignore`, and pruning [`DEFAULT_IGNORE_DIRS`] directories.
+pub fn build_repo_walk_builder(root: &Path, max_depth: usize, in_git_repo: bool) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .threads(default_walk_threads())
+        .max_depth(Some(max_depth))
+        .follow_links(false)
+        .hidden(true)
+        .ignore(true)
+        .add_custom_ignore_filename(ANTIGRAVITY_IGNORE_FILENAME)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(in_git_repo)
+        .parents(in_git_repo)
+        .require_git(in_git_repo);
+    builder.filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            let name = entry.file_name().to_string_lossy();
+            if DEFAULT_IGNORE_DIRS.contains(&name.as_ref()) {
+                return false;
+            }
+        }
+        true
+    });
+    builder
+}
+
+/// Returns `true` when any path segment in a POSIX-relative path is hidden (starts with `.`).
+pub fn path_has_hidden_segment(rel_posix: &str) -> bool {
+    rel_posix
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .any(|seg| seg.starts_with('.'))
+}
+
+/// Returns `true` when any path segment in a POSIX-relative path matches [`DEFAULT_IGNORE_DIRS`].
+pub fn path_has_default_ignored_segment(rel_posix: &str) -> bool {
+    rel_posix
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg))
+}
+
+/// Returns `true` when `search_root` is ignored by standard ignore files in any ancestor directory
+/// up to the enclosing git root (or `base_cwd` when outside a git repo).
+pub fn path_ignored_by_ancestor_gitignore(search_root: &Path, base_cwd: &Path) -> bool {
+    let git_root = find_git_root(search_root);
+    let stop_at = git_root.as_deref().unwrap_or(base_cwd);
+    if rel_posix_under(stop_at, search_root).is_none_or(|r| r.is_empty()) {
+        return false;
+    }
+    let mut ancestor = search_root.parent();
+    while let Some(dir) = ancestor {
+        // Merge all standard ignore files in the same directory into one matcher so negations in
+        // `.antigravityignore` / `.ignore` can override entries from `.gitignore`.
+        let mut builder = GitignoreBuilder::new(dir);
+        let mut added_any = false;
+        for ignore_name in STANDARD_IGNORE_FILENAMES {
+            let ignore_file = dir.join(ignore_name);
+            if ignore_file.is_file()
+                && matches!(
+                    builder.add(&ignore_file),
+                    None | Some(ignore::Error::Partial(_))
+                )
+            {
+                added_any = true;
+            }
+        }
+        if added_any
+            && let Ok(gi) = builder.build()
+            && gi
+                .matched_path_or_any_parents(search_root, true)
+                .is_ignore()
+        {
+            return true;
+        }
+        if dir == stop_at || rel_posix_under(stop_at, dir).is_none_or(|r| r.is_empty()) {
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    false
 }
 
 #[cfg(test)]

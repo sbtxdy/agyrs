@@ -1,10 +1,8 @@
 //! Short-TTL cache and pure diff helpers for merging Windows registry `Path` entries that are
 //! missing from the current host process `PATH`.
 
-use super::detect::clean_configured_path;
 use crate::win32::{RegistryPathSnapshot, read_registry_paths};
 use parking_lot::Mutex;
-use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -16,14 +14,7 @@ static REGISTRY_PATH_CACHE: LazyLock<Mutex<Option<(Instant, RegistryPathSnapshot
 /// Normalize a Windows `PATH` directory entry into a canonical comparison key (unquoted, lowercase,
 /// backslash-separated, without trailing slashes except for drive roots like `c:\`).
 pub(super) fn normalize_path_dir_key(dir: &str) -> String {
-    let cleaned = clean_configured_path(dir);
-    let slashed = cleaned.replace('/', "\\").to_ascii_lowercase();
-    let trimmed = slashed.trim_end_matches('\\');
-    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-        format!(r"{trimmed}\")
-    } else {
-        trimmed.to_string()
-    }
+    agyrs_core::process::normalize_windows_path_dir_key(dir)
 }
 
 /// Returns the cached Windows registry `Path` snapshot (5-second TTL), or refreshes immediately
@@ -52,36 +43,11 @@ pub fn missing_registry_path_entries(
     process_path_values: &[String],
     snapshot: &RegistryPathSnapshot,
 ) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    for value in process_path_values {
-        for raw_dir in value.split(';') {
-            let key = normalize_path_dir_key(raw_dir);
-            if !key.is_empty() {
-                seen.insert(key);
-            }
-        }
-    }
-
-    let mut missing = Vec::new();
-    for reg_value in [
+    agyrs_core::process::missing_windows_path_entries(
+        process_path_values,
         snapshot.system_path.as_deref(),
         snapshot.user_path.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for raw_dir in reg_value.split(';') {
-            let trimmed = raw_dir.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let key = normalize_path_dir_key(trimmed);
-            if !key.is_empty() && seen.insert(key) {
-                missing.push(trimmed.to_string());
-            }
-        }
-    }
-    missing
+    )
 }
 
 /// Collect all non-empty case-insensitive `PATH` values from the current process environment.

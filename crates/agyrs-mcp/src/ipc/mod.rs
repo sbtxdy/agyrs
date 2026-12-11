@@ -12,7 +12,9 @@ pub mod client;
 mod connection;
 pub mod server;
 
-pub use client::try_forward_tool;
+pub use client::{connect_named_pipe, try_forward_tool};
+
+use agyrs_core::mcp_proto::{BoundedLine, read_bounded_line};
 
 use agyrs_core::paths::{
     canonicalize_best_effort, is_windows_unc_path, normalize_lexical, normalize_msys_path,
@@ -27,7 +29,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const INVALIDATE_PATHS_OP: &str = "InvalidatePaths";
 pub const REGISTER_SESSION_OP: &str = "RegisterSession";
@@ -460,31 +462,20 @@ pub async fn read_bounded_ndjson_line_buf<R: AsyncBufRead + Unpin>(
     max_bytes: usize,
 ) -> Result<Option<String>, FrameReadError> {
     let mut out = Vec::new();
-    loop {
-        let available = reader.fill_buf().await.map_err(|_| FrameReadError::Io)?;
-        if available.is_empty() {
-            if out.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            if out.len().saturating_add(nl_pos) > max_bytes {
-                reader.consume(nl_pos + 1);
-                return Err(FrameReadError::TooLarge);
-            }
-            out.extend_from_slice(&available[..nl_pos]);
-            reader.consume(nl_pos + 1);
-            break;
-        }
-        let take = available.len();
-        if out.len().saturating_add(take) > max_bytes {
-            return Err(FrameReadError::TooLarge);
-        }
-        out.extend_from_slice(available);
-        reader.consume(take);
+    match read_bounded_line(reader, &mut out, max_bytes.saturating_add(1))
+        .await
+        .map_err(|_| FrameReadError::Io)?
+    {
+        BoundedLine::Eof => return Ok(None),
+        BoundedLine::TooLarge => return Err(FrameReadError::TooLarge),
+        BoundedLine::Line => {}
     }
-
+    let had_nl = out.last() == Some(&b'\n');
+    if had_nl {
+        out.pop();
+    } else if out.len() > max_bytes {
+        return Err(FrameReadError::TooLarge);
+    }
     if out.last() == Some(&b'\r') {
         out.pop();
     }

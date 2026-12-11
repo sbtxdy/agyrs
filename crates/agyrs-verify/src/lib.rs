@@ -9,7 +9,6 @@ mod root_cause;
 pub mod runner;
 mod source_context;
 mod template_fold;
-mod terminal_norm;
 
 pub use compactor::{
     PreparedCommandOutput, PreparedKind, prepare_compact_command_output, render_prepared_to_bytes,

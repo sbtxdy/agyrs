@@ -10,9 +10,10 @@ mod framing;
 mod inbound;
 
 pub use dispatch::{META_PROTOCOL_VERSION_KEY, META_SERVER_INFO_KEY};
-#[cfg(test)]
-use framing::{BoundedLine, read_bounded_line};
-pub use framing::{ReadFrame, WireFormat, read_frame};
+pub use framing::{
+    BoundedLine, ContentLengthFrame, ReadFrame, WireFormat, read_bounded_line,
+    read_content_length_frame, read_frame,
+};
 use inbound::Requests;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};

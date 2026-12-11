@@ -1,4 +1,5 @@
 use crate::types::{LspDetectedServer, LspError};
+use agyrs_core::mcp_proto::{ContentLengthFrame, read_content_length_frame};
 use agyrs_core::paths::{
     canonicalize_best_effort, file_uri_to_path, path_to_file_uri, to_posix_path,
 };
@@ -9,7 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
@@ -518,53 +519,28 @@ fn kill_windows_process_tree(pid: Option<u32>) {
 async fn read_lsp_frame<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Result<Option<Value>, LspError> {
-    let mut content_length: Option<usize> = None;
-    let mut header_line = String::new();
-    let mut saw_any_header = false;
-
-    loop {
-        header_line.clear();
-        let n = reader.read_line(&mut header_line).await?;
-        if n == 0 {
-            if !saw_any_header {
-                return Ok(None);
-            }
+    let body = match read_content_length_frame(reader, MAX_LSP_FRAME_BYTES, 8192).await? {
+        ContentLengthFrame::Eof => return Ok(None),
+        ContentLengthFrame::Message(body) => body,
+        ContentLengthFrame::UnexpectedEof => {
             return Err(LspError::Protocol {
                 method: "read_frame".to_string(),
                 message: "Unexpected EOF while reading LSP headers".to_string(),
             });
         }
-        saw_any_header = true;
-        let trimmed = header_line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
+        ContentLengthFrame::InvalidHeader(message) => {
+            return Err(LspError::Protocol {
+                method: "read_frame".to_string(),
+                message,
+            });
         }
-        if let Some((key, val)) = trimmed.split_once(':')
-            && key.trim().eq_ignore_ascii_case("Content-Length")
-        {
-            let len = val
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| LspError::Protocol {
-                    method: "read_frame".to_string(),
-                    message: format!("Invalid Content-Length header: {val}"),
-                })?;
-            content_length = Some(len);
+        ContentLengthFrame::TooLarge(len) => {
+            return Err(LspError::Protocol {
+                method: "read_frame".to_string(),
+                message: format!("LSP frame size {len} exceeds 16 MiB limit"),
+            });
         }
-    }
-
-    let len = content_length.ok_or_else(|| LspError::Protocol {
-        method: "read_frame".to_string(),
-        message: "Missing Content-Length header in LSP frame".to_string(),
-    })?;
-    if len > MAX_LSP_FRAME_BYTES {
-        return Err(LspError::Protocol {
-            method: "read_frame".to_string(),
-            message: format!("LSP frame size {len} exceeds 16 MiB limit"),
-        });
-    }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await?;
+    };
     let val = serde_json::from_slice::<Value>(&body).map_err(|err| LspError::Protocol {
         method: "read_frame".to_string(),
         message: format!("Invalid JSON in LSP frame: {err}"),

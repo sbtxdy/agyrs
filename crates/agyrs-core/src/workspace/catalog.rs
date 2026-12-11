@@ -10,8 +10,9 @@ use crate::encoding::{
     BoundedBytesRead, DetectedEncoding, RequestedEncoding, TextEncodingError, decode_text_vec_core,
     read_file_bytes_bounded,
 };
-use crate::paths::{DEFAULT_IGNORE_DIRS, to_posix_path};
-use ignore::{WalkBuilder, WalkState};
+use crate::ignore_rules::build_repo_walk_builder;
+use crate::paths::to_posix_path;
+use ignore::WalkState;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -168,36 +169,7 @@ pub fn collect_walk_errors(err: &ignore::Error, search_root: &Path, out: &mut Ve
 }
 
 pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCatalog {
-    let walk_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
-
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .threads(walk_threads)
-        .max_depth(Some(MAX_WALK_DEPTH))
-        .follow_links(false)
-        .hidden(true)
-        .ignore(true)
-        .add_custom_ignore_filename(crate::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(in_git_repo)
-        .parents(in_git_repo)
-        .require_git(in_git_repo);
-
-    builder.filter_entry(|entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-            let name = entry.file_name().to_string_lossy();
-            if DEFAULT_IGNORE_DIRS.contains(&name.as_ref()) {
-                return false;
-            }
-        }
-        true
-    });
+    let builder = build_repo_walk_builder(root, MAX_WALK_DEPTH, in_git_repo);
 
     type WalkErrorBatch = Vec<(bool, String)>;
 

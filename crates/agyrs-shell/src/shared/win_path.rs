@@ -4,30 +4,7 @@
 /// `\\.\UNC\...`) and `false` for local paths including extended local device paths
 /// (`\\?\C:\...`, `\\.\pipe\...`).
 pub fn is_network_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    if bytes.len() < 3 {
-        return false;
-    }
-    let starts_double_sep =
-        (bytes[0] == b'\\' && bytes[1] == b'\\') || (bytes[0] == b'/' && bytes[1] == b'/');
-    if !starts_double_sep || bytes[2] == b'\\' || bytes[2] == b'/' {
-        return false;
-    }
-    // Check Win32 device / extended-length prefix: `\\?\` or `\\.\` (with `/` or `\`).
-    if (bytes[2] == b'?' || bytes[2] == b'.')
-        && bytes.len() >= 4
-        && (bytes[3] == b'\\' || bytes[3] == b'/')
-    {
-        let rest = &path[4..];
-        let Some(after_unc) = rest.get(..3) else {
-            return false;
-        };
-        if !after_unc.eq_ignore_ascii_case("UNC") {
-            return false;
-        }
-        return matches!(rest.as_bytes().get(3), Some(b'\\' | b'/'));
-    }
-    true
+    agyrs_core::paths::is_windows_unc_path(path)
 }
 
 /// Returns `true` for an exact bare Windows drive specifier like `C:` or `d:`.

@@ -5,7 +5,10 @@ use super::glob_filter::ParsedGlobFilter;
 use crate::parse::types::{
     GlobKind, MAX_MAX_DEPTH, MAX_SKIP_SAMPLES, QueryBudget, relative_prefix,
 };
-use agyrs_core::ignore_rules::{ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES};
+use agyrs_core::ignore_rules::{
+    ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES, path_has_default_ignored_segment,
+    path_has_hidden_segment, path_ignored_by_ancestor_gitignore,
+};
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
@@ -50,51 +53,10 @@ pub struct WalkResult {
     pub skipped_samples: Vec<String>,
 }
 
-pub(crate) fn path_ignored_by_ancestor_gitignore(search_root: &Path, base_cwd: &Path) -> bool {
-    let git_root = find_git_root(search_root);
-    let stop_at = git_root.as_deref().unwrap_or(base_cwd);
-    if rel_posix_under(stop_at, search_root).is_none_or(|r| r.is_empty()) {
-        return false;
-    }
-    let mut ancestor = search_root.parent();
-    while let Some(dir) = ancestor {
-        // Merge all standard ignore files in the same directory into one matcher so negations in
-        // `.antigravityignore` / `.ignore` can override entries from `.gitignore`.
-        let mut builder = GitignoreBuilder::new(dir);
-        let mut added_any = false;
-        for ignore_name in STANDARD_IGNORE_FILENAMES {
-            let ignore_file = dir.join(ignore_name);
-            if ignore_file.is_file()
-                && matches!(
-                    builder.add(&ignore_file),
-                    None | Some(ignore::Error::Partial(_))
-                )
-            {
-                added_any = true;
-            }
-        }
-        if added_any
-            && let Ok(gi) = builder.build()
-            && gi
-                .matched_path_or_any_parents(search_root, true)
-                .is_ignore()
-        {
-            return true;
-        }
-        if dir == stop_at || rel_posix_under(stop_at, dir).is_none_or(|r| r.is_empty()) {
-            break;
-        }
-        ancestor = dir.parent();
-    }
-    false
-}
-
 pub(crate) fn explicit_path_penetrates_ignored(search_root: &Path, base_cwd: &Path) -> bool {
     if let Some(rel) = relative_prefix(base_cwd, search_root) {
-        for seg in rel.split('/').filter(|s| !s.is_empty()) {
-            if seg.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&seg) {
-                return true;
-            }
+        if path_has_hidden_segment(&rel) || path_has_default_ignored_segment(&rel) {
+            return true;
         }
     } else if let Some(name) = search_root.file_name().map(|n| n.to_string_lossy())
         && (name.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&name.as_ref()))

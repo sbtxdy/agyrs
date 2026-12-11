@@ -3,7 +3,7 @@
 use crate::sanitize::sanitize_snapshot_text;
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::git::{
-    HARDENED_GIT_BASE_ARGS, hardened_git_env_for_dir, read_bounded_utf8_file,
+    build_hardened_git_args, hardened_git_env_for_dir, read_bounded_utf8_file,
     resolve_git_dirs_from_entry,
 };
 use agyrs_core::paths::{
@@ -518,13 +518,6 @@ pub(crate) fn format_working_tree_status_line_with_omitted(
         }
     };
     format!("{base}{suffix}")
-}
-
-fn build_hardened_git_args(sub_args: &[&str]) -> Vec<String> {
-    let mut args = Vec::with_capacity(HARDENED_GIT_BASE_ARGS.len() + sub_args.len());
-    args.extend(HARDENED_GIT_BASE_ARGS.iter().map(|s| (*s).to_string()));
-    args.extend(sub_args.iter().map(|s| (*s).to_string()));
-    args
 }
 
 fn build_status_args(is_nested: bool, untracked_no: bool) -> Vec<String> {

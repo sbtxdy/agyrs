@@ -9,8 +9,9 @@ use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::detect_plugin_root_from_exe;
 use agyrs_mcp::ipc::{
     IPC_PROTOCOL_VERSION, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES,
-    collect_discovery_files_newest_first, now_unix_ms, read_bounded_ndjson_line_buf,
-    reclaim_stale_discovery_file_if_unchanged, resolve_ipc_runtime_dir, write_ndjson_value,
+    collect_discovery_files_newest_first, connect_named_pipe, now_unix_ms,
+    read_bounded_ndjson_line_buf, reclaim_stale_discovery_file_if_unchanged,
+    resolve_ipc_runtime_dir, write_ndjson_value,
 };
 use agyrs_win32::win32::{is_owned_pid_alive, is_same_process_alive, process_start_ms};
 use serde_json::{Map, Value, json};
@@ -18,7 +19,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tokio::io::BufReader;
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::time::{Duration, Instant, timeout};
 
 pub(super) struct CliOpts {
@@ -205,25 +205,6 @@ fn reclaim_if_dead(path: &Path, rec: &SupervisorDiscoveryRecord) -> bool {
     )
 }
 
-async fn connect_pipe(endpoint: &str, deadline: Instant) -> Result<NamedPipeClient, ErrorKind> {
-    const ERROR_PIPE_BUSY: i32 = 231;
-    loop {
-        match ClientOptions::new().open(endpoint) {
-            Ok(client) => return Ok(client),
-            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(ErrorKind::TimedOut);
-                };
-                if rem.is_zero() {
-                    return Err(ErrorKind::TimedOut);
-                }
-                tokio::time::sleep(rem.min(Duration::from_millis(2))).await;
-            }
-            Err(err) => return Err(err.kind()),
-        }
-    }
-}
-
 pub(super) fn build_control_frame(token: &str, opts: &CliOpts) -> Value {
     if opts.status_only {
         json!({
@@ -249,7 +230,7 @@ async fn send_control_request(
     opts: &CliOpts,
 ) -> Option<Value> {
     let connect_deadline = Instant::now() + Duration::from_millis(PIPE_CONNECT_BUDGET_MS);
-    let stream = match connect_pipe(&rec.endpoint, connect_deadline).await {
+    let stream = match connect_named_pipe(&rec.endpoint, connect_deadline).await {
         Ok(s) => s,
         Err(kind) => {
             if matches!(kind, ErrorKind::NotFound | ErrorKind::ConnectionRefused)

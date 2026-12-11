@@ -23,11 +23,12 @@ use crate::scan::indexed::{
     eligible_repo_sub_prefix, eligible_repo_sub_prefix_fast, query_requires_cold_scan,
     try_run_indexed_fuzzy, try_run_indexed_glob, try_run_indexed_text_or_regex,
 };
-use crate::scan::walk::{explicit_path_penetrates_ignored, path_ignored_by_ancestor_gitignore};
+use crate::scan::walk::explicit_path_penetrates_ignored;
 use agyrs_core::args::{
     HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
     parse_clamped_usize, parse_strict_optional_usize, with_validation_example,
 };
+use agyrs_core::ignore_rules::path_ignored_by_ancestor_gitignore;
 use agyrs_core::paths::{resolve_checked_path, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{RepoHandle, SearchContentScope, WorkspaceEngine};

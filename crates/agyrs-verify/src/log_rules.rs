@@ -16,8 +16,8 @@ pub enum FailureLineSignal {
     None,
 }
 
-use crate::terminal_norm::for_each_normalized_line;
-pub use crate::terminal_norm::normalize_terminal_output;
+use agyrs_core::terminal_norm::for_each_normalized_line;
+pub use agyrs_core::terminal_norm::normalize_terminal_output;
 
 macro_rules! static_re {
     ($pat:expr) => {{

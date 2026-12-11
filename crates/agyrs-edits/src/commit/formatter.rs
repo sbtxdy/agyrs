@@ -64,47 +64,6 @@ fn read_small_toml(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..idx],
-                _ => {}
-            }
-        }
-    }
-    line
-}
-
-fn strip_toml_quotes(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        Some(&trimmed[1..trimmed.len() - 1])
-    } else {
-        None
-    }
-}
-
 fn rustfmt_config_sets_edition(path: &Path) -> bool {
     let Some(raw) = read_small_toml(path) else {
         return false;
@@ -115,7 +74,7 @@ fn rustfmt_config_sets_edition(path: &Path) -> bool {
         } else {
             line
         };
-        let code = strip_toml_comment(line).trim();
+        let code = agyrs_core::toml::strip_toml_comment(line).trim();
         if code.is_empty() {
             continue;
         }
@@ -130,9 +89,9 @@ fn rustfmt_config_sets_edition(path: &Path) -> bool {
 
 fn parse_cargo_edition_spec(raw_rhs: &str) -> CargoEditionSpec {
     let rhs = raw_rhs.trim();
-    if let Some(inner) = strip_toml_quotes(rhs) {
-        if RUST_EDITION_WHITELIST.contains(&inner) {
-            return CargoEditionSpec::Literal(inner.to_string());
+    if let Some(inner) = agyrs_core::toml::parse_toml_string(rhs) {
+        if RUST_EDITION_WHITELIST.contains(&inner.as_str()) {
+            return CargoEditionSpec::Literal(inner);
         }
         return CargoEditionSpec::Invalid;
     }
@@ -160,7 +119,7 @@ fn parse_cargo_toml_editions(path: &Path) -> Option<ParsedCargoToml> {
         } else {
             line
         };
-        let code = strip_toml_comment(line).trim();
+        let code = agyrs_core::toml::strip_toml_comment(line).trim();
         if code.is_empty() {
             continue;
         }

@@ -1,7 +1,10 @@
 //! Bounded, gitignore-aware directory expansion for `quick_outline`.
 
 use agyrs_core::AstAnalyzer;
-use agyrs_core::ignore_rules::{ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES};
+use agyrs_core::ignore_rules::{
+    ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES, path_has_default_ignored_segment,
+    path_has_hidden_segment,
+};
 use agyrs_core::lang::is_lockfile_path;
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, has_windows_ntfs_ads,
@@ -75,18 +78,6 @@ fn canon_dedup_key(path: &Path) -> (PathBuf, String) {
     let canon = canonicalize_best_effort(path);
     let key = dedup_key_from_canonical(&canon);
     (canon, key)
-}
-
-fn path_has_hidden_segment(rel: &str) -> bool {
-    rel.split('/')
-        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
-        .any(|seg| seg.starts_with('.'))
-}
-
-fn path_has_default_ignored_segment(rel: &str) -> bool {
-    rel.split('/')
-        .filter(|seg| !seg.is_empty())
-        .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg))
 }
 
 fn dir_targets_segment_or_external_leaf(

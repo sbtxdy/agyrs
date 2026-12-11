@@ -27,6 +27,8 @@ pub fn clip_utf16(text: &str, max_units: usize) -> (String, bool) {
     clip_by_weight(text, max_units, char::len_utf16)
 }
 
+use agyrs_core::budget::json_char_escaped_len;
+
 /// Clip `text` so its JSON-escaped string content (without surrounding quotes) stays within `max_utf8_bytes`.
 pub fn clip_json_utf8_bytes(text: &str, max_utf8_bytes: usize) -> (String, bool) {
     clip_by_weight(text, max_utf8_bytes, json_char_escaped_len)
@@ -62,15 +64,7 @@ pub fn clip_json_utf8_bytes_tail(text: &str, max_utf8_bytes: usize) -> (String, 
 }
 
 pub fn json_content_len(text: &str) -> usize {
-    text.chars().map(json_char_escaped_len).sum()
-}
-
-fn json_char_escaped_len(ch: char) -> usize {
-    match ch {
-        '"' | '\\' | '\x08' | '\x0C' | '\n' | '\r' | '\t' => 2,
-        c if (c as u32) < 0x20 => 6,
-        c => c.len_utf8(),
-    }
+    agyrs_core::budget::json_string_encoded_len(text) - 2
 }
 
 #[cfg(test)]

@@ -759,6 +759,14 @@ pub fn hardened_git_env_for_dir(cwd: &Path) -> Vec<(String, String)> {
     env
 }
 
+/// Prefixes `sub_args` with [`HARDENED_GIT_BASE_ARGS`].
+pub fn build_hardened_git_args(sub_args: &[&str]) -> Vec<String> {
+    let mut args = Vec::with_capacity(HARDENED_GIT_BASE_ARGS.len() + sub_args.len());
+    args.extend(HARDENED_GIT_BASE_ARGS.iter().map(|s| (*s).to_string()));
+    args.extend(sub_args.iter().map(|s| (*s).to_string()));
+    args
+}
+
 /// Executes `git` with [`hardened_git_env_for_dir`] injected alongside the provided hardened args.
 pub async fn exec_hardened_git_async(
     args: &[String],
@@ -772,6 +780,32 @@ pub async fn exec_hardened_git_async(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     exec_binary_async("git", args, cwd, timeout_ms, max_output_bytes, &env_refs).await
+}
+
+/// Executes `git` with hardened args/env and captures raw stdout bytes up to `max_stdout_bytes`.
+pub async fn exec_hardened_git_raw_async(
+    sub_args: &[&str],
+    cwd: &Path,
+    timeout_ms: u64,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> crate::process::RawExecOutput {
+    let args = build_hardened_git_args(sub_args);
+    let env_owned = hardened_git_env_for_dir(cwd);
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    crate::process::exec_binary_raw_async(
+        "git",
+        &args,
+        cwd,
+        timeout_ms,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        &env_refs,
+    )
+    .await
 }
 
 #[cfg(test)]

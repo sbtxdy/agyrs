@@ -1,12 +1,13 @@
 //! Single-pass ANSI escape stripping and CR/line-erase terminal line normalization.
 
-/// Matches standard ANSI CSI, OSC, and 2-byte ESC sequences identically to
-/// `agyrs_core::budget::strip_ansi`, operating on byte slices for chunked `push_str` copies.
-fn match_ansi_escape_len(bytes: &[u8]) -> Option<usize> {
+/// Matches standard ANSI CSI, OSC, and 2-byte ESC escape sequences at the start of `bytes`.
+/// Returns the matched byte length (always ending on an ASCII UTF-8 boundary).
+pub fn match_ansi_escape_len(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 2 || bytes[0] != 0x1B {
         return None;
     }
     match bytes[1] {
+        // CSI: ESC '[' [0-?]* [ -/]* [@-~]
         b'[' => {
             let mut i = 2;
             while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
@@ -17,6 +18,7 @@ fn match_ansi_escape_len(bytes: &[u8]) -> Option<usize> {
             }
             (i < bytes.len() && (0x40..=0x7E).contains(&bytes[i])).then_some(i + 1)
         }
+        // OSC: ESC ']' [^\x07\x1B]* (\x07 | ESC '\\')
         b']' => {
             let mut i = 2;
             while i < bytes.len() && bytes[i] != 0x07 && bytes[i] != 0x1B {
@@ -30,13 +32,14 @@ fn match_ansi_escape_len(bytes: &[u8]) -> Option<usize> {
                 None
             }
         }
+        // 2-byte ESC sequences: ESC [@-Z\\-_]
         0x40..=0x5A | 0x5C..=0x5F => Some(2),
         _ => None,
     }
 }
 
 /// Chunk-copies ANSI-stripped `text` into reusable `out` without per-char pushing.
-fn strip_ansi_into(text: &str, out: &mut String) {
+pub fn strip_ansi_into(text: &str, out: &mut String) {
     out.clear();
     let bytes = text.as_bytes();
     let mut seg_start = 0usize;
@@ -59,6 +62,16 @@ fn strip_ansi_into(text: &str, out: &mut String) {
     if seg_start < bytes.len() {
         out.push_str(&text[seg_start..]);
     }
+}
+
+/// Strips ANSI CSI, OSC, and 2-byte ESC escape sequences from `text`.
+pub fn strip_ansi(text: &str) -> String {
+    if !text.as_bytes().contains(&0x1B) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    strip_ansi_into(text, &mut out);
+    out
 }
 
 fn has_line_erase_seq(line: &str) -> bool {
@@ -150,7 +163,7 @@ fn normalize_simple_line<'a>(text: &'a str, out: &mut String) -> SimpleLine<'a> 
 
 /// Streams normalized lines from `raw` with exact `normalize_terminal_output(raw).split('\n')`
 /// semantics (excluding trailing whitespace/blank lines, emitting zero lines when empty).
-pub(crate) fn for_each_normalized_line(raw: &str, mut emit: impl FnMut(&str)) {
+pub fn for_each_normalized_line(raw: &str, mut emit: impl FnMut(&str)) {
     if raw.is_empty() {
         return;
     }
