@@ -1,18 +1,60 @@
 //! `agyrs refs` CLI subcommand adapter (`symbol_refs`).
 
-use super::help::subcommand_help_text;
-use super::options::{
-    CliOutcome, CommonCliFlags, parse_inline_bool_flag, reject_inline_flag_value, resolve_cli_cwd,
-    split_flag, take_int_flag, take_value, try_forward_request, unknown_option_error,
+use super::clap_args::{
+    CommonClapArgs, DefFileArg, ExcludeTestsArg, JsonRequestLoad, MaxResultsArg, PathFlagsArgs,
+    load_json_request, parse_cli_bool, parse_subcommand_args, resolve_negatable_bool,
 };
+use super::help::subcommand_help_text;
+use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_request};
 use agyrs_analyze::{
-    DEFAULT_REFS_RESULTS, MAX_REFS_RESULTS, MIN_REFS_RESULTS, SymbolRefsRequest,
-    parse_symbol_refs_from_json, run_symbol_refs_request,
+    DEFAULT_REFS_RESULTS, SymbolRefsRequest, parse_symbol_refs_from_json, run_symbol_refs_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use clap::{Args, Parser};
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Debug, Default, Args)]
+pub(super) struct RefsFlags {
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub imports: Option<bool>,
+    #[arg(long, overrides_with = "imports")]
+    pub no_imports: bool,
+}
+
+impl RefsFlags {
+    pub(super) fn resolved_include_imports(&self) -> Option<bool> {
+        resolve_negatable_bool(self.imports, self.no_imports)
+    }
+
+    pub(super) fn insert_into_payload(&self, payload: &mut Map<String, Value>) {
+        insert_opt(payload, "include_imports", self.resolved_include_imports());
+    }
+}
+
+#[derive(Debug, Parser)]
+struct RefsCliArgs {
+    #[command(flatten)]
+    def_file: DefFileArg,
+    #[command(flatten)]
+    path_flags: PathFlagsArgs,
+    #[command(flatten)]
+    exclude_tests: ExcludeTestsArg,
+    #[command(flatten)]
+    flags: RefsFlags,
+    #[command(flatten)]
+    max_results: MaxResultsArg,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    positionals: Vec<String>,
+}
 
 struct PreparedRefsCli {
     request: SymbolRefsRequest,
@@ -30,72 +72,17 @@ async fn prepare_refs_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<PrepareRefsOutcome, CliOutcome> {
-    let mut symbol: Option<String> = None;
-    let mut def_file: Option<String> = None;
-    let mut paths: Vec<String> = Vec::new();
-    let mut exclude_tests: Option<bool> = None;
-    let mut include_imports: Option<bool> = None;
-    let mut max_results: Option<usize> = None;
-    let mut common = CommonCliFlags::new();
-    let mut after_double_dash = false;
-    let mut i = 0;
+    let Some(cli) = parse_subcommand_args::<RefsCliArgs>("refs", args)? else {
+        return Ok(PrepareRefsOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("refs").unwrap_or(""),
+        )));
+    };
 
-    while i < args.len() {
-        if after_double_dash {
-            let arg = args[i].clone();
-            if symbol.is_none() {
-                symbol = Some(arg);
-            } else {
-                paths.push(arg);
-            }
-            i += 1;
-            continue;
-        }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PrepareRefsOutcome::Immediate(CliOutcome::ok(
-                    subcommand_help_text("refs").unwrap_or(""),
-                )));
-            }
-            "--def-file" => def_file = Some(take_value(args, &mut i, inline_val, flag)?),
-            "-p" | "--path" => paths.push(take_value(args, &mut i, inline_val, flag)?),
-            "--exclude-tests" => exclude_tests = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--imports" => include_imports = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--no-imports" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                include_imports = Some(false);
-            }
-            "--max-results" => {
-                max_results = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--max-results",
-                    MIN_REFS_RESULTS,
-                    MAX_REFS_RESULTS,
-                )?);
-            }
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("refs", other));
-            }
-            pos => {
-                if symbol.is_none() {
-                    symbol = Some(pos.to_string());
-                } else {
-                    paths.push(pos.to_string());
-                }
-            }
-        }
-        i += 1;
-    }
+    let mut pos_iter = cli.positionals.into_iter();
+    let symbol = pos_iter.next();
+    let mut paths = cli.path_flags.path_flags;
+    paths.extend(pos_iter);
+    let mut common = cli.common.into_common_flags();
 
     let has_pos = symbol.is_some() || !paths.is_empty();
     let wants_json = common.json_file.is_some() || common.json_stdin;
@@ -105,25 +92,19 @@ async fn prepare_refs_cli(
                 "Error: do not mix positional symbol/paths with --json-file / --json-stdin.",
             ));
         }
-        let (payload, json_cwd) = common
-            .load_json_object(
-                stdin_override,
-                "refs",
-                None,
-                None,
-                "Error: `refs` JSON input must be an object ({symbol,...}).",
-            )
-            .await?;
-        common.raise_default_max_bytes_for_json_max_chars(&payload);
-        let req = match parse_symbol_refs_from_json(&Value::Object(payload)) {
-            Ok(req) => req,
-            Err(err_out) => {
-                return Ok(PrepareRefsOutcome::Immediate(CliOutcome::from_tool_output(
-                    err_out,
-                )));
-            }
-        };
-        (req, json_cwd)
+        match load_json_request(
+            &mut common,
+            stdin_override,
+            "refs",
+            None,
+            "Error: `refs` JSON input must be an object ({symbol,...}).",
+            parse_symbol_refs_from_json,
+        )
+        .await?
+        {
+            JsonRequestLoad::Ready(req, cwd) => (req, cwd),
+            JsonRequestLoad::ToolError(out) => return Ok(PrepareRefsOutcome::Immediate(out)),
+        }
     } else {
         let Some(sym) = symbol else {
             return Err(CliOutcome::usage_err(
@@ -144,19 +125,19 @@ async fn prepare_refs_cli(
         )
     };
 
-    if let Some(df) = def_file {
+    if let Some(df) = cli.def_file.def_file {
         request.def_file = Some(df);
     }
     if !paths.is_empty() {
         request.paths = paths;
     }
-    if let Some(et) = exclude_tests {
+    if let Some(et) = cli.exclude_tests.exclude_tests {
         request.exclude_tests = et;
     }
-    if let Some(ii) = include_imports {
+    if let Some(ii) = cli.flags.resolved_include_imports() {
         request.include_imports = ii;
     }
-    if let Some(mr) = max_results {
+    if let Some(mr) = cli.max_results.max_results {
         request.max_results = mr;
     }
     if let Some(mc) = common.max_chars {

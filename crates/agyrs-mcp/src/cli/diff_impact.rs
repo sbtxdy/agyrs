@@ -1,18 +1,76 @@
 //! `agyrs diff-impact` CLI subcommand adapter.
 
-use super::help::subcommand_help_text;
-use super::options::{
-    CliOutcome, CommonCliFlags, parse_inline_bool_flag, reject_inline_flag_value, resolve_cli_cwd,
-    split_flag, take_int_flag, take_value, try_forward_request, unknown_option_error,
+use super::clap_args::{
+    CommonClapArgs, GitDiffBaseArgs, JsonRequestLoad, load_json_request, parse_cli_bool,
+    parse_ranged_int, parse_subcommand_args, resolve_negatable_bool,
 };
+use super::help::subcommand_help_text;
+use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_request};
 use agyrs_analyze::{
     DiffImpactRequest, MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL, parse_diff_impact_from_json,
     run_diff_impact_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use clap::{Args, Parser};
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+fn parse_max_callers(raw: &str) -> Result<usize, String> {
+    parse_ranged_int(
+        raw,
+        "--max-callers",
+        MIN_CALLERS_PER_SYMBOL,
+        MAX_CALLERS_PER_SYMBOL,
+    )
+}
+
+#[derive(Debug, Default, Args)]
+pub(super) struct DiffImpactFlags {
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub with_tests: Option<bool>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub with_callers: Option<bool>,
+    #[arg(long, overrides_with = "with_callers")]
+    pub no_callers: bool,
+    #[arg(long, value_parser = parse_max_callers)]
+    pub max_callers: Option<usize>,
+}
+
+impl DiffImpactFlags {
+    pub(super) fn resolved_with_callers(&self) -> Option<bool> {
+        resolve_negatable_bool(self.with_callers, self.no_callers)
+    }
+
+    pub(super) fn insert_into_payload(&self, payload: &mut Map<String, Value>) {
+        insert_opt(payload, "with_callers", self.resolved_with_callers());
+        insert_opt(payload, "with_tests", self.with_tests);
+        insert_opt(payload, "max_callers_per_symbol", self.max_callers);
+    }
+}
+
+#[derive(Debug, Parser)]
+struct DiffImpactCliArgs {
+    #[command(flatten)]
+    git_base: GitDiffBaseArgs,
+    #[command(flatten)]
+    flags: DiffImpactFlags,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    paths: Vec<String>,
+}
 
 struct PreparedDiffImpactCli {
     request: DiffImpactRequest,
@@ -30,109 +88,54 @@ async fn prepare_diff_impact_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<PrepareDiffImpactOutcome, CliOutcome> {
-    let mut base: Option<String> = None;
-    let mut staged: Option<bool> = None;
-    let mut with_tests: Option<bool> = None;
-    let mut with_callers: Option<bool> = None;
-    let mut max_callers: Option<usize> = None;
-    let mut paths: Vec<String> = Vec::new();
-    let mut common = CommonCliFlags::new();
-    let mut after_double_dash = false;
-    let mut i = 0;
+    let Some(cli) = parse_subcommand_args::<DiffImpactCliArgs>("diff-impact", args)? else {
+        return Ok(PrepareDiffImpactOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("diff-impact").unwrap_or(""),
+        )));
+    };
 
-    while i < args.len() {
-        if after_double_dash {
-            paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PrepareDiffImpactOutcome::Immediate(CliOutcome::ok(
-                    subcommand_help_text("diff-impact").unwrap_or(""),
-                )));
-            }
-            "--base" => base = Some(take_value(args, &mut i, inline_val, "--base")?),
-            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--with-tests" => with_tests = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--with-callers" => with_callers = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--no-callers" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                with_callers = Some(false);
-            }
-            "--max-callers" => {
-                max_callers = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--max-callers",
-                    MIN_CALLERS_PER_SYMBOL,
-                    MAX_CALLERS_PER_SYMBOL,
-                )?);
-            }
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("diff-impact", other));
-            }
-            pos => paths.push(pos.to_string()),
-        }
-        i += 1;
-    }
-
+    let mut common = cli.common.into_common_flags();
     let wants_json = common.json_file.is_some() || common.json_stdin;
     let (mut request, json_cwd) = if wants_json {
-        if !paths.is_empty() {
+        if !cli.paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: do not mix positional paths with --json-file / --json-stdin.",
             ));
         }
-        let (map, json_cwd) = common
-            .load_json_object(
-                stdin_override,
-                "diff-impact",
-                None,
-                None,
-                "Error: `diff-impact` JSON input must be an object ({base?,staged?,paths?,...}).",
-            )
-            .await?;
-        common.raise_default_max_bytes_for_json_max_chars(&map);
-        let req = match parse_diff_impact_from_json(&Value::Object(map)) {
-            Ok(req) => req,
-            Err(err_out) => {
-                return Ok(PrepareDiffImpactOutcome::Immediate(
-                    CliOutcome::from_tool_output(err_out),
-                ));
-            }
-        };
-        (req, json_cwd)
+        match load_json_request(
+            &mut common,
+            stdin_override,
+            "diff-impact",
+            None,
+            "Error: `diff-impact` JSON input must be an object ({base?,staged?,paths?,...}).",
+            parse_diff_impact_from_json,
+        )
+        .await?
+        {
+            JsonRequestLoad::Ready(req, cwd) => (req, cwd),
+            JsonRequestLoad::ToolError(out) => return Ok(PrepareDiffImpactOutcome::Immediate(out)),
+        }
     } else {
         (DiffImpactRequest::default(), None)
     };
 
-    if let Some(b) = base {
+    if let Some(b) = cli.git_base.base {
         request.base = Some(b);
     }
-    if let Some(s) = staged {
+    if let Some(s) = cli.git_base.staged {
         request.staged = s;
     }
-    if let Some(wt) = with_tests {
+    if let Some(wt) = cli.flags.with_tests {
         request.with_tests = wt;
     }
-    if let Some(wc) = with_callers {
+    if let Some(wc) = cli.flags.resolved_with_callers() {
         request.with_callers = wc;
     }
-    if let Some(mc) = max_callers {
+    if let Some(mc) = cli.flags.max_callers {
         request.max_callers_per_symbol = mc;
     }
-    if !paths.is_empty() {
-        request.paths = paths;
+    if !cli.paths.is_empty() {
+        request.paths = cli.paths;
     }
     if let Some(mc) = common.max_chars {
         request.max_chars = Some(mc);

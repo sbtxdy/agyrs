@@ -1,43 +1,49 @@
-use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, split_flag, take_int_flag, take_value,
-    try_forward_cli_ipc, unknown_option_error,
-};
+use super::clap_args::{CommonTimeoutArgs, MaxResultsArg, PathFlagsArgs, parse_subcommand_args};
+use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_cli_ipc};
 use agyrs_lsp::LspManager;
 use agyrs_outline::TreeSitterAstAnalyzer;
+use clap::{Args, Parser};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+
+#[derive(Debug, Default, Args)]
+pub(super) struct DiagnosticsFlags {
+    #[arg(long)]
+    pub severity: Option<String>,
+}
+
+impl DiagnosticsFlags {
+    pub(super) fn insert_into_payload(&self, payload: &mut Map<String, Value>) {
+        insert_opt(payload, "severity", self.severity.as_deref());
+    }
+}
+
+#[derive(Debug, Parser)]
+struct DiagnosticsCliArgs {
+    #[command(flatten)]
+    path_flags: PathFlagsArgs,
+    #[command(flatten)]
+    flags: DiagnosticsFlags,
+    #[command(flatten)]
+    max_results: MaxResultsArg,
+    #[command(flatten)]
+    common: CommonTimeoutArgs,
+    paths: Vec<String>,
+}
 
 pub(super) async fn run_diagnostics_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
-    let mut paths: Vec<String> = Vec::new();
-    let mut severity: Option<String> = None;
-    let mut max_results: Option<usize> = None;
-    let mut common = CommonCliFlags::new();
+    let Some(cli) = parse_subcommand_args::<DiagnosticsCliArgs>("diagnostics", args)? else {
+        return Ok(CliOutcome::ok(
+            super::subcommand_help_text("diagnostics").unwrap_or_default(),
+        ));
+    };
 
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(CliOutcome::ok(
-                    super::subcommand_help_text("diagnostics").unwrap_or_default(),
-                ));
-            }
-            "-p" | "--path" => paths.push(take_value(args, &mut i, inline, flag)?),
-            "--severity" => severity = Some(take_value(args, &mut i, inline, flag)?),
-            "--max-results" => {
-                max_results = Some(take_int_flag(args, &mut i, inline, flag, 1, 200)?)
-            }
-            _ if common.try_parse_flag(flag, inline, args, &mut i, false, true)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("diagnostics", other));
-            }
-            pos => paths.push(pos.to_string()),
-        }
-        i += 1;
-    }
+    let mut paths = cli.path_flags.path_flags;
+    paths.extend(cli.paths);
+    let common = cli.common.into_common_flags();
 
     let (mut payload, json_cwd) = if common.wants_json(!paths.is_empty(), stdin_override) {
         if !paths.is_empty() {
@@ -61,8 +67,8 @@ pub(super) async fn run_diagnostics_cli(
     if !paths.is_empty() {
         payload.insert("paths".to_string(), json!(paths));
     }
-    insert_opt(&mut payload, "severity", severity);
-    insert_opt(&mut payload, "max_results", max_results);
+    cli.flags.insert_into_payload(&mut payload);
+    insert_opt(&mut payload, "max_results", cli.max_results.max_results);
 
     if payload.get("path").is_none()
         && payload.get("file").is_none()

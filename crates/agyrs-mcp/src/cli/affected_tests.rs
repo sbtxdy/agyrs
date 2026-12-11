@@ -1,14 +1,23 @@
-use super::options::{
-    CliOutcome, CommonCliFlags, parse_inline_bool_flag, resolve_cli_cwd, split_flag, take_value,
-    try_forward_request, unknown_option_error,
+use super::clap_args::{
+    CommonClapArgs, GitDiffBaseArgs, JsonRequestLoad, load_json_request, parse_subcommand_args,
 };
+use super::options::{CliOutcome, resolve_cli_cwd, try_forward_request};
 use agyrs_analyze::{
     AffectedTestsRequest, parse_affected_tests_from_json, run_affected_tests_request_with_budget,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Debug, Parser)]
+struct AffectedTestsCliArgs {
+    #[command(flatten)]
+    git_base: GitDiffBaseArgs,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    paths: Vec<String>,
+}
 
 struct PreparedAffectedTestsCli {
     request: AffectedTestsRequest,
@@ -26,70 +35,47 @@ async fn prepare_affected_tests_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<PrepareAffectedTestsOutcome, CliOutcome> {
-    let mut common = CommonCliFlags::new();
-    let mut base: Option<String> = None;
-    let mut staged: Option<bool> = None;
-    let mut paths = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--" {
-            paths.extend_from_slice(&args[i + 1..]);
-            break;
-        }
-        let (flag, val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PrepareAffectedTestsOutcome::Immediate(CliOutcome::ok(
-                    super::subcommand_help_text("affected-tests").unwrap_or_default(),
-                )));
-            }
-            "--base" => base = Some(take_value(args, &mut i, val, flag)?),
-            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, val)?),
-            _ if common.try_parse_flag(flag, val, args, &mut i, true, true)? => {}
-            opt if opt.starts_with('-') => return Err(unknown_option_error("affected-tests", opt)),
-            _ => paths.push(args[i].clone()),
-        }
-        i += 1;
-    }
+    let Some(cli) = parse_subcommand_args::<AffectedTestsCliArgs>("affected-tests", args)? else {
+        return Ok(PrepareAffectedTestsOutcome::Immediate(CliOutcome::ok(
+            super::subcommand_help_text("affected-tests").unwrap_or_default(),
+        )));
+    };
 
+    let mut common = cli.common.into_common_flags();
     let wants_json = common.json_file.is_some() || common.json_stdin;
     let (mut request, json_cwd) = if wants_json {
-        if !paths.is_empty() {
+        if !cli.paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: do not mix positional paths with --json-file / --json-stdin.",
             ));
         }
-        let (map, json_cwd) = common
-            .load_json_object(
-                stdin_override,
-                "affected-tests",
-                None,
-                None,
-                "Error: `affected-tests` JSON input must be an object ({base?,staged?,paths?,max_chars?}).",
-            )
-            .await?;
-        common.raise_default_max_bytes_for_json_max_chars(&map);
-        let req = match parse_affected_tests_from_json(&Value::Object(map)) {
-            Ok(req) => req,
-            Err(err_out) => {
-                return Ok(PrepareAffectedTestsOutcome::Immediate(
-                    CliOutcome::from_tool_output(err_out),
-                ));
+        match load_json_request(
+            &mut common,
+            stdin_override,
+            "affected-tests",
+            None,
+            "Error: `affected-tests` JSON input must be an object ({base?,staged?,paths?,max_chars?}).",
+            parse_affected_tests_from_json,
+        )
+        .await?
+        {
+            JsonRequestLoad::Ready(req, cwd) => (req, cwd),
+            JsonRequestLoad::ToolError(out) => {
+                return Ok(PrepareAffectedTestsOutcome::Immediate(out));
             }
-        };
-        (req, json_cwd)
+        }
     } else {
         (AffectedTestsRequest::default(), None)
     };
 
-    if let Some(b) = base {
+    if let Some(b) = cli.git_base.base {
         request.base = Some(b);
     }
-    if let Some(s) = staged {
+    if let Some(s) = cli.git_base.staged {
         request.staged = s;
     }
-    if !paths.is_empty() {
-        request.paths = paths;
+    if !cli.paths.is_empty() {
+        request.paths = cli.paths;
     }
     if let Some(mc) = common.max_chars {
         request.max_chars = Some(mc);

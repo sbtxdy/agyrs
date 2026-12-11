@@ -1,18 +1,88 @@
 //! `agyrs dep-graph` CLI subcommand adapter.
 
-use super::help::subcommand_help_text;
-use super::options::{
-    CliOutcome, CommonCliFlags, parse_inline_bool_flag, reject_inline_flag_value, resolve_cli_cwd,
-    split_flag, take_enum_flag, take_int_flag, try_forward_request, unknown_option_error,
+use super::clap_args::{
+    CommonClapArgs, ExcludeTestsArg, JsonRequestLoad, load_json_request, parse_cli_bool,
+    parse_ranged_int, parse_subcommand_args, resolve_negatable_bool,
 };
+use super::help::subcommand_help_text;
+use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_request};
 use agyrs_analyze::{
     DEFAULT_DEP_GRAPH_DEPTH, DepDirection, DepGraphRequest, MAX_DEP_GRAPH_DEPTH,
     MIN_DEP_GRAPH_DEPTH, parse_dep_graph_from_json, run_dep_graph_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use clap::{Args, Parser};
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+fn parse_dep_direction(raw: &str) -> Result<DepDirection, String> {
+    raw.parse::<DepDirection>()
+        .map_err(|()| format!("invalid direction '{raw}' (supported: both, deps, rdeps)"))
+}
+
+fn parse_dep_depth(raw: &str) -> Result<usize, String> {
+    parse_ranged_int(raw, "--depth", MIN_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_DEPTH)
+}
+
+#[derive(Debug, Default, Args)]
+pub(super) struct DepGraphFlags {
+    #[arg(short = 'd', long, value_parser = parse_dep_direction)]
+    pub direction: Option<DepDirection>,
+    #[arg(long, value_parser = parse_dep_depth)]
+    pub depth: Option<usize>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub cycles: Option<bool>,
+    #[arg(long, overrides_with = "cycles")]
+    pub no_cycles: bool,
+    #[arg(
+        long,
+        alias = "include-external",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub external: Option<bool>,
+}
+
+impl DepGraphFlags {
+    pub(super) fn resolved_detect_cycles(&self) -> Option<bool> {
+        resolve_negatable_bool(self.cycles, self.no_cycles)
+    }
+
+    pub(super) fn insert_into_payload(&self, payload: &mut Map<String, Value>) {
+        insert_opt(
+            payload,
+            "direction",
+            self.direction.map(|dir| match dir {
+                DepDirection::Both => "both",
+                DepDirection::Deps => "deps",
+                DepDirection::Rdeps => "rdeps",
+            }),
+        );
+        insert_opt(payload, "depth", self.depth);
+        insert_opt(payload, "detect_cycles", self.resolved_detect_cycles());
+        insert_opt(payload, "include_external", self.external);
+    }
+}
+
+#[derive(Debug, Parser)]
+struct DepGraphCliArgs {
+    #[command(flatten)]
+    flags: DepGraphFlags,
+    #[command(flatten)]
+    exclude_tests: ExcludeTestsArg,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    paths: Vec<String>,
+}
 
 struct PreparedDepGraphCli {
     request: DepGraphRequest,
@@ -30,109 +100,41 @@ async fn prepare_dep_graph_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<PrepareDepGraphOutcome, CliOutcome> {
-    let mut paths: Vec<String> = Vec::new();
-    let mut direction: Option<DepDirection> = None;
-    let mut depth: Option<usize> = None;
-    let mut detect_cycles: Option<bool> = None;
-    let mut include_external: Option<bool> = None;
-    let mut exclude_tests: Option<bool> = None;
-    let mut common = CommonCliFlags::new();
-    let mut after_double_dash = false;
-    let mut i = 0;
+    let Some(cli) = parse_subcommand_args::<DepGraphCliArgs>("dep-graph", args)? else {
+        return Ok(PrepareDepGraphOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("dep-graph").unwrap_or(""),
+        )));
+    };
 
-    while i < args.len() {
-        if after_double_dash {
-            paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PrepareDepGraphOutcome::Immediate(CliOutcome::ok(
-                    subcommand_help_text("dep-graph").unwrap_or(""),
-                )));
-            }
-            "-d" | "--direction" => {
-                direction = Some(take_enum_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    flag,
-                    "direction",
-                    "both, deps, rdeps",
-                )?);
-            }
-            "--depth" => {
-                depth = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--depth",
-                    MIN_DEP_GRAPH_DEPTH,
-                    MAX_DEP_GRAPH_DEPTH,
-                )?);
-            }
-            "--no-cycles" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                detect_cycles = Some(false);
-            }
-            "--cycles" => detect_cycles = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--external" | "--include-external" => {
-                include_external = Some(parse_inline_bool_flag(flag, inline_val)?);
-            }
-            "--exclude-tests" => {
-                exclude_tests = Some(parse_inline_bool_flag(flag, inline_val)?);
-            }
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("dep-graph", other));
-            }
-            pos => paths.push(pos.to_string()),
-        }
-        i += 1;
-    }
-
-    let (mut request, json_cwd) = if common.wants_json(!paths.is_empty(), stdin_override) {
-        if !paths.is_empty() {
+    let mut common = cli.common.into_common_flags();
+    let (mut request, json_cwd) = if common.wants_json(!cli.paths.is_empty(), stdin_override) {
+        if !cli.paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: do not mix positional file paths with --json-file / --json-stdin.",
             ));
         }
-        let (payload, json_cwd) = common
-            .load_json_object(
-                stdin_override,
-                "dep-graph",
-                Some("paths"),
-                None,
-                "Error: `dep-graph` JSON input must be an object ({paths,...}) or array of paths.",
-            )
-            .await?;
-        common.raise_default_max_bytes_for_json_max_chars(&payload);
-        let req = match parse_dep_graph_from_json(&Value::Object(payload)) {
-            Ok(req) => req,
-            Err(err_out) => {
-                return Ok(PrepareDepGraphOutcome::Immediate(
-                    CliOutcome::from_tool_output(err_out),
-                ));
-            }
-        };
-        (req, json_cwd)
+        match load_json_request(
+            &mut common,
+            stdin_override,
+            "dep-graph",
+            Some("paths"),
+            "Error: `dep-graph` JSON input must be an object ({paths,...}) or array of paths.",
+            parse_dep_graph_from_json,
+        )
+        .await?
+        {
+            JsonRequestLoad::Ready(req, cwd) => (req, cwd),
+            JsonRequestLoad::ToolError(out) => return Ok(PrepareDepGraphOutcome::Immediate(out)),
+        }
     } else {
-        if paths.is_empty() {
+        if cli.paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: provide at least one file or directory path (or --json-file / --json-stdin). Run `agyrs dep-graph --help`.",
             ));
         }
         (
             DepGraphRequest {
-                paths,
+                paths: cli.paths,
                 direction: DepDirection::Both,
                 depth: DEFAULT_DEP_GRAPH_DEPTH,
                 detect_cycles: true,
@@ -144,19 +146,19 @@ async fn prepare_dep_graph_cli(
         )
     };
 
-    if let Some(dir) = direction {
+    if let Some(dir) = cli.flags.direction {
         request.direction = dir;
     }
-    if let Some(d) = depth {
+    if let Some(d) = cli.flags.depth {
         request.depth = d;
     }
-    if let Some(dc) = detect_cycles {
+    if let Some(dc) = cli.flags.resolved_detect_cycles() {
         request.detect_cycles = dc;
     }
-    if let Some(ext) = include_external {
+    if let Some(ext) = cli.flags.external {
         request.include_external = ext;
     }
-    if let Some(et) = exclude_tests {
+    if let Some(et) = cli.exclude_tests.exclude_tests {
         request.exclude_tests = et;
     }
     if let Some(mc) = common.max_chars {

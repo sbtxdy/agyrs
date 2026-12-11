@@ -1,14 +1,40 @@
 //! `agyrs snapshot` CLI subcommand adapter.
 
 use super::CliOutcome;
+use super::clap_args::{parse_cli_bool, parse_ranged_int, parse_subcommand_args};
 use super::help::subcommand_help_text;
-use super::options::{
-    parse_inline_bool_flag, resolve_cli_cwd, split_flag, take_int_flag, take_value,
-    unknown_option_error,
-};
+use super::options::resolve_cli_cwd;
 use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
 use agyrs_snapshot::{SnapshotOptions, build_workspace_snapshot_with_options};
+use clap::Parser;
 use std::path::PathBuf;
+
+fn parse_snapshot_max_bytes(raw: &str) -> Result<usize, String> {
+    parse_ranged_int(raw, "--max-bytes", 128, 65_536)
+}
+
+fn parse_git_timeout_ms(raw: &str) -> Result<u64, String> {
+    parse_ranged_int(raw, "--git-timeout-ms", 50, 30_000)
+}
+
+#[derive(Debug, Parser)]
+struct SnapshotCliArgs {
+    #[arg(long)]
+    cwd: Option<String>,
+    #[arg(long, value_parser = parse_snapshot_max_bytes)]
+    max_bytes: Option<usize>,
+    #[arg(long, value_parser = parse_git_timeout_ms)]
+    git_timeout_ms: Option<u64>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    stable_prefix: Option<bool>,
+    dirs: Vec<String>,
+}
 
 struct PreparedSnapshotCli {
     resolved_cwd: PathBuf,
@@ -23,54 +49,30 @@ enum PrepareSnapshotOutcome {
 }
 
 fn prepare_snapshot_cli(args: &[String]) -> Result<PrepareSnapshotOutcome, CliOutcome> {
-    let mut dir_arg: Option<String> = None;
-    let mut max_bytes = MAX_SNAPSHOT_BYTES;
-    let mut git_timeout_ms = DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS;
-    let mut stable_prefix_only = false;
-    let mut i = 0;
+    let Some(cli) = parse_subcommand_args::<SnapshotCliArgs>("snapshot", args)? else {
+        return Ok(PrepareSnapshotOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("snapshot").unwrap_or(""),
+        )));
+    };
 
-    while i < args.len() {
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PrepareSnapshotOutcome::Immediate(CliOutcome::ok(
-                    subcommand_help_text("snapshot").unwrap_or(""),
-                )));
-            }
-            "--cwd" => {
-                dir_arg = Some(take_value(args, &mut i, inline_val, "--cwd")?);
-            }
-            "--max-bytes" => {
-                max_bytes = take_int_flag(args, &mut i, inline_val, "--max-bytes", 128, 65_536)?;
-            }
-            "--git-timeout-ms" => {
-                git_timeout_ms =
-                    take_int_flag(args, &mut i, inline_val, "--git-timeout-ms", 50, 30_000)?;
-            }
-            "--stable-prefix" => {
-                stable_prefix_only = parse_inline_bool_flag("--stable-prefix", inline_val)?;
-            }
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("snapshot", other));
-            }
-            pos => {
-                if dir_arg.is_some() {
-                    return Err(CliOutcome::usage_err(format!(
-                        "Error: unexpected extra argument '{pos}' for `snapshot` (accepts at most 1 directory)."
-                    )));
-                }
-                dir_arg = Some(pos.to_string());
-            }
+    let mut dir_arg = cli.cwd;
+    for pos in cli.dirs {
+        if dir_arg.is_some() {
+            return Err(CliOutcome::usage_err(format!(
+                "Error: unexpected extra argument '{pos}' for `snapshot` (accepts at most 1 directory)."
+            )));
         }
-        i += 1;
+        dir_arg = Some(pos);
     }
 
     let resolved_cwd = resolve_cli_cwd(dir_arg.as_deref(), None)?;
     Ok(PrepareSnapshotOutcome::Ready(PreparedSnapshotCli {
         resolved_cwd,
-        max_bytes,
-        git_timeout_ms,
-        stable_prefix_only,
+        max_bytes: cli.max_bytes.unwrap_or(MAX_SNAPSHOT_BYTES),
+        git_timeout_ms: cli
+            .git_timeout_ms
+            .unwrap_or(DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS),
+        stable_prefix_only: cli.stable_prefix.unwrap_or(false),
     }))
 }
 

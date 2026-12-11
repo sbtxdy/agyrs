@@ -484,6 +484,16 @@ pub fn split_flag(arg: &str) -> (&str, Option<&str>) {
     (arg, None)
 }
 
+pub(crate) fn parse_cli_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(format!(
+            "expected a boolean value (true/false/1/0, got {raw:?})"
+        )),
+    }
+}
+
 /// Parses a switch flag that optionally accepts `=true`/`=1` or `=false`/`=0`.
 pub(crate) fn parse_inline_bool_flag(
     flag: &str,
@@ -492,13 +502,11 @@ pub(crate) fn parse_inline_bool_flag(
     let Some(raw) = inline_val else {
         return Ok(true);
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        _ => Err(CliOutcome::usage_err(format!(
+    parse_cli_bool(raw).map_err(|_| {
+        CliOutcome::usage_err(format!(
             "Error: option '{flag}' expects a boolean value (true/false/1/0, got {raw:?})."
-        ))),
-    }
+        ))
+    })
 }
 
 /// Rejects an inline `=VALUE` suffix on pure switch/negation flags.
@@ -529,19 +537,18 @@ pub(crate) fn take_value(
     })
 }
 
-pub(crate) fn parse_int_flag<T>(raw: &str, flag_name: &str, min: T, max: T) -> Result<T, CliOutcome>
+pub(crate) fn parse_ranged_int<T>(raw: &str, flag_name: &str, min: T, max: T) -> Result<T, String>
 where
     T: FromStr + Ord + Display,
 {
-    let parsed = raw.trim().parse::<T>().map_err(|_| {
-        CliOutcome::usage_err(format!(
-            "Error: option '{flag_name}' expects an integer (got {raw:?})."
-        ))
-    })?;
-    if parsed < min || parsed > max {
-        return Err(CliOutcome::usage_err(format!(
-            "Error: option '{flag_name}' must be in range {min}..={max} (got {parsed})."
-        )));
+    let parsed = raw
+        .trim()
+        .parse::<T>()
+        .map_err(|_| format!("option '{flag_name}' expects an integer (got {raw:?})"))?;
+    if !(&min..=&max).contains(&&parsed) {
+        return Err(format!(
+            "option '{flag_name}' must be in range {min}..={max} (got {parsed})"
+        ));
     }
     Ok(parsed)
 }
@@ -570,7 +577,8 @@ where
     T: FromStr + Ord + Display,
 {
     let raw = take_value(args, idx, inline_val, flag_name)?;
-    parse_int_flag(&raw, flag_name, min, max)
+    parse_ranged_int(&raw, flag_name, min, max)
+        .map_err(|msg| CliOutcome::usage_err(format!("Error: {msg}.")))
 }
 
 pub(crate) fn take_enum_flag<T: FromStr>(

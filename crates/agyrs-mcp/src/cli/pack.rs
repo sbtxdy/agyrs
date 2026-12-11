@@ -1,27 +1,109 @@
 //! `agyrs pack` CLI subcommand adapter (`pack_context`) with CLI-only `--out` file write.
 
+use super::clap_args::{
+    CommonClapArgs, ExcludeTestsArg, GitDiffSeedArgs, JsonRequestLoad, MaxFilesArg, PathFlagsArgs,
+    load_json_request, normalize_from_deps_args, parse_cli_bool, parse_ranged_int,
+    parse_subcommand_args, resolve_negatable_bool,
+};
 use super::help::subcommand_help_text;
 use super::options::{
-    CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, parse_inline_bool_flag, parse_int_flag,
-    reject_inline_flag_value, resolve_cli_cwd, split_flag, take_int_flag, take_value,
-    try_forward_cli_ipc_in_dir, unknown_option_error,
+    CLI_MAX_BYTES_CEILING, CliOutcome, insert_opt, resolve_cli_cwd, try_forward_cli_ipc_in_dir,
 };
 use agyrs_analyze::{
-    DEFAULT_PACK_FILES, MAX_PACK_FILES, MIN_PACK_FILES, PackCompressMode, PackRequest,
-    parse_pack_compress_mode, parse_pack_from_json, run_pack_context_request,
+    DEFAULT_PACK_FILES, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
+    PackCompressMode, PackRequest, parse_pack_compress_mode, parse_pack_from_json,
+    run_pack_context_request,
 };
 use agyrs_core::paths::{
     canonicalize_best_effort, has_windows_ntfs_ads, is_windows_drive_relative_path,
     is_windows_reserved_device_path, resolve_path, to_windows_io_path,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use clap::{Args, Parser};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const DEFAULT_PACK_OUT_BYTES: usize = 512 * 1024;
-const MAX_DEP_HOP_FLAG: usize = 5;
+
+fn parse_from_deps(raw: &str) -> Result<usize, String> {
+    parse_ranged_int(raw, "--from-deps", MIN_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_DEPTH)
+}
+
+#[derive(Debug, Default, Args)]
+pub(super) struct PackFlags {
+    #[arg(long)]
+    pub include: Vec<String>,
+    #[arg(long)]
+    pub exclude: Vec<String>,
+    #[arg(long, require_equals = true, value_parser = parse_from_deps)]
+    pub from_deps: Option<usize>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub include_rdeps: Option<bool>,
+    #[arg(long, value_parser = parse_pack_compress_mode)]
+    pub compress: Option<PackCompressMode>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub line_numbers: Option<bool>,
+    #[arg(long, overrides_with = "line_numbers")]
+    pub no_line_numbers: bool,
+}
+
+impl PackFlags {
+    pub(super) fn resolved_line_numbers(&self) -> Option<bool> {
+        resolve_negatable_bool(self.line_numbers, self.no_line_numbers)
+    }
+
+    pub(super) fn insert_into_payload(&self, payload: &mut Map<String, Value>) {
+        if !self.include.is_empty() {
+            payload.insert("include".to_string(), json!(self.include));
+        }
+        if !self.exclude.is_empty() {
+            payload.insert("exclude".to_string(), json!(self.exclude));
+        }
+        insert_opt(payload, "from_deps", self.from_deps);
+        insert_opt(payload, "include_rdeps", self.include_rdeps);
+        insert_opt(
+            payload,
+            "compress",
+            self.compress.map(PackCompressMode::as_str),
+        );
+        insert_opt(payload, "line_numbers", self.resolved_line_numbers());
+    }
+}
+
+#[derive(Debug, Parser)]
+struct PackCliArgs {
+    #[command(flatten)]
+    path_flags: PathFlagsArgs,
+    #[command(flatten)]
+    git: GitDiffSeedArgs,
+    #[command(flatten)]
+    flags: PackFlags,
+    #[arg(long, overrides_with = "from_deps")]
+    deps: bool,
+    #[command(flatten)]
+    exclude_tests: ExcludeTestsArg,
+    #[command(flatten)]
+    max_files: MaxFilesArg,
+    #[arg(short = 'o', long)]
+    out: Option<String>,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    paths: Vec<String>,
+}
 
 struct PreparedPackCli {
     request: PackRequest,
@@ -142,100 +224,30 @@ async fn prepare_pack_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<PreparePackOutcome, CliOutcome> {
-    let mut paths: Vec<String> = Vec::new();
-    let mut include: Vec<String> = Vec::new();
-    let mut exclude: Vec<String> = Vec::new();
-    let mut diff: Option<bool> = None;
-    let mut base: Option<String> = None;
-    let mut staged: Option<bool> = None;
-    let mut from_deps: Option<usize> = None;
-    let mut include_rdeps: Option<bool> = None;
-    let mut compress: Option<PackCompressMode> = None;
-    let mut line_numbers: Option<bool> = None;
-    let mut exclude_tests: Option<bool> = None;
-    let mut max_files: Option<usize> = None;
-    let mut out_raw: Option<String> = None;
-    let mut common = CommonCliFlags::new();
-    let mut after_double_dash = false;
-    let mut i = 0;
+    let normalized = normalize_from_deps_args(args);
+    let Some(cli) = parse_subcommand_args::<PackCliArgs>("pack", &normalized)? else {
+        return Ok(PreparePackOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("pack").unwrap_or(""),
+        )));
+    };
 
-    while i < args.len() {
-        if after_double_dash {
-            paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PreparePackOutcome::Immediate(CliOutcome::ok(
-                    subcommand_help_text("pack").unwrap_or(""),
-                )));
-            }
-            "-p" | "--path" => paths.push(take_value(args, &mut i, inline_val, flag)?),
-            "--include" => include.push(take_value(args, &mut i, inline_val, flag)?),
-            "--exclude" => exclude.push(take_value(args, &mut i, inline_val, flag)?),
-            "--diff" => diff = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--base" => base = Some(take_value(args, &mut i, inline_val, flag)?),
-            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--from-deps" => {
-                if let Some(val) = inline_val {
-                    from_deps = Some(parse_int_flag(val, "--from-deps", 1, MAX_DEP_HOP_FLAG)?);
-                } else if let Some(next) = args.get(i + 1)
-                    && !next.is_empty()
-                    && next.chars().all(|c| c.is_ascii_digit())
-                {
-                    i += 1;
-                    from_deps = Some(parse_int_flag(
-                        &args[i],
-                        "--from-deps",
-                        1,
-                        MAX_DEP_HOP_FLAG,
-                    )?);
-                } else {
-                    from_deps = Some(1);
-                }
-            }
-            "--deps" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                from_deps = Some(1);
-            }
-            "--include-rdeps" => include_rdeps = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--compress" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                compress = Some(parse_pack_compress_mode(&raw).map_err(CliOutcome::usage_err)?);
-            }
-            "--line-numbers" => line_numbers = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--no-line-numbers" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                line_numbers = Some(false);
-            }
-            "--exclude-tests" => exclude_tests = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--max-files" => {
-                max_files = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--max-files",
-                    MIN_PACK_FILES,
-                    MAX_PACK_FILES,
-                )?);
-            }
-            "-o" | "--out" => out_raw = Some(take_value(args, &mut i, inline_val, flag)?),
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("pack", other));
-            }
-            pos => paths.push(pos.to_string()),
-        }
-        i += 1;
+    if let Some(mf) = cli.max_files.max_files
+        && !(MIN_PACK_FILES..=MAX_PACK_FILES).contains(&mf)
+    {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: option '--max-files' must be in range {MIN_PACK_FILES}..={MAX_PACK_FILES} (got {mf})."
+        )));
     }
+
+    let mut paths = cli.path_flags.path_flags;
+    paths.extend(cli.paths);
+    let from_deps = if cli.deps {
+        Some(1)
+    } else {
+        cli.flags.from_deps
+    };
+    let line_numbers = cli.flags.resolved_line_numbers();
+    let mut common = cli.common.into_common_flags();
 
     let wants_json = common.json_file.is_some() || common.json_stdin;
     let (mut request, json_cwd) = if wants_json {
@@ -244,25 +256,19 @@ async fn prepare_pack_cli(
                 "Error: do not mix positional paths with --json-file / --json-stdin.",
             ));
         }
-        let (payload, json_cwd) = common
-            .load_json_object(
-                stdin_override,
-                "pack",
-                None,
-                None,
-                "Error: `pack` JSON input must be an object.",
-            )
-            .await?;
-        common.raise_default_max_bytes_for_json_max_chars(&payload);
-        let req = match parse_pack_from_json(&Value::Object(payload)) {
-            Ok(req) => req,
-            Err(err_out) => {
-                return Ok(PreparePackOutcome::Immediate(CliOutcome::from_tool_output(
-                    err_out,
-                )));
-            }
-        };
-        (req, json_cwd)
+        match load_json_request(
+            &mut common,
+            stdin_override,
+            "pack",
+            None,
+            "Error: `pack` JSON input must be an object.",
+            parse_pack_from_json,
+        )
+        .await?
+        {
+            JsonRequestLoad::Ready(req, cwd) => (req, cwd),
+            JsonRequestLoad::ToolError(out) => return Ok(PreparePackOutcome::Immediate(out)),
+        }
     } else {
         (
             PackRequest {
@@ -285,7 +291,7 @@ async fn prepare_pack_cli(
     };
 
     let base_cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
-    let out_file = match out_raw.as_deref() {
+    let out_file = match cli.out.as_deref() {
         Some(raw) => Some(validate_and_resolve_out_file(raw, &base_cwd)?),
         None => None,
     };
@@ -293,44 +299,30 @@ async fn prepare_pack_cli(
     if !paths.is_empty() {
         request.paths = paths;
     }
-    if !include.is_empty() {
-        request.include = include;
+    if !cli.flags.include.is_empty() {
+        request.include = cli.flags.include;
     }
-    if !exclude.is_empty() {
-        request.exclude = exclude;
+    if !cli.flags.exclude.is_empty() {
+        request.exclude = cli.flags.exclude;
     }
-    if let Some(b) = base {
-        request.base = Some(b);
-    }
-    if let Some(s) = staged {
-        request.staged = s;
-    }
-    if diff == Some(false) && (request.base.is_some() || request.staged) {
-        return Err(CliOutcome::usage_err(
-            "Error: --base/--staged cannot be combined with --diff=false.",
-        ));
-    }
-    if let Some(d) = diff {
-        request.diff = d;
-    } else if request.base.is_some() || request.staged {
-        request.diff = true;
-    }
+    cli.git
+        .apply_to(&mut request.base, &mut request.staged, &mut request.diff)?;
     if let Some(fd) = from_deps {
         request.from_deps = Some(fd);
     }
-    if let Some(ir) = include_rdeps {
+    if let Some(ir) = cli.flags.include_rdeps {
         request.include_rdeps = ir;
     }
-    if let Some(c) = compress {
+    if let Some(c) = cli.flags.compress {
         request.compress = c;
     }
     if let Some(ln) = line_numbers {
         request.line_numbers = ln;
     }
-    if let Some(et) = exclude_tests {
+    if let Some(et) = cli.exclude_tests.exclude_tests {
         request.exclude_tests = et;
     }
-    if let Some(mf) = max_files {
+    if let Some(mf) = cli.max_files.max_files {
         request.max_files = mf;
     }
     if let Some(mc) = common.max_chars {

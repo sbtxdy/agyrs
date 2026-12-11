@@ -1,10 +1,35 @@
+use super::clap_args::{CommonClapArgs, parse_cli_bool, parse_ranged_int, parse_subcommand_args};
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, parse_encoding_flag, parse_inline_bool_flag,
-    resolve_cli_cwd, split_flag, take_int_flag, take_value, try_forward_cli_ipc,
-    unknown_option_error,
+    CliOutcome, insert_opt, parse_encoding_flag, resolve_cli_cwd, try_forward_cli_ipc,
 };
 use agyrs_outline::MAX_SLICE_CONTEXT_LINES;
+use clap::Parser;
 use serde_json::{Map, Value, json};
+
+fn parse_context_lines(raw: &str) -> Result<usize, String> {
+    parse_ranged_int(raw, "--context", 0, MAX_SLICE_CONTEXT_LINES)
+}
+
+#[derive(Debug, Parser)]
+struct ReadCliArgs {
+    #[arg(long)]
+    kind: Option<String>,
+    #[arg(long)]
+    encoding: Option<String>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    skeleton_fallback: Option<bool>,
+    #[arg(short = 'C', long, value_parser = parse_context_lines)]
+    context: Option<usize>,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    raw_slices: Vec<String>,
+}
 
 fn parse_symbol_locator(raw: &str, path: &str, raw_symbol: &str) -> Result<Value, CliOutcome> {
     if raw_symbol == "::" {
@@ -137,60 +162,29 @@ pub(super) async fn run_read_cli(
     args: &[String],
     stdin: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
-    let mut common = CommonCliFlags::new();
-    let mut slices = Vec::new();
-    let mut encoding = None;
-    let mut skeleton_fallback = None;
-    let mut context_lines = None;
-    let mut kind = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--" {
-            for arg in &args[i + 1..] {
-                slices.push(parse_locator(arg)?);
-            }
-            break;
-        }
-        let (flag, inline) = split_flag(&args[i]);
-        match flag {
-            "--kind" => {
-                kind = Some(take_value(args, &mut i, inline, flag)?);
-            }
-            "--encoding" => {
-                let raw = take_value(args, &mut i, inline, flag)?;
-                encoding = Some(parse_encoding_flag(&raw)?.1);
-            }
-            "--skeleton-fallback" => {
-                skeleton_fallback = Some(parse_inline_bool_flag(flag, inline)?);
-            }
-            "-C" | "--context" => {
-                context_lines = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline,
-                    flag,
-                    0,
-                    MAX_SLICE_CONTEXT_LINES,
-                )?);
-            }
-            "-h" | "--help" => {
-                return Ok(CliOutcome::ok(
-                    super::subcommand_help_text("read").unwrap_or_default(),
-                ));
-            }
-            _ if common.try_parse_flag(flag, inline, args, &mut i, true, true)? => {}
-            other if other.starts_with('-') => return Err(unknown_option_error("read", other)),
-            _ => slices.push(parse_locator(&args[i])?),
-        }
-        i += 1;
+    let Some(cli) = parse_subcommand_args::<ReadCliArgs>("read", args)? else {
+        return Ok(CliOutcome::ok(
+            super::subcommand_help_text("read").unwrap_or_default(),
+        ));
+    };
+
+    let encoding = match cli.encoding.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_encoding_flag(raw)?.1),
+    };
+    let mut slices = Vec::with_capacity(cli.raw_slices.len());
+    for raw in &cli.raw_slices {
+        slices.push(parse_locator(raw)?);
     }
+    let mut common = cli.common.into_common_flags();
+
     let (mut payload, json_cwd) = if common.wants_json(!slices.is_empty(), stdin) {
         if !slices.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Use positional slices or JSON input separately.",
             ));
         }
-        if context_lines.is_some() || kind.is_some() {
+        if cli.context.is_some() || cli.kind.is_some() {
             return Err(CliOutcome::usage_err(
                 "Error: --context (-C) or --kind cannot be combined with JSON input; set context_lines or kind on each symbol slice.",
             ));
@@ -210,13 +204,13 @@ pub(super) async fn run_read_cli(
                 "Error: read requires at least one slice locator or --json-stdin/--json-file. Run `agyrs read --help`.",
             ));
         }
-        apply_default_symbol_selection(&mut slices, context_lines, kind.as_deref())?;
+        apply_default_symbol_selection(&mut slices, cli.context, cli.kind.as_deref())?;
         (Map::from_iter([("slices".into(), json!(slices))]), None)
     };
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
     insert_opt(&mut payload, "encoding", encoding);
-    insert_opt(&mut payload, "skeleton_fallback", skeleton_fallback);
+    insert_opt(&mut payload, "skeleton_fallback", cli.skeleton_fallback);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
     if let Some(out) =

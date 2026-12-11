@@ -1,16 +1,53 @@
 //! `agyrs outline` CLI subcommand adapter.
 
-use super::help::subcommand_help_text;
-use super::options::{
-    CliOutcome, CommonCliFlags, parse_encoding_flag, parse_inline_bool_flag,
-    reject_inline_flag_value, resolve_cli_cwd, split_flag, take_value, try_forward_cli_ipc,
-    unknown_option_error,
+use super::clap_args::{
+    CommonMaxCharsArgs, parse_cli_bool, parse_subcommand_args, resolve_negatable_bool,
 };
+use super::help::subcommand_help_text;
+use super::options::{CliOutcome, parse_encoding_flag, resolve_cli_cwd, try_forward_cli_ipc};
 use agyrs_outline::{
     QuickOutlineRequest, parse_quick_outline_from_json, run_quick_outline_request,
 };
+use clap::Parser;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+struct OutlineCliArgs {
+    #[arg(short = 'f', long)]
+    filter: Option<String>,
+    #[arg(short = 's', long = "symbol", alias = "symbols")]
+    symbol_args: Vec<String>,
+    #[arg(short = 'k', long = "kinds", alias = "type")]
+    kind_args: Vec<String>,
+    #[arg(long)]
+    view: Option<String>,
+    #[arg(
+        short = 'e',
+        long = "exported",
+        alias = "exported-only",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    exported: Option<bool>,
+    #[arg(long, overrides_with = "exported")]
+    no_exported: bool,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    signatures: Option<bool>,
+    #[arg(long)]
+    encoding: Option<String>,
+    #[command(flatten)]
+    common: CommonMaxCharsArgs,
+    paths: Vec<String>,
+}
 
 struct PreparedOutlineCli {
     request: QuickOutlineRequest,
@@ -51,89 +88,47 @@ async fn prepare_outline_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<PrepareOutlineOutcome, CliOutcome> {
-    let mut paths: Vec<String> = Vec::new();
-    let mut filter: Option<String> = None;
-    let mut symbols: Vec<String> = Vec::new();
-    let mut kinds: Vec<String> = Vec::new();
-    let mut view: Option<String> = None;
-    let mut exported_only: Option<bool> = None;
-    let mut signatures: Option<bool> = None;
-    let mut encoding: Option<String> = None;
-    let mut common = CommonCliFlags::new();
-    let mut after_double_dash = false;
-    let mut i = 0;
+    let Some(cli) = parse_subcommand_args::<OutlineCliArgs>("outline", args)? else {
+        return Ok(PrepareOutlineOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("outline").unwrap_or(""),
+        )));
+    };
 
-    while i < args.len() {
-        if after_double_dash {
-            paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PrepareOutlineOutcome::Immediate(CliOutcome::ok(
-                    subcommand_help_text("outline").unwrap_or(""),
+    let mut symbols = Vec::new();
+    for raw in &cli.symbol_args {
+        push_csv_items(
+            &mut symbols,
+            raw,
+            "--symbol",
+            "symbol name",
+            "Session::dispatch,main",
+        )?;
+    }
+    let mut kinds = Vec::new();
+    for raw in &cli.kind_args {
+        push_csv_items(&mut kinds, raw, "--kinds", "symbol kind", "struct,enum,fn")?;
+    }
+    let view = match cli.view.as_deref() {
+        None => None,
+        Some(raw) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if !matches!(normalized.as_str(), "auto" | "names" | "standard") {
+                return Err(CliOutcome::usage_err(format!(
+                    "Error: invalid --view '{raw}'. Expected: auto, names, standard."
                 )));
             }
-            "-f" | "--filter" => filter = Some(take_value(args, &mut i, inline_val, flag)?),
-            "-s" | "--symbol" | "--symbols" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                push_csv_items(
-                    &mut symbols,
-                    &raw,
-                    flag,
-                    "symbol name",
-                    "Session::dispatch,main",
-                )?;
-            }
-            "-k" | "--kinds" | "--type" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                push_csv_items(&mut kinds, &raw, flag, "symbol kind", "struct,enum,fn")?;
-            }
-            "--view" => {
-                let raw = take_value(args, &mut i, inline_val, "--view")?;
-                let normalized = raw.trim().to_ascii_lowercase();
-                if !matches!(normalized.as_str(), "auto" | "names" | "standard") {
-                    return Err(CliOutcome::usage_err(format!(
-                        "Error: invalid --view '{raw}'. Expected: auto, names, standard."
-                    )));
-                }
-                view = Some(normalized);
-            }
-            "-e" | "--exported" | "--exported-only" => {
-                exported_only = Some(parse_inline_bool_flag(flag, inline_val)?);
-            }
-            "--no-exported" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                exported_only = Some(false);
-            }
-            "--signatures" => {
-                signatures = Some(parse_inline_bool_flag(flag, inline_val)?);
-            }
-            "--encoding" => encoding = Some(take_value(args, &mut i, inline_val, "--encoding")?),
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, false)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("outline", other));
-            }
-            pos => paths.push(pos.to_string()),
+            Some(normalized)
         }
-        i += 1;
-    }
-
-    let parsed_encoding = match encoding.as_deref() {
+    };
+    let parsed_encoding = match cli.encoding.as_deref() {
         None => None,
         Some(raw) => Some(parse_encoding_flag(raw)?.1),
     };
+    let exported_only = resolve_negatable_bool(cli.exported, cli.no_exported);
+    let mut common = cli.common.into_common_flags();
 
-    let (mut ipc_payload, json_cwd) = if common.wants_json(!paths.is_empty(), stdin_override) {
-        if !paths.is_empty() {
+    let (mut ipc_payload, json_cwd) = if common.wants_json(!cli.paths.is_empty(), stdin_override) {
+        if !cli.paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: do not mix positional file paths with --json-file / --json-stdin.",
             ));
@@ -150,17 +145,17 @@ async fn prepare_outline_cli(
         common.raise_default_max_bytes_for_json_max_chars(&payload);
         (payload, json_cwd)
     } else {
-        if paths.is_empty() {
+        if cli.paths.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: provide at least one file path or directory (or --json-file / --json-stdin). Run `agyrs outline --help`.",
             ));
         }
         let mut map = Map::new();
-        map.insert("paths".to_string(), json!(paths));
+        map.insert("paths".to_string(), json!(cli.paths));
         (map, None)
     };
 
-    if let Some(f) = filter {
+    if let Some(f) = cli.filter {
         ipc_payload.insert("filter".to_string(), json!(f));
     }
     if !symbols.is_empty() {
@@ -172,7 +167,7 @@ async fn prepare_outline_cli(
     if let Some(exp) = exported_only {
         ipc_payload.insert("exported_only".to_string(), json!(exp));
     }
-    if let Some(sig) = signatures {
+    if let Some(sig) = cli.signatures {
         ipc_payload.insert("signatures".to_string(), json!(sig));
     }
     if let Some(v) = view {

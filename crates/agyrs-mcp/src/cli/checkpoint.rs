@@ -1,42 +1,48 @@
-use super::options::{
-    CliOutcome, CommonCliFlags, parse_inline_bool_flag, resolve_cli_cwd, split_flag, take_value,
-    try_forward_cli_ipc, unknown_option_error,
-};
+use super::clap_args::{CommonBaseArgs, parse_cli_bool, parse_subcommand_args};
+use super::options::{CliOutcome, resolve_cli_cwd, try_forward_cli_ipc};
+use clap::Parser;
 use serde_json::{Map, json};
+
+#[derive(Debug, Parser)]
+struct CheckpointCliArgs {
+    #[arg(long = "path")]
+    paths: Vec<String>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    dry_run: Option<bool>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    force: Option<bool>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[command(flatten)]
+    common: CommonBaseArgs,
+    words: Vec<String>,
+}
 
 pub(super) async fn run_checkpoint_cli(
     args: &[String],
     stdin: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
-    let mut common = CommonCliFlags::new();
-    let mut words = Vec::new();
-    let mut paths = Vec::new();
-    let mut dry: Option<bool> = None;
-    let mut force: Option<bool> = None;
-    let mut session_id: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
-        match flag {
-            "--path" => paths.push(take_value(args, &mut i, inline, flag)?),
-            "--dry-run" => dry = Some(parse_inline_bool_flag("--dry-run", inline)?),
-            "--force" => force = Some(parse_inline_bool_flag("--force", inline)?),
-            "--session-id" => session_id = Some(take_value(args, &mut i, inline, flag)?),
-            "-h" | "--help" => {
-                return Ok(CliOutcome::ok(
-                    super::subcommand_help_text("checkpoint").unwrap_or_default(),
-                ));
-            }
-            _ if common.try_parse_flag(flag, inline, args, &mut i, false, false)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("checkpoint", other));
-            }
-            _ => words.push(args[i].as_str()),
-        }
-        i += 1;
-    }
-    let (mut payload, json_cwd) = if common.wants_json(!words.is_empty(), stdin) {
-        if !words.is_empty() {
+    let Some(cli) = parse_subcommand_args::<CheckpointCliArgs>("checkpoint", args)? else {
+        return Ok(CliOutcome::ok(
+            super::subcommand_help_text("checkpoint").unwrap_or_default(),
+        ));
+    };
+
+    let common = cli.common.into_common_flags();
+    let (mut payload, json_cwd) = if common.wants_json(!cli.words.is_empty(), stdin) {
+        if !cli.words.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Use either JSON input or positional action/target.",
             ));
@@ -51,35 +57,42 @@ pub(super) async fn run_checkpoint_cli(
             )
             .await?
     } else {
+        let words: Vec<&str> = cli.words.iter().map(String::as_str).collect();
         let mut payload = Map::new();
-        match words.as_slice() {
-            ["list"] => {}
+        let action = match words.as_slice() {
+            ["list"] => "list",
             ["mark", label] => {
                 payload.insert("label".into(), json!(label));
+                "mark"
             }
-            ["rollback" | "diff", target] => {
+            ["rollback", target] => {
                 payload.insert("target".into(), json!(target));
+                "rollback"
+            }
+            ["diff", target] => {
+                payload.insert("target".into(), json!(target));
+                "diff"
             }
             _ => {
                 return Err(CliOutcome::usage_err(
                     "Use mark LABEL, list, diff TARGET or rollback TARGET.",
                 ));
             }
-        }
-        payload.insert("action".into(), json!(words[0]));
+        };
+        payload.insert("action".into(), json!(action));
         (payload, None)
     };
-    if let Some(val) = dry {
+    if let Some(val) = cli.dry_run {
         payload.insert("dry_run".into(), json!(val));
     }
-    if let Some(val) = force {
+    if let Some(val) = cli.force {
         payload.insert("force".into(), json!(val));
     }
-    if let Some(sid) = session_id {
+    if let Some(sid) = cli.session_id {
         payload.insert("session_id".into(), json!(sid));
     }
-    if !paths.is_empty() {
-        payload.insert("paths".into(), json!(paths));
+    if !cli.paths.is_empty() {
+        payload.insert("paths".into(), json!(cli.paths));
     }
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();

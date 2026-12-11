@@ -106,6 +106,7 @@ dependencies = [
  "agyrs-snapshot",
  "agyrs-verify",
  "base64",
+ "clap",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",

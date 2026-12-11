@@ -1,18 +1,69 @@
 //! `agyrs repo-map` CLI subcommand adapter (`repo_map`).
 
-use super::help::subcommand_help_text;
-use super::options::{
-    CliOutcome, CommonCliFlags, parse_inline_bool_flag, reject_inline_flag_value, resolve_cli_cwd,
-    split_flag, take_int_flag, take_value, try_forward_request, unknown_option_error,
+use super::clap_args::{
+    CommonClapArgs, ExcludeTestsArg, GitDiffSeedArgs, JsonRequestLoad, MaxFilesArg, PathFlagsArgs,
+    load_json_request, parse_cli_bool, parse_subcommand_args, resolve_negatable_bool,
 };
+use super::help::subcommand_help_text;
+use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_request};
 use agyrs_analyze::{
     DEFAULT_REPO_MAP_FILES, MAX_REPO_MAP_FILES, MIN_REPO_MAP_FILES, RepoMapMode, RepoMapRequest,
     parse_repo_map_from_json, parse_repo_map_mode, run_repo_map_request,
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
-use serde_json::Value;
+use clap::{Args, Parser};
+use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Debug, Default, Args)]
+pub(super) struct RepoMapFlags {
+    #[arg(long)]
+    pub focus: Vec<String>,
+    #[arg(short = 'm', long, value_parser = parse_repo_map_mode)]
+    pub mode: Option<RepoMapMode>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    pub exported_only: Option<bool>,
+    #[arg(long, overrides_with = "exported_only")]
+    pub all_symbols: bool,
+}
+
+impl RepoMapFlags {
+    pub(super) fn resolved_exported_only(&self) -> Option<bool> {
+        resolve_negatable_bool(self.exported_only, self.all_symbols)
+    }
+
+    pub(super) fn insert_into_payload(&self, payload: &mut Map<String, Value>) {
+        if !self.focus.is_empty() {
+            payload.insert("focus".to_string(), json!(self.focus));
+        }
+        insert_opt(payload, "mode", self.mode.map(RepoMapMode::as_str));
+        insert_opt(payload, "exported_only", self.resolved_exported_only());
+    }
+}
+
+#[derive(Debug, Parser)]
+struct RepoMapCliArgs {
+    #[command(flatten)]
+    path_flags: PathFlagsArgs,
+    #[command(flatten)]
+    git: GitDiffSeedArgs,
+    #[command(flatten)]
+    flags: RepoMapFlags,
+    #[command(flatten)]
+    max_files: MaxFilesArg,
+    #[command(flatten)]
+    exclude_tests: ExcludeTestsArg,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    paths: Vec<String>,
+}
 
 struct PreparedRepoMapCli {
     request: RepoMapRequest,
@@ -30,71 +81,24 @@ async fn prepare_repo_map_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<PrepareRepoMapOutcome, CliOutcome> {
-    let mut paths: Vec<String> = Vec::new();
-    let mut focus: Vec<String> = Vec::new();
-    let mut diff: Option<bool> = None;
-    let mut base: Option<String> = None;
-    let mut staged: Option<bool> = None;
-    let mut mode: Option<RepoMapMode> = None;
-    let mut max_files: Option<usize> = None;
-    let mut exported_only: Option<bool> = None;
-    let mut exclude_tests: Option<bool> = None;
-    let mut common = CommonCliFlags::new();
-    let mut after_double_dash = false;
-    let mut i = 0;
+    let Some(cli) = parse_subcommand_args::<RepoMapCliArgs>("repo-map", args)? else {
+        return Ok(PrepareRepoMapOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("repo-map").unwrap_or(""),
+        )));
+    };
 
-    while i < args.len() {
-        if after_double_dash {
-            paths.push(args[i].clone());
-            i += 1;
-            continue;
-        }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(PrepareRepoMapOutcome::Immediate(CliOutcome::ok(
-                    subcommand_help_text("repo-map").unwrap_or(""),
-                )));
-            }
-            "-p" | "--path" => paths.push(take_value(args, &mut i, inline_val, flag)?),
-            "--focus" => focus.push(take_value(args, &mut i, inline_val, flag)?),
-            "--diff" => diff = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--base" => base = Some(take_value(args, &mut i, inline_val, flag)?),
-            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "-m" | "--mode" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                mode = Some(parse_repo_map_mode(&raw).map_err(CliOutcome::usage_err)?);
-            }
-            "--max-files" => {
-                max_files = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--max-files",
-                    MIN_REPO_MAP_FILES,
-                    MAX_REPO_MAP_FILES,
-                )?);
-            }
-            "--exported-only" => exported_only = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--all-symbols" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                exported_only = Some(false);
-            }
-            "--exclude-tests" => exclude_tests = Some(parse_inline_bool_flag(flag, inline_val)?),
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("repo-map", other));
-            }
-            pos => paths.push(pos.to_string()),
-        }
-        i += 1;
+    if let Some(mf) = cli.max_files.max_files
+        && !(MIN_REPO_MAP_FILES..=MAX_REPO_MAP_FILES).contains(&mf)
+    {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: option '--max-files' must be in range {MIN_REPO_MAP_FILES}..={MAX_REPO_MAP_FILES} (got {mf})."
+        )));
     }
+
+    let mut paths = cli.path_flags.path_flags;
+    paths.extend(cli.paths);
+    let exported_only = cli.flags.resolved_exported_only();
+    let mut common = cli.common.into_common_flags();
 
     let wants_json = common.json_file.is_some() || common.json_stdin;
     let (mut request, json_cwd) = if wants_json {
@@ -103,25 +107,19 @@ async fn prepare_repo_map_cli(
                 "Error: do not mix positional paths with --json-file / --json-stdin.",
             ));
         }
-        let (payload, json_cwd) = common
-            .load_json_object(
-                stdin_override,
-                "repo-map",
-                None,
-                None,
-                "Error: `repo-map` JSON input must be an object.",
-            )
-            .await?;
-        common.raise_default_max_bytes_for_json_max_chars(&payload);
-        let req = match parse_repo_map_from_json(&Value::Object(payload)) {
-            Ok(req) => req,
-            Err(err_out) => {
-                return Ok(PrepareRepoMapOutcome::Immediate(
-                    CliOutcome::from_tool_output(err_out),
-                ));
-            }
-        };
-        (req, json_cwd)
+        match load_json_request(
+            &mut common,
+            stdin_override,
+            "repo-map",
+            None,
+            "Error: `repo-map` JSON input must be an object.",
+            parse_repo_map_from_json,
+        )
+        .await?
+        {
+            JsonRequestLoad::Ready(req, cwd) => (req, cwd),
+            JsonRequestLoad::ToolError(out) => return Ok(PrepareRepoMapOutcome::Immediate(out)),
+        }
     } else {
         (
             RepoMapRequest {
@@ -143,35 +141,21 @@ async fn prepare_repo_map_cli(
     if !paths.is_empty() {
         request.paths = paths;
     }
-    if !focus.is_empty() {
-        request.focus = focus;
+    if !cli.flags.focus.is_empty() {
+        request.focus = cli.flags.focus;
     }
-    if let Some(b) = base {
-        request.base = Some(b);
-    }
-    if let Some(s) = staged {
-        request.staged = s;
-    }
-    if diff == Some(false) && (request.base.is_some() || request.staged) {
-        return Err(CliOutcome::usage_err(
-            "Error: --base/--staged cannot be combined with --diff=false.",
-        ));
-    }
-    if let Some(d) = diff {
-        request.diff = d;
-    } else if request.base.is_some() || request.staged {
-        request.diff = true;
-    }
-    if let Some(m) = mode {
+    cli.git
+        .apply_to(&mut request.base, &mut request.staged, &mut request.diff)?;
+    if let Some(m) = cli.flags.mode {
         request.mode = m;
     }
-    if let Some(mf) = max_files {
+    if let Some(mf) = cli.max_files.max_files {
         request.max_files = mf;
     }
     if let Some(eo) = exported_only {
         request.exported_only = eo;
     }
-    if let Some(et) = exclude_tests {
+    if let Some(et) = cli.exclude_tests.exclude_tests {
         request.exclude_tests = et;
     }
     if let Some(mc) = common.max_chars {

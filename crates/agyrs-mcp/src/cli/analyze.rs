@@ -1,18 +1,23 @@
 //! `agyrs analyze` CLI subcommand adapter (unified 8-action AST/LSP analysis dispatcher).
 
+use super::clap_args::{
+    CommonClapArgs, DefFileArg, ExcludeTestsArg, GitDiffSeedArgs, MaxFilesArg, MaxResultsArg,
+    PathFlagsArgs, SemanticPositionArgs, normalize_from_deps_args, parse_subcommand_args,
+};
+use super::dep_graph::DepGraphFlags;
+use super::diagnostics::DiagnosticsFlags;
+use super::diff_impact::DiffImpactFlags;
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, parse_enum_flag, parse_inline_bool_flag,
-    parse_int_flag, reject_inline_flag_value, resolve_cli_cwd, split_flag, take_int_flag,
-    take_value, try_forward_cli_ipc, unknown_option_error,
+    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, try_forward_cli_ipc,
 };
-use agyrs_analyze::{
-    DepDirection, MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_REFS_RESULTS,
-    MAX_REPO_MAP_FILES, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
-    MIN_REFS_RESULTS, MIN_REPO_MAP_FILES, parse_pack_compress_mode, parse_repo_map_mode,
-    run_analyze,
-};
+use super::pack::PackFlags;
+use super::refs::RefsFlags;
+use super::repo_map::RepoMapFlags;
+use super::semantic_refs::SemanticRefsFlags;
+use agyrs_analyze::run_analyze;
 use agyrs_outline::TreeSitterAstAnalyzer;
+use clap::Parser;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -27,248 +32,122 @@ const ALLOWED_ANALYZE_ACTIONS: &[&str] = &[
     "semantic_refs",
 ];
 
-fn parse_action_flag(raw: &str) -> Result<String, CliOutcome> {
+fn parse_action_flag(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if ALLOWED_ANALYZE_ACTIONS.contains(&trimmed) {
         Ok(trimmed.to_owned())
     } else {
-        Err(CliOutcome::usage_err(format!(
-            "Error: invalid action '{trimmed}' for `analyze` (supported: {}).",
+        Err(format!(
+            "invalid action '{trimmed}' for `analyze` (supported: {}).",
             ALLOWED_ANALYZE_ACTIONS.join(", ")
-        )))
+        ))
     }
+}
+
+#[derive(Debug, Parser)]
+struct AnalyzeCliArgs {
+    #[arg(long, value_parser = parse_action_flag)]
+    action: Option<String>,
+    #[command(flatten)]
+    path_flags: PathFlagsArgs,
+    #[command(flatten)]
+    git: GitDiffSeedArgs,
+    #[command(flatten)]
+    exclude_tests: ExcludeTestsArg,
+    #[command(flatten)]
+    max_results: MaxResultsArg,
+    #[command(flatten)]
+    def_file: DefFileArg,
+    #[command(flatten)]
+    max_files: MaxFilesArg,
+    #[command(flatten)]
+    diff_impact: DiffImpactFlags,
+    #[command(flatten)]
+    dep_graph: DepGraphFlags,
+    #[command(flatten)]
+    refs: RefsFlags,
+    #[command(flatten)]
+    repo_map: RepoMapFlags,
+    #[command(flatten)]
+    pack: PackFlags,
+    #[command(flatten)]
+    diagnostics: DiagnosticsFlags,
+    #[command(flatten)]
+    semantic_pos: SemanticPositionArgs,
+    #[command(flatten)]
+    semantic_refs: SemanticRefsFlags,
+    #[command(flatten)]
+    common: CommonClapArgs,
+    positionals: Vec<String>,
+}
+
+struct ParsedAnalyzeCli {
+    action: Option<String>,
+    paths: Vec<String>,
+    overrides: Map<String, Value>,
+    common: CommonCliFlags,
+}
+
+fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOutcome> {
+    let normalized = normalize_from_deps_args(args);
+    let Some(cli) = parse_subcommand_args::<AnalyzeCliArgs>("analyze", &normalized)? else {
+        return Ok(None);
+    };
+
+    let mut action = cli.action;
+    let mut paths = cli.path_flags.path_flags;
+    let mut pos_iter = cli.positionals.into_iter();
+    if action.is_none()
+        && let Some(first) = pos_iter.next()
+    {
+        action = Some(
+            parse_action_flag(&first).map_err(|e| CliOutcome::usage_err(format!("Error: {e}")))?,
+        );
+    }
+    paths.extend(pos_iter);
+
+    let mut overrides = Map::new();
+    cli.git.insert_into_payload(&mut overrides);
+    insert_opt(
+        &mut overrides,
+        "exclude_tests",
+        cli.exclude_tests.exclude_tests,
+    );
+    insert_opt(&mut overrides, "max_results", cli.max_results.max_results);
+    insert_opt(&mut overrides, "def_file", cli.def_file.def_file);
+    insert_opt(&mut overrides, "max_files", cli.max_files.max_files);
+    cli.diff_impact.insert_into_payload(&mut overrides);
+    cli.dep_graph.insert_into_payload(&mut overrides);
+    cli.refs.insert_into_payload(&mut overrides);
+    cli.repo_map.insert_into_payload(&mut overrides);
+    cli.pack.insert_into_payload(&mut overrides);
+    cli.diagnostics.insert_into_payload(&mut overrides);
+    cli.semantic_pos.insert_into_payload(&mut overrides);
+    cli.semantic_refs.insert_into_payload(&mut overrides);
+
+    Ok(Some(ParsedAnalyzeCli {
+        action,
+        paths,
+        overrides,
+        common: cli.common.into_common_flags(),
+    }))
 }
 
 pub(super) async fn run_analyze_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
-    let mut action: Option<String> = None;
-    let mut paths: Vec<String> = Vec::new();
-    let mut base: Option<String> = None;
-    let mut staged: Option<bool> = None;
-    let mut with_callers: Option<bool> = None;
-    let mut with_tests: Option<bool> = None;
-    let mut max_callers_per_symbol: Option<usize> = None;
-    let mut direction: Option<String> = None;
-    let mut depth: Option<usize> = None;
-    let mut detect_cycles: Option<bool> = None;
-    let mut include_external: Option<bool> = None;
-    let mut exclude_tests: Option<bool> = None;
-    let mut symbol: Option<String> = None;
-    let mut def_file: Option<String> = None;
-    let mut include_imports: Option<bool> = None;
-    let mut max_results: Option<usize> = None;
-    let mut focus: Vec<String> = Vec::new();
-    let mut diff: Option<bool> = None;
-    let mut mode: Option<String> = None;
-    let mut max_files: Option<usize> = None;
-    let mut exported_only: Option<bool> = None;
-    let mut include: Vec<String> = Vec::new();
-    let mut exclude: Vec<String> = Vec::new();
-    let mut from_deps: Option<usize> = None;
-    let mut include_rdeps: Option<bool> = None;
-    let mut compress: Option<String> = None;
-    let mut line_numbers: Option<bool> = None;
-    let mut line: Option<usize> = None;
-    let mut character: Option<usize> = None;
-    let mut include_declaration: Option<bool> = None;
-    let mut severity: Option<String> = None;
-    let mut common = CommonCliFlags::new();
-    let mut after_double_dash = false;
-    let mut i = 0;
-
-    let min_files = MIN_REPO_MAP_FILES.min(MIN_PACK_FILES);
-    let max_files_cap = MAX_REPO_MAP_FILES.max(MAX_PACK_FILES);
-
-    while i < args.len() {
-        if after_double_dash {
-            if action.is_none() {
-                action = Some(parse_action_flag(&args[i])?);
-            } else {
-                paths.push(args[i].clone());
-            }
-            i += 1;
-            continue;
-        }
-        if args[i] == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-
-        let (flag, inline_val) = split_flag(&args[i]);
-        match flag {
-            "-h" | "--help" => {
-                return Ok(CliOutcome::ok(
-                    subcommand_help_text("analyze").unwrap_or(""),
-                ));
-            }
-            "--action" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                action = Some(parse_action_flag(&raw)?);
-            }
-            "-p" | "--path" => paths.push(take_value(args, &mut i, inline_val, flag)?),
-            "--base" => base = Some(take_value(args, &mut i, inline_val, flag)?),
-            "--staged" | "--cached" => staged = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--with-callers" => with_callers = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--no-callers" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                with_callers = Some(false);
-            }
-            "--with-tests" => with_tests = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--max-callers" => {
-                max_callers_per_symbol = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--max-callers",
-                    MIN_CALLERS_PER_SYMBOL,
-                    MAX_CALLERS_PER_SYMBOL,
-                )?);
-            }
-            "-d" | "--direction" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                let parsed: DepDirection = parse_enum_flag(&raw, "direction", "both, deps, rdeps")?;
-                direction = Some(
-                    match parsed {
-                        DepDirection::Both => "both",
-                        DepDirection::Deps => "deps",
-                        DepDirection::Rdeps => "rdeps",
-                    }
-                    .to_owned(),
-                );
-            }
-            "--depth" => {
-                depth = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--depth",
-                    MIN_DEP_GRAPH_DEPTH,
-                    MAX_DEP_GRAPH_DEPTH,
-                )?);
-            }
-            "--cycles" => detect_cycles = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--no-cycles" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                detect_cycles = Some(false);
-            }
-            "--external" => include_external = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--exclude-tests" => exclude_tests = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--symbol" => symbol = Some(take_value(args, &mut i, inline_val, flag)?),
-            "--def-file" => def_file = Some(take_value(args, &mut i, inline_val, flag)?),
-            "--imports" => include_imports = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--no-imports" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                include_imports = Some(false);
-            }
-            "--max-results" => {
-                max_results = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--max-results",
-                    MIN_REFS_RESULTS,
-                    MAX_REFS_RESULTS,
-                )?);
-            }
-            "--focus" => focus.push(take_value(args, &mut i, inline_val, flag)?),
-            "--diff" => diff = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "-m" | "--mode" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                let parsed = parse_repo_map_mode(&raw).map_err(CliOutcome::usage_err)?;
-                mode = Some(parsed.as_str().to_owned());
-            }
-            "--max-files" => {
-                max_files = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    "--max-files",
-                    min_files,
-                    max_files_cap,
-                )?);
-            }
-            "--exported-only" => exported_only = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--all-symbols" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                exported_only = Some(false);
-            }
-            "--include" => include.push(take_value(args, &mut i, inline_val, flag)?),
-            "--exclude" => exclude.push(take_value(args, &mut i, inline_val, flag)?),
-            "--from-deps" => {
-                if let Some(val) = inline_val {
-                    from_deps = Some(parse_int_flag(
-                        val,
-                        "--from-deps",
-                        MIN_DEP_GRAPH_DEPTH,
-                        MAX_DEP_GRAPH_DEPTH,
-                    )?);
-                } else if let Some(next) = args.get(i + 1)
-                    && !next.is_empty()
-                    && next.chars().all(|c| c.is_ascii_digit())
-                {
-                    i += 1;
-                    from_deps = Some(parse_int_flag(
-                        &args[i],
-                        "--from-deps",
-                        MIN_DEP_GRAPH_DEPTH,
-                        MAX_DEP_GRAPH_DEPTH,
-                    )?);
-                } else {
-                    from_deps = Some(1);
-                }
-            }
-            "--include-rdeps" => include_rdeps = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--compress" => {
-                let raw = take_value(args, &mut i, inline_val, flag)?;
-                let parsed = parse_pack_compress_mode(&raw).map_err(CliOutcome::usage_err)?;
-                compress = Some(parsed.as_str().to_owned());
-            }
-            "--line-numbers" => line_numbers = Some(parse_inline_bool_flag(flag, inline_val)?),
-            "--no-line-numbers" => {
-                reject_inline_flag_value(flag, inline_val)?;
-                line_numbers = Some(false);
-            }
-            "--line" => {
-                line = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    flag,
-                    1,
-                    usize::MAX,
-                )?)
-            }
-            "--character" => {
-                character = Some(take_int_flag(
-                    args,
-                    &mut i,
-                    inline_val,
-                    flag,
-                    0,
-                    usize::MAX,
-                )?)
-            }
-            "--include-declaration" => {
-                include_declaration = Some(parse_inline_bool_flag(flag, inline_val)?)
-            }
-            "--severity" => severity = Some(take_value(args, &mut i, inline_val, flag)?),
-            _ if common.try_parse_flag(flag, inline_val, args, &mut i, true, true)? => {}
-            other if other.starts_with('-') => {
-                return Err(unknown_option_error("analyze", other));
-            }
-            pos => {
-                if action.is_none() {
-                    action = Some(parse_action_flag(pos)?);
-                } else {
-                    paths.push(pos.to_string());
-                }
-            }
-        }
-        i += 1;
-    }
+    let Some(ParsedAnalyzeCli {
+        mut action,
+        paths,
+        overrides,
+        mut common,
+    }) = parse_analyze_cli(args)?
+    else {
+        return Ok(CliOutcome::ok(
+            subcommand_help_text("analyze").unwrap_or(""),
+        ));
+    };
 
     let has_pos = action.is_some() || !paths.is_empty();
     let (mut payload, json_cwd) = if common.wants_json(has_pos, stdin_override) {
@@ -277,7 +156,7 @@ pub(super) async fn run_analyze_cli(
                 "Error: do not mix positional paths with --json-file / --json-stdin.",
             ));
         }
-        let (payload, json_cwd) = common
+        common
             .load_json_object(
                 stdin_override,
                 "analyze",
@@ -285,8 +164,7 @@ pub(super) async fn run_analyze_cli(
                 None,
                 "Error: `analyze` JSON input must be an object ({action,...}).",
             )
-            .await?;
-        (payload, json_cwd)
+            .await?
     } else {
         let Some(act) = action.take() else {
             return Err(CliOutcome::usage_err(
@@ -302,45 +180,7 @@ pub(super) async fn run_analyze_cli(
     if !paths.is_empty() {
         payload.insert("paths".to_string(), json!(paths));
     }
-    insert_opt(&mut payload, "base", base);
-    insert_opt(&mut payload, "staged", staged);
-    insert_opt(&mut payload, "with_callers", with_callers);
-    insert_opt(&mut payload, "with_tests", with_tests);
-    insert_opt(
-        &mut payload,
-        "max_callers_per_symbol",
-        max_callers_per_symbol,
-    );
-    insert_opt(&mut payload, "direction", direction);
-    insert_opt(&mut payload, "depth", depth);
-    insert_opt(&mut payload, "detect_cycles", detect_cycles);
-    insert_opt(&mut payload, "include_external", include_external);
-    insert_opt(&mut payload, "exclude_tests", exclude_tests);
-    insert_opt(&mut payload, "symbol", symbol);
-    insert_opt(&mut payload, "def_file", def_file);
-    insert_opt(&mut payload, "include_imports", include_imports);
-    insert_opt(&mut payload, "max_results", max_results);
-    if !focus.is_empty() {
-        payload.insert("focus".to_string(), json!(focus));
-    }
-    insert_opt(&mut payload, "diff", diff);
-    insert_opt(&mut payload, "mode", mode);
-    insert_opt(&mut payload, "max_files", max_files);
-    insert_opt(&mut payload, "exported_only", exported_only);
-    if !include.is_empty() {
-        payload.insert("include".to_string(), json!(include));
-    }
-    if !exclude.is_empty() {
-        payload.insert("exclude".to_string(), json!(exclude));
-    }
-    insert_opt(&mut payload, "from_deps", from_deps);
-    insert_opt(&mut payload, "include_rdeps", include_rdeps);
-    insert_opt(&mut payload, "compress", compress);
-    insert_opt(&mut payload, "line_numbers", line_numbers);
-    insert_opt(&mut payload, "line", line);
-    insert_opt(&mut payload, "character", character);
-    insert_opt(&mut payload, "include_declaration", include_declaration);
-    insert_opt(&mut payload, "severity", severity);
+    payload.extend(overrides);
 
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
@@ -436,5 +276,40 @@ mod tests {
         assert_eq!(err.exit_code, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_cli_parses_from_deps_without_stealing_paths_and_emits_hints() {
+        let parsed = parse_analyze_cli(&vec_s(&[
+            "pack_context",
+            "--from-deps",
+            "src/lib.rs",
+            "--no-line-numbers",
+        ]))
+        .expect("parse ok")
+        .expect("not help");
+        assert_eq!(parsed.action.as_deref(), Some("pack_context"));
+        assert_eq!(parsed.paths, vec_s(&["src/lib.rs"]));
+        assert_eq!(parsed.overrides.get("from_deps"), Some(&json!(1)));
+        assert_eq!(parsed.overrides.get("line_numbers"), Some(&json!(false)));
+
+        let with_depth = parse_analyze_cli(&vec_s(&[
+            "--action",
+            "pack_context",
+            "--from-deps",
+            "3",
+            "src/lib.rs",
+        ]))
+        .expect("parse depth ok")
+        .expect("not help");
+        assert_eq!(with_depth.paths, vec_s(&["src/lib.rs"]));
+        assert_eq!(with_depth.overrides.get("from_deps"), Some(&json!(3)));
+
+        let hint_err = parse_analyze_cli(&vec_s(&["diff_impact", "--withCallers"]))
+            .err()
+            .expect("camelCase flag must fail");
+        assert_eq!(hint_err.exit_code, 2);
+        assert!(hint_err.stderr.contains("Hint:"));
+        assert!(hint_err.stderr.contains("--with-callers"));
     }
 }

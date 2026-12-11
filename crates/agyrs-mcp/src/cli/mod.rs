@@ -13,6 +13,7 @@ mod affected_tests;
 mod analyze;
 mod apply;
 mod checkpoint;
+mod clap_args;
 mod dep_graph;
 mod diagnostics;
 mod diff_impact;
