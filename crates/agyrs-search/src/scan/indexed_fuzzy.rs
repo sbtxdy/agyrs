@@ -9,7 +9,9 @@ use super::indexed_glob::{
 };
 use super::matcher::FileTypeMatcher;
 use super::walk::WalkResult;
-use crate::parse::types::{QueryBudget, SearchQuery, abs_posix_display, relative_prefix};
+use crate::parse::types::{
+    QueryBudget, SearchQuery, abs_posix_display, relative_prefix_with_index,
+};
 use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
 use std::collections::BinaryHeap;
 use std::path::Path;
@@ -68,7 +70,7 @@ pub(crate) fn try_run_indexed_fuzzy(
         return None;
     }
 
-    let rel_prefix = relative_prefix(base_cwd, search_root);
+    let rel_prefix = relative_prefix_with_index(base_cwd, search_root, Some(&sub_prefix));
     let display_prefix = rel_prefix.as_deref().filter(|s| !s.is_empty());
     let mut top = BinaryHeap::new();
 

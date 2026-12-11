@@ -29,7 +29,7 @@ use super::matcher::{FileTypeMatcher, compile_matcher};
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches, AstPostprocessStats};
 use crate::parse::types::{
     QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
-    abs_posix_display, relative_prefix,
+    abs_posix_display, relative_prefix_with_index,
 };
 use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
@@ -128,7 +128,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
     }
     let trigrams = state.trigrams.as_ref()?;
 
-    let rel_prefix = relative_prefix(base_cwd, search_root);
+    let rel_prefix = relative_prefix_with_index(base_cwd, search_root, Some(&sub_prefix));
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
     let rel_prefix_non_empty = rel_prefix.as_deref().filter(|p| !p.is_empty());
 

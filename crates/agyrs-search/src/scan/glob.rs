@@ -77,18 +77,17 @@ pub(crate) fn glob_scan_limit(query: &SearchQuery) -> usize {
 fn format_glob_walk_result(
     walked: &WalkResult,
     search_root: &Path,
-    base_cwd: &Path,
+    rel_prefix: Option<&str>,
     query: &SearchQuery,
     budget: &QueryBudget,
     pre_mtimes: Option<&HashMap<String, i128>>,
 ) -> String {
-    let rel_prefix = relative_prefix(base_cwd, search_root);
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
     if matches!(query.output_mode, OutputMode::Count | OutputMode::Summary) {
         let params = GlobSummaryParams {
             entries: &walked.files,
             kind: query.kind,
-            rel_prefix: rel_prefix.as_deref().filter(|p| !p.is_empty()),
+            rel_prefix: rel_prefix.filter(|p| !p.is_empty()),
             external_base: external_base.as_deref(),
             max_results: query.max_results,
             truncated: walked.truncated,
@@ -129,7 +128,7 @@ fn format_glob_walk_result(
     let shown_count = sorted_files.len().min(query.max_results);
     let full_displays: Vec<(String, PathBuf)> = sorted_files[..shown_count]
         .iter()
-        .map(|f| map_walked_display_path(search_root, rel_prefix.as_deref(), f))
+        .map(|f| map_walked_display_path(search_root, rel_prefix, f))
         .collect();
 
     let display_refs: Vec<&str> = full_displays.iter().map(|(d, _)| d.as_str()).collect();
@@ -161,7 +160,7 @@ fn format_glob_walk_result(
 
     let omitted_displays: Vec<String> = sorted_files[shown_count..]
         .iter()
-        .map(|f| match rel_prefix.as_deref() {
+        .map(|f| match rel_prefix {
             Some("") | None => f.clone(),
             Some(prefix) => format!("{prefix}/{f}"),
         })
@@ -236,7 +235,18 @@ pub(crate) fn finalize_glob_walk_output(
     };
 
     if !walked.files.is_empty() {
-        return format_glob_walk_result(walked, search_root, base_cwd, query, budget, pre_mtimes);
+        let fallback = rel_prefix
+            .is_none()
+            .then(|| relative_prefix(base_cwd, search_root))
+            .flatten();
+        return format_glob_walk_result(
+            walked,
+            search_root,
+            rel_prefix.or(fallback.as_deref()),
+            query,
+            budget,
+            pre_mtimes,
+        );
     }
 
     if walked.timed_out || walked.dirs_truncated {

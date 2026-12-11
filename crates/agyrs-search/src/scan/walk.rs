@@ -54,7 +54,7 @@ pub struct WalkResult {
 }
 
 pub(crate) fn explicit_path_penetrates_ignored(search_root: &Path, base_cwd: &Path) -> bool {
-    if let Some(rel) = relative_prefix(base_cwd, search_root) {
+    if let Some(rel) = rel_posix_under(base_cwd, search_root) {
         if path_has_hidden_segment(&rel) || path_has_default_ignored_segment(&rel) {
             return true;
         }

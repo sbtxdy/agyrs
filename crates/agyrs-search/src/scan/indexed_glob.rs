@@ -7,7 +7,8 @@ use super::glob_filter::{
 use super::matcher::FileTypeMatcher;
 use super::walk::{WalkResult, explicit_path_penetrates_ignored};
 use crate::parse::types::{
-    GlobKind, OutputMode, QueryBudget, SearchQuery, SearchQueryType, SortBy, relative_prefix,
+    GlobKind, OutputMode, QueryBudget, SearchQuery, SearchQueryType, SortBy,
+    relative_prefix_with_index,
 };
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{
@@ -351,7 +352,8 @@ pub(crate) fn try_run_indexed_glob(
         return None;
     }
 
-    let rel_prefix = relative_prefix(base_cwd, search_root).filter(|p| !p.is_empty());
+    let rel_prefix = relative_prefix_with_index(base_cwd, search_root, Some(&sub_prefix))
+        .filter(|prefix| !prefix.is_empty());
     let scan_limit = glob_scan_limit(query);
     let track_mtimes = query.sort_by == SortBy::Mtime;
     // The warm catalog already holds every file's `mtime_ns` in RAM, so `sort_by: "mtime"`

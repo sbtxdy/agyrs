@@ -646,14 +646,40 @@ pub fn measure_cost(text: &str) -> TextCost {
 }
 
 pub fn relative_prefix(base_cwd: &Path, search_root: &Path) -> Option<String> {
-    agyrs_core::paths::rel_posix_under(base_cwd, search_root).map(|s| {
-        let trimmed = s.trim_matches('/');
-        if trimmed.is_empty() || trimmed == "." {
-            String::new()
+    relative_prefix_with_index(base_cwd, search_root, None)
+}
+
+pub(crate) fn relative_prefix_with_index(
+    base_cwd: &Path,
+    search_root: &Path,
+    indexed: Option<&str>,
+) -> Option<String> {
+    use agyrs_core::paths::{rel_posix_under, to_posix_path, to_windows_io_path};
+
+    let relative = rel_posix_under(base_cwd, search_root)?;
+    let prefix = relative.trim_matches('/');
+    if prefix.is_empty() || prefix == "." {
+        return Some(String::new());
+    }
+    if cfg!(windows) {
+        let canonical;
+        let spelling = if let Some(indexed) = indexed {
+            indexed
+        } else if let Ok(path) = std::fs::canonicalize(to_windows_io_path(search_root)) {
+            canonical = to_posix_path(&path.to_string_lossy());
+            &canonical
         } else {
-            trimmed.to_string()
+            return Some(prefix.to_owned());
+        };
+        let suffix = spelling
+            .rmatch_indices('/')
+            .nth(prefix.matches('/').count())
+            .map_or(spelling, |(offset, _)| &spelling[offset + 1..]);
+        if suffix.eq_ignore_ascii_case(prefix) || suffix.to_lowercase() == prefix.to_lowercase() {
+            return Some(suffix.to_owned());
         }
-    })
+    }
+    Some(prefix.to_owned())
 }
 
 pub fn abs_posix_display(path: &Path) -> String {
@@ -676,7 +702,7 @@ pub fn abs_posix_display(path: &Path) -> String {
 }
 
 pub fn display_path_for_file_target(base_cwd: &Path, abs_file: &Path) -> String {
-    agyrs_core::paths::rel_posix_under(base_cwd, abs_file)
+    relative_prefix(base_cwd, abs_file)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| abs_posix_display(abs_file))
 }
@@ -807,6 +833,18 @@ pub fn sort_by_mtime_desc<T, FPath, FKey>(
 #[cfg(test)]
 mod types_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn indexed_spelling_corrects_nested_cwd_without_replacing_link_aliases() {
+        let cwd = Path::new(r"D:\repo\app");
+        for (query, expected) in [("SRC/Lib", "src/lib"), ("link/Lib", "link/Lib")] {
+            assert_eq!(
+                relative_prefix_with_index(cwd, &cwd.join(query), Some("app/src/lib")).as_deref(),
+                Some(expected)
+            );
+        }
+    }
 
     #[test]
     fn relative_prefix_never_panics_on_windows_non_ascii_paths() {
