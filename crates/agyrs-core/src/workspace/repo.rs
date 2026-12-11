@@ -261,6 +261,99 @@ impl RepoState {
         }
         self.refresh_decode_skip_indices();
     }
+
+    /// Verifies structural and state-machine invariants across all parallel indices
+    /// and content/trigram accounting. Active only in debug/test builds (zero release cost).
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_assert_invariants(&self) {
+        let n = self.files.len();
+        debug_assert_eq!(self.path_to_idx.len(), n, "path_to_idx len != files len");
+        debug_assert_eq!(self.abs_to_idx.len(), n, "abs_to_idx len != files len");
+        debug_assert_eq!(self.id_to_idx.len(), n, "id_to_idx len != files len");
+        debug_assert_eq!(
+            self.lex_order_indices.len(),
+            n,
+            "lex_order_indices len != files len"
+        );
+        debug_assert_eq!(self.lex_rank.len(), n, "lex_rank len != files len");
+
+        let mut actual_content_bytes = 0usize;
+        let mut expected_special = Vec::new();
+        let mut expected_non_utf8 = Vec::new();
+        for (idx, f) in self.files.iter().enumerate() {
+            debug_assert!(f.id > 0, "file id must be non-zero for {}", f.rel_posix);
+            debug_assert_eq!(self.path_to_idx.get(&f.rel_posix), Some(&idx));
+            debug_assert_eq!(
+                self.abs_to_idx.get(&abs_lookup_key(&f.abs_path)),
+                Some(&idx)
+            );
+            debug_assert_eq!(self.id_to_idx.get(&f.id), Some(&idx));
+            let rank = self.lex_rank[idx];
+            debug_assert!(rank < n && self.lex_order_indices[rank] == idx);
+            if let Some(ref text) = f.text {
+                actual_content_bytes += text.len();
+                debug_assert!(!matches!(
+                    f.decode_kind,
+                    IndexedDecodeKind::Unloaded
+                        | IndexedDecodeKind::Binary
+                        | IndexedDecodeKind::TooLarge
+                        | IndexedDecodeKind::Unreadable
+                ));
+            }
+            if matches!(
+                f.decode_kind,
+                IndexedDecodeKind::TooLarge | IndexedDecodeKind::Unreadable
+            ) || f.fingerprint.len > MAX_INDEXED_FILE_BYTES
+            {
+                expected_special.push(idx);
+            } else if matches!(
+                f.decode_kind,
+                IndexedDecodeKind::NonUtf8Auto | IndexedDecodeKind::Utf16Bomless
+            ) {
+                expected_non_utf8.push(idx);
+            }
+        }
+        debug_assert!(
+            self.lex_order_indices
+                .windows(2)
+                .all(|w| self.files[w[0]].rel_posix < self.files[w[1]].rel_posix),
+            "lex_order_indices must be strictly sorted by rel_posix"
+        );
+        debug_assert_eq!(self.special_skip_indices, expected_special);
+        debug_assert_eq!(self.non_utf8_auto_indices, expected_non_utf8);
+        debug_assert_eq!(
+            self.content_bytes, actual_content_bytes,
+            "content_bytes diverged from sum of loaded texts"
+        );
+        if self.content_loaded {
+            debug_assert!(!self.content_partial, "content_loaded && content_partial");
+            debug_assert!(
+                self.search_scopes.is_empty(),
+                "content_loaded must have empty search_scopes"
+            );
+            debug_assert!(self.trigrams.is_some(), "content_loaded requires trigrams");
+        }
+        if !self.search_scopes.is_empty() {
+            debug_assert!(!self.content_partial, "search_scopes && content_partial");
+            debug_assert!(self.trigrams.is_some(), "search_scopes require trigrams");
+        }
+        if self.content_partial {
+            debug_assert!(
+                self.trigrams.is_none(),
+                "content_partial must clear trigrams"
+            );
+            debug_assert_eq!(
+                self.content_bytes, 0,
+                "content_partial must clear content_bytes"
+            );
+        }
+        if self.trigrams.is_none() {
+            debug_assert_eq!(
+                self.content_bytes, 0,
+                "trigrams == None must have content_bytes == 0"
+            );
+        }
+    }
 }
 
 /// RAII guard ensuring `RepoHandle::sync_in_flight` resets to `false` even on panic.
@@ -408,6 +501,8 @@ impl RepoHandle {
         }
         let before = state.approx_memory_bytes();
         state.clear_content(false);
+        #[cfg(debug_assertions)]
+        state.debug_assert_invariants();
         let after = state.approx_memory_bytes();
         before.saturating_sub(after)
     }
@@ -685,4 +780,58 @@ pub fn cmp_dfs_posix(a: &str, b: &str) -> std::cmp::Ordering {
         .split('/')
         .cmp(b_trim.split('/'))
         .then_with(|| a.cmp(b))
+}
+
+#[cfg(all(test, debug_assertions))]
+mod invariant_tests {
+    use super::*;
+
+    fn sample_state_with_file() -> RepoState {
+        let mut state = RepoState::new(PathBuf::from("d:/repo"), true);
+        state.files.push(IndexedFile {
+            id: 1,
+            rel_posix: "a.rs".to_string(),
+            abs_path: PathBuf::from("d:/repo/a.rs"),
+            fingerprint: FileFingerprint {
+                len: 5,
+                mtime_ns: 1,
+            },
+            decode_kind: IndexedDecodeKind::Unloaded,
+            text: None,
+        });
+        state.next_file_id = 2;
+        state.rebuild_lookups_sorted();
+        state
+    }
+
+    #[test]
+    fn debug_invariants_pass_for_consistent_state() {
+        let state = sample_state_with_file();
+        state.debug_assert_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "path_to_idx")]
+    fn debug_invariants_catch_path_lookup_desync() {
+        let mut state = sample_state_with_file();
+        state.path_to_idx.clear();
+        state.debug_assert_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "content_bytes")]
+    fn debug_invariants_catch_content_bytes_drift() {
+        let mut state = sample_state_with_file();
+        state.content_bytes = 42;
+        state.debug_assert_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "content_loaded && content_partial")]
+    fn debug_invariants_catch_mutually_exclusive_content_flags() {
+        let mut state = sample_state_with_file();
+        state.content_loaded = true;
+        state.content_partial = true;
+        state.debug_assert_invariants();
+    }
 }

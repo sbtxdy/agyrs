@@ -633,6 +633,8 @@ impl RepoHandle {
             if prev_manifest_changed {
                 state.manifest_generation += 1;
             }
+            #[cfg(debug_assertions)]
+            state.debug_assert_invariants();
         }
         self.sync_unreadable_retries(
             watcher_active && load_content && !content_partial,
@@ -781,6 +783,8 @@ impl RepoHandle {
             let mut state = self.state.write();
             if partial {
                 state.clear_content(true);
+                #[cfg(debug_assertions)]
+                state.debug_assert_invariants();
                 return;
             }
             let index = if let Some(index) = new_index {
@@ -789,6 +793,8 @@ impl RepoHandle {
                 let Some(existing) = state.trigrams.take() else {
                     // Never publish truncated postings as complete coverage.
                     state.clear_content(false);
+                    #[cfg(debug_assertions)]
+                    state.debug_assert_invariants();
                     return;
                 };
                 if tri_entries.is_empty() {
@@ -799,6 +805,8 @@ impl RepoHandle {
             };
             if total_bytes.saturating_add(index.approx_bytes()) > self.max_content_bytes {
                 state.clear_content(true);
+                #[cfg(debug_assertions)]
+                state.debug_assert_invariants();
                 return;
             }
             let mut applied_bytes = previous_bytes;
@@ -824,6 +832,8 @@ impl RepoHandle {
             state.content_loaded = scopes.is_empty();
             state.search_scopes = scopes.to_vec();
             state.trigrams = Some(index);
+            #[cfg(debug_assertions)]
+            state.debug_assert_invariants();
             state.watcher_active
         };
         self.sync_unreadable_retries(

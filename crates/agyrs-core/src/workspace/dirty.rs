@@ -356,6 +356,8 @@ impl RepoHandle {
             if content_changed || removed_any {
                 self.incremental_sync_count.fetch_add(1, Ordering::Relaxed);
             }
+            #[cfg(debug_assertions)]
+            state.debug_assert_invariants();
             state.watcher_active && state.trigrams.is_some()
         };
 
