@@ -250,7 +250,9 @@ impl McpHandler for UnifiedSession {
     }
     fn instructions(&self) -> Option<Cow<'_, str>> {
         if !self.has_code() {
-            return self.shell.instructions();
+            return Some(crate::guides::shell_instructions_for(
+                &self.registry.shell_filter(),
+            ));
         }
         let prompt_hint = {
             let names = crate::guides::enabled_prompt_names(&self.registry);
@@ -280,7 +282,7 @@ impl McpHandler for UnifiedSession {
         if !self.has_shell() {
             return Some(Cow::Owned(format!("{code_prefix}{prompt_hint}")));
         }
-        let shell_hint = self.shell.instructions().unwrap_or_default();
+        let shell_hint = crate::guides::shell_instructions_for(&self.registry.shell_filter());
         Some(Cow::Owned(format!(
             "{code_prefix} {shell_hint}{prompt_hint}"
         )))

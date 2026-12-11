@@ -5,8 +5,8 @@ use crate::registry::Registry;
 use agyrs_core::mcp_proto::RpcError;
 use agyrs_core::rev::sha256_hex;
 use agyrs_shell::shared::tools::{
-    EMBEDDED_SKILL_MD as SHELL_SKILL_MD, inspection_guide_body, inspection_guide_description,
-    strip_frontmatter,
+    EMBEDDED_SKILL_MD as SHELL_SKILL_MD, TOOL_NAMES as SHELL_TOOL_NAMES, ToolFilter,
+    inspection_guide_body, inspection_guide_description, strip_frontmatter,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -175,6 +175,79 @@ pub fn list_resources(registry: &Registry) -> Value {
         })
         .collect();
     json!({ "resources": resources })
+}
+
+const FULL_SHELL_INSTRUCTIONS: &str = concat!(
+    "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.\n",
+    "Pass cwd for project commands.\n",
+    "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
+    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
+);
+
+/// Builds handshake `instructions` for the enabled shell tool subset in `filter`.
+pub fn shell_instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
+    if filter.enabled_tools() == SHELL_TOOL_NAMES {
+        return Cow::Borrowed(FULL_SHELL_INSTRUCTIONS);
+    }
+    let can_exec = filter.can_execute();
+    let mut workflow_clauses: Vec<String> = Vec::new();
+    if filter.is_enabled("exec") {
+        workflow_clauses.push("Chain dependent commands in exec".to_string());
+    }
+    if filter.is_enabled("exec_batch") {
+        workflow_clauses.push("exec_batch for 2-16 independent commands".to_string());
+    }
+    let bg_tools: Vec<&str> = ["job_start", "job_wait", "job_list", "job_kill"]
+        .into_iter()
+        .filter(|name| filter.is_enabled(name))
+        .collect();
+    if !bg_tools.is_empty() {
+        workflow_clauses.push(format!("{} for background tasks", bg_tools.join("/")));
+    }
+    if filter.is_enabled("log_read") {
+        workflow_clauses.push("log_read for snapshots or paging".to_string());
+    }
+    let follow_clause = if filter.is_enabled("log_read") {
+        "Follow hint and read_hint;"
+    } else {
+        "Follow hint;"
+    };
+    let mut lines = if can_exec {
+        vec![
+            "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
+            "Pass cwd for project commands.".to_string(),
+        ]
+    } else if filter.is_enabled("job_kill") {
+        vec!["Windows native shell (job management mode).".to_string()]
+    } else {
+        vec!["Windows native shell (read-only inspection mode).".to_string()]
+    };
+    if !workflow_clauses.is_empty() {
+        let line = if filter.is_enabled("exec") {
+            if workflow_clauses.len() == 1 {
+                format!("{}.", workflow_clauses[0])
+            } else {
+                format!(
+                    "{}; use {}.",
+                    workflow_clauses[0],
+                    workflow_clauses[1..].join(", ")
+                )
+            }
+        } else {
+            format!("Use {}.", workflow_clauses.join(", "))
+        };
+        lines.push(line);
+    }
+    if can_exec {
+        lines.push(format!(
+            "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
+        ));
+    } else {
+        lines.push(format!(
+            "{follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` for rules."
+        ));
+    }
+    Cow::Owned(lines.join("\n"))
 }
 
 pub fn read_resource(registry: &Registry, uri: &str) -> Result<Value, RpcError> {
