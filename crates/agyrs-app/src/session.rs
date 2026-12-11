@@ -472,16 +472,14 @@ pub async fn serve(
 ) -> io::Result<()> {
     // A roots/list workspace is not known yet. Its first checkpoint open
     // performs the same periodic sweep after resolving the workspace boundary.
-    if let Some(root) = workspace.clone() {
-        drop(tokio::task::spawn_blocking(move || {
-            agyrs_edits::sweep_orphan_tx_dirs(&root)
-        }));
-    }
+    let checkpoint_sweep = workspace
+        .clone()
+        .map(|root| tokio::task::spawn_blocking(move || agyrs_edits::sweep_orphan_tx_dirs(&root)));
     drop(tokio::task::spawn_blocking(
         agyrs_core::spill::sweep_stale_spill_dirs,
     ));
     let (_watch, host_exit) = observe_host_exit(!worker_mode);
-    serve_io_with_read_only(
+    let result = serve_io_with_read_only(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         registry,
@@ -493,7 +491,11 @@ pub async fn serve(
         },
         host_exit,
     )
-    .await
+    .await;
+    if let Some(handle) = checkpoint_sweep {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+    }
+    result
 }
 
 struct ServeIoConfig {
