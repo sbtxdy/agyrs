@@ -32,7 +32,14 @@ const CODE_ENGINE_CRATES = [
 ];
 const CODE_ENGINE_CRATE_SET = new Set(CODE_ENGINE_CRATES);
 const WINDOWS_ONLY_CRATES = new Set(["agyrs-shell", "agyrs-win32", "agyrs-app"]);
-const FORBIDDEN_ROOT_DOCS = ["HANDOFF.md", "TODO.md", "NOTES.md"];
+const ALLOWED_ROOT_DOCS = new Set([
+  "AGENTS.md",
+  "CHANGELOG.md",
+  "CONTRIBUTING.md",
+  "README.md",
+  "README.zh-CN.md",
+  "SECURITY.md",
+]);
 const FORBIDDEN_WORKSPACE_DIRS = ["plans", "archives", "specs/changes"];
 const FORBIDDEN_BUCKET_NAMES = new Set([
   "utils.rs",
@@ -772,15 +779,7 @@ function checkDocsAndManifests(members) {
     }
   }
 
-  for (const forbidden of FORBIDDEN_ROOT_DOCS) {
-    if (fs.existsSync(path.join(ROOT, forbidden))) {
-      addError(
-        "SHADOW_DOC",
-        `Forbidden root file ${forbidden} exists`,
-        "Merge any active notes into AGENTS.md or specs/NON_GOALS.md, then delete this file."
-      );
-    }
-  }
+  addIssues(checkRootMarkdownAllowlist(ROOT));
 
   addIssues(checkForbiddenPlanArchiveDirs(ROOT));
 
@@ -1043,7 +1042,7 @@ function checkEnforcedNonGoals() {
           addError(
             "NO_DOT_AGYRS_IN_PROD",
             `${rel}:${lineNo}: ${trimmed}`,
-            "Keep all indexes/AST caches in RAM and checkpoints in user-private temp storage; never write `.agyrs` files into user repos."
+            "Keep persistent indexes, checkpoints, spill files, and hook state in external PLUGIN_DATA private storage; never write `.agyrs` files into user repos."
           );
         }
       }
@@ -1353,6 +1352,22 @@ function splitTopLevelCommas(body) {
   }
   parts.push(body.slice(start));
   return parts;
+}
+
+export function checkRootMarkdownAllowlist(rootDir = ROOT) {
+  const issues = [];
+  if (!fs.existsSync(rootDir)) return issues;
+  for (const ent of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    if (!ent.isFile() || !/\.md$/i.test(ent.name)) continue;
+    if (!ALLOWED_ROOT_DOCS.has(ent.name)) {
+      issues.push({
+        rule: "SHADOW_DOC",
+        location: `Unregistered root Markdown file ${ent.name} exists`,
+        fix: "Keep root Markdown limited to AGENTS.md, README*.md, CHANGELOG.md, CONTRIBUTING.md, and SECURITY.md; merge irreducible notes into AGENTS.md or specs/NON_GOALS.md and delete this file.",
+      });
+    }
+  }
+  return issues;
 }
 
 export function checkForbiddenPlanArchiveDirs(rootDir = ROOT) {
@@ -2657,12 +2672,20 @@ function checkReachableExitsAndProvenance(ssot) {
 // ---------------------------------------------------------------------------
 // 6. Orphan docs/scripts and stale doc patterns
 // ---------------------------------------------------------------------------
-export function checkOrphanDocsAndSpecs(rootDir, indexCorpus) {
+export function checkOrphanDocsAndSpecs(rootDir, indexCorpus, agentsText = indexCorpus) {
   const issues = [];
   for (const dirName of ["docs", "specs"]) {
     for (const docFile of walkFiles(path.join(rootDir, dirName), (_, n) => n.endsWith(".md"))) {
       const rel = path.relative(rootDir, docFile).split(path.sep).join("/");
-      if (!indexCorpus.includes(rel)) {
+      if (dirName === "specs") {
+        if (!agentsText.includes(rel)) {
+          issues.push({
+            rule: "ORPHAN_DOC",
+            location: `${rel} is not linked directly from root AGENTS.md`,
+            fix: "Link this spec directly from root AGENTS.md with high-trigger routing keywords, or delete it if obsolete.",
+          });
+        }
+      } else if (!indexCorpus.includes(rel)) {
         issues.push({
           rule: "ORPHAN_DOC",
           location: `${rel} is not indexed in root AGENTS.md / README*.md / CONTRIBUTING.md`,
@@ -2684,13 +2707,15 @@ function checkDocDriftAndOrphans(managedDocFiles) {
     }
     return text;
   };
+  const agentsPath = path.join(ROOT, "AGENTS.md");
+  const agentsText = fs.existsSync(agentsPath) ? readCached(agentsPath) : "";
   const indexDocs = ["AGENTS.md", "README.md", "README.zh-CN.md", "CONTRIBUTING.md"]
     .map((rel) => path.join(ROOT, rel))
     .filter((p) => fs.existsSync(p));
   const indexCorpus = indexDocs.map(readCached).join("\n");
 
-  // 6a. Every evergreen doc under docs/ and specs/ must be indexed from root AGENTS/README/CONTRIBUTING.
-  addIssues(checkOrphanDocsAndSpecs(ROOT, indexCorpus));
+  // 6a. Every specs/*.md must be linked directly from AGENTS.md; docs/*.md must be indexed from root docs.
+  addIssues(checkOrphanDocsAndSpecs(ROOT, indexCorpus, agentsText));
 
   // 6b. Every non-test script under scripts/ must be referenced outside itself and its paired test.
   const scriptExts = /\.(?:mjs|ps1|sh|bash)$/i;
@@ -2754,6 +2779,22 @@ function checkDocDriftAndOrphans(managedDocFiles) {
       )
     );
   }
+
+  const shellDocEntries = [];
+  const shellCargoPath = path.join(ROOT, "crates", "agyrs-shell", "Cargo.toml");
+  if (fs.existsSync(shellCargoPath)) {
+    shellDocEntries.push({ rel: "crates/agyrs-shell/Cargo.toml", text: readUtf8(shellCargoPath) });
+  }
+  const shellArchPath = path.join(ROOT, "crates", "agyrs-shell", "tests", "architecture.rs");
+  if (fs.existsSync(shellArchPath)) {
+    shellDocEntries.push({ rel: "crates/agyrs-shell/tests/architecture.rs", text: getRsFile(shellArchPath).raw });
+  }
+  const shellSrcDir = path.join(ROOT, "crates", "agyrs-shell", "src");
+  for (const f of getSrcRsFiles(shellSrcDir)) {
+    if (f.testOnly) continue;
+    shellDocEntries.push({ rel: f.rel, text: getRsFile(f.abs).raw });
+  }
+  addIssues(checkRetiredShellCliDocs(shellDocEntries));
 }
 
 const STALE_DOC_PATTERNS = [
@@ -2910,6 +2951,44 @@ export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSr
         location: `crates/agyrs-outline/Cargo.toml:${i + 1}: ${line.trim()}`,
         fix: "Update `agyrs-outline` package description to `lightweight (14 formats)` (32 total languages).",
       });
+    }
+  }
+  return issues;
+}
+
+const RETIRED_SHELL_CLI_DOC_RE =
+  /`agyrs-shell\s+(?:audit|doctor|port-listeners|file-locks|exec|schema|--build-info|<version>)(?:\b|(?=`))/;
+
+export function checkRetiredShellCliDocs(entries) {
+  const issues = [];
+  for (const { rel, text } of entries) {
+    const lines = splitFileLines(text);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (rel === "crates/agyrs-shell/Cargo.toml" && /^description\s*=.*MCP server and CLI/i.test(trimmed)) {
+        issues.push({
+          rule: "STALE_EMBEDDED_DOC",
+          location: `${rel}:${i + 1}: ${trimmed}`,
+          fix: "Update agyrs-shell package description to reflect that standalone MCP server/CLI binary was retired and merged into agyrs.",
+        });
+      } else if (rel === "crates/agyrs-shell/tests/architecture.rs" && /\bsrc\/main\.rs\b/.test(trimmed)) {
+        issues.push({
+          rule: "STALE_EMBEDDED_DOC",
+          location: `${rel}:${i + 1}: ${trimmed}`,
+          fix: "Remove stale reference to deleted `crates/agyrs-shell/src/main.rs`.",
+        });
+      } else if (
+        rel.startsWith("crates/agyrs-shell/src/") &&
+        (trimmed.startsWith("///") || trimmed.startsWith("//!")) &&
+        RETIRED_SHELL_CLI_DOC_RE.test(trimmed)
+      ) {
+        issues.push({
+          rule: "STALE_EMBEDDED_DOC",
+          location: `${rel}:${i + 1}: ${trimmed}`,
+          fix: "Reference unified `agyrs` CLI commands in doc comments instead of the retired standalone `agyrs-shell` binary.",
+        });
+      }
     }
   }
   return issues;

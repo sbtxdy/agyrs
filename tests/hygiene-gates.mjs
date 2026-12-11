@@ -14,6 +14,8 @@ import {
   checkEmbeddedHelpAndSchemaDocs,
   checkForbiddenPlanArchiveDirs,
   checkOrphanDocsAndSpecs,
+  checkRetiredShellCliDocs,
+  checkRootMarkdownAllowlist,
   checkWin32LintsLockstep,
   checkWorkspaceLibPubExports,
   extractCrateTargets,
@@ -759,21 +761,43 @@ test("extractCrateTargets tracks module depth and inline mods for super:: and su
   ]);
 });
 
-test("anti-regrowth guards block plans/archives/specs/changes and unindexed specs/*.md", (t) => {
+test("anti-regrowth guards block plans/archives/specs/changes, unregistered root docs, specs not linked in AGENTS.md, and retired agyrs-shell CLI docs", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-anti-regrowth-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   fs.mkdirSync(path.join(tmp, "plans"), { recursive: true });
   fs.mkdirSync(path.join(tmp, "specs", "changes"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "AGENTS.md"), "# AGENTS\n");
+  fs.writeFileSync(path.join(tmp, "PLAN.md"), "# Stray plan\n");
+  fs.writeFileSync(path.join(tmp, "HANDOFF.md"), "# Legacy handoff\n");
   fs.writeFileSync(path.join(tmp, "specs", "NON_GOALS.md"), "# Non-Goals\n");
-  fs.writeFileSync(path.join(tmp, "specs", "orphan.md"), "# Orphan\n");
+  fs.writeFileSync(path.join(tmp, "specs", "readme_only.md"), "# Mentioned only in README\n");
+  fs.writeFileSync(path.join(tmp, "docs", "guide.md"), "# Guide\n");
+
+  const rootIssues = checkRootMarkdownAllowlist(tmp);
+  assert.equal(rootIssues.length, 2, JSON.stringify(rootIssues));
+  assert.ok(rootIssues.every((i) => i.rule === "SHADOW_DOC"));
+  assert.ok(rootIssues.some((i) => i.location.includes("PLAN.md")));
+  assert.ok(rootIssues.some((i) => i.location.includes("HANDOFF.md")));
 
   const dirIssues = checkForbiddenPlanArchiveDirs(tmp);
   assert.equal(dirIssues.length, 2, JSON.stringify(dirIssues));
   assert.ok(dirIssues.some((i) => i.rule === "FORBIDDEN_PLAN_ARCHIVE_DIR" && i.location.includes("plans/")));
   assert.ok(dirIssues.some((i) => i.rule === "FORBIDDEN_PLAN_ARCHIVE_DIR" && i.location.includes("specs/changes/")));
 
-  const docIssues = checkOrphanDocsAndSpecs(tmp, "See [Non-Goals](specs/NON_GOALS.md).");
+  const agentsText = "See [Non-Goals](specs/NON_GOALS.md).";
+  const indexCorpus = `${agentsText}\nSee [Extra](specs/readme_only.md) and [Guide](docs/guide.md).`;
+  const docIssues = checkOrphanDocsAndSpecs(tmp, indexCorpus, agentsText);
   assert.equal(docIssues.length, 1, JSON.stringify(docIssues));
   assert.equal(docIssues[0].rule, "ORPHAN_DOC");
-  assert.ok(docIssues[0].location.includes("specs/orphan.md"));
+  assert.ok(docIssues[0].location.includes("specs/readme_only.md"));
+
+  const retiredShellIssues = checkRetiredShellCliDocs([
+    { rel: "crates/agyrs-shell/Cargo.toml", text: 'description = "Windows shell and diagnostics MCP server and CLI"' },
+    { rel: "crates/agyrs-shell/tests/architecture.rs", text: "//! 1. DAG across `src/*` (including `src/main.rs`)." },
+    { rel: "crates/agyrs-shell/src/cli/mod.rs", text: "/// Print version (`agyrs-shell <version>`)\n/// `%LOCALAPPDATA%\\agyrs-shell`" },
+    { rel: "crates/agyrs-shell/src/cli/exec_cmd.rs", text: "//! One-shot (`agyrs-shell exec`)." },
+  ]);
+  assert.equal(retiredShellIssues.length, 4, JSON.stringify(retiredShellIssues));
+  assert.ok(retiredShellIssues.every((i) => i.rule === "STALE_EMBEDDED_DOC"));
 });
