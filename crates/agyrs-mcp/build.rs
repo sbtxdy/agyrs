@@ -69,6 +69,7 @@ fn emit_git_rerun_hints(git_dir: &Path) {
 fn run_git(manifest_dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(manifest_dir)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
