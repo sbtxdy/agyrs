@@ -31,6 +31,41 @@ pub struct SpillResult {
     pub lines: usize,
 }
 
+impl SpillResult {
+    pub fn paged_output(
+        &self,
+        full_text: &str,
+        max_bytes: usize,
+        render: impl FnOnce(usize) -> String,
+    ) -> crate::ToolOutput {
+        let reserve = crate::continuation::overhead(&self.continuation(full_text, "")) + 8;
+        let text = render(max_bytes.saturating_sub(reserve));
+        let mut output = crate::ToolOutput::ok(text);
+        output.structured_content = Some(self.continuation(full_text, &output.text));
+        output
+    }
+
+    fn continuation(&self, full_text: &str, preview: &str) -> serde_json::Value {
+        let body = trim_text_to_cap(full_text, MAX_SPILL_FILE_BYTES);
+        let seen = body
+            .lines()
+            .zip(preview.lines())
+            .take_while(|(left, right)| left == right)
+            .count();
+        if seen == self.lines {
+            return crate::continuation::end(true);
+        }
+        let rev = crate::rev::content_rev(&crate::encoding::normalize_crlf_cow(body));
+        crate::continuation::page(
+            "read_slices",
+            serde_json::json!({"slices":[{
+                "path": self.path, "start_line":seen + 1, "end_line":self.lines, "expected_rev":rev
+            }]}),
+            (self.lines - seen) as u64,
+        )
+    }
+}
+
 #[derive(Default)]
 struct SpillManager {
     base_results_dir: Option<PathBuf>,
@@ -218,6 +253,18 @@ pub fn spill_large_output(
 
 const SPILL_READER: &str = "read_slices by line range]";
 
+pub fn use_host_reader(output: &mut crate::ToolOutput, host: crate::limits::HostKind) {
+    if let Some(data) = &mut output.structured_content
+        && data
+            .pointer("/cursor/tool")
+            .and_then(serde_json::Value::as_str)
+            == Some("read_slices")
+    {
+        data["cursor"] = serde_json::Value::Null;
+    }
+    use_host_range_hint(&mut output.text, host);
+}
+
 pub fn use_host_range_hint(text: &mut String, host: crate::limits::HostKind) {
     if text.ends_with(SPILL_READER)
         && text
@@ -294,7 +341,7 @@ pub fn pack_spilled_output(
     max_chars: usize,
     max_bytes: usize,
     spilled: &SpillResult,
-    render: impl Fn(usize, usize) -> String,
+    mut render: impl FnMut(usize, usize) -> String,
 ) -> String {
     let footer = format_spill_footer(spilled);
     let chars = max_chars.saturating_sub(footer.chars().count());

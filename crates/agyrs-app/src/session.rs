@@ -469,8 +469,8 @@ impl McpHandler for UnifiedSession {
                         .await
                         .expect("registry and code dispatch share the same tool selection");
                     if self.registry.find("read_slices").is_none() {
-                        agyrs_core::spill::use_host_range_hint(
-                            &mut output.text,
+                        agyrs_core::spill::use_host_reader(
+                            &mut output,
                             self.shell.host_profile().kind,
                         );
                     }

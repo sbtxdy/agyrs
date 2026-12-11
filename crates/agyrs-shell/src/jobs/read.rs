@@ -300,6 +300,14 @@ pub async fn read_prepared_job(
         "running"
     };
 
+    let add_cursor = req.ready.is_none() && req.include_output != Some(false);
+    let compact_screen_budget = compact_screen_budget.map(|bytes| {
+        if !add_cursor {
+            return bytes;
+        }
+        let reserve = 230 + json!(req.options).to_string().len();
+        bytes.saturating_sub(reserve.min(bytes / 2))
+    });
     let has_compactor = compactor.is_some();
     let mut body = match &prepared.target {
         ReadTarget::Missing => ReadBody::missing(missing_handle_payload(req, registry)),
@@ -354,6 +362,12 @@ pub async fn read_prepared_job(
                 &mut body,
                 compact_screen_budget,
             );
+        }
+        if add_cursor {
+            let page = super::read_pages::continuation(req, &prepared.target, &body);
+            if let (Some(map), Value::Object(metadata)) = (body.payload.as_object_mut(), page) {
+                map.extend(metadata);
+            }
         }
         crate::jobs::redact::redact_job_payload(&mut body.payload, &prepared.target);
     }

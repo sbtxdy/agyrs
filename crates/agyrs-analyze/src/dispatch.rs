@@ -190,12 +190,14 @@ pub(crate) async fn execute_analyze(
 
     let ws_root = canonicalize_best_effort(cwd);
     if let Some(spilled) = spill_large_output("analyze", &ws_root, &full_out.text) {
-        return ToolOutput::ok(attach_spill_within_wire_budget(
-            &inline_out.text,
-            user_max_chars.unwrap_or(cfg.inline_max_bytes),
-            cfg.inline_max_bytes,
-            &spilled,
-        ));
+        return spilled.paged_output(&full_out.text, cfg.inline_max_bytes, |budget| {
+            attach_spill_within_wire_budget(
+                &inline_out.text,
+                user_max_chars.unwrap_or(cfg.inline_max_bytes),
+                budget,
+                &spilled,
+            )
+        });
     }
     inline_out
 }

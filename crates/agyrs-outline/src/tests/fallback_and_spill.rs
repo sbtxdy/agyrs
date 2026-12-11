@@ -283,6 +283,17 @@ fn read_slices_spills_truncated_output_with_full_content() {
         spill_max_chars: 32_000,
         ..ToolRuntimeConfig::default()
     };
+    let tiny = block_on(run_read_slices(
+        json!({"slices":[{"path":"big.rs"}], "max_chars": 140}),
+        &ws.dir,
+        cfg,
+    ));
+    if !tiny.text.contains("line_001") {
+        assert_eq!(
+            tiny.structured_content.unwrap()["cursor"]["arguments"]["slices"][0]["start_line"],
+            1
+        );
+    }
     let out = block_on(run_read_slices(
         json!({ "slices": [{ "path": "big.rs" }], "max_chars": 650 }),
         &ws.dir,

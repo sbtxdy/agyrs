@@ -844,14 +844,14 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         (body, degraded, full_body)
     };
 
-    let mut text = format!("{prefix}{body}");
+    let text = format!("{prefix}{body}");
     if !all_failed
         && opts.spill_enabled
         && (degraded || prefix_dropped)
         && let Some(full_body) = full_body
     {
         let full_text = format!("{full_prefix}{full_body}");
-        text = maybe_spill_outline(
+        return maybe_spill_outline(
             text,
             &full_text,
             &opts.base_cwd,

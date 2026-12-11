@@ -782,6 +782,9 @@ async fn default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint() {
         .as_str()
         .expect("fitted default snapshot must keep read_hint inside 4 KiB");
     assert!(rh.contains("\"offset_bytes\":0"), "rh={rh}");
+    assert_eq!(snap_one["cursor"]["tool"], "log_read");
+    assert_eq!(snap_one["cursor"]["arguments"]["offset_bytes"], 0);
+    assert_eq!(snap_one["complete"], false);
 
     // 2. Dual-stream 20 KiB stdout + 20 KiB stderr log: both tails fit together within <= 4096 B.
     let mut big_stderr = String::new();
@@ -1352,6 +1355,11 @@ async fn forward_filter_regex_read_hint_advances_without_looping_across_pages() 
         };
         let hint = parse_read_hint_json(hint_str);
         let next_offset = hint["offset_bytes"].as_u64().expect("hint offset_bytes");
+        assert_eq!(page["cursor"]["arguments"]["offset_bytes"], next_offset);
+        assert_eq!(
+            page["cursor"]["arguments"]["options"]["filter_regex"],
+            "ERR_TAG"
+        );
         assert!(
             next_offset > prev_offset,
             "read_hint must strictly advance past {prev_offset}, got {next_offset}: {hint}"

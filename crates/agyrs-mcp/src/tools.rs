@@ -504,7 +504,7 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "read_slices",
         "title": "Read file slices",
-        "description": format!("Read files, line ranges, matches, or exact AST symbols with edit revisions. Set skeleton_fallback to return an AST skeleton if a slice exceeds the budget ({inline_max_bytes}B max)."),
+        "description": format!("Read lines or symbols with rev. Replay cursor.arguments for more ({inline_max_bytes}B max)."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
@@ -512,14 +512,16 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                 "cwd": s_str("Workspace root (optional for abs paths)."),
                 "encoding": s_str("Decoder: auto, utf-8, utf-16le, utf-16be, gb18030, or gbk."),
                 "max_chars": s_int(agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes), Some(inline_max_bytes), "Output character budget."),
-                "skeleton_fallback": s_bool("Return an AST skeleton instead of a truncated head when exceeding budget."),
+                "skeleton_fallback": s_bool("Summarize oversized symbols."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,
                     "items": {
                         "type": "object", "required": ["path"], "additionalProperties": false,
-                        "description": "Specify path alone, start_line/end_line, line/radius, or symbol/context_lines.",
+                        "description": "Path, range, line/radius or symbol/context_lines.",
                         "properties": {
                             "path": {"type": "string"},
+                            "expected_rev": s_str("Require this rev."),
+                            "start_char": {"type":"integer","minimum":0},
                             "start_line": {"type": "integer", "minimum": 1},
                             "end_line": {"type": "integer", "minimum": 1},
                             "line": {"type": "integer", "minimum": 1},

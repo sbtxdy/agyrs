@@ -16,6 +16,76 @@ use serde_json::{Map, Value, json};
 
 const DEFAULT_MAX_MATCHES: usize = 100;
 
+pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &ReadBody) -> Value {
+    let payload = &body.payload;
+    let handle = match target {
+        ReadTarget::Log(log) => ReadHintHandle::LogId(log.log_id.clone()),
+        ReadTarget::Job(job) => ReadHintHandle::JobId(job.job_id.clone()),
+        ReadTarget::Missing => return agyrs_core::continuation::end(false),
+    };
+    let running = payload["still_running"] == true || payload["status"] == "running";
+    let mut remaining = 0_u64;
+    let mut offset = |stream: &str, next_key: &str, requested: Option<u64>| {
+        if !req.stream.unwrap_or_default().includes_name(stream)
+            || (stream == "stderr" && target.merge_stderr())
+        {
+            return None;
+        }
+        let readable = payload[format!("{stream}_readable_bytes")]
+            .as_u64()
+            .unwrap_or_default();
+        let mut next = payload[next_key].as_u64().unwrap_or_default();
+        let start = payload[format!("{stream}_offset")]
+            .as_u64()
+            .unwrap_or_default();
+        let clipped = if stream == "stdout" {
+            body.clipped_starts.stdout
+        } else {
+            body.clipped_starts.stderr
+        };
+        if let Some(original) = clipped {
+            next = original;
+        } else if requested.is_none() && start > 0 && req.options.filter_regex.is_none() {
+            next = 0;
+        }
+        remaining = remaining.saturating_add(readable.saturating_sub(next));
+        (next < readable || running).then_some(next)
+    };
+    let stdout = offset("stdout", "next_offset", req.offset_bytes);
+    let stderr = offset("stderr", "next_stderr_offset", req.stderr_offset_bytes);
+    if stdout.is_none() && stderr.is_none() {
+        return agyrs_core::continuation::end(
+            payload["log_truncated"] != true
+                && !payload["selection_truncated"]
+                    .as_object()
+                    .is_some_and(|streams| streams.values().any(|flag| flag == true)),
+        );
+    }
+    let options = &req.options;
+    let mut arguments = ReadHintArgs::for_streams(
+        handle,
+        (stdout.is_some(), stderr.is_some()),
+        (stdout, stderr),
+        (None, None),
+        options.tail_bytes,
+        options.effective_strip_ansi(),
+    )
+    .with_encoding(options.encoding)
+    .with_filter(
+        options.filter_regex.as_deref(),
+        options.case_sensitive,
+        options.context_lines,
+        options.max_matches,
+    )
+    .arguments();
+    if (options.tail_bytes.is_none() || !body.clipped_starts.is_empty())
+        && let Some(map) = arguments["options"].as_object_mut()
+    {
+        map.shift_remove("tail_bytes");
+    }
+    agyrs_core::continuation::page("log_read", arguments, remaining)
+}
+
 struct StreamFitSnapshot {
     snapshot: TailSelectionSnapshot,
     bytes_total: u64,

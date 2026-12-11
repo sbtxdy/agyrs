@@ -29,11 +29,13 @@ pub(crate) fn maybe_spill_outline(
     base_cwd: &Path,
     max_chars: usize,
     max_bytes: usize,
-) -> String {
+) -> agyrs_core::ToolOutput {
     if full_text != inline_text
         && let Some(spilled) = spill_large_output("quick_outline", base_cwd, full_text)
     {
-        return attach_spill_within_wire_budget(&inline_text, max_chars, max_bytes, &spilled);
+        return spilled.paged_output(full_text, max_bytes, |budget| {
+            attach_spill_within_wire_budget(&inline_text, max_chars, budget, &spilled)
+        });
     }
-    inline_text
+    agyrs_core::ToolOutput::ok(inline_text)
 }

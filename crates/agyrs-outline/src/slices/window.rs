@@ -49,6 +49,8 @@ pub(super) struct Window {
     pub hits: Vec<usize>,
     pub rows: Vec<String>,
     pub clipped_first: bool,
+    pub start_char: usize,
+    pub skip_chars: usize,
     /// Exact Unicode scalar count of the first line (`start`), even when clipped mid-line.
     pub first_line_total_chars: usize,
     members: Vec<SliceMember>,
@@ -71,9 +73,14 @@ impl Window {
     }
 
     // Bound retained line bytes while keeping a first-line prefix for paging progress.
-    fn collect(&mut self, number: usize, fragment: &str) {
+    fn collect(&mut self, number: usize, mut fragment: &str) {
         let index = number - self.start;
         if index == 0 {
+            if self.skip_chars > 0 {
+                let prefix = agyrs_core::budget::slice_safe_chars(fragment, self.skip_chars);
+                self.skip_chars -= prefix.chars().count();
+                fragment = &fragment[prefix.len()..];
+            }
             self.first_line_total_chars += fragment.chars().count();
         }
         if self.stopped {
@@ -206,6 +213,8 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
             hits: member.hit.into_iter().collect(),
             rows: Vec::new(),
             clipped_first: false,
+            start_char: 0,
+            skip_chars: 0,
             first_line_total_chars: 0,
             members: vec![member],
             remaining: byte_cap,

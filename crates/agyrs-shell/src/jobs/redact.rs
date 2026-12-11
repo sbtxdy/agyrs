@@ -31,6 +31,14 @@ pub(super) fn redact_job_payload(payload: &mut Value, target: &ReadTarget) {
         return;
     };
     let extra = target_runtime_secrets(target);
+    if let Some(Value::String(filter)) = obj
+        .get("cursor")
+        .and_then(|value| value.pointer("/arguments/options/filter_regex"))
+        && redact_output_text(filter, extra) != *filter
+    {
+        obj.insert("cursor".into(), Value::Null);
+        obj.shift_remove("read_hint");
+    }
     for key in REDACT_TEXT_FIELDS {
         if let Some(Value::String(text)) = obj.get_mut(key)
             && !text.is_empty()

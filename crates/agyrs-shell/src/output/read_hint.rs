@@ -219,65 +219,72 @@ pub fn screen_page_bytes_for_budget_with_encoding(
 /// Build an executable `log_read {...}` hint string prioritizing `clipped_line_start`
 /// and preserving `strip_ansi: false` caller settings.
 pub fn build_read_hint(args: &ReadHintArgs) -> String {
-    let mut root = Map::new();
-    match &args.handle {
-        ReadHintHandle::JobId(id) => {
-            root.insert("job_id".to_string(), json!(id));
-        }
-        ReadHintHandle::LogId(id) => {
-            root.insert("log_id".to_string(), json!(id));
-        }
-    }
+    format!("log_read {}", args.arguments())
+}
 
-    if args.include_stdout && args.include_stderr {
-        root.insert("stream".to_string(), json!("both"));
-    } else if args.include_stdout {
-        root.insert("stream".to_string(), json!("stdout"));
-    } else if args.include_stderr {
-        root.insert("stream".to_string(), json!("stderr"));
-    }
-
-    if args.include_stdout {
-        let offset = args
-            .stdout_clipped_line_start
-            .or(args.stdout_offset)
-            .unwrap_or(0);
-        root.insert("offset_bytes".to_string(), json!(offset));
-    }
-    if args.include_stderr {
-        let offset = args
-            .stderr_clipped_line_start
-            .or(args.stderr_offset)
-            .unwrap_or(0);
-        root.insert("stderr_offset_bytes".to_string(), json!(offset));
-    }
-
-    let mut options = Map::new();
-    options.insert(
-        "tail_bytes".to_string(),
-        json!(args.page_bytes.unwrap_or(COMPACT_SCREEN_BYTES)),
-    );
-    if let Some(ref pat) = args.filter_regex {
-        options.insert("filter_regex".to_string(), json!(pat));
-        if let Some(cs) = args.case_sensitive {
-            options.insert("case_sensitive".to_string(), json!(cs));
+impl ReadHintArgs {
+    pub(crate) fn arguments(&self) -> Value {
+        let args = self;
+        let mut root = Map::new();
+        match &args.handle {
+            ReadHintHandle::JobId(id) => {
+                root.insert("job_id".to_string(), json!(id));
+            }
+            ReadHintHandle::LogId(id) => {
+                root.insert("log_id".to_string(), json!(id));
+            }
         }
-        if let Some(ctx) = args.context_lines {
-            options.insert("context_lines".to_string(), json!(ctx));
-        }
-        if let Some(mm) = args.max_matches {
-            options.insert("max_matches".to_string(), json!(mm));
-        }
-    }
-    if !args.strip_ansi {
-        options.insert("strip_ansi".to_string(), json!(false));
-    }
-    if let Some(enc) = args.encoding {
-        options.insert("encoding".to_string(), json!(enc.as_str()));
-    }
-    root.insert("options".to_string(), Value::Object(options));
 
-    format!("log_read {}", Value::Object(root))
+        if args.include_stdout && args.include_stderr {
+            root.insert("stream".to_string(), json!("both"));
+        } else if args.include_stdout {
+            root.insert("stream".to_string(), json!("stdout"));
+        } else if args.include_stderr {
+            root.insert("stream".to_string(), json!("stderr"));
+        }
+
+        if args.include_stdout {
+            let offset = args
+                .stdout_clipped_line_start
+                .or(args.stdout_offset)
+                .unwrap_or(0);
+            root.insert("offset_bytes".to_string(), json!(offset));
+        }
+        if args.include_stderr {
+            let offset = args
+                .stderr_clipped_line_start
+                .or(args.stderr_offset)
+                .unwrap_or(0);
+            root.insert("stderr_offset_bytes".to_string(), json!(offset));
+        }
+
+        let mut options = Map::new();
+        options.insert(
+            "tail_bytes".to_string(),
+            json!(args.page_bytes.unwrap_or(COMPACT_SCREEN_BYTES)),
+        );
+        if let Some(ref pat) = args.filter_regex {
+            options.insert("filter_regex".to_string(), json!(pat));
+            if let Some(cs) = args.case_sensitive {
+                options.insert("case_sensitive".to_string(), json!(cs));
+            }
+            if let Some(ctx) = args.context_lines {
+                options.insert("context_lines".to_string(), json!(ctx));
+            }
+            if let Some(mm) = args.max_matches {
+                options.insert("max_matches".to_string(), json!(mm));
+            }
+        }
+        if !args.strip_ansi {
+            options.insert("strip_ansi".to_string(), json!(false));
+        }
+        if let Some(enc) = args.encoding {
+            options.insert("encoding".to_string(), json!(enc.as_str()));
+        }
+        root.insert("options".to_string(), Value::Object(options));
+
+        Value::Object(root)
+    }
 }
 
 #[cfg(test)]

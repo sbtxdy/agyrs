@@ -39,6 +39,8 @@ pub(super) enum Selector {
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSlice {
     pub(crate) path: String,
+    pub(super) expected_rev: Option<String>,
+    pub(super) start_char: usize,
     pub(super) input_index: usize,
     pub(super) selector: Selector,
 }
@@ -67,6 +69,8 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
         obj,
         &[
             "path",
+            "expected_rev",
+            "start_char",
             "start_line",
             "end_line",
             "line",
@@ -88,6 +92,19 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
         .filter(|p| !p.trim().is_empty())
         .ok_or("path must be a non-empty string")?;
     let start = number(obj, "start_line")?;
+    let expected_rev = match obj.get("expected_rev") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value))
+            if value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(value.to_ascii_lowercase())
+        }
+        _ => return Err("expected_rev must be a 12-hex revision".into()),
+    };
+    let start_char = number(obj, "start_char")?.unwrap_or(0);
+    if start_char > 0 && (start.is_none() || expected_rev.is_none()) {
+        return Err("start_char requires start_line and expected_rev".into());
+    }
     let end = number(obj, "end_line")?;
     let line = number(obj, "line")?;
     let radius = number(obj, "radius")?;
@@ -132,6 +149,8 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
     };
     Ok(ReadSlice {
         path: path.to_owned(),
+        expected_rev,
+        start_char,
         input_index,
         selector,
     })

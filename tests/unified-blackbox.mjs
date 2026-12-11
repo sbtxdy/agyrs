@@ -547,6 +547,15 @@ test('a failed edit verification exposes all original bytes, one launch and the 
     assert.equal(page.stdout_bytes, total)
     assert.equal(page.stdout_offset, offset)
     assert.ok(page.next_offset > offset && page.next_offset <= total)
+    assert.equal(page.remaining, total - page.next_offset)
+    assert.equal(page.complete, page.next_offset === total)
+    if (page.complete) {
+      assert.equal(page.cursor, null)
+    } else {
+      assert.equal(page.cursor.tool, 'log_read')
+      assert.equal(page.cursor.arguments.offset_bytes, page.next_offset)
+      assert.equal(page.cursor.arguments.options.strip_ansi, false)
+    }
     assert.equal(Buffer.byteLength(page.stdout), page.next_offset - offset)
     received.update(page.stdout)
     offset = page.next_offset

@@ -4,6 +4,8 @@ use agyrs_core::budget::{
     MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, compute_floored_water_fill_budgets,
     json_string_encoded_len, slice_prefix_for_json_budget, slice_safe_chars,
 };
+mod page;
+pub(super) use page::Page;
 
 // The MCP adapter charges JSON escaping before sending the text. Count only the
 // string contents here; the single pair of quotes is reserved once in render().
@@ -316,7 +318,7 @@ impl<'a> Writer<'a> {
         true
     }
 
-    fn truncate(self, entries: &[Entry<'_>], loc: Location<'a>) -> Option<String> {
+    fn truncate(self, entries: &[Entry<'_>], loc: Location<'a>) -> Option<Page> {
         if self.truncation == TruncationMode::None {
             return None;
         }
@@ -337,7 +339,7 @@ impl<'a> Writer<'a> {
         entries: &[Entry<'_>],
         mut loc: Location<'a>,
         tier: NoteTier,
-    ) -> Option<String> {
+    ) -> Option<Page> {
         loop {
             if loc.kind.is_omitted() {
                 while self
@@ -376,7 +378,7 @@ impl<'a> Writer<'a> {
                     {
                         self.output.push_str(note);
                         self.output.push_str(hint);
-                        return Some(self.output);
+                        return Some(Page::at_boundary(self.output, entries, loc));
                     }
                 }
             }
@@ -394,7 +396,7 @@ impl<'a> Writer<'a> {
                     {
                         self.output.push_str(hint);
                     }
-                    return Some(self.output);
+                    return Some(Page::at_boundary(self.output, entries, loc));
                 }
             }
             let Some(boundary) = self.boundaries.pop() else {
@@ -402,10 +404,12 @@ impl<'a> Writer<'a> {
                     return None;
                 }
                 let fallback = notes.last().map(String::as_str).unwrap_or("");
-                return Some(
+                return Some(Page::at_boundary(
                     wire_prefix(slice_safe_chars(fallback, self.char_cap), self.byte_cap)
                         .to_owned(),
-                );
+                    entries,
+                    loc,
+                ));
             };
             self.output.truncate(boundary.bytes);
             self.wire_bytes = boundary.wire_bytes;
@@ -457,7 +461,9 @@ pub(super) fn render(
     chars: usize,
     bytes: usize,
 ) -> String {
-    render_with_options(files, &[], errors, input_indices, chars, bytes, false).0
+    render_with_options(files, &[], errors, input_indices, chars, bytes, false)
+        .0
+        .text
 }
 
 pub(super) fn render_with_options(
@@ -468,7 +474,7 @@ pub(super) fn render_with_options(
     chars: usize,
     bytes: usize,
     skeleton_fallback: bool,
-) -> (String, bool) {
+) -> (Page, bool) {
     let mut entries: Vec<Entry<'_>> = files
         .iter()
         .enumerate()
@@ -511,19 +517,19 @@ pub(super) fn render_with_options(
                 &single_header(file, w),
                 SkeletonCaps { chars, bytes },
             ) {
-                return (out, true);
+                return (Page::resume(out, &entries, 0, 0, 0), true);
             }
         }
     }
     (render_page(&entries, chars, bytes), true)
 }
 
-fn render_page(entries: &[Entry<'_>], chars: usize, bytes: usize) -> String {
+fn render_page(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Page {
     render_whole_lines(entries, chars, bytes, TruncationMode::AllowCompact)
         .or_else(|| render_first_prefix(entries, chars, bytes, true))
         .unwrap_or_else(|| {
             let hint = format!("Output budget too small ({bytes} bytes, {chars} chars); increase max_chars or the inline byte limit.");
-            slice_safe_chars(wire_prefix(&hint, bytes), chars).to_owned()
+            Page::resume(slice_safe_chars(wire_prefix(&hint, bytes), chars).to_owned(), entries, 0, 0, 0)
         })
 }
 
@@ -535,7 +541,7 @@ fn render_fair(
     chars: usize,
     bytes: usize,
     skeleton_fallback: bool,
-) -> Option<String> {
+) -> Option<Page> {
     let separators = entries.len().saturating_sub(1) * 2;
     let available_chars = chars.checked_sub(separators)?;
     let available_bytes = bytes.checked_sub((entries.len() - 1) * wire_bytes("\n\n"))?;
@@ -545,8 +551,16 @@ fn render_fair(
     for entry in entries {
         let one = std::slice::from_ref(entry);
         let complete = render_whole_lines(one, chars, bytes, TruncationMode::None);
-        raw_chars.push(complete.as_ref().map_or(chars, |s| s.chars().count()));
-        raw_bytes.push(complete.as_deref().map_or(bytes, wire_bytes));
+        raw_chars.push(
+            complete
+                .as_ref()
+                .map_or(chars, |page| page.text.chars().count()),
+        );
+        raw_bytes.push(
+            complete
+                .as_ref()
+                .map_or(bytes, |page| wire_bytes(&page.text)),
+        );
         let hint = match entry {
             Entry::Slice(file, w, _, _) => file.resume_hint(w.start, w.end),
             Entry::Error(err, _) => format!("[{}: error omitted for budget]", err.display),
@@ -571,6 +585,7 @@ fn render_fair(
     let char_shares = compute_floored_water_fill_budgets(&raw_chars, &char_floors, available_chars);
     let byte_shares = compute_floored_water_fill_budgets(&raw_bytes, &byte_floors, available_bytes);
     let mut sections = Vec::with_capacity(entries.len());
+    let mut pending = Vec::new();
     let mut has_content = false;
     for (((entry, hint), char_cap), byte_cap) in
         entries.iter().zip(hints).zip(char_shares).zip(byte_shares)
@@ -595,6 +610,7 @@ fn render_fair(
                         bytes: byte_cap,
                     },
                 )
+                .map(|text| Page::resume(text, one, 0, 0, 0))
                 .or_else(|| {
                     render_whole_lines(one, char_cap, byte_cap, TruncationMode::FullHintOnly)
                 })
@@ -605,13 +621,18 @@ fn render_fair(
                 .or_else(|| render_first_prefix(one, char_cap, byte_cap, false))
         };
         has_content |= page.is_some();
-        let section = page.unwrap_or(hint);
+        let page = page.unwrap_or_else(|| Page::resume(hint, one, 0, 0, 0));
+        pending.extend(page.pending);
+        let section = page.text;
         if wire_bytes(&section) > byte_cap || section.chars().count() > char_cap {
             return None;
         }
         sections.push(section);
     }
-    has_content.then(|| sections.join("\n\n"))
+    has_content.then(|| Page {
+        text: sections.join("\n\n"),
+        pending,
+    })
 }
 
 fn row_prefix(window: &Window, line: usize) -> String {
@@ -681,7 +702,7 @@ fn render_first_prefix(
     chars: usize,
     bytes: usize,
     allow_compact: bool,
-) -> Option<String> {
+) -> Option<Page> {
     let &first = entries.first()?;
     let remaining = entries.len().saturating_sub(1);
     let more_suffix = if remaining > 0 {
@@ -797,7 +818,16 @@ fn render_first_prefix(
                 let fitted_row =
                     slice_safe_chars(wire_prefix(row, bytes - header_bytes), chars - header_chars);
                 let note = make_note(fitted_row.chars().count());
-                return Some(format!("{prefix}{fitted_row}{note}"));
+                let taken = fitted_row.chars().count();
+                let line = slice_line_meta
+                    .map_or(0, |(number, total)| number + usize::from(taken == total));
+                return Some(Page::resume(
+                    format!("{prefix}{fitted_row}{note}"),
+                    entries,
+                    0,
+                    line,
+                    taken,
+                ));
             }
         }
     }
@@ -809,7 +839,7 @@ fn render_whole_lines(
     chars: usize,
     bytes: usize,
     truncation: TruncationMode,
-) -> Option<String> {
+) -> Option<Page> {
     let mut writer = Writer {
         output: String::new(),
         chars: 0,
@@ -932,5 +962,8 @@ fn render_whole_lines(
             }
         }
     }
-    Some(writer.output)
+    Some(Page {
+        text: writer.output,
+        pending: Vec::new(),
+    })
 }

@@ -283,6 +283,11 @@ test('5. 4 KiB compact screen retention, read_hint paging, and clippedLineStart 
       options: { filter_regex: 'MATCH_END', tail_bytes: 32 },
     })
     assert.ok(tailHit.json.read_hint, 'tail clip of matching line must attach read_hint')
+    assert.equal(tailHit.json.complete, false)
+    assert.equal(tailHit.json.cursor.arguments.offset_bytes, 0)
+    const replay = await session.call(tailHit.json.cursor.tool, tailHit.json.cursor.arguments)
+    assert.match(replay.json.stdout, /PREFIX_START_X{120}_MATCH_END/)
+    assert.equal(replay.json.complete, true)
     assert.match(tailHit.json.read_hint, /"offset_bytes":0/, `expected line-start offset 0 in ${tailHit.json.read_hint}`)
   } finally {
     await session.close()

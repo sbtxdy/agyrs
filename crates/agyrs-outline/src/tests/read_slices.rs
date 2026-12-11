@@ -8,6 +8,43 @@ fn read(ws: &TempWorkspace, args: Value) -> ToolOutput {
     block_on(run_read_slices(args, &ws.dir, ToolRuntimeConfig::default()))
 }
 
+#[test]
+fn cursor_guards_every_window_and_resumes_clipped_unicode() {
+    let ws = TempWorkspace::new("read-continued");
+    let long = "😀汉e".repeat(400);
+    ws.write("long.txt", &format!("{long}\r\nend\r\n"));
+    let mut next = json!({"slices":[{"path":"long.txt"}],"encoding":"utf-8"});
+    let mut joined = String::new();
+    for _ in 0..20 {
+        next["max_chars"] = json!(350);
+        let out = read(&ws, next.clone());
+        assert!(!out.is_error, "{}", out.text);
+        let metadata = out.structured_content.unwrap();
+        if let Some(row) = out.text.lines().find_map(|row| row.strip_prefix("1:")) {
+            joined.push_str(row);
+        }
+        if metadata["complete"] == true {
+            assert!(out.text.contains("2:end"));
+            assert_eq!(metadata["remaining"], 0);
+            assert_eq!(metadata["cursor"], Value::Null);
+            break;
+        }
+        assert_eq!(metadata["cursor"]["tool"], "read_slices");
+        let args = &metadata["cursor"]["arguments"];
+        assert_eq!(args["encoding"], "utf-8");
+        assert_ne!(args["slices"], next["slices"]);
+        next = args.clone();
+    }
+    assert_eq!(joined, long);
+    ws.write("long.txt", "changed\nchanged\n");
+    let stale = read(&ws, next);
+    assert!(
+        stale.is_error && stale.text.contains("stale cursor"),
+        "{}",
+        stale.text
+    );
+}
+
 fn parse_resume_slice(text: &str) -> Value {
     let (_, rest) = text
         .rsplit_once("[resume slice: ")

@@ -42,6 +42,8 @@ struct Group {
     path: PathBuf,
     display: String,
     items: Vec<(usize, Selector)>,
+    offsets: BTreeMap<usize, usize>,
+    expected_rev: Option<String>,
 }
 
 fn cached_text(engine: &WorkspaceEngine, path: &Path, fp: FileFingerprint) -> Option<Arc<str>> {
@@ -261,7 +263,15 @@ fn read_group(
             message,
         });
     }
-    let windows = merged.windows;
+    let mut windows = merged.windows;
+    for window in &mut windows {
+        window.start_char = group
+            .offsets
+            .get(&window.start)
+            .copied()
+            .unwrap_or_default();
+        window.skip_chars = window.start_char;
+    }
     if windows.is_empty() {
         return GroupOutcome {
             file: None,
@@ -364,12 +374,16 @@ fn execute(
     cwd: &Path,
     cfg: ToolRuntimeConfig,
     max_chars: usize,
-) -> Result<String, String> {
+) -> Result<ToolOutput, String> {
     validate_existing_dir(cwd, "cwd")?;
     let cwd = canonicalize_best_effort(cwd);
     let mut groups = BTreeMap::new();
     let mut errors = Vec::new();
     let input_indices: Vec<_> = request.slices.iter().map(|s| s.input_index).collect();
+    let guarded = request
+        .slices
+        .iter()
+        .any(|slice| slice.expected_rev.is_some());
     for (index, slice) in request.slices.into_iter().enumerate() {
         let resolved = match resolve_checked_path(&slice.path, &cwd) {
             Ok(path) => path,
@@ -403,7 +417,27 @@ fn execute(
                 }),
                 path,
                 items: Vec::new(),
+                offsets: BTreeMap::new(),
+                expected_rev: None,
             });
+        if let Some(rev) = slice.expected_rev {
+            if group
+                .expected_rev
+                .as_ref()
+                .is_some_and(|prior| *prior != rev)
+            {
+                return Err(format!(
+                    "{}: conflicting expected_rev values",
+                    group.display
+                ));
+            }
+            group.expected_rev = Some(rev);
+        }
+        if slice.start_char > 0
+            && let Selector::From(line) | Selector::Range(line, _) = slice.selector
+        {
+            group.offsets.insert(line, slice.start_char);
+        }
         group.items.push((index, slice.selector));
     }
     let window_byte_cap = if cfg.spill_enabled {
@@ -443,14 +477,25 @@ fn execute(
     };
     let mut files = Vec::with_capacity(outcomes.len());
     let mut skeletons = Vec::with_capacity(outcomes.len());
-    for outcome in outcomes {
+    for (group, outcome) in group_list.iter().zip(outcomes) {
         if let Some(file) = outcome.file {
+            if let Some(expected) = &group.expected_rev
+                && expected != &file.rev
+            {
+                return Err(format!(
+                    "{}: stale cursor: expected_rev {expected}, current rev {}. Read again.",
+                    file.display, file.rev
+                ));
+            }
+            if file.windows.iter().any(|window| window.skip_chars != 0) {
+                return Err(format!("{}: start_char outside line", file.display));
+            }
             files.push(file);
             skeletons.push(outcome.skeleton);
         }
         errors.extend(outcome.errors);
     }
-    if files.is_empty() {
+    if files.is_empty() || (guarded && !errors.is_empty()) {
         errors.sort_by_key(|e| e.order);
         let combined = errors
             .into_iter()
@@ -470,21 +515,30 @@ fn execute(
             request.skeleton_fallback,
         )
     };
-    let (mut inline_text, was_truncated) = render_inline(max_chars, cfg.inline_max_bytes);
-    let wire_overflow = cfg.spill_enabled
-        && agyrs_core::spill::exceeds_wire_budget(&inline_text, cfg.inline_max_bytes);
+    let encoding = request.encoding.as_ref().map(|(_, label)| label.as_str());
+    let mut budget = cfg.inline_max_bytes;
+    let (mut page, mut truncated) = render_inline(max_chars, budget);
+    let mut metadata = page.metadata(encoding, truncated);
+    if cfg.spill_enabled {
+        let reduced = budget.saturating_sub(agyrs_core::continuation::overhead(&metadata));
+        if agyrs_core::spill::exceeds_wire_budget(&page.text, reduced) {
+            budget = reduced;
+            (page, truncated) = render_inline(max_chars, budget);
+        }
+    }
+    let mut spill = None;
     if cfg.spill_enabled
-        && (was_truncated
-            || wire_overflow
+        && !guarded
+        && (truncated
             || files
                 .iter()
-                .any(|f| f.windows.iter().any(Window::was_stopped)))
+                .any(|file| file.windows.iter().any(Window::was_stopped)))
     {
         let spill_chars = cfg.spill_max_chars.max(1);
         let spill_bytes = spill_chars
             .saturating_mul(4)
             .clamp(cfg.inline_max_bytes, MAX_COLLECT_SPILL_BYTES);
-        let (full_text, _) = render::render_with_options(
+        let (full, _) = render::render_with_options(
             &files,
             &skeletons,
             &errors,
@@ -493,19 +547,47 @@ fn execute(
             spill_bytes,
             false,
         );
-        if (full_text != inline_text || wire_overflow)
-            && let Some(spilled) =
-                agyrs_core::spill::spill_large_output("read_slices", &cwd, &full_text)
-        {
-            inline_text = agyrs_core::spill::pack_spilled_output(
-                max_chars,
-                cfg.inline_max_bytes,
-                &spilled,
-                |chars, bytes| render_inline(chars, bytes).0,
-            );
+        if full.text != page.text {
+            spill = agyrs_core::spill::spill_large_output("read_slices", &cwd, &full.text);
         }
     }
-    Ok(inline_text)
+    for _ in 0..3 {
+        if let Some(spilled) = &spill {
+            let (mut packed, _) = render_inline(0, 0);
+            packed.text = agyrs_core::spill::pack_spilled_output(
+                max_chars,
+                budget,
+                spilled,
+                |chars, bytes| {
+                    let (rendered, _) = render_inline(
+                        chars,
+                        bytes + agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES,
+                    );
+                    packed.pending = rendered.pending;
+                    rendered.text
+                },
+            );
+            page = packed;
+        }
+        metadata = page.metadata(encoding, truncated);
+        let available = cfg
+            .inline_max_bytes
+            .saturating_sub(agyrs_core::continuation::overhead(&metadata));
+        if !agyrs_core::spill::exceeds_wire_budget(&page.text, available) {
+            break;
+        }
+        if available < 400 {
+            metadata = agyrs_core::continuation::end(false);
+            break;
+        }
+        budget = available.saturating_sub(32);
+        (page, truncated) = render_inline(max_chars, budget);
+    }
+    Ok(ToolOutput {
+        text: page.text,
+        is_error: false,
+        structured_content: Some(metadata),
+    })
 }
 
 pub(crate) async fn run_read_slices_request(
@@ -523,7 +605,7 @@ pub(crate) async fn run_read_slices_request(
         return ToolOutput::err(format!("Error: max_chars must be at least {min_chars}."));
     }
     match spawn_rayon(move || execute(request, &cwd, cfg, max_chars)).await {
-        Some(Ok(text)) => ToolOutput::ok(text),
+        Some(Ok(output)) => output,
         Some(Err(error)) => ToolOutput::err(agyrs_core::budget::enforce_char_and_byte_budget(
             &format!("Error: {error}"),
             max_chars,
@@ -584,7 +666,8 @@ mod long_path_tests {
         }))
         .expect("parse read_slices request");
         let text = execute(req, &long_ws, ToolRuntimeConfig::default(), 16_384)
-            .expect("read_slices failed in long workspace");
+            .expect("read_slices failed in long workspace")
+            .text;
         assert!(text.contains("long_ws_ok"), "{text}");
         assert!(
             !text.contains("//?/") && !text.contains(r"\\?\"),
