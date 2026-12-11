@@ -274,13 +274,16 @@ mod proptests {
         let mut runner = proptest::test_runner::TestRunner::default();
 
         // 1. Both NDJSON and Content-Length frames round-trip under arbitrary chunk splits.
+        let payload_strategy = "[a-zA-Z0-9_ :,{}\\[\\]\"./-]{1,128}".prop_filter(
+            "NDJSON payload must not spoof HTTP framing headers",
+            |s| {
+                let lower = s.trim_start().to_ascii_lowercase();
+                !lower.starts_with("content-length:") && !lower.starts_with("content-type:")
+            },
+        );
         runner
             .run(
-                &(
-                    "[a-zA-Z0-9_ :,{}\\[\\]\"./-]{1,128}",
-                    1usize..=24usize,
-                    any::<bool>(),
-                ),
+                &(payload_strategy, 1usize..=24usize, any::<bool>()),
                 |(payload, chunk_size, use_cl)| {
                     let format = if use_cl {
                         WireFormat::ContentLength

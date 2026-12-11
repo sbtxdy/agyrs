@@ -82,6 +82,9 @@ function Format-FirstRootCause([string]$LogFile) {
 
 function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary, [switch]$RequireRustTestSummary, [string]$RequirePattern = "") {
     $raw = if (Test-Path -LiteralPath $LogFile) { Get-Content -LiteralPath $LogFile -Raw }
+    if ($raw) {
+        $raw = $raw -replace '\x1b\[[0-9;]*[A-Za-z]', ''
+    }
     if ($RequireNodeSummary) {
         if (-not $raw -or $raw -notmatch '(?m)^# pass (\d+)\r?$') {
             [Console]::Error.WriteLine("ERROR: Step '$Label' is missing the Node TAP pass count. Log: $LogFile")
@@ -106,11 +109,11 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
             }
             return
         }
-        $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests? run:\s+(\d+)\s+passed,\s*(?:[^,\r\n]*,\s*)?(\d+)\s+skipped')
+        $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests? run:\s+(\d+)\s+passed(?:\s*\([^)\r\n]*\))?(?:,\s*(?:[^,\r\n]*,\s*)*(\d+)\s+skipped)?')
         foreach ($m in $nextestMatches) {
             $run = [int]$m.Groups[1].Value
             $passed = [int]$m.Groups[2].Value
-            $skipped = [int]$m.Groups[3].Value
+            $skipped = if ($m.Groups[3].Success) { [int]$m.Groups[3].Value } else { 0 }
             if ($run -eq 0 -or $passed -eq 0) {
                 [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 passing nextest tests (run=$run, passed=$passed, skipped=$skipped). Log: $LogFile")
                 exit 4

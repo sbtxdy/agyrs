@@ -90,11 +90,16 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: .*Repository hygiene & boundary guard: 1 env-skipped \(\[SKIP\]\)/);
 
   // Singular `1 test run:` nextest summary must report partial skips when passing,
+  // handle ANSI-colored output (CARGO_TERM_COLOR=always) and `passed (1 slow)` suffixes,
   // and reject zero-passing, zero-run, or missing-summary Rust test outputs.
   check([
     "-Command",
     "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 1 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
   ], 0, /SKIPPED: .*L1 fast unit tests \(fake-crate\): 1 skipped/);
+  check([
+    "-Command",
+    "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { $e = [char]27; Write-Output \"${e}[1mSummary${e}[0m [ 2.100s] ${e}[1m5${e}[0m tests run: ${e}[1m5${e}[0m ${e}[32;1mpassed${e}[0m (${e}[1m1${e}[0m ${e}[33;1mslow${e}[0m), ${e}[1m0${e}[0m ${e}[33;1mskipped${e}[0m\" }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+  ], 0, /PASS check\.ps1 l1\(fake-crate\)/);
   check([
     "-Command",
     "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 0 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
@@ -699,12 +704,18 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
   );
 });
 
-test("extractProdEntries skips cfg(all(..., test, ...)) while keeping not(test) and any(test, ...)", () => {
+test("extractProdEntries skips multi-line/spaced cfg(all(..., test, ...)) and array-signature test fns while keeping not(test) and any(test, ...)", () => {
   const src = [
     "pub fn prod_before() {}",
     "#[cfg(all(test, windows))]",
     "mod win_tests {",
     "    fn t() { Some(1).unwrap(); }",
+    "}",
+    "# [ cfg (",
+    "    all(windows, test)",
+    ") ]",
+    "fn array_helper() -> [u8; 4] {",
+    "    Some([0u8; 4]).unwrap()",
     "}",
     "#[cfg(all(not(test), windows))]",
     "pub fn prod_only() { Some(2).unwrap(); }",
@@ -713,17 +724,38 @@ test("extractProdEntries skips cfg(all(..., test, ...)) while keeping not(test) 
   ].join("\n");
   const prod = extractProdEntries(src);
   const unwraps = findProdUnwraps(prod).map((e) => e.lineNo);
-  assert.deepEqual(unwraps, [7, 9]);
+  assert.deepEqual(unwraps, [13, 15]);
 });
 
-test("extractCrateTargets includes top-level super:: imports only when requested", () => {
-  const src = "use super::{alpha::Item, beta, self};\nfn f() { super::gamma::run(); crate::delta::go(); }";
-  assert.deepEqual([...extractCrateTargets(src)].sort(), ["delta"]);
-  assert.deepEqual([...extractCrateTargets(src, { includeSuper: true })].sort(), [
+test("extractCrateTargets tracks module depth and inline mods for super:: and super::super::", () => {
+  const topSrc = [
+    "use super::{alpha::Item, beta, self};",
+    "fn f() { super::gamma::run(); crate::delta::go(); }",
+    "mod inner {",
+    "    use super::local_sibling;",
+    "    use super::super::escaped_from_inner;",
+    "}",
+  ].join("\n");
+  assert.deepEqual([...extractCrateTargets(topSrc)].sort(), ["delta"]);
+  assert.deepEqual([...extractCrateTargets(topSrc, { moduleDepth: 1 })].sort(), [
     "alpha",
     "beta",
     "delta",
+    "escaped_from_inner",
     "gamma",
+  ]);
+
+  const nestedSrc = [
+    "use super::same_top_mod;",
+    "use super::super::{cross_a::X, cross_b};",
+    "use super::{super::cross_c, inner_helper};",
+    "fn g() { super::super::cross_d::run(); }",
+  ].join("\n");
+  assert.deepEqual([...extractCrateTargets(nestedSrc, { moduleDepth: 2 })].sort(), [
+    "cross_a",
+    "cross_b",
+    "cross_c",
+    "cross_d",
   ]);
 });
 

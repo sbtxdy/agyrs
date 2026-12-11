@@ -614,22 +614,42 @@ function isCfgTestPredicate(inner) {
   return allArgs.slice(start) === "test";
 }
 
-function matchCfgTestLine(codeLine) {
-  const head = codeLine.match(/^\s*#\[cfg\(/);
+function matchCfgTestAt(codeLines, startIdx) {
+  const firstLine = codeLines[startIdx] ?? "";
+  const head = firstLine.match(/^\s*#\s*\[\s*cfg\s*\(/);
   if (!head) return null;
-  let depth = 1;
-  let i = head[0].length;
-  while (i < codeLine.length && depth > 0) {
-    if (codeLine[i] === "(") depth++;
-    else if (codeLine[i] === ")") depth--;
-    i++;
+  let parenDepth = 1;
+  let inner = "";
+  let lineIdx = startIdx;
+  let pos = head[0].length;
+
+  while (lineIdx < codeLines.length && parenDepth > 0) {
+    const line = codeLines[lineIdx] ?? "";
+    while (pos < line.length && parenDepth > 0) {
+      const ch = line[pos];
+      if (ch === "(") parenDepth++;
+      else if (ch === ")") parenDepth--;
+      if (parenDepth > 0) inner += ch;
+      pos++;
+    }
+    if (parenDepth > 0) {
+      lineIdx++;
+      pos = 0;
+    }
   }
-  if (depth !== 0) return null;
-  const inner = codeLine.slice(head[0].length, i - 1);
-  if (!isCfgTestPredicate(inner)) return null;
-  const afterParen = codeLine.slice(i);
-  const closeBracket = afterParen.match(/^\s*\](.*)$/);
-  return closeBracket ? closeBracket[1] : null;
+  if (parenDepth !== 0 || !isCfgTestPredicate(inner)) return null;
+
+  while (lineIdx < codeLines.length) {
+    const line = codeLines[lineIdx] ?? "";
+    while (pos < line.length && /\s/.test(line[pos])) pos++;
+    if (pos < line.length) {
+      if (line[pos] !== "]") return null;
+      return { endLineIdx: lineIdx, rest: line.slice(pos + 1) };
+    }
+    lineIdx++;
+    pos = 0;
+  }
+  return null;
 }
 
 /**
@@ -650,12 +670,19 @@ function extractProdEntriesFrom(rawText, strippedText) {
   let seenBrace = false;
   let braceDepth = 0;
   let pendingAttrBracketDepth = 0;
+  let itemBracketDepth = 0;
 
   function scanItemText(segment) {
     let idx = 0;
     while (idx < segment.length && skipping) {
       const ch = segment[idx];
-      if (!seenBrace && pendingAttrBracketDepth === 0 && ch === "#" && segment[idx + 1] === "[") {
+      if (
+        !seenBrace &&
+        pendingAttrBracketDepth === 0 &&
+        itemBracketDepth === 0 &&
+        ch === "#" &&
+        segment[idx + 1] === "["
+      ) {
         pendingAttrBracketDepth = 1;
         idx += 2;
         continue;
@@ -674,8 +701,13 @@ function extractProdEntriesFrom(rawText, strippedText) {
         if (seenBrace && braceDepth === 0) {
           skipping = false;
           seenBrace = false;
+          itemBracketDepth = 0;
         }
-      } else if (!seenBrace && ch === ";") {
+      } else if (!seenBrace && ch === "[") {
+        itemBracketDepth++;
+      } else if (!seenBrace && ch === "]") {
+        if (itemBracketDepth > 0) itemBracketDepth--;
+      } else if (!seenBrace && itemBracketDepth === 0 && ch === ";") {
         skipping = false;
       }
       idx++;
@@ -687,14 +719,16 @@ function extractProdEntriesFrom(rawText, strippedText) {
     const codeLine = codeLines[i] ?? "";
 
     if (!skipping) {
-      const rest = matchCfgTestLine(codeLine);
-      if (rest !== null) {
+      const matched = matchCfgTestAt(codeLines, i);
+      if (matched !== null) {
         skipping = true;
         seenBrace = false;
         braceDepth = 0;
         pendingAttrBracketDepth = 0;
-        if (rest.trim().length > 0) {
-          scanItemText(rest);
+        itemBracketDepth = 0;
+        i = matched.endLineIdx;
+        if (matched.rest.trim().length > 0) {
+          scanItemText(matched.rest);
         }
         continue;
       }
@@ -1336,22 +1370,209 @@ export function checkForbiddenPlanArchiveDirs(rootDir = ROOT) {
   return issues;
 }
 
-export function extractCrateTargets(prodCodeText, { includeSuper = false } = {}) {
-  const targets = new Set();
-  const roots = includeSuper ? ["crate", "super"] : ["crate"];
-
-  for (const root of roots) {
-    for (const m of prodCodeText.matchAll(new RegExp(`\\b${root}::([a-zA-Z0-9_]+)`, "g"))) {
-      targets.add(m[1]);
+function collectSuperGroupTargets(body, remainingHops, targets) {
+  for (const part of splitTopLevelCommas(body)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    let cursor = trimmed;
+    let hops = remainingHops;
+    while (cursor.startsWith("super::")) {
+      hops--;
+      cursor = cursor.slice("super::".length).trimStart();
     }
-    for (const m of prodCodeText.matchAll(new RegExp(`\\buse\\s+${root}::\\{([\\s\\S]*?)\\}\\s*;`, "g"))) {
-      for (const part of splitTopLevelCommas(m[1])) {
-        const seg = part.trim().match(/^([a-zA-Z0-9_]+)/);
-        if (seg && seg[1] !== "self" && seg[1] !== "super") {
-          targets.add(seg[1]);
-        }
+    if (cursor.startsWith("{") && cursor.endsWith("}")) {
+      if (hops >= 0) {
+        collectSuperGroupTargets(cursor.slice(1, -1), hops, targets);
+      }
+      continue;
+    }
+    if (hops === 0) {
+      const seg = cursor.match(/^([a-zA-Z0-9_]+)/);
+      if (seg && seg[1] !== "self" && seg[1] !== "super") {
+        targets.add(seg[1]);
       }
     }
+  }
+}
+
+function scanSuperTargets(prodCodeText, baseDepth, targets) {
+  let braceDepth = 0;
+  const inlineModDepths = [];
+  let expectModName = false;
+  let pendingModBody = false;
+
+  const isIdentStart = (ch) =>
+    (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
+  const isIdentChar = (ch) => isIdentStart(ch) || (ch >= "0" && ch <= "9");
+
+  let i = 0;
+  let prevNonWs = "";
+  let prevWasDoubleColon = false;
+  while (i < prodCodeText.length) {
+    const ch = prodCodeText[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i++;
+      continue;
+    }
+    if (ch === ":" && prodCodeText[i + 1] === ":") {
+      prevNonWs = ":";
+      prevWasDoubleColon = true;
+      expectModName = false;
+      pendingModBody = false;
+      i += 2;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      if (pendingModBody) {
+        inlineModDepths.push(braceDepth);
+        pendingModBody = false;
+      }
+      expectModName = false;
+      prevNonWs = "{";
+      prevWasDoubleColon = false;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (
+        inlineModDepths.length > 0 &&
+        inlineModDepths[inlineModDepths.length - 1] === braceDepth
+      ) {
+        inlineModDepths.pop();
+      }
+      if (braceDepth > 0) braceDepth--;
+      expectModName = false;
+      pendingModBody = false;
+      prevNonWs = "}";
+      prevWasDoubleColon = false;
+      i++;
+      continue;
+    }
+    if (ch === ";") {
+      expectModName = false;
+      pendingModBody = false;
+      prevNonWs = ";";
+      prevWasDoubleColon = false;
+      i++;
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = i;
+      while (i < prodCodeText.length && isIdentChar(prodCodeText[i])) i++;
+      const word = prodCodeText.slice(start, i);
+
+      if (expectModName) {
+        expectModName = false;
+        pendingModBody = true;
+        prevNonWs = word;
+        prevWasDoubleColon = false;
+        continue;
+      }
+      if (word === "mod" && prevNonWs !== "." && prevNonWs !== "#" && !prevWasDoubleColon) {
+        expectModName = true;
+        pendingModBody = false;
+        prevNonWs = word;
+        prevWasDoubleColon = false;
+        continue;
+      }
+      pendingModBody = false;
+
+      if (word === "super" && prevNonWs !== "." && prevNonWs !== "#" && !prevWasDoubleColon) {
+        let cursor = i;
+        let hops = 0;
+        let matched = true;
+        while (matched) {
+          let ws = cursor;
+          while (ws < prodCodeText.length && /\s/.test(prodCodeText[ws])) ws++;
+          if (prodCodeText[ws] === ":" && prodCodeText[ws + 1] === ":") {
+            hops++;
+            cursor = ws + 2;
+            while (cursor < prodCodeText.length && /\s/.test(prodCodeText[cursor])) cursor++;
+            if (
+              prodCodeText.startsWith("super", cursor) &&
+              !isIdentChar(prodCodeText[cursor + 5] ?? "")
+            ) {
+              cursor += 5;
+              continue;
+            }
+          }
+          matched = false;
+        }
+        if (hops > 0) {
+          const effectiveDepth = baseDepth + inlineModDepths.length;
+          if (prodCodeText[cursor] === "{") {
+            let grpDepth = 1;
+            let grpEnd = cursor + 1;
+            while (grpEnd < prodCodeText.length && grpDepth > 0) {
+              if (prodCodeText[grpEnd] === "{") grpDepth++;
+              else if (prodCodeText[grpEnd] === "}") grpDepth--;
+              grpEnd++;
+            }
+            if (grpDepth === 0 && hops <= effectiveDepth) {
+              collectSuperGroupTargets(
+                prodCodeText.slice(cursor + 1, grpEnd - 1),
+                effectiveDepth - hops,
+                targets
+              );
+              i = grpEnd;
+              prevNonWs = "}";
+              prevWasDoubleColon = false;
+              continue;
+            }
+          } else if (hops === effectiveDepth && isIdentStart(prodCodeText[cursor] ?? "")) {
+            let identEnd = cursor;
+            while (identEnd < prodCodeText.length && isIdentChar(prodCodeText[identEnd])) {
+              identEnd++;
+            }
+            const seg = prodCodeText.slice(cursor, identEnd);
+            if (seg !== "self" && seg !== "super") {
+              targets.add(seg);
+            }
+            i = identEnd;
+            prevNonWs = seg;
+            prevWasDoubleColon = false;
+            continue;
+          } else {
+            i = cursor;
+            prevNonWs = ":";
+            prevWasDoubleColon = true;
+            continue;
+          }
+        }
+      }
+
+      prevNonWs = word;
+      prevWasDoubleColon = false;
+      continue;
+    }
+
+    expectModName = false;
+    pendingModBody = false;
+    prevNonWs = ch;
+    prevWasDoubleColon = false;
+    i++;
+  }
+}
+
+export function extractCrateTargets(prodCodeText, { includeSuper = false, moduleDepth = 0 } = {}) {
+  const targets = new Set();
+
+  for (const m of prodCodeText.matchAll(/\bcrate::([a-zA-Z0-9_]+)/g)) {
+    targets.add(m[1]);
+  }
+  for (const m of prodCodeText.matchAll(/\buse\s+crate::\{([\s\S]*?)\}\s*;/g)) {
+    for (const part of splitTopLevelCommas(m[1])) {
+      const seg = part.trim().match(/^([a-zA-Z0-9_]+)/);
+      if (seg && seg[1] !== "self" && seg[1] !== "super") {
+        targets.add(seg[1]);
+      }
+    }
+  }
+
+  const baseDepth = moduleDepth > 0 ? moduleDepth : includeSuper ? 1 : 0;
+  if (baseDepth > 0) {
+    scanSuperTargets(prodCodeText, baseDepth, targets);
   }
 
   return targets;
@@ -1445,9 +1666,9 @@ function checkIntraCrateModuleCycles(crateName, srcDir) {
     const top = f.relInSrc[0];
     const m = f.relInSrc.length === 1 ? top.slice(0, -3) : top;
     if (!mods.has(m)) continue;
-    const includeSuper =
-      f.relInSrc.length === 1 || (f.relInSrc.length === 2 && f.relInSrc[1] === "mod.rs");
-    for (const target of extractCrateTargets(getRsFile(f.abs).prodCodeJoined, { includeSuper })) {
+    const lastSeg = f.relInSrc[f.relInSrc.length - 1];
+    const moduleDepth = lastSeg === "mod.rs" ? f.relInSrc.length - 1 : f.relInSrc.length;
+    for (const target of extractCrateTargets(getRsFile(f.abs).prodCodeJoined, { moduleDepth })) {
       if (mods.has(target) && target !== m) {
         adj.get(m).add(target);
       }

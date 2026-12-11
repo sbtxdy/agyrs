@@ -97,7 +97,11 @@ fn now_unix_ms() -> u64 {
 }
 
 fn log_hook_failure(op: &str, path: &Path, err: &dyn std::fmt::Display) {
-    eprintln!("[agyrs-hook] {op} ({}): {err}", path.display());
+    let mut stderr = std::io::stderr().lock();
+    let _ = std::io::Write::write_fmt(
+        &mut stderr,
+        format_args!("[agyrs-hook] {op} ({}): {err}\n", path.display()),
+    );
 }
 
 fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
@@ -329,12 +333,16 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
     };
     cleanup_stale_pending_files(&state_dir);
 
-    let Ok(before_snapshot) = capture_external_before_blob(
+    let before_snapshot = match capture_external_before_blob(
         &ctx.ws_root,
         ctx.conversation_id.as_deref(),
         &ctx.target_path,
-    ) else {
-        return ALLOW_JSON.to_string();
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            log_hook_failure("capture external before snapshot", &ctx.target_path, &err);
+            return ALLOW_JSON.to_string();
+        }
     };
 
     let abs_target = before_snapshot.path.clone();

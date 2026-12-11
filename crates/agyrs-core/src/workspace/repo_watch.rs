@@ -88,6 +88,9 @@ impl RepoHandle {
         for file in &mut state.files {
             file.fingerprint = FileFingerprint::INVALID;
         }
+        state.refresh_decode_skip_indices();
+        #[cfg(debug_assertions)]
+        state.debug_assert_invariants();
         drop(state);
         self.ast_cache.invalidate_root(&self.root);
         let mut dirty = self.dirty.lock();
@@ -391,7 +394,14 @@ pub(super) fn abs_lookup_key(path: &Path) -> PathBuf {
 }
 
 pub(super) fn platform_path_key(path: PathBuf) -> PathBuf {
-    PathBuf::from(to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
+    #[cfg(windows)]
+    {
+        PathBuf::from(to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(to_posix_path(&path.to_string_lossy()))
+    }
 }
 
 pub(super) fn path_is_under_dir(path: &Path, dir: &Path) -> bool {

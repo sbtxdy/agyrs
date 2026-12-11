@@ -268,7 +268,7 @@ impl RepoState {
     pub(super) fn debug_assert_invariants(&self) {
         let n = self.files.len();
         debug_assert_eq!(self.path_to_idx.len(), n, "path_to_idx len != files len");
-        debug_assert_eq!(self.abs_to_idx.len(), n, "abs_to_idx len != files len");
+        debug_assert!(self.abs_to_idx.len() <= n, "abs_to_idx len > files len");
         debug_assert_eq!(self.id_to_idx.len(), n, "id_to_idx len != files len");
         debug_assert_eq!(
             self.lex_order_indices.len(),
@@ -280,13 +280,19 @@ impl RepoState {
         let mut actual_content_bytes = 0usize;
         let mut expected_special = Vec::new();
         let mut expected_non_utf8 = Vec::new();
+        let mut unique_abs_keys = std::collections::HashSet::with_capacity(n);
         for (idx, f) in self.files.iter().enumerate() {
             debug_assert!(f.id > 0, "file id must be non-zero for {}", f.rel_posix);
             debug_assert_eq!(self.path_to_idx.get(&f.rel_posix), Some(&idx));
-            debug_assert_eq!(
-                self.abs_to_idx.get(&abs_lookup_key(&f.abs_path)),
-                Some(&idx)
+            let abs_key = abs_lookup_key(&f.abs_path);
+            let mapped = self.abs_to_idx.get(&abs_key);
+            debug_assert!(
+                mapped
+                    .is_some_and(|&j| j < n && abs_lookup_key(&self.files[j].abs_path) == abs_key),
+                "abs_to_idx entry missing or mismatched for {}",
+                f.rel_posix
             );
+            unique_abs_keys.insert(abs_key);
             debug_assert_eq!(self.id_to_idx.get(&f.id), Some(&idx));
             let rank = self.lex_rank[idx];
             debug_assert!(rank < n && self.lex_order_indices[rank] == idx);
@@ -313,6 +319,11 @@ impl RepoState {
                 expected_non_utf8.push(idx);
             }
         }
+        debug_assert_eq!(
+            self.abs_to_idx.len(),
+            unique_abs_keys.len(),
+            "abs_to_idx len != unique abs_lookup_key count"
+        );
         debug_assert!(
             self.lex_order_indices
                 .windows(2)
