@@ -470,9 +470,13 @@ pub async fn serve(
     ipc: bool,
     worker_mode: bool,
 ) -> io::Result<()> {
-    drop(tokio::task::spawn_blocking(
-        agyrs_edits::sweep_orphan_tx_dirs,
-    ));
+    // A roots/list workspace is not known yet. Its first checkpoint open
+    // performs the same periodic sweep after resolving the workspace boundary.
+    if let Some(root) = workspace.clone() {
+        drop(tokio::task::spawn_blocking(move || {
+            agyrs_edits::sweep_orphan_tx_dirs(&root)
+        }));
+    }
     drop(tokio::task::spawn_blocking(
         agyrs_core::spill::sweep_stale_spill_dirs,
     ));

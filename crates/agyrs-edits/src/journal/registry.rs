@@ -5,10 +5,9 @@ use crate::types::PlannedWrite;
 use agyrs_core::paths::{short_path_hash, short_str_hash};
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 pub(crate) const ENV_SESSION_ID: &str = "AGYRS_SESSION_ID";
 
@@ -55,15 +54,28 @@ impl Drop for ActiveSyncGuard<'_> {
     }
 }
 
-static SESSIONS: LazyLock<Mutex<HashMap<CheckpointScope, Arc<SessionEntry>>>> =
+type SessionSlot = OnceLock<Result<Arc<SessionEntry>, String>>;
+
+static SESSIONS: LazyLock<Mutex<HashMap<CheckpointScope, Arc<SessionSlot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKSPACE_SESSIONS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(test)]
+static TEST_WORKSPACES: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+fn workspace_key(canon_root: &Path) -> String {
+    let key = short_path_hash(canon_root);
+    #[cfg(test)]
+    TEST_WORKSPACES
+        .lock()
+        .insert(canon_root.to_owned(), key.clone());
+    key
+}
 /// Registers the active session ID for a workspace (used when `session_id` and `AGYRS_SESSION_ID` are absent).
 pub fn register_workspace_session(workspace_root: &Path, session_id: &str) {
     let (_, canon_root) = crate::commit::fs_ops::anchor_workspace_boundary(workspace_root);
-    let ws_key = short_path_hash(&canon_root);
+    let ws_key = workspace_key(&canon_root);
     let trimmed = session_id.trim();
     let mut guard = WORKSPACE_SESSIONS.lock();
     if trimmed.is_empty() {
@@ -94,7 +106,7 @@ pub(crate) fn resolve_scope(
     canon_root: &Path,
     explicit_session_id: Option<&str>,
 ) -> CheckpointScope {
-    let workspace_key = short_path_hash(canon_root);
+    let workspace_key = workspace_key(canon_root);
     let session_str = resolve_session_id(canon_root, explicit_session_id);
     let session_key = short_str_hash(&session_str);
     CheckpointScope {
@@ -104,24 +116,27 @@ pub(crate) fn resolve_scope(
 }
 
 fn get_or_open_entry(
-    canon_root: &Path,
     scope: &CheckpointScope,
+    open: impl FnOnce() -> std::io::Result<Session>,
 ) -> Result<Arc<SessionEntry>, String> {
-    if let Some(existing) = SESSIONS.lock().get(scope).cloned() {
-        return Ok(existing);
-    }
-    // Open session storage and run any periodic sweep outside SESSIONS so unrelated
-    // scopes and drain/active probes never block on disk I/O or directory walks.
-    let opened = Session::open_for_scope(canon_root, scope).map_err(|e| e.to_string())?;
-    let candidate = Arc::new(SessionEntry::new(opened));
-    let (entry, _discarded) = {
-        let mut guard = SESSIONS.lock();
-        match guard.entry(scope.clone()) {
-            Entry::Occupied(occ) => (Arc::clone(occ.get()), Some(candidate)),
-            Entry::Vacant(vac) => (Arc::clone(vac.insert(candidate)), None),
+    let slot = Arc::clone(SESSIONS.lock().entry(scope.clone()).or_default());
+    // Only callers of this scope wait for disk I/O. Probes can inspect ready entries.
+    let result = slot.get_or_init(|| {
+        open()
+            .map(|s| Arc::new(SessionEntry::new(s)))
+            .map_err(|e| e.to_string())
+    });
+    if result.is_err() {
+        // A waiter returning the old error must not evict a newer retry.
+        let mut sessions = SESSIONS.lock();
+        if sessions
+            .get(scope)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            sessions.remove(scope);
         }
-    };
-    Ok(entry)
+    }
+    result.clone()
 }
 
 pub(crate) fn with_session_for_scope<T>(
@@ -130,7 +145,7 @@ pub(crate) fn with_session_for_scope<T>(
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
     let scope = resolve_scope(canon_root, explicit_session_id);
-    let entry = get_or_open_entry(canon_root, &scope)?;
+    let entry = get_or_open_entry(&scope, || Session::open_for_scope(canon_root, &scope))?;
     let mut session = entry.lock_synced();
     session.session.check_workspace(canon_root)?;
     let _tx_lock = session
@@ -146,11 +161,19 @@ pub(crate) fn with_session_for_scope<T>(
     f(&mut session.session)
 }
 
+fn ready_entry(slot: &Arc<SessionSlot>) -> Option<&Arc<SessionEntry>> {
+    slot.get()?.as_ref().ok()
+}
+
+fn existing_entry(scope: &CheckpointScope) -> Option<Arc<SessionEntry>> {
+    SESSIONS.lock().get(scope).and_then(ready_entry).cloned()
+}
+
 pub(crate) fn with_existing_scope<T>(
     scope: &CheckpointScope,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let Some(entry) = SESSIONS.lock().get(scope).cloned() else {
+    let Some(entry) = existing_entry(scope) else {
         return Err("Checkpoint session is closed".to_string());
     };
     let mut session = entry.lock_synced();
@@ -175,7 +198,7 @@ pub(crate) fn record_rollback_for_scope(
     created_dirs: &[PathBuf],
     removed_dirs: &[PathBuf],
 ) -> String {
-    let Some(entry) = SESSIONS.lock().get(scope).cloned() else {
+    let Some(entry) = existing_entry(scope) else {
         return " [checkpoint unavailable: Checkpoint session is closed]".to_string();
     };
     let mut session = entry.lock_synced();
@@ -218,6 +241,7 @@ pub(crate) fn has_active_checkpoints() -> bool {
     SESSIONS
         .lock()
         .values()
+        .filter_map(ready_entry)
         .any(|entry| entry.has_active.load(Ordering::Acquire))
 }
 
@@ -226,6 +250,7 @@ pub fn has_ephemeral_checkpoints() -> bool {
     SESSIONS
         .lock()
         .values()
+        .filter_map(ready_entry)
         .any(|entry| !entry.persistent && entry.has_active.load(Ordering::Acquire))
 }
 
@@ -239,20 +264,24 @@ pub(super) fn evict_scope_from_registry(canon_root: &Path, explicit_session_id: 
 #[cfg(test)]
 pub(crate) fn cleanup_test_workspace_checkpoints(workspace_root: &Path) {
     let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(workspace_root);
-    let ws_key = short_path_hash(&canon_ws);
-    let removed: Vec<_> = {
-        let mut guard = SESSIONS.lock();
-        let keys: Vec<_> = guard
-            .keys()
-            .filter(|scope| scope.workspace_key == ws_key)
-            .cloned()
-            .collect();
-        keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
-    };
-    WORKSPACE_SESSIONS.lock().remove(&ws_key);
+    let mut workspace_keys: std::collections::HashSet<_> = TEST_WORKSPACES
+        .lock()
+        .extract_if(|root, _| crate::commit::fs_ops::is_path_within_dir(root, &canon_ws))
+        .map(|(_, key)| key)
+        .collect();
+    workspace_keys.insert(short_path_hash(&canon_ws));
+    let removed: Vec<_> = SESSIONS
+        .lock()
+        .extract_if(|scope, _| workspace_keys.contains(&scope.workspace_key))
+        .collect();
+    WORKSPACE_SESSIONS
+        .lock()
+        .retain(|key, _| !workspace_keys.contains(key));
     drop(removed);
     if let Some(plugin_data) = agyrs_core::paths::resolve_plugin_data_dir() {
-        let _ = std::fs::remove_dir_all(plugin_data.join("checkpoints").join(&ws_key));
+        for key in workspace_keys {
+            let _ = std::fs::remove_dir_all(plugin_data.join("checkpoints").join(key));
+        }
     }
 }
 
@@ -274,4 +303,64 @@ pub(super) fn with_session_in<T>(
         session.check_workspace(root)?;
     }
     f(session)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestDir;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn concurrent_cold_checkpoint_scope_opens_once_and_retries_after_failure() {
+        let dir = TestDir::new("concurrent-open");
+        let (_, root) = crate::commit::fs_ops::anchor_workspace_boundary(dir.path());
+        let scope = resolve_scope(&root, None);
+        let error = get_or_open_entry(&scope, || Err(std::io::Error::other("open failure")));
+        assert_eq!(error.err().as_deref(), Some("open failure"));
+
+        let start = Barrier::new(8);
+        let opens = AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    threads.spawn(|| {
+                        start.wait();
+                        get_or_open_entry(&scope, || {
+                            opens.fetch_add(1, Ordering::Relaxed);
+                            assert!(
+                                existing_entry(&scope).is_none(),
+                                "opening scope is not ready yet"
+                            );
+                            Session::open_for_scope(&root, &scope)
+                        })
+                        .expect("retry open")
+                    })
+                })
+                .collect();
+            let entries: Vec<_> = workers
+                .into_iter()
+                .map(|w| w.join().expect("worker"))
+                .collect();
+            assert!(entries.iter().all(|entry| Arc::ptr_eq(&entries[0], entry)));
+        });
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_dir_cleans_registered_nested_checkpoint_roots_after_eviction() {
+        let dir = TestDir::new("nested-cleanup");
+        let ws = dir.path().join("nested").join("workspace");
+        std::fs::create_dir_all(&ws).expect("mkdir workspace");
+        let (_, root) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+        let scope = resolve_scope(&root, None);
+        let entry =
+            get_or_open_entry(&scope, || Session::open_for_scope(&root, &scope)).expect("open");
+        let store = entry.session.lock().dir.clone();
+        assert!(store.is_dir());
+        drop(entry);
+        evict_scope_from_registry(&root, None);
+        drop(dir);
+        assert!(!store.exists(), "leftover checkpoint {store:?}");
+    }
 }

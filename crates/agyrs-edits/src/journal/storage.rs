@@ -359,12 +359,13 @@ pub(crate) fn sweep_expired_checkpoints_with_ttl(
 }
 
 /// Sweeps orphaned temporary transaction directories and expired persistent checkpoint scopes (>7 days).
-pub fn sweep_orphan_tx_dirs() {
+pub fn sweep_orphan_tx_dirs(workspace_root: &Path) {
     if let Some(store) = resolve_tx_store_dir() {
         let parent_ok = store.parent().is_none_or(|parent| {
             !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
         });
         if parent_ok
+            && is_safe_private_storage_dir(&store, workspace_root)
             && let Ok(meta) = fs::symlink_metadata(&store)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
@@ -375,7 +376,9 @@ pub fn sweep_orphan_tx_dirs() {
     }
     if let Some(plugin_data) = resolve_plugin_data_dir() {
         let checkpoints_root = plugin_data.join("checkpoints");
-        if let Ok(meta) = fs::symlink_metadata(&checkpoints_root)
+        if is_safe_private_storage_dir(&plugin_data, workspace_root)
+            && is_safe_private_storage_dir(&checkpoints_root, workspace_root)
+            && let Ok(meta) = fs::symlink_metadata(&checkpoints_root)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
             && let Some(_guard) =
