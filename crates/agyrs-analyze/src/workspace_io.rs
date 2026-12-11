@@ -126,6 +126,31 @@ impl DualBudget {
     }
 }
 
+pub(crate) fn regular_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| FileFingerprint::from_metadata(&meta))
+}
+
+/// Reuse catalog text only for the same regular file and within the caller's size limit.
+/// The fallback binds the decoded bytes and fingerprint to a single open handle.
+pub(crate) fn read_current_text<'a>(
+    path: &Path,
+    max_bytes: u64,
+    cached: Option<(&'a str, FileFingerprint)>,
+) -> Option<(std::borrow::Cow<'a, str>, FileFingerprint)> {
+    #[cfg(test)]
+    cached_read_test_hook::run(path, cached.is_some());
+    if let Some((text, fp)) = cached
+        && fp.len <= max_bytes
+        && regular_file_fingerprint(path) == Some(fp)
+    {
+        return Some((std::borrow::Cow::Borrowed(text), fp));
+    }
+    read_bounded_text_with_fp(path, max_bytes).map(|(text, fp)| (std::borrow::Cow::Owned(text), fp))
+}
+
 /// Reads a regular text file bounded by `max_bytes` using auto encoding detection.
 pub(crate) fn read_bounded_text(path: &Path, max_bytes: u64) -> Option<String> {
     match read_text_file_bounded(path, max_bytes, RequestedEncoding::Auto, false) {
@@ -453,4 +478,27 @@ pub(crate) fn validate_request_paths(
         validated.push(trimmed.to_string());
     }
     Ok(validated)
+}
+
+#[cfg(test)]
+pub(crate) mod cached_read_test_hook {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    static WRITES: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Mutex::default);
+
+    pub(crate) fn register(path: PathBuf, text: String) {
+        WRITES.lock().insert(path, text);
+    }
+
+    pub(super) fn run(path: &Path, has_cached_text: bool) {
+        if let Some(text) = WRITES.lock().remove(path) {
+            assert!(
+                has_cached_text,
+                "regression fixture must exercise RAM reuse"
+            );
+            std::fs::write(path, text).unwrap();
+        }
+    }
 }

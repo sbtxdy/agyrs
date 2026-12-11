@@ -36,7 +36,8 @@ use git::{
 use odb::{BlobFetchRequest, WorktreeBatchLoad, batch_load_git_blobs, batch_load_worktree_files};
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -372,9 +373,6 @@ pub(crate) async fn run_diff_analysis(
                     max_chars,
                     max_bytes,
                 );
-                if let Some(text) = engine.get_diff_cache(&key) {
-                    return ToolOutput::ok(text);
-                }
                 Some(key)
             } else {
                 None
@@ -387,7 +385,7 @@ pub(crate) async fn run_diff_analysis(
     };
 
     #[cfg(test)]
-    run_post_sync_hook(&repo_root, diff_cache_key.as_deref());
+    let observed_key = post_sync_test_hook::run(&repo_root);
 
     let mut diff_args: Vec<String> = [
         "diff",
@@ -525,7 +523,23 @@ pub(crate) async fn run_diff_analysis(
             UntrackedScanResult::default()
         }
     };
-    let (diff_out, untracked) = tokio::join!(diff_fut, untracked_fut);
+    // The test graph and worktree callers can extend beyond the requested diff pathspec.
+    let cross_file_worktree =
+        checks_only || request.with_tests || (with_callers && check_untracked);
+    let wider_changes = async {
+        if synced_repo.is_some()
+            && cross_file_worktree
+            && (!check_untracked
+                || !repo_paths.is_empty()
+                || request.base.as_deref().is_some_and(|base| base != "HEAD"))
+        {
+            git::workspace_changes(&repo_root, deadline).await
+        } else {
+            (Vec::new(), None)
+        }
+    };
+    let (diff_out, untracked, (additional_changes, changes_incomplete)) =
+        tokio::join!(diff_fut, untracked_fut, wider_changes);
     if !git_ok(&diff_out) {
         return ToolOutput::err(format_git_failure("git diff", &diff_out));
     }
@@ -536,6 +550,45 @@ pub(crate) async fn run_diff_analysis(
     let diff_text = slice_utf8_bytes(&diff_out.stdout, MAX_DIFF_OUTPUT_BYTES);
 
     let parsed_files = parse_unified_diff(diff_text);
+    let (catalog_current, worktree_hash) = if let Some(repo) = synced_repo.as_ref()
+        && (check_untracked || cross_file_worktree)
+    {
+        let mut paths: BTreeSet<_> = additional_changes.into_iter().collect();
+        if check_untracked {
+            paths.extend(untracked_files.iter().cloned());
+            paths.extend(
+                parsed_files
+                    .iter()
+                    .flat_map(|diff| [&diff.old_path, &diff.new_path])
+                    .filter(|p| !p.is_empty())
+                    .cloned(),
+            );
+        }
+        let repo = Arc::clone(repo);
+        spawn_rayon(move || odb::worktree_cache_inputs(&repo, &paths))
+            .await
+            .unwrap_or((false, 0))
+    } else {
+        (true, 0)
+    };
+    let diff_cache_key = diff_cache_key.map(|key| {
+        let mut hash = DefaultHasher::new();
+        diff_text.hash(&mut hash);
+        format!("{key}|diff={:x}|worktree={worktree_hash:x}", hash.finish())
+    });
+    #[cfg(test)]
+    if let (Some(slot), Some(key)) = (observed_key, diff_cache_key.as_ref()) {
+        let _ = slot.set(key.clone());
+    }
+    let catalog_current = catalog_current && changes_incomplete.is_none();
+    let diff_cache_key = diff_cache_key
+        .filter(|_| catalog_current && !diff_truncated && untracked_incomplete_reason.is_none());
+    if let (Some(engine), Some(key)) = (workspace_engine, diff_cache_key.as_deref())
+        && let Some(text) = engine.get_diff_cache(key)
+    {
+        return ToolOutput::ok(text);
+    }
+    let current_workspace = workspace_engine.filter(|_| catalog_current);
 
     let suggested = if request.with_tests || checks_only {
         let paths: Vec<String> = parsed_files
@@ -577,7 +630,7 @@ pub(crate) async fn run_diff_analysis(
                     &root,
                     paths,
                     analyzer.as_ref(),
-                    workspace_engine,
+                    current_workspace,
                     deadline,
                     check_budget,
                 )
@@ -868,13 +921,13 @@ pub(crate) async fn run_diff_analysis(
         _ => CallerSource::Workspace(if stale_ram_detected {
             None
         } else {
-            workspace_engine
+            current_workspace
         }),
     };
     let compute_result = spawn_rayon(move || {
-        let (caller_reports, caller_scan_truncated, skipped_caller_symbols, noise_skipped_symbols) =
+        let (caller_scan, skipped_caller_symbols, noise_skipped_symbols) =
             if let Some(collected) = collected {
-                let (reports, truncated) = scan_callers(
+                let caller_scan = scan_callers(
                     &repo_root,
                     &collected.targets,
                     max_callers_per_symbol,
@@ -883,22 +936,21 @@ pub(crate) async fn run_diff_analysis(
                     deadline,
                 );
                 (
-                    reports,
-                    truncated,
+                    caller_scan,
                     collected.skipped_symbols,
                     collected.noise_skipped_symbols,
                 )
             } else {
-                (Vec::new(), false, Vec::new(), Vec::new())
+                (callers::CallerScanResult::default(), Vec::new(), Vec::new())
             };
 
         let untracked_incomplete = untracked_incomplete_reason.is_some();
         let rendered = format_diff_impact_output(&DiffImpactRenderInput {
             scope_label: &scope_label,
             summaries: &summaries,
-            caller_reports: &caller_reports,
+            caller_reports: &caller_scan.reports,
             with_callers,
-            caller_scan_truncated,
+            caller_scan_truncated: caller_scan.truncated,
             skipped_caller_symbols: &skipped_caller_symbols,
             noise_skipped_symbols: &noise_skipped_symbols,
             diff_truncated,
@@ -907,15 +959,18 @@ pub(crate) async fn run_diff_analysis(
             max_chars,
             max_bytes,
         });
-        let truncated_any = caller_scan_truncated || diff_truncated || untracked_incomplete;
-        (rendered, truncated_any)
+        let cacheable = !caller_scan.truncated
+            && !caller_scan.stale_ram_detected
+            && !diff_truncated
+            && !untracked_incomplete;
+        (rendered, cacheable)
     })
     .await;
 
     match compute_result {
-        Some((text, is_truncated)) => {
+        Some((text, cacheable)) => {
             let text = append_checks(text);
-            if !is_truncated
+            if cacheable
                 && !stale_ram_detected
                 && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
             {
@@ -945,48 +1000,39 @@ mod post_sync_test_hook {
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
-    type HookFn = Box<dyn FnOnce(Option<&str>) + Send>;
+    type Key = Arc<OnceLock<String>>;
+    type Hook = (Box<dyn FnOnce() + Send>, Key);
 
-    fn hooks() -> &'static Mutex<HashMap<PathBuf, HookFn>> {
-        static HOOKS: OnceLock<Mutex<HashMap<PathBuf, HookFn>>> = OnceLock::new();
+    fn hooks() -> &'static Mutex<HashMap<PathBuf, Hook>> {
+        static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Hook>>> = OnceLock::new();
         HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    pub(crate) fn register(repo_root: PathBuf, hook: HookFn) {
-        hooks().lock().insert(repo_root, hook);
+    pub(crate) fn register(repo_root: PathBuf, hook: impl FnOnce() + Send + 'static) -> Key {
+        let key = Key::default();
+        hooks()
+            .lock()
+            .insert(repo_root, (Box::new(hook), Arc::clone(&key)));
+        key
     }
 
     pub(crate) fn clear(repo_root: &Path) {
         hooks().lock().remove(repo_root);
     }
 
-    pub(super) fn run(repo_root: &Path, diff_cache_key: Option<&str>) {
-        let hook = hooks().lock().remove(repo_root);
-        if let Some(f) = hook {
-            f(diff_cache_key);
-        }
+    pub(super) fn run(repo_root: &Path) -> Option<Key> {
+        let (hook, key) = hooks().lock().remove(repo_root)?;
+        hook();
+        Some(key)
     }
 }
 
 #[cfg(test)]
-pub(crate) type PostSyncHook = Box<dyn FnOnce(Option<&str>) + Send>;
-
-#[cfg(test)]
-pub(crate) fn register_post_sync_hook(repo_root: PathBuf, hook: PostSyncHook) {
-    post_sync_test_hook::register(repo_root, hook);
-}
-
-#[cfg(test)]
-pub(crate) fn clear_post_sync_hook(repo_root: &Path) {
-    post_sync_test_hook::clear(repo_root);
-}
-
-#[cfg(test)]
-fn run_post_sync_hook(repo_root: &Path, diff_cache_key: Option<&str>) {
-    post_sync_test_hook::run(repo_root, diff_cache_key);
-}
+pub(crate) use post_sync_test_hook::{
+    clear as clear_post_sync_hook, register as register_post_sync_hook,
+};
 
 #[cfg(test)]
 mod strict_arg_tests {

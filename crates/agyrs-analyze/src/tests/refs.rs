@@ -398,7 +398,11 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         def_exclusions: Vec::new(),
         qualified_owner: None,
     };
-    let (_unscoped_reports, unscoped_truncated) = scan_callers_with_filter_and_cap(
+    let crate::diff_impact::callers::CallerScanResult {
+        reports: _unscoped_reports,
+        truncated: unscoped_truncated,
+        ..
+    } = scan_callers_with_filter_and_cap(
         dir.path(),
         std::slice::from_ref(&target),
         usize::MAX,
@@ -417,7 +421,11 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
     );
 
     let scope_pred = |rel: &str| rel.starts_with("pkg_z/");
-    let (scoped_reports, scoped_truncated) = scan_callers_with_filter_and_cap(
+    let crate::diff_impact::callers::CallerScanResult {
+        reports: scoped_reports,
+        truncated: scoped_truncated,
+        ..
+    } = scan_callers_with_filter_and_cap(
         dir.path(),
         std::slice::from_ref(&target),
         usize::MAX,

@@ -10,7 +10,7 @@ use crate::diff_impact::git::{
     list_changed_repo_files, resolve_repo_root, validate_base_and_staged_spec,
 };
 use crate::workspace_io::{
-    compute_analyze_budget, is_posix_path_in_dir, read_bounded_text, reject_unknown_keys,
+    compute_analyze_budget, is_posix_path_in_dir, read_current_text, reject_unknown_keys,
     resolve_canonical_paths, validate_checked_cwd, validate_request_paths,
 };
 use agyrs_core::args::{
@@ -244,20 +244,18 @@ fn classify_targets(
 fn read_source_entry(
     root: &Path,
     rel_path: &str,
-    ram_map: &HashMap<String, (std::path::PathBuf, Arc<str>, FileFingerprint)>,
-) -> Option<(std::path::PathBuf, String, Option<FileFingerprint>)> {
-    if let Some((abs, arc, fp)) = ram_map.get(rel_path) {
-        return Some((abs.clone(), arc.to_string(), Some(*fp)));
-    }
+    ram_map: &HashMap<String, (Arc<str>, FileFingerprint)>,
+) -> Option<(std::path::PathBuf, String, FileFingerprint)> {
     let abs = root.join(rel_path);
-    let text = read_bounded_text(&abs, MAX_SKELETON_FILE_BYTES)?;
-    Some((abs, text, None))
+    let cached = ram_map.get(rel_path).map(|(text, fp)| (text.as_ref(), *fp));
+    let (text, fp) = read_current_text(&abs, MAX_SKELETON_FILE_BYTES, cached)?;
+    Some((abs, text.into_owned(), fp))
 }
 
 fn collect_rendered_entries(
     nodes: &[RankedNode],
     root: &Path,
-    ram_map: &HashMap<String, (std::path::PathBuf, Arc<str>, FileFingerprint)>,
+    ram_map: &HashMap<String, (Arc<str>, FileFingerprint)>,
     ast_analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     max_files: usize,
@@ -272,9 +270,7 @@ fn collect_rendered_entries(
             .map(|node| {
                 let (abs, raw, fp) = read_source_entry(root, &node.rel_path, ram_map)?;
                 let normalized = normalize_crlf_cow(&raw);
-                let symbols_arc: Arc<[OutlineSymbol]> = if let Some(eng) = engine
-                    && let Some(fp) = fp
-                {
+                let symbols_arc: Arc<[OutlineSymbol]> = if let Some(eng) = engine {
                     eng.ast_cache()
                         .get_or_compute_bundle_canonical(
                             &abs,
@@ -451,8 +447,7 @@ pub async fn run_repo_map_request(
 
         let ranked = rank_files_pagerank(&snapshot, &seeds, &eligible);
 
-        let mut ram_map: HashMap<String, (std::path::PathBuf, Arc<str>, FileFingerprint)> =
-            HashMap::new();
+        let mut ram_map: HashMap<String, (Arc<str>, FileFingerprint)> = HashMap::new();
         if let Some(eng) = workspace_engine {
             let repo = eng.get_or_create_repo(&root);
             if repo.root() == root {
@@ -461,10 +456,7 @@ pub async fn run_repo_map_request(
                 if state.initialized && !state.has_symlinks && state.content_loaded {
                     for f in &state.files {
                         if let Some(ref arc) = f.text {
-                            ram_map.insert(
-                                f.rel_posix.clone(),
-                                (f.abs_path.clone(), Arc::clone(arc), f.fingerprint),
-                            );
+                            ram_map.insert(f.rel_posix.clone(), (Arc::clone(arc), f.fingerprint));
                         }
                     }
                 }

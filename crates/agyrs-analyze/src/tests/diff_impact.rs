@@ -610,7 +610,9 @@ fn scan_callers_marks_truncated_when_deadline_expires() {
 
     let deadline = Instant::now() + Duration::from_millis(120);
     let analyzer = DeadlineExpiringAnalyzer { deadline };
-    let (reports, truncated) = scan_callers(
+    let crate::diff_impact::callers::CallerScanResult {
+        reports, truncated, ..
+    } = scan_callers(
         dir.path(),
         &targets,
         100,

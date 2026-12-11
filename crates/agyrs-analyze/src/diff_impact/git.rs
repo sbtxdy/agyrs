@@ -400,6 +400,44 @@ pub(crate) fn parse_untracked_ls_files_output(
     }
 }
 
+/// Include changes outside a path-scoped diff when tests or callers depend on the worktree.
+pub(super) async fn workspace_changes(
+    repo_root: &Path,
+    deadline: Instant,
+) -> (Vec<String>, Option<String>) {
+    let args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--no-renames",
+        "-z",
+    ]
+    .map(str::to_owned);
+    let out = run_git(
+        repo_root,
+        &args,
+        remaining_timeout_ms(deadline, 3_000),
+        MAX_UNTRACKED_OUTPUT_BYTES,
+    )
+    .await;
+    let (records, incomplete) = parse_nul_path_records(
+        &out,
+        "git status",
+        "worktree changes",
+        MAX_UNTRACKED_OUTPUT_BYTES,
+    );
+    // --no-renames gives one "XY path" record per changed index/worktree name.
+    let paths: Option<Vec<_>> = records
+        .into_iter()
+        .map(|record| (record.as_bytes().get(2) == Some(&b' ')).then(|| record[3..].to_owned()))
+        .collect();
+    match paths {
+        Some(paths) => (paths, incomplete),
+        None => (Vec::new(), Some("invalid git status record".to_string())),
+    }
+}
+
 pub(crate) async fn list_untracked_files(
     repo_root: &Path,
     repo_paths: &[String],

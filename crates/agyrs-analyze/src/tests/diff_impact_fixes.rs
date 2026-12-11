@@ -1444,9 +1444,160 @@ async fn barrel_expansion_binds_ast_cache_to_handle_fingerprint() {
 }
 
 #[tokio::test]
+async fn bounded_source_reads_use_disk_after_the_ram_snapshot() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let ws = TempDirGuard::watched("bounded-source");
+    ws.write("lib.ts", "export function beforeUpdate() {}\n");
+    run_git_sync(ws.path(), &["init", "-q"]);
+    let repo = engine.get_or_create_repo(ws.path());
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    for tool in ["pack", "repo_map", "refs"] {
+        let source = repo.root().join("lib.ts");
+        ws.write("lib.ts", "export function beforeUpdate() {}\n");
+        engine.invalidate_paths(std::slice::from_ref(&source));
+        repo.sync_if_needed(true);
+        assert!(repo.read_state().watcher_active);
+        crate::workspace_io::cached_read_test_hook::register(
+            source,
+            "export function currentDefinitionWithLongerName() {}\n".into(),
+        );
+        let ast = Arc::new(TreeSitterAstAnalyzer);
+        let out = match tool {
+            "pack" => {
+                crate::run_pack_context(json!({"paths": ["lib.ts"]}), repo.root(), cfg, ast).await
+            }
+            "repo_map" => {
+                crate::run_repo_map(
+                    json!({"paths": ["lib.ts"], "mode": "names"}),
+                    repo.root(),
+                    cfg,
+                    ast,
+                )
+                .await
+            }
+            _ => {
+                crate::run_symbol_refs(
+                    json!({"symbol": "currentDefinitionWithLongerName", "def_file":"lib.ts"}),
+                    repo.root(),
+                    cfg,
+                    ast,
+                )
+                .await
+            }
+        };
+        assert!(
+            !out.is_error
+                && out.text.contains("currentDefinitionWithLongerName")
+                && !out.text.contains("beforeUpdate"),
+            "{tool}: {}",
+            out.text
+        );
+        if tool == "refs" {
+            assert!(out.text.contains("Definitions (1)"), "{}", out.text);
+        }
+    }
+    repo.stop_watcher();
+}
+
+#[tokio::test]
+async fn scoped_diff_checks_callers_outside_the_diff_before_serving_cached_results() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    let ws = TempDirGuard::watched("caller-drift");
+    ws.write(
+        "src/def.ts",
+        "export function computeAmount(x: number) { return x; }\n",
+    );
+    ws.write("src/old.ts", "export const amount = computeAmount(1);\n");
+    ws.write("src/consumer.ts", "export const amount = 0;\n");
+    ws.write("src/index.ts", "export const marker = 0;\n");
+    run_git_sync(ws.path(), &["init", "-q"]);
+    run_git_sync(ws.path(), &["add", "."]);
+    run_git_sync(ws.path(), &["commit", "-qm", "init"]);
+    ws.write(
+        "src/def.ts",
+        "export function computeAmount(x: number, y: number) { return x + y; }\n",
+    );
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let repo = engine.get_or_create_repo(ws.path());
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+    let args = json!({"paths": ["src/def.ts"], "with_callers": true});
+    let initial_key = crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), || {});
+    let first = run_diff_impact(
+        args.clone(),
+        repo.root(),
+        cfg,
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(first.text.contains("src/old.ts"), "{}", first.text);
+    assert_eq!(
+        engine.get_diff_cache(initial_key.get().unwrap()).as_deref(),
+        Some(first.text.as_str())
+    );
+
+    let src = repo.root().join("src");
+    let changed_key = crate::diff_impact::register_post_sync_hook(
+        repo.root().to_owned(),
+        move || {
+            std::fs::remove_file(src.join("old.ts")).unwrap();
+            std::fs::write(src.join("consumer.ts"), "import { computeAmount } from './index';\nexport const amount = computeAmount(2, 3);\n").unwrap();
+            std::fs::write(
+                src.join("index.ts"),
+                "export { computeAmount } from './def';\n",
+            )
+            .unwrap();
+            std::fs::write(
+                src.join("new.ts"),
+                "export const amount = computeAmount(4, 5);\n",
+            )
+            .unwrap();
+        },
+    );
+    let actual = run_diff_impact(args, repo.root(), cfg, Arc::new(TreeSitterAstAnalyzer)).await;
+    assert!(
+        !actual.is_error
+            && !actual.text.contains("src/old.ts")
+            && actual.text.contains("src/new.ts")
+            && actual.text.contains("src/consumer.ts"),
+        "{}",
+        actual.text
+    );
+    assert!(engine.get_diff_cache(changed_key.get().unwrap()).is_none());
+    // Change a caller after Git validation, while the result is being assembled.
+    engine.invalidate_paths(&[repo.root().join("src")]);
+    repo.sync_if_needed(true);
+    let late_key = crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), || {});
+    crate::workspace_io::cached_read_test_hook::register(repo.root().join("src/consumer.ts"),
+        "import { computeAmount } from './index';\nexport const amount = computeAmount(200, 333);\n".into());
+    let late = run_diff_impact(
+        json!({"paths":["src/def.ts"], "with_callers":true, "max_callers_per_symbol":7}),
+        repo.root(),
+        cfg,
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(
+        late.text.contains("computeAmount(200, 333)"),
+        "{}",
+        late.text
+    );
+    assert!(engine.get_diff_cache(late_key.get().unwrap()).is_none());
+    repo.stop_watcher();
+}
+#[tokio::test]
 async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
     use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
-    use parking_lot::Mutex;
     use std::path::PathBuf;
     use std::sync::OnceLock;
 
@@ -1535,16 +1686,10 @@ async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
     //    right after `sync_if_needed(false)` and `diff_cache_key` capture, shifting both line span
     //    and function signature to v3 while RAM still holds v2.
     let v3 = "// header 1\n// header 2\npub fn compute_fee(a: i32, b: i32, c: i32) -> i32 {\n    a + b + c\n}\n";
-    let key1_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let key1_capture = Arc::clone(&key1_slot);
     let calc_for_v3 = calc_path.clone();
-    crate::diff_impact::register_post_sync_hook(
-        repo_root_key.clone(),
-        Box::new(move |cache_key| {
-            *key1_capture.lock() = cache_key.map(str::to_string);
-            std::fs::write(&calc_for_v3, v3).expect("write v3 bypassing write-through");
-        }),
-    );
+    let key1_slot = crate::diff_impact::register_post_sync_hook(repo_root_key.clone(), move || {
+        std::fs::write(&calc_for_v3, v3).expect("write bypassing write-through");
+    });
 
     let out1 = run_diff_impact(
         json!({ "with_callers": false }),
@@ -1555,8 +1700,7 @@ async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
     .await;
     assert!(!out1.is_error, "run1 error: {}", out1.text);
     let key1 = key1_slot
-        .lock()
-        .clone()
+        .get()
         .expect("diff_cache_key must be armed when watcher_active == true");
     assert!(
         out1.text.contains("fn compute_fee [SIG CHANGED] (L3-L5)")
@@ -1574,23 +1718,17 @@ async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
         out1.text
     );
     assert!(
-        engine.get_diff_cache(&key1).is_none(),
+        engine.get_diff_cache(key1).is_none(),
         "stale RAM detection must skip put_diff_cache for old (cgen, wgen) key"
     );
 
     // 2) Immediately run diff_impact again with another direct disk update (v4): even if
     //    (cgen, wgen) has not advanced yet, run2 must NOT hit a torn cached entry from run1.
     let v4 = "// header 1\n// header 2\n// header 3\n// header 4\npub fn compute_fee(a: i32, b: i32, c: i32, d: i32) -> i32 {\n    a + b + c + d\n}\n";
-    let key2_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let key2_capture = Arc::clone(&key2_slot);
     let calc_for_v4 = calc_path.clone();
-    crate::diff_impact::register_post_sync_hook(
-        repo_root_key.clone(),
-        Box::new(move |cache_key| {
-            *key2_capture.lock() = cache_key.map(str::to_string);
-            std::fs::write(&calc_for_v4, v4).expect("write v4 bypassing write-through");
-        }),
-    );
+    let key2_slot = crate::diff_impact::register_post_sync_hook(repo_root_key.clone(), move || {
+        std::fs::write(&calc_for_v4, v4).expect("write bypassing write-through");
+    });
 
     let out2 = run_diff_impact(
         json!({ "with_callers": false }),
@@ -1601,8 +1739,7 @@ async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
     .await;
     assert!(!out2.is_error, "run2 error: {}", out2.text);
     let key2 = key2_slot
-        .lock()
-        .clone()
+        .get()
         .expect("diff_cache_key must be armed on run2");
     assert!(
         out2.text.contains("fn compute_fee [SIG CHANGED] (L5-L7)")
@@ -1620,27 +1757,18 @@ async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
         out2.text
     );
     assert!(
-        engine.get_diff_cache(&key2).is_none(),
+        engine.get_diff_cache(key2).is_none(),
         "run2 with stale RAM must also skip put_diff_cache"
     );
 
     // 3) Once RAM is freshly synchronized with disk v4, a clean run populates diff_cache normally.
     engine.invalidate_paths(std::slice::from_ref(&calc_path));
     repo.sync_if_needed(true);
-    let key3_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let key3_capture = Arc::clone(&key3_slot);
-    crate::diff_impact::register_post_sync_hook(
-        repo_root_key,
-        Box::new(move |cache_key| {
-            *key3_capture.lock() = cache_key.map(str::to_string);
-        }),
-    );
-
+    let key3_slot = crate::diff_impact::register_post_sync_hook(repo_root_key, || {});
     let out3 = run_diff_impact(json!({ "with_callers": false }), &base_dir, cfg, analyzer).await;
     assert!(!out3.is_error, "run3 error: {}", out3.text);
     let key3 = key3_slot
-        .lock()
-        .clone()
+        .get()
         .expect("diff_cache_key must be armed on clean run3");
     assert!(
         out3.text.contains("fn compute_fee [SIG CHANGED] (L5-L7)")
@@ -1651,7 +1779,7 @@ async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
         out3.text
     );
     assert_eq!(
-        engine.get_diff_cache(&key3).as_deref(),
+        engine.get_diff_cache(key3).as_deref(),
         Some(out3.text.as_str()),
         "clean run3 with matching disk fingerprint must populate diff_cache"
     );

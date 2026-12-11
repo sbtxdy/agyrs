@@ -1,14 +1,15 @@
 //! Qualified-owner caller filtering, Rust inline test range detection, and 1-hop barrel re-export expansion.
 
-use super::callers::{CallerTarget, MAX_CALLER_FILE_BYTES, is_ident_char, is_valid_ident_chars};
+use super::callers::{
+    CallerTarget, MAX_CALLER_FILE_BYTES, is_ident_char, is_valid_ident_chars, read_caller_text,
+};
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
-use crate::workspace_io::{push_unique_str, read_bounded_text_with_fp};
+use crate::workspace_io::push_unique_str;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::FileLang;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -235,6 +236,7 @@ pub(super) fn expand_one_hop_barrels(
     ast_analyzer: &dyn AstAnalyzer,
     workspace_engine: Option<&WorkspaceEngine>,
     deadline: Instant,
+    stale: &std::sync::atomic::AtomicBool,
 ) -> Vec<HashSet<String>> {
     let mut effective: Vec<HashSet<String>> = targets
         .iter()
@@ -279,10 +281,7 @@ pub(super) fn expand_one_hop_barrels(
                 if f.fingerprint.len <= MAX_CALLER_FILE_BYTES
                     && let Some(ref text) = f.text
                 {
-                    map.insert(
-                        barrel_rel.clone(),
-                        (f.abs_path.clone(), Some(f.fingerprint), Arc::clone(text)),
-                    );
+                    map.insert(barrel_rel.clone(), (Arc::clone(text), f.fingerprint));
                 }
             }
         }
@@ -293,16 +292,13 @@ pub(super) fn expand_one_hop_barrels(
         if Instant::now() >= deadline {
             break;
         }
-        let (abs_path, fp, text_cow) = if let Some((abs, fp, arc)) =
-            ram_lookup.as_ref().and_then(|m| m.get(&barrel_rel))
-        {
-            (abs.clone(), *fp, Cow::Owned(arc.to_string()))
-        } else {
-            let abs = canonicalize_best_effort(&repo_root.join(&barrel_rel));
-            let Some((text, fp)) = read_bounded_text_with_fp(&abs, MAX_CALLER_FILE_BYTES) else {
-                continue;
-            };
-            (abs, Some(fp), Cow::Owned(text))
+        let abs_path = canonicalize_best_effort(&repo_root.join(&barrel_rel));
+        let cached = ram_lookup
+            .as_ref()
+            .and_then(|m| m.get(&barrel_rel))
+            .map(|(text, fp)| (text.as_ref(), *fp));
+        let Some((text_cow, fp)) = read_caller_text(&abs_path, cached, stale) else {
+            continue;
         };
         if !ast_analyzer.is_supported_path(&abs_path) {
             continue;
@@ -313,9 +309,7 @@ pub(super) fn expand_one_hop_barrels(
             noise_spans: false,
             imports: true,
         };
-        let (symbols_arc, imports_arc) = if let Some(engine) = workspace_engine
-            && let Some(fp) = fp
-        {
+        let (symbols_arc, imports_arc) = if let Some(engine) = workspace_engine {
             let cb = engine.ast_cache().get_or_compute_bundle_canonical(
                 &abs_path,
                 fp,

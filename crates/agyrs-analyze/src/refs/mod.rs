@@ -11,7 +11,7 @@ use crate::diff_impact::callers_ctor::classify_constructor_target;
 use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
 use crate::diff_impact::signature::extract_signature_fingerprint_with_lang;
 use crate::workspace_io::{
-    compute_analyze_budget, is_posix_path_in_dir, push_unique_str, read_bounded_text,
+    compute_analyze_budget, is_posix_path_in_dir, push_unique_str, read_current_text,
     reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd, validate_request_paths,
     walk_repo_files,
 };
@@ -424,30 +424,25 @@ pub(crate) fn discover_definitions_with_cap(
         exclude_tests,
     };
     if let Some((def_abs, def_rel)) = explicit_def {
-        let (ram_text, fp) = engine
-            .and_then(|eng| {
-                let repo = eng.get_or_create_repo(root);
-                if repo.root() != root {
-                    return None;
-                }
-                repo.sync_if_needed(false);
-                let state = repo.read_state();
-                if state.has_symlinks {
-                    return None;
-                }
-                let idx = *state.path_to_idx.get(def_rel)?;
-                let f = &state.files[idx];
-                Some((f.text.clone(), Some(f.fingerprint)))
-            })
-            .unwrap_or_else(|| (None, FileFingerprint::from_path(def_abs)));
-        let text = match ram_text {
-            Some(arc) => arc.to_string(),
-            None => match read_bounded_text(def_abs, MAX_CALLER_FILE_BYTES) {
-                Some(t) => t,
-                None => return (Vec::new(), false),
-            },
+        let cached = engine.and_then(|eng| {
+            let repo = eng.get_or_create_repo(root);
+            if repo.root() != root {
+                return None;
+            }
+            repo.sync_if_needed(false);
+            let state = repo.read_state();
+            if state.has_symlinks {
+                return None;
+            }
+            let idx = *state.path_to_idx.get(def_rel)?;
+            let f = &state.files[idx];
+            Some((f.text.clone()?, f.fingerprint))
+        });
+        let cached = cached.as_ref().map(|(text, fp)| (text.as_ref(), *fp));
+        let Some((text, fp)) = read_current_text(def_abs, MAX_CALLER_FILE_BYTES, cached) else {
+            return (Vec::new(), false);
         };
-        let mut defs = extract_defs_in_text(def_abs, def_rel, &text, fp, &extract_ctx);
+        let mut defs = extract_defs_in_text(def_abs, def_rel, &text, Some(fp), &extract_ctx);
         defs.sort_by(|a, b| {
             (!a.exported)
                 .cmp(&!b.exported)
@@ -545,13 +540,8 @@ pub(crate) fn discover_definitions_with_cap(
                 deadline_hit.store(true, Ordering::Relaxed);
                 return None;
             }
-            let text_cow;
-            let raw = if let Some(ref arc) = f.ram_text {
-                arc.as_ref()
-            } else {
-                text_cow = read_bounded_text(&f.abs_path, MAX_CALLER_FILE_BYTES)?;
-                text_cow.as_str()
-            };
+            let cached = f.ram_text.as_deref().zip(f.fingerprint);
+            let (raw, fp) = read_current_text(&f.abs_path, MAX_CALLER_FILE_BYTES, cached)?;
             if !raw.contains(&query.bare) {
                 return None;
             }
@@ -561,7 +551,7 @@ pub(crate) fn discover_definitions_with_cap(
                 return None;
             }
             let found =
-                extract_defs_in_text(&f.abs_path, &f.rel_path, raw, f.fingerprint, &extract_ctx);
+                extract_defs_in_text(&f.abs_path, &f.rel_path, &raw, Some(fp), &extract_ctx);
             (!found.is_empty()).then_some(found)
         })
         .flatten()
@@ -786,7 +776,11 @@ pub async fn run_symbol_refs_request(
         let file_filter = |rel: &str| {
             scope.matches(rel) && (!exclude_tests || test_base(Path::new(rel)).is_none())
         };
-        let (mut reports, mut scan_truncated) = scan_callers_with_filter_and_cap(
+        let crate::diff_impact::callers::CallerScanResult {
+            mut reports,
+            truncated: mut scan_truncated,
+            ..
+        } = scan_callers_with_filter_and_cap(
             &root,
             &[target],
             usize::MAX,

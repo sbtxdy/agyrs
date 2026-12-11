@@ -10,7 +10,7 @@ use super::callers_filter::{
 };
 use super::symbols::{FileImpactSummary, SymbolChangeKind};
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
-use crate::workspace_io::{push_unique_str, read_bounded_text, walk_repo_files};
+use crate::workspace_io::{push_unique_str, read_current_text, walk_repo_files};
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
@@ -320,6 +320,25 @@ pub(crate) enum CallerSource<'a> {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct CallerScanResult {
+    pub reports: Vec<CallerReport>,
+    pub truncated: bool,
+    pub stale_ram_detected: bool,
+}
+
+pub(super) fn read_caller_text<'a>(
+    path: &Path,
+    cached: Option<(&'a str, FileFingerprint)>,
+    stale: &AtomicBool,
+) -> Option<(Cow<'a, str>, FileFingerprint)> {
+    let live = read_current_text(path, MAX_CALLER_FILE_BYTES, cached);
+    if cached.is_some() && !matches!(live, Some((Cow::Borrowed(_), _))) {
+        stale.store(true, Ordering::Relaxed);
+    }
+    live
+}
+
 pub(crate) fn scan_callers(
     repo_root: &Path,
     targets: &[CallerTarget],
@@ -327,7 +346,7 @@ pub(crate) fn scan_callers(
     ast_analyzer: &dyn AstAnalyzer,
     source: CallerSource<'_>,
     deadline: Instant,
-) -> (Vec<CallerReport>, bool /* scan_truncated */) {
+) -> CallerScanResult {
     scan_callers_with_filter(
         repo_root,
         targets,
@@ -353,7 +372,7 @@ pub(crate) fn scan_callers_with_filter(
     source: CallerSource<'_>,
     deadline: Instant,
     file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> (Vec<CallerReport>, bool /* scan_truncated */) {
+) -> CallerScanResult {
     scan_callers_with_filter_and_cap(
         repo_root,
         targets,
@@ -377,11 +396,11 @@ pub(crate) fn scan_callers_with_filter_and_cap(
     source: CallerSource<'_>,
     deadline: Instant,
     scope: CallerScanScope<'_>,
-) -> (Vec<CallerReport>, bool /* scan_truncated */) {
+) -> CallerScanResult {
     let file_filter = scope.file_filter;
     let max_scan_files = scope.max_scan_files;
     if targets.is_empty() {
-        return (Vec::new(), false);
+        return CallerScanResult::default();
     }
 
     let combined_pattern = targets
@@ -390,7 +409,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         .collect::<Vec<_>>()
         .join("|");
     let Ok(combined_re) = Regex::new(&combined_pattern) else {
-        return (Vec::new(), false);
+        return CallerScanResult::default();
     };
 
     let mut bare_names: Vec<&str> = Vec::new();
@@ -613,6 +632,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             Some(Arc::new(ImportResolver::build(repo_root, known_files)))
         };
 
+    let stale_ram_detected = AtomicBool::new(false);
     let effective_source_paths = expand_one_hop_barrels(
         repo_root,
         targets,
@@ -620,6 +640,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         ast_analyzer,
         workspace_engine,
         deadline,
+        &stale_ram_detected,
     );
     if let Some(ref res) = resolver {
         let missing_barrels: Vec<String> = effective_source_paths
@@ -644,9 +665,12 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                 deadline_hit.store(true, Ordering::Relaxed);
                 return None;
             }
-            let raw_content: Cow<'_, str> = match wf.ram_text.as_deref() {
-                Some(t) => Cow::Borrowed(t),
-                None => Cow::Owned(read_bounded_text(&wf.abs_path, MAX_CALLER_FILE_BYTES)?),
+            let (raw_content, fp) = if historical {
+                (Cow::Borrowed(wf.ram_text.as_deref()?), None)
+            } else {
+                let cached = wf.ram_text.as_deref().zip(wf.fingerprint);
+                let (raw, fp) = read_caller_text(&wf.abs_path, cached, &stale_ram_detected)?;
+                (raw, Some(fp))
             };
             let file_lang = detect_file_lang(&wf.abs_path);
             let has_primary = combined_re.is_match(&raw_content);
@@ -669,25 +693,14 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                 noise_spans: true,
                 imports: true,
             };
-            let cached_bundle = workspace_engine.and_then(|engine| {
-                if let Some(fp) = wf.fingerprint {
-                    Some(engine.ast_cache().get_or_compute_bundle_canonical(
-                        &wf.abs_path,
-                        fp,
-                        &normalized,
-                        ast_analyzer,
-                        want,
-                    ))
-                } else {
-                    let fp = FileFingerprint::from_path(&wf.abs_path)?;
-                    Some(engine.ast_cache().get_or_compute_bundle(
-                        &wf.abs_path,
-                        fp,
-                        &normalized,
-                        ast_analyzer,
-                        want,
-                    ))
-                }
+            let cached_bundle = workspace_engine.zip(fp).map(|(engine, fp)| {
+                engine.ast_cache().get_or_compute_bundle(
+                    &wf.abs_path,
+                    fp,
+                    &normalized,
+                    ast_analyzer,
+                    want,
+                )
             });
             let (noise_spans_arc, symbols_arc, imports_arc) = if let Some(cb) = cached_bundle {
                 (
@@ -868,8 +881,9 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         })
         .collect();
 
-    (
+    CallerScanResult {
         reports,
-        walked_truncated || deadline_hit.load(Ordering::Relaxed),
-    )
+        truncated: walked_truncated || deadline_hit.load(Ordering::Relaxed),
+        stale_ram_detected: stale_ram_detected.load(Ordering::Relaxed),
+    }
 }

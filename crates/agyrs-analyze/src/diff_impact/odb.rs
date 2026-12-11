@@ -4,6 +4,7 @@ use super::git::{
     GIT_SHOW_TIMEOUT_MS, MAX_AST_FILE_BYTES, fetch_git_blob, hardened_git_command,
     map_decoded_text, remaining_timeout_ms,
 };
+use crate::workspace_io::regular_file_fingerprint;
 use agyrs_core::encoding::{
     BoundedTextRead, RequestedEncoding, TextEncodingError, decode_text_buffer, decode_text_vec,
     read_text_file_bounded,
@@ -193,12 +194,38 @@ fn resolve_single_ref_fingerprint(
     Some(format!("{base_oid}{suffix}"))
 }
 
+/// Native Git applies replacement objects during revision and blob lookup.
+fn may_have_replacements(dirs: &GitDirs) -> bool {
+    if std::env::var_os("GIT_REPLACE_REF_BASE").is_some() {
+        return true;
+    }
+    match std::fs::read_dir(dirs.common_dir.join("refs/replace")) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return true;
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return true,
+        _ => {}
+    }
+    let packed = dirs.common_dir.join("packed-refs");
+    match packed.try_exists() {
+        Ok(false) => false,
+        Ok(true) => read_small_text_file(&packed, 4 * 1024 * 1024)
+            .is_none_or(|refs| refs.lines().any(|line| line.contains(" refs/replace/"))),
+        Err(_) => true,
+    }
+}
+
 /// Fast pure-Rust Git state fingerprint combining HEAD target OID, `.git/index` metadata,
 /// `.git/packed-refs` metadata, `MERGE_HEAD` presence, and resolved OIDs for any explicit
 /// `extra_refs` (branches/tags referenced by `request.base`, including linked worktrees).
 /// Returns `None` if any explicit ref cannot be resolved deterministically in pure Rust.
 pub(super) fn try_git_state_fingerprint(repo_root: &Path, extra_refs: &[&str]) -> Option<String> {
     let dirs = resolve_git_dirs(repo_root)?;
+    if may_have_replacements(&dirs) {
+        return None;
+    }
     let head_raw = read_small_text_file(&dirs.git_dir.join("HEAD"), 8 * 1024)?;
     let head_trim = head_raw.trim();
     let packed_refs_cell: std::cell::OnceCell<Option<String>> = std::cell::OnceCell::new();
@@ -266,6 +293,9 @@ fn try_load_blobs_via_odb(
     let Some(dirs) = resolve_git_dirs(repo_root) else {
         return out;
     };
+    if may_have_replacements(&dirs) {
+        return out;
+    }
     let Ok(store) = gix_odb::Store::at_opts(
         dirs.objects_dir,
         hash_kind,
@@ -510,6 +540,36 @@ pub(super) async fn batch_load_git_blobs(
     final_out
 }
 
+/// Compare the complete bounded set of Git-reported paths, including absent old names,
+/// with the catalog. Do filesystem I/O only after releasing its read lock.
+pub(super) fn worktree_cache_inputs(
+    repo: &RepoHandle,
+    paths: &std::collections::BTreeSet<String>,
+) -> (bool, u64) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let expected: Vec<_> = {
+        let state = repo.read_state();
+        paths
+            .iter()
+            .map(|path| {
+                state
+                    .path_to_idx
+                    .get(path)
+                    .map(|&idx| state.files[idx].fingerprint)
+            })
+            .collect()
+    };
+    let mut hash = DefaultHasher::new();
+    let mut current = true;
+    for (rel, catalog_fp) in paths.iter().zip(expected) {
+        let live_fp = regular_file_fingerprint(&repo.root().join(rel));
+        current &= live_fp == catalog_fp;
+        rel.hash(&mut hash);
+        live_fp.hash(&mut hash);
+    }
+    (current, hash.finish())
+}
+
 pub(super) struct WorktreeBatchLoad {
     pub files: Vec<Result<Option<String>, String>>,
     pub stale_ram_detected: bool,
@@ -522,13 +582,7 @@ enum RamWorktreeCandidate {
         text: Arc<str>,
     },
     CatalogOnly(FileFingerprint),
-}
-
-fn regular_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .filter(std::fs::Metadata::is_file)
-        .map(|meta| FileFingerprint::from_metadata(&meta))
+    NoCatalogEntry,
 }
 
 /// Reads multiple worktree files in parallel via Rayon with bounded size checks, reusing
@@ -557,6 +611,8 @@ pub(super) fn batch_load_worktree_files(
                     } else {
                         ram_candidates[i] = Some(RamWorktreeCandidate::CatalogOnly(f.fingerprint));
                     }
+                } else {
+                    ram_candidates[i] = Some(RamWorktreeCandidate::NoCatalogEntry);
                 }
             }
         }
@@ -588,6 +644,11 @@ pub(super) fn batch_load_worktree_files(
                     if regular_file_fingerprint(&abs) != Some(cached_fp) =>
                 {
                     stale_ram_detected.store(true, Ordering::Relaxed);
+                }
+                Some(RamWorktreeCandidate::NoCatalogEntry) => {
+                    if regular_file_fingerprint(&abs).is_some() {
+                        stale_ram_detected.store(true, Ordering::Relaxed);
+                    }
                 }
                 Some(RamWorktreeCandidate::CatalogOnly(_)) | None => {}
             }
@@ -682,6 +743,46 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
     }
 
+    #[tokio::test]
+    async fn blob_lookup_honors_loose_and_packed_replacement_refs() {
+        use crate::tests::{TempDirGuard, run_git_sync};
+        let dir = TempDirGuard::new("blob-replacements");
+        dir.write("original.txt", "original contents\n");
+        dir.write("substitute.txt", "replacement contents\n");
+        run_git_sync(dir.path(), &["init", "-q"]);
+        run_git_sync(dir.path(), &["add", "."]);
+        run_git_sync(dir.path(), &["commit", "-qm", "initial blobs"]);
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD:original.txt"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let oid = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        run_git_sync(
+            dir.path(),
+            &["replace", "HEAD:original.txt", "HEAD:substitute.txt"],
+        );
+        for packed in [false, true] {
+            if packed {
+                run_git_sync(dir.path(), &["pack-refs", "--all", "--prune"]);
+            }
+            assert!(try_git_state_fingerprint(dir.path(), &[]).is_none());
+            let blobs = batch_load_git_blobs(
+                dir.path(),
+                vec![BlobFetchRequest {
+                    spec: "HEAD:original.txt".into(),
+                    oid_hex: Some(oid.clone()),
+                }],
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await;
+            assert_eq!(
+                blobs[0].as_ref().unwrap().as_deref(),
+                Some("replacement contents\n")
+            );
+        }
+    }
     #[tokio::test]
     async fn batch_cat_file_kills_stalled_child_without_stdin_pipe_deadlock() {
         let specs_owned: Vec<String> = (0..2500)

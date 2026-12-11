@@ -1,7 +1,7 @@
 //! File discovery, glob/exclude/test filtering, and dependency expansion for `pack_context`.
 
 use crate::dep_graph::{DepDirection, expand_dep_closure, load_full_dep_graph};
-use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text, walk_repo_files};
+use crate::workspace_io::{is_posix_path_in_dir, read_current_text, walk_repo_files};
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_lockfile_path, test_base};
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
@@ -182,7 +182,7 @@ pub(crate) struct CollectPackArgs<'a> {
 fn build_ram_map(
     root: &Path,
     engine: Option<&WorkspaceEngine>,
-) -> HashMap<String, (PathBuf, Arc<str>, FileFingerprint)> {
+) -> HashMap<String, (Arc<str>, FileFingerprint)> {
     let mut ram_map = HashMap::new();
     let Some(eng) = engine else {
         return ram_map;
@@ -196,10 +196,7 @@ fn build_ram_map(
     if state.initialized && !state.has_symlinks && state.content_loaded {
         for f in &state.files {
             if let Some(ref arc) = f.text {
-                ram_map.insert(
-                    f.rel_posix.clone(),
-                    (f.abs_path.clone(), Arc::clone(arc), f.fingerprint),
-                );
+                ram_map.insert(f.rel_posix.clone(), (Arc::clone(arc), f.fingerprint));
             }
         }
     }
@@ -352,15 +349,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
             });
             continue;
         }
-        if let Some((_, _, fp)) = ram_map.get(&rel) {
-            if fp.len > MAX_PACK_FILE_BYTES {
-                skipped.push(SkippedFile {
-                    rel_path: rel,
-                    reason: "exceeds 256 KiB limit",
-                });
-                continue;
-            }
-        } else if let Ok(meta) = std::fs::metadata(&abs) {
+        if let Ok(meta) = std::fs::metadata(&abs) {
             if !meta.is_file() {
                 skipped.push(SkippedFile {
                     rel_path: rel,
@@ -397,19 +386,13 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
         let processed: Vec<PackEntryResult> = batch
             .into_par_iter()
             .map(|(rel, origin)| {
-                let (abs, raw, fp) = if let Some((ram_abs, arc, fp)) = ram_map.get(&rel) {
-                    (ram_abs.clone(), arc.to_string(), Some(*fp))
-                } else {
-                    let abs = args.root.join(&rel);
-                    match read_bounded_text(&abs, MAX_PACK_FILE_BYTES) {
-                        Some(t) => (abs, t, None),
-                        None => {
-                            return PackEntryResult::Skip(SkippedFile {
-                                rel_path: rel,
-                                reason: "binary or unreadable",
-                            });
-                        }
-                    }
+                let abs = args.root.join(&rel);
+                let cached = ram_map.get(&rel).map(|(text, fp)| (text.as_ref(), *fp));
+                let Some((raw, fp)) = read_current_text(&abs, MAX_PACK_FILE_BYTES, cached) else {
+                    return PackEntryResult::Skip(SkippedFile {
+                        rel_path: rel,
+                        reason: "binary or unreadable",
+                    });
                 };
                 let normalized = normalize_crlf_cow(&raw);
                 let raw_lines = normalized.split('\n').count();
@@ -421,9 +404,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                 };
 
                 let extract_pack_symbols = || -> Arc<[OutlineSymbol]> {
-                    if let Some(eng) = args.workspace_engine
-                        && let Some(fp) = fp
-                    {
+                    if let Some(eng) = args.workspace_engine {
                         eng.ast_cache()
                             .get_or_compute_bundle_canonical(
                                 &abs,

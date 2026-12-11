@@ -28,9 +28,18 @@ pub(super) struct TempDirGuard {
 
 impl TempDirGuard {
     pub(super) fn new(prefix: &str) -> Self {
+        Self::under(std::env::temp_dir(), prefix)
+    }
+
+    pub(super) fn watched(prefix: &str) -> Self {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        Self::under(target, prefix)
+    }
+
+    fn under(parent: PathBuf, prefix: &str) -> Self {
         let id = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("agyrs-analyze-{prefix}-{pid}-{id}"));
+        let path = parent.join(format!("agyrs-analyze-{prefix}-{pid}-{id}"));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self { path }

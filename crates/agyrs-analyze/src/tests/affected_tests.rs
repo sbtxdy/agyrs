@@ -976,7 +976,7 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
         }
     }
 
-    let ws = TempDirGuard::new("checks-only-cache");
+    let ws = TempDirGuard::watched("checks-only-cache");
     ws.write(
         "package.json",
         r#"{"name":"app","devDependencies":{"vitest":"2.0.0"}}"#,
@@ -992,6 +992,11 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
     let repo = engine.get_or_create_repo(ws.path());
     repo.sync_if_needed(true);
+    assert!(
+        repo.read_state().watcher_active,
+        "result cache requires a watcher"
+    );
+    let key = crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), || {});
     let calls = Arc::new(AtomicUsize::new(0));
     let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(CountingAnalyzer {
         inner: TreeSitterAstAnalyzer,
@@ -1017,6 +1022,11 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
         "{}",
         first.text
     );
+    let key = key.get().expect("cache key captured");
+    assert_eq!(
+        engine.get_diff_cache(key).as_deref(),
+        Some(first.text.as_str())
+    );
     let after_first = calls.load(Ordering::Relaxed);
 
     let second =
@@ -1027,6 +1037,28 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
         after_first,
         "warm second checks_only run must not re-parse files"
     );
+    engine.invalidate_paths(&[ws.path().join("src/a.ts")]);
+    let path = ws.path().join("test/new.test.ts");
+    let stale_key =
+        crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), move || {
+            std::fs::write(path, "// newly created test\n").unwrap();
+        });
+    let stale = run_affected_tests_request(
+        Vec::new(),
+        None,
+        false,
+        ws.path(),
+        cfg,
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(stale.text.contains("new.test.ts"), "{}", stale.text);
+    assert!(
+        engine
+            .get_diff_cache(stale_key.get().expect("stale key"))
+            .is_none()
+    );
+    repo.stop_watcher();
 }
 
 #[tokio::test]
