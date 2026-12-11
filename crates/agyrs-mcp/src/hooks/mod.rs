@@ -12,12 +12,14 @@ pub(crate) use payload::{
     SESSION_START_STDIN_CAP, parse_session_start_ipc_context, read_hook_stdin,
 };
 
-use crate::ipc::client::{SessionAck, announce_session_in_dir, session_ack_is_live};
+use crate::ipc::client::{
+    SessionAck, announce_session_in_dir, has_unacknowledged_live_server, session_ack_is_live,
+};
 use agyrs_core::SyntaxIssue;
 use agyrs_core::paths::{
-    canonicalize_best_effort, is_safe_private_storage_dir, resolve_checked_path,
-    resolve_plugin_data_dir, short_path_hash, short_str_hash, strip_windows_verbatim,
-    to_posix_path,
+    canonicalize_best_effort, is_safe_private_storage_dir, is_same_dir, normalize_lexical,
+    resolve_checked_path, resolve_plugin_data_dir, short_path_hash, short_str_hash,
+    strip_windows_verbatim, to_posix_path,
 };
 use agyrs_edits::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
@@ -455,22 +457,55 @@ pub(crate) async fn run_hook_post_tool_with(
     "{}".to_string()
 }
 
-/// Servers that accepted this conversation's workspace via `RegisterSession`.
+/// Servers that accepted this conversation's workspace roots via `RegisterSession`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionAnnounceMarker {
-    ws_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ws_root: Option<PathBuf>,
+    #[serde(default)]
+    ws_roots: Vec<PathBuf>,
     servers: Vec<SessionAck>,
 }
 
-fn same_root_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
+fn normalize_root_key(path: &Path) -> String {
+    let norm = normalize_lexical(&strip_windows_verbatim(path.to_path_buf()));
+    let posix = to_posix_path(&norm.to_string_lossy());
+    let is_drive_root = posix.len() == 3
+        && posix.as_bytes()[0].is_ascii_alphabetic()
+        && posix.as_bytes()[1] == b':'
+        && posix.as_bytes()[2] == b'/';
+    let trimmed = if posix.len() > 1 && !is_drive_root {
+        posix.trim_end_matches('/')
+    } else {
+        posix.as_str()
+    };
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
 }
 
-/// Re-announces the workspace when no live server has acknowledged it for this conversation.
+fn same_root_path(a: &Path, b: &Path) -> bool {
+    normalize_root_key(a) == normalize_root_key(b) || is_same_dir(a, b)
+}
+
+fn same_root_list(saved: &[PathBuf], current: &[PathBuf]) -> bool {
+    !saved.is_empty()
+        && saved.len() == current.len()
+        && current
+            .iter()
+            .all(|c| saved.iter().any(|s| same_root_path(s, c)))
+        && saved
+            .iter()
+            .all(|s| current.iter().any(|c| same_root_path(s, c)))
+}
+
+/// Re-announces the workspace roots when no live server has acknowledged them for this
+/// conversation, when the root set changed, or when a newly started eligible server appears.
 /// `SessionStart` alone misses resumed conversations and servers that start after the hook.
 async fn ensure_session_announced(
-    ws: &Path,
+    ws_roots: &[PathBuf],
     conv_id: Option<&str>,
     state_dir: &Path,
     conv_hash: &str,
@@ -481,18 +516,20 @@ async fn ensure_session_announced(
         .ok()
         .and_then(|raw| serde_json::from_str::<SessionAnnounceMarker>(&raw).ok());
     if prior.is_some_and(|m| {
-        same_root_path(&m.ws_root, ws)
+        same_root_list(&m.ws_roots, ws_roots)
             && !m.servers.is_empty()
             && m.servers.iter().all(session_ack_is_live)
+            && !has_unacknowledged_live_server(ws_roots, &m.servers, ipc_dir_override)
     }) {
         return;
     }
-    let acks = announce_session_in_dir(&[ws.to_path_buf()], conv_id, ipc_dir_override).await;
+    let acks = announce_session_in_dir(ws_roots, conv_id, ipc_dir_override).await;
     if !acks.is_empty() {
         let _ = write_json_atomic(
             &marker_path,
             &SessionAnnounceMarker {
-                ws_root: ws.to_path_buf(),
+                ws_root: ws_roots.first().cloned(),
+                ws_roots: ws_roots.to_vec(),
                 servers: acks,
             },
         );
@@ -513,16 +550,23 @@ pub(crate) async fn run_hook_pre_invocation_with(
     };
     let invocation_num = payload.get("invocationNum").and_then(Value::as_u64);
     let conv_id = extract_hook_conversation_id(&payload);
-    let ws_root = collect_safe_session_roots(&payload).into_iter().next();
+    let ws_roots = collect_safe_session_roots(&payload);
+    let ws_root = ws_roots.first().cloned();
     let Some(state_dir) = resolve_safe_hook_state_dir(ws_root.as_deref(), state_dir_override)
     else {
         return "{}".to_string();
     };
+    if !ws_roots
+        .iter()
+        .all(|ws| is_safe_private_storage_dir(&state_dir, ws))
+    {
+        return "{}".to_string();
+    }
     let conv_hash = notice_conv_hash(conv_id.as_deref(), ws_root.as_deref());
 
-    if let Some(ref ws) = ws_root {
+    if !ws_roots.is_empty() {
         ensure_session_announced(
-            ws,
+            &ws_roots,
             conv_id.as_deref(),
             &state_dir,
             &conv_hash,
@@ -597,7 +641,6 @@ pub(crate) async fn run_hook_pre_invocation_cli() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agyrs_core::paths::normalize_lexical;
 
     struct HookSandbox(PathBuf);
 
@@ -851,5 +894,215 @@ mod tests {
         let (roots, cid) = parse_session_start_ipc_context(&raw);
         assert_eq!(roots, vec![normalize_lexical(&ws)]);
         assert_eq!(cid.as_deref(), Some("conv-123"));
+    }
+
+    #[test]
+    fn same_root_path_normalizes_separators_trailing_slashes_and_case() {
+        assert!(same_root_path(Path::new("D:/repo/"), Path::new(r"D:\repo")));
+        assert!(same_root_path(
+            Path::new("d:/repo/sub/.."),
+            Path::new(r"D:\REPO\")
+        ));
+        assert!(same_root_path(Path::new("D:/"), Path::new(r"d:\")));
+        assert!(!same_root_path(Path::new("D:/repo"), Path::new("D:/repo2")));
+
+        let legacy_json = r#"{"ws_root":"D:\\repo","servers":[]}"#;
+        let parsed: SessionAnnounceMarker =
+            serde_json::from_str(legacy_json).expect("deserialize legacy single-root marker");
+        assert_eq!(parsed.ws_root, Some(PathBuf::from(r"D:\repo")));
+        assert!(parsed.ws_roots.is_empty());
+        assert!(!same_root_list(
+            &parsed.ws_roots,
+            &[PathBuf::from("D:/repo/")]
+        ));
+    }
+
+    #[tokio::test]
+    async fn pre_invocation_announces_all_multi_roots_and_reannounces_for_new_live_server() {
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::ipc::{SessionDiscoveryRecord, write_discovery_file_atomic};
+        use crate::protocol::McpServer;
+        use crate::tools::register_tools_with_mode;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        let sb = HookSandbox::new("multi-ann");
+        let repo_a = sb.0.join("repoA");
+        let repo_b = sb.0.join("repoB");
+        let state = sb.0.join("state");
+        let ipc_single = sb.0.join("ipc-single");
+        let ipc_shared = sb.0.join("ipc-shared");
+        let rt_a = sb.0.join("rt-a");
+        let rt_b = sb.0.join("rt-b");
+        for dir in [
+            &repo_a,
+            &repo_b,
+            &state,
+            &ipc_single,
+            &ipc_shared,
+            &rt_a,
+            &rt_b,
+        ] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        // 1. Unclaimed single server receives ALL safe workspace roots `[repoA, repoB]`.
+        let single_hits: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let single_cb = Arc::clone(&single_hits);
+        let srv_single = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let h_single = start_ipc_server_with_options(
+            srv_single,
+            IpcServerOptions {
+                runtime_dir: Some(ipc_single.clone()),
+                initial_roots: None,
+                on_session_registered: Some(Arc::new(move |roots, _| {
+                    single_cb.lock().push(roots.to_vec());
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start single server");
+
+        let multi_payload = json!({
+            "invocationNum": 0,
+            "conversationId": "conv-multi-single",
+            "workspacePaths": [repo_a, repo_b],
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_pre_invocation_with(&multi_payload, Some(&ipc_single), Some(&state)).await,
+            "{}"
+        );
+        {
+            let calls = single_hits.lock();
+            assert_eq!(
+                calls.len(),
+                1,
+                "expected one RegisterSession call: {calls:?}"
+            );
+            assert_eq!(calls[0].len(), 2, "expected both roots: {:?}", calls[0]);
+            assert!(calls[0].iter().any(|p| same_root_path(p, &repo_a)));
+            assert!(calls[0].iter().any(|p| same_root_path(p, &repo_b)));
+        }
+
+        // Equivalent spelling with forward slashes + trailing slash hits marker cache without re-announcing.
+        let slash_a = format!("{}/", to_posix_path(&repo_a.to_string_lossy()));
+        let slash_b = format!("{}/", to_posix_path(&repo_b.to_string_lossy()));
+        let alt_payload = json!({
+            "invocationNum": 1,
+            "conversationId": "conv-multi-single",
+            "workspacePaths": [slash_a, slash_b],
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_pre_invocation_with(&alt_payload, Some(&ipc_single), Some(&state)).await,
+            "{}"
+        );
+        assert_eq!(
+            single_hits.lock().len(),
+            1,
+            "normalized root spellings must hit announce cache"
+        );
+        h_single.shutdown().await;
+
+        // 2. When server A is live & cached, a newly started server B must NOT be skipped by the marker.
+        let hits_a: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let hits_b: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cb_a = Arc::clone(&hits_a);
+        let cb_b = Arc::clone(&hits_b);
+
+        let srv_a = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let h_a = start_ipc_server_with_options(
+            srv_a,
+            IpcServerOptions {
+                runtime_dir: Some(rt_a),
+                initial_roots: Some(vec![repo_a.clone()]),
+                on_session_registered: Some(Arc::new(move |roots, _| {
+                    cb_a.lock().push(roots.to_vec());
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start server A");
+        let rec_a = SessionDiscoveryRecord::from_json_str(
+            &fs::read_to_string(h_a.discovery_path()).expect("read rec A"),
+        )
+        .expect("parse rec A");
+        write_discovery_file_atomic(&ipc_shared.join("session-a.json"), &rec_a)
+            .expect("publish rec A");
+
+        let shared_payload = json!({
+            "invocationNum": 0,
+            "conversationId": "conv-multi-shared",
+            "workspacePaths": [repo_a, repo_b],
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_pre_invocation_with(&shared_payload, Some(&ipc_shared), Some(&state)).await,
+            "{}"
+        );
+        assert_eq!(hits_a.lock().len(), 1, "server A must be announced");
+
+        // Repeat with only server A live -> cached.
+        assert_eq!(
+            run_hook_pre_invocation_with(&shared_payload, Some(&ipc_shared), Some(&state)).await,
+            "{}"
+        );
+        assert_eq!(
+            hits_a.lock().len(),
+            1,
+            "cached marker must skip duplicate announce"
+        );
+
+        // Start a second live server B for repoB while A stays alive.
+        let srv_b = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+        let h_b = start_ipc_server_with_options(
+            srv_b,
+            IpcServerOptions {
+                runtime_dir: Some(rt_b),
+                initial_roots: Some(vec![repo_b]),
+                on_session_registered: Some(Arc::new(move |roots, _| {
+                    cb_b.lock().push(roots.to_vec());
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start server B");
+        let rec_b = SessionDiscoveryRecord::from_json_str(
+            &fs::read_to_string(h_b.discovery_path()).expect("read rec B"),
+        )
+        .expect("parse rec B");
+        write_discovery_file_atomic(&ipc_shared.join("session-b.json"), &rec_b)
+            .expect("publish rec B");
+
+        assert_eq!(
+            run_hook_pre_invocation_with(&shared_payload, Some(&ipc_shared), Some(&state)).await,
+            "{}"
+        );
+        assert_eq!(
+            hits_b.lock().len(),
+            1,
+            "newly started live server B must not be skipped by cached marker"
+        );
+        assert_eq!(
+            hits_b.lock()[0].len(),
+            2,
+            "server B must receive full multi-root list"
+        );
+
+        // Once both A and B are acknowledged in the refreshed marker, subsequent invocations skip IPC.
+        let count_a_after = hits_a.lock().len();
+        assert_eq!(
+            run_hook_pre_invocation_with(&shared_payload, Some(&ipc_shared), Some(&state)).await,
+            "{}"
+        );
+        assert_eq!(hits_a.lock().len(), count_a_after);
+        assert_eq!(hits_b.lock().len(), 1);
+
+        h_b.shutdown().await;
+        h_a.shutdown().await;
     }
 }

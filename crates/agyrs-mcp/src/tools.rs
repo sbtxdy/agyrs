@@ -208,7 +208,14 @@ async fn dispatch_tool(
             )
             .await
         }
-        "lsp_status" => crate::lsp_tools::run_lsp_status_tool(args, &cwd).await,
+        "lsp_status" => {
+            crate::lsp_tools::run_lsp_status_tool_with_roots(
+                args,
+                &cwd,
+                &ctx.call.client_workspace_roots,
+            )
+            .await
+        }
         "diff_impact" => run_diff_impact(args, &cwd, cfg, ctx.analyzer).await,
         "dep_graph" => run_dep_graph(args, &cwd, cfg, ctx.analyzer).await,
         "affected_tests" => run_affected_tests_json(args, &cwd, cfg, ctx.analyzer).await,

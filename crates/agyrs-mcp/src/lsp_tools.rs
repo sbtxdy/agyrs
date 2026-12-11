@@ -6,12 +6,12 @@ use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
 use agyrs_analyze::run_symbol_refs;
 use agyrs_core::args::{HOST_TOP_LEVEL_EXTRA_KEYS, parse_maybe_json_array};
 use agyrs_core::budget::truncate_with_char_notice;
-use agyrs_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_bounded};
-use agyrs_core::paths::{
-    canonicalize_best_effort, is_full_abs_path, rel_posix_under, resolve_checked_path,
+use agyrs_core::encoding::{
+    BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use agyrs_lsp::{LspDiagnostic, LspDiagnosticSeverity, LspLanguage, LspManager};
+use agyrs_lsp::{LspDiagnostic, LspDiagnosticSeverity, LspError, LspLanguage, LspManager};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -95,14 +95,19 @@ pub(crate) fn deserialize_lsp_args<T: DeserializeOwned>(
 }
 
 fn read_text_for_lsp(path: &Path) -> Result<String, String> {
-    match read_text_file_bounded(path, MAX_READ_BYTES_FOR_LSP, RequestedEncoding::Auto, false) {
-        Ok(BoundedTextRead::Ok(decoded)) => Ok(decoded.raw_content),
-        Ok(BoundedTextRead::TooLarge(_)) => Err(format!(
+    match read_text_file_bounded_auto_gb_with_meta(
+        path,
+        MAX_READ_BYTES_FOR_LSP,
+        RequestedEncoding::Auto,
+        false,
+    ) {
+        Ok(BoundedTextReadWithMeta::Ok(decoded, _)) => Ok(decoded.raw_content),
+        Ok(BoundedTextReadWithMeta::TooLarge(_)) => Err(format!(
             "Error: '{}' exceeds {} byte LSP file limit.",
             path.display(),
             MAX_READ_BYTES_FOR_LSP
         )),
-        Ok(BoundedTextRead::NotRegularFile) => Err(format!(
+        Ok(BoundedTextReadWithMeta::NotRegularFile) => Err(format!(
             "Error: '{}' is not a regular file.",
             path.display()
         )),
@@ -110,21 +115,13 @@ fn read_text_for_lsp(path: &Path) -> Result<String, String> {
     }
 }
 
-fn find_owning_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
+pub(crate) fn find_owning_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
     let canon = canonicalize_best_effort(path);
     roots.iter().find_map(|root| {
         let canon_root = canonicalize_best_effort(root);
         (canon == canon_root || rel_posix_under(&canon_root, &canon).is_some())
             .then_some(root.as_path())
     })
-}
-
-pub(crate) fn find_owning_boundary_root<'a>(
-    abs_file: &Path,
-    allowed_roots: &'a [PathBuf],
-    fallback: &'a Path,
-) -> &'a Path {
-    find_owning_root(abs_file, allowed_roots).unwrap_or(fallback)
 }
 
 fn is_path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
@@ -144,22 +141,14 @@ fn resolve_path_in_allowed_roots<'a>(
     cwd: &'a Path,
     allowed_roots: &'a [PathBuf],
 ) -> Result<(PathBuf, &'a Path), String> {
-    let abs = match resolve_checked_path(raw, cwd) {
-        Ok(p) => p,
-        Err(err) => {
-            if is_full_abs_path(raw)
-                && let Some(found) = allowed_roots
-                    .iter()
-                    .filter(|root| root.as_path() != cwd)
-                    .find_map(|root| resolve_checked_path(raw, root).ok())
-            {
-                found
-            } else {
-                return Err(err);
-            }
-        }
+    let abs = resolve_checked_path(raw, cwd)?;
+    let Some(boundary) = find_owning_root(&abs, allowed_roots) else {
+        return Err(format!(
+            "Error: path '{}' is outside workspace '{}'; pass matching 'cwd'.",
+            abs.display(),
+            cwd.display()
+        ));
     };
-    let boundary = find_owning_boundary_root(&abs, allowed_roots, cwd);
     Ok((abs, boundary))
 }
 
@@ -377,7 +366,19 @@ pub(crate) async fn run_diagnostics_tool_with_roots(
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
 ) -> ToolOutput {
-    match run_diagnostics_inner(args, cwd, cfg, analyzer, cancel, client_workspace_roots).await {
+    let per_file_cap = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
+    let total_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 90));
+    match run_diagnostics_inner(
+        args,
+        cwd,
+        (per_file_cap, total_budget),
+        analyzer,
+        cancel,
+        client_workspace_roots,
+        LspManager::global(),
+    )
+    .await
+    {
         Ok(out) | Err(out) => out,
     }
 }
@@ -385,10 +386,11 @@ pub(crate) async fn run_diagnostics_tool_with_roots(
 async fn run_diagnostics_inner(
     args: Value,
     cwd: &Path,
-    cfg: ToolRuntimeConfig,
+    (per_file_cap, total_budget): (Duration, Duration),
     analyzer: Arc<dyn AstAnalyzer>,
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
+    manager: &LspManager,
 ) -> Result<ToolOutput, ToolOutput> {
     let ParsedDiagnosticsArgs {
         paths,
@@ -398,21 +400,35 @@ async fn run_diagnostics_inner(
     } = parse_diagnostics_args(args)?;
 
     let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
-    let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
+    let overall_deadline = tokio::time::Instant::now() + total_budget;
     let mut lines_out = Vec::new();
     let mut json_items = Vec::new();
     let mut total_hits = 0usize;
 
     for raw in &paths {
+        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(ToolOutput::err(
+                "Cancelled while waiting for LSP diagnostics.",
+            ));
+        }
         let (abs, boundary_root) =
             resolve_path_in_allowed_roots(raw, cwd, &allowed_roots).map_err(ToolOutput::err)?;
         let rel = display_rel_path(cwd, &abs);
-        let diag_res = await_with_cancel(
-            LspManager::global().diagnostics_for_file(&abs, boundary_root, Some(timeout_budget)),
-            cancel.as_ref(),
-            "Cancelled while waiting for LSP diagnostics.",
-        )
-        .await?;
+        let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let diag_res = if remaining.is_zero() {
+            Err(LspError::Timeout {
+                method: "diagnostics (shared batch budget exhausted)".to_string(),
+                timeout_ms: u64::try_from(total_budget.as_millis()).unwrap_or(u64::MAX),
+            })
+        } else {
+            let file_budget = remaining.min(per_file_cap);
+            await_with_cancel(
+                manager.diagnostics_for_file(&abs, boundary_root, Some(file_budget)),
+                cancel.as_ref(),
+                "Cancelled while waiting for LSP diagnostics.",
+            )
+            .await?
+        };
         match diag_res {
             Ok((server_name, diags)) => {
                 let filtered: Vec<&LspDiagnostic> = diags
@@ -696,42 +712,44 @@ struct LspStatusArgs {
 }
 
 pub async fn run_lsp_status_tool(args: Value, cwd: &Path) -> ToolOutput {
-    match run_lsp_status_inner(args, cwd).await {
+    run_lsp_status_tool_with_roots(args, cwd, &[]).await
+}
+
+pub(crate) async fn run_lsp_status_tool_with_roots(
+    args: Value,
+    cwd: &Path,
+    client_workspace_roots: &[PathBuf],
+) -> ToolOutput {
+    match run_lsp_status_inner(args, cwd, client_workspace_roots, LspManager::global()).await {
         Ok(out) | Err(out) => out,
     }
 }
 
-async fn run_lsp_status_inner(args: Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
+async fn run_lsp_status_inner(
+    args: Value,
+    cwd: &Path,
+    client_workspace_roots: &[PathBuf],
+    mgr: &LspManager,
+) -> Result<ToolOutput, ToolOutput> {
     let parsed: LspStatusArgs = deserialize_lsp_args(args, "lsp_status")?;
     let action = parsed.action.as_deref().unwrap_or("status");
-    let abs_target = parsed
+    let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
+    let resolved_target = parsed
         .path
         .as_deref()
-        .map(|raw| resolve_checked_path(raw, cwd))
+        .map(|raw| resolve_path_in_allowed_roots(raw, cwd, &allowed_roots))
         .transpose()
         .map_err(ToolOutput::err)?;
-    if let Some(target) = abs_target.as_deref()
-        && rel_posix_under(
-            &canonicalize_best_effort(cwd),
-            &canonicalize_best_effort(target),
-        )
-        .is_none()
-    {
-        return Err(ToolOutput::err(format!(
-            "Error: path '{}' is outside workspace '{}'; pass matching 'cwd'.",
-            target.display(),
-            cwd.display()
-        )));
-    }
+    let abs_target = resolved_target.as_ref().map(|(p, _)| p.as_path());
+    let boundary_root = resolved_target.as_ref().map_or(cwd, |(_, r)| *r);
     let lang = match parsed.language.as_deref() {
         Some(raw) => Some(
             LspLanguage::from_str_name(raw)
                 .ok_or_else(|| ToolOutput::err(format!("Error: unknown LSP language '{raw}'.")))?,
         ),
-        None => abs_target.as_deref().and_then(LspLanguage::from_path),
+        None => abs_target.and_then(LspLanguage::from_path),
     };
 
-    let mgr = LspManager::global();
     match action {
         "status" => {}
         "warmup" | "restart" => {
@@ -740,17 +758,17 @@ async fn run_lsp_status_inner(args: Value, cwd: &Path) -> Result<ToolOutput, Too
                     "Error: lsp_status action '{action}' requires 'language' or 'path'."
                 ))
             })?;
-            let res = match (action, abs_target.as_deref()) {
-                ("warmup", Some(t)) => mgr.warmup_at(t, cwd, l).await,
+            let res = match (action, abs_target) {
+                ("warmup", Some(t)) => mgr.warmup_at(t, boundary_root, l).await,
                 ("warmup", None) => mgr.warmup(cwd, l).await,
-                (_, Some(t)) => mgr.restart_at(t, cwd, l).await,
+                (_, Some(t)) => mgr.restart_at(t, boundary_root, l).await,
                 (_, None) => mgr.restart(cwd, l).await,
             };
             res.map_err(|e| ToolOutput::err(format!("Error: LSP {action} failed: {e}")))?;
         }
-        "stop" => match (lang, abs_target.as_deref()) {
+        "stop" => match (lang, abs_target) {
             (Some(l), Some(t)) => {
-                mgr.stop_at(t, cwd, l).await;
+                mgr.stop_at(t, boundary_root, l).await;
             }
             (Some(l), None) => {
                 mgr.stop(cwd, l).await;
@@ -764,13 +782,17 @@ async fn run_lsp_status_inner(args: Value, cwd: &Path) -> Result<ToolOutput, Too
         }
     }
 
-    let mut roots = vec![cwd.to_path_buf()];
-    if let (Some(target), Some(l)) = (abs_target.as_deref(), lang) {
-        let project_root = agyrs_lsp::find_project_root(target, l, cwd);
-        if !canonical_paths_eq(
-            &canonicalize_best_effort(&project_root),
-            &canonicalize_best_effort(cwd),
-        ) {
+    let extra_project_root = match (abs_target, lang) {
+        (Some(target), Some(l)) => Some(agyrs_lsp::find_project_root(target, l, boundary_root)),
+        _ => None,
+    };
+    let mut roots = allowed_roots;
+    if let Some(project_root) = extra_project_root {
+        let canon_proj = canonicalize_best_effort(&project_root);
+        if !roots
+            .iter()
+            .any(|r| canonical_paths_eq(&canonicalize_best_effort(r), &canon_proj))
+        {
             roots.push(project_root);
         }
     }
@@ -830,27 +852,271 @@ mod tests {
         let bad_rs = dir.join("broken.rs");
         std::fs::write(&bad_rs, "pub fn broken( {\n").expect("write broken");
         let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+        let disabled_mgr =
+            LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
 
-        let diag_out = run_diagnostics_tool(
+        let diag_out = match run_diagnostics_inner(
             json!({ "path": "broken.rs" }),
             &dir,
-            ToolRuntimeConfig::default(),
+            (Duration::from_secs(5), Duration::from_secs(5)),
             Arc::clone(&analyzer),
             None,
+            &[],
+            &disabled_mgr,
         )
-        .await;
+        .await
+        {
+            Ok(out) | Err(out) => out,
+        };
         assert!(!diag_out.is_error, "{}", diag_out.text);
-        assert!(diag_out.text.contains("broken.rs"), "{}", diag_out.text);
+        let first_line = diag_out.text.lines().next().unwrap_or("");
+        assert!(
+            first_line.contains("[fallback: tree-sitter syntax only;")
+                && first_line.contains("broken.rs")
+                && first_line.contains("supported=true"),
+            "expected explicit tree-sitter fallback header on first line, got:\n{}",
+            diag_out.text
+        );
+        let diag_items = diag_out
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["diagnostics"].as_array())
+            .expect("diagnostics array");
+        assert!(!diag_items.is_empty(), "expected syntax issue in broken.rs");
+        assert_eq!(diag_items[0]["mode"].as_str(), Some("tree-sitter"));
 
-        let status_out = run_lsp_status_tool(json!({ "action": "status" }), &dir).await;
+        let status_out =
+            match run_lsp_status_inner(json!({ "action": "status" }), &dir, &[], &disabled_mgr)
+                .await
+            {
+                Ok(out) | Err(out) => out,
+            };
         assert!(!status_out.is_error, "{}", status_out.text);
         assert!(
-            status_out.text.contains("LSP proxy:"),
+            status_out.text.contains("LSP proxy: disabled=true"),
             "{}",
             status_out.text
         );
 
-        LspManager::global().shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_and_semantic_refs_reject_paths_outside_allowed_roots() {
+        let base = temp_test_dir("outside-reject");
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let secret = outside.join("secret.rs");
+        std::fs::write(&secret, "pub fn secret() {}\n").expect("write secret");
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+        let disabled_mgr =
+            LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+
+        for raw in [
+            "../outside/secret.rs".to_string(),
+            secret.to_string_lossy().into_owned(),
+        ] {
+            let diag_err = match run_diagnostics_inner(
+                json!({ "path": raw }),
+                &repo,
+                (Duration::from_secs(5), Duration::from_secs(5)),
+                Arc::clone(&analyzer),
+                None,
+                &[],
+                &disabled_mgr,
+            )
+            .await
+            {
+                Ok(out) | Err(out) => out,
+            };
+            assert!(
+                diag_err.is_error,
+                "expected out-of-workspace rejection: {}",
+                diag_err.text
+            );
+            assert!(
+                diag_err.text.contains("is outside workspace"),
+                "{}",
+                diag_err.text
+            );
+        }
+
+        let refs_err = run_semantic_refs_tool_with_roots(
+            json!({ "path": secret.to_string_lossy(), "line": 1, "character": 7 }),
+            &repo,
+            ToolRuntimeConfig::default(),
+            analyzer,
+            None,
+            &[],
+        )
+        .await;
+        assert!(
+            refs_err.is_error,
+            "expected semantic_refs rejection: {}",
+            refs_err.text
+        );
+        assert!(
+            refs_err.text.contains("is outside workspace"),
+            "{}",
+            refs_err.text
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lsp_status_supports_sibling_workspace_roots() {
+        let base = temp_test_dir("sibling-status");
+        let root_a = base.join("root-a");
+        let root_b = base.join("root-b");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root_a).expect("mkdir a");
+        std::fs::create_dir_all(root_b.join("src")).expect("mkdir b");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let file_b = root_b.join("src/lib.rs");
+        let ext_file = outside.join("ext.rs");
+        std::fs::write(&file_b, "pub fn sibling() {}\n").expect("write b");
+        std::fs::write(&ext_file, "pub fn ext() {}\n").expect("write ext");
+
+        let roots = vec![root_a.clone(), root_b.clone()];
+        let disabled_mgr =
+            LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+        let ok_out = match run_lsp_status_inner(
+            json!({ "action": "status", "path": file_b.to_string_lossy() }),
+            &root_a,
+            &roots,
+            &disabled_mgr,
+        )
+        .await
+        {
+            Ok(out) | Err(out) => out,
+        };
+        assert!(!ok_out.is_error, "{}", ok_out.text);
+
+        let err_out = match run_lsp_status_inner(
+            json!({ "action": "status", "path": ext_file.to_string_lossy() }),
+            &root_a,
+            &roots,
+            &disabled_mgr,
+        )
+        .await
+        {
+            Ok(out) | Err(out) => out,
+        };
+        assert!(err_out.is_error, "{}", err_out.text);
+        assert!(
+            err_out.text.contains("is outside workspace"),
+            "{}",
+            err_out.text
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_multi_file_shares_overall_deadline_budget() {
+        let dir = temp_test_dir("shared-budget");
+        std::fs::write(dir.join("tsconfig.json"), "{}").expect("tsconfig");
+        let f1 = dir.join("a.ts");
+        let f2 = dir.join("b.ts");
+        let f3 = dir.join("c.ts");
+        std::fs::write(&f1, "const a = 1;\n").expect("write a");
+        std::fs::write(&f2, "const b = 2;\n").expect("write b");
+        std::fs::write(&f3, "const c = 3;\n").expect("write c");
+
+        let script = dir.join("silent_diag.mjs");
+        std::fs::write(
+            &script,
+            r#"
+let buffer = Buffer.alloc(0);
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 1 } } });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+        )
+        .expect("write silent_diag.mjs");
+
+        let mut ov = HashMap::new();
+        ov.insert(LspLanguage::TypeScript, script);
+        let mgr = LspManager::with_overrides(1, Duration::from_secs(60), false, ov);
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+        let started = std::time::Instant::now();
+        let out = match run_diagnostics_inner(
+            json!({ "paths": ["a.ts", "b.ts", "c.ts"] }),
+            &dir,
+            (Duration::from_millis(300), Duration::from_millis(450)),
+            analyzer,
+            None,
+            &[],
+            &mgr,
+        )
+        .await
+        {
+            Ok(out) | Err(out) => out,
+        };
+        let elapsed = started.elapsed();
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "batch exceeded shared deadline budget: {elapsed:?}"
+        );
+        assert!(
+            out.text.contains("shared batch budget exhausted")
+                || out
+                    .text
+                    .matches("[fallback: tree-sitter syntax only;")
+                    .count()
+                    == 3,
+            "expected shared budget fallback across batch:\n{}",
+            out.text
+        );
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_for_lsp_decodes_gb18030_files() {
+        let dir = temp_test_dir("gb18030-read");
+        let gb_file = dir.join("cn.ts");
+        let original = "const msg = \"中文GB18030内容\";\nconst oldFn = 1;\n";
+        let bytes = agyrs_core::encoding::encode_text_buffer(
+            original,
+            agyrs_core::encoding::DetectedEncoding::Gb18030,
+            false,
+        );
+        assert!(std::str::from_utf8(&bytes).is_err());
+        std::fs::write(&gb_file, &bytes).expect("write gb18030");
+
+        let decoded = read_text_for_lsp(&gb_file).expect("read gb18030");
+        assert_eq!(decoded, original);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

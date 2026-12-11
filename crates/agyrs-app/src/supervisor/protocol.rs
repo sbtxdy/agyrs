@@ -480,7 +480,7 @@ fn classify_host_item(
                         .and_then(Value::as_str)
                         && matches!(
                             name.strip_prefix("agyrs_agyrs_").unwrap_or(name),
-                            "apply_edits" | "checkpoint"
+                            "apply_edits" | "checkpoint" | "rename_symbol"
                         )
                     {
                         accum.reply_on_cancel_keys.push(key.clone());
@@ -603,5 +603,72 @@ mod tests {
                 "active_roots": ["d:/root-a"],
             })
         );
+    }
+
+    #[test]
+    fn inspect_host_frame_marks_mutating_tools_including_rename_symbol_for_cancel_reply() {
+        let mut bootstrap = BootstrapState::default();
+        let mut outbound = HashMap::new();
+
+        for (id, tool_name, expected_tracked) in [
+            (1, "apply_edits", true),
+            (2, "checkpoint", true),
+            (3, "rename_symbol", true),
+            (4, "agyrs_agyrs_rename_symbol", true),
+            (5, "batch_search", false),
+            (6, "read_slices", false),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": {} }
+            })
+            .to_string();
+            let plan = inspect_host_frame(req.as_bytes(), false, &mut bootstrap, &mut outbound, 1)
+                .expect("plan");
+            let queued = plan.forward_or_queue.expect("queued frame");
+            let expected_key = RequestIdKey::Signed(id);
+            assert_eq!(queued.req_keys, vec![expected_key.clone()]);
+            if expected_tracked {
+                assert_eq!(
+                    queued.reply_on_cancel_keys,
+                    vec![expected_key],
+                    "expected {tool_name} to be tracked in reply_on_cancel_keys"
+                );
+            } else {
+                assert!(
+                    queued.reply_on_cancel_keys.is_empty(),
+                    "did not expect {tool_name} in reply_on_cancel_keys"
+                );
+            }
+        }
+
+        // Batch containing rename_symbol + read-only tool tracks only rename_symbol and prunes cleanly.
+        let batch = json!([
+            {
+                "jsonrpc": "2.0",
+                "id": "ren-1",
+                "method": "tools/call",
+                "params": { "name": "rename_symbol", "arguments": {} }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "ro-2",
+                "method": "tools/call",
+                "params": { "name": "batch_search", "arguments": {} }
+            }
+        ])
+        .to_string();
+        let plan = inspect_host_frame(batch.as_bytes(), false, &mut bootstrap, &mut outbound, 1)
+            .expect("batch plan");
+        let queued = plan.forward_or_queue.expect("batch queued");
+        let ren_key = RequestIdKey::String("ren-1".to_string());
+        assert_eq!(queued.reply_on_cancel_keys, vec![ren_key.clone()]);
+
+        let mut queue = VecDeque::from([queued]);
+        assert!(prune_queued_request(&mut queue, &ren_key));
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].reply_on_cancel_keys.is_empty());
     }
 }

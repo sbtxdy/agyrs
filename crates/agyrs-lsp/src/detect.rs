@@ -383,13 +383,15 @@ fn finalize_launch_spec(
                 .map(PathBuf::from)
                 .filter(|p| p.is_file())
                 .unwrap_or_else(|| PathBuf::from("cmd.exe"));
-            let mut args = vec![
+            let cmd_tail = build_cmd_batch_tail(&exe_path, &base_args, server_name)?;
+            let args = vec![
                 "/d".to_string(),
+                "/e:on".to_string(),
+                "/v:off".to_string(),
                 "/s".to_string(),
                 "/c".to_string(),
-                exe_path.to_string_lossy().into_owned(),
+                cmd_tail,
             ];
-            args.extend(base_args);
             Ok(LspDetectedServer {
                 language,
                 server_name: server_name.to_string(),
@@ -488,6 +490,78 @@ fn build_search_dirs(lang: LspLanguage, project_root: &Path) -> Vec<PathBuf> {
         dirs.push(home.join(".local").join("bin"));
     }
     dirs
+}
+
+fn build_cmd_batch_tail(
+    batch_path: &Path,
+    base_args: &[String],
+    server_name: &str,
+) -> Result<String, LspError> {
+    let batch_str = batch_path.to_str().ok_or_else(|| LspError::SpawnFailed {
+        server: server_name.to_string(),
+        reason: "batch shim path must be valid UTF-8".to_string(),
+    })?;
+    if batch_str.is_empty()
+        || batch_str.ends_with('\\')
+        || batch_str
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '%' | '!'))
+    {
+        return Err(LspError::SpawnFailed {
+            server: server_name.to_string(),
+            reason: format!("unsafe characters in batch shim path: {batch_str}"),
+        });
+    }
+    // `cmd.exe /S /C` strips the first and last `"` when quotes are present, so wrap the full
+    // inner command in an extra pair of quotes (`""batch_path" arg..."`).
+    let mut out = String::with_capacity(batch_str.len() + 16);
+    out.push_str("\"\"");
+    out.push_str(batch_str);
+    out.push('"');
+    for arg in base_args {
+        out.push(' ');
+        append_cmd_batch_arg(&mut out, arg, server_name)?;
+    }
+    out.push('"');
+    Ok(out)
+}
+
+fn append_cmd_batch_arg(out: &mut String, arg: &str, server_name: &str) -> Result<(), LspError> {
+    if arg
+        .chars()
+        .any(|c| matches!(c, '"' | '\r' | '\n' | '\0') || (c.is_control() && c != '\t'))
+    {
+        return Err(LspError::SpawnFailed {
+            server: server_name.to_string(),
+            reason: "batch shim argument contains unsupported quote or control character"
+                .to_string(),
+        });
+    }
+    let needs_quote = arg.is_empty()
+        || arg.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t' | '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%' | '!' | ';' | ',' | '='
+            )
+        });
+    if !needs_quote {
+        out.push_str(arg);
+        return Ok(());
+    }
+    out.push('"');
+    for ch in arg.chars() {
+        if ch == '%' {
+            out.push_str("%%cd:~,%");
+        } else {
+            out.push(ch);
+        }
+    }
+    let trailing_slashes = arg.bytes().rev().take_while(|&b| b == b'\\').count();
+    for _ in 0..trailing_slashes {
+        out.push('\\');
+    }
+    out.push('"');
+    Ok(())
 }
 
 fn find_windows_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -603,6 +677,30 @@ mod tests {
             found.file_name().and_then(|s| s.to_str()),
             Some("typescript-language-server.cmd")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_npm_cmd_with_spaces_quotes_for_cmd_s_flag() {
+        let dir = std::env::temp_dir().join(format!("agyrs lsp cmd space {}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create spaced dir");
+        let cmd_path = dir.join("my lsp wrapper.cmd");
+        fs::write(&cmd_path, "@ECHO off\r\necho ok\r\n").expect("write non-npm cmd");
+
+        let ts_spec =
+            resolve_explicit_path(LspLanguage::TypeScript, &cmd_path, &dir).expect("ts cmd spec");
+        assert!(ts_spec.unwrapped_shim.is_none());
+        assert_eq!(&ts_spec.args[..5], &["/d", "/e:on", "/v:off", "/s", "/c"]);
+        assert_eq!(
+            ts_spec.args[5],
+            format!("\"\"{}\" --stdio\"", cmd_path.display())
+        );
+
+        let rs_spec =
+            resolve_explicit_path(LspLanguage::Rust, &cmd_path, &dir).expect("rust cmd spec");
+        assert_eq!(rs_spec.args[5], format!("\"\"{}\"\"", cmd_path.display()));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

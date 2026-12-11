@@ -1465,4 +1465,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn percent_decode_uri_path_decodes_utf8_and_rejects_encoded_separators_nul_and_truncation() {
+        assert_eq!(
+            percent_decode_uri_path("D:/my%20repo/src/a%2Bb.rs"),
+            Some("D:/my repo/src/a+b.rs".to_string())
+        );
+        assert_eq!(
+            percent_decode_uri_path("D:/%E4%B8%AD%E6%96%87/file%20name.rs"),
+            Some("D:/中文/file name.rs".to_string())
+        );
+        assert_eq!(
+            percent_decode_uri_path("D:/%e4%b8%ad%e6%96%87/lower.rs"),
+            Some("D:/中文/lower.rs".to_string())
+        );
+        assert_eq!(
+            percent_decode_uri_path("/usr/local/src/lib.rs"),
+            Some("/usr/local/src/lib.rs".to_string())
+        );
+
+        for rejected in [
+            "D:/repo/a%2Fb.rs",
+            "D:/repo/a%2fb.rs",
+            "D:/repo/a%5Cb.rs",
+            "D:/repo/a%5cb.rs",
+            "D:/repo/a%00b.rs",
+            "D:/repo/a\0b.rs",
+            "D:/repo/trailing%",
+            "D:/repo/short%2",
+            "D:/repo/bad%ZZhex",
+            "D:/repo/bad%2Ghex",
+            "D:/repo/invalid%FF%FEutf8",
+        ] {
+            assert_eq!(
+                percent_decode_uri_path(rejected),
+                None,
+                "expected percent_decode_uri_path to reject {rejected:?}"
+            );
+        }
+    }
 }

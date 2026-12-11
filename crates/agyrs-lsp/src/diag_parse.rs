@@ -1,8 +1,14 @@
-use crate::position::{PositionEncoding, lsp_pos_to_one_based_utf8};
-use crate::types::{LspDiagnostic, LspDiagnosticSeverity};
-use agyrs_core::paths::canonicalize_best_effort;
+use crate::position::{
+    PositionEncoding, byte_col_to_lsp_col, lsp_pos_to_one_based_utf8, nth_line_without_eol,
+};
+use crate::types::{LspDiagnostic, LspDiagnosticSeverity, LspLocation};
+use agyrs_core::encoding::{
+    BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
+};
+use agyrs_core::paths::{canonicalize_best_effort, file_uri_to_path};
 use serde_json::Value;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn parse_pos(val: Option<&Value>) -> Option<(u32, u32)> {
     let obj = val?;
@@ -62,4 +68,68 @@ pub(crate) fn parse_diagnostics_for_file(
             .then(a.column.cmp(&b.column))
     });
     out
+}
+
+pub(crate) fn parse_reference_locations(
+    items: &[Value],
+    position_encoding: PositionEncoding,
+    max_file_bytes: u64,
+) -> Vec<LspLocation> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    for item in items {
+        let Some(loc_uri) = item.get("uri").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(loc_path) = file_uri_to_path(loc_uri) else {
+            continue;
+        };
+        let canon = canonicalize_best_effort(&loc_path);
+        let Some(range) = item.get("range") else {
+            continue;
+        };
+        let (Some((sl, sc)), Some((el, ec))) =
+            (parse_pos(range.get("start")), parse_pos(range.get("end")))
+        else {
+            continue;
+        };
+        let text_opt = file_cache
+            .entry(canon.clone())
+            .or_insert_with(|| {
+                read_text_file_bounded_auto_gb_with_meta(
+                    &canon,
+                    max_file_bytes,
+                    RequestedEncoding::Auto,
+                    false,
+                )
+                .ok()
+                .and_then(|r| match r {
+                    BoundedTextReadWithMeta::Ok(d, _) => Some(d.raw_content),
+                    _ => None,
+                })
+            })
+            .as_deref();
+        let (line, column) = lsp_pos_to_one_based_utf8(text_opt, sl, sc, position_encoding);
+        let (end_line, end_column) = lsp_pos_to_one_based_utf8(text_opt, el, ec, position_encoding);
+        out.push(LspLocation {
+            path: canon,
+            line,
+            column,
+            end_line,
+            end_column,
+        });
+    }
+    out
+}
+
+pub(crate) fn to_lsp_col(
+    raw_content: &str,
+    line0: u32,
+    utf8_byte_col0: u32,
+    encoding: PositionEncoding,
+) -> u32 {
+    match nth_line_without_eol(raw_content, line0) {
+        Some(line) => byte_col_to_lsp_col(line, utf8_byte_col0 as usize, encoding),
+        None => utf8_byte_col0,
+    }
 }

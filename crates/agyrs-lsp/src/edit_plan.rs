@@ -1,11 +1,16 @@
 use crate::position::{PositionEncoding, RawTextEdit, apply_text_edits_to_string};
 use crate::types::{LspError, LspLanguage, LspRenamePlan, LspWorkspaceFileOp};
-use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow, read_text_file_bounded};
-use agyrs_core::paths::{canonicalize_best_effort, file_uri_to_path, rel_posix_under};
+use agyrs_core::encoding::{
+    BoundedTextReadWithMeta, RequestedEncoding, normalize_crlf_cow,
+    read_text_file_bounded_auto_gb_with_meta,
+};
+use agyrs_core::paths::{
+    canonicalize_best_effort, file_uri_to_path, normalize_lexical, rel_posix_under, to_posix_path,
+};
 use agyrs_core::rev::content_rev;
 use serde_json::Value;
 use similar::TextDiff;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const MAX_EDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -56,17 +61,30 @@ impl WorkspaceEdit {
 
     // Resource operations may introduce a new URI; only pre-existing files
     // supply text to an edit. Read them before asking for the final ranges.
-    pub fn existing_inputs(&self) -> impl Iterator<Item = &PathBuf> {
-        self.0
-            .iter()
-            .filter_map(|op| match op {
-                DocChangeOp::TextEdits { path, .. } | DocChangeOp::DeleteFile { path } => {
-                    Some(path)
+    pub fn existing_inputs(&self) -> Vec<&PathBuf> {
+        let mut introduced: HashSet<&Path> = HashSet::new();
+        let mut inputs = Vec::new();
+        for op in &self.0 {
+            match op {
+                DocChangeOp::CreateFile { path, .. } => {
+                    introduced.insert(path.as_path());
                 }
-                DocChangeOp::RenameFile { old_path, .. } => Some(old_path),
-                _ => None,
-            })
-            .filter(|path| path.is_file())
+                DocChangeOp::RenameFile {
+                    old_path, new_path, ..
+                } => {
+                    if !introduced.contains(old_path.as_path()) && old_path.is_file() {
+                        inputs.push(old_path);
+                    }
+                    introduced.insert(new_path.as_path());
+                }
+                DocChangeOp::TextEdits { path, .. } | DocChangeOp::DeleteFile { path } => {
+                    if !introduced.contains(path.as_path()) && path.is_file() {
+                        inputs.push(path);
+                    }
+                }
+            }
+        }
+        inputs
     }
 }
 
@@ -163,8 +181,7 @@ pub(crate) fn workspace_edit_to_plan(
                 };
                 if let Some(version) = version {
                     let original_path = entry.renamed_from.as_ref().unwrap_or(&path);
-                    if !revisions
-                        .get(original_path)
+                    if !lookup_revision(revisions, original_path)
                         .is_some_and(|doc| doc.version == version)
                     {
                         return Err(changed_document(original_path));
@@ -180,7 +197,8 @@ pub(crate) fn workspace_edit_to_plan(
                 overwrite,
                 ignore_if_exists,
             } => {
-                if new_path.exists() && !overwrite && ignore_if_exists {
+                let case_only_rename = is_windows_case_only_rename(&old_path, &new_path);
+                if !case_only_rename && new_path.exists() && !overwrite && ignore_if_exists {
                     continue;
                 }
                 if old_path == new_path {
@@ -369,6 +387,7 @@ fn extract_workspace_edit_ops(
 ) -> Result<Vec<DocChangeOp>, LspError> {
     if let Some(doc_changes) = edit.get("documentChanges").and_then(|v| v.as_array()) {
         let mut ops = Vec::with_capacity(doc_changes.len());
+        let mut case_renamed: HashMap<String, PathBuf> = HashMap::new();
         for item in doc_changes {
             if let Some(kind) = item.get("kind").and_then(|k| k.as_str()) {
                 match kind {
@@ -393,8 +412,14 @@ fn extract_workspace_edit_ops(
                     "rename" => {
                         let old_uri = req_str(item, "oldUri", "rename.oldUri")?;
                         let new_uri = req_str(item, "newUri", "rename.newUri")?;
-                        let old_path = resolve_allowed_uri(old_uri, allowed_roots)?;
-                        let new_path = resolve_allowed_uri(new_uri, allowed_roots)?;
+                        let old_path = resolve_tracked_uri(old_uri, allowed_roots, &case_renamed)?;
+                        let new_path =
+                            resolve_allowed_rename_target_uri(&old_path, new_uri, allowed_roots)?;
+                        if is_windows_case_only_rename(&old_path, &new_path) {
+                            case_renamed.insert(path_case_key(&new_path), new_path.clone());
+                        } else {
+                            case_renamed.remove(&path_case_key(&old_path));
+                        }
                         let opts = item.get("options");
                         let overwrite = opts
                             .and_then(|o| o.get("overwrite"))
@@ -413,7 +438,8 @@ fn extract_workspace_edit_ops(
                     }
                     "delete" => {
                         let uri = req_str(item, "uri", "delete.uri")?;
-                        let path = resolve_allowed_uri(uri, allowed_roots)?;
+                        let path = resolve_tracked_uri(uri, allowed_roots, &case_renamed)?;
+                        case_renamed.remove(&path_case_key(&path));
                         ops.push(DocChangeOp::DeleteFile { path });
                     }
                     other => {
@@ -433,7 +459,7 @@ fn extract_workspace_edit_ops(
                     method: "workspace_edit".into(),
                     message: "TextDocumentEdit missing textDocument.uri".into(),
                 })?;
-            let path = resolve_allowed_uri(uri, allowed_roots)?;
+            let path = resolve_tracked_uri(uri, allowed_roots, &case_renamed)?;
             let raw_edits = item
                 .get("edits")
                 .and_then(|e| e.as_array())
@@ -533,7 +559,33 @@ fn req_str<'a>(obj: &'a Value, key: &str, label: &str) -> Result<&'a str, LspErr
         })
 }
 
-fn resolve_allowed_uri(uri: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, LspError> {
+fn is_windows_case_only_rename(old_path: &Path, new_path: &Path) -> bool {
+    cfg!(windows)
+        && old_path.as_os_str() != new_path.as_os_str()
+        && old_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&new_path.to_string_lossy())
+}
+
+fn path_case_key(path: &Path) -> String {
+    to_posix_path(&path.to_string_lossy()).to_ascii_lowercase()
+}
+
+fn preserve_windows_case_path(raw: &Path) -> PathBuf {
+    match (raw.parent(), raw.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            let mut resolved = canonicalize_best_effort(parent);
+            resolved.push(name);
+            resolved
+        }
+        _ => normalize_lexical(raw),
+    }
+}
+
+fn resolve_allowed_uri_raw(
+    uri: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<(PathBuf, PathBuf), LspError> {
     let raw_path =
         file_uri_to_path(uri).ok_or_else(|| LspError::OutOfWorkspace(uri.to_string()))?;
     let canon = canonicalize_best_effort(&raw_path);
@@ -541,10 +593,63 @@ fn resolve_allowed_uri(uri: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, 
         let canon_root = canonicalize_best_effort(root);
         rel_posix_under(&canon_root, &canon).is_some()
     }) {
-        Ok(canon)
+        Ok((raw_path, canon))
     } else {
         Err(LspError::OutOfWorkspace(canon.display().to_string()))
     }
+}
+
+fn resolve_allowed_uri(uri: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, LspError> {
+    resolve_allowed_uri_raw(uri, allowed_roots).map(|(_, canon)| canon)
+}
+
+fn resolve_tracked_uri(
+    uri: &str,
+    allowed_roots: &[PathBuf],
+    case_renamed: &HashMap<String, PathBuf>,
+) -> Result<PathBuf, LspError> {
+    let (raw_path, canon) = resolve_allowed_uri_raw(uri, allowed_roots)?;
+    if cfg!(windows) {
+        let key = path_case_key(&canon);
+        if let Some(renamed_path) = case_renamed.get(&key) {
+            let preserved = preserve_windows_case_path(&raw_path);
+            if preserved.as_os_str() == renamed_path.as_os_str() {
+                return Ok(renamed_path.clone());
+            }
+        }
+    }
+    Ok(canon)
+}
+
+fn resolve_allowed_rename_target_uri(
+    old_path: &Path,
+    new_uri: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, LspError> {
+    let (raw_new, canon_new) = resolve_allowed_uri_raw(new_uri, allowed_roots)?;
+    if cfg!(windows) {
+        let preserved = preserve_windows_case_path(&raw_new);
+        if is_windows_case_only_rename(old_path, &preserved) {
+            return Ok(preserved);
+        }
+    }
+    Ok(canon_new)
+}
+
+fn lookup_revision<'a>(
+    revisions: &'a HashMap<PathBuf, DocumentRevision>,
+    path: &Path,
+) -> Option<&'a DocumentRevision> {
+    revisions.get(path).or_else(|| {
+        if !cfg!(windows) {
+            return None;
+        }
+        let target = path_case_key(path);
+        revisions
+            .iter()
+            .find(|(k, _)| path_case_key(k) == target)
+            .map(|(_, v)| v)
+    })
 }
 
 fn display_label(path: &Path, allowed_roots: &[PathBuf]) -> String {
@@ -556,7 +661,7 @@ fn display_label(path: &Path, allowed_roots: &[PathBuf]) -> String {
             return rel;
         }
     }
-    agyrs_core::paths::to_posix_path(&path.to_string_lossy())
+    to_posix_path(&path.to_string_lossy())
 }
 
 fn changed_document(path: &Path) -> LspError {
@@ -570,14 +675,19 @@ fn read_disk_state(
     path: &Path,
     revisions: &HashMap<PathBuf, DocumentRevision>,
 ) -> Result<(String, String, String), LspError> {
-    let disk = read_text_file_bounded(path, MAX_EDIT_FILE_BYTES, RequestedEncoding::Auto, false)
-        .map_err(|err| LspError::Protocol {
-            method: "workspace_edit".into(),
-            message: format!("Cannot read {}: {err}", path.display()),
-        })?;
+    let disk = read_text_file_bounded_auto_gb_with_meta(
+        path,
+        MAX_EDIT_FILE_BYTES,
+        RequestedEncoding::Auto,
+        false,
+    )
+    .map_err(|err| LspError::Protocol {
+        method: "workspace_edit".into(),
+        message: format!("Cannot read {}: {err}", path.display()),
+    })?;
     let decoded = match disk {
-        agyrs_core::encoding::BoundedTextRead::Ok(d) => d,
-        agyrs_core::encoding::BoundedTextRead::TooLarge(len) => {
+        BoundedTextReadWithMeta::Ok(d, _) => d,
+        BoundedTextReadWithMeta::TooLarge(len) => {
             return Err(LspError::Protocol {
                 method: "workspace_edit".into(),
                 message: format!(
@@ -587,15 +697,14 @@ fn read_disk_state(
                 ),
             });
         }
-        agyrs_core::encoding::BoundedTextRead::NotRegularFile => {
+        BoundedTextReadWithMeta::NotRegularFile => {
             return Err(LspError::Protocol {
                 method: "workspace_edit".into(),
                 message: format!("Target {} is not a regular file", path.display()),
             });
         }
     };
-    if !revisions
-        .get(path)
+    if !lookup_revision(revisions, path)
         .is_some_and(|doc| doc.raw_rev == content_rev(&decoded.raw_content))
     {
         return Err(changed_document(path));
@@ -729,6 +838,185 @@ mod tests {
             }
             other => panic!("expected CAS Create op for empty file, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_step_document_changes_handles_create_rename_edit_and_delete() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-edit-plan-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let move_src = canonicalize_best_effort(&dir.join("move_src.rs"));
+        let move_dst = dir.join("move_dst.rs");
+        let obsolete = canonicalize_best_effort(&dir.join("obsolete.rs"));
+        let created = dir.join("created.rs");
+        let transient = dir.join("transient.rs");
+        std::fs::write(&move_src, "pub fn old_api() {}\n").expect("seed move_src");
+        std::fs::write(&obsolete, "pub fn dead() {}\n").expect("seed obsolete");
+
+        let edit = json!({
+            "documentChanges": [
+                { "kind": "create", "uri": path_to_file_uri(&created).expect("created uri"), "options": { "overwrite": true } },
+                {
+                    "textDocument": { "uri": path_to_file_uri(&created).expect("created uri"), "version": null },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                        "newText": "pub fn created_api() {}\n"
+                    }]
+                },
+                {
+                    "kind": "rename",
+                    "oldUri": path_to_file_uri(&move_src).expect("move_src uri"),
+                    "newUri": path_to_file_uri(&move_dst).expect("move_dst uri"),
+                    "options": { "overwrite": false }
+                },
+                {
+                    "textDocument": { "uri": path_to_file_uri(&move_dst).expect("move_dst uri"), "version": 2 },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 14 } },
+                        "newText": "new_api"
+                    }]
+                },
+                { "kind": "delete", "uri": path_to_file_uri(&obsolete).expect("obsolete uri") },
+                { "kind": "create", "uri": path_to_file_uri(&transient).expect("transient uri") },
+                { "kind": "delete", "uri": path_to_file_uri(&transient).expect("transient uri") }
+            ]
+        });
+
+        let revisions = HashMap::from([
+            (
+                move_src.clone(),
+                DocumentRevision {
+                    version: 2,
+                    raw_rev: content_rev("pub fn old_api() {}\n"),
+                },
+            ),
+            (
+                obsolete.clone(),
+                DocumentRevision {
+                    version: 1,
+                    raw_rev: content_rev("pub fn dead() {}\n"),
+                },
+            ),
+        ]);
+        let parsed = WorkspaceEdit::parse(&edit, std::slice::from_ref(&dir)).expect("parse multi");
+        let plan = workspace_edit_to_plan(
+            parsed,
+            PositionEncoding::Utf16,
+            std::slice::from_ref(&dir),
+            &revisions,
+            "mock",
+            LspLanguage::Rust,
+        )
+        .expect("multi-step plan");
+
+        assert_eq!(
+            plan.ops.len(),
+            3,
+            "transient create+delete should cancel out: {plan:?}"
+        );
+        assert!(plan.ops.iter().any(|op| matches!(
+            op,
+            LspWorkspaceFileOp::Create { path, content, overwrite: true, .. }
+            if path.ends_with("created.rs") && content == "pub fn created_api() {}\n"
+        )));
+        assert!(plan.ops.iter().any(|op| matches!(
+            op,
+            LspWorkspaceFileOp::Rename { path, rename_to, patch, .. }
+            if path == &move_src
+                && rename_to.ends_with("move_dst.rs")
+                && patch.as_deref().is_some_and(|p| p.contains("+pub fn new_api() {}"))
+        )));
+        assert!(plan.ops.iter().any(|op| matches!(
+            op,
+            LspWorkspaceFileOp::Delete { path, expected_rev: Some(_) }
+            if path == &obsolete
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_case_only_rename_preserves_target_case_and_merges_edits() {
+        let dir = std::env::temp_dir().join(format!("agyrs-edit-plan-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let canon_dir = canonicalize_best_effort(&dir);
+        let old_p = canon_dir.join("Foo.ts");
+        let new_p = canon_dir.join("foo.ts");
+        std::fs::write(&old_p, "export const Foo = 1;\n").expect("seed Foo.ts");
+
+        let old_uri = path_to_file_uri(&old_p).expect("old uri");
+        let new_uri = path_to_file_uri(&new_p).expect("new uri");
+        let edit = json!({
+            "documentChanges": [
+                {
+                    "kind": "rename",
+                    "oldUri": old_uri,
+                    "newUri": new_uri,
+                    "options": { "ignoreIfExists": true }
+                },
+                {
+                    "textDocument": { "uri": new_uri, "version": 1 },
+                    "edits": [{
+                        "range": { "start": { "line": 0, "character": 13 }, "end": { "line": 0, "character": 16 } },
+                        "newText": "foo"
+                    }]
+                }
+            ]
+        });
+
+        let parsed =
+            WorkspaceEdit::parse(&edit, std::slice::from_ref(&canon_dir)).expect("parse case edit");
+        assert_eq!(
+            parsed.existing_inputs().len(),
+            1,
+            "case-only rename target must not be treated as a separate pre-existing input"
+        );
+        let plan = workspace_edit_to_plan(
+            parsed,
+            PositionEncoding::Utf16,
+            std::slice::from_ref(&canon_dir),
+            &HashMap::from([(
+                old_p,
+                DocumentRevision {
+                    version: 1,
+                    raw_rev: content_rev("export const Foo = 1;\n"),
+                },
+            )]),
+            "mock",
+            LspLanguage::TypeScript,
+        )
+        .expect("case-only rename plan");
+
+        assert_eq!(
+            plan.ops.len(),
+            1,
+            "expected single merged Rename op: {plan:?}"
+        );
+        match &plan.ops[0] {
+            LspWorkspaceFileOp::Rename {
+                path,
+                rename_to,
+                patch,
+                ..
+            } => {
+                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("Foo.ts"));
+                assert_eq!(
+                    rename_to.file_name().and_then(|n| n.to_str()),
+                    Some("foo.ts")
+                );
+                assert!(
+                    patch
+                        .as_deref()
+                        .is_some_and(|p| p.contains("+export const foo = 1;")),
+                    "expected merged patch in case-only rename: {patch:?}"
+                );
+            }
+            other => panic!("expected Rename op, got {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

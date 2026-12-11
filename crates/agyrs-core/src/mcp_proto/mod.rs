@@ -1125,4 +1125,75 @@ mod tests {
         drop(client_reader);
         driver_task.await.expect("driver join").expect("driver ok");
     }
+
+    #[tokio::test]
+    async fn duplicate_content_length_headers_are_rejected_by_framing_readers() {
+        // 1. `read_content_length_frame` accepts a valid single header and rejects duplicate headers.
+        let valid_input = b"Content-Length: 2\r\n\r\n{}";
+        let mut valid_reader = BufReader::new(&valid_input[..]);
+        match read_content_length_frame(&mut valid_reader, 1024, 4096)
+            .await
+            .expect("read valid frame")
+        {
+            ContentLengthFrame::Message(body) => assert_eq!(body, b"{}"),
+            _ => panic!("expected valid ContentLengthFrame::Message"),
+        }
+
+        for raw in [
+            b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+            b"Content-Length: 2\r\ncontent-length: 99\r\n\r\n{}".as_slice(),
+        ] {
+            let mut reader = BufReader::new(raw);
+            match read_content_length_frame(&mut reader, 1024, 4096)
+                .await
+                .expect("read duplicate frame")
+            {
+                ContentLengthFrame::InvalidHeader(msg) => {
+                    assert!(
+                        msg.contains("Duplicate Content-Length"),
+                        "unexpected invalid header message: {msg}"
+                    );
+                }
+                _ => panic!("expected InvalidHeader for duplicate Content-Length"),
+            }
+        }
+
+        // 2. `read_frame` rejects duplicate Content-Length headers and drains the body so
+        //    subsequent frames on the stream still parse cleanly.
+        let stream = concat!(
+            "Content-Length: 2\r\n",
+            "content-length: 2\r\n",
+            "\r\n",
+            "{}",
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n"
+        );
+        let mut frame_reader = BufReader::new(stream.as_bytes());
+        let mut buf = Vec::new();
+        match read_frame(&mut frame_reader, &mut buf, 1024)
+            .await
+            .expect("read duplicate via read_frame")
+        {
+            ReadFrame::Invalid(WireFormat::ContentLength, err) => {
+                assert_eq!(err.code, JSONRPC_PARSE_ERROR);
+                assert!(
+                    err.message.contains("Invalid Content-Length"),
+                    "unexpected error message: {}",
+                    err.message
+                );
+            }
+            _ => panic!("expected ReadFrame::Invalid for duplicate Content-Length"),
+        }
+
+        buf.clear();
+        assert!(matches!(
+            read_frame(&mut frame_reader, &mut buf, 1024)
+                .await
+                .expect("read following NDJSON frame"),
+            ReadFrame::Message(WireFormat::Ndjson)
+        ));
+        assert_eq!(
+            std::str::from_utf8(&buf).expect("utf8"),
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n"
+        );
+    }
 }

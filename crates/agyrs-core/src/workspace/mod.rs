@@ -278,30 +278,41 @@ impl WorkspaceEngine {
             self.ast_cache.invalidate_canonical_path(p);
         }
 
-        let matching_repos: Vec<(Arc<RepoHandle>, Vec<PathBuf>)> = {
+        let matching_repos: Vec<(Arc<RepoHandle>, bool, Vec<PathBuf>)> = {
             let repos = self.registry.repos.read();
             repos
                 .iter()
                 .filter_map(|(root, handle)| {
+                    let mut full_rescan_root = false;
                     let mut hits: Vec<PathBuf> = Vec::new();
                     for (lex, canon) in lex_paths.iter().zip(canon_paths.iter()) {
-                        if repo::path_is_under_dir(canon, root) {
+                        if repo::path_is_under_dir(root, canon)
+                            || repo::path_is_under_dir(root, lex)
+                        {
+                            full_rescan_root = true;
+                        } else if repo::path_is_under_dir(canon, root) {
                             hits.push(canon.clone());
                         } else if repo::path_is_under_dir(lex, root) {
                             hits.push(lex.clone());
                         }
                     }
-                    if hits.is_empty() {
-                        None
+                    if full_rescan_root || !hits.is_empty() {
+                        Some((Arc::clone(handle), full_rescan_root, hits))
                     } else {
-                        Some((Arc::clone(handle), hits))
+                        None
                     }
                 })
                 .collect()
         };
 
-        for (handle, hits) in matching_repos {
-            handle.apply_write_through_pre_normalized(hits);
+        for (handle, full_rescan_root, hits) in matching_repos {
+            if full_rescan_root {
+                self.ast_cache.invalidate_root(handle.root());
+                handle.mark_full_rescan();
+            }
+            if !hits.is_empty() {
+                handle.apply_write_through_pre_normalized(hits);
+            }
             if refresh {
                 handle.sync_if_needed(false);
             }
@@ -2111,6 +2122,232 @@ mod tests {
             let st = repo.read_state();
             assert!(!st.path_to_idx.contains_key("src/a.rs"));
             assert!(st.path_to_idx.contains_key("src/A.rs"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalidate_paths_with_repo_root_triggers_full_rescan_and_clears_ast_cache_subtree() {
+        let base = make_local_test_dir("invalidate-root");
+        let root = base.join("repo");
+        let other_root = base.join("other_repo");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::create_dir_all(other_root.join("src")).expect("mkdir other src");
+
+        let canon_root = canonicalize_best_effort(&root);
+        let canon_other = canonicalize_best_effort(&other_root);
+        let file_a = canon_root.join("src").join("a.rs");
+        let file_b = canon_root.join("src").join("b.rs");
+        let other_file = canon_other.join("src").join("keep.rs");
+        fs::write(&file_a, "pub fn before_drift_alpha() -> u32 { 1 }\n").expect("write a");
+        fs::write(&file_b, "pub fn before_drift_beta() -> u32 { 2 }\n").expect("write b");
+        fs::write(&other_file, "pub fn untouched_other() -> u32 { 3 }\n").expect("write other");
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&canon_root);
+        repo.full_catalog_sync(true, true);
+        let syncs_before = repo.full_sync_count();
+
+        let fp_a = FileFingerprint::from_path(&file_a).expect("stat a");
+        let fp_b = FileFingerprint::from_path(&file_b).expect("stat b");
+        let fp_other = FileFingerprint::from_path(&other_file).expect("stat other");
+        engine.ast_cache().put_outline_canonical(
+            &file_a,
+            fp_a,
+            Arc::from("cached a"),
+            Arc::from([]),
+        );
+        engine.ast_cache().put_outline_canonical(
+            &file_b,
+            fp_b,
+            Arc::from("cached b"),
+            Arc::from([]),
+        );
+        engine.ast_cache().put_outline_canonical(
+            &other_file,
+            fp_other,
+            Arc::from("cached other"),
+            Arc::from([]),
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&file_a, fp_a)
+                .is_some()
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&file_b, fp_b)
+                .is_some()
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&other_file, fp_other)
+                .is_some()
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let file_c = canon_root.join("src").join("c.rs");
+        fs::write(&file_a, "pub fn after_drift_alpha() -> u32 { 99 }\n").expect("update a");
+        fs::remove_file(&file_b).expect("remove b");
+        fs::write(&file_c, "pub fn added_by_drift_gamma() -> u32 { 7 }\n").expect("write c");
+
+        // Passing `[repo_root]` (mirroring PreInvocation git-drift invalidation) must clear the
+        // entire repo AST subtree and trigger a full rescan even under an active watcher.
+        engine.invalidate_paths(std::slice::from_ref(&canon_root));
+
+        assert_eq!(
+            repo.full_sync_count(),
+            syncs_before + 1,
+            "invalidate_paths([repo_root]) must trigger full_rescan"
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&file_a, fp_a)
+                .is_none(),
+            "AST cache entry under repo root must be cleared"
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&file_b, fp_b)
+                .is_none(),
+            "removed file AST cache entry under repo root must be cleared"
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&other_file, fp_other)
+                .is_some(),
+            "unrelated repository AST cache entry must stay intact"
+        );
+        {
+            let st = repo.read_state();
+            assert!(!st.path_to_idx.contains_key("src/b.rs"));
+            assert!(st.path_to_idx.contains_key("src/c.rs"));
+            let idx_a = st.path_to_idx["src/a.rs"];
+            assert!(
+                st.files[idx_a]
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("after_drift_alpha"))
+            );
+            let tri = st.trigrams.as_ref().expect("trigrams refreshed");
+            assert_eq!(
+                tri.query_literal("before_drift_alpha", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("after_drift_alpha", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+            assert!(matches!(
+                tri.query_literal("added_by_drift_gamma", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
+        }
+
+        // Passing an enclosing ancestor directory must also invalidate and rescan child repos.
+        let fp_c = FileFingerprint::from_path(&file_c).expect("stat c");
+        engine.ast_cache().put_outline_canonical(
+            &file_c,
+            fp_c,
+            Arc::from("cached c"),
+            Arc::from([]),
+        );
+        let syncs_before_parent = repo.full_sync_count();
+        engine.invalidate_paths(std::slice::from_ref(&base));
+        assert_eq!(repo.full_sync_count(), syncs_before_parent + 1);
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&file_c, fp_c)
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_through_during_pending_full_rescan_forces_rehash_for_same_size_same_mtime_edit() {
+        let root = make_local_test_dir("forced-rehash");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        let canon_root = canonicalize_best_effort(&root);
+        let file_a = canon_root.join("src").join("a.rs");
+        let untouched = canon_root.join("src").join("untouched.rs");
+
+        let original_text = "pub fn same_len_aaa() -> u32 { 1 }\n";
+        let replaced_text = "pub fn same_len_bbb() -> u32 { 9 }\n";
+        assert_eq!(original_text.len(), replaced_text.len());
+
+        fs::write(&file_a, original_text).expect("write original a");
+        fs::write(&untouched, "pub fn untouched_stable() -> u32 { 2 }\n").expect("write untouched");
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&canon_root);
+        repo.full_catalog_sync(true, true);
+
+        let orig_meta = fs::metadata(&file_a).expect("stat original a");
+        let orig_mtime = orig_meta.modified().expect("modified time");
+        let orig_fp = FileFingerprint::from_metadata(&orig_meta);
+        engine.ast_cache().put_outline_canonical(
+            &file_a,
+            orig_fp,
+            Arc::from(original_text),
+            Arc::from([]),
+        );
+
+        // Simulate an already-pending full rescan (e.g. git drift or directory event).
+        repo.mark_full_rescan_for_test();
+
+        // Rewrite `a.rs` with identical byte length and restore the exact original mtime.
+        fs::write(&file_a, replaced_text).expect("rewrite same len");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_a)
+            .expect("open for set_modified")
+            .set_modified(orig_mtime)
+            .expect("restore identical mtime");
+        assert_eq!(
+            FileFingerprint::from_path(&file_a),
+            Some(orig_fp),
+            "test precondition: rewritten file must keep identical (len, mtime_ns)"
+        );
+
+        // Deliver explicit write-through while `full_rescan == true`.
+        let reads_before = repo.content_read_count();
+        engine.notify_paths_mutated(std::slice::from_ref(&file_a));
+        repo.sync_if_needed(true);
+
+        assert_eq!(
+            repo.content_read_count(),
+            reads_before + 1,
+            "forced rehash must re-read only the mutated write-through file, not untouched files"
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&file_a, orig_fp)
+                .is_none(),
+            "write-through must invalidate AST cache even under identical fingerprint"
+        );
+        {
+            let st = repo.read_state();
+            let idx = st.path_to_idx["src/a.rs"];
+            assert_eq!(st.files[idx].text.as_deref(), Some(replaced_text));
+            let tri = st.trigrams.as_ref().expect("trigrams rebuilt");
+            assert_eq!(
+                tri.query_literal("same_len_aaa", true),
+                TrigramQueryResult::Candidates(vec![])
+            );
+            assert!(matches!(
+                tri.query_literal("same_len_bbb", true),
+                TrigramQueryResult::Candidates(ref v) if v.len() == 1
+            ));
         }
 
         let _ = fs::remove_dir_all(&root);

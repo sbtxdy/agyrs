@@ -1,4 +1,5 @@
 use crate::client::LspClient;
+use crate::client_ready::StartCancelToken;
 use crate::detect::{
     detect_available_servers, find_project_root, resolve_explicit_path, resolve_language_server,
 };
@@ -27,6 +28,7 @@ pub fn is_lsp_disabled() -> bool {
 
 struct ManagedSlot {
     init_lock: AsyncMutex<()>,
+    active_start_cancel: Mutex<Option<StartCancelToken>>,
     client: Mutex<Option<Arc<LspClient>>>,
     state: Mutex<LspServerState>,
     last_error: Mutex<Option<String>>,
@@ -36,10 +38,21 @@ struct ManagedSlot {
     stop_epoch: AtomicU64,
 }
 
+struct ActiveStartGuard<'a> {
+    slot: &'a ManagedSlot,
+}
+
+impl Drop for ActiveStartGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.active_start_cancel.lock() = None;
+    }
+}
+
 impl ManagedSlot {
     fn new(server_name: String, tick: u64) -> Self {
         Self {
             init_lock: AsyncMutex::new(()),
+            active_start_cancel: Mutex::new(None),
             client: Mutex::new(None),
             state: Mutex::new(LspServerState::Stopped),
             last_error: Mutex::new(None),
@@ -191,11 +204,22 @@ impl LspManager {
             return Ok(existing_client);
         }
 
+        let cancel = StartCancelToken::new();
+        *slot.active_start_cancel.lock() = Some(cancel.clone());
+        let _start_guard = ActiveStartGuard { slot: &slot };
+        if self.shutdown_epoch.load(Ordering::Acquire) != start_global_epoch
+            || slot.stop_epoch.load(Ordering::Acquire) != start_slot_epoch
+        {
+            cancel.cancel();
+            *slot.state.lock() = LspServerState::Stopped;
+            return Err(LspError::Disabled);
+        }
+
         let detected = self.resolve_server_for_slot(lang, &canon_root)?;
         *slot.server_name.lock() = detected.server_name.clone();
         *slot.last_error.lock() = None;
 
-        match LspClient::start(detected, start_timeout).await {
+        match LspClient::start(detected, start_timeout, cancel).await {
             Ok(client) => {
                 if self.shutdown_epoch.load(Ordering::Acquire) != start_global_epoch
                     || slot.stop_epoch.load(Ordering::Acquire) != start_slot_epoch
@@ -212,6 +236,13 @@ impl LspManager {
             }
             Err(err) => {
                 *slot.client.lock() = None;
+                if self.shutdown_epoch.load(Ordering::Acquire) != start_global_epoch
+                    || slot.stop_epoch.load(Ordering::Acquire) != start_slot_epoch
+                {
+                    *slot.state.lock() = LspServerState::Stopped;
+                    *slot.last_error.lock() = None;
+                    return Err(LspError::Disabled);
+                }
                 *slot.state.lock() = LspServerState::Failed;
                 *slot.last_error.lock() = Some(err.to_string());
                 Err(err)
@@ -424,6 +455,7 @@ impl LspManager {
 
     pub async fn stop(&self, workspace_root: &Path, lang: LspLanguage) -> bool {
         let canon_root = canonicalize_best_effort(workspace_root);
+        let mut cancelled_starting = false;
         let matching_slots: Vec<Arc<ManagedSlot>> = {
             let map = self.slots.lock();
             map.iter()
@@ -433,6 +465,10 @@ impl LspManager {
                             || rel_posix_under(&canon_root, slot_root).is_some())
                     {
                         slot.stop_epoch.fetch_add(1, Ordering::AcqRel);
+                        if let Some(cancel) = slot.active_start_cancel.lock().clone() {
+                            cancel.cancel();
+                            cancelled_starting = true;
+                        }
                         Some(Arc::clone(slot))
                     } else {
                         None
@@ -440,7 +476,7 @@ impl LspManager {
                 })
                 .collect()
         };
-        let mut stopped = false;
+        let mut stopped = cancelled_starting;
         for slot in matching_slots {
             let _guard = slot.init_lock.lock().await;
             let client = slot.client.lock().take();
@@ -487,26 +523,61 @@ impl LspManager {
     }
 
     pub async fn shutdown_all(&self) {
+        self.shutdown_all_with_timeout(Duration::from_millis(2_500))
+            .await;
+    }
+
+    async fn shutdown_all_with_timeout(&self, graceful_timeout: Duration) {
         self.shutdown_epoch.fetch_add(1, Ordering::AcqRel);
-        let clients: Vec<(Arc<ManagedSlot>, Arc<LspClient>)> = {
+        let (clients, starting_slots) = {
             let map = self.slots.lock();
-            map.values()
-                .filter_map(|slot| {
-                    slot.stop_epoch.fetch_add(1, Ordering::AcqRel);
-                    slot.client.lock().take().map(|c| (Arc::clone(slot), c))
-                })
-                .collect()
+            let mut clients: Vec<(Arc<ManagedSlot>, Arc<LspClient>)> = Vec::new();
+            let mut starting: Vec<Arc<ManagedSlot>> = Vec::new();
+            for slot in map.values() {
+                slot.stop_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Some(cancel) = slot.active_start_cancel.lock().clone() {
+                    cancel.cancel();
+                    starting.push(Arc::clone(slot));
+                }
+                if let Some(c) = slot.client.lock().take() {
+                    clients.push((Arc::clone(slot), c));
+                }
+            }
+            (clients, starting)
         };
         let tracked: Vec<Arc<LspClient>> = clients.iter().map(|(_, c)| Arc::clone(c)).collect();
-        let futures = clients.into_iter().map(|(slot, client)| async move {
-            *slot.state.lock() = LspServerState::Stopped;
-            client.shutdown().await;
-        });
-        let _ = tokio::time::timeout(Duration::from_millis(2_500), futures_join(futures)).await;
+        let mut set = tokio::task::JoinSet::new();
+        for (slot, client) in clients {
+            set.spawn(async move {
+                *slot.state.lock() = LspServerState::Stopped;
+                client.shutdown().await;
+            });
+        }
+        let timed_out = tokio::time::timeout(graceful_timeout, async {
+            while set.join_next().await.is_some() {}
+        })
+        .await
+        .is_err();
+        if timed_out {
+            set.abort_all();
+            let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                while set.join_next().await.is_some() {}
+            })
+            .await;
+        }
         for client in tracked {
-            if !client.is_dead() {
+            if !client.is_reaped() {
                 client.force_kill_now();
             }
+        }
+        if !starting_slots.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(1_500), async {
+                for slot in starting_slots {
+                    let _guard = slot.init_lock.lock().await;
+                    *slot.state.lock() = LspServerState::Stopped;
+                }
+            })
+            .await;
         }
         let stragglers: Vec<Arc<LspClient>> = {
             let map = self.slots.lock();
@@ -519,7 +590,9 @@ impl LspManager {
                 .collect()
         };
         for client in stragglers {
-            client.force_kill_now();
+            if !client.is_reaped() {
+                client.force_kill_now();
+            }
         }
     }
 
@@ -638,14 +711,105 @@ fn build_slot_snapshot(
     }
 }
 
-async fn futures_join<I, F>(futures: I)
-where
-    I: IntoIterator<Item = F>,
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let mut set = tokio::task::JoinSet::new();
-    for fut in futures {
-        set.spawn(fut);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_all_timeout_force_kills_unreaped_client_and_marks_reaped() {
+        let dir = std::env::temp_dir().join(format!("agyrs-lsp-mgr-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("tsconfig.json"), "{}").expect("tsconfig");
+        let main_ts = dir.join("main.ts");
+        std::fs::write(&main_ts, "const x = 1;\n").expect("write main.ts");
+
+        let script = dir.join("ignore_shutdown.mjs");
+        std::fs::write(
+            &script,
+            r#"
+let buffer = Buffer.alloc(0);
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+setInterval(() => {}, 60000);
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 1 } }
+      });
+    } else if (msg.method === "textDocument/didOpen") {
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: { uri: msg.params.textDocument.uri, version: msg.params.textDocument.version, diagnostics: [] }
+      });
     }
-    while set.join_next().await.is_some() {}
+    // Deliberately ignore shutdown and exit.
+  }
+});
+"#,
+        )
+        .expect("write ignore_shutdown.mjs");
+
+        let mut ov = HashMap::new();
+        ov.insert(LspLanguage::TypeScript, script);
+        let mgr = LspManager::with_overrides(1, Duration::from_secs(60), false, ov);
+        let (_, diags) = mgr
+            .diagnostics_for_file(&main_ts, &dir, Some(Duration::from_secs(5)))
+            .await
+            .expect("warm diagnostics");
+        assert!(diags.is_empty());
+
+        let client = {
+            let map = mgr.slots.lock();
+            map.values()
+                .find_map(|slot| slot.client.lock().as_ref().map(Arc::clone))
+                .expect("active client")
+        };
+        let pid = client.pid().expect("child pid");
+        assert!(!client.is_reaped());
+
+        mgr.shutdown_all_with_timeout(Duration::from_millis(150))
+            .await;
+        assert!(
+            client.is_reaped(),
+            "client must be marked reaped after timeout force-kill"
+        );
+        assert!(client.is_dead());
+
+        #[cfg(windows)]
+        {
+            let mut exited = false;
+            for _ in 0..30 {
+                let out = std::process::Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                    .output()
+                    .expect("tasklist");
+                if !String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()) {
+                    exited = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(exited, "child pid {pid} survived shutdown_all force-kill");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

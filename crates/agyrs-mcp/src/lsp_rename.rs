@@ -221,9 +221,24 @@ fn parse_rename_symbol_args(args: Value) -> Result<ParsedRenameSymbolArgs, ToolO
 
 fn format_lsp_path_for_edit(cwd: &Path, target: &Path) -> String {
     let canon_cwd = canonicalize_best_effort(cwd);
+    if let Some(rel) = rel_posix_under(&canon_cwd, target).filter(|s| !s.is_empty()) {
+        return rel;
+    }
     let canon_target = canonicalize_best_effort(target);
-    rel_posix_under(&canon_cwd, &canon_target)
-        .unwrap_or_else(|| canon_target.to_string_lossy().into_owned())
+    if let Some(rel) = rel_posix_under(&canon_cwd, &canon_target).filter(|s| !s.is_empty()) {
+        if let Some(leaf) = target.file_name().and_then(|n| n.to_str()) {
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                return format!("{parent}/{leaf}");
+            }
+            return leaf.to_string();
+        }
+        return rel;
+    }
+    if let (Some(parent), Some(leaf)) = (target.parent(), target.file_name()) {
+        let canon_parent = canonicalize_best_effort(parent);
+        return canon_parent.join(leaf).to_string_lossy().into_owned();
+    }
+    target.to_string_lossy().into_owned()
 }
 
 fn output_mutated_disk(out: &ToolOutput) -> bool {
@@ -510,7 +525,7 @@ pub(crate) async fn notify_lsp_after_checkpoint(cwd: &Path, args: &Value, out: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp_tools::find_owning_boundary_root;
+    use crate::lsp_tools::find_owning_root;
     use agyrs_core::rev::content_rev;
 
     #[test]
@@ -523,9 +538,9 @@ mod tests {
         std::fs::create_dir_all(root_b.join("src")).expect("mkdir b");
         let file_b = root_b.join("src/mod.ts");
         std::fs::write(&file_b, "export const x = 1;\n").expect("seed b");
-        let roots = vec![root_a.clone(), root_b.clone()];
-        let picked = find_owning_boundary_root(&file_b, &roots, &root_a);
-        assert_eq!(picked, root_b.as_path());
+        let roots = vec![root_a, root_b.clone()];
+        let picked = find_owning_root(&file_b, &roots);
+        assert_eq!(picked, Some(root_b.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -638,5 +653,40 @@ mod tests {
         .expect("empty verify preserves verify_present");
         assert!(empty_verify.verify_present);
         assert!(empty_verify.verify.is_none());
+    }
+
+    #[test]
+    fn format_lsp_path_for_edit_preserves_windows_case_only_rename_target() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-rename-case-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let canon_dir = canonicalize_best_effort(&dir);
+        let old_p = canon_dir.join("Foo.ts");
+        let new_p = canon_dir.join("foo.ts");
+        std::fs::write(&old_p, "export const x = 1;\n").expect("seed Foo.ts");
+
+        assert_eq!(format_lsp_path_for_edit(&dir, &old_p), "Foo.ts");
+        assert_eq!(format_lsp_path_for_edit(&dir, &new_p), "foo.ts");
+
+        let sibling = dir.join("sibling");
+        let main_ws = dir.join("main_ws");
+        std::fs::create_dir_all(&sibling).expect("mkdir sibling");
+        std::fs::create_dir_all(&main_ws).expect("mkdir main_ws");
+        let sib_old = canonicalize_best_effort(&sibling).join("Bar.ts");
+        let sib_new = canonicalize_best_effort(&sibling).join("bar.ts");
+        std::fs::write(&sib_old, "export const y = 2;\n").expect("seed Bar.ts");
+        let fmt_old = format_lsp_path_for_edit(&main_ws, &sib_old);
+        let fmt_new = format_lsp_path_for_edit(&main_ws, &sib_new);
+        assert!(
+            fmt_old.ends_with("Bar.ts"),
+            "old sibling path lost case: {fmt_old}"
+        );
+        assert!(
+            fmt_new.ends_with("bar.ts"),
+            "new sibling path folded back to old case: {fmt_new}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

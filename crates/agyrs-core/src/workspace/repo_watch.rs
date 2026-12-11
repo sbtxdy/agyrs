@@ -16,7 +16,23 @@ use std::time::{Duration, Instant};
 
 /// If dirty paths exceed this threshold between syncs, promote to a full catalog rescan (`full_rescan`).
 const DIRTY_PATH_PROMOTE_THRESHOLD: usize = 256;
+/// Upper bound on explicit write-through paths tracked for forced content reload during a full rescan.
+const MAX_FORCED_REHASH_PATHS: usize = 512;
 const MAX_UNREADABLE_RETRY_ATTEMPTS: u8 = 8;
+
+/// Explicit write-through paths that must bypass `(len, mtime_ns)` reuse on full catalog sync
+/// so equal-length same-tick edits are never masked by stale fingerprints.
+#[derive(Debug, Default)]
+pub(super) struct ForcedRehash {
+    pub(super) all: bool,
+    pub(super) keys: HashSet<PathBuf>,
+}
+
+impl ForcedRehash {
+    pub(super) fn matches_path(&self, abs_path: &Path) -> bool {
+        self.all || (!self.keys.is_empty() && self.keys.contains(&abs_lookup_key(abs_path)))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DirtyState {
@@ -25,6 +41,11 @@ pub(super) struct DirtyState {
     /// Dirty paths from create/remove/rename or write-through events; a tracked directory in this
     /// set promotes to `full_rescan` so same-name recreation/rename never leaves ghost files.
     pub(super) structural_dirty_paths: HashSet<PathBuf>,
+    /// Normalized lookup keys (`abs_lookup_key`) of explicit write-through files that must reload
+    /// from disk during a full catalog rescan even if `(len, mtime_ns)` matches.
+    pub(super) forced_rehash_paths: HashSet<PathBuf>,
+    /// Bounded overflow fallback for `forced_rehash_paths`.
+    pub(super) force_rehash_all: bool,
     pub(super) pending_unreadable: HashMap<PathBuf, (PathBuf, Instant, u8)>,
     pub(super) git_meta_dirty: bool,
     pub(super) worktree_event_dirty: bool,
@@ -85,6 +106,16 @@ impl RepoHandle {
         self.dirty.lock().root_removed
     }
 
+    /// Marks the repository for a full catalog rescan (e.g. after external git drift).
+    pub(super) fn mark_full_rescan(&self) {
+        let mut d = self.dirty.lock();
+        d.full_rescan = true;
+        d.worktree_event_dirty = true;
+        d.git_meta_dirty = true;
+        d.dirty_paths.clear();
+        d.structural_dirty_paths.clear();
+    }
+
     /// Synchronously records write-through dirty paths right after `apply_edits` commits on disk.
     ///
     /// Invalidating AST cache and enqueueing dirty paths synchronously takes ~0.01 ms (zero disk
@@ -94,14 +125,22 @@ impl RepoHandle {
         if committed_paths.is_empty() {
             return;
         }
+        let mut saw_root = false;
         let normalized: Vec<PathBuf> = committed_paths
             .iter()
             .map(|p| {
                 let norm = normalize_event_path(p, &self.root);
-                self.ast_cache.invalidate_canonical_path(&norm);
+                if path_is_under_dir(&self.root, &norm) {
+                    saw_root = true;
+                } else {
+                    self.ast_cache.invalidate_canonical_path(&norm);
+                }
                 norm
             })
             .collect();
+        if saw_root {
+            self.ast_cache.invalidate_root(&self.root);
+        }
         self.enqueue_write_through_normalized(normalized);
     }
 
@@ -115,10 +154,24 @@ impl RepoHandle {
     fn enqueue_write_through_normalized(&self, normalized: Vec<PathBuf>) {
         let mut d = self.dirty.lock();
         d.worktree_event_dirty = true;
-        if d.full_rescan {
-            return;
-        }
         for norm in normalized {
+            if path_is_under_dir(&self.root, &norm) {
+                d.full_rescan = true;
+                d.git_meta_dirty = true;
+                d.dirty_paths.clear();
+                d.structural_dirty_paths.clear();
+                continue;
+            }
+            if !d.force_rehash_all {
+                d.forced_rehash_paths.insert(abs_lookup_key(&norm));
+                if d.forced_rehash_paths.len() > MAX_FORCED_REHASH_PATHS {
+                    d.force_rehash_all = true;
+                    d.forced_rehash_paths.clear();
+                }
+            }
+            if d.full_rescan {
+                continue;
+            }
             if norm
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -127,15 +180,15 @@ impl RepoHandle {
                 d.full_rescan = true;
                 d.dirty_paths.clear();
                 d.structural_dirty_paths.clear();
-                return;
+                continue;
             }
             d.structural_dirty_paths.insert(norm.clone());
             d.dirty_paths.insert(norm);
-        }
-        if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
-            d.full_rescan = true;
-            d.dirty_paths.clear();
-            d.structural_dirty_paths.clear();
+            if d.dirty_paths.len() > DIRTY_PATH_PROMOTE_THRESHOLD {
+                d.full_rescan = true;
+                d.dirty_paths.clear();
+                d.structural_dirty_paths.clear();
+            }
         }
     }
 

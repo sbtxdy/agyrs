@@ -315,6 +315,7 @@ const OWNED_SPAWN_LOOPS = new Map([
   ["agyrs-app/src/supervisor/mod.rs:run_proxy", "one host reader per proxy connection"],
   ["agyrs-app/src/supervisor/worker.rs:spawn_worker_reader", "one stream per worker generation"],
   ["agyrs-core/src/mcp_proto/mod.rs:run_with_output_shutdown", "one framed writer per transport"],
+  ["agyrs-lsp/src/transport.rs:spawn_stdin_writer", "one framed JSON-RPC writer per LSP child stdin"],
   ["agyrs-lsp/src/transport.rs:spawn_stdout_reader", "one framed JSON-RPC reader per LSP child stdout"],
   ["agyrs-lsp/src/transport.rs:spawn_stderr_reader", "one bounded ring stderr reader per LSP child"],
   ["agyrs-mcp/src/ipc/client.rs:notify_external_writes_in_dir", "finite invalidation chunks"],

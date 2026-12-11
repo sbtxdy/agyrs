@@ -22,10 +22,12 @@
 - **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换；`--hot-reload` 继承并预置客户端 `roots/list`、`active_roots` 与 `session_default_root`（新 worker 就绪即可跨兄弟根操作），关闭宽限期覆盖 IPC 取消回滚（6s）与串联排空链路（40s），存在未完成前沿调用或运行中作业时延迟切换；不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
 - **生命周期 Hooks 与热重启检查点**：支持 `SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 四个宿主 Hook 覆盖内置 `edit_file|write_file`（只读拦截、外部快照进统一 `PLUGIN_DATA` 检查点与首轮漂移提醒）；持久化检查点跨 `--hot-reload` 保留，仅临时内存/temp 测试检查点触发重置告警；Supervisor 独立写通道重构与冷建库异步取消暂缓。
 - **故意不兜底的窄竞态与 OS 边界**：
-  - 多工作区并发下全局检查点预算底线的跨工作区标签淘汰。
+  - 多工作区并发下全局检查点预算底线的跨工作区标签淘汰，以及 >7 天过期检查点清扫释放 `tx.lock` 到 `remove_dir_all` 的微秒重开并发窗口。
   - 冷启动 `job_start` 与内嵌 `ExecutionService::close` 的并发关闭竞态。
-  - Windows 上并发 `job_kill(discard: true)` 与 `log_read` 触发的 `STATUS_DELETE_PENDING`。
+  - Windows 上并发 `job_kill(discard: true)` 与 `log_read` 触发的 `STATUS_DELETE_PENDING`，以及 `policy.rs` 无锁读与原子 `rename` 写盘的微秒共享冲突。
   - Windows Restart Manager 查询文件锁（`file-locks`）时可能阻塞在内核或驱动持有的锁上。
+  - 独立进程 stdin EOF 后等待在途 `spawn_blocking` 排空、`apply_edits` 超 5s 取消宽限期后晚落盘漏发缓存通告，以及 MCP stdio 畸形截断超大 `Content-Length` 帧的流排空挂起。
+  - `plugin/hooks.template.json` matcher 锁定 Antigravity 内置工具 `edit_file|write_file`（与安装校验契约一致，不为兼容他家工具名改动模板）。
 
 ## 4. 明确接受的低频与理论边界
 

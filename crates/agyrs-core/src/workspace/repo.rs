@@ -1,10 +1,10 @@
 //! Per-repository live file catalog, in-memory content store, trigram index, and OS file watcher.
 
 use super::ast_cache::{FileAstCache, FileFingerprint};
-use super::repo_watch::RepoWatcher;
 pub use super::repo_watch::is_agy_transient_file;
 #[cfg(test)]
 pub(super) use super::repo_watch::{DirtyState, handle_notify_event};
+use super::repo_watch::{ForcedRehash, RepoWatcher};
 pub(super) use super::repo_watch::{
     abs_lookup_key, is_ephemeral_temp_dir, is_manifest_rel_path, normalize_event_path,
     path_is_under_dir, platform_path_key,
@@ -443,6 +443,8 @@ impl RepoHandle {
                 if !self.sync_in_flight.load(Ordering::Acquire)
                     && !dirty.full_rescan
                     && dirty.dirty_paths.is_empty()
+                    && dirty.forced_rehash_paths.is_empty()
+                    && !dirty.force_rehash_all
                     && !dirty.git_meta_dirty
                     && !dirty.worktree_event_dirty
                     && !unreadable_due
@@ -489,22 +491,27 @@ impl RepoHandle {
                 };
                 // Drain dirty flags queued prior to the initial walk while preserving any
                 // concurrent write-through or watcher events that arrive DURING the walk.
-                let (pre_git_meta_dirty, pre_worktree_event_dirty) = {
+                let (pre_git_meta_dirty, pre_worktree_event_dirty, pre_forced_rehash) = {
                     let mut d = self.dirty.lock();
                     d.full_rescan = false;
                     d.dirty_paths.clear();
                     d.structural_dirty_paths.clear();
+                    let forced_rehash = ForcedRehash {
+                        all: std::mem::take(&mut d.force_rehash_all),
+                        keys: std::mem::take(&mut d.forced_rehash_paths),
+                    };
                     let gm = d.git_meta_dirty;
                     let we = d.worktree_event_dirty;
                     d.git_meta_dirty = false;
                     d.worktree_event_dirty = false;
-                    (gm, we)
+                    (gm, we, forced_rehash)
                 };
                 self.full_catalog_sync_with_retries(
                     watcher_ok,
                     want_content,
                     &scopes,
                     &HashMap::new(),
+                    &pre_forced_rehash,
                 );
                 self.bump_dirty_generations(pre_git_meta_dirty, pre_worktree_event_dirty);
                 want_content
@@ -513,6 +520,7 @@ impl RepoHandle {
                     full_rescan: bool,
                     dirty_paths: std::collections::HashSet<PathBuf>,
                     structural_dirty_paths: std::collections::HashSet<PathBuf>,
+                    forced_rehash: ForcedRehash,
                     git_meta_dirty: bool,
                     worktree_event_dirty: bool,
                     restart_watcher: bool,
@@ -523,6 +531,10 @@ impl RepoHandle {
                     let fr = d.full_rescan;
                     let mut dp = std::mem::take(&mut d.dirty_paths);
                     let sp = std::mem::take(&mut d.structural_dirty_paths);
+                    let forced_rehash = ForcedRehash {
+                        all: std::mem::take(&mut d.force_rehash_all),
+                        keys: std::mem::take(&mut d.forced_rehash_paths),
+                    };
                     let gm = d.git_meta_dirty;
                     let we = d.worktree_event_dirty;
                     d.full_rescan = false;
@@ -553,6 +565,7 @@ impl RepoHandle {
                         full_rescan: fr,
                         dirty_paths: dp,
                         structural_dirty_paths: sp,
+                        forced_rehash,
                         git_meta_dirty: gm,
                         worktree_event_dirty: we,
                         restart_watcher: std::mem::take(&mut d.restart_watcher),
@@ -576,6 +589,7 @@ impl RepoHandle {
                         load,
                         &scopes,
                         &drained.due_unreadable_attempts,
+                        &drained.forced_rehash,
                     );
                     load
                 } else {
@@ -594,6 +608,7 @@ impl RepoHandle {
                                 load,
                                 &scopes,
                                 &drained.due_unreadable_attempts,
+                                &drained.forced_rehash,
                             );
                             ran_full = true;
                             updated_content = load;

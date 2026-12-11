@@ -251,44 +251,46 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
         .collect();
     let discover_deadline = Instant::now() + Duration::from_millis(150);
     let ack_deadline = Instant::now() + Duration::from_millis(250);
-    let mut effective_cwd = cwd.to_path_buf();
-    let mut effective_paths = path_strings;
-    let root = effective_cwd.clone();
-    let paths_for_narrow = effective_paths.clone();
+    let root = cwd.to_path_buf();
+    let paths_for_narrow = path_strings;
     let dir_override = runtime_dir_override.map(Path::to_path_buf);
     let discovery = tokio::task::spawn_blocking(move || {
-        let candidates = collect_candidates(&root, dir_override.as_deref());
-        if !candidates.is_empty() {
-            return (candidates, None);
+        let mut targets: Vec<(IpcCandidate, PathBuf, Vec<String>)> = Vec::new();
+        let mut seen: Vec<(Option<u32>, String)> = Vec::new();
+        for cand in collect_candidates(&root, dir_override.as_deref()) {
+            let dup = seen
+                .iter()
+                .any(|(pid, ep)| *pid == cand.pid && ep.eq_ignore_ascii_case(&cand.endpoint));
+            if !dup {
+                seen.push((cand.pid, cand.endpoint.clone()));
+                targets.push((cand, root.clone(), paths_for_narrow.clone()));
+            }
         }
         if let Some((narrow_cwd, narrow_paths)) = narrow_subworkspace_dir(&root, &paths_for_narrow)
         {
-            let narrow_candidates = collect_candidates(&narrow_cwd, dir_override.as_deref());
-            if !narrow_candidates.is_empty() {
-                return (narrow_candidates, Some((narrow_cwd, narrow_paths)));
+            for cand in collect_candidates(&narrow_cwd, dir_override.as_deref()) {
+                let dup = seen
+                    .iter()
+                    .any(|(pid, ep)| *pid == cand.pid && ep.eq_ignore_ascii_case(&cand.endpoint));
+                if !dup {
+                    seen.push((cand.pid, cand.endpoint.clone()));
+                    targets.push((cand, narrow_cwd.clone(), narrow_paths.clone()));
+                }
             }
         }
-        (candidates, None)
+        targets
     });
-    let Ok(Ok((candidates, narrowed))) =
-        tokio::time::timeout_at(discover_deadline, discovery).await
-    else {
+    let Ok(Ok(targets)) = tokio::time::timeout_at(discover_deadline, discovery).await else {
         return;
     };
-    if candidates.is_empty() {
+    if targets.is_empty() {
         return;
-    }
-    if let Some((narrow_cwd, narrow_paths)) = narrowed {
-        effective_cwd = narrow_cwd;
-        effective_paths = narrow_paths;
     }
     let connect_deadline = (Instant::now()
         + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS))
     .min(ack_deadline);
     let mut pending = tokio::task::JoinSet::new();
-    for candidate in candidates {
-        let cwd_owned = effective_cwd.clone();
-        let path_strings_owned = effective_paths.clone();
+    for (candidate, cwd_owned, path_strings_owned) in targets {
         pending.spawn(async move {
             const FALLBACK_CHUNK_SIZE: usize = 30;
             let single_frame = json!({
@@ -784,6 +786,8 @@ pub(crate) struct SessionAck {
     pub(crate) discovery_path: PathBuf,
     pub(crate) pid: u32,
     pub(crate) created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) endpoint: Option<String>,
 }
 
 fn session_ack_for(candidate: &IpcCandidate) -> Option<SessionAck> {
@@ -791,7 +795,21 @@ fn session_ack_for(candidate: &IpcCandidate) -> Option<SessionAck> {
         discovery_path: candidate.discovery_path.clone()?,
         pid: candidate.pid?,
         created_at_ms: candidate.created_at_ms,
+        endpoint: Some(candidate.endpoint.clone()),
     })
+}
+
+fn session_ack_matches(known: &SessionAck, candidate: &SessionAck) -> bool {
+    if known.pid != candidate.pid || known.created_at_ms != candidate.created_at_ms {
+        return false;
+    }
+    if let (Some(k_ep), Some(c_ep)) = (known.endpoint.as_deref(), candidate.endpoint.as_deref()) {
+        return k_ep.eq_ignore_ascii_case(c_ep);
+    }
+    known
+        .discovery_path
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&candidate.discovery_path.to_string_lossy())
 }
 
 /// Returns `true` while the acknowledging server still owns its discovery record and is alive.
@@ -806,6 +824,11 @@ pub(crate) fn session_ack_is_live(ack: &SessionAck) -> bool {
     if record.pid != ack.pid || record.created_at_ms != ack.created_at_ms {
         return false;
     }
+    if let Some(ref ep) = ack.endpoint
+        && !record.endpoint.eq_ignore_ascii_case(ep)
+    {
+        return false;
+    }
     super::owned_process_alive_hook().is_none_or(|is_alive| {
         is_alive(
             record.pid,
@@ -813,6 +836,36 @@ pub(crate) fn session_ack_is_live(ack: &SessionAck) -> bool {
             record.process_creation_100ns,
         )
     })
+}
+
+/// Returns `true` when the IPC runtime directory contains any live eligible server for
+/// `workspace_roots` that has not yet been acknowledged in `acknowledged`.
+pub(crate) fn has_unacknowledged_live_server(
+    workspace_roots: &[PathBuf],
+    acknowledged: &[SessionAck],
+    runtime_dir_override: Option<&Path>,
+) -> bool {
+    if workspace_roots.is_empty() || ipc_disabled_by_env() {
+        return false;
+    }
+    let (candidates, _) = collect_session_candidates(workspace_roots, runtime_dir_override);
+    let current_profile = super::current_ipc_build_profile();
+    candidates
+        .into_iter()
+        .filter(|c| {
+            c.build_profile
+                .as_deref()
+                .is_none_or(|p| p == current_profile)
+        })
+        .take(MAX_DISCOVERY_CANDIDATES)
+        .any(|cand| {
+            let Some(ack) = session_ack_for(&cand) else {
+                return false;
+            };
+            !acknowledged
+                .iter()
+                .any(|known| session_ack_matches(known, &ack))
+        })
 }
 
 /// Sends `RegisterSession` like [`notify_session_start`] and returns the servers that accepted it.

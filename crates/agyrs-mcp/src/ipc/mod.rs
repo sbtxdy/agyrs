@@ -2433,4 +2433,183 @@ mod tests {
         h_b.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn notify_external_writes_notifies_both_parent_and_subworkspace_resident_servers() {
+        use crate::ipc::client::notify_external_writes_in_dir;
+        use agyrs_core::paths::is_same_dir;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use tokio_util::sync::CancellationToken;
+
+        async fn spawn_mock_invalidate_peer(
+            tag: &str,
+            roots: &[PathBuf],
+            ipc_dir: &Path,
+            file_name: &str,
+        ) -> (
+            Arc<Mutex<Vec<Value>>>,
+            tokio::task::JoinHandle<()>,
+            CancellationToken,
+        ) {
+            let token = generate_session_token();
+            let pipe = format!(
+                r"\\.\pipe\agyrs-ipc-mock-{tag}-{}-{}",
+                std::process::id(),
+                &token[..12]
+            );
+            let first_pipe = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&pipe)
+                .expect("create mock pipe");
+            let rec = SessionDiscoveryRecord {
+                version: IPC_PROTOCOL_VERSION,
+                pid: std::process::id(),
+                endpoint: pipe.clone(),
+                token,
+                roots: roots
+                    .iter()
+                    .map(|r| canonicalize_best_effort(r).to_string_lossy().into_owned())
+                    .collect(),
+                roots_verified: true,
+                created_at_ms: now_unix_ms(),
+                process_creation_100ns: None,
+                build_profile: Some(current_ipc_build_profile().to_string()),
+            };
+            write_discovery_file_atomic(&ipc_dir.join(file_name), &rec)
+                .expect("write mock discovery");
+
+            let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let rec_clone = Arc::clone(&received);
+            let stop = CancellationToken::new();
+            let stop_clone = stop.clone();
+            let task = tokio::spawn(async move {
+                let mut current = first_pipe;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = stop_clone.cancelled() => break,
+                        res = current.connect() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let connected = current;
+                            let next = ServerOptions::new()
+                                .reject_remote_clients(true)
+                                .create(&pipe);
+                            let mut reader = BufReader::new(connected);
+                            if let Ok(Some(line)) = read_bounded_ndjson_line_buf(&mut reader, 65_536).await
+                                && let Ok(frame) = serde_json::from_str::<Value>(&line)
+                            {
+                                rec_clone.lock().push(frame);
+                                let mut stream = reader.into_inner();
+                                let _ = write_ndjson_value(
+                                    &mut stream,
+                                    &json!({"v": IPC_PROTOCOL_VERSION, "ok": true}),
+                                )
+                                .await;
+                            }
+                            match next {
+                                Ok(p) => current = p,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            (received, task, stop)
+        }
+
+        let base = short_ipc_test_base("parent-sub-inv");
+        let parent = base.join("parent");
+        let sub = parent.join("sub_repo");
+        let ipc_dir = base.join("rt");
+        let ipc_dir_dup = base.join("rt-dup");
+        fs::create_dir_all(sub.join(".git")).expect("mkdir sub/.git");
+        fs::create_dir_all(sub.join("src")).expect("mkdir sub/src");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        fs::create_dir_all(&ipc_dir_dup).expect("mkdir rt-dup");
+        let target_file = sub.join("src").join("lib.rs");
+        fs::write(&target_file, "pub fn touched() -> u32 { 1 }\n").expect("write lib.rs");
+
+        // 1. Separate parent-root and subworkspace-root resident servers both receive InvalidatePaths.
+        let (parent_frames, parent_task, parent_stop) = spawn_mock_invalidate_peer(
+            "parent",
+            std::slice::from_ref(&parent),
+            &ipc_dir,
+            "session-parent.json",
+        )
+        .await;
+        let (sub_frames, sub_task, sub_stop) = spawn_mock_invalidate_peer(
+            "sub",
+            std::slice::from_ref(&sub),
+            &ipc_dir,
+            "session-sub.json",
+        )
+        .await;
+
+        notify_external_writes_in_dir(&parent, std::slice::from_ref(&target_file), Some(&ipc_dir))
+            .await;
+
+        {
+            let pf = parent_frames.lock();
+            assert_eq!(pf.len(), 1, "parent server must receive 1 frame: {pf:?}");
+            assert_eq!(pf[0]["op"], json!(INVALIDATE_PATHS_OP));
+            assert!(is_same_dir(
+                Path::new(pf[0]["cwd"].as_str().expect("parent cwd")),
+                &parent
+            ));
+        }
+        {
+            let sf = sub_frames.lock();
+            assert_eq!(
+                sf.len(),
+                1,
+                "subworkspace server must also receive 1 frame: {sf:?}"
+            );
+            assert_eq!(sf[0]["op"], json!(INVALIDATE_PATHS_OP));
+            assert!(is_same_dir(
+                Path::new(sf[0]["cwd"].as_str().expect("sub cwd")),
+                &sub
+            ));
+            let paths = sf[0]["paths"].as_array().expect("sub paths array");
+            assert!(
+                paths
+                    .iter()
+                    .any(|p| p.as_str().is_some_and(|s| s.ends_with("lib.rs"))),
+                "unexpected sub paths: {paths:?}"
+            );
+        }
+
+        parent_stop.cancel();
+        sub_stop.cancel();
+        let _ = parent_task.await;
+        let _ = sub_task.await;
+
+        // 2. A single server advertising both parent and sub roots is deduplicated (notified once).
+        let (both_frames, both_task, both_stop) = spawn_mock_invalidate_peer(
+            "both",
+            &[parent.clone(), sub],
+            &ipc_dir_dup,
+            "session-both.json",
+        )
+        .await;
+        notify_external_writes_in_dir(
+            &parent,
+            std::slice::from_ref(&target_file),
+            Some(&ipc_dir_dup),
+        )
+        .await;
+        assert_eq!(
+            both_frames.lock().len(),
+            1,
+            "server matching both parent and sub roots must only be notified once"
+        );
+        both_stop.cancel();
+        let _ = both_task.await;
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

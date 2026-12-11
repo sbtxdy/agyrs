@@ -1256,6 +1256,13 @@ test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, che
   const discPath = join(state, 'ipc', `session-${client.proc.pid}.json`)
   await until(() => existsSync(discPath), 5000, 'missing IPC discovery file')
 
+  const warmBeforeEdit = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'text', pattern: 'pub fn ok' }],
+  })
+  assert.equal(Boolean(warmBeforeEdit.isError), false, text(warmBeforeEdit))
+  assert.match(text(warmBeforeEdit), /pub fn ok\(\) -> i32 \{ 1 \}/)
+
   const convId = 'conv-hooks-e2e'
   for (const guardedPath of [secretFile, gitConfig]) {
     const denyOut = spawnSync(executable, ['hook-pre-tool'], {
@@ -1298,6 +1305,21 @@ test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, che
   assert.equal(postOut.status, 0, postOut.stderr)
   assert.deepEqual(JSON.parse(postOut.stdout.trim()), {})
 
+  const postSearch = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'text', pattern: 'pub fn ok' }],
+  })
+  assert.equal(Boolean(postSearch.isError), false, text(postSearch))
+  assert.match(text(postSearch), /pub fn ok\(\) -> i32 \{/)
+  assert.doesNotMatch(text(postSearch), /-> i32 \{ 1 \}/)
+  const postRead = await call(client, 'read_slices', {
+    cwd: dir,
+    slices: [{ path: 'src/lib.rs' }],
+  })
+  assert.equal(Boolean(postRead.isError), false, text(postRead))
+  assert.match(text(postRead), /pub fn ok\(\) -> i32 \{/)
+  assert.doesNotMatch(text(postRead), /-> i32 \{ 1 \}/)
+
   const inv1 = spawnSync(executable, ['hook-pre-invocation'], {
     cwd: dir,
     env: isoEnv,
@@ -1335,6 +1357,8 @@ test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, che
   assert.deepEqual(JSON.parse(driftSeed.stdout.trim()), {})
 
   writeFileSync(join(gitRefsHeads, 'main'), '0000000000000000000000000000000000000002\n')
+  writeFileSync(libRs, 'pub fn drifted_after_git() -> i32 { 2 }\n')
+  writeFileSync(join(srcDir, 'drifted.rs'), 'pub fn drifted_extra_file() -> i32 { 3 }\n')
   const driftHit = spawnSync(executable, ['hook-pre-invocation'], {
     cwd: dir, env: isoEnv, encoding: 'utf8', windowsHide: true, timeout: 5000, input: driftInput,
   })
@@ -1344,6 +1368,90 @@ test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, che
     driftJson.injectSteps?.[0]?.systemMessage?.systemMessage || '',
     /External git\/workspace state changed/,
   )
+
+  const driftSearch = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [
+      { type: 'text', pattern: 'drifted_after_git' },
+      { type: 'text', pattern: 'drifted_extra_file' },
+    ],
+  })
+  assert.equal(Boolean(driftSearch.isError), false, text(driftSearch))
+  assert.match(text(driftSearch), /drifted_after_git/)
+  assert.match(text(driftSearch), /drifted_extra_file/)
+  const driftRead = await call(client, 'read_slices', {
+    cwd: dir,
+    slices: [{ path: 'src/lib.rs' }],
+  })
+  assert.equal(Boolean(driftRead.isError), false, text(driftRead))
+  assert.match(text(driftRead), /drifted_after_git/)
+
+  // Verify PreInvocation announces all safe multi-root workspace paths `[repoA, repoB]`.
+  const decoyDir = mkdtempSync(join(tmpdir(), 'agyrs-hooks-multi-decoy-'))
+  const repoA = mkdtempSync(join(tmpdir(), 'agyrs-hooks-multi-a-'))
+  const repoB = mkdtempSync(join(tmpdir(), 'agyrs-hooks-multi-b-'))
+  const multiState = mkdtempSync(join(tmpdir(), 'agyrs-hooks-multi-state-'))
+  writeFileSync(join(repoA, 'a.rs'), 'pub fn multi_root_alpha() -> i32 { 10 }\n')
+  writeFileSync(join(repoB, 'b.rs'), 'pub fn multi_root_beta() -> i32 { 20 }\n')
+  const multiClient = new NativeStdioMcpClient({ name: 'hooks-multi-root-e2e', version: '1' })
+  t.after(async () => {
+    try { await multiClient.close() } finally {
+      rmSync(decoyDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(repoA, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(repoB, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(multiState, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+  const multiEnv = buildIsolatedEnv(multiState, { AGYRS_NO_IPC: '0' })
+  await multiClient.connect({
+    command: executable,
+    args: ['mcp', '--ipc'],
+    cwd: decoyDir,
+    env: multiEnv,
+  })
+  const multiDiscPath = join(multiState, 'ipc', `session-${multiClient.proc.pid}.json`)
+  await until(() => existsSync(multiDiscPath), 5000, 'missing multi-root IPC discovery file')
+
+  const multiPreInv = spawnSync(executable, ['hook-pre-invocation'], {
+    cwd: repoA,
+    env: multiEnv,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5000,
+    input: JSON.stringify({
+      invocationNum: 0,
+      workspacePaths: [repoA, repoB],
+      conversationId: 'conv-multi-root-e2e',
+    }),
+  })
+  assert.equal(multiPreInv.status, 0, multiPreInv.stderr)
+  assert.deepEqual(JSON.parse(multiPreInv.stdout.trim()), {})
+
+  const normA = realpathSync.native(repoA).toLowerCase()
+  const normB = realpathSync.native(repoB).toLowerCase()
+  await until(() => {
+    if (!existsSync(multiDiscPath)) return false
+    try {
+      const rec = JSON.parse(readFileSync(multiDiscPath, 'utf8'))
+      if (!rec.roots_verified || !Array.isArray(rec.roots)) return false
+      const normRoots = rec.roots.map(r => realpathSync.native(r).toLowerCase())
+      return normRoots.includes(normA) && normRoots.includes(normB)
+    } catch {
+      return false
+    }
+  }, 5000, 'PreInvocation must announce both workspace roots [repoA, repoB] to resident MCP server')
+  const multiSearchA = await call(multiClient, 'batch_search', {
+    cwd: repoA,
+    queries: [{ type: 'text', pattern: 'multi_root_alpha' }],
+  })
+  assert.equal(Boolean(multiSearchA.isError), false, text(multiSearchA))
+  assert.match(text(multiSearchA), /multi_root_alpha/)
+  const multiSearchB = await call(multiClient, 'batch_search', {
+    cwd: repoB,
+    queries: [{ type: 'text', pattern: 'multi_root_beta' }],
+  })
+  assert.equal(Boolean(multiSearchB.isError), false, text(multiSearchB))
+  assert.match(text(multiSearchB), /multi_root_beta/)
 })
 
 test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + checkpoint rollback work end-to-end', options, async t => {

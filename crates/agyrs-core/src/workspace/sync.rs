@@ -7,6 +7,7 @@ use super::disk_cache::{
     self, DiskCacheEntry, DiskCacheWriteEntry, is_disk_cache_enabled, resolve_disk_cache_dir,
 };
 use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
+use super::repo_watch::ForcedRehash;
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
 use crate::paths::find_git_root;
 use rayon::prelude::*;
@@ -150,16 +151,32 @@ enum TrigramPlan {
     },
 }
 
+struct FullSyncOptions<'a> {
+    watcher_active: bool,
+    load_content: bool,
+    scopes: &'a [SearchContentScope],
+    due_attempts: &'a HashMap<PathBuf, u8>,
+    forced_rehash: &'a ForcedRehash,
+    explicit_cache_dir: Option<&'a std::path::Path>,
+}
+
 impl RepoHandle {
     /// Walks the repository in parallel and diff-merges into `RepoState`, preserving unchanged
-    /// `Arc<str>` texts and trigrams whenever `(len, mtime_ns)` is identical.
+    /// `Arc<str>` texts and trigrams whenever `(len, mtime_ns)` is identical and the path was not
+    /// explicitly marked for forced rehash via write-through.
     ///
     /// Phase 1 reads existing metadata/Arc handles under a shared read lock without mutating or
     /// draining the live `RepoState`; Phase 2 atomically commits the finished snapshot in a
     /// single write lock so concurrent readers never observe empty or half-built state.
     #[cfg(test)]
     pub(super) fn full_catalog_sync(&self, watcher_active: bool, load_content: bool) {
-        self.full_catalog_sync_with_retries(watcher_active, load_content, &[], &HashMap::new());
+        self.full_catalog_sync_with_retries(
+            watcher_active,
+            load_content,
+            &[],
+            &HashMap::new(),
+            &ForcedRehash::default(),
+        );
     }
 
     pub(super) fn full_catalog_sync_with_retries(
@@ -168,16 +185,19 @@ impl RepoHandle {
         load_content: bool,
         scopes: &[SearchContentScope],
         due_attempts: &HashMap<PathBuf, u8>,
+        forced_rehash: &ForcedRehash,
     ) {
-        self.full_catalog_sync_with_cache_dir(
+        self.full_catalog_sync_inner(FullSyncOptions {
             watcher_active,
             load_content,
             scopes,
             due_attempts,
-            None,
-        );
+            forced_rehash,
+            explicit_cache_dir: None,
+        });
     }
 
+    #[cfg(test)]
     pub(super) fn full_catalog_sync_with_cache_dir(
         &self,
         watcher_active: bool,
@@ -186,6 +206,26 @@ impl RepoHandle {
         due_attempts: &HashMap<PathBuf, u8>,
         explicit_cache_dir: Option<&std::path::Path>,
     ) {
+        let forced = ForcedRehash::default();
+        self.full_catalog_sync_inner(FullSyncOptions {
+            watcher_active,
+            load_content,
+            scopes,
+            due_attempts,
+            forced_rehash: &forced,
+            explicit_cache_dir,
+        });
+    }
+
+    fn full_catalog_sync_inner(&self, opts: FullSyncOptions<'_>) {
+        let FullSyncOptions {
+            watcher_active,
+            load_content,
+            scopes,
+            due_attempts,
+            forced_rehash,
+            explicit_cache_dir,
+        } = opts;
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
         let in_git_repo = find_git_root(&self.root).is_some();
         let walked = walk_workspace_catalog(&self.root, in_git_repo);
@@ -260,8 +300,9 @@ impl RepoHandle {
         let mut kept_budget_bytes = 0usize;
 
         for wf in walked.files {
+            let force_reload = forced_rehash.matches_path(&wf.abs_path);
             if let Some(old) = old_by_rel.remove(&wf.rel_posix) {
-                if old.fingerprint == wf.fingerprint {
+                if old.fingerprint == wf.fingerprint && !force_reload {
                     let (decode_kind, text) = if load_content {
                         if let Some(ref t) = old.text {
                             reused_with_text_count += 1;
@@ -322,6 +363,7 @@ impl RepoHandle {
                 let mut disk_decode = IndexedDecodeKind::Unloaded;
                 let mut disk_text: Option<Arc<str>> = None;
                 if load_content
+                    && !force_reload
                     && let Some(cached) = cached_by_rel.remove(&wf.rel_posix)
                     && cached.fingerprint == wf.fingerprint
                 {

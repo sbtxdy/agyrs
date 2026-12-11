@@ -1,10 +1,45 @@
-use crate::transport::LspTransport;
-use crate::types::{LspError, LspLanguage};
-use serde_json::Value;
+use crate::transport::{LspTransport, PublishedUriDiagnostics};
+use crate::types::{LspDetectedServer, LspError, LspLanguage};
+use serde_json::{Value, json};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 const CONTENT_MODIFIED_ERR: i64 = -32801;
+
+#[derive(Clone, Default)]
+pub(crate) struct StartCancelToken {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl StartCancelToken {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 pub(crate) fn ensure_alive(
     transport: &LspTransport,
@@ -275,6 +310,162 @@ pub(crate) async fn request_with_retry(
             Err(err) => return Err(err),
         }
     }
+}
+
+pub(crate) struct PublishedDiagWait<'a> {
+    pub(crate) uri: &'a str,
+    pub(crate) version: i64,
+    pub(crate) before_seq: u64,
+    pub(crate) recent_ws_change_seq: Option<u64>,
+    pub(crate) deadline: tokio::time::Instant,
+    pub(crate) timeout: Duration,
+}
+
+pub(crate) async fn wait_for_published_diagnostics(
+    transport: &LspTransport,
+    server_name: &str,
+    wait: PublishedDiagWait<'_>,
+) -> Result<PublishedUriDiagnostics, LspError> {
+    const CROSS_FILE_GRACE: Duration = Duration::from_millis(350);
+    const POST_PROGRESS_GRACE: Duration = Duration::from_millis(250);
+
+    let notify = transport.diag_notify();
+    let mut cross_file_grace = wait
+        .recent_ws_change_seq
+        .map(|_| (tokio::time::Instant::now() + CROSS_FILE_GRACE).min(wait.deadline));
+    let mut post_progress_extended = false;
+
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if transport.active_progress_count() > 0 {
+            match wait_for_progress_settle(
+                transport,
+                server_name,
+                wait.deadline,
+                Duration::from_millis(250),
+            )
+            .await?
+            {
+                ProgressSettle::TimedOut => {
+                    return Err(indexing_timeout("publishDiagnostics", wait.timeout));
+                }
+                ProgressSettle::Settled => {
+                    if wait.recent_ws_change_seq.is_some() && !post_progress_extended {
+                        post_progress_extended = true;
+                        cross_file_grace = Some(
+                            (tokio::time::Instant::now() + POST_PROGRESS_GRACE).min(wait.deadline),
+                        );
+                    }
+                }
+                ProgressSettle::IdleNoActivity => {}
+            }
+            continue;
+        }
+
+        if let Some(published) = transport.get_published_diagnostics(wait.uri)
+            && published.sequence > wait.before_seq
+            && published.version.is_none_or(|v| v >= wait.version)
+        {
+            let waiting_for_cross_file_refresh = wait
+                .recent_ws_change_seq
+                .is_some_and(|ws_seq| published.sequence <= ws_seq);
+            if !waiting_for_cross_file_refresh
+                || cross_file_grace.is_none_or(|grace| tokio::time::Instant::now() >= grace)
+            {
+                return Ok(published);
+            }
+        }
+
+        ensure_alive(
+            transport,
+            server_name,
+            "publishDiagnostics",
+            "exited before publishing diagnostics",
+        )?;
+
+        let now = tokio::time::Instant::now();
+        if now >= wait.deadline {
+            break;
+        }
+        let next_wake = match cross_file_grace {
+            Some(grace) if grace > now => grace.min(wait.deadline),
+            _ => wait.deadline,
+        };
+        let wait_dur = next_wake
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(250));
+        if !wait_dur.is_zero() {
+            let _ = tokio::time::timeout(wait_dur, notified).await;
+        }
+    }
+
+    Err(LspError::Timeout {
+        method: "publishDiagnostics".into(),
+        timeout_ms: timeout_ms(wait.timeout),
+    })
+}
+
+pub(crate) fn build_initialize_params(detected: &LspDetectedServer, root_uri: &str) -> Value {
+    let folder_name = detected
+        .project_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    let mut init_params = json!({
+        "processId": std::process::id(),
+        "clientInfo": { "name": "agyrs-lsp", "version": env!("CARGO_PKG_VERSION") },
+        "rootUri": root_uri,
+        "workspaceFolders": [{ "uri": root_uri, "name": folder_name }],
+        "capabilities": {
+            "general": {
+                "positionEncodings": ["utf-8", "utf-16"]
+            },
+            "window": {
+                "workDoneProgress": true
+            },
+            "workspace": {
+                "workspaceFolders": true,
+                "configuration": true,
+                "applyEdit": false,
+                "didChangeWatchedFiles": { "dynamicRegistration": false }
+            },
+            "textDocument": {
+                "synchronization": {
+                    "dynamicRegistration": false,
+                    "willSave": false,
+                    "willSaveWaitUntil": false,
+                    "didSave": true
+                },
+                "publishDiagnostics": {
+                    "versionSupport": true,
+                    "relatedInformation": false
+                },
+                "diagnostic": {
+                    "dynamicRegistration": false
+                },
+                "references": {
+                    "dynamicRegistration": false
+                },
+                "rename": {
+                    "dynamicRegistration": false,
+                    "prepareSupport": true,
+                    "prepareSupportDefaultBehavior": 1
+                }
+            }
+        }
+    });
+    if let Some(ref tsserver) = detected.tsserver_path
+        && let Some(obj) = init_params.as_object_mut()
+    {
+        obj.insert(
+            "initializationOptions".to_string(),
+            json!({ "tsserver": { "path": tsserver.to_string_lossy() } }),
+        );
+    }
+    init_params
 }
 
 pub(crate) fn timeout_ms(timeout: Duration) -> u64 {
