@@ -385,13 +385,23 @@ pub(super) fn align_readable(readable: u64, wide: bool, at_end: bool) -> u64 {
     }
 }
 
+pub(super) fn is_at_stream_end(
+    channel: &OutputChannel,
+    ch_readable: u64,
+    capped_readable: u64,
+) -> bool {
+    if capped_readable != ch_readable {
+        return false;
+    }
+    let (finished, total_bytes) = channel.finish_and_total_bytes();
+    (finished && ch_readable >= total_bytes)
+        || (channel.log_truncated() && ch_readable >= channel.readable_bytes())
+}
+
 fn readable_capped(channel: &OutputChannel, limit: Option<u64>) -> (u64, bool) {
     let ch_readable = channel_readable(channel);
     let readable = limit.map_or(ch_readable, |cap| cap.min(ch_readable));
-    (
-        readable,
-        (channel.is_finished() || channel.log_truncated()) && readable == ch_readable,
-    )
+    (readable, is_at_stream_end(channel, ch_readable, readable))
 }
 
 fn append_literal_line(candidate: &mut PendingLiteral, text: &str) -> bool {

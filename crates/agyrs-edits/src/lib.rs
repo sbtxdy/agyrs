@@ -461,15 +461,27 @@ async fn run_transaction(
         }
         let format_ws = batch.canon_base.clone();
         let extra_format_roots = services.extra_writable_dirs.to_vec();
-        let format_outcome = tokio::task::spawn_blocking(move || {
+        let cancel_bg = services.cancel.cloned();
+        let format_task = tokio::task::spawn_blocking(move || {
             crate::commit::formatter::format_planned_writes(
                 &mut active_plans,
                 &format_ws,
                 &extra_format_roots,
+                cancel_bg.as_ref(),
             );
             active_plans
-        })
-        .await;
+        });
+        let format_outcome = if let Some(cancel) = services.cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return cancelled_before_commit_output(verify_status, max_bytes);
+                }
+                res = format_task => res,
+            }
+        } else {
+            format_task.await
+        };
         active_plans = match format_outcome {
             Ok(plans) => plans,
             Err(join_err) => {

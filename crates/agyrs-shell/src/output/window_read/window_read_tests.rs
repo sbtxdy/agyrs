@@ -795,3 +795,275 @@ fn utf16le_min_offset_mid_surrogate_skips_orphaned_low_surrogate_without_replace
         assert_eq!(page.next_offset, 4);
     }
 }
+
+struct SpillDirGuard(std::path::PathBuf);
+
+impl SpillDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("agyrs-win-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp spill dir");
+        Self(dir)
+    }
+}
+
+impl Drop for SpillDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn concurrent_push_and_finish_across_multibyte_boundaries_never_emits_spurious_fffd() {
+    let utf8_expected = "head-你好世界-🚀-READY\n";
+    let utf8_raw = utf8_expected.as_bytes().to_vec();
+    let utf8_splits = [
+        "head-".len() + 1,
+        "head-".len() + 2,
+        "head-你好世界-".len() + 2,
+    ];
+
+    let u16_expected = "head-你好-🚀-READY\n";
+    let mut u16_raw = vec![0xFFu8, 0xFE];
+    for unit in u16_expected.encode_utf16() {
+        u16_raw.extend_from_slice(&unit.to_le_bytes());
+    }
+    let u16_splits = [
+        2 + "head-".encode_utf16().count() * 2 + 1,
+        2 + "head-你好-".encode_utf16().count() * 2 + 2,
+    ];
+
+    let gb_expected = "head-中文🚀-READY\n";
+    let gb_raw = GB18030.encode(gb_expected).0.into_owned();
+    let gb_splits = ["head-".len() + 1, "head-".len() + 4 + 2];
+
+    let cases: &[(StreamEncoding, &str, &[u8], &[usize])] = &[
+        (StreamEncoding::Auto, utf8_expected, &utf8_raw, &utf8_splits),
+        (StreamEncoding::Utf16Le, u16_expected, &u16_raw, &u16_splits),
+        (StreamEncoding::Gb18030, gb_expected, &gb_raw, &gb_splits),
+    ];
+
+    let spill_dir = SpillDirGuard::new("conc");
+    for &(encoding, expected, raw, splits) in cases {
+        for (spilled, memory_cap, spill_cap, rounds) in [
+            (false, 1024usize, 0u64, 48usize),
+            (true, 8usize, 64 * 1024u64, 12usize),
+        ] {
+            for &split_at in splits {
+                for round in 0..rounds {
+                    let ch = OutputChannel::with_config(ChannelConfig {
+                        encoding,
+                        strip_ansi: false,
+                        memory_cap,
+                        tail_capacity: 64,
+                        spill_cap,
+                        spill_dir: spilled.then(|| spill_dir.0.clone()),
+                        raw_tap: None,
+                    });
+                    ch.push(&raw[..split_at]);
+                    let barrier = std::sync::Barrier::new(2);
+                    let use_with_raw = !round.is_multiple_of(2);
+                    let page_cap = if round.is_multiple_of(3) { 9 } else { 64 };
+
+                    let rebuilt = std::thread::scope(|scope| {
+                        let writer = scope.spawn(|| {
+                            barrier.wait();
+                            ch.push(&raw[split_at..]);
+                            ch.finish();
+                        });
+                        barrier.wait();
+                        let mut cursor = 0u64;
+                        let mut out = String::new();
+                        loop {
+                            let page = if use_with_raw {
+                                let (page, raw_opt) = read_window_with_raw(&ch, cursor, page_cap);
+                                if let Some(captured) = raw_opt {
+                                    assert_eq!(
+                                        captured.len() as u64,
+                                        page.next_offset.saturating_sub(page.offset)
+                                    );
+                                }
+                                page
+                            } else {
+                                read_window_with_fallback(
+                                    &ch,
+                                    Some(cursor),
+                                    page_cap,
+                                    false,
+                                    false,
+                                    GB18030,
+                                )
+                            };
+                            assert!(
+                                !page.text.contains('\u{FFFD}'),
+                                "spurious U+FFFD under concurrent push+finish (enc={encoding:?}, spilled={spilled}, split={split_at}, round={round}): {page:?}"
+                            );
+                            assert!(page.readable_bytes <= page.total_bytes);
+                            assert!(page.next_offset <= page.readable_bytes);
+                            assert_eq!(page.offset, cursor);
+                            out.push_str(&page.text);
+                            let advanced = page.next_offset > cursor;
+                            cursor = page.next_offset;
+                            let (finished, final_total) = ch.finish_and_total_bytes();
+                            if finished && cursor == final_total {
+                                break;
+                            }
+                            if !advanced {
+                                std::thread::yield_now();
+                            }
+                        }
+                        writer.join().expect("writer thread");
+                        out
+                    });
+                    assert_eq!(
+                        rebuilt, expected,
+                        "lossless mismatch (enc={encoding:?}, spilled={spilled}, split={split_at}, round={round})"
+                    );
+                    ch.remove_spill_file();
+                }
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn output_channel_spill_chunked_paging_matches_whole_decode(
+        char_indices in proptest::collection::vec(0usize..10, 0..=96),
+        enc_idx in 0u8..3,
+        with_bom in any::<bool>(),
+        memory_cap in 1usize..=24,
+        chunk_sizes in proptest::collection::vec(1usize..=19, 1..=64),
+        page_cap in 1usize..=37,
+    ) {
+        const ALPHABET: [char; 10] = ['A', ' ', '\n', 'é', '中', '文', '啊', '不', '🚀', '😀'];
+        let text: String = char_indices.into_iter().map(|i| ALPHABET[i]).collect();
+        let encoding = match enc_idx {
+            0 => StreamEncoding::Auto,
+            1 => StreamEncoding::Utf16Le,
+            _ => StreamEncoding::Gb18030,
+        };
+        let mut raw = Vec::new();
+        match encoding {
+            StreamEncoding::Auto => {
+                if with_bom {
+                    raw.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                }
+                raw.extend_from_slice(text.as_bytes());
+            }
+            StreamEncoding::Utf16Le => {
+                if with_bom {
+                    raw.extend_from_slice(&[0xFF, 0xFE]);
+                }
+                for unit in text.encode_utf16() {
+                    raw.extend_from_slice(&unit.to_le_bytes());
+                }
+            }
+            StreamEncoding::Gb18030 => {
+                let (encoded, _, _) = GB18030.encode(&text);
+                raw.extend_from_slice(&encoded);
+            }
+        }
+        let reference = crate::output::encoding::decode_bytes_with_fallback(
+            &raw,
+            encoding,
+            true,
+            GB18030,
+        );
+        prop_assert_eq!(&reference, &text);
+
+        let spill_dir = SpillDirGuard::new("prop");
+        let ch = OutputChannel::with_config(ChannelConfig {
+            encoding,
+            strip_ansi: false,
+            memory_cap,
+            tail_capacity: 32,
+            spill_cap: 1024 * 1024,
+            spill_dir: Some(spill_dir.0.clone()),
+            raw_tap: None,
+        });
+
+        let mut live_cursor = 0u64;
+        let mut live_rebuilt = String::new();
+        let mut pushed = 0usize;
+        let mut chunk_idx = 0usize;
+        while pushed < raw.len() {
+            let step = chunk_sizes[chunk_idx % chunk_sizes.len()];
+            chunk_idx += 1;
+            let end = (pushed + step).min(raw.len());
+            ch.push(&raw[pushed..end]);
+            pushed = end;
+
+            loop {
+                let page = read_window_with_fallback(
+                    &ch,
+                    Some(live_cursor),
+                    page_cap,
+                    false,
+                    false,
+                    GB18030,
+                );
+                prop_assert!(page.spill_error.is_none());
+                prop_assert!(!page.log_truncated);
+                prop_assert!(!page.text.contains(char::REPLACEMENT_CHARACTER));
+                prop_assert_eq!(page.offset, live_cursor);
+                if page.next_offset <= live_cursor {
+                    break;
+                }
+                live_rebuilt.push_str(&page.text);
+                live_cursor = page.next_offset;
+            }
+        }
+        ch.finish();
+        if raw.len() > memory_cap {
+            prop_assert!(ch.spill_path().is_some());
+        }
+        while live_cursor < ch.total_bytes() {
+            let page = read_window_with_fallback(
+                &ch,
+                Some(live_cursor),
+                page_cap,
+                false,
+                false,
+                GB18030,
+            );
+            prop_assert!(page.next_offset > live_cursor);
+            prop_assert!(!page.text.contains(char::REPLACEMENT_CHARACTER));
+            prop_assert_eq!(page.offset, live_cursor);
+            live_rebuilt.push_str(&page.text);
+            live_cursor = page.next_offset;
+        }
+        prop_assert_eq!(&live_rebuilt, &reference);
+
+        let mut cursor = 0u64;
+        let mut rebuilt = String::new();
+        loop {
+            let page =
+                read_window_with_fallback(&ch, Some(cursor), page_cap, false, false, GB18030);
+            prop_assert!(page.spill_error.is_none());
+            prop_assert!(!page.log_truncated);
+            prop_assert_eq!(page.offset, cursor);
+            prop_assert!(page.next_offset <= page.total_bytes);
+            prop_assert!(page.readable_bytes <= page.total_bytes);
+            prop_assert!(!page.text.contains(char::REPLACEMENT_CHARACTER));
+            if cursor < page.total_bytes {
+                prop_assert!(page.next_offset > cursor);
+            }
+            rebuilt.push_str(&page.text);
+            cursor = page.next_offset;
+            let has_more = page.next_offset < page.total_bytes;
+            if has_more {
+                prop_assert!(page.truncated);
+            } else if page.offset == 0 {
+                prop_assert!(!page.truncated);
+            }
+            if !has_more {
+                break;
+            }
+        }
+        prop_assert_eq!(cursor, raw.len() as u64);
+        prop_assert_eq!(&rebuilt, &reference);
+        ch.remove_spill_file();
+    }
+}

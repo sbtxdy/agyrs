@@ -308,3 +308,64 @@ async fn api_impact_hint_recommends_analyze_diff_impact_and_keeps_cli_hint() {
         out.text
     );
 }
+
+#[tokio::test]
+async fn format_flag_cancels_promptly_without_mutating_disk() {
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TestDir::new("format-cancel");
+    let bin_dir = dir.path().join("node_modules").join(".bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir .bin");
+    fs::write(
+        bin_dir.join("biome.cmd"),
+        "@echo off\r\nping -n 15 127.0.0.1 >nul\r\n",
+    )
+    .expect("write slow biome.cmd");
+
+    let ts_path = dir.path().join("slow.ts");
+    fs::write(&ts_path, "export const v = 1;\n").expect("seed slow.ts");
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let trigger_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_apply_edits_with_services(
+            json!({
+                "format": true,
+                "edits": [{ "path": "slow.ts", "target": "v = 1", "replacement": "v = 2" }]
+            }),
+            dir.path(),
+            default_cfg(),
+            None,
+            EditServices {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("cancelled format: true edit must return promptly instead of waiting 10s");
+    let elapsed = started.elapsed();
+    trigger_task.await.expect("cancel trigger task");
+
+    assert!(elapsed < Duration::from_secs(3), "elapsed={elapsed:?}");
+    assert!(out.is_error, "expected cancelled error: {}", out.text);
+    assert!(
+        out.text.contains("[effects: none]"),
+        "expected [effects: none] tag: {}",
+        out.text
+    );
+    let state = out.structured_content.as_ref().expect("structured state");
+    assert_eq!(state["effects"], "none");
+    assert_eq!(
+        fs::read_to_string(&ts_path).expect("read slow.ts"),
+        "export const v = 1;\n"
+    );
+}

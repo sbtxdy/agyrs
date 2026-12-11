@@ -78,12 +78,12 @@ fn read_channel_raw_page_inner(
     capture_raw: bool,
 ) -> (RawWindowPage, u64, bool, Option<String>, Option<Vec<u8>>) {
     let cap = max_bytes.clamp(1, OUTPUT_CAP_BYTES);
-    let total_bytes = channel.total_bytes();
     let tail = from_tail || offset.is_none();
 
     let mut reader = RawReader::new(channel);
     let had_spill = reader.has_spill();
     let readable = reader.readable();
+    let (finished, total_bytes) = channel.finish_and_total_bytes();
     let requested = if tail {
         offset.unwrap_or_else(|| readable.saturating_sub(cap as u64))
     } else {
@@ -91,7 +91,7 @@ fn read_channel_raw_page_inner(
     };
     let opts = WindowSliceOpts {
         tail,
-        is_final: channel.is_finished() && readable == total_bytes && reader.error().is_none(),
+        is_final: finished && readable == total_bytes && reader.error().is_none(),
         min_offset: 0,
         fallback,
     };
@@ -352,12 +352,14 @@ fn read_window_with_fallback_encoding(
         && let Some(report) =
             detect_binary_stream(&channel.memory_head_range(0, BINARY_PROBE_BYTES), encoding)
     {
+        let readable_bytes = channel.readable_bytes();
+        let total_bytes = channel.total_bytes();
         return WindowPage {
             text: format_binary_placeholder(total_bytes, report),
             offset: 0,
             next_offset: total_bytes,
             total_bytes,
-            readable_bytes: channel.readable_bytes(),
+            readable_bytes,
             truncated: true,
             log_truncated: channel.log_truncated(),
             spill_error: channel.spill_error(),
@@ -421,7 +423,8 @@ pub(crate) fn read_head_preview_raw(
 ) -> RawWindowPage {
     let mem = channel.memory_head();
     let total = mem.len() as u64;
-    let is_final = channel.is_finished() && total == channel.total_bytes();
+    let (finished, total_bytes) = channel.finish_and_total_bytes();
+    let is_final = finished && total == total_bytes;
     let opts = WindowSliceOpts {
         tail: false,
         is_final,
@@ -459,18 +462,19 @@ fn read_retained_tail_raw_with_encoding(
     encoding_override: Option<StreamEncoding>,
 ) -> RawWindowPage {
     let encoding = encoding_override.unwrap_or_else(|| channel.encoding());
-    let total = channel.total_bytes();
-    if total == 0 {
-        let mut page = RawWindowPage::empty(0);
-        page.tail_ansi_mode = Some(AnsiMode::Normal);
-        return page;
-    }
     let effective_cap = cap.clamp(1, OUTPUT_CAP_BYTES);
     // Request the whole retained ring/head so we have look-behind bytes for encoding and ANSI recovery.
     let (mut base, raw_bytes) = channel.tail_raw_with_offset(usize::MAX);
+    if raw_bytes.is_empty() {
+        let mut page = RawWindowPage::empty(base);
+        page.tail_ansi_mode = Some(AnsiMode::Normal);
+        return page;
+    }
+    let tail_end = base.saturating_add(raw_bytes.len() as u64);
+    let (finished, total_bytes) = channel.finish_and_total_bytes();
     let skip = if encoding == StreamEncoding::Utf16Le && base % 2 == 1 {
         if raw_bytes.len() < 2 {
-            let mut page = RawWindowPage::empty(total);
+            let mut page = RawWindowPage::empty(tail_end);
             page.tail_ansi_mode = Some(AnsiMode::Normal);
             return page;
         }
@@ -480,10 +484,10 @@ fn read_retained_tail_raw_with_encoding(
         0usize
     };
     let raw_tail = &raw_bytes[skip..];
-    let requested = total.saturating_sub(effective_cap as u64).max(base);
+    let requested = tail_end.saturating_sub(effective_cap as u64).max(base);
     let opts = WindowSliceOpts {
         tail: true,
-        is_final: channel.is_finished(),
+        is_final: finished && tail_end == total_bytes,
         min_offset: base,
         fallback,
     };
@@ -497,7 +501,7 @@ fn read_retained_tail_raw_with_encoding(
         encoding,
         &mut read_fn,
         requested,
-        total,
+        tail_end,
         effective_cap,
         &opts,
     );
@@ -518,7 +522,7 @@ fn read_retained_tail_raw_with_encoding(
                 ..opts
             };
             scan_ansi_range(base.max(first), page.offset, |pos, chunk| {
-                dispatch_window_read(encoding, &mut read_fn, pos, total, chunk, &prefix_opts)
+                dispatch_window_read(encoding, &mut read_fn, pos, tail_end, chunk, &prefix_opts)
             })
             .mode
         }

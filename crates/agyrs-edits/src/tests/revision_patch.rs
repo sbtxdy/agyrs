@@ -1637,3 +1637,538 @@ async fn overwrite_emits_non_blocking_truncation_warning_without_false_positives
         fresh.text
     );
 }
+
+#[tokio::test]
+async fn codex_patch_anchors_bound_single_line_blocks_decls_col0_trivia_and_md_fences() {
+    let dir = TestDir::new("codex-anchor-bounds-and-fences");
+
+    // 1. Single-line closed block `impl A {}` stays bounded to its own row and never leaks into `impl B`.
+    let single_block = dir.path().join("single_block.rs");
+    let single_block_src = concat!(
+        "struct A;\n",
+        "struct B;\n",
+        "impl A {}\n",
+        "impl B {\n",
+        "    fn f() {\n",
+        "        same();\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&single_block, single_block_src).expect("seed single_block.rs");
+    let leak_block = apply(
+        &dir,
+        json!({
+            "path": "single_block.rs",
+            "patch": "@@ impl A\n-        same();\n+        oops();\n"
+        }),
+    )
+    .await;
+    assert!(
+        leak_block.is_error && leak_block.text.contains("within patch anchor 'impl A'"),
+        "single-line `impl A {{}}` must not leak into impl B: {}",
+        leak_block.text
+    );
+    assert_eq!(
+        fs::read_to_string(&single_block).expect("read single_block.rs"),
+        single_block_src
+    );
+    let edit_self_block = apply(
+        &dir,
+        json!({
+            "path": "single_block.rs",
+            "patch": "@@ impl A\n-impl A {}\n+impl A { fn ok() {} }\n"
+        }),
+    )
+    .await;
+    assert!(
+        !edit_self_block.is_error,
+        "editing the single-line anchor line itself must still succeed: {}",
+        edit_self_block.text
+    );
+
+    // 2. Single-line declaration `fn work();` stays bounded to its own row; forward decl + def resolves def uniquely.
+    let trait_file = dir.path().join("decl.rs");
+    let trait_src = "trait T {\n    fn work();\n    fn other() {\n        same();\n    }\n}\n";
+    fs::write(&trait_file, trait_src).expect("seed decl.rs");
+    let leak_decl = apply(
+        &dir,
+        json!({
+            "path": "decl.rs",
+            "patch": "@@ fn work();\n-        same();\n+        oops();\n"
+        }),
+    )
+    .await;
+    assert!(
+        leak_decl.is_error && leak_decl.text.contains("within patch anchor 'fn work();'"),
+        "declaration `fn work();` must not leak into sibling method: {}",
+        leak_decl.text
+    );
+    assert_eq!(
+        fs::read_to_string(&trait_file).expect("read decl.rs"),
+        trait_src
+    );
+
+    let fwd_c = dir.path().join("fwd.c");
+    fs::write(
+        &fwd_c,
+        "void alpha();\nvoid alpha() {\n    same();\n}\nvoid beta() {\n    same();\n}\n",
+    )
+    .expect("seed fwd.c");
+    let fwd_ok = apply(
+        &dir,
+        json!({
+            "path": "fwd.c",
+            "patch": "@@ void alpha()\n-    same();\n+    alpha_done();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !fwd_ok.is_error,
+        "forward declaration + definition must still resolve alpha uniquely: {}",
+        fwd_ok.text
+    );
+    assert_eq!(
+        fs::read_to_string(&fwd_c).expect("read fwd.c"),
+        "void alpha();\nvoid alpha() {\n    alpha_done();\n}\nvoid beta() {\n    same();\n}\n"
+    );
+
+    // 3. Brace-headed block with col-0 `#ifdef`/`#endif` or `// TODO` stays bounded to its own closing `}`.
+    let ifdef_c = dir.path().join("ifdef.c");
+    fs::write(
+        &ifdef_c,
+        concat!(
+            "void alpha() {\n",
+            "#ifdef DEBUG\n",
+            "    same();\n",
+            "#endif\n",
+            "    tail();\n",
+            "}\n",
+            "void beta() {\n",
+            "    same();\n",
+            "    tail();\n",
+            "}\n",
+        ),
+    )
+    .expect("seed ifdef.c");
+    let ifdef_ok = apply(
+        &dir,
+        json!({
+            "path": "ifdef.c",
+            "patch": "@@ void alpha()\n-    same();\n+    alpha_debug();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !ifdef_ok.is_error,
+        "col-0 #ifdef inside brace header must stay bounded to alpha: {}",
+        ifdef_ok.text
+    );
+    let after_endif_ok = apply(
+        &dir,
+        json!({
+            "path": "ifdef.c",
+            "patch": "@@ void alpha()\n-    tail();\n+    alpha_tail();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !after_endif_ok.is_error,
+        "lines after col-0 #endif inside brace header must stay inside alpha: {}",
+        after_endif_ok.text
+    );
+    assert_eq!(
+        fs::read_to_string(&ifdef_c).expect("read ifdef.c"),
+        concat!(
+            "void alpha() {\n",
+            "#ifdef DEBUG\n",
+            "    alpha_debug();\n",
+            "#endif\n",
+            "    alpha_tail();\n",
+            "}\n",
+            "void beta() {\n",
+            "    same();\n",
+            "    tail();\n",
+            "}\n",
+        )
+    );
+
+    let todo_rs = dir.path().join("todo.rs");
+    fs::write(
+        &todo_rs,
+        "fn alpha() {\n// TODO: refactor\n    same();\n}\nfn beta() {\n    same();\n}\n",
+    )
+    .expect("seed todo.rs");
+    let todo_ok = apply(
+        &dir,
+        json!({
+            "path": "todo.rs",
+            "patch": "@@ fn alpha()\n-    same();\n+    alpha_clean();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !todo_ok.is_error,
+        "col-0 // TODO inside brace header must stay bounded to alpha: {}",
+        todo_ok.text
+    );
+    assert_eq!(
+        fs::read_to_string(&todo_rs).expect("read todo.rs"),
+        "fn alpha() {\n// TODO: refactor\n    alpha_clean();\n}\nfn beta() {\n    same();\n}\n"
+    );
+
+    let empty_todo_rs = dir.path().join("empty_todo.rs");
+    fs::write(
+        &empty_todo_rs,
+        "fn alpha() {\n// TODO: empty\n}\nfn beta() {\n    same();\n}\n",
+    )
+    .expect("seed empty_todo.rs");
+    let empty_leak = apply(
+        &dir,
+        json!({
+            "path": "empty_todo.rs",
+            "patch": "@@ fn alpha()\n-    same();\n+    oops();\n"
+        }),
+    )
+    .await;
+    assert!(
+        empty_leak.is_error && empty_leak.text.contains("within patch anchor 'fn alpha()'"),
+        "trivia-only brace block must not leak into beta: {}",
+        empty_leak.text
+    );
+
+    // 4. Flat comment label anchor `@@ // section A` keeps existing proximity disambiguation.
+    let flat_rs = dir.path().join("flat.rs");
+    let flat_src = format!(
+        "// section A\nsame();\n{}// section B\nsame();\n",
+        "// pad\n".repeat(35)
+    );
+    fs::write(&flat_rs, &flat_src).expect("seed flat.rs");
+    let flat_ok = apply(
+        &dir,
+        json!({
+            "path": "flat.rs",
+            "patch": "@@ // section A\n-same();\n+section_a_done();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !flat_ok.is_error,
+        "flat comment header anchor must keep working: {}",
+        flat_ok.text
+    );
+    assert!(
+        fs::read_to_string(&flat_rs)
+            .expect("read flat.rs")
+            .starts_with("// section A\nsection_a_done();\n")
+    );
+
+    // 5. Markdown heading anchors ignore `# ...` comments inside ``` and ~~~ fenced code blocks.
+    let md_file = dir.path().join("guide.md");
+    fs::write(
+        &md_file,
+        concat!(
+            "## Alpha\n",
+            "```bash\n",
+            "# bash comment\n",
+            "## Fake heading inside backtick fence\n",
+            "```\n",
+            "~~~python\n",
+            "# python comment\n",
+            "## Fake heading inside tilde fence\n",
+            "~~~\n",
+            "status: draft\n",
+            "\n",
+            "## Beta\n",
+            "status: draft\n",
+        ),
+    )
+    .expect("seed guide.md");
+    let md_ok = apply(
+        &dir,
+        json!({
+            "path": "guide.md",
+            "patch": "@@ ## Alpha\n-status: draft\n+status: final\n"
+        }),
+    )
+    .await;
+    assert!(
+        !md_ok.is_error,
+        "markdown heading anchor must skip fenced code comments: {}",
+        md_ok.text
+    );
+    let md_after = fs::read_to_string(&md_file).expect("read guide.md");
+    assert!(
+        md_after.contains("~~~\nstatus: final\n\n## Beta\nstatus: draft\n"),
+        "expected only Alpha section updated:\n{md_after}"
+    );
+}
+
+#[tokio::test]
+async fn patch_ignore_indentation_picks_min_indent_base_for_python_continuation_and_closer() {
+    let dir = TestDir::new("patch-py-min-indent-base");
+    let py_file = dir.path().join("job.py");
+    fs::write(
+        &py_file,
+        concat!(
+            "def run():\n",
+            "    call(\n",
+            "      old_arg,\n",
+            "    )\n",
+            "    return 1\n",
+        ),
+    )
+    .expect("seed job.py");
+
+    let two_space_patch = concat!(
+        "@@ def run():\n",
+        "   call(\n",
+        "-    old_arg,\n",
+        "-  )\n",
+        "+    new_arg,\n",
+        "+  )\n",
+        "   return 1\n",
+    );
+    let out = apply(
+        &dir,
+        json!({
+            "path": "job.py",
+            "patch": two_space_patch,
+            "ignore_indentation": true
+        }),
+    )
+    .await;
+    assert!(
+        !out.is_error && out.text.contains("[indent-adjusted]"),
+        "python continuation reindent patch failed: {}",
+        out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&py_file).expect("read job.py"),
+        concat!(
+            "def run():\n",
+            "    call(\n",
+            "        new_arg,\n",
+            "    )\n",
+            "    return 1\n",
+        )
+    );
+}
+
+#[tokio::test]
+async fn count_free_patch_allows_sql_lua_comment_deletions_followed_by_plus_additions() {
+    let dir = TestDir::new("count-free-sql-lua-dashes");
+
+    // 1. Inline `- -- old` immediately followed by `+ ++ new` inside a count-free hunk.
+    let sql_file = dir.path().join("query.sql");
+    fs::write(&sql_file, "SELECT 1;\n-- old\nSELECT 2;\n").expect("seed query.sql");
+    let sql_out = apply(
+        &dir,
+        json!({
+            "path": "query.sql",
+            "patch": "@@\n SELECT 1;\n--- old\n+++ new\n SELECT 2;\n"
+        }),
+    )
+    .await;
+    assert!(
+        !sql_out.is_error,
+        "count-free SQL `- -- old` / `+ ++ new` must not trigger multi-file error: {}",
+        sql_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&sql_file).expect("read query.sql"),
+        "SELECT 1;\n++ new\nSELECT 2;\n"
+    );
+
+    // 2. Internal blank line + `- -- old` / `+ ++ new` directly preceding a second `@@ <anchor>` hunk.
+    let lua_file = dir.path().join("script.lua");
+    fs::write(
+        &lua_file,
+        "local function a()\n\n-- old\nend\nlocal function b()\n    old_b()\nend\n",
+    )
+    .expect("seed script.lua");
+    let lua_patch = concat!(
+        "@@ local function a()\n",
+        " local function a()\n",
+        "\n",
+        "--- old\n",
+        "+++ new\n",
+        "@@ local function b()\n",
+        "-    old_b()\n",
+        "+    new_b()\n",
+    );
+    let lua_out = apply(&dir, json!({"path": "script.lua", "patch": lua_patch})).await;
+    assert!(
+        !lua_out.is_error,
+        "count-free Lua `- -- old` / `+ ++ new` before next hunk must succeed: {}",
+        lua_out.text
+    );
+    assert_eq!(
+        fs::read_to_string(&lua_file).expect("read script.lua"),
+        "local function a()\n\n++ new\nend\nlocal function b()\n    new_b()\nend\n"
+    );
+
+    // 3. Genuine multi-file sections remain rejected with `multiple file sections`.
+    for multi_patch in [
+        "@@\n-SELECT 1;\n+SELECT 9;\n--- a/other.sql\n+++ b/other.sql\n@@\n-x\n+y\n",
+        "@@\n-SELECT 1;\n+SELECT 9;\n\n--- a/other.sql\n+++ b/other.sql\n@@ fn x()\n-x\n+y\n",
+        "@@\n-SELECT 1;\n+SELECT 9;\ndiff --git a/other.sql b/other.sql\n--- a/other.sql\n+++ b/other.sql\n@@\n-x\n+y\n",
+    ] {
+        let err = apply(&dir, json!({"path": "query.sql", "patch": multi_patch})).await;
+        assert!(
+            err.is_error && err.text.contains("multiple file sections"),
+            "expected multi-file rejection for {multi_patch:?}, got: {}",
+            err.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_patch_anchors_handle_multiline_headers_allman_returns_and_empty_if_else() {
+    let dir = TestDir::new("codex-anchor-multiline-headers");
+
+    // 1. Multiline C `for` header ending with `;` must not collapse to line 1.
+    let c_file = dir.path().join("loop.c");
+    fs::write(
+        &c_file,
+        "void f(int n) {\n    for (int i = 0;\n         i < n;\n         i++) {\n        work(i);\n    }\n}\n",
+    )
+    .expect("seed loop.c");
+    let c_out = apply(
+        &dir,
+        json!({
+            "path": "loop.c",
+            "patch": "@@ for (int i = 0;\n-        work(i);\n+        run(i);\n"
+        }),
+    )
+    .await;
+    assert!(
+        !c_out.is_error,
+        "multiline for header failed: {}",
+        c_out.text
+    );
+    assert!(
+        fs::read_to_string(&c_file)
+            .expect("read")
+            .contains("run(i);")
+    );
+
+    // 2. Allman-style function with `{ ok: boolean }` return type on header line.
+    let ts_allman = dir.path().join("allman.ts");
+    fs::write(
+        &ts_allman,
+        "function make(): { ok: boolean }\n{\n    return { ok: false };\n}\n",
+    )
+    .expect("seed allman.ts");
+    let ts_allman_out = apply(
+        &dir,
+        json!({
+            "path": "allman.ts",
+            "patch": "@@ function make(): { ok: boolean }\n-    return { ok: false };\n+    return { ok: true };\n"
+        }),
+    )
+    .await;
+    assert!(
+        !ts_allman_out.is_error,
+        "Allman header with inline object return type failed: {}",
+        ts_allman_out.text
+    );
+    assert!(
+        fs::read_to_string(&ts_allman)
+            .expect("read")
+            .contains("ok: true")
+    );
+
+    // 3. Multiline signatures with trailing comment, Promise<...>, Rust impl<T>, and `}) {`.
+    let sigs = dir.path().join("sigs.rs");
+    fs::write(
+        &sigs,
+        concat!(
+            "fn alpha(\n    a: i32,\n) { // open\n    old_a();\n}\n",
+            "impl<\n    T,\n> Foo<T> {\n    fn m() { old_m(); }\n}\n",
+        ),
+    )
+    .expect("seed sigs.rs");
+    let sigs_out = apply(
+        &dir,
+        json!({
+            "path": "sigs.rs",
+            "patch": "@@ fn alpha(\n-    old_a();\n+    new_a();\n@@ impl<\n-    fn m() { old_m(); }\n+    fn m() { new_m(); }\n"
+        }),
+    )
+    .await;
+    assert!(
+        !sigs_out.is_error,
+        "multiline headers failed: {}",
+        sigs_out.text
+    );
+    let sigs_after = fs::read_to_string(&sigs).expect("read sigs.rs");
+    assert!(sigs_after.contains("new_a();") && sigs_after.contains("new_m();"));
+
+    let ts_sigs = dir.path().join("ts_sigs.ts");
+    fs::write(
+        &ts_sigs,
+        concat!(
+            "function load(\n    a: number,\n): Promise<\n    string\n> {\n    return old_load();\n}\n",
+            "export function cfg(opts: {\n    url: string;\n}) {\n    return old_cfg();\n}\n",
+        ),
+    )
+    .expect("seed ts_sigs.ts");
+    let ts_out = apply(
+        &dir,
+        json!({
+            "path": "ts_sigs.ts",
+            "patch": "@@ function load(\n-    return old_load();\n+    return new_load();\n@@ export function cfg(opts: {\n-    return old_cfg();\n+    return new_cfg();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !ts_out.is_error,
+        "TS multiline signatures failed: {}",
+        ts_out.text
+    );
+    let ts_after = fs::read_to_string(&ts_sigs).expect("read ts_sigs.ts");
+    assert!(ts_after.contains("new_load()") && ts_after.contains("new_cfg()"));
+
+    // 4. Empty `if cond {\n} else {` stays bounded to the if/else block and never leaks to `fn g()`.
+    let empty_if = dir.path().join("empty_if.rs");
+    let empty_if_src = concat!(
+        "fn f(cond: bool) {\n",
+        "    if cond {\n",
+        "    } else {\n",
+        "        work();\n",
+        "    }\n",
+        "}\n",
+        "fn g() {\n",
+        "    other_only();\n",
+        "}\n",
+    );
+    fs::write(&empty_if, empty_if_src).expect("seed empty_if.rs");
+    let leak_err = apply(
+        &dir,
+        json!({
+            "path": "empty_if.rs",
+            "patch": "@@ if cond {\n-    other_only();\n+    hijacked();\n"
+        }),
+    )
+    .await;
+    assert!(
+        leak_err.is_error,
+        "empty `if {{ }} else {{` must not leak into `fn g()`: {}",
+        leak_err.text
+    );
+    assert_eq!(fs::read_to_string(&empty_if).expect("read"), empty_if_src);
+
+    let in_else = apply(
+        &dir,
+        json!({
+            "path": "empty_if.rs",
+            "patch": "@@ if cond {\n-        work();\n+        updated();\n"
+        }),
+    )
+    .await;
+    assert!(
+        !in_else.is_error,
+        "edit inside else branch should succeed: {}",
+        in_else.text
+    );
+}

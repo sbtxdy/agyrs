@@ -2087,4 +2087,47 @@ mod tests {
         assert_eq!(hydrated.len(), 1, "{hydrated:?}");
         assert!(hydrated[0].contains("src/real.rs:1"), "{hydrated:?}");
     }
+
+    #[test]
+    fn normalize_raw_path_decodes_non_drive_file_uris_strips_query_fragment_and_rejects_bad_escapes()
+     {
+        assert_eq!(
+            normalize_raw_path("file:///workspace/my%20app/src/%E4%B8%AD%E6%96%87.ts"),
+            Some("/workspace/my app/src/中文.ts".to_string())
+        );
+        assert_eq!(
+            normalize_raw_path("file:///workspace/my%20app/src/index.ts?t=12345#L10"),
+            Some("/workspace/my app/src/index.ts".to_string())
+        );
+        assert_eq!(
+            normalize_raw_path("file:///workspace/app.js#section?ignored=1"),
+            Some("/workspace/app.js".to_string())
+        );
+        assert_eq!(
+            normalize_raw_path("FILE:///workspace/my%20dir/a.rs?v=1"),
+            Some("/workspace/my dir/a.rs".to_string())
+        );
+        assert_eq!(
+            normalize_raw_path("file:///D:/my%20repo/src/lib.rs?v=1#top"),
+            Some(r"D:\my repo\src\lib.rs".to_string())
+        );
+
+        for rejected in [
+            "file:///workspace/a%00b.rs",
+            "file:///workspace/a\0b.rs",
+            "file:///workspace/a%2Fb.rs",
+            "file:///workspace/a%2fb.rs",
+            "file:///workspace/a%5Cb.rs",
+            "file:///workspace/a%5cb.rs",
+            "file:///workspace/bad%2",
+            "file:///?query=only",
+            "file:///#frag",
+        ] {
+            assert_eq!(
+                normalize_raw_path(rejected),
+                None,
+                "expected normalize_raw_path to reject {rejected:?}"
+            );
+        }
+    }
 }

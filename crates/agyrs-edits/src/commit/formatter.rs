@@ -12,9 +12,11 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FORMATTER_TIMEOUT: Duration = Duration::from_secs(10);
+const FORMATTER_IO_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_FORMATTER_STDERR_BYTES: u64 = 8 * 1024;
 const MAX_FORMAT_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_EDITION_ANCESTOR_DEPTH: usize = 16;
@@ -346,12 +348,53 @@ fn kill_process_tree_sync(pid: u32) {
         .output();
 }
 
-fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+enum ChildWaitOutcome {
+    Exited(ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+struct RunCommandOptions<'a> {
+    timeout: Duration,
+    drain_timeout: Duration,
+    cancel: Option<&'a CancellationToken>,
+}
+
+fn format_timeout_label(timeout: Duration) -> String {
+    if timeout >= Duration::from_secs(1) && timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn recv_bounded<T>(rx: Option<std::sync::mpsc::Receiver<T>>, deadline: Instant) -> Option<T> {
+    let rx = rx?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        rx.try_recv().ok()
+    } else {
+        rx.recv_timeout(remaining).ok()
+    }
+}
+
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<ChildWaitOutcome> {
     let deadline = Instant::now() + timeout;
     let mut backoff = Duration::from_millis(2);
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
+            return Ok(ChildWaitOutcome::Exited(status));
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let pid = child.id();
+            kill_process_tree_sync(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(ChildWaitOutcome::Cancelled);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -359,7 +402,7 @@ fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<O
             kill_process_tree_sync(pid);
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(None);
+            return Ok(ChildWaitOutcome::TimedOut);
         }
         let sleep_for = backoff.min(deadline.saturating_duration_since(now));
         std::thread::sleep(sleep_for);
@@ -373,7 +416,33 @@ fn run_single_command(
     label: &str,
     workspace_root: &Path,
     utf8_input: &str,
+    cancel: Option<&CancellationToken>,
 ) -> Result<RunFormatterResult, io::Error> {
+    run_single_command_with_options(
+        program,
+        args,
+        label,
+        workspace_root,
+        utf8_input,
+        RunCommandOptions {
+            timeout: FORMATTER_TIMEOUT,
+            drain_timeout: FORMATTER_IO_DRAIN_TIMEOUT,
+            cancel,
+        },
+    )
+}
+
+fn run_single_command_with_options(
+    program: &OsString,
+    args: &[OsString],
+    label: &str,
+    workspace_root: &Path,
+    utf8_input: &str,
+    options: RunCommandOptions<'_>,
+) -> Result<RunFormatterResult, io::Error> {
+    if options.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(RunFormatterResult::Skipped(format!("{label} cancelled")));
+    }
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(workspace_root)
@@ -388,40 +457,60 @@ fn run_single_command(
     let stderr_pipe = child.stderr.take();
 
     let stdin_bytes = utf8_input.as_bytes().to_vec();
-    let stdin_handle = stdin_pipe.map(|mut pipe| {
+    let stdin_rx = stdin_pipe.map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = pipe.write_all(&stdin_bytes);
             let _ = pipe.flush();
-        })
+            drop(pipe);
+            let _ = tx.send(());
+        });
+        rx
     });
-    let stdout_handle = stdout_pipe.map(|pipe| {
+    let stdout_rx = stdout_pipe.map(|pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.take(MAX_EDIT_FILE_BYTES + 1).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
-    let stderr_handle = stderr_pipe.map(|pipe| {
+    let stderr_rx = stderr_pipe.map(|pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.take(MAX_FORMATTER_STDERR_BYTES).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
 
-    let wait_res = wait_child_with_timeout(&mut child, FORMATTER_TIMEOUT);
-    if let Some(handle) = stdin_handle {
-        let _ = handle.join();
-    }
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let wait_res = wait_child_with_timeout(&mut child, options.timeout, options.cancel);
+    let drain_deadline = Instant::now() + options.drain_timeout;
 
     match wait_res {
-        Ok(Some(status)) if status.success() => {
+        Ok(ChildWaitOutcome::Cancelled) => {
+            Ok(RunFormatterResult::Skipped(format!("{label} cancelled")))
+        }
+        Ok(ChildWaitOutcome::TimedOut) => {
+            let _ = recv_bounded(stdout_rx, drain_deadline);
+            let _ = recv_bounded(stderr_rx, drain_deadline);
+            let _ = recv_bounded(stdin_rx, drain_deadline);
+            Ok(RunFormatterResult::Skipped(format!(
+                "{label} timed out after {}",
+                format_timeout_label(options.timeout)
+            )))
+        }
+        Ok(ChildWaitOutcome::Exited(status)) if status.success() => {
+            let stdout = recv_bounded(stdout_rx, drain_deadline);
+            let _ = recv_bounded(stderr_rx, drain_deadline);
+            let _ = recv_bounded(stdin_rx, drain_deadline);
+            let Some(stdout) = stdout else {
+                return Ok(RunFormatterResult::Skipped(format!(
+                    "{label} stdout drain timed out"
+                )));
+            };
             if stdout.is_empty() {
                 Ok(RunFormatterResult::Skipped(format!(
                     "{label} returned empty stdout"
@@ -434,7 +523,10 @@ fn run_single_command(
                 Ok(RunFormatterResult::Formatted(stdout))
             }
         }
-        Ok(Some(status)) => {
+        Ok(ChildWaitOutcome::Exited(status)) => {
+            let stderr = recv_bounded(stderr_rx, drain_deadline).unwrap_or_default();
+            let _ = recv_bounded(stdout_rx, drain_deadline);
+            let _ = recv_bounded(stdin_rx, drain_deadline);
             let code = status
                 .code()
                 .map_or_else(|| "signal".to_string(), |c| format!("exit {c}"));
@@ -448,13 +540,14 @@ fn run_single_command(
                 )))
             }
         }
-        Ok(None) => Ok(RunFormatterResult::Skipped(format!(
-            "{label} timed out after {}s",
-            FORMATTER_TIMEOUT.as_secs()
-        ))),
-        Err(err) => Ok(RunFormatterResult::Skipped(format!(
-            "{label} wait failed: {err}"
-        ))),
+        Err(err) => {
+            let _ = recv_bounded(stdout_rx, drain_deadline);
+            let _ = recv_bounded(stderr_rx, drain_deadline);
+            let _ = recv_bounded(stdin_rx, drain_deadline);
+            Ok(RunFormatterResult::Skipped(format!(
+                "{label} wait failed: {err}"
+            )))
+        }
     }
 }
 
@@ -462,14 +555,35 @@ fn execute_formatter(
     spec: &FormatterCommand,
     workspace_root: &Path,
     utf8_input: &str,
+    cancel: Option<&CancellationToken>,
 ) -> (RunFormatterResult, &'static str) {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return (
+            RunFormatterResult::Skipped(format!("{} cancelled", spec.label)),
+            spec.label,
+        );
+    }
     let clean_ws = clean_cli_path(workspace_root);
-    match run_single_command(&spec.program, &spec.args, spec.label, &clean_ws, utf8_input) {
+    match run_single_command(
+        &spec.program,
+        &spec.args,
+        spec.label,
+        &clean_ws,
+        utf8_input,
+        cancel,
+    ) {
         Ok(res) => (res, spec.label),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let mut missing_labels = vec![spec.label];
             for (fb_prog, fb_args, fb_label) in &spec.fallbacks {
-                match run_single_command(fb_prog, fb_args, fb_label, &clean_ws, utf8_input) {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return (
+                        RunFormatterResult::Skipped(format!("{fb_label} cancelled")),
+                        *fb_label,
+                    );
+                }
+                match run_single_command(fb_prog, fb_args, fb_label, &clean_ws, utf8_input, cancel)
+                {
                     Ok(res) => return (res, *fb_label),
                     Err(fb_err) if fb_err.kind() == io::ErrorKind::NotFound => {
                         if !missing_labels.contains(fb_label) {
@@ -558,7 +672,12 @@ fn effective_format_root<'a>(
         .map_or(workspace_root, |(root, _)| root)
 }
 
-fn format_single_plan(plan: &mut PlannedWrite, workspace_root: &Path, extra_roots: &[PathBuf]) {
+fn format_single_plan(
+    plan: &mut PlannedWrite,
+    workspace_root: &Path,
+    extra_roots: &[PathBuf],
+    cancel: Option<&CancellationToken>,
+) {
     if plan.kind == PlanKind::Delete || plan.is_no_op || plan.restore_link.is_some() {
         return;
     }
@@ -611,7 +730,7 @@ fn format_single_plan(plan: &mut PlannedWrite, workspace_root: &Path, extra_root
         new_decoded.raw_content.clone()
     };
 
-    let (outcome, tool_label) = execute_formatter(&spec, effective_root, &utf8_input);
+    let (outcome, tool_label) = execute_formatter(&spec, effective_root, &utf8_input, cancel);
     let stdout_bytes = match outcome {
         RunFormatterResult::Formatted(bytes) => bytes,
         RunFormatterResult::Skipped(reason) => {
@@ -675,9 +794,13 @@ pub(crate) fn format_planned_writes(
     plans: &mut [PlannedWrite],
     workspace_root: &Path,
     extra_roots: &[PathBuf],
+    cancel: Option<&CancellationToken>,
 ) {
     for plan in plans {
-        format_single_plan(plan, workspace_root, extra_roots);
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        format_single_plan(plan, workspace_root, extra_roots, cancel);
     }
 }
 
@@ -930,7 +1053,7 @@ mod tests {
                 ),
             ],
         };
-        let (res, _) = execute_formatter(&all_missing, &root, "export const x = 1;\n");
+        let (res, _) = execute_formatter(&all_missing, &root, "export const x = 1;\n", None);
         match res {
             RunFormatterResult::Skipped(msg) => {
                 assert_eq!(msg, "biome / prettier not found");
@@ -957,7 +1080,7 @@ mod tests {
             ],
         };
         std::fs::write(&biome_cmd, "@echo off\r\necho formatted_ok\r\n").expect("write mock cmd");
-        let (res2, label2) = execute_formatter(&hit_last, &root, "input\n");
+        let (res2, label2) = execute_formatter(&hit_last, &root, "input\n", None);
         assert_eq!(label2, "biome");
         match res2 {
             RunFormatterResult::Formatted(bytes) => {
@@ -999,7 +1122,7 @@ mod tests {
         plan.new_bytes = raw_code.as_bytes().to_vec();
         plan.diff_old_text = Some(raw_code.to_string());
 
-        format_planned_writes(std::slice::from_mut(&mut plan), &root, &[]);
+        format_planned_writes(std::slice::from_mut(&mut plan), &root, &[], None);
         assert!(
             plan.match_notes.iter().any(|n| n == "formatted: rustfmt"),
             "expected rustfmt success with --edition 2024, got notes: {:?}",
@@ -1008,6 +1131,95 @@ mod tests {
         let formatted = plan.diff_new_text.as_deref().expect("diff_new_text");
         assert!(formatted.contains("&& let Some(y) = b"), "{formatted}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formatter_timeout_and_escaped_handle_drain_are_bounded() {
+        // 1. Direct bounded drain returns None promptly when a reader channel stays open.
+        let (_held_tx, open_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let started = Instant::now();
+        let drained = recv_bounded(Some(open_rx), Instant::now() + Duration::from_millis(60));
+        assert!(drained.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bounded drain exceeded cap: {:?}",
+            started.elapsed()
+        );
+
+        let root = temp_ws("timeout-drain");
+        let safe_cwd = clean_cli_path(&std::env::temp_dir());
+
+        // 2. Stalled formatter exceeds timeout, kills tree, and returns Skipped promptly.
+        let slow_cmd = root.join("slow.cmd");
+        std::fs::write(&slow_cmd, "@echo off\r\nping -n 20 127.0.0.1 >nul\r\n")
+            .expect("write slow.cmd");
+        let slow_start = Instant::now();
+        let slow_res = run_single_command_with_options(
+            &clean_cli_path(&slow_cmd).into_os_string(),
+            &[],
+            "mock-slow",
+            &safe_cwd,
+            "input\n",
+            RunCommandOptions {
+                timeout: Duration::from_millis(150),
+                drain_timeout: Duration::from_millis(150),
+                cancel: None,
+            },
+        )
+        .expect("spawn slow.cmd");
+        assert!(
+            slow_start.elapsed() < Duration::from_secs(5),
+            "timeout kill stalled: {:?}",
+            slow_start.elapsed()
+        );
+        match slow_res {
+            RunFormatterResult::Skipped(msg) => {
+                assert!(msg.contains("timed out"), "unexpected message: {msg}");
+            }
+            RunFormatterResult::Formatted(_) => panic!("expected timeout skip"),
+        }
+
+        // 3. Detached grandchild inheriting stdout pipe does not block past drain_timeout.
+        let escaped_cmd = root.join("escaped.cmd");
+        std::fs::write(
+            &escaped_cmd,
+            "@echo off\r\nstart /b ping -n 3 127.0.0.1\r\nexit /b 0\r\n",
+        )
+        .expect("write escaped.cmd");
+        let esc_start = Instant::now();
+        let esc_res = run_single_command_with_options(
+            &clean_cli_path(&escaped_cmd).into_os_string(),
+            &[],
+            "mock-escaped",
+            &safe_cwd,
+            "input\n",
+            RunCommandOptions {
+                timeout: Duration::from_secs(2),
+                drain_timeout: Duration::from_millis(150),
+                cancel: None,
+            },
+        )
+        .expect("spawn escaped.cmd");
+        let esc_elapsed = esc_start.elapsed();
+        assert!(
+            esc_elapsed < Duration::from_millis(1_200),
+            "escaped grandchild pipe stalled formatter drain: {esc_elapsed:?}"
+        );
+        match esc_res {
+            RunFormatterResult::Skipped(msg) => {
+                assert!(
+                    msg.contains("stdout drain timed out"),
+                    "expected stdout drain timeout skip, got: {msg}"
+                );
+            }
+            RunFormatterResult::Formatted(_) => {
+                panic!("expected stdout drain timeout skip for escaped grandchild");
+            }
+        }
+
+        // Wait for the short-lived `ping -n 3` grandchild (~2s) to exit so nextest sees no leaked pipe handle.
+        std::thread::sleep(Duration::from_millis(2_500).saturating_sub(esc_start.elapsed()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

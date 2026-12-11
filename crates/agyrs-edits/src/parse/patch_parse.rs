@@ -100,6 +100,62 @@ fn is_git_extended_header(line: &str) -> bool {
     .any(|prefix| line.starts_with(prefix))
 }
 
+fn looks_like_diff_file_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path_part = trimmed.split('\t').next().unwrap_or("").trim();
+    if path_part.is_empty() {
+        return false;
+    }
+    if path_part == "/dev/null" {
+        return true;
+    }
+    if path_part.starts_with('"') && path_part.ends_with('"') && path_part.len() >= 2 {
+        return true;
+    }
+    if path_part.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if trimmed.contains('\t') || path_part.contains('/') || path_part.contains('\\') {
+        return true;
+    }
+    path_part.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !ext.is_empty()
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn starts_multi_file_section<'a, I>(mut lookahead: I) -> bool
+where
+    I: Iterator<Item = &'a str>,
+{
+    let Some(old_line) = lookahead.next() else {
+        return false;
+    };
+    let Some(old_rest) = old_line.strip_prefix("--- ") else {
+        return false;
+    };
+    let Some(new_line) = lookahead.next() else {
+        return false;
+    };
+    let Some(new_rest) = new_line.strip_prefix("+++ ") else {
+        return false;
+    };
+    if !looks_like_diff_file_path(old_rest) || !looks_like_diff_file_path(new_rest) {
+        return false;
+    }
+    for line in lookahead {
+        if line.is_empty() {
+            continue;
+        }
+        return parse_header(line).is_ok();
+    }
+    false
+}
+
 pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
     let mut lines = patch.lines().peekable();
     while lines.next_if(|s| s.is_empty()).is_some() {}
@@ -175,25 +231,20 @@ pub(crate) fn parse_patch(patch: &str) -> Result<Vec<EditHunk>, String> {
                 if next.starts_with("@@") || next.starts_with("diff --git ") {
                     break;
                 }
-                if next.starts_with("--- ")
-                    && lines.clone().nth(1).is_some_and(|s| s.starts_with("+++ "))
-                {
+                if starts_multi_file_section(lines.clone()) {
                     return Err(MULTI_FILE.into());
                 }
                 if next.is_empty() {
                     let mut lookahead = lines.clone();
                     while lookahead.next_if(|s| s.is_empty()).is_some() {}
-                    match lookahead.next() {
-                        None => break,
-                        Some(after)
-                            if after.starts_with("@@")
-                                || after.starts_with("diff --git ")
-                                || (after.starts_with("--- ")
-                                    && lookahead.peek().is_some_and(|s| s.starts_with("+++ "))) =>
-                        {
-                            break;
-                        }
-                        Some(_) => {}
+                    let Some(after) = lookahead.peek().copied() else {
+                        break;
+                    };
+                    if after.starts_with("@@")
+                        || after.starts_with("diff --git ")
+                        || starts_multi_file_section(lookahead)
+                    {
+                        break;
                     }
                 }
             }

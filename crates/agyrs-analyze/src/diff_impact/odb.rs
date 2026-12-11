@@ -10,11 +10,13 @@ use agyrs_core::encoding::{
 };
 use agyrs_core::git::resolve_git_dirs_from_entry;
 use agyrs_core::paths::{canonicalize_best_effort, find_git_root};
+use agyrs_core::workspace::{FileFingerprint, RepoHandle};
 use gix_object::Find as _;
 use rayon::prelude::*;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -508,14 +510,37 @@ pub(super) async fn batch_load_git_blobs(
     final_out
 }
 
+pub(super) struct WorktreeBatchLoad {
+    pub files: Vec<Result<Option<String>, String>>,
+    pub stale_ram_detected: bool,
+}
+
+enum RamWorktreeCandidate {
+    TooLarge(FileFingerprint),
+    Text {
+        fingerprint: FileFingerprint,
+        text: Arc<str>,
+    },
+    CatalogOnly(FileFingerprint),
+}
+
+fn regular_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| FileFingerprint::from_metadata(&meta))
+}
+
 /// Reads multiple worktree files in parallel via Rayon with bounded size checks, reusing
-/// `WorkspaceEngine` RAM text when a freshly synced tracked repo already holds the file.
+/// `WorkspaceEngine` RAM text only after verifying the disk [`FileFingerprint`] outside
+/// the repository read lock.
 pub(super) fn batch_load_worktree_files(
     repo_root: &Path,
     rel_paths: &[String],
-    synced_repo: Option<&agyrs_core::workspace::RepoHandle>,
-) -> Vec<Result<Option<String>, String>> {
-    let mut ram_hits: Vec<Option<Result<Option<String>, String>>> = vec![None; rel_paths.len()];
+    synced_repo: Option<&RepoHandle>,
+) -> WorktreeBatchLoad {
+    let mut ram_candidates: Vec<Option<RamWorktreeCandidate>> = Vec::new();
+    ram_candidates.resize_with(rel_paths.len(), || None);
     if let Some(repo) = synced_repo {
         let state = repo.read_state();
         if state.initialized && !state.has_symlinks && !state.catalog_truncated {
@@ -523,26 +548,49 @@ pub(super) fn batch_load_worktree_files(
                 if let Some(&idx) = state.path_to_idx.get(rel.as_str()) {
                     let f = &state.files[idx];
                     if f.fingerprint.len > MAX_AST_FILE_BYTES as u64 {
-                        ram_hits[i] = Some(Err("exceeds 2 MiB limit".to_string()));
+                        ram_candidates[i] = Some(RamWorktreeCandidate::TooLarge(f.fingerprint));
                     } else if let Some(ref text) = f.text {
-                        ram_hits[i] = Some(Ok(Some(text.to_string())));
+                        ram_candidates[i] = Some(RamWorktreeCandidate::Text {
+                            fingerprint: f.fingerprint,
+                            text: Arc::clone(text),
+                        });
+                    } else {
+                        ram_candidates[i] = Some(RamWorktreeCandidate::CatalogOnly(f.fingerprint));
                     }
                 }
             }
         }
     }
 
-    rel_paths
+    let stale_ram_detected = AtomicBool::new(false);
+    let files = rel_paths
         .par_iter()
-        .zip(ram_hits.into_par_iter())
-        .map(|(rel, cached)| {
-            if let Some(res) = cached {
-                return res;
-            }
+        .zip(ram_candidates.into_par_iter())
+        .map(|(rel, candidate)| {
             if rel.is_empty() {
                 return Ok(None);
             }
             let abs = repo_root.join(rel);
+            match candidate {
+                Some(RamWorktreeCandidate::TooLarge(cached_fp)) => {
+                    if regular_file_fingerprint(&abs) == Some(cached_fp) {
+                        return Err("exceeds 2 MiB limit".to_string());
+                    }
+                    stale_ram_detected.store(true, Ordering::Relaxed);
+                }
+                Some(RamWorktreeCandidate::Text { fingerprint, text }) => {
+                    if regular_file_fingerprint(&abs) == Some(fingerprint) {
+                        return Ok(Some(text.to_string()));
+                    }
+                    stale_ram_detected.store(true, Ordering::Relaxed);
+                }
+                Some(RamWorktreeCandidate::CatalogOnly(cached_fp))
+                    if regular_file_fingerprint(&abs) != Some(cached_fp) =>
+                {
+                    stale_ram_detected.store(true, Ordering::Relaxed);
+                }
+                Some(RamWorktreeCandidate::CatalogOnly(_)) | None => {}
+            }
             match read_text_file_bounded(
                 &abs,
                 MAX_AST_FILE_BYTES as u64,
@@ -561,7 +609,12 @@ pub(super) fn batch_load_worktree_files(
                 Err(e) => Err(e.to_string()),
             }
         })
-        .collect()
+        .collect();
+
+    WorktreeBatchLoad {
+        files,
+        stale_ram_detected: stale_ram_detected.load(Ordering::Relaxed),
+    }
 }
 
 #[cfg(test)]
@@ -654,5 +707,58 @@ mod tests {
             "stalled child with >100 KiB unread stdin deadlocked writer_task: elapsed={:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn batch_load_worktree_files_validates_disk_fingerprint_and_flags_stale_ram() {
+        let repo_dir = make_temp_git_dir("worktree-fp");
+        let big = vec![b'x'; MAX_AST_FILE_BYTES + 16];
+        fs::write(repo_dir.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        fs::write(repo_dir.join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        fs::write(repo_dir.join("c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+        fs::write(repo_dir.join("d.rs"), "pub fn d() -> i32 { 4 }\n").unwrap();
+        fs::write(repo_dir.join("e.rs"), &big).unwrap();
+
+        let engine = agyrs_core::workspace::WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&repo_dir);
+        repo.sync_if_needed(true);
+
+        let paths: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let fresh = batch_load_worktree_files(repo.root(), &paths, Some(repo.as_ref()));
+        assert!(!fresh.stale_ram_detected);
+        assert_eq!(
+            fresh.files[0],
+            Ok(Some("pub fn a() -> i32 { 1 }\n".to_string()))
+        );
+        assert_eq!(fresh.files[4], Err("exceeds 2 MiB limit".to_string()));
+
+        // Mutate disk directly without syncing RAM: edit a.rs, delete b.rs, grow c.rs > 2 MiB,
+        // keep d.rs unchanged, and shrink e.rs back under the limit.
+        fs::write(repo_dir.join("a.rs"), "pub fn a(x: i32) -> i32 { x + 2 }\n").unwrap();
+        fs::remove_file(repo_dir.join("b.rs")).unwrap();
+        fs::write(repo_dir.join("c.rs"), &big).unwrap();
+        fs::write(repo_dir.join("e.rs"), "pub fn e() -> i32 { 5 }\n").unwrap();
+
+        let stale = batch_load_worktree_files(repo.root(), &paths, Some(repo.as_ref()));
+        assert!(stale.stale_ram_detected);
+        assert_eq!(
+            stale.files[0],
+            Ok(Some("pub fn a(x: i32) -> i32 { x + 2 }\n".to_string()))
+        );
+        assert_eq!(stale.files[1], Ok(None));
+        assert_eq!(stale.files[2], Err("exceeds 2 MiB limit".to_string()));
+        assert_eq!(
+            stale.files[3],
+            Ok(Some("pub fn d() -> i32 { 4 }\n".to_string()))
+        );
+        assert_eq!(
+            stale.files[4],
+            Ok(Some("pub fn e() -> i32 { 5 }\n".to_string()))
+        );
+
+        let _ = fs::remove_dir_all(&repo_dir);
     }
 }

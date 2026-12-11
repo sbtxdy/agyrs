@@ -1,7 +1,7 @@
 //! Exact matching for rebasing stale revisions and patch matching (including Codex-style
 //! `@@ <anchor>` scopes and opt-in `ignore_indentation: true` whitespace/reindent fallback).
 
-use crate::plan::anchored::is_anchor_prefix_match;
+use crate::plan::anchor_scope::{AnchorScope, resolve_anchor_scopes};
 use crate::plan::closest_region::find_closest_region_snippet;
 use crate::plan::diagnostics::{
     format_ambiguous_match_snippets, get_content_line_count, offset_to_line,
@@ -23,13 +23,6 @@ pub(crate) enum PatchMatchOutcome {
     Error(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AnchorScope {
-    start_row: usize,
-    end_row: usize,
-    is_bounded: bool,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct PatchCandidate {
     start: usize,
@@ -43,236 +36,6 @@ enum SelectOutcome {
     Ambiguous(Vec<PatchCandidate>),
     NotFound,
     NotFoundInAnchor,
-}
-
-fn is_ini_section_header(trimmed: &str) -> bool {
-    trimmed.len() >= 3 && trimmed.starts_with('[') && trimmed.ends_with(']')
-}
-
-fn markdown_heading_level(trimmed: &str) -> Option<usize> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    ((1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ')).then_some(hashes)
-}
-
-fn is_continuation_opener(trimmed: &str) -> bool {
-    if trimmed == "{" || trimmed == "where" || trimmed.starts_with("where ") {
-        return true;
-    }
-    if trimmed.starts_with(')')
-        && (trimmed.ends_with('{')
-            || trimmed.ends_with(':')
-            || trimmed.ends_with("=>")
-            || trimmed.contains("->")
-            || trimmed.contains("where"))
-    {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("else")
-        || lower.starts_with("elif ")
-        || lower.starts_with("elif(")
-        || lower.starts_with("catch")
-        || lower.starts_with("finally")
-        || lower.starts_with("except")
-        || lower.starts_with("} else")
-        || lower.starts_with("} catch")
-        || lower.starts_with("} finally")
-        || lower.starts_with("} while")
-}
-
-fn is_block_closer(trimmed: &str) -> bool {
-    if is_continuation_opener(trimmed) {
-        return false;
-    }
-    trimmed.starts_with('}')
-        || trimmed.starts_with(')')
-        || trimmed.starts_with(']')
-        || matches!(trimmed, "end" | "end;" | "fi" | "done" | "esac")
-}
-
-fn next_non_empty_row<'a>(
-    content: &'a str,
-    line_starts: &[usize],
-    from_row: usize,
-    to_row: usize,
-) -> Option<(usize, usize, &'a str)> {
-    for row in from_row..=to_row {
-        let text = get_line_info(content, line_starts, row).text;
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let cols = measure_indent_cols(get_leading_whitespace(text), 4);
-            return Some((row, cols, trimmed));
-        }
-    }
-    None
-}
-
-fn compute_anchor_scope(
-    content: &str,
-    line_starts: &[usize],
-    anchor_row: usize,
-    outer_end_row: usize,
-) -> AnchorScope {
-    let anchor_text = get_line_info(content, line_starts, anchor_row).text;
-    let anchor_trimmed = anchor_text.trim();
-    let anchor_cols = measure_indent_cols(get_leading_whitespace(anchor_text), 4);
-
-    if is_ini_section_header(anchor_trimmed) {
-        let mut end_row = outer_end_row;
-        for row in (anchor_row + 1)..=outer_end_row {
-            let text = get_line_info(content, line_starts, row).text;
-            let trimmed = text.trim();
-            if !trimmed.is_empty()
-                && measure_indent_cols(get_leading_whitespace(text), 4) <= anchor_cols
-                && is_ini_section_header(trimmed)
-            {
-                end_row = row - 1;
-                break;
-            }
-        }
-        return AnchorScope {
-            start_row: anchor_row,
-            end_row,
-            is_bounded: true,
-        };
-    }
-
-    if let Some(level) = markdown_heading_level(anchor_trimmed) {
-        let mut end_row = outer_end_row;
-        for row in (anchor_row + 1)..=outer_end_row {
-            let trimmed = get_line_info(content, line_starts, row).text.trim();
-            if let Some(next_level) = markdown_heading_level(trimmed)
-                && next_level <= level
-            {
-                end_row = row - 1;
-                break;
-            }
-        }
-        return AnchorScope {
-            start_row: anchor_row,
-            end_row,
-            is_bounded: true,
-        };
-    }
-
-    let first_body = next_non_empty_row(content, line_starts, anchor_row + 1, outer_end_row);
-    let scan_from = match first_body {
-        Some((row, cols, _)) if cols > anchor_cols => Some(row + 1),
-        // Support Allman-style opening brace on the line directly below the header.
-        Some((row, cols, "{")) if cols == anchor_cols => {
-            next_non_empty_row(content, line_starts, row + 1, outer_end_row)
-                .filter(|&(_, inner_cols, _)| inner_cols > anchor_cols)
-                .map(|(inner_row, _, _)| inner_row + 1)
-        }
-        _ => None,
-    };
-
-    if let Some(start_scan) = scan_from {
-        let mut end_row = outer_end_row;
-        for row in start_scan..=outer_end_row {
-            let text = get_line_info(content, line_starts, row).text;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let cols = measure_indent_cols(get_leading_whitespace(text), 4);
-            if cols < anchor_cols {
-                end_row = row - 1;
-                break;
-            }
-            if cols == anchor_cols {
-                if is_continuation_opener(trimmed) {
-                    continue;
-                }
-                if is_block_closer(trimmed) {
-                    if let Some((_, next_cols, next_trimmed)) =
-                        next_non_empty_row(content, line_starts, row + 1, outer_end_row)
-                        && next_cols == anchor_cols
-                        && is_continuation_opener(next_trimmed)
-                    {
-                        continue;
-                    }
-                    end_row = row;
-                } else {
-                    end_row = row - 1;
-                }
-                break;
-            }
-        }
-        return AnchorScope {
-            start_row: anchor_row,
-            end_row,
-            is_bounded: true,
-        };
-    }
-
-    AnchorScope {
-        start_row: anchor_row,
-        end_row: outer_end_row,
-        is_bounded: false,
-    }
-}
-
-fn find_anchor_rows_in_range(
-    content: &str,
-    line_starts: &[usize],
-    from_row: usize,
-    to_row: usize,
-    anchor: &str,
-) -> Vec<usize> {
-    if from_row > to_row {
-        return Vec::new();
-    }
-    let mut exact = Vec::new();
-    let mut prefix = Vec::new();
-    for row in from_row..=to_row {
-        let trimmed = get_line_info(content, line_starts, row).text.trim();
-        if trimmed == anchor {
-            exact.push(row);
-        } else if exact.is_empty() && is_anchor_prefix_match(trimmed, anchor) {
-            prefix.push(row);
-        }
-    }
-    if exact.is_empty() { prefix } else { exact }
-}
-
-fn resolve_anchor_scopes<'a>(
-    content: &str,
-    line_starts: &[usize],
-    line_count: usize,
-    anchors: &'a [String],
-) -> Result<Vec<AnchorScope>, &'a str> {
-    if line_count == 0 {
-        return Err(anchors.first().map_or("", String::as_str));
-    }
-    let mut scopes = vec![AnchorScope {
-        start_row: 1,
-        end_row: line_count,
-        is_bounded: false,
-    }];
-    for (depth, anchor) in anchors.iter().enumerate() {
-        let mut next_scopes = Vec::new();
-        for scope in &scopes {
-            let search_from = if depth == 0 {
-                scope.start_row
-            } else {
-                scope.start_row.saturating_add(1)
-            };
-            for row in
-                find_anchor_rows_in_range(content, line_starts, search_from, scope.end_row, anchor)
-            {
-                let child = compute_anchor_scope(content, line_starts, row, scope.end_row);
-                if !next_scopes.contains(&child) {
-                    next_scopes.push(child);
-                }
-            }
-        }
-        if next_scopes.is_empty() {
-            return Err(anchor.as_str());
-        }
-        scopes = next_scopes;
-    }
-    Ok(scopes)
 }
 
 fn select_patch_candidate(
@@ -426,7 +189,13 @@ fn pick_change_base_line_idx(
 ) -> usize {
     if let Some(rel) = old_lines
         .clone()
-        .find(|&i| target_lines.get(i).is_some_and(|l| !l.trim().is_empty()))
+        .filter(|&i| target_lines.get(i).is_some_and(|l| !l.trim().is_empty()))
+        .min_by_key(|&i| {
+            (
+                measure_indent_cols(get_leading_whitespace(target_lines[i]), 4),
+                i,
+            )
+        })
     {
         return rel;
     }

@@ -16,7 +16,8 @@ use crate::plan::matcher::{
 use crate::plan::planner::HunkOptions;
 use crate::plan::regex_match::match_regex_hunk;
 use crate::plan::reindent::{
-    FileIndentStyle, detect_file_indent_step, get_leading_whitespace, reindent_replacement,
+    FileIndentStyle, detect_file_indent_step, get_leading_whitespace, measure_indent_cols,
+    reindent_replacement,
 };
 use crate::plan::rename_plan::plan_rename_batch;
 use crate::tests::TestDir;
@@ -335,12 +336,8 @@ proptest! {
         let detected = detect_file_indent_step(&norm_replacement, &file_base);
         prop_assert!(detected.step >= 1);
 
-        let out = reindent_replacement(
-            &norm_replacement,
-            &target_base,
-            &file_base,
-            FileIndentStyle { uses_tabs, step },
-        );
+        let file_style = FileIndentStyle { uses_tabs, step };
+        let out = reindent_replacement(&norm_replacement, &target_base, &file_base, file_style);
         let last_line_non_blank = norm_replacement
             .split('\n')
             .next_back()
@@ -349,14 +346,152 @@ proptest! {
             prop_assert_eq!(out.ends_with('\n'), norm_replacement.ends_with('\n'));
         }
         prop_assert_eq!(out.split('\n').count(), norm_replacement.split('\n').count());
+
+        let target_base_cols = measure_indent_cols(&target_base, 4);
+        let file_base_cols = measure_indent_cols(&file_base, 4);
+        let mut out_lead_by_in_cols: BTreeMap<usize, &str> = BTreeMap::new();
         for (in_line, out_line) in norm_replacement.split('\n').zip(out.split('\n')) {
             if !in_line.trim().is_empty() {
                 let in_lead = get_leading_whitespace(in_line);
                 let out_lead = get_leading_whitespace(out_line);
                 prop_assert_eq!(&out_line[out_lead.len()..], &in_line[in_lead.len()..]);
+
+                let in_cols = measure_indent_cols(in_lead, 4);
+                let out_cols = measure_indent_cols(out_lead, 4);
+                if let Some(prev_out_lead) = out_lead_by_in_cols.insert(in_cols, out_lead) {
+                    prop_assert_eq!(out_lead, prev_out_lead);
+                }
+
+                match in_cols.cmp(&target_base_cols) {
+                    std::cmp::Ordering::Equal => {
+                        prop_assert_eq!(out_lead, file_base.as_str());
+                        prop_assert_eq!(out_cols, file_base_cols);
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let Some(added) = out_lead.strip_prefix(file_base.as_str()) else {
+                            return Err(TestCaseError::fail(format!(
+                                "expected out_lead {out_lead:?} to start with file_base {file_base:?}"
+                            )));
+                        };
+                        prop_assert!(!added.is_empty());
+                        prop_assert!(out_cols > file_base_cols);
+                        if uses_tabs {
+                            prop_assert!(
+                                added.trim_start_matches('\t').bytes().all(|b| b == b' '),
+                                "tabs must precede spaces in added indent: {added:?}"
+                            );
+                        } else {
+                            prop_assert!(
+                                added.bytes().all(|b| b == b' '),
+                                "space-style file must only add spaces: {added:?}"
+                            );
+                        }
+                    }
+                    std::cmp::Ordering::Less => {
+                        if file_base_cols == 0 {
+                            prop_assert_eq!(out_lead, "");
+                        } else {
+                            prop_assert!(out_cols < file_base_cols);
+                        }
+                        if uses_tabs {
+                            let rem_spaces = out_lead.trim_start_matches('\t');
+                            prop_assert!(
+                                rem_spaces.bytes().all(|b| b == b' ') && rem_spaces.len() < 4,
+                                "dedented tab indent must be tabs followed by <4 spaces: {out_lead:?}"
+                            );
+                        } else {
+                            prop_assert!(
+                                out_lead.bytes().all(|b| b == b' '),
+                                "dedented space indent must be pure spaces: {out_lead:?}"
+                            );
+                        }
+                    }
+                }
             } else {
                 prop_assert!(out_line.trim().is_empty());
             }
+        }
+
+        // Exact column-count and tab/space style assertions on canonical multi-level blocks.
+        let eff_file_step = step.max(1);
+        let base_levels = raw_lines.len() % 4;
+        let clean_file_base = if uses_tabs {
+            "\t".repeat(base_levels)
+        } else {
+            " ".repeat(base_levels * eff_file_step)
+        };
+        let level_lead = |levels: usize, rem: usize| -> String {
+            if uses_tabs {
+                format!("{}{}", "\t".repeat(levels), " ".repeat(rem))
+            } else {
+                " ".repeat(levels * eff_file_step + rem)
+            }
+        };
+        let suffix = if trailing_nl { "\n" } else { "" };
+
+        // 2-space source block (base=2, +2, +4, +2, +3 cont, -2 dedent)
+        let space_src =
+            format!("  base\n    lvl1a\n      lvl2\n    lvl1b\n     cont\ndedent{suffix}");
+        let space_out = reindent_replacement(&space_src, "  ", &clean_file_base, file_style);
+        let expected_space_leads = [
+            level_lead(base_levels, 0),
+            level_lead(base_levels + 1, 0),
+            level_lead(base_levels + 2, 0),
+            level_lead(base_levels + 1, 0),
+            level_lead(base_levels + 1, 1),
+            level_lead(base_levels.saturating_sub(1), 0),
+        ];
+        let expected_space_bodies = ["base", "lvl1a", "lvl2", "lvl1b", "cont", "dedent"];
+        let space_out_lines: Vec<&str> = space_out
+            .strip_suffix('\n')
+            .unwrap_or(&space_out)
+            .split('\n')
+            .collect();
+        prop_assert_eq!(space_out.ends_with('\n'), trailing_nl);
+        prop_assert_eq!(space_out_lines.len(), expected_space_leads.len());
+        for ((line, exp_lead), exp_body) in space_out_lines
+            .iter()
+            .zip(expected_space_leads.iter())
+            .zip(expected_space_bodies.iter())
+        {
+            let got_lead = get_leading_whitespace(line);
+            prop_assert_eq!(got_lead, exp_lead.as_str());
+            prop_assert_eq!(
+                measure_indent_cols(got_lead, 4),
+                measure_indent_cols(exp_lead, 4)
+            );
+            prop_assert_eq!(&line[got_lead.len()..], *exp_body);
+        }
+
+        // Tab source block (base=\t, +4, +6 cont, -4 dedent)
+        let tab_src = format!("\tbase\n\t\tlvl1\n\t\t  cont\ndedent{suffix}");
+        let tab_out = reindent_replacement(&tab_src, "\t", &clean_file_base, file_style);
+        let expected_tab_leads = [
+            level_lead(base_levels, 0),
+            level_lead(base_levels + 1, 0),
+            level_lead(base_levels + 1, 2),
+            level_lead(base_levels.saturating_sub(1), 0),
+        ];
+        let expected_tab_bodies = ["base", "lvl1", "cont", "dedent"];
+        let tab_out_lines: Vec<&str> = tab_out
+            .strip_suffix('\n')
+            .unwrap_or(&tab_out)
+            .split('\n')
+            .collect();
+        prop_assert_eq!(tab_out.ends_with('\n'), trailing_nl);
+        prop_assert_eq!(tab_out_lines.len(), expected_tab_leads.len());
+        for ((line, exp_lead), exp_body) in tab_out_lines
+            .iter()
+            .zip(expected_tab_leads.iter())
+            .zip(expected_tab_bodies.iter())
+        {
+            let got_lead = get_leading_whitespace(line);
+            prop_assert_eq!(got_lead, exp_lead.as_str());
+            prop_assert_eq!(
+                measure_indent_cols(got_lead, 4),
+                measure_indent_cols(exp_lead, 4)
+            );
+            prop_assert_eq!(&line[got_lead.len()..], *exp_body);
         }
     }
 
@@ -976,5 +1111,92 @@ proptest! {
             );
         }
         prop_assert!(!dir.path().join("chain_dst.txt").exists());
+    }
+
+    #[test]
+    fn codex_count_free_anchor_patch_with_ignore_indentation_updates_only_target_scope(
+        file_uses_tabs in any::<bool>(),
+        file_step in prop::sample::select(&[2usize, 4][..]),
+        patch_uses_tabs in any::<bool>(),
+        patch_step in prop::sample::select(&[2usize, 4][..]),
+        target_second in any::<bool>(),
+        use_nested_impl in any::<bool>(),
+        old_val in "[a-z]{2,6}_[0-9]{1,3}",
+        new_val in "[a-z]{2,6}_[0-9]{1,3}",
+    ) {
+        prop_assume!(old_val != new_val);
+        let f_ind = |depth: usize| -> String {
+            if file_uses_tabs {
+                "\t".repeat(depth)
+            } else {
+                " ".repeat(depth * file_step)
+            }
+        };
+        let p_ind = |depth: usize| -> String {
+            if patch_uses_tabs {
+                "\t".repeat(depth)
+            } else {
+                " ".repeat(depth * patch_step)
+            }
+        };
+
+        let render_fn = |base_depth: usize, name: &str, replaced: bool| -> String {
+            let d0 = f_ind(base_depth);
+            let d1 = f_ind(base_depth + 1);
+            let d2 = f_ind(base_depth + 2);
+            let d3 = f_ind(base_depth + 3);
+            let body = if replaced {
+                format!("{d2}if check() {{\n{d3}work({new_val});\n{d2}}}\n")
+            } else {
+                format!("{d2}work({old_val});\n")
+            };
+            format!("{d0}fn {name}() {{\n{d1}if ready {{\n{body}{d2}keep();\n{d1}}}\n{d0}}}\n")
+        };
+
+        let render_doc = |replace_first: bool, replace_second: bool| -> String {
+            if use_nested_impl {
+                format!(
+                    "struct A;\nstruct B;\nimpl A {{\n{}}}\nimpl B {{\n{}}}\n",
+                    render_fn(1, "same", replace_first),
+                    render_fn(1, "same", replace_second),
+                )
+            } else {
+                format!(
+                    "{}{}",
+                    render_fn(0, "alpha", replace_first),
+                    render_fn(0, "beta", replace_second),
+                )
+            }
+        };
+
+        let file_content = render_doc(false, false);
+        let expected_content = render_doc(!target_second, target_second);
+        let header = if use_nested_impl {
+            let target_impl = if target_second { "impl B" } else { "impl A" };
+            format!("@@ {target_impl}\n@@ fn same()\n")
+        } else {
+            let target_fn = if target_second {
+                "fn beta()"
+            } else {
+                "fn alpha()"
+            };
+            format!("@@ {target_fn}\n")
+        };
+        let (p1, p2, p3) = (p_ind(1), p_ind(2), p_ind(3));
+        let patch = format!(
+            "{header} {p1}if ready {{\n-{p2}work({old_val});\n+{p2}if check() {{\n+{p3}work({new_val});\n+{p2}}}\n {p2}keep();\n {p1}}}\n"
+        );
+
+        let mut hunks = parse_patch(&patch).expect("parse count-free anchored patch");
+        for hunk in &mut hunks {
+            hunk.ignore_indentation = true;
+        }
+        let planned = plan_hunks_for_content(&file_content, &hunks, "demo.rs", None, false);
+        prop_assert!(
+            planned.errors.is_empty(),
+            "anchored ignore_indentation patch failed: {:?}\nfile:\n{file_content}\npatch:\n{patch}",
+            planned.errors
+        );
+        prop_assert_eq!(planned.new_normalized, expected_content);
     }
 }

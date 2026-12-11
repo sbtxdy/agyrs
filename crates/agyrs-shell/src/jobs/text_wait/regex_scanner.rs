@@ -3,7 +3,7 @@
 use super::TextMatch;
 use super::scanner::{
     CONTEXT_UTF16_UNITS, MAX_PATTERN_LEN, PageCfg, align_readable, channel_readable,
-    rewind_to_line_start_for_regex, utf16_head_end, utf16_len, utf16_tail_start,
+    is_at_stream_end, rewind_to_line_start_for_regex, utf16_head_end, utf16_len, utf16_tail_start,
 };
 use crate::output::{
     AnsiState, OutputChannel, RawReader, StreamEncoding, VisibleText, ansi_state_at_with_fallback,
@@ -61,8 +61,7 @@ impl<'a> RegexLineState<'a> {
         let mut readable = cfg
             .limit
             .map_or(reader.readable(), |cap| cap.min(reader.readable()));
-        let mut at_end = (self.channel.is_finished() || self.channel.log_truncated())
-            && readable == reader.readable();
+        let mut at_end = is_at_stream_end(self.channel, reader.readable(), readable);
 
         if !self.initialized {
             if self.start == 0 {
@@ -89,8 +88,7 @@ impl<'a> RegexLineState<'a> {
             readable = cfg
                 .limit
                 .map_or(reader.readable(), |cap| cap.min(reader.readable()));
-            at_end = (self.channel.is_finished() || self.channel.log_truncated())
-                && readable == reader.readable();
+            at_end = is_at_stream_end(self.channel, reader.readable(), readable);
             if !raw_chunk.is_empty() {
                 let mut len = raw_chunk
                     .len()
@@ -121,7 +119,7 @@ impl<'a> RegexLineState<'a> {
             }
         }
 
-        if at_end && self.cursor == align_readable(readable, wide, at_end) && self.line_raw_len > 0
+        if at_end && self.cursor >= align_readable(readable, wide, at_end) && self.line_raw_len > 0
         {
             let truncated_eof =
                 self.channel.log_truncated() || readable < self.channel.total_bytes();
@@ -136,8 +134,7 @@ impl<'a> RegexLineState<'a> {
             channel_readable(self.channel)
         };
         let eff_readable = cfg.limit.map_or(cur_readable, |cap| cap.min(cur_readable));
-        let eff_at_end = (self.channel.is_finished() || self.channel.log_truncated())
-            && eff_readable == cur_readable;
+        let eff_at_end = is_at_stream_end(self.channel, cur_readable, eff_readable);
         let backlog = self.cursor < align_readable(eff_readable, wide, eff_at_end)
             || (eff_at_end && self.line_raw_len > 0);
         (None, backlog)

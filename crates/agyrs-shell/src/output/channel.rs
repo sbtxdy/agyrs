@@ -402,6 +402,13 @@ impl OutputChannel {
         self.lock().finished
     }
 
+    /// Atomically snapshot `(finished, total_bytes)` under `inner` so readers
+    /// sampling after `RawReader::new` cannot pair a stale byte count with a later `finish()`.
+    pub(crate) fn finish_and_total_bytes(&self) -> (bool, u64) {
+        let inner = self.lock();
+        (inner.finished, inner.total_bytes)
+    }
+
     pub fn is_head_truncated(&self) -> bool {
         self.lock().head_truncated
     }

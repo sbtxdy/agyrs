@@ -1442,3 +1442,217 @@ async fn barrel_expansion_binds_ast_cache_to_handle_fingerprint() {
         "re-read barrel must be cached under updated fp_v2"
     );
 }
+
+#[tokio::test]
+async fn diff_impact_detects_stale_ram_and_skips_poisoning_diff_cache() {
+    use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+    use parking_lot::Mutex;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    struct WatchedRepoGuard {
+        path: PathBuf,
+        hook_key: Option<PathBuf>,
+        repo: Option<Arc<RepoHandle>>,
+    }
+    impl Drop for WatchedRepoGuard {
+        fn drop(&mut self) {
+            if let Some(ref key) = self.hook_key {
+                crate::diff_impact::clear_post_sync_hook(key);
+            }
+            if let Some(ref repo) = self.repo {
+                repo.stop_watcher();
+            }
+            for _ in 0..20 {
+                if !self.path.exists() || std::fs::remove_dir_all(&self.path).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    // Create repo outside `std::env::temp_dir()` so the real OS watcher is active
+    // (`watcher_active == true`) and `diff_cache` is armed.
+    let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("target");
+    let base_dir = workspace_target.join(format!(
+        "agy-analyze-stale-ram-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(base_dir.join("src")).expect("create watched test dir");
+    let mut guard = WatchedRepoGuard {
+        path: base_dir.clone(),
+        hook_key: None,
+        repo: None,
+    };
+
+    let calc_path = base_dir.join("src/calc.rs");
+    std::fs::write(
+        &calc_path,
+        "pub fn compute_fee(a: i32) -> i32 {\n    a + 1\n}\n",
+    )
+    .expect("write v1");
+    run_git_sync(&base_dir, &["init", "-q"]);
+    run_git_sync(&base_dir, &["add", "."]);
+    run_git_sync(&base_dir, &["commit", "-qm", "init"]);
+
+    // Working-tree v2 cached into WorkspaceEngine RAM under an active OS watcher.
+    let v2 = "pub fn compute_fee(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+    std::fs::write(&calc_path, v2).expect("write v2");
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let repo = engine.get_or_create_repo(&base_dir);
+    let repo_root_key = repo.root().to_path_buf();
+    guard.hook_key = Some(repo_root_key.clone());
+    guard.repo = Some(Arc::clone(&repo));
+
+    repo.sync_if_needed(true);
+    std::thread::sleep(Duration::from_millis(50));
+    repo.sync_if_needed(true);
+    {
+        let st = repo.read_state();
+        assert!(
+            st.watcher_active,
+            "real OS watcher must be active outside std::env::temp_dir()"
+        );
+        let &idx = st.path_to_idx.get("src/calc.rs").expect("calc.rs indexed");
+        assert_eq!(st.files[idx].text.as_deref(), Some(v2));
+    }
+
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    // 1) Simulate watcher lag: overwrite src/calc.rs directly on disk (bypassing write-through)
+    //    right after `sync_if_needed(false)` and `diff_cache_key` capture, shifting both line span
+    //    and function signature to v3 while RAM still holds v2.
+    let v3 = "// header 1\n// header 2\npub fn compute_fee(a: i32, b: i32, c: i32) -> i32 {\n    a + b + c\n}\n";
+    let key1_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let key1_capture = Arc::clone(&key1_slot);
+    let calc_for_v3 = calc_path.clone();
+    crate::diff_impact::register_post_sync_hook(
+        repo_root_key.clone(),
+        Box::new(move |cache_key| {
+            *key1_capture.lock() = cache_key.map(str::to_string);
+            std::fs::write(&calc_for_v3, v3).expect("write v3 bypassing write-through");
+        }),
+    );
+
+    let out1 = run_diff_impact(
+        json!({ "with_callers": false }),
+        &base_dir,
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!out1.is_error, "run1 error: {}", out1.text);
+    let key1 = key1_slot
+        .lock()
+        .clone()
+        .expect("diff_cache_key must be armed when watcher_active == true");
+    assert!(
+        out1.text.contains("fn compute_fee [SIG CHANGED] (L3-L5)")
+            && out1
+                .text
+                .contains("after:  pub fn compute_fee(a: i32, b: i32, c: i32) -> i32"),
+        "run1 must reflect disk v3 instead of stale RAM v2:\n{}",
+        out1.text
+    );
+    assert!(
+        !out1
+            .text
+            .contains("after:  pub fn compute_fee(a: i32, b: i32) -> i32"),
+        "run1 leaked stale RAM v2 signature:\n{}",
+        out1.text
+    );
+    assert!(
+        engine.get_diff_cache(&key1).is_none(),
+        "stale RAM detection must skip put_diff_cache for old (cgen, wgen) key"
+    );
+
+    // 2) Immediately run diff_impact again with another direct disk update (v4): even if
+    //    (cgen, wgen) has not advanced yet, run2 must NOT hit a torn cached entry from run1.
+    let v4 = "// header 1\n// header 2\n// header 3\n// header 4\npub fn compute_fee(a: i32, b: i32, c: i32, d: i32) -> i32 {\n    a + b + c + d\n}\n";
+    let key2_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let key2_capture = Arc::clone(&key2_slot);
+    let calc_for_v4 = calc_path.clone();
+    crate::diff_impact::register_post_sync_hook(
+        repo_root_key.clone(),
+        Box::new(move |cache_key| {
+            *key2_capture.lock() = cache_key.map(str::to_string);
+            std::fs::write(&calc_for_v4, v4).expect("write v4 bypassing write-through");
+        }),
+    );
+
+    let out2 = run_diff_impact(
+        json!({ "with_callers": false }),
+        &base_dir,
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!out2.is_error, "run2 error: {}", out2.text);
+    let key2 = key2_slot
+        .lock()
+        .clone()
+        .expect("diff_cache_key must be armed on run2");
+    assert!(
+        out2.text.contains("fn compute_fee [SIG CHANGED] (L5-L7)")
+            && out2
+                .text
+                .contains("after:  pub fn compute_fee(a: i32, b: i32, c: i32, d: i32) -> i32"),
+        "run2 must reflect disk v4 without hitting torn cache:\n{}",
+        out2.text
+    );
+    assert!(
+        !out2
+            .text
+            .contains("after:  pub fn compute_fee(a: i32, b: i32, c: i32) -> i32"),
+        "run2 returned stale v3 result:\n{}",
+        out2.text
+    );
+    assert!(
+        engine.get_diff_cache(&key2).is_none(),
+        "run2 with stale RAM must also skip put_diff_cache"
+    );
+
+    // 3) Once RAM is freshly synchronized with disk v4, a clean run populates diff_cache normally.
+    engine.invalidate_paths(std::slice::from_ref(&calc_path));
+    repo.sync_if_needed(true);
+    let key3_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let key3_capture = Arc::clone(&key3_slot);
+    crate::diff_impact::register_post_sync_hook(
+        repo_root_key,
+        Box::new(move |cache_key| {
+            *key3_capture.lock() = cache_key.map(str::to_string);
+        }),
+    );
+
+    let out3 = run_diff_impact(json!({ "with_callers": false }), &base_dir, cfg, analyzer).await;
+    assert!(!out3.is_error, "run3 error: {}", out3.text);
+    let key3 = key3_slot
+        .lock()
+        .clone()
+        .expect("diff_cache_key must be armed on clean run3");
+    assert!(
+        out3.text.contains("fn compute_fee [SIG CHANGED] (L5-L7)")
+            && out3
+                .text
+                .contains("after:  pub fn compute_fee(a: i32, b: i32, c: i32, d: i32) -> i32"),
+        "clean run3 mismatch:\n{}",
+        out3.text
+    );
+    assert_eq!(
+        engine.get_diff_cache(&key3).as_deref(),
+        Some(out3.text.as_str()),
+        "clean run3 with matching disk fingerprint must populate diff_cache"
+    );
+}

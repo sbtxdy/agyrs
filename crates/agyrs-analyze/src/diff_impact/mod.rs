@@ -33,7 +33,7 @@ use git::{
     list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git,
     validate_base_and_staged_spec,
 };
-use odb::{BlobFetchRequest, batch_load_git_blobs, batch_load_worktree_files};
+use odb::{BlobFetchRequest, WorktreeBatchLoad, batch_load_git_blobs, batch_load_worktree_files};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -386,6 +386,9 @@ pub(crate) async fn run_diff_analysis(
         None
     };
 
+    #[cfg(test)]
+    run_post_sync_hook(&repo_root, diff_cache_key.as_deref());
+
     let mut diff_args: Vec<String> = [
         "diff",
         "--no-ext-diff",
@@ -727,13 +730,19 @@ pub(crate) async fn run_diff_analysis(
     }
 
     let wt_root = repo_root.clone();
-    let wt_repo = synced_repo.clone();
+    let wt_repo = synced_repo;
     let wt_fut = tokio::task::spawn_blocking(move || {
         batch_load_worktree_files(&wt_root, &worktree_paths, wt_repo.as_deref())
     });
     let git_fut = batch_load_git_blobs(&repo_root, git_requests, deadline);
     let (wt_join, mut git_results) = tokio::join!(wt_fut, git_fut);
-    let mut wt_results = wt_join.unwrap_or_default();
+    let WorktreeBatchLoad {
+        files: mut wt_results,
+        stale_ram_detected,
+    } = match wt_join {
+        Ok(loaded) => loaded,
+        Err(_) => return ToolOutput::err("Internal error: worktree file loader panicked."),
+    };
 
     let take_slot = |slot: FetchSlot,
                      git_res: &mut [Result<Option<String>, String>],
@@ -821,6 +830,7 @@ pub(crate) async fn run_diff_analysis(
         msg.push_str(hint);
         let budgeted = append_checks(enforce_char_and_byte_budget(&msg, max_chars, max_bytes));
         if !diff_truncated
+            && !stale_ram_detected
             && untracked_incomplete_reason.is_none()
             && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
         {
@@ -855,7 +865,11 @@ pub(crate) async fn run_diff_analysis(
             )
             .await
         }
-        _ => CallerSource::Workspace(workspace_engine),
+        _ => CallerSource::Workspace(if stale_ram_detected {
+            None
+        } else {
+            workspace_engine
+        }),
     };
     let compute_result = spawn_rayon(move || {
         let (caller_reports, caller_scan_truncated, skipped_caller_symbols, noise_skipped_symbols) =
@@ -901,7 +915,9 @@ pub(crate) async fn run_diff_analysis(
     match compute_result {
         Some((text, is_truncated)) => {
             let text = append_checks(text);
-            if !is_truncated && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
+            if !is_truncated
+                && !stale_ram_detected
+                && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
             {
                 engine.put_diff_cache(key, text.clone());
             }
@@ -922,6 +938,54 @@ pub async fn run_diff_impact(
         Err(err) => return err,
     };
     run_diff_impact_request(request, base_cwd, config, ast_analyzer).await
+}
+
+#[cfg(test)]
+mod post_sync_test_hook {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    type HookFn = Box<dyn FnOnce(Option<&str>) + Send>;
+
+    fn hooks() -> &'static Mutex<HashMap<PathBuf, HookFn>> {
+        static HOOKS: OnceLock<Mutex<HashMap<PathBuf, HookFn>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn register(repo_root: PathBuf, hook: HookFn) {
+        hooks().lock().insert(repo_root, hook);
+    }
+
+    pub(crate) fn clear(repo_root: &Path) {
+        hooks().lock().remove(repo_root);
+    }
+
+    pub(super) fn run(repo_root: &Path, diff_cache_key: Option<&str>) {
+        let hook = hooks().lock().remove(repo_root);
+        if let Some(f) = hook {
+            f(diff_cache_key);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) type PostSyncHook = Box<dyn FnOnce(Option<&str>) + Send>;
+
+#[cfg(test)]
+pub(crate) fn register_post_sync_hook(repo_root: PathBuf, hook: PostSyncHook) {
+    post_sync_test_hook::register(repo_root, hook);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_post_sync_hook(repo_root: &Path) {
+    post_sync_test_hook::clear(repo_root);
+}
+
+#[cfg(test)]
+fn run_post_sync_hook(repo_root: &Path, diff_cache_key: Option<&str>) {
+    post_sync_test_hook::run(repo_root, diff_cache_key);
 }
 
 #[cfg(test)]
