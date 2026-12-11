@@ -37,7 +37,7 @@ pub enum Engine {
 
 const MCP_TOOL_PREFIX: &str = "agyrs_agyrs_";
 const EXECUTION_TOOLS: &[&str] = &["exec", "exec_batch", "job_start"];
-const EDIT_TOOLS: &[&str] = &["apply_edits", "checkpoint"];
+const EDIT_TOOLS: &[&str] = &["apply_edits", "checkpoint", "rename_symbol"];
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
@@ -958,5 +958,28 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn rename_symbol_only_selection_enables_edit_capability_and_edit_shell_guide() {
+        let only_rename = Registry::select(Profile::All, Some("rename_symbol"), None, false)
+            .expect("rename_symbol selection");
+        assert!(only_rename.can_edit());
+        assert_eq!(
+            crate::guides::enabled_prompt_names(&only_rename),
+            vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
+        );
+        let prompt = crate::guides::get_prompt(&only_rename, "agyrs-edit-shell-guide")
+            .expect("edit-shell guide enabled");
+        let text = prompt["messages"][0]["content"]["text"]
+            .as_str()
+            .expect("guide text");
+        assert!(
+            text.contains("rename_symbol"),
+            "rename_symbol selection must expose full edit-shell guide:\n{text}"
+        );
+
+        let ro = Registry::select(Profile::All, None, None, true).expect("read-only");
+        assert!(ro.find("rename_symbol").is_none());
     }
 }

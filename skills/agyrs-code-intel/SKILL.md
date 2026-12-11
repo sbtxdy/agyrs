@@ -58,7 +58,7 @@ Use built-in `read_file` in parallel for known files `<= 800` lines. For unfamil
 | `repo_map` | Personalized PageRank over imports + AST skeletons (`focus`, `diff`, `mode: "auto" \| "signatures" \| "names"`, `max_files`) |
 | `pack_context` | Dependency-expanded / skeleton-compressed context bundle (`from_deps`, `compress: "none" \| "deps" \| "skeleton"`, `diff`, `include`/`exclude`) |
 | `diagnostics` | Lazy-LSP type diagnostics for `path` / `paths` (`severity`); falls back to Tree-sitter syntax errors and flags the fallback on the first line |
-| `semantic_refs` | LSP references at `path` + `line` + `character` (0-based UTF-16), `include_declaration`; falls back to AST `symbol_refs` (pass `symbol`) |
+| `semantic_refs` | LSP references at `path` + (`line` + `character` 0-based UTF-16, or `symbol` auto-resolved via AST/source), `include_declaration`; falls back to AST `symbol_refs` (`symbol`) |
 
 ## 5. Coverage Honesty Redline
 

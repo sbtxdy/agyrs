@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 const CONTENT_MODIFIED_ERR: i64 = -32801;
+pub(crate) const CROSS_FILE_GRACE: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Default)]
 pub(crate) struct StartCancelToken {
@@ -326,7 +327,6 @@ pub(crate) async fn wait_for_published_diagnostics(
     server_name: &str,
     wait: PublishedDiagWait<'_>,
 ) -> Result<PublishedUriDiagnostics, LspError> {
-    const CROSS_FILE_GRACE: Duration = Duration::from_millis(350);
     const POST_PROGRESS_GRACE: Duration = Duration::from_millis(250);
 
     let notify = transport.diag_notify();

@@ -473,7 +473,11 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         ),
         (
             "max_chars",
-            s_int(1, Some(inline_max_bytes), "Output char budget."),
+            s_int(
+                64usize.min(inline_max_bytes),
+                Some(inline_max_bytes),
+                "Output char budget.",
+            ),
         ),
     ] {
         props.insert(k.to_string(), v);

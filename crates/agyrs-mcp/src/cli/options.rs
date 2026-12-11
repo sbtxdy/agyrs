@@ -284,6 +284,8 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
                     | "refs"
                     | "repo-map"
                     | "pack"
+                    | "diagnostics"
+                    | "semantic-refs"
             ) =>
         {
             Some("Hint: MCP field 'max_chars' maps to CLI flag '--max-chars'.")

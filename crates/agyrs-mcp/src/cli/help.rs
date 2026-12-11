@@ -153,7 +153,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-cycles              Disable cycle detection\n\
                --external[=bool]        Include external package imports (dep_graph)\n\
                --exclude-tests[=bool]   Skip conventional test files\n\
-               --symbol <SYMBOL>        Target symbol name (symbol_refs)\n\
+               --symbol <SYMBOL>        Target symbol name (symbol_refs/semantic_refs)\n\
                --def-file <FILE>        Defining file for symbol priority (symbol_refs)\n\
                --imports[=bool]         Include import lines (symbol_refs)\n\
                --no-imports             Hide import-only lines\n\
@@ -529,7 +529,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --symbol <NAME>          Symbol name to resolve when --line/--character are omitted\n\
                --new-name <NAME>        Replacement identifier (<NEW_NAME>)\n\
                --dry-run                Preview planned rename edits without modifying files\n\
-               --show-diff              Include unified diff and inline UI preview\n\
+               --show-diff              Include unified diff preview\n\
                --strict-rev             Enforce strict CAS revision checking\n\
                --syntax-check <MODE>    off | warn (default) | strict\n\
                --verify <CMD>           Run post-commit verify command\n\
@@ -557,6 +557,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -p, --path <FILE>        Target file (repeatable; or positional)\n\
                --severity <LEVEL>       error | warning | info | hint\n\
                --max-results <N>        Max diagnostics to return (1..=200)\n\
+               --max-chars <N>          Output char budget (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\
                --timeout <SEC>          Timeout budget in seconds\n\
@@ -581,6 +582,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --scope <PATH>           Restrict fallback search scope (repeatable)\n\
                --def-file <FILE>        Defining file for fallback priority\n\
                --exclude-tests          Skip test files in fallback\n\
+               --max-chars <N>          Output char budget (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\
                --timeout <SEC>          Timeout budget in seconds\n\

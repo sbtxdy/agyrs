@@ -475,6 +475,8 @@ async fn run_diagnostics_inner(
     let mut lines_out = Vec::new();
     let mut json_items = Vec::new();
     let mut total_hits = 0usize;
+    let mut succeeded = 0usize;
+    let mut fallback_read_errors = 0usize;
 
     for ((abs, _boundary_root, rel), diag_res) in resolved.into_iter().zip(batch_results) {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
@@ -484,6 +486,7 @@ async fn run_diagnostics_inner(
         }
         match diag_res {
             Ok((server_name, diags)) => {
+                succeeded += 1;
                 let filtered: Vec<&LspDiagnostic> = diags
                     .iter()
                     .filter(|d| severity_passes(d.severity, min_sev))
@@ -519,32 +522,55 @@ async fn run_diagnostics_inner(
                     total_hits += 1;
                 }
             }
-            Err(err) => {
-                let source = read_text_for_lsp(&abs).map_err(ToolOutput::err)?;
-                let report = analyzer.check_syntax(&abs, &source);
-                lines_out.push(format!(
-                    "[{rel}] [fallback: tree-sitter syntax only; {err}] supported={} issues={}",
-                    report.supported,
-                    report.issues.len()
-                ));
-                for issue in report.issues {
+            Err(err) => match read_text_for_lsp(&abs) {
+                Ok(source) => {
+                    succeeded += 1;
+                    let report = analyzer.check_syntax(&abs, &source);
+                    lines_out.push(format!(
+                        "[{rel}] [fallback: tree-sitter syntax only; {err}] supported={} issues={}",
+                        report.supported,
+                        report.issues.len()
+                    ));
+                    for issue in report.issues {
+                        if total_hits < max_results {
+                            lines_out.push(format!(
+                                "  {rel}:{}:{} [error syntax] {} ({})",
+                                issue.line, issue.column, issue.kind, issue.snippet
+                            ));
+                            json_items.push(json!({
+                                "path": rel, "line": issue.line, "column": issue.column,
+                                "severity": "error", "source": "tree-sitter",
+                                "code": issue.kind, "message": issue.snippet, "mode": "tree-sitter",
+                            }));
+                        }
+                        total_hits += 1;
+                    }
+                }
+                Err(read_err) => {
+                    fallback_read_errors += 1;
+                    lines_out.push(format!("[{rel}] [fallback error: {read_err}]"));
                     if total_hits < max_results {
-                        lines_out.push(format!(
-                            "  {rel}:{}:{} [error syntax] {} ({})",
-                            issue.line, issue.column, issue.kind, issue.snippet
-                        ));
                         json_items.push(json!({
-                            "path": rel, "line": issue.line, "column": issue.column,
-                            "severity": "error", "source": "tree-sitter",
-                            "code": issue.kind, "message": issue.snippet, "mode": "tree-sitter",
+                            "path": rel,
+                            "severity": "error",
+                            "source": "fallback",
+                            "code": "read_error",
+                            "message": read_err,
+                            "mode": "fallback-error",
                         }));
                     }
                     total_hits += 1;
                 }
-            }
+            },
         }
     }
 
+    if succeeded == 0 && fallback_read_errors > 0 {
+        return Err(ToolOutput::err(clamp_max_chars(
+            lines_out.join("\n"),
+            max_chars,
+        )));
+    }
     if total_hits > max_results {
         lines_out.push(format!(
             "... truncated to {max_results} of {total_hits} diagnostics."
@@ -1550,5 +1576,130 @@ process.stdin.on("data", (chunk) => {{
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn diagnostics_batch_isolates_fallback_read_errors_and_fails_when_all_unreadable() {
+        let dir = temp_test_dir("batch-fallback-err");
+        let valid_a = dir.join("valid_a.rs");
+        let valid_b = dir.join("valid_b.rs");
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).expect("mkdir subdir");
+        std::fs::write(&valid_a, "pub fn broken_a( {\n").expect("write valid_a");
+        std::fs::write(&valid_b, "pub fn broken_b( {\n").expect("write valid_b");
+
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+        let disabled_mgr =
+            LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+
+        let batch = match run_diagnostics_inner(
+            json!({ "paths": ["valid_a.rs", "missing.rs", "subdir", "valid_b.rs"] }),
+            &dir,
+            (Duration::from_secs(5), Duration::from_secs(5)),
+            Arc::clone(&analyzer),
+            None,
+            &[],
+            &disabled_mgr,
+        )
+        .await
+        {
+            Ok(out) | Err(out) => out,
+        };
+        assert!(!batch.is_error, "mixed batch must succeed: {}", batch.text);
+        let pos_a = batch.text.find("[valid_a.rs]").expect("valid_a header");
+        let pos_missing = batch
+            .text
+            .find("[missing.rs] [fallback error:")
+            .expect("missing inline error");
+        let pos_dir = batch
+            .text
+            .find("[subdir] [fallback error:")
+            .expect("dir inline error");
+        let pos_b = batch.text.find("[valid_b.rs]").expect("valid_b header");
+        assert!(
+            pos_a < pos_missing && pos_missing < pos_dir && pos_dir < pos_b,
+            "batch order drifted:\n{}",
+            batch.text
+        );
+        let items = batch
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["diagnostics"].as_array())
+            .expect("diagnostics array");
+        assert!(
+            items
+                .iter()
+                .any(|d| d["path"] == "valid_a.rs" && d["mode"] == "tree-sitter"),
+            "valid_a syntax diagnostic missing: {items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|d| d["path"] == "valid_b.rs" && d["mode"] == "tree-sitter"),
+            "valid_b syntax diagnostic missing: {items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|d| d["path"] == "missing.rs" && d["mode"] == "fallback-error"),
+            "missing fallback error entry missing: {items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|d| d["path"] == "subdir" && d["mode"] == "fallback-error"),
+            "subdir fallback error entry missing: {items:?}"
+        );
+
+        // Single unreadable path (missing or directory) must still return is_error == true.
+        for bad in ["missing.rs", "subdir"] {
+            let single = match run_diagnostics_inner(
+                json!({ "path": bad }),
+                &dir,
+                (Duration::from_secs(5), Duration::from_secs(5)),
+                Arc::clone(&analyzer),
+                None,
+                &[],
+                &disabled_mgr,
+            )
+            .await
+            {
+                Ok(out) | Err(out) => out,
+            };
+            assert!(
+                single.is_error,
+                "single bad path '{bad}' must error: {}",
+                single.text
+            );
+            assert!(
+                single.text.contains(&format!("[{bad}] [fallback error:")),
+                "bad={bad}, text={}",
+                single.text
+            );
+        }
+
+        // Batch where every target fails fallback read must also return is_error == true.
+        let all_bad = match run_diagnostics_inner(
+            json!({ "paths": ["missing.rs", "subdir"] }),
+            &dir,
+            (Duration::from_secs(5), Duration::from_secs(5)),
+            analyzer,
+            None,
+            &[],
+            &disabled_mgr,
+        )
+        .await
+        {
+            Ok(out) | Err(out) => out,
+        };
+        assert!(
+            all_bad.is_error,
+            "all-bad batch must error: {}",
+            all_bad.text
+        );
+        assert!(all_bad.text.contains("[missing.rs] [fallback error:"));
+        assert!(all_bad.text.contains("[subdir] [fallback error:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

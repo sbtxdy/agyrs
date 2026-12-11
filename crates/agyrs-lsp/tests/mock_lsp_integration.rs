@@ -3001,3 +3001,554 @@ process.stdin.on("data", (chunk) => {{
     mgr.shutdown_all().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn pull_push_cross_file_change_discards_stale_push_merges_fresh_and_skips_wait_when_clean() {
+    let root = temp_dir("pull-push-cross-file");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"crosspull\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    let stale_a_rs = src_dir.join("stale_a.rs");
+    let fresh_a_rs = src_dir.join("fresh_a.rs");
+    let clean_a_rs = src_dir.join("clean_a.rs");
+    let empty_push_a_rs = src_dir.join("empty_push_a.rs");
+    let b_rs = src_dir.join("b.rs");
+    fs::write(&stale_a_rs, "pub fn stale_a() {}\n").expect("write stale_a.rs");
+    fs::write(&fresh_a_rs, "pub fn fresh_a() {}\n").expect("write fresh_a.rs");
+    fs::write(&clean_a_rs, "pub fn clean_a() {}\n").expect("write clean_a.rs");
+    fs::write(&empty_push_a_rs, "pub fn empty_push_a() {}\n").expect("write empty_push_a.rs");
+    fs::write(&b_rs, "pub fn b() {}\n").expect("write b.rs");
+
+    let script = root.join("pull_push_cross_file_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+let buffer = Buffer.alloc(0);
+let freshUri = null;
+
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+
+function makeDiag(code, message) {
+  return [{
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+    severity: 1,
+    code,
+    source: "rustc",
+    message,
+  }];
+}
+
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          capabilities: {
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+          },
+        },
+      });
+    } else if (msg.method === "textDocument/didOpen") {
+      const td = msg.params.textDocument;
+      const lowerUri = td.uri.toLowerCase();
+      if (lowerUri.endsWith("/stale_a.rs")) {
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: {
+            uri: td.uri,
+            version: td.version,
+            diagnostics: makeDiag("OLD_PUSH_STALE", "stale push error before b.rs fix"),
+          },
+        });
+      } else if (lowerUri.endsWith("/fresh_a.rs")) {
+        freshUri = td.uri;
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: {
+            uri: td.uri,
+            version: td.version,
+            diagnostics: makeDiag("OLD_PUSH_FRESH", "stale push error before b.rs refresh"),
+          },
+        });
+      } else if (lowerUri.endsWith("/empty_push_a.rs")) {
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: { uri: td.uri, version: td.version, diagnostics: [] },
+        });
+      }
+      // clean_a.rs intentionally receives no publishDiagnostics at all.
+    } else if (msg.method === "textDocument/diagnostic") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { kind: "full", items: [] } });
+    } else if (msg.method === "workspace/didChangeWatchedFiles") {
+      for (const ch of msg.params.changes || []) {
+        if (String(ch.uri).toLowerCase().endsWith("/b.rs")) {
+          const bPath = fileURLToPath(ch.uri);
+          const text = fs.existsSync(bPath) ? fs.readFileSync(bPath, "utf8") : "";
+          if (text.includes("REFRESH_PUSH") && freshUri) {
+            const targetUri = freshUri;
+            setTimeout(() => {
+              send({
+                jsonrpc: "2.0",
+                method: "textDocument/publishDiagnostics",
+                params: {
+                  uri: targetUri,
+                  version: 1,
+                  diagnostics: makeDiag("NEW_PUSH_AFTER_B", "fresh push error after b.rs change"),
+                },
+              });
+            }, 70);
+          }
+        }
+      }
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+    )
+    .expect("write pull_push_cross_file_lsp.mjs");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::Rust, script);
+    let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, ov);
+
+    // Prime all four files before any cross-file mutation.
+    let (_, stale_v1) = mgr
+        .diagnostics_for_file(&stale_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("initial stale_a");
+    assert_eq!(stale_v1.len(), 1);
+    assert_eq!(stale_v1[0].code.as_deref(), Some("OLD_PUSH_STALE"));
+
+    let (_, fresh_v1) = mgr
+        .diagnostics_for_file(&fresh_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("initial fresh_a");
+    assert_eq!(fresh_v1.len(), 1);
+    assert_eq!(fresh_v1[0].code.as_deref(), Some("OLD_PUSH_FRESH"));
+
+    let (_, clean_v1) = mgr
+        .diagnostics_for_file(&clean_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("initial clean_a");
+    assert!(clean_v1.is_empty());
+
+    let (_, empty_push_v1) = mgr
+        .diagnostics_for_file(&empty_push_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("initial empty_push_a");
+    assert!(empty_push_v1.is_empty());
+
+    // Scenario 1: cross-file change in b.rs without a new push within grace -> discard stale push.
+    fs::write(&b_rs, "pub fn b() {} // SILENT_FIX\n").expect("update b.rs silent");
+    mgr.notify_paths_changed(std::slice::from_ref(&b_rs)).await;
+    let (_, stale_after) = mgr
+        .diagnostics_for_file(&stale_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("stale_a after cross-file fix");
+    assert!(
+        stale_after.is_empty(),
+        "stale push must be discarded after grace timeout instead of resurrecting: {stale_after:?}"
+    );
+    // Repeated query must remain empty (and fast) because stale cache was evicted.
+    let repeat_start = std::time::Instant::now();
+    let (_, stale_repeat) = mgr
+        .diagnostics_for_file(&stale_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("stale_a repeated query");
+    let repeat_elapsed = repeat_start.elapsed();
+    assert!(stale_repeat.is_empty());
+    assert!(
+        repeat_elapsed < Duration::from_millis(250),
+        "evicted stale cache must not re-wait grace period: {repeat_elapsed:?}"
+    );
+
+    // Scenario 2: fresh push arrives within grace window after b.rs change -> merged cleanly.
+    fs::write(&b_rs, "pub fn b() {} // REFRESH_PUSH\n").expect("update b.rs refresh");
+    mgr.notify_paths_changed(std::slice::from_ref(&b_rs)).await;
+    let (_, fresh_after) = mgr
+        .diagnostics_for_file(&fresh_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("fresh_a after cross-file refresh");
+    assert_eq!(
+        fresh_after.len(),
+        1,
+        "expected fresh push merged after b.rs change: {fresh_after:?}"
+    );
+    assert_eq!(fresh_after[0].code.as_deref(), Some("NEW_PUSH_AFTER_B"));
+
+    // Scenario 3: clean files (no push cache / empty push cache) must return promptly without
+    // blindly waiting CROSS_FILE_GRACE (350ms).
+    fs::write(&b_rs, "pub fn b() {} // CLEAN_CHECK\n").expect("update b.rs clean");
+    mgr.notify_paths_changed(std::slice::from_ref(&b_rs)).await;
+    let clean_start = std::time::Instant::now();
+    let (_, clean_after) = mgr
+        .diagnostics_for_file(&clean_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("clean_a after cross-file change");
+    let (_, empty_push_after) = mgr
+        .diagnostics_for_file(&empty_push_a_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("empty_push_a after cross-file change");
+    let clean_elapsed = clean_start.elapsed();
+    assert!(clean_after.is_empty());
+    assert!(empty_push_after.is_empty());
+    assert!(
+        clean_elapsed < Duration::from_millis(250),
+        "clean/empty-push files must skip CROSS_FILE_GRACE wait, took {clean_elapsed:?}"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn diagnostics_for_files_runs_multi_language_and_subproject_groups_concurrently() {
+    let root = temp_dir("concurrent-groups");
+    let log_dir = root.join("timing_logs");
+    fs::create_dir_all(&log_dir).expect("mkdir timing_logs");
+
+    let sub_a = root.join("sub_a");
+    let sub_b = root.join("sub_b");
+    let py_pkg = root.join("py_pkg");
+    let rs_pkg = root.join("rs_pkg");
+    fs::create_dir_all(&sub_a).expect("mkdir sub_a");
+    fs::create_dir_all(&sub_b).expect("mkdir sub_b");
+    fs::create_dir_all(&py_pkg).expect("mkdir py_pkg");
+    fs::create_dir_all(rs_pkg.join("src")).expect("mkdir rs_pkg/src");
+
+    fs::write(sub_a.join("tsconfig.json"), "{}").expect("write sub_a tsconfig");
+    fs::write(sub_b.join("tsconfig.json"), "{}").expect("write sub_b tsconfig");
+    fs::write(py_pkg.join("pyproject.toml"), "[project]\nname = \"py\"\n")
+        .expect("write pyproject");
+    fs::write(
+        rs_pkg.join("Cargo.toml"),
+        "[package]\nname = \"rsfail\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+
+    let sub_a_ts = sub_a.join("a.ts");
+    let sub_b_ts = sub_b.join("b.ts");
+    let py_app = py_pkg.join("app.py");
+    let rs_lib = rs_pkg.join("src").join("lib.rs");
+    let notes_txt = root.join("notes.txt");
+    fs::write(&sub_a_ts, "const a = ERR_SUB_A;\n").expect("write a.ts");
+    fs::write(&sub_b_ts, "const b = ERR_SUB_B;\n").expect("write b.ts");
+    fs::write(&py_app, "x = ERR_PY\n").expect("write app.py");
+    fs::write(&rs_lib, "pub fn fail() {}\n").expect("write lib.rs");
+    fs::write(&notes_txt, "plain notes\n").expect("write notes.txt");
+
+    let delayed_script = root.join("delayed_group_lsp.mjs");
+    let delayed_body = format!(
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+
+const LOG_DIR = {log_dir_json};
+const docs = new Map();
+let buffer = Buffer.alloc(0);
+let tag = "unknown";
+
+function send(msg) {{
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${{payload.length}}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}}
+
+function logEvent(kind) {{
+  const file = path.join(LOG_DIR, `timing_${{tag}}.log`);
+  fs.appendFileSync(file, `${{kind}}:${{Date.now()}}\n`, "utf8");
+}}
+
+process.stdin.on("data", (chunk) => {{
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {{
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+
+    if (msg.method === "initialize") {{
+      const rootUri = String(msg.params?.rootUri || "").toLowerCase();
+      if (rootUri.endsWith("/sub_a")) tag = "sub_a";
+      else if (rootUri.endsWith("/sub_b")) tag = "sub_b";
+      else if (rootUri.endsWith("/py_pkg")) tag = "py_pkg";
+      const id = msg.id;
+      logEvent("init_start");
+      setTimeout(() => {{
+        logEvent("init_end");
+        send({{
+          jsonrpc: "2.0",
+          id,
+          result: {{
+            capabilities: {{
+              positionEncoding: "utf-16",
+              textDocumentSync: 1,
+              diagnosticProvider: {{ interFileDependencies: false, workspaceDiagnostics: false }},
+            }},
+          }},
+        }});
+      }}, 350);
+    }} else if (msg.method === "textDocument/didOpen") {{
+      const td = msg.params.textDocument;
+      docs.set(td.uri, td.text);
+    }} else if (msg.method === "textDocument/didChange") {{
+      const td = msg.params.textDocument;
+      docs.set(td.uri, msg.params.contentChanges[0].text);
+    }} else if (msg.method === "textDocument/diagnostic") {{
+      const id = msg.id;
+      const uri = msg.params.textDocument.uri;
+      const text = docs.get(uri) || "";
+      const delayMs = text.includes("SLOW_900") ? 900 : 250;
+      logEvent("diag_start");
+      setTimeout(() => {{
+        logEvent("diag_end");
+        const match = /ERR_[A-Z_]+/.exec(text);
+        const items = match ? [{{
+          range: {{ start: {{ line: 0, character: match.index }}, end: {{ line: 0, character: match.index + match[0].length }} }},
+          severity: 1,
+          code: match[0],
+          source: `mock-${{tag}}`,
+          message: `found ${{match[0]}}`,
+        }}] : [];
+        send({{ jsonrpc: "2.0", id, result: {{ kind: "full", items }} }});
+      }}, delayMs);
+    }} else if (msg.method === "shutdown") {{
+      send({{ jsonrpc: "2.0", id: msg.id, result: null }});
+    }} else if (msg.method === "exit") {{
+      process.exit(0);
+    }}
+  }}
+}});
+"#,
+        log_dir_json =
+            serde_json::to_string(&log_dir.to_string_lossy().into_owned()).expect("json"),
+    );
+    fs::write(&delayed_script, delayed_body).expect("write delayed_group_lsp.mjs");
+
+    let fail_script = root.join("fail_group_lsp.mjs");
+    fs::write(
+        &fail_script,
+        r#"
+let buffer = Buffer.alloc(0);
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32000, message: "simulated rust server init failure" },
+      });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+    )
+    .expect("write fail_group_lsp.mjs");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::TypeScript, delayed_script.clone());
+    ov.insert(LspLanguage::Python, delayed_script);
+    ov.insert(LspLanguage::Rust, fail_script);
+    let mgr = LspManager::with_overrides(4, Duration::from_secs(60), false, ov);
+
+    // Phase 1: Cold-start 3 healthy groups (2 TS subprojects + 1 Python project), 1 failing Rust
+    // group, and 1 unsupported file in interleaved input order.
+    let targets = [
+        (sub_b_ts.as_path(), root.as_path()),
+        (rs_lib.as_path(), root.as_path()),
+        (py_app.as_path(), root.as_path()),
+        (notes_txt.as_path(), root.as_path()),
+        (sub_a_ts.as_path(), root.as_path()),
+    ];
+    let cold_start = std::time::Instant::now();
+    let batch = mgr
+        .diagnostics_for_files(&targets, Duration::from_secs(5), Duration::from_secs(15))
+        .await;
+    let cold_elapsed = cold_start.elapsed();
+
+    assert_eq!(batch.len(), 5);
+    assert_eq!(
+        batch[0].as_ref().expect("sub_b_ts").1[0].code.as_deref(),
+        Some("ERR_SUB_B")
+    );
+    assert!(
+        matches!(batch[1], Err(LspError::Rpc { code: -32000, .. })),
+        "failing Rust group must surface error without breaking healthy groups: {:?}",
+        batch[1]
+    );
+    assert_eq!(
+        batch[2].as_ref().expect("py_app").1[0].code.as_deref(),
+        Some("ERR_PY")
+    );
+    assert!(matches!(batch[3], Err(LspError::UnsupportedLanguage(_))));
+    assert_eq!(
+        batch[4].as_ref().expect("sub_a_ts").1[0].code.as_deref(),
+        Some("ERR_SUB_A")
+    );
+    // Each healthy group needs >= 350ms init + 150ms ready + 250ms diag = 750ms (serial >= 2250ms).
+    assert!(
+        cold_elapsed < Duration::from_millis(2_100),
+        "cold multi-group diagnostics should run concurrently (< 2100ms vs >= 2250ms serial), took {cold_elapsed:?}"
+    );
+
+    // Phase 2: Warm concurrent batch (no process spawn jitter): 3 groups x 250ms = >= 750ms serial.
+    for tag in ["sub_a", "sub_b", "py_pkg"] {
+        let _ = fs::remove_file(log_dir.join(format!("timing_{tag}.log")));
+    }
+    let warm_targets = [
+        (sub_b_ts.as_path(), root.as_path()),
+        (py_app.as_path(), root.as_path()),
+        (sub_a_ts.as_path(), root.as_path()),
+    ];
+    let warm_start = std::time::Instant::now();
+    let warm_batch = mgr
+        .diagnostics_for_files(
+            &warm_targets,
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        )
+        .await;
+    let warm_elapsed = warm_start.elapsed();
+    assert_eq!(warm_batch.len(), 3);
+    assert_eq!(
+        warm_batch[0].as_ref().expect("warm sub_b").1[0]
+            .code
+            .as_deref(),
+        Some("ERR_SUB_B")
+    );
+    assert_eq!(
+        warm_batch[1].as_ref().expect("warm py").1[0]
+            .code
+            .as_deref(),
+        Some("ERR_PY")
+    );
+    assert_eq!(
+        warm_batch[2].as_ref().expect("warm sub_a").1[0]
+            .code
+            .as_deref(),
+        Some("ERR_SUB_A")
+    );
+    assert!(
+        warm_elapsed < Duration::from_millis(650),
+        "warm 3-group batch must run concurrently (< 650ms vs >= 750ms serial), took {warm_elapsed:?}"
+    );
+
+    // Verify true temporal overlap across all 3 warm groups from per-server timestamps.
+    let mut max_diag_start = 0u128;
+    let mut min_diag_end = u128::MAX;
+    for tag in ["sub_a", "sub_b", "py_pkg"] {
+        let raw = fs::read_to_string(log_dir.join(format!("timing_{tag}.log")))
+            .expect("read per-group timing log");
+        let mut started = None;
+        let mut ended = None;
+        for line in raw.lines() {
+            if let Some(ts) = line.strip_prefix("diag_start:") {
+                started = ts.parse::<u128>().ok();
+            } else if let Some(ts) = line.strip_prefix("diag_end:") {
+                ended = ts.parse::<u128>().ok();
+            }
+        }
+        let s = started.expect("diag_start timestamp");
+        let e = ended.expect("diag_end timestamp");
+        max_diag_start = max_diag_start.max(s);
+        min_diag_end = min_diag_end.min(e);
+    }
+    assert!(
+        max_diag_start < min_diag_end,
+        "all 3 groups must overlap in flight (max_start={max_diag_start}, min_end={min_diag_end})"
+    );
+
+    // Phase 3: Shared overall_deadline isolates a slow group timeout from a fast healthy group.
+    fs::write(&py_app, "x = ERR_PY # SLOW_900\n").expect("write slow app.py");
+    let budget_start = std::time::Instant::now();
+    let budget_batch = mgr
+        .diagnostics_for_files(
+            &[
+                (sub_a_ts.as_path(), root.as_path()),
+                (py_app.as_path(), root.as_path()),
+            ],
+            Duration::from_secs(5),
+            Duration::from_millis(550),
+        )
+        .await;
+    let budget_elapsed = budget_start.elapsed();
+    assert_eq!(budget_batch.len(), 2);
+    assert_eq!(
+        budget_batch[0]
+            .as_ref()
+            .expect("fast sub_a within shared deadline")
+            .1[0]
+            .code
+            .as_deref(),
+        Some("ERR_SUB_A")
+    );
+    assert!(
+        matches!(budget_batch[1], Err(LspError::Timeout { .. })),
+        "slow py_app must hit shared overall_deadline timeout: {:?}",
+        budget_batch[1]
+    );
+    assert!(
+        budget_elapsed < Duration::from_millis(850),
+        "shared overall_deadline must bound total wait instead of waiting 900ms, took {budget_elapsed:?}"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}

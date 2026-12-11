@@ -219,6 +219,9 @@ impl LspClient {
         let target_changed = prev_target
             .as_ref()
             .is_none_or(|(prev_uri, prev_ver)| prev_uri != &uri || *prev_ver != version);
+        if prev_target.is_some() && target_changed {
+            self.record_workspace_change(before_seq);
+        }
         Ok((
             SyncedDoc {
                 path: canon,
@@ -366,6 +369,7 @@ impl LspClient {
             docs.remove(&open_doc_key(&canon))
                 .or_else(|| docs.remove(&open_doc_key(path)))
         }?;
+        self.transport.clear_superseded_uri(&removed.uri);
         let _ = self
             .transport
             .notify(
@@ -425,6 +429,7 @@ impl LspClient {
             && let Some(prev) = existing.take()
         {
             self.open_docs.lock().remove(&doc_key);
+            self.transport.mark_superseded_uri(&prev.uri, &uri);
             let _ = self
                 .transport
                 .notify(
@@ -449,6 +454,7 @@ impl LspClient {
         let before_seq = self.transport.diagnostic_sequence();
         match existing {
             None => {
+                self.transport.clear_superseded_uri_if_matches(&uri);
                 let version = 1i64;
                 let lang_id = self.detected.language.language_id_for_path(&canon);
                 self.transport

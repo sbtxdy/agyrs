@@ -1,12 +1,14 @@
 use super::clap_args::{
-    CommonTimeoutArgs, DefFileArg, ExcludeTestsArg, MaxResultsArg, SemanticPositionArgs,
+    CommonClapArgs, DefFileArg, ExcludeTestsArg, MaxResultsArg, SemanticPositionArgs,
     parse_cli_bool, parse_subcommand_args,
 };
 use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_cli_ipc};
+use agyrs_core::ToolRuntimeConfig;
 use agyrs_lsp::LspManager;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use clap::{Args, Parser};
 use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Default, Args)]
@@ -44,27 +46,83 @@ struct SemanticRefsCliArgs {
     #[command(flatten)]
     exclude_tests: ExcludeTestsArg,
     #[command(flatten)]
-    common: CommonTimeoutArgs,
+    common: CommonClapArgs,
     positionals: Vec<String>,
 }
 
-pub(super) async fn run_semantic_refs_cli(
+fn split_trailing_uint(raw: &str) -> Option<(&str, usize)> {
+    let (head, tail) = raw.rsplit_once(':')?;
+    if head.is_empty()
+        || head.ends_with(':')
+        || (head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic())
+        || tail.is_empty()
+        || !tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let num = tail.parse::<usize>().ok()?;
+    Some((head, num))
+}
+
+fn parse_file_line_col(raw: &str) -> Option<(&str, usize, Option<usize>)> {
+    let (head, last_num) = split_trailing_uint(raw)?;
+    if let Some((base, line)) = split_trailing_uint(head) {
+        (line >= 1).then_some((base, line, Some(last_num)))
+    } else {
+        (last_num >= 1).then_some((head, last_num, None))
+    }
+}
+
+fn resolve_positional_file_target(
+    pos: &str,
+    cwd: &Path,
+) -> Option<(String, Option<usize>, Option<usize>)> {
+    if pos.trim().is_empty() {
+        return None;
+    }
+    if cwd.join(pos).exists() {
+        return Some((pos.to_string(), None, None));
+    }
+    if let Some((base, line, col)) = parse_file_line_col(pos)
+        && cwd.join(base).exists()
+    {
+        return Some((base.to_string(), Some(line), col));
+    }
+    if pos.contains('/') || pos.contains('\\') {
+        return Some((pos.to_string(), None, None));
+    }
+    None
+}
+
+struct PreparedSemanticRefsCli {
+    payload: Map<String, Value>,
+    cwd: PathBuf,
+    cfg: ToolRuntimeConfig,
+    no_ipc: bool,
+}
+
+enum PrepareSemanticRefsOutcome {
+    Ready(Box<PreparedSemanticRefsCli>),
+    Immediate(CliOutcome),
+}
+
+async fn prepare_semantic_refs_cli(
     args: &[String],
     stdin_override: Option<&str>,
-) -> Result<CliOutcome, CliOutcome> {
+) -> Result<PrepareSemanticRefsOutcome, CliOutcome> {
     let Some(cli) = parse_subcommand_args::<SemanticRefsCliArgs>("semantic-refs", args)? else {
-        return Ok(CliOutcome::ok(
+        return Ok(PrepareSemanticRefsOutcome::Immediate(CliOutcome::ok(
             super::subcommand_help_text("semantic-refs").unwrap_or_default(),
-        ));
+        )));
     };
 
     let mut path = cli.path;
     let mut position = cli.position;
     let mut paths = cli.scopes;
-    let common = cli.common.into_common_flags();
+    let mut common = cli.common.into_common_flags();
 
-    let (mut payload, json_cwd) = if common.wants_json(!cli.positionals.is_empty(), stdin_override)
-    {
+    let used_json = common.wants_json(!cli.positionals.is_empty(), stdin_override);
+    let (mut payload, json_cwd) = if used_json {
         if !cli.positionals.is_empty() {
             return Err(CliOutcome::usage_err(
                 "Error: do not mix positional arguments with --json-stdin / --json-file.",
@@ -80,17 +138,32 @@ pub(super) async fn run_semantic_refs_cli(
             )
             .await?
     } else {
-        for pos in cli.positionals {
-            if path.is_none() && (pos.contains('.') || pos.contains('/') || pos.contains('\\')) {
-                path = Some(pos);
+        (Map::new(), None)
+    };
+
+    let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
+
+    if !used_json {
+        for (idx, pos) in cli.positionals.into_iter().enumerate() {
+            if idx == 0
+                && path.is_none()
+                && let Some((resolved_path, parsed_line, parsed_col)) =
+                    resolve_positional_file_target(&pos, &cwd)
+            {
+                path = Some(resolved_path);
+                if position.line.is_none() {
+                    position.line = parsed_line;
+                }
+                if position.character.is_none() {
+                    position.character = parsed_col;
+                }
             } else if position.symbol.is_none() {
                 position.symbol = Some(pos);
             } else {
                 paths.push(pos);
             }
         }
-        (Map::new(), None)
-    };
+    }
 
     insert_opt(&mut payload, "path", path);
     position.insert_into_payload(&mut payload);
@@ -105,6 +178,8 @@ pub(super) async fn run_semantic_refs_cli(
         "exclude_tests",
         cli.exclude_tests.exclude_tests,
     );
+    common.raise_default_max_bytes_for_json_max_chars(&payload);
+    insert_opt(&mut payload, "max_chars", common.max_chars);
 
     if payload.get("path").is_none() && payload.get("symbol").is_none() {
         return Err(CliOutcome::usage_err(
@@ -112,22 +187,135 @@ pub(super) async fn run_semantic_refs_cli(
         ));
     }
 
-    let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
-    if let Some(out) =
-        try_forward_cli_ipc("semantic_refs", &mut payload, &cwd, &cfg, common.no_ipc).await
+    Ok(PrepareSemanticRefsOutcome::Ready(Box::new(
+        PreparedSemanticRefsCli {
+            payload,
+            cwd,
+            cfg,
+            no_ipc: common.no_ipc,
+        },
+    )))
+}
+
+pub(super) async fn run_semantic_refs_cli(
+    args: &[String],
+    stdin_override: Option<&str>,
+) -> Result<CliOutcome, CliOutcome> {
+    let mut prepared = match prepare_semantic_refs_cli(args, stdin_override).await? {
+        PrepareSemanticRefsOutcome::Immediate(out) => return Ok(out),
+        PrepareSemanticRefsOutcome::Ready(p) => *p,
+    };
+    if let Some(out) = try_forward_cli_ipc(
+        "semantic_refs",
+        &mut prepared.payload,
+        &prepared.cwd,
+        &prepared.cfg,
+        prepared.no_ipc,
+    )
+    .await
     {
         return Ok(out);
     }
 
     let out = crate::lsp_tools::run_semantic_refs_tool(
-        Value::Object(payload),
-        &cwd,
-        cfg,
+        Value::Object(prepared.payload),
+        &prepared.cwd,
+        prepared.cfg,
         Arc::new(TreeSitterAstAnalyzer),
         None,
     )
     .await;
     LspManager::global().shutdown_all().await;
     Ok(CliOutcome::from_tool_output(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn semantic_refs_cli_disambiguates_dotted_symbol_vs_cwd_file_and_forwards_max_chars() {
+        let dir = std::env::temp_dir().join(format!("agyrs-semrefs-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(
+            dir.join("widget.ts"),
+            "export class Widget {\n  render() { return 1; }\n}\nexport function call(w: Widget) { return w.render(); }\n",
+        )
+        .expect("write widget.ts");
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // 1. Dotted identifier not existing on disk in --cwd is treated as symbol, not file path.
+        let PrepareSemanticRefsOutcome::Ready(dotted) = prepare_semantic_refs_cli(
+            &vec_s(&["--cwd", &cwd, "--max-chars", "15000", "Widget.render"]),
+            None,
+        )
+        .await
+        .expect("parse dotted symbol") else {
+            panic!("expected Ready");
+        };
+        assert!(dotted.payload.get("path").is_none(), "{:?}", dotted.payload);
+        assert_eq!(dotted.payload.get("symbol"), Some(&json!("Widget.render")));
+        assert_eq!(dotted.payload.get("max_chars"), Some(&json!(15000)));
+        assert_eq!(dotted.cfg.inline_max_bytes, 15_000);
+
+        // 2. Existing bare filename under --cwd resolves as path (even though not in process cwd).
+        let PrepareSemanticRefsOutcome::Ready(existing_file) =
+            prepare_semantic_refs_cli(&vec_s(&["--cwd", &cwd, "widget.ts", "Widget.render"]), None)
+                .await
+                .expect("parse existing file")
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(existing_file.payload.get("path"), Some(&json!("widget.ts")));
+        assert_eq!(
+            existing_file.payload.get("symbol"),
+            Some(&json!("Widget.render"))
+        );
+
+        // 3. Existing bare filename with :line:col suffix under --cwd strips suffix into line/character.
+        let PrepareSemanticRefsOutcome::Ready(with_pos) =
+            prepare_semantic_refs_cli(&vec_s(&["--cwd", &cwd, "widget.ts:2:2"]), None)
+                .await
+                .expect("parse file:line:col")
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(with_pos.payload.get("path"), Some(&json!("widget.ts")));
+        assert_eq!(with_pos.payload.get("line"), Some(&json!(2)));
+        assert_eq!(with_pos.payload.get("character"), Some(&json!(2)));
+
+        // 4. End-to-end execution of `agyrs semantic-refs --cwd <dir> --no-ipc Widget.render`
+        //    must fall back to AST symbol_refs cleanly instead of failing as a missing file path.
+        let outcome = run_semantic_refs_cli(
+            &vec_s(&[
+                "--cwd",
+                &cwd,
+                "--no-ipc",
+                "--max-chars",
+                "1024",
+                "Widget.render",
+            ]),
+            None,
+        )
+        .await
+        .expect("run semantic-refs for dotted symbol");
+        assert_eq!(
+            outcome.exit_code, 0,
+            "stdout={}, stderr={}",
+            outcome.stdout, outcome.stderr
+        );
+        assert!(
+            outcome.stdout.contains("widget.ts"),
+            "expected widget.ts match in output:\n{}",
+            outcome.stdout
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

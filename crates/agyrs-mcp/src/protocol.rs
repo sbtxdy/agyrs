@@ -535,10 +535,15 @@ impl McpServer {
     }
 }
 
-pub(crate) fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool {
+pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool {
     matches!(
         name,
-        "apply_edits" | "checkpoint" | "rename_symbol" | "diagnostics" | "semantic_refs"
+        "apply_edits"
+            | "checkpoint"
+            | "rename_symbol"
+            | "diagnostics"
+            | "semantic_refs"
+            | "lsp_status"
     ) || (name == "analyze"
         && matches!(
             args.get("action").and_then(Value::as_str),
@@ -1689,6 +1694,7 @@ mod tests {
             "rename_symbol",
             "diagnostics",
             "semantic_refs",
+            "lsp_status",
         ] {
             assert!(tool_needs_workspace_roots(name, &empty), "{name}");
         }

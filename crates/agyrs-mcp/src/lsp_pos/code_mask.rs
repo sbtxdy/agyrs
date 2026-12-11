@@ -19,6 +19,27 @@ enum LexState {
     TripleQuote { delim: u8 },
     Backtick { is_template: bool },
     RustRawString { hashes: usize },
+    JsRegex { in_class: bool },
+}
+
+fn is_js_regex_prefix_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return"
+            | b"case"
+            | b"throw"
+            | b"in"
+            | b"of"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"new"
+            | b"await"
+            | b"yield"
+            | b"else"
+            | b"do"
+            | b"default"
+    )
 }
 
 fn match_rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
@@ -79,6 +100,7 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
         lang,
         Some(L::TypeScript | L::Tsx | L::JavaScript | L::Vue | L::Svelte | L::Astro)
     );
+    let js_regex = backtick_tpl;
     let backtick_raw = matches!(lang, Some(L::Go | L::Php)) || hash_only;
     let char_single = lang_uses_char_single_quote(lang);
 
@@ -86,6 +108,8 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
     let mut masked = Vec::with_capacity(count);
     let mut state = LexState::Code;
     let mut tpl_braces: Vec<usize> = Vec::new();
+    let mut can_start_regex = true;
+    let mut after_dot = false;
 
     for &line in &lines[..count] {
         let bytes = line.as_bytes();
@@ -133,6 +157,8 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
                 }
                 LexState::Quote { delim, .. } if bytes[i] == delim => {
                     state = LexState::Code;
+                    can_start_regex = false;
+                    after_dot = false;
                     Some(1)
                 }
                 LexState::Backtick { is_template: true } if bytes[i] == b'\\' && rest.len() > 1 => {
@@ -141,11 +167,34 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
                 LexState::Backtick { is_template: true } if rest.starts_with(b"${") => {
                     tpl_braces.push(0);
                     state = LexState::Code;
+                    can_start_regex = true;
+                    after_dot = false;
                     Some(2)
                 }
                 LexState::Backtick { .. } if bytes[i] == b'`' => {
                     state = LexState::Code;
+                    can_start_regex = false;
+                    after_dot = false;
                     Some(1)
+                }
+                LexState::JsRegex { .. } if bytes[i] == b'\\' && rest.len() > 1 => Some(2),
+                LexState::JsRegex { in_class: false } if bytes[i] == b'[' => {
+                    state = LexState::JsRegex { in_class: true };
+                    Some(1)
+                }
+                LexState::JsRegex { in_class: true } if bytes[i] == b']' => {
+                    state = LexState::JsRegex { in_class: false };
+                    Some(1)
+                }
+                LexState::JsRegex { in_class: false } if bytes[i] == b'/' => {
+                    let mut step = 1usize;
+                    while i + step < bytes.len() && bytes[i + step].is_ascii_alphabetic() {
+                        step += 1;
+                    }
+                    state = LexState::Code;
+                    can_start_regex = false;
+                    after_dot = false;
+                    Some(step)
                 }
                 LexState::Code => None,
                 _ => Some(1),
@@ -173,6 +222,8 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
                 *top += 1;
                 out.push(b'{');
                 i += 1;
+                can_start_regex = true;
+                after_dot = false;
             } else if bytes[i] == b'}'
                 && let Some(top) = tpl_braces.last_mut()
             {
@@ -183,7 +234,9 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
                 } else {
                     *top -= 1;
                     out.push(b'}');
+                    can_start_regex = true;
                 }
+                after_dot = false;
                 i += 1;
             } else if lang == Some(L::Rust)
                 && let Some((n, hashes)) = match_rust_raw_string_start(bytes, i)
@@ -205,11 +258,13 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
             } else if bytes[i] == b'"' {
                 out.push(b' ');
                 i += 1;
+                after_dot = false;
                 state = LexState::Quote {
                     delim: b'"',
                     multiline: lang == Some(L::Rust),
                 };
             } else if bytes[i] == b'\'' {
+                after_dot = false;
                 if char_single {
                     if let Some(end) = match_char_literal_byte(line, i) {
                         out.resize(out.len() + (end - i), b' ');
@@ -229,16 +284,97 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
             } else if bytes[i] == b'`' && (backtick_tpl || backtick_raw) {
                 out.push(b' ');
                 i += 1;
+                after_dot = false;
                 state = LexState::Backtick {
                     is_template: backtick_tpl,
                 };
-            } else {
+            } else if js_regex && bytes[i] == b'/' {
+                if can_start_regex {
+                    out.push(b' ');
+                    i += 1;
+                    state = LexState::JsRegex { in_class: false };
+                } else {
+                    out.push(b'/');
+                    i += 1;
+                    can_start_regex = true;
+                }
+                after_dot = false;
+            } else if js_regex && (rest.starts_with(b"++") || rest.starts_with(b"--")) {
+                out.extend_from_slice(&bytes[i..i + 2]);
+                i += 2;
+                can_start_regex = false;
+                after_dot = false;
+            } else if js_regex && bytes[i].is_ascii_whitespace() {
                 out.push(bytes[i]);
                 i += 1;
+            } else if js_regex
+                && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                let word = &bytes[start..i];
+                out.extend_from_slice(word);
+                can_start_regex = !after_dot && is_js_regex_prefix_keyword(word);
+                after_dot = false;
+            } else if js_regex && bytes[i].is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.extend_from_slice(&bytes[start..i]);
+                can_start_regex = false;
+                after_dot = false;
+            } else {
+                let b = bytes[i];
+                out.push(b);
+                i += 1;
+                if js_regex {
+                    if b == b'.' {
+                        can_start_regex = false;
+                        after_dot = true;
+                    } else if matches!(
+                        b,
+                        b'=' | b'('
+                            | b'['
+                            | b'{'
+                            | b'}'
+                            | b','
+                            | b';'
+                            | b':'
+                            | b'!'
+                            | b'?'
+                            | b'&'
+                            | b'|'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'~'
+                            | b'^'
+                            | b'%'
+                            | b'<'
+                            | b'>'
+                    ) {
+                        can_start_regex = true;
+                        after_dot = false;
+                    } else if matches!(b, b')' | b']') || b >= 0x80 {
+                        can_start_regex = false;
+                        after_dot = false;
+                    } else {
+                        after_dot = false;
+                    }
+                }
             }
         }
 
-        if !line_cont
+        if matches!(state, LexState::JsRegex { .. }) {
+            state = LexState::Code;
+            can_start_regex = true;
+            after_dot = false;
+        } else if !line_cont
             && matches!(
                 state,
                 LexState::Quote {
@@ -248,6 +384,8 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
             )
         {
             state = LexState::Code;
+            can_start_regex = false;
+            after_dot = false;
         }
         masked.push(String::from_utf8(out).unwrap_or_else(|_| " ".repeat(line.len())));
     }
@@ -588,4 +726,127 @@ pub(super) fn identifier_at(line: &str, byte_col: usize) -> Option<String> {
         end += 1;
     }
     Some(line[start..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::resolve_pos0;
+    use super::*;
+    use agyrs_outline::TreeSitterAstAnalyzer;
+
+    #[test]
+    fn js_ts_regex_literals_mask_quotes_backticks_and_comment_tokens_without_breaking_division() {
+        let analyzer = TreeSitterAstAnalyzer;
+        let cases = [
+            (
+                "quotes and backtick in char class",
+                "const re = /[`'\"]/g; export function targetFunc() {}",
+            ),
+            (
+                "slash and star in char class",
+                "const re = /[/*]/g; export function targetFunc() {}",
+            ),
+            (
+                "chained division before block comment",
+                "const x = a / b / c; /* comment */ export function targetFunc() {}",
+            ),
+            (
+                "keyword-prefixed regex with escapes and char class",
+                "return /foo\\/bar[/*`]/gi; export function targetFunc() {}",
+            ),
+            (
+                "escaped backslash before closing slash",
+                "const re = /foo\\\\/; export function targetFunc() {}",
+            ),
+            (
+                "escaped bracket inside char class",
+                "const re = /[\\]/*`]/g; export function targetFunc() {}",
+            ),
+            (
+                "postfix increment and decrement followed by division",
+                "const x = a++ / b-- / c; /* comment */ export function targetFunc() {}",
+            ),
+            (
+                "keyword property access followed by division",
+                "const x = obj.return / b; /* comment */ export function targetFunc() {}",
+            ),
+            (
+                "regex inside template interpolation",
+                "const s = `pre ${/[/*`]/g} post`; export function targetFunc() {}",
+            ),
+        ];
+
+        for ext in ["js", "jsx", "ts", "tsx", "mjs", "cjs"] {
+            let file_name = format!("sample.{ext}");
+            let file = Path::new(&file_name);
+            for (label, line) in cases {
+                let masked = mask_non_code_lines(file, &[line], 1);
+                assert_eq!(
+                    masked[0].len(),
+                    line.len(),
+                    "ext={ext}, case={label}: byte length drifted"
+                );
+                let expected_col = line.find("targetFunc").expect("targetFunc present");
+                assert_eq!(
+                    find_symbol_word_in_line(&masked[0], "targetFunc"),
+                    Some(expected_col),
+                    "ext={ext}, case={label}, masked={:?}",
+                    masked[0]
+                );
+                let (pos, _) = resolve_pos0(file, line, None, None, Some("targetFunc"), &analyzer)
+                    .unwrap_or_else(|e| panic!("ext={ext}, case={label}: {e}"));
+                assert_eq!(
+                    pos,
+                    (0, expected_col as u32),
+                    "ext={ext}, case={label}, masked={:?}",
+                    masked[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn js_ts_regex_masks_inner_symbol_and_recovers_on_newline_when_unclosed() {
+        let analyzer = TreeSitterAstAnalyzer;
+        let file = Path::new("regex.ts");
+
+        // Symbol name inside regex literal must be masked out so real declaration wins.
+        let src = "const re = /targetFunc[/*`]/g;\nexport function targetFunc() {}\n";
+        let lines: Vec<&str> = src.lines().collect();
+        let masked = mask_non_code_lines(file, &lines, lines.len());
+        assert_eq!(find_symbol_word_in_line(&masked[0], "targetFunc"), None);
+        let expected_col = lines[1].find("targetFunc").expect("targetFunc on line 2");
+        let (pos, _) = resolve_pos0(file, src, None, None, Some("targetFunc"), &analyzer)
+            .expect("resolve targetFunc on line 2");
+        assert_eq!(pos, (1, expected_col as u32));
+
+        // Unclosed regex exits safely at newline instead of masking the rest of the file.
+        let unclosed = "const broken = /unclosed[`/*\nexport function targetFunc() {}\n";
+        let unclosed_lines: Vec<&str> = unclosed.lines().collect();
+        let masked_unclosed = mask_non_code_lines(file, &unclosed_lines, unclosed_lines.len());
+        assert_eq!(
+            find_symbol_word_in_line(&masked_unclosed[1], "targetFunc"),
+            Some(expected_col)
+        );
+        let (pos_unclosed, _) =
+            resolve_pos0(file, unclosed, None, None, Some("targetFunc"), &analyzer)
+                .expect("unclosed regex must recover on newline");
+        assert_eq!(pos_unclosed, (1, expected_col as u32));
+
+        // `export default /.../` starts a regex after `default`.
+        let default_re = "export default /[`/*]/g;\nexport function targetFunc() {}\n";
+        let (pos_default, _) =
+            resolve_pos0(file, default_re, None, None, Some("targetFunc"), &analyzer)
+                .expect("export default regex must not break targetFunc");
+        assert_eq!(pos_default, (1, expected_col as u32));
+
+        // Division keeps `/` tokens intact rather than masking `b / c` as a regex.
+        let div_line = "const x = a / b / c; /* targetFunc */ export function targetFunc() {}";
+        let masked_div = mask_non_code_lines(file, &[div_line], 1);
+        assert!(
+            masked_div[0].contains("a / b / c;"),
+            "division operators should remain unmasked: {:?}",
+            masked_div[0]
+        );
+    }
 }

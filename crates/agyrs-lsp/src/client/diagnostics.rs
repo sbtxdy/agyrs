@@ -1,6 +1,7 @@
 use super::{LspClient, RECENT_WORKSPACE_CHANGE_WINDOW, SyncedDoc};
 use crate::client_ready::{self, ProgressSettle, PublishedDiagWait, indexing_timeout};
 use crate::diag_parse::{merge_and_dedup_diagnostics, parse_diagnostics_for_file};
+use crate::transport::PublishedUriDiagnostics;
 use crate::types::{LspDiagnostic, LspError};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -149,7 +150,9 @@ impl LspClient {
                 .pull_diagnostics(synced, deadline, timeout, ready)
                 .await?
         {
-            let push_diags = self.collect_fresh_published_diagnostics(synced);
+            let push_diags = self
+                .collect_fresh_published_diagnostics(synced, recent_ws_change_seq, deadline)
+                .await;
             return Ok(merge_and_dedup_diagnostics(pull_diags, push_diags));
         }
 
@@ -174,21 +177,81 @@ impl LspClient {
         ))
     }
 
-    fn collect_fresh_published_diagnostics(&self, synced: &SyncedDoc) -> Vec<LspDiagnostic> {
+    async fn collect_fresh_published_diagnostics(
+        &self,
+        synced: &SyncedDoc,
+        recent_ws_change_seq: Option<u64>,
+        deadline: tokio::time::Instant,
+    ) -> Vec<LspDiagnostic> {
         let Some(published) = self.transport.get_published_diagnostics(&synced.uri) else {
             return Vec::new();
         };
-        let version_ok = published.version.is_none_or(|v| v >= synced.version);
-        let seq_ok = published.version.is_some() || published.sequence > synced.before_seq;
-        if !version_ok || !seq_ok {
+        if !published_matches_synced_doc(&published, synced) {
             return Vec::new();
         }
-        parse_diagnostics_for_file(
-            &synced.path,
-            &published.raw_items,
-            Some(&synced.raw_content),
-            self.caps.position_encoding,
-        )
+        let Some(ws_seq) = recent_ws_change_seq else {
+            return parse_diagnostics_for_file(
+                &synced.path,
+                &published.raw_items,
+                Some(&synced.raw_content),
+                self.caps.position_encoding,
+            );
+        };
+        if published.sequence > ws_seq {
+            return parse_diagnostics_for_file(
+                &synced.path,
+                &published.raw_items,
+                Some(&synced.raw_content),
+                self.caps.position_encoding,
+            );
+        }
+        if published.raw_items.is_empty() {
+            return Vec::new();
+        }
+
+        let grace_deadline =
+            (tokio::time::Instant::now() + client_ready::CROSS_FILE_GRACE).min(deadline);
+        let notify = self.transport.diag_notify();
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(latest) = self.transport.get_published_diagnostics(&synced.uri)
+                && latest.sequence > ws_seq
+                && published_matches_synced_doc(&latest, synced)
+            {
+                return parse_diagnostics_for_file(
+                    &synced.path,
+                    &latest.raw_items,
+                    Some(&synced.raw_content),
+                    self.caps.position_encoding,
+                );
+            }
+            if self.transport.is_dead() || tokio::time::Instant::now() >= grace_deadline {
+                break;
+            }
+            if tokio::time::timeout_at(grace_deadline, notified)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        if let Some(latest) = self
+            .transport
+            .take_fresh_or_discard_stale_published_diagnostics(&synced.uri, ws_seq)
+            && published_matches_synced_doc(&latest, synced)
+        {
+            return parse_diagnostics_for_file(
+                &synced.path,
+                &latest.raw_items,
+                Some(&synced.raw_content),
+                self.caps.position_encoding,
+            );
+        }
+        Vec::new()
     }
 
     async fn pull_diagnostics(
@@ -252,4 +315,10 @@ impl LspClient {
         }
         Ok(None)
     }
+}
+
+fn published_matches_synced_doc(published: &PublishedUriDiagnostics, synced: &SyncedDoc) -> bool {
+    let version_ok = published.version.is_none_or(|v| v >= synced.version);
+    let seq_ok = published.version.is_some() || published.sequence > synced.before_seq;
+    version_ok && seq_ok
 }

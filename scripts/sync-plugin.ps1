@@ -498,7 +498,7 @@ function Get-ConfigField {
 }
 
 $CliOnlyTools = @("doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context", "diagnostics", "semantic_refs", "lsp_status")
-$ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "exec", "exec_batch", "job_start", "job_kill")
+$ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "rename_symbol", "exec", "exec_batch", "job_start", "job_kill")
 
 function Read-ToolSelection {
     param($Server, [string[]]$DefaultTools, [string[]]$DefaultEager)

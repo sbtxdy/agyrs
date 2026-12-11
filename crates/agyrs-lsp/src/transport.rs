@@ -53,6 +53,7 @@ pub struct LspTransport {
     next_id: AtomicU64,
     pending: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, PublishedUriDiagnostics>>>,
+    superseded_uris: Mutex<HashMap<String, String>>,
     diag_seq: Arc<AtomicU64>,
     workspace_folders: Value,
     diag_notify: Arc<Notify>,
@@ -150,6 +151,7 @@ impl LspTransport {
             next_id: AtomicU64::new(1),
             pending,
             diagnostics,
+            superseded_uris: Mutex::new(HashMap::new()),
             diag_seq,
             workspace_folders,
             diag_notify,
@@ -203,6 +205,55 @@ impl LspTransport {
     pub fn get_published_diagnostics(&self, uri: &str) -> Option<PublishedUriDiagnostics> {
         let key = normalize_uri_key(uri);
         self.diagnostics.lock().get(&key).cloned()
+    }
+
+    /// Returns cached `publishDiagnostics` if strictly newer than `max_stale_seq`; otherwise
+    /// removes any stale entry (`sequence <= max_stale_seq`) so discarded errors cannot resurface.
+    pub fn take_fresh_or_discard_stale_published_diagnostics(
+        &self,
+        uri: &str,
+        max_stale_seq: u64,
+    ) -> Option<PublishedUriDiagnostics> {
+        let key = normalize_uri_key(uri);
+        let mut map = self.diagnostics.lock();
+        match map.get(&key) {
+            Some(entry) if entry.sequence > max_stale_seq => Some(entry.clone()),
+            Some(_) => {
+                map.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Records that `old_uri` was closed and replaced by `new_uri` under the same normalized key
+    /// (e.g. a Windows case-only rename `Foo.ts` -> `foo.ts`), preventing unversioned empty
+    /// clear notifications for `old_uri` from clobbering diagnostics for `new_uri`.
+    pub(crate) fn mark_superseded_uri(&self, old_uri: &str, new_uri: &str) {
+        let old_key = normalize_uri_key(old_uri);
+        let new_key = normalize_uri_key(new_uri);
+        let old_exact = exact_case_uri_key(old_uri);
+        let new_exact = exact_case_uri_key(new_uri);
+        if old_key == new_key && old_exact != new_exact {
+            self.superseded_uris.lock().insert(new_key, old_exact);
+        }
+    }
+
+    pub(crate) fn clear_superseded_uri(&self, uri: &str) {
+        let key = normalize_uri_key(uri);
+        self.superseded_uris.lock().remove(&key);
+    }
+
+    pub(crate) fn clear_superseded_uri_if_matches(&self, uri: &str) {
+        let key = normalize_uri_key(uri);
+        let exact = exact_case_uri_key(uri);
+        let mut map = self.superseded_uris.lock();
+        if map
+            .get(&key)
+            .is_some_and(|old_exact| old_exact.as_str() == exact.as_str())
+        {
+            map.remove(&key);
+        }
     }
 
     pub fn diagnostic_sequence(&self) -> u64 {
@@ -475,9 +526,21 @@ impl LspTransport {
                 let Some(raw_items) = params.get("diagnostics").and_then(Value::as_array) else {
                     return;
                 };
+                let key = normalize_uri_key(uri);
+                if version.is_none() && raw_items.is_empty() {
+                    let exact = exact_case_uri_key(uri);
+                    if self
+                        .superseded_uris
+                        .lock()
+                        .get(&key)
+                        .is_some_and(|old_exact| old_exact.as_str() == exact.as_str())
+                    {
+                        return;
+                    }
+                }
                 let seq = self.diag_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 self.diagnostics.lock().insert(
-                    normalize_uri_key(uri),
+                    key,
                     PublishedUriDiagnostics {
                         version,
                         raw_items: raw_items.clone(),
@@ -519,20 +582,54 @@ impl LspTransport {
 }
 
 fn normalize_uri_key(raw: &str) -> String {
+    normalize_uri_key_for_platform(raw, cfg!(windows))
+}
+
+fn normalize_uri_key_for_platform(raw: &str, case_insensitive: bool) -> String {
     if let Some(path) = file_uri_to_path(raw) {
-        if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+        let normalized = if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
             let canon_parent = canonicalize_best_effort(parent);
-            let parent_norm = to_posix_path(&canon_parent.to_string_lossy()).to_ascii_lowercase();
+            let parent_norm = to_posix_path(&canon_parent.to_string_lossy());
             let leaf_str = leaf.to_string_lossy();
             if parent_norm.ends_with('/') {
-                return format!("{parent_norm}{leaf_str}");
+                format!("{parent_norm}{leaf_str}")
+            } else {
+                format!("{parent_norm}/{leaf_str}")
             }
-            return format!("{parent_norm}/{leaf_str}");
-        }
-        let canon = canonicalize_best_effort(&path);
-        return to_posix_path(&canon.to_string_lossy()).to_ascii_lowercase();
+        } else {
+            let canon = canonicalize_best_effort(&path);
+            to_posix_path(&canon.to_string_lossy())
+        };
+        return if case_insensitive {
+            normalized.to_ascii_lowercase()
+        } else {
+            normalized
+        };
     }
-    raw.to_ascii_lowercase()
+    if case_insensitive {
+        raw.to_ascii_lowercase()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn exact_case_uri_key(raw: &str) -> String {
+    if let Some(path) = file_uri_to_path(raw) {
+        let posix = to_posix_path(&path.to_string_lossy());
+        let bytes = posix.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+        {
+            let mut norm = String::with_capacity(posix.len());
+            norm.push(bytes[0].to_ascii_lowercase() as char);
+            norm.push_str(&posix[1..]);
+            return norm;
+        }
+        return posix;
+    }
+    raw.to_string()
 }
 
 fn build_server_request_reply(
@@ -734,6 +831,71 @@ async fn read_lsp_frame<R: AsyncRead + Unpin>(
         message: format!("Invalid JSON in LSP frame: {err}"),
     })?;
     Ok(Some(val))
+}
+
+#[cfg(test)]
+mod uri_key_tests {
+    use super::{exact_case_uri_key, normalize_uri_key, normalize_uri_key_for_platform};
+
+    #[test]
+    fn normalize_uri_key_folds_full_path_case_on_windows_and_preserves_case_otherwise() {
+        let upper = "file:///D:/Repo/src/MyComponent.ts";
+        let lower = "file:///d:/repo/src/mycomponent.ts";
+
+        // Windows semantics: full path (drive, parent dirs, and leaf filename) is lowercased.
+        let win_upper = normalize_uri_key_for_platform(upper, true);
+        let win_lower = normalize_uri_key_for_platform(lower, true);
+        assert_eq!(win_upper, win_lower);
+        assert!(
+            win_upper.ends_with("/repo/src/mycomponent.ts"),
+            "expected full lowercased path, got {win_upper}"
+        );
+
+        // Non-Windows semantics: parent and leaf preserve original casing.
+        let posix_upper = normalize_uri_key_for_platform(upper, false);
+        let posix_lower = normalize_uri_key_for_platform(lower, false);
+        assert_ne!(posix_upper, posix_lower);
+        assert!(
+            posix_upper.ends_with("/MyComponent.ts"),
+            "expected preserved leaf case, got {posix_upper}"
+        );
+        assert!(
+            posix_lower.ends_with("/mycomponent.ts"),
+            "expected preserved leaf case, got {posix_lower}"
+        );
+
+        // Fallback non-file / non-drive URI branch follows the same platform case rule.
+        let raw_upper = "file:///home/User/Repo/src/MyComponent.ts";
+        let raw_lower = "file:///home/user/repo/src/mycomponent.ts";
+        assert_eq!(
+            normalize_uri_key_for_platform(raw_upper, true),
+            normalize_uri_key_for_platform(raw_lower, true)
+        );
+        assert_eq!(normalize_uri_key_for_platform(raw_upper, false), raw_upper);
+        assert_ne!(
+            normalize_uri_key_for_platform(raw_upper, false),
+            normalize_uri_key_for_platform(raw_lower, false)
+        );
+
+        // Active platform behavior through normalize_uri_key directly.
+        if cfg!(windows) {
+            assert_eq!(normalize_uri_key(upper), normalize_uri_key(lower));
+            assert_eq!(normalize_uri_key(raw_upper), normalize_uri_key(raw_lower));
+        } else {
+            assert_ne!(normalize_uri_key(upper), normalize_uri_key(lower));
+            assert_ne!(normalize_uri_key(raw_upper), normalize_uri_key(raw_lower));
+        }
+
+        // Exact-case helper distinguishes leaf casing while folding only drive-letter case.
+        assert_eq!(
+            exact_case_uri_key("file:///D:/Repo/src/Foo.ts"),
+            exact_case_uri_key("file:///d:/Repo/src/Foo.ts")
+        );
+        assert_ne!(
+            exact_case_uri_key("file:///D:/Repo/src/Foo.ts"),
+            exact_case_uri_key("file:///D:/Repo/src/foo.ts")
+        );
+    }
 }
 
 #[cfg(all(test, windows))]

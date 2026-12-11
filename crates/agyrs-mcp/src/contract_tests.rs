@@ -493,6 +493,7 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
             "semantic_refs",
             json!({ "path": file_a, "def_file": file_b }),
         ),
+        ("lsp_status", json!({ "path": temp_root })),
     ];
 
     for (name, payload) in cases {
@@ -510,6 +511,18 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
             "common ancestor cwd mismatch for {name}"
         );
     }
+
+    // Single absolute file target in lsp_status infers its parent directory safely.
+    let lsp_file_args = json!({ "path": file_a });
+    let lsp_inferred = resolve_tool_cwd(
+        lsp_file_args.as_object().expect("obj"),
+        None,
+        &plugin_dir,
+        Some(&plugin_dir),
+        extractor_by("lsp_status"),
+    )
+    .expect("lsp_status with absolute file path should infer parent dir");
+    assert_eq!(lsp_inferred, sub_a);
 
     // Relative path in dep_graph must still require explicit cwd under unsafe process_cwd.
     let rel_args = json!({ "paths": ["pkg-a/a.rs"] });
@@ -536,6 +549,82 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
     assert!(err2.contains("'cwd' is required"));
 
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_specs() {
+    use crate::protocol::tool_needs_workspace_roots;
+    use serde_json::{Map, json};
+
+    let all_specs: BTreeSet<&str> = TOOL_SPECS
+        .iter()
+        .map(|spec| spec.name)
+        .chain(IPC_ONLY_CODE_TOOL_SPECS.iter().map(|spec| spec.name))
+        .collect();
+    let expected_direct: BTreeSet<&str> = [
+        "apply_edits",
+        "checkpoint",
+        "rename_symbol",
+        "diagnostics",
+        "semantic_refs",
+        "lsp_status",
+    ]
+    .into_iter()
+    .collect();
+
+    for name in &expected_direct {
+        assert!(
+            all_specs.contains(name),
+            "expected workspace-roots tool '{name}' missing from TOOL_SPECS / IPC_ONLY_CODE_TOOL_SPECS"
+        );
+    }
+
+    let empty = Map::new();
+    let actual_direct: BTreeSet<&str> = all_specs
+        .iter()
+        .copied()
+        .filter(|name| tool_needs_workspace_roots(name, &empty))
+        .collect();
+    assert_eq!(
+        actual_direct, expected_direct,
+        "tool_needs_workspace_roots direct-tool set drifted from expected root consumers"
+    );
+
+    let analyze_schema = registered_schema_by_name("analyze");
+    assert_eq!(
+        analyze_schema["properties"]["max_chars"]["minimum"].as_u64(),
+        Some(64),
+        "analyze max_chars minimum must match LSP floor (64)"
+    );
+    let analyze_actions: Vec<&str> = analyze_schema["properties"]["action"]["enum"]
+        .as_array()
+        .expect("analyze.action enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let expected_analyze: BTreeSet<&str> = ["diagnostics", "semantic_refs"].into_iter().collect();
+    let actual_analyze: BTreeSet<&str> = analyze_actions
+        .iter()
+        .copied()
+        .filter(|action| {
+            let args = json!({ "action": action });
+            tool_needs_workspace_roots("analyze", args.as_object().expect("object"))
+        })
+        .collect();
+    assert_eq!(
+        actual_analyze, expected_analyze,
+        "tool_needs_workspace_roots analyze-action set drifted"
+    );
+
+    for spec in TOOL_SPECS {
+        if !spec.read_only {
+            assert!(
+                tool_needs_workspace_roots(spec.name, &empty),
+                "mutating tool '{}' must require workspace roots",
+                spec.name
+            );
+        }
+    }
 }
 
 #[test]

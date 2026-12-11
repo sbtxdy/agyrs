@@ -410,12 +410,7 @@ impl McpHandler for UnifiedSession {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
                     };
                     let needs_sibling_roots =
-                        matches!(entry.name, "apply_edits" | "checkpoint" | "rename_symbol")
-                            || (entry.name == "analyze"
-                                && matches!(
-                                    args.get("action").and_then(Value::as_str),
-                                    Some("diagnostics" | "semantic_refs")
-                                ));
+                        agyrs_mcp::protocol::tool_needs_workspace_roots(entry.name, &args);
                     let mut root = self
                         .workspace_for(
                             &ctx,
@@ -977,6 +972,43 @@ mod tests {
             "{code_ro_instr}"
         );
         code_ro.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn rename_symbol_only_session_omits_read_only_and_exposes_edit_shell_guide() {
+        let (peer, _driver) = create_peer();
+        let registry = Registry::select(Profile::All, Some("rename_symbol"), None, false)
+            .expect("rename_symbol selection");
+        let session =
+            UnifiedSession::new(peer.clone(), registry, Some(std::env::temp_dir()), false);
+        let ctx = RequestContext {
+            cancel: CancellationToken::new(),
+            progress_token: None,
+            peer,
+            modern_2026: true,
+            entered_at: Instant::now(),
+        };
+        let instr = session.instructions().expect("rename_symbol instructions");
+        assert!(
+            !instr.to_ascii_lowercase().contains("read-only"),
+            "rename_symbol session must not advertise read-only: {instr}"
+        );
+        assert!(
+            instr.contains("rename_symbol") && instr.contains("agyrs-edit-shell-guide"),
+            "instructions should list rename_symbol and edit-shell guide: {instr}"
+        );
+        assert_eq!(
+            prompt_names(&session.list_prompts()),
+            vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
+        );
+        assert!(session.get_prompt("agyrs-edit-shell-guide").is_ok());
+        assert!(
+            session
+                .read_resource_async("skill://agyrs-edit-shell/SKILL.md", ctx)
+                .await
+                .is_ok()
+        );
+        session.shell.close().await;
     }
 
     #[tokio::test]

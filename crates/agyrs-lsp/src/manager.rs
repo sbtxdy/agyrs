@@ -12,10 +12,12 @@ use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path
 use parking_lot::Mutex;
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const DEFAULT_MAX_SERVERS: usize = 4;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
@@ -36,6 +38,81 @@ struct ManagedSlot {
     last_used_tick: AtomicU64,
     last_used_at: Mutex<Instant>,
     stop_epoch: AtomicU64,
+    in_use: AtomicUsize,
+}
+
+struct SlotUseGuard {
+    slot: Arc<ManagedSlot>,
+}
+
+impl SlotUseGuard {
+    fn acquire(slot: Arc<ManagedSlot>) -> Self {
+        slot.in_use.fetch_add(1, Ordering::AcqRel);
+        Self { slot }
+    }
+}
+
+impl Drop for SlotUseGuard {
+    fn drop(&mut self) {
+        self.slot.in_use.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+type FileDiagResult = Result<(String, Vec<LspDiagnostic>), LspError>;
+type BoxedGroupFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+struct JoinAll<'a, T> {
+    futures: Vec<Option<BoxedGroupFuture<'a, T>>>,
+    results: Vec<Option<T>>,
+    remaining: usize,
+}
+
+impl<T: Unpin> Future for JoinAll<'_, T> {
+    type Output = Vec<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        for (slot, out) in this.futures.iter_mut().zip(this.results.iter_mut()) {
+            if let Some(fut) = slot.as_mut()
+                && let Poll::Ready(val) = fut.as_mut().poll(cx)
+            {
+                *out = Some(val);
+                *slot = None;
+                this.remaining -= 1;
+            }
+        }
+        if this.remaining == 0 {
+            let completed = this.results.iter_mut().filter_map(Option::take).collect();
+            Poll::Ready(completed)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+fn join_all_boxed<'a, T>(futures: Vec<BoxedGroupFuture<'a, T>>) -> JoinAll<'a, T> {
+    let len = futures.len();
+    let mut results = Vec::with_capacity(len);
+    results.resize_with(len, || None);
+    JoinAll {
+        futures: futures.into_iter().map(Some).collect(),
+        results,
+        remaining: len,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BatchDiagBudget {
+    per_file_cap: Duration,
+    overall_deadline: tokio::time::Instant,
+    total_budget: Duration,
+}
+
+fn batch_budget_exhausted_err(total_budget: Duration) -> LspError {
+    LspError::Timeout {
+        method: "diagnostics (shared batch budget exhausted)".to_string(),
+        timeout_ms: crate::client_ready::timeout_ms(total_budget),
+    }
 }
 
 struct ActiveStartGuard<'a> {
@@ -60,6 +137,7 @@ impl ManagedSlot {
             last_used_tick: AtomicU64::new(tick),
             last_used_at: Mutex::new(Instant::now()),
             stop_epoch: AtomicU64::new(0),
+            in_use: AtomicUsize::new(0),
         }
     }
 
@@ -160,7 +238,7 @@ impl LspManager {
         project_root: &Path,
         lang: LspLanguage,
         start_timeout: Duration,
-    ) -> Result<Arc<LspClient>, LspError> {
+    ) -> Result<(Arc<LspClient>, SlotUseGuard), LspError> {
         if self.is_disabled() {
             return Err(LspError::Disabled);
         }
@@ -181,13 +259,14 @@ impl LspManager {
                 created
             }
         };
+        let lease = SlotUseGuard::acquire(Arc::clone(&slot));
 
         let fast_client = slot.client.lock().as_ref().cloned();
         if let Some(existing_client) = fast_client
             && !existing_client.is_dead()
         {
             slot.touch(self.next_tick());
-            return Ok(existing_client);
+            return Ok((existing_client, lease));
         }
 
         let start_global_epoch = self.shutdown_epoch.load(Ordering::Acquire);
@@ -201,7 +280,7 @@ impl LspManager {
             && !existing_client.is_dead()
         {
             slot.touch(self.next_tick());
-            return Ok(existing_client);
+            return Ok((existing_client, lease));
         }
 
         let cancel = StartCancelToken::new();
@@ -232,7 +311,7 @@ impl LspManager {
                 *slot.state.lock() = LspServerState::Ready;
                 slot.touch(self.next_tick());
                 self.enforce_lru_limit(&key).await;
-                Ok(client)
+                Ok((client, lease))
             }
             Err(err) => {
                 *slot.client.lock() = None;
@@ -256,8 +335,9 @@ impl LspManager {
             let map = self.slots.lock();
             let mut out = Vec::new();
             for slot in map.values() {
-                let expired =
-                    now.saturating_duration_since(*slot.last_used_at.lock()) >= self.idle_timeout;
+                let expired = slot.in_use.load(Ordering::Acquire) == 0
+                    && now.saturating_duration_since(*slot.last_used_at.lock())
+                        >= self.idle_timeout;
                 if expired && let Some(client) = slot.client.lock().take() {
                     *slot.state.lock() = LspServerState::Stopped;
                     out.push(client);
@@ -273,11 +353,16 @@ impl LspManager {
     async fn enforce_lru_limit(&self, keep_key: &(PathBuf, LspLanguage)) {
         let victims: Vec<Arc<LspClient>> = {
             let map = self.slots.lock();
-            let mut active: Vec<(&(PathBuf, LspLanguage), u64, &Arc<ManagedSlot>)> = map
+            let mut active: Vec<_> = map
                 .iter()
                 .filter_map(|(k, slot)| {
                     if slot.client.lock().as_ref().is_some_and(|c| !c.is_dead()) {
-                        Some((k, slot.last_used_tick.load(Ordering::Relaxed), slot))
+                        Some((
+                            k,
+                            slot.in_use.load(Ordering::Acquire) > 0,
+                            slot.last_used_tick.load(Ordering::Relaxed),
+                            slot,
+                        ))
                     } else {
                         None
                     }
@@ -286,10 +371,10 @@ impl LspManager {
             if active.len() <= self.max_servers {
                 Vec::new()
             } else {
-                active.sort_by_key(|(_, tick, _)| *tick);
+                active.sort_by_key(|(_, in_use, tick, _)| (*in_use, *tick));
                 let mut excess = active.len() - self.max_servers;
                 let mut evicted = Vec::new();
-                for (k, _, slot) in active {
+                for (k, _, _, slot) in active {
                     if excess == 0 {
                         break;
                     }
@@ -320,7 +405,7 @@ impl LspManager {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
-        let client = self
+        let (client, _lease) = self
             .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
             .await?;
         let server_name = client.detected().server_name.clone();
@@ -331,19 +416,22 @@ impl LspManager {
     }
 
     /// Queries diagnostics for multiple files, batching per `(project_root, language)` client
-    /// to avoid O(N^2) open-document resyncs while strictly preserving input path order.
+    /// to avoid O(N^2) open-document resyncs and executing distinct groups concurrently while
+    /// strictly preserving input path order.
     pub async fn diagnostics_for_files(
         &self,
         targets: &[(&Path, &Path)],
         per_file_cap: Duration,
         total_budget: Duration,
     ) -> Vec<Result<(String, Vec<LspDiagnostic>), LspError>> {
-        type FileDiagResult = Result<(String, Vec<LspDiagnostic>), LspError>;
-
         if targets.is_empty() {
             return Vec::new();
         }
-        let overall_deadline = tokio::time::Instant::now() + total_budget;
+        let budget = BatchDiagBudget {
+            per_file_cap,
+            overall_deadline: tokio::time::Instant::now() + total_budget,
+            total_budget,
+        };
         let mut results: Vec<Option<FileDiagResult>> = (0..targets.len()).map(|_| None).collect();
 
         let mut group_order: Vec<(PathBuf, LspLanguage)> = Vec::new();
@@ -369,41 +457,26 @@ impl LspManager {
             }
         }
 
+        let concurrency = Semaphore::new(self.max_servers.max(1));
+        let mut group_futs: Vec<BoxedGroupFuture<'_, Vec<(usize, FileDiagResult)>>> =
+            Vec::with_capacity(group_order.len());
         for key in group_order {
             let Some(group_items) = groups.remove(&key) else {
                 continue;
             };
             let (project_root, lang) = key;
-            let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                let err = LspError::Timeout {
-                    method: "diagnostics (shared batch budget exhausted)".to_string(),
-                    timeout_ms: crate::client_ready::timeout_ms(total_budget),
-                };
-                for (idx, _) in group_items {
-                    results[idx] = Some(Err(err.clone_for_batch()));
-                }
-                continue;
-            }
-            let client = match self
-                .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT.min(remaining))
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    for (idx, _) in group_items {
-                        results[idx] = Some(Err(err.clone_for_batch()));
-                    }
-                    continue;
-                }
-            };
-            let server_name = client.detected().server_name.clone();
-            let batch_paths: Vec<PathBuf> = group_items.iter().map(|(_, p)| p.clone()).collect();
-            let batch_res = client
-                .diagnostics_batch(&batch_paths, per_file_cap, overall_deadline, total_budget)
-                .await;
-            for ((idx, _), res) in group_items.into_iter().zip(batch_res) {
-                results[idx] = Some(res.map(|diags| (server_name.clone(), diags)));
+            group_futs.push(Box::pin(self.run_diagnostics_group(
+                project_root,
+                lang,
+                group_items,
+                budget,
+                &concurrency,
+            )));
+        }
+
+        for group_outputs in join_all_boxed(group_futs).await {
+            for (idx, res) in group_outputs {
+                results[idx] = Some(res);
             }
         }
 
@@ -420,6 +493,74 @@ impl LspManager {
             .collect()
     }
 
+    async fn run_diagnostics_group(
+        &self,
+        project_root: PathBuf,
+        lang: LspLanguage,
+        group_items: Vec<(usize, PathBuf)>,
+        budget: BatchDiagBudget,
+        concurrency: &Semaphore,
+    ) -> Vec<(usize, FileDiagResult)> {
+        let remaining = budget
+            .overall_deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let err = batch_budget_exhausted_err(budget.total_budget);
+            return group_items
+                .into_iter()
+                .map(|(idx, _)| (idx, Err(err.clone_for_batch())))
+                .collect();
+        }
+        let _permit =
+            match tokio::time::timeout_at(budget.overall_deadline, concurrency.acquire()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) | Err(_) => {
+                    let err = batch_budget_exhausted_err(budget.total_budget);
+                    return group_items
+                        .into_iter()
+                        .map(|(idx, _)| (idx, Err(err.clone_for_batch())))
+                        .collect();
+                }
+            };
+        let remaining = budget
+            .overall_deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let err = batch_budget_exhausted_err(budget.total_budget);
+            return group_items
+                .into_iter()
+                .map(|(idx, _)| (idx, Err(err.clone_for_batch())))
+                .collect();
+        }
+        let (client, _lease) = match self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT.min(remaining))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                return group_items
+                    .into_iter()
+                    .map(|(idx, _)| (idx, Err(err.clone_for_batch())))
+                    .collect();
+            }
+        };
+        let server_name = client.detected().server_name.clone();
+        let batch_paths: Vec<PathBuf> = group_items.iter().map(|(_, p)| p.clone()).collect();
+        let batch_res = client
+            .diagnostics_batch(
+                &batch_paths,
+                budget.per_file_cap,
+                budget.overall_deadline,
+                budget.total_budget,
+            )
+            .await;
+        group_items
+            .into_iter()
+            .zip(batch_res)
+            .map(|((idx, _), res)| (idx, res.map(|diags| (server_name.clone(), diags))))
+            .collect()
+    }
+
     /// Queries semantic references at 0-based `(line0, utf8_byte_col0)` returning `(server_name, locations)`.
     pub async fn references_at(
         &self,
@@ -432,7 +573,7 @@ impl LspManager {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
-        let client = self
+        let (client, _lease) = self
             .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
             .await?;
         let server_name = client.detected().server_name.clone();
@@ -482,7 +623,7 @@ impl LspManager {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
-        let client = self
+        let (client, _lease) = self
             .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
             .await?;
         client
@@ -511,7 +652,7 @@ impl LspManager {
         lang: LspLanguage,
     ) -> Result<LspServerStatusSnapshot, LspError> {
         let project_root = find_project_root(target, lang, boundary_root);
-        let client = self
+        let (client, _lease) = self
             .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
             .await?;
         let deadline = tokio::time::Instant::now() + DEFAULT_START_TIMEOUT;

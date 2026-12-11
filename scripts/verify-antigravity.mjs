@@ -78,10 +78,39 @@ export function verifyHostEvents(events, workspace, expected) {
   }
 }
 
-function workflowRequests() {
+export function isExecBatchEnabled(config) {
+  const args = Array.isArray(config?.args) ? config.args.filter(a => typeof a === 'string') : []
+  const env = config?.env && typeof config.env === 'object' ? config.env : {}
+  let profile = String(env.AGYRS_TOOL_PROFILE ?? '').trim().toLowerCase() || 'all'
+  let toolsCsv = typeof env.AGYRS_TOOLS === 'string' && env.AGYRS_TOOLS.trim() ? env.AGYRS_TOOLS : null
+  let readOnly = /^(?:1|true|yes|on)$/i.test(String(env.AGYRS_READ_ONLY ?? '').trim())
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
+    if (arg === '--profile' && i + 1 < args.length) {
+      profile = args[++i].trim().toLowerCase()
+    } else if (arg.startsWith('--profile=')) {
+      profile = arg.slice('--profile='.length).trim().toLowerCase()
+    } else if (arg === '--tools' && i + 1 < args.length) {
+      toolsCsv = args[++i]
+    } else if (arg.startsWith('--tools=')) {
+      toolsCsv = arg.slice('--tools='.length)
+    } else if (arg === '--read-only') {
+      readOnly = true
+    }
+  }
+  if (profile === 'code' || readOnly) return false
+  if (config?.tools?.exec_batch?.enabled === false) return false
+  if (toolsCsv !== null) {
+    const enabled = new Set(toolsCsv.split(',').map(s => s.trim()).filter(Boolean))
+    return enabled.has('exec_batch')
+  }
+  return true
+}
+
+function workflowRequests(includeExecBatch = true) {
   const path = 'crates/agyrs-core/src/workspace/content_scope.rs'
   const symbol = 'RepoState::covers_request'
-  return {
+  const requests = {
     batch_search: {
       inputs: { queries: [{ type: 'text', pattern: 'covers_request', path, enclosing_role: 'def',
         definition_body: true, exclude_tests: true }] },
@@ -97,7 +126,9 @@ function workflowRequests() {
       inputs: { dry_run: true, edits: [{ path, symbol, target: 'self.content_loaded',
         replacement: '(self.content_loaded)' }] }, cli: 'apply',
     },
-    exec_batch: {
+  }
+  if (includeExecBatch) {
+    requests.exec_batch = {
       inputs: { commands: [
         { command: 'echo batch-first', options: { verify_compact: 'on_fail' } },
         { command: 'echo batch-second', options: { verify_compact: 'off' } },
@@ -109,8 +140,9 @@ function workflowRequests() {
           throw new Error('Expected both per-command execution options and both successful stdout previews')
         }
       },
-    },
+    }
   }
+  return requests
 }
 
 function verifyWorkflowOutputs(requests) {
@@ -142,9 +174,16 @@ function main(argv) {
   const config = JSON.parse(readFileSync(join(pluginDir, 'mcp_config.json'), 'utf8')).mcpServers.agyrs
   const golden = values.oracle ? JSON.parse(readFileSync(values.oracle, 'utf8')) : null
   if (values.workflows && values.oracle) throw new Error('--oracle applies to the baseline scenario')
-  const requests = values.workflows ? workflowRequests() : {
+  const includeExecBatch = !values.workflows || isExecBatchEnabled(config)
+  const skipped = values.workflows && !includeExecBatch
+    ? ['exec_batch (code-only / disabled in mcp_config.json)']
+    : []
+  const requests = values.workflows ? workflowRequests(includeExecBatch) : {
     batch_search: { inputs: { queries: [search] }, cli: 'search', key: 'search' },
     read_slices: { inputs: { slices }, cli: 'read', key: 'read_merged' },
+  }
+  if (skipped.length > 0) {
+    console.log('Skipped workflows: ' + skipped.join(', '))
   }
   for (const req of Object.values(requests)) {
     if (req.validate) continue
@@ -175,7 +214,8 @@ function main(argv) {
     '--print', prompt, '--settings', JSON.stringify(settings), '--output-format', 'stream-json', '--print-timeout', '100s',
   ], { cwd: workspace })
   verifyHostEvents(stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)), workspace, requests)
-  console.log('Verified ' + Object.keys(requests).join(', ') + ' through agy (' + Math.round(performance.now() - start) + ' ms)')
+  const skipNote = skipped.length > 0 ? '; skipped: ' + skipped.join(', ') : ''
+  console.log('Verified ' + Object.keys(requests).join(', ') + ' through agy (' + Math.round(performance.now() - start) + ' ms)' + skipNote)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === script) {

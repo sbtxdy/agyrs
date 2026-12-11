@@ -1830,10 +1830,20 @@ function loadRustSsot() {
   const codeTools = codeSpecsMatch
     ? [...codeSpecsMatch[1].matchAll(/\bname:\s*"([a-z0-9_]+)"/g)].map((m) => m[1])
     : [];
-  if (codeTools.length === 0) {
+  const codeWriteTools = [];
+  if (codeSpecsMatch) {
+    for (const m of codeSpecsMatch[1].matchAll(/ToolSpec\s*\{([\s\S]*?)\}/g)) {
+      const nameM = m[1].match(/\bname:\s*"([a-z0-9_]+)"/);
+      const roM = m[1].match(/\bread_only:\s*(true|false)\b/);
+      if (nameM && roM && roM[1] === "false") {
+        codeWriteTools.push(nameM[1]);
+      }
+    }
+  }
+  if (codeTools.length === 0 || codeWriteTools.length === 0) {
     addError(
       "SSOT_TOOLS_PARSE",
-      `Could not parse TOOL_SPECS tool names from ${codeToolsRel}`,
+      `Could not parse TOOL_SPECS tool names/read_only flags from ${codeToolsRel}`,
       `Keep pub const TOOL_SPECS in ${codeToolsRel} or update scripts/check-hygiene.mjs.`
     );
   }
@@ -1858,11 +1868,33 @@ function loadRustSsot() {
   const shellTools = shellNamesMatch
     ? [...shellNamesMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
     : [];
-  if (shellTools.length === 0) {
+  const shellReadOnlyMatch = shellToolsSrc.match(
+    /pub\s+const\s+READ_ONLY_TOOLS:\s*\[&str;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/
+  );
+  const shellReadOnlyTools = shellReadOnlyMatch
+    ? [...shellReadOnlyMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  const shellReadOnlySet = new Set(shellReadOnlyTools);
+  const shellWriteTools = shellTools.filter((name) => !shellReadOnlySet.has(name));
+  if (shellTools.length === 0 || shellReadOnlyTools.length === 0) {
     addError(
       "SSOT_TOOLS_PARSE",
-      `Could not parse TOOL_NAMES from ${shellToolsRel}`,
-      `Keep pub const TOOL_NAMES in ${shellToolsRel} or update scripts/check-hygiene.mjs.`
+      `Could not parse TOOL_NAMES / READ_ONLY_TOOLS from ${shellToolsRel}`,
+      `Keep pub const TOOL_NAMES and READ_ONLY_TOOLS in ${shellToolsRel} or update scripts/check-hygiene.mjs.`
+    );
+  }
+
+  const appEditMatch = appRegistrySrc.match(
+    /\bconst\s+EDIT_TOOLS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/
+  );
+  const appEditTools = appEditMatch
+    ? [...appEditMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  if (appEditTools.length === 0) {
+    addError(
+      "SSOT_TOOLS_PARSE",
+      `Could not parse EDIT_TOOLS from ${appRegistryRel}`,
+      `Keep const EDIT_TOOLS in ${appRegistryRel} or update scripts/check-hygiene.mjs.`
     );
   }
 
@@ -1913,9 +1945,12 @@ function loadRustSsot() {
     defaultInlineMaxBytes,
     defaultPluginPreviewBytes,
     codeTools,
+    codeWriteTools,
     ipcOnlyCodeTools,
     analyzeActions,
     shellTools,
+    shellWriteTools,
+    appEditTools,
     defaultUnifiedShellTools: defaultUnifiedShellTools ?? [],
     codeEager,
     shellEager,
@@ -1940,6 +1975,217 @@ export function checkCliOnlyToolsLockstep(ipcOnlyCodeTools, psCliOnlyTools) {
       fix: "Align $CliOnlyTools in scripts/sync-plugin.ps1 with crates/agyrs-mcp/src/tools.rs IPC_ONLY_CODE_TOOL_SPECS + diagnostics.",
     },
   ];
+}
+
+export function checkReadOnlyAndEditToolsLockstep(
+  codeWriteTools,
+  shellWriteTools,
+  appEditTools,
+  psReadOnlyDeniedTools
+) {
+  const issues = [];
+  const editDiff = diffSets(appEditTools, codeWriteTools);
+  if (!editDiff.ok) {
+    issues.push({
+      rule: "EDIT_TOOLS_DRIFT",
+      location: `crates/agyrs-app/src/registry.rs EDIT_TOOLS disagrees with TOOL_SPECS read_only == false (${formatSetDiff(editDiff)})`,
+      fix: "Align EDIT_TOOLS in crates/agyrs-app/src/registry.rs with every read_only == false tool in crates/agyrs-mcp/src/tools.rs TOOL_SPECS.",
+    });
+  }
+  const expectedDenied = [...codeWriteTools, ...shellWriteTools];
+  const deniedDiff = diffSets(psReadOnlyDeniedTools, expectedDenied);
+  if (!deniedDiff.ok) {
+    issues.push({
+      rule: "SYNC_READ_ONLY_DRIFT",
+      location: `scripts/sync-plugin.ps1 $ReadOnlyDeniedTools disagrees with Rust write tools (${formatSetDiff(deniedDiff)})`,
+      fix: "Align $ReadOnlyDeniedTools in scripts/sync-plugin.ps1 with TOOL_SPECS (read_only == false) + shell write tools.",
+    });
+  }
+  return issues;
+}
+
+function splitTopLevelRustMatchArms(matchBlock) {
+  const inner = matchBlock.slice(1, -1);
+  const arms = [];
+  let i = 0;
+  const n = inner.length;
+  while (i < n) {
+    while (i < n && /[\s,]/.test(inner[i])) i += 1;
+    if (i >= n) break;
+    const patStart = i;
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let arrowIdx = -1;
+    while (i < n) {
+      const litEnd = findRustLiteralEnd(inner, i);
+      if (litEnd !== -1) {
+        i = litEnd;
+        continue;
+      }
+      const ch = inner[i];
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren -= 1;
+      else if (ch === "[") bracket += 1;
+      else if (ch === "]") bracket -= 1;
+      else if (ch === "{") brace += 1;
+      else if (ch === "}") brace -= 1;
+      else if (paren === 0 && bracket === 0 && brace === 0 && ch === "=" && inner[i + 1] === ">") {
+        arrowIdx = i;
+        break;
+      }
+      i += 1;
+    }
+    if (arrowIdx === -1) break;
+    const pattern = inner.slice(patStart, arrowIdx).trim();
+    i = arrowIdx + 2;
+    while (i < n && /\s/.test(inner[i])) i += 1;
+    const bodyStart = i;
+    if (inner[i] === "{") {
+      const block = extractBalancedBraceBlock(inner, i);
+      if (!block) break;
+      arms.push({ pattern, body: block });
+      i += block.length;
+    } else {
+      paren = 0;
+      bracket = 0;
+      brace = 0;
+      while (i < n) {
+        const litEnd = findRustLiteralEnd(inner, i);
+        if (litEnd !== -1) {
+          i = litEnd;
+          continue;
+        }
+        const ch = inner[i];
+        if (ch === "(") paren += 1;
+        else if (ch === ")") paren -= 1;
+        else if (ch === "[") bracket += 1;
+        else if (ch === "]") bracket -= 1;
+        else if (ch === "{") brace += 1;
+        else if (ch === "}") {
+          brace -= 1;
+          if (paren === 0 && bracket === 0 && brace === 0) {
+            const tail = inner.slice(i + 1).trimStart();
+            if (!tail.startsWith(".") && !tail.startsWith("?") && !tail.startsWith(",") && !tail.startsWith(";")) {
+              i += 1;
+              break;
+            }
+          }
+        } else if (paren === 0 && bracket === 0 && brace === 0 && ch === ",") {
+          break;
+        }
+        i += 1;
+      }
+      arms.push({ pattern, body: inner.slice(bodyStart, i).trim() });
+    }
+  }
+  return arms;
+}
+
+export function checkWorkspaceRootsLockstep(protocolSrc, toolsSrc, sessionSrc = null) {
+  const issues = [];
+  const protoProd = stripRustLex(
+    extractProdEntries(protocolSrc ?? "").map((e) => e.rawLine).join("\n"),
+    { maskStrings: false }
+  );
+  const fnMatch = protoProd.match(/\bpub\s+fn\s+tool_needs_workspace_roots\b[^{]*\{/);
+  const fnBlock = fnMatch
+    ? extractBalancedBraceBlock(protoProd, fnMatch.index + fnMatch[0].length - 1)
+    : null;
+  if (!fnBlock) {
+    issues.push({
+      rule: "WORKSPACE_ROOTS_LOCKSTEP",
+      location: "crates/agyrs-mcp/src/protocol.rs missing `pub fn tool_needs_workspace_roots`",
+      fix: "Expose `pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool` in crates/agyrs-mcp/src/protocol.rs.",
+    });
+    return issues;
+  }
+
+  const directDeclMatch = fnBlock.match(/matches!\s*\(\s*name\s*,([\s\S]*?)\)/);
+  const declaredDirect = directDeclMatch
+    ? [...directDeclMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  const analyzeDeclMatch = fnBlock.match(/Some\s*\(([\s\S]*?)\)/);
+  const declaredAnalyze = analyzeDeclMatch
+    ? [...analyzeDeclMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+
+  const toolsProd = stripRustLex(
+    extractProdEntries(toolsSrc ?? "").map((e) => e.rawLine).join("\n"),
+    { maskStrings: false }
+  );
+  const dispatchMatch = toolsProd.match(/\bfn\s+dispatch_tool\b[^{]*\{/);
+  const dispatchBlock = dispatchMatch
+    ? extractBalancedBraceBlock(toolsProd, dispatchMatch.index + dispatchMatch[0].length - 1)
+    : null;
+  const matchName = dispatchBlock?.match(/\bmatch\s+name\s*\{/);
+  const matchNameBlock = matchName
+    ? extractBalancedBraceBlock(dispatchBlock, matchName.index + matchName[0].length - 1)
+    : null;
+  if (!matchNameBlock) {
+    issues.push({
+      rule: "WORKSPACE_ROOTS_LOCKSTEP",
+      location: "crates/agyrs-mcp/src/tools.rs missing `dispatch_tool` `match name { ... }` block",
+      fix: "Keep `dispatch_tool` name dispatch in crates/agyrs-mcp/src/tools.rs or update scripts/check-hygiene.mjs.",
+    });
+    return issues;
+  }
+
+  const consumesRootsRe = /\bclient_workspace_roots\b|\bctx\.call(?![.\w])/;
+  const consumedDirect = [];
+  const consumedAnalyze = [];
+  for (const arm of splitTopLevelRustMatchArms(matchNameBlock)) {
+    const names = [...arm.pattern.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]);
+    if (names.includes("analyze")) {
+      const innerMatch = arm.body.match(/\bmatch\s+args\.get\("action"\)[\s\S]*?\{/);
+      const innerBlock = innerMatch
+        ? extractBalancedBraceBlock(arm.body, innerMatch.index + innerMatch[0].length - 1)
+        : null;
+      if (innerBlock) {
+        for (const subArm of splitTopLevelRustMatchArms(innerBlock)) {
+          if (consumesRootsRe.test(subArm.body)) {
+            for (const m of subArm.pattern.matchAll(/"([a-z0-9_]+)"/g)) {
+              consumedAnalyze.push(m[1]);
+            }
+          }
+        }
+      }
+    } else if (consumesRootsRe.test(arm.body)) {
+      consumedDirect.push(...names);
+    }
+  }
+
+  const directDiff = diffSets(declaredDirect, consumedDirect);
+  if (!directDiff.ok) {
+    issues.push({
+      rule: "WORKSPACE_ROOTS_LOCKSTEP",
+      location: `crates/agyrs-mcp/src/protocol.rs tool_needs_workspace_roots disagrees with dispatch_tool root consumers (${formatSetDiff(directDiff)})`,
+      fix: "Keep tool_needs_workspace_roots in crates/agyrs-mcp/src/protocol.rs aligned with every tool in dispatch_tool that consumes client_workspace_roots / ctx.call.",
+    });
+  }
+  const analyzeDiff = diffSets(declaredAnalyze, consumedAnalyze);
+  if (!analyzeDiff.ok) {
+    issues.push({
+      rule: "WORKSPACE_ROOTS_LOCKSTEP",
+      location: `crates/agyrs-mcp/src/protocol.rs tool_needs_workspace_roots analyze actions disagree with dispatch_tool (${formatSetDiff(analyzeDiff)})`,
+      fix: "Keep analyze action list in tool_needs_workspace_roots aligned with dispatch_tool.",
+    });
+  }
+
+  if (sessionSrc !== null) {
+    const sessionProd = stripRustLex(
+      extractProdEntries(sessionSrc).map((e) => e.rawLine).join("\n"),
+      { maskStrings: false }
+    );
+    if (!/\btool_needs_workspace_roots\s*\(/.test(sessionProd)) {
+      issues.push({
+        rule: "WORKSPACE_ROOTS_LOCKSTEP",
+        location: "crates/agyrs-app/src/session.rs does not delegate workspace-roots check to agyrs_mcp::protocol::tool_needs_workspace_roots",
+        fix: "Call agyrs_mcp::protocol::tool_needs_workspace_roots(entry.name, &args) in crates/agyrs-app/src/session.rs instead of duplicating the tool list.",
+      });
+    }
+  }
+  return issues;
 }
 
 function escapeRegExp(text) {
@@ -2615,6 +2861,21 @@ function checkReachableExitsAndProvenance(ssot) {
     }
     const psCliOnly = parsePsStringArray(syncRaw, "CliOnlyTools", "scripts/sync-plugin.ps1");
     if (psCliOnly) addIssues(checkCliOnlyToolsLockstep(ssot.ipcOnlyCodeTools, psCliOnly));
+    const psReadOnlyDenied = parsePsStringArray(
+      syncRaw,
+      "ReadOnlyDeniedTools",
+      "scripts/sync-plugin.ps1"
+    );
+    if (psReadOnlyDenied) {
+      addIssues(
+        checkReadOnlyAndEditToolsLockstep(
+          ssot.codeWriteTools,
+          ssot.shellWriteTools,
+          ssot.appEditTools,
+          psReadOnlyDenied
+        )
+      );
+    }
 
     if (ssot.defaultPluginPreviewBytes !== null) {
       const expectedPreview = String(ssot.defaultPluginPreviewBytes);
@@ -2880,6 +3141,10 @@ const STALE_DOC_PATTERNS = [
     re: /\(`action`\s*\+\s*`target`(?:\s*\/\s*options)?\)/,
     fix: "`analyze` uses `paths`/`symbol`/`focus` (strict closed schema with no `target` parameter).",
   },
+  {
+    re: /\binline\s+UI\s+preview\b/i,
+    fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
+  },
 ];
 
 export function checkDocDriftPatterns(rel, text) {
@@ -2928,6 +3193,13 @@ export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSr
         fix: "`--format` runs before commit in `apply_edits`; update help wording to `before commit`.",
       });
     }
+    if (RETIRED_UI_PREVIEW_RE.test(line)) {
+      issues.push({
+        rule: "STALE_UI_PREVIEW_REF",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
+      });
+    }
   }
 
   const toolsLines = splitFileLines(toolsSrc);
@@ -2938,6 +3210,13 @@ export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSr
         rule: "STALE_EMBEDDED_DOC",
         location: `crates/agyrs-mcp/src/tools.rs:${i + 1}: ${line.trim()}`,
         fix: "`apply_edits.format` formats planned writes before commit; update schema description.",
+      });
+    }
+    if (RETIRED_UI_PREVIEW_RE.test(line)) {
+      issues.push({
+        rule: "STALE_UI_PREVIEW_REF",
+        location: `crates/agyrs-mcp/src/tools.rs:${i + 1}: ${line.trim()}`,
+        fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
       });
     }
   }
@@ -2951,6 +3230,25 @@ export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSr
         location: `crates/agyrs-outline/Cargo.toml:${i + 1}: ${line.trim()}`,
         fix: "Update `agyrs-outline` package description to `lightweight (14 formats)` (32 total languages).",
       });
+    }
+  }
+  return issues;
+}
+
+const RETIRED_UI_PREVIEW_RE = /\binline\s+UI\s+preview\b/i;
+
+export function checkRetiredUiPreviewWording(entries) {
+  const issues = [];
+  for (const { rel, text } of entries) {
+    const lines = splitFileLines(text);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (RETIRED_UI_PREVIEW_RE.test(lines[i])) {
+        issues.push({
+          rule: "STALE_UI_PREVIEW_REF",
+          location: `${rel}:${i + 1}: ${lines[i].trim()}`,
+          fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
+        });
+      }
     }
   }
   return issues;
@@ -3203,6 +3501,16 @@ function runCli() {
   const sessionHelpersSrc = getRsFile(
     path.join(ROOT, "crates", "agyrs-app", "src", "session_helpers.rs")
   ).raw;
+  const protocolSrc = getRsFile(
+    path.join(ROOT, "crates", "agyrs-mcp", "src", "protocol.rs")
+  ).raw;
+  const codeToolsSrc = getRsFile(
+    path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs")
+  ).raw;
+  const sessionSrc = getRsFile(
+    path.join(ROOT, "crates", "agyrs-app", "src", "session.rs")
+  ).raw;
+  addIssues(checkWorkspaceRootsLockstep(protocolSrc, codeToolsSrc, sessionSrc));
   addIssues(
     checkAnalyzeActionLockstep(
       rustSsot.analyzeActions,
@@ -3235,6 +3543,7 @@ function runCli() {
     ...walkFiles(path.join(ROOT, "tests"), (full, name) => /\.(mjs|ps1|py)$/.test(name) && path.basename(full) !== "hygiene-gates.mjs"),
   ].map((p) => readUtf8(p));
   addIssues(checkWorkspaceLibPubExports(crateRsFiles, scriptConsumers));
+  addIssues(checkRetiredUiPreviewWording(crateRsFiles));
   checkDocDriftAndOrphans(managedDocFiles);
 
   if (errors.length > 0) {
