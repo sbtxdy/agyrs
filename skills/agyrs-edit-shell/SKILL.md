@@ -13,7 +13,7 @@ Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/
 
 - **Modes** (flat `target`+`replacement` and `hunks[]` are mutually exclusive per file entry):
   - **Flat / `hunks[]`**: exact literal or `regex: true` (`$1`/`\1`), `end_target` whole-line range, `insert: "before" | "after"` whole lines, `start_line`/`end_line`, `ignore_indentation: true`.
-  - **Symbol edits**: `replace_symbol: "<Name>"` (+ `replacement`) replaces an AST symbol directly, and `insert_symbol: "<Name>"` (+ `insert: "before" | "after"`, `replacement`) inserts around it (do not combine with `symbol` or `hunks[]`; use `symbol: "Type::method"` only to scope `target`+`replacement` hunks).
+  - **Symbol edits**: `replace_symbol` + `replacement`, `insert_symbol` + `insert: "before" | "after"` + `replacement`, or `delete_symbol` alone. Mix one with ordinary `hunks[]` per entry; repeat the path for more operations. Resolve all anchors on the same original revision; no overlaps, sequential chains or line-only edits. Use `symbol: "Type::method"` only to scope literal hunks.
   - **`patch`**: single-file diff (prefer count-free `@@` / `@@ <anchor>` / `@@ @@` headers; supports optional `ignore_indentation: true` for deterministic whitespace/indent fallback).
   - **Lifecycle ops**: `create`, `overwrite: true` (emits a non-blocking warning when shrinking large files or adding truncation placeholders), `delete: true`, `rename_to`.
 - **Safety & formatting**:
@@ -39,6 +39,8 @@ Check `structuredContent.write`, `syntax`, `verify`, `rollback` and `tests` sepa
 
 ## 2. Semantic Rename (`rename_symbol`) & Checkpoints (`checkpoint`)
 
+- **`code_actions`**: Preview local LSP Quick Fix / Auto-Import edits with `path` and `symbol` or `line` + `character`. Review the diff, then repeat the same selection with the exact `action_id` to apply via strict CAS and `checkpoint`. `dry_run: true` never writes. Re-preview stale actions. Never run LSP commands or apply resource operations manually.
+
 - **`rename_symbol`**: Queries an on-demand local LSP server (`rust-analyzer`, `typescript-language-server` / TS 7, `pyright`, `gopls`), maps its workspace edits into CAS-guarded `apply_edits` hunks (including `dry_run: true` preview and optional post-commit `verify` in unified mode), and participates in `checkpoint` rollback and resident IPC invalidation (`agyrs rename-symbol` in CLI).
 - **`checkpoint`** (`action: "mark" | "list" | "diff" | "rollback"`): Maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`.
 
@@ -52,7 +54,7 @@ Check `structuredContent.write`, `syntax`, `verify`, `rollback` and `tests` sepa
 - **Compaction & digests (`exec`)**: Use `options.verify_compact` (`"always" | "on_fail" | "off"`) or `options.digest: true` for test/build/JSON/CSV summaries while retaining full output behind `log_id`. Also supports `filter_regex`, `tail_lines`, `tail_bytes`, `max_output_bytes`, `merge_stderr`, `strip_ansi`, and `encoding` (`auto`/`utf-16le`/`gb18030`).
 - **Parallel DAGs (`exec_batch`)**: Run `2–16` commands concurrently (`concurrency`, `fail_fast`) or chain dependencies via `id`, `after`, and `after_any`. Downstream steps read upstream results via `$OUT_<id>` (decoded UTF-8) or `$FILE_<id>` (exported on `raw_file: true` or when output spills >4 KiB / >24 KiB total; in `pwsh`, use `$env:OUT_<id>` / `$env:FILE_<id>`).
 - `after_any` tolerates nonzero exits, not incomplete stdout: a timeout or truncated capture can fail dependents even without `$OUT_`/`$FILE_` references. Run unconditional cleanup separately.
-- **Log paging (`log_read`)**: Page retained `log_id` streams (`stream: "stdout" | "stderr" | "both"`, `offset_bytes`, `options` including `max_matches` + `tail_lines` + `filter_regex`, `verify_compact`, `digest`, `encoding`). Follow `read_hint` lines rather than guessing offsets.
+- **Log paging (`log_read`)**: Page retained `log_id` streams (`stream: "stdout" | "stderr" | "both"`, `offset_bytes`, `options` including `max_matches` + `tail_lines` + `filter_regex`, `verify_compact`, `digest`, `encoding`). Follow `cursor.tool` with `cursor.arguments` until `complete`, or use legacy `read_hint`. `remaining` counts readable bytes from the cursor; a running job may produce more.
 - **Safety gate & `HOST_APPROVAL_REQUIRED`**: High-risk/irreversible commands (`git push`, `reset --hard`, force deletes, protected/global config writes) or `ANTIGRAVITY_*` host-token commands return `HOST_APPROVAL_REQUIRED` — switch immediately to built-in `run_command` to trigger host confirmation. Long-lived background services/daemons also belong on `run_command` + `manage_task`.
 - **Output redaction & env**: `AGYRS_SHELL_REDACT_OUTPUT=1` is enabled by default to redact credentials/secrets in command output; `AGYRS_SHELL_SCRUB_ENV=0` by default (set `"1"` with `AGYRS_SHELL_PRESERVE_ENV` when scrubbed child env is required).
 - **Opt-in `job_*`**: `job_start`, `job_wait`, `job_list`, and `job_kill` are disabled unless enabled via `-ShellTools`. When present, continue handed-off `job_id`s with `job_wait` (never poll via `sleep`/`Start-Sleep`; explicit `timeout_ms` persists across handoff; retry `ready.text`/`ready.port` waits from the last safe byte offset).

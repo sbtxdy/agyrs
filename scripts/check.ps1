@@ -359,6 +359,7 @@ try {
                     $env:AGYRS_SHELL_BIN = $e2eBin
                     Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
                     Invoke-NodeTestStep "L3 workflow contracts" "tests/workflow-contracts.mjs"
+                    Invoke-Step "L3 Phase 1 coding tasks" { node tests/phase1-workflows.mjs } "node tests/phase1-workflows.mjs"
                     Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
                     Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs"
                 } finally {

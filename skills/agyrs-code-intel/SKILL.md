@@ -18,7 +18,8 @@ Read-only reconnaissance, AST navigation, and static / lazy-LSP analysis via `mc
 
 Pack `1–20` independent queries into one `batch_search` call instead of sequential searches.
 
-- **Query types**: `"text"`, `"regex"`, `"glob"`, `"git"` (hardened read-only allowlist such as `log`, `diff`, `show`, `status`, `blame`, `ls-files`, `grep`, `rev-parse`; `branch`/`tag` listing forms only), and `"fuzzy"` (typo-tolerant filename/symbol path ranking).
+- **Query types**: `"text"`, `"regex"`, `"glob"`, `"git"` (read-only allowlist; `branch`/`tag` listing only), `"fuzzy"` for paths, and `"symbol"` for definitions ranked by identifier words, path and first doc line. Try `{"queries":[{"type":"symbol","pattern":"parse config"}]}`.
+- **Continuation**: When `structuredContent.complete` is false, replay `cursor.arguments` with `cursor.tool` in the same `cwd`. Keep `expected_rev`, offsets and encoding; restart on revision mismatch. Save `next_results` before paging a spilled search. Its cursor resumes the next results after that spill. Without a cursor, narrow the query or raise the budget.
 - **Widen then narrow**: Run wide scans with `output_mode: "summary"` or `"count"` (combine with `enclosing: true` for per-file symbol hit counts) before `"content"`.
 - **Noise filters**: Use `glob` (`"*.rs,!tests/"`), `file_type`, `max_depth`, `exclude_tests: true`, `exclude_comments: true`, `exclude_strings: true`, `word_boundary: true`, and `multiline: true`.
 - **AST-aware hits**: Set `enclosing: true` and `enclosing_role: "def" | "ref"` to group matches by enclosing symbol. `definition_body: true` returns the body plus a 12-hex CAS `rev` when it fits the request budget, otherwise a `read_slices` locator.
@@ -48,6 +49,8 @@ Use the host's range reader or `read_slices` for known files `<= 800` lines. For
 
 ## 4. Deep Intelligence (`analyze`)
 
+For one definition, use the separate `inspect` tool first: `{"symbol":"parse_config"}` or `{"path":"src/main.rs","line":20,"character":4}`. Supply `path` for ambiguity; 1-based lines, 0-based UTF-16 columns. Check evidence per section: definition, hover, implementations, callers grouped by enclosing function and Tier-1 tests. Missing or partial information is not proof of absence. Optional `{"path":"src/main.rs","warmup":true}` starts the local server explicitly. `AGYRS_LSP_DISABLE=1` wins; `AGYRS_LSP_CPP_BIN` opts in to a trusted absolute clangd path.
+
 `analyze` is a lazy read-only MCP tool unifying 8 actions (6 Tree-sitter & import-graph actions plus 2 lazy-LSP actions); call it with `action` + `paths` / `path` / `symbol` / `focus` / options (strict closed schema with no `target` key):
 
 | Action | Purpose & Key Parameters |
@@ -58,7 +61,7 @@ Use the host's range reader or `read_slices` for known files `<= 800` lines. For
 | `symbol_refs` | AST definitions + import-ranked callers (`def_file`, `exclude_tests`) |
 | `repo_map` | Personalized PageRank over imports + AST skeletons (`focus`, `diff`, `mode: "auto" \| "signatures" \| "names"`, `max_files`) |
 | `pack_context` | Dependency-expanded / skeleton-compressed context bundle (`from_deps`, `compress: "none" \| "deps" \| "skeleton"`, `diff`, `include`/`exclude`) |
-| `diagnostics` | Lazy-LSP type diagnostics for `path` / `paths` (`severity`); falls back to Tree-sitter syntax errors and flags the fallback on the first line |
+| `diagnostics` | Lazy-LSP diagnostics for `path` / `paths` (`severity`); omit both for Git dirty files (up to 20). Tree-sitter fallback is labeled on the first line. |
 | `semantic_refs` | LSP references at `path` + (`line` + `character` 0-based UTF-16, or `symbol` auto-resolved via AST/source), `include_declaration`; falls back to AST `symbol_refs` (`symbol`) |
 
 ## 5. Coverage Honesty Redline
