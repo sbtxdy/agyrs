@@ -21,7 +21,7 @@ filter = 'package(agyrs-shell) & (test(/real_.*bash/) | test(/single_stream_hand
 test-group = 'msys2-serial'
 
 [[profile.default.overrides]]
-filter = '(package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))) | package(agyrs-lsp) | (package(agyrs-app) & binary(cli_integration))'
+filter = '(package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))) | package(agyrs-lsp) | (package(agyrs-app) & binary(cli_integration)) | (package(agyrs-mcp) & (test(/^hooks::tests::/) | test(/^ipc::/)))'
 test-group = 'win32-process-probes'
 
 [[profile.default.overrides]]
