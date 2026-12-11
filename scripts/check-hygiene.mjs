@@ -33,6 +33,7 @@ const CODE_ENGINE_CRATES = [
 const CODE_ENGINE_CRATE_SET = new Set(CODE_ENGINE_CRATES);
 const WINDOWS_ONLY_CRATES = new Set(["agyrs-shell", "agyrs-win32", "agyrs-app"]);
 const FORBIDDEN_ROOT_DOCS = ["HANDOFF.md", "TODO.md", "NOTES.md"];
+const FORBIDDEN_WORKSPACE_DIRS = ["plans", "archives", "specs/changes"];
 const FORBIDDEN_BUCKET_NAMES = new Set([
   "utils.rs",
   "helpers.rs",
@@ -594,10 +595,47 @@ function stripRustLex(src, { maskStrings = true } = {}) {
   return out.join("");
 }
 
+function isCfgTestPredicate(inner) {
+  const compact = inner.replace(/\s+/g, "");
+  if (compact === "test") return true;
+  if (!compact.startsWith("all(") || !compact.endsWith(")")) return false;
+  const allArgs = compact.slice(4, -1);
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < allArgs.length; i++) {
+    const ch = allArgs[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      if (allArgs.slice(start, i) === "test") return true;
+      start = i + 1;
+    }
+  }
+  return allArgs.slice(start) === "test";
+}
+
+function matchCfgTestLine(codeLine) {
+  const head = codeLine.match(/^\s*#\[cfg\(/);
+  if (!head) return null;
+  let depth = 1;
+  let i = head[0].length;
+  while (i < codeLine.length && depth > 0) {
+    if (codeLine[i] === "(") depth++;
+    else if (codeLine[i] === ")") depth--;
+    i++;
+  }
+  if (depth !== 0) return null;
+  const inner = codeLine.slice(head[0].length, i - 1);
+  if (!isCfgTestPredicate(inner)) return null;
+  const afterParen = codeLine.slice(i);
+  const closeBracket = afterParen.match(/^\s*\](.*)$/);
+  return closeBracket ? closeBracket[1] : null;
+}
+
 /**
  * Extracts only production lines from a Rust source file, skipping every
- * `#[cfg(test)]`-annotated item (whether a top-level `use`, helper `fn`, or
- * trailing `mod tests { ... }`) without truncating production code that follows.
+ * test-only `#[cfg(test)]` / `#[cfg(all(..., test, ...))]`-annotated item
+ * without truncating production code that follows.
  */
 export function extractProdEntries(rawText) {
   return extractProdEntriesFrom(rawText, stripRustLex(rawText, { maskStrings: true }));
@@ -649,14 +687,14 @@ function extractProdEntriesFrom(rawText, strippedText) {
     const codeLine = codeLines[i] ?? "";
 
     if (!skipping) {
-      const m = codeLine.match(/^\s*#\[cfg\(\s*test\s*\)\](.*)$/);
-      if (m) {
+      const rest = matchCfgTestLine(codeLine);
+      if (rest !== null) {
         skipping = true;
         seenBrace = false;
         braceDepth = 0;
         pendingAttrBracketDepth = 0;
-        if (m[1].trim().length > 0) {
-          scanItemText(m[1]);
+        if (rest.trim().length > 0) {
+          scanItemText(rest);
         }
         continue;
       }
@@ -709,6 +747,8 @@ function checkDocsAndManifests(members) {
       );
     }
   }
+
+  addIssues(checkForbiddenPlanArchiveDirs(ROOT));
 
   for (const dirName of ["plugin", "skills"]) {
     for (const md of walkFiles(path.join(ROOT, dirName), (_, name) => name.endsWith(".md"))) {
@@ -1281,20 +1321,35 @@ function splitTopLevelCommas(body) {
   return parts;
 }
 
-function extractCrateTargets(prodCodeText) {
-  const targets = new Set();
-
-  // Direct crate::<module> references (use statements and qualified paths)
-  for (const m of prodCodeText.matchAll(/\bcrate::([a-zA-Z0-9_]+)/g)) {
-    targets.add(m[1]);
+export function checkForbiddenPlanArchiveDirs(rootDir = ROOT) {
+  const issues = [];
+  for (const relDir of FORBIDDEN_WORKSPACE_DIRS) {
+    const full = path.join(rootDir, ...relDir.split("/"));
+    if (fs.existsSync(full)) {
+      issues.push({
+        rule: "FORBIDDEN_PLAN_ARCHIVE_DIR",
+        location: `Forbidden plan/archive directory ${relDir}/ exists`,
+        fix: `Keep living plans and archives out of git (git history is the archive); merge irreducible decisions into AGENTS.md or specs/NON_GOALS.md and remove ${relDir}/.`,
+      });
+    }
   }
+  return issues;
+}
 
-  // Grouped imports: use crate::{a::b, c, d::{e, f}};
-  for (const m of prodCodeText.matchAll(/\buse\s+crate::\{([\s\S]*?)\}\s*;/g)) {
-    for (const part of splitTopLevelCommas(m[1])) {
-      const seg = part.trim().match(/^([a-zA-Z0-9_]+)/);
-      if (seg && seg[1] !== "self") {
-        targets.add(seg[1]);
+export function extractCrateTargets(prodCodeText, { includeSuper = false } = {}) {
+  const targets = new Set();
+  const roots = includeSuper ? ["crate", "super"] : ["crate"];
+
+  for (const root of roots) {
+    for (const m of prodCodeText.matchAll(new RegExp(`\\b${root}::([a-zA-Z0-9_]+)`, "g"))) {
+      targets.add(m[1]);
+    }
+    for (const m of prodCodeText.matchAll(new RegExp(`\\buse\\s+${root}::\\{([\\s\\S]*?)\\}\\s*;`, "g"))) {
+      for (const part of splitTopLevelCommas(m[1])) {
+        const seg = part.trim().match(/^([a-zA-Z0-9_]+)/);
+        if (seg && seg[1] !== "self" && seg[1] !== "super") {
+          targets.add(seg[1]);
+        }
       }
     }
   }
@@ -1390,7 +1445,9 @@ function checkIntraCrateModuleCycles(crateName, srcDir) {
     const top = f.relInSrc[0];
     const m = f.relInSrc.length === 1 ? top.slice(0, -3) : top;
     if (!mods.has(m)) continue;
-    for (const target of extractCrateTargets(getRsFile(f.abs).prodCodeJoined)) {
+    const includeSuper =
+      f.relInSrc.length === 1 || (f.relInSrc.length === 2 && f.relInSrc[1] === "mod.rs");
+    for (const target of extractCrateTargets(getRsFile(f.abs).prodCodeJoined, { includeSuper })) {
       if (mods.has(target) && target !== m) {
         adj.get(m).add(target);
       }
@@ -2379,6 +2436,23 @@ function checkReachableExitsAndProvenance(ssot) {
 // ---------------------------------------------------------------------------
 // 6. Orphan docs/scripts and stale doc patterns
 // ---------------------------------------------------------------------------
+export function checkOrphanDocsAndSpecs(rootDir, indexCorpus) {
+  const issues = [];
+  for (const dirName of ["docs", "specs"]) {
+    for (const docFile of walkFiles(path.join(rootDir, dirName), (_, n) => n.endsWith(".md"))) {
+      const rel = path.relative(rootDir, docFile).split(path.sep).join("/");
+      if (!indexCorpus.includes(rel)) {
+        issues.push({
+          rule: "ORPHAN_DOC",
+          location: `${rel} is not indexed in root AGENTS.md / README*.md / CONTRIBUTING.md`,
+          fix: "Either index this evergreen doc/spec from AGENTS.md (or README.md), or move one-off records to commit/PR notes and delete the file.",
+        });
+      }
+    }
+  }
+  return issues;
+}
+
 function checkDocDriftAndOrphans(managedDocFiles) {
   const textCache = new Map();
   const readCached = (p) => {
@@ -2394,17 +2468,8 @@ function checkDocDriftAndOrphans(managedDocFiles) {
     .filter((p) => fs.existsSync(p));
   const indexCorpus = indexDocs.map(readCached).join("\n");
 
-  // 6a. Every evergreen doc under docs/ must be indexed from root AGENTS/README/CONTRIBUTING.
-  for (const docFile of walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md"))) {
-    const rel = toPosix(docFile);
-    if (!indexCorpus.includes(rel)) {
-      addError(
-        "ORPHAN_DOC",
-        `${rel} is not indexed in root AGENTS.md / README*.md / CONTRIBUTING.md`,
-        "Either index this evergreen doc from AGENTS.md (or README.md), or move one-off records to commit/PR notes and delete the file."
-      );
-    }
-  }
+  // 6a. Every evergreen doc under docs/ and specs/ must be indexed from root AGENTS/README/CONTRIBUTING.
+  addIssues(checkOrphanDocsAndSpecs(ROOT, indexCorpus));
 
   // 6b. Every non-test script under scripts/ must be referenced outside itself and its paired test.
   const scriptExts = /\.(?:mjs|ps1|sh|bash)$/i;

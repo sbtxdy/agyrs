@@ -10,7 +10,7 @@
 
 ## 校验与同步
 
-- **日常**：`pwsh -File scripts/check.ps1 l1|l2 <crate>` ｜ `node scripts/check-hygiene.mjs`
-- **终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e`（含架构、契约、Turn-0 预算与黑盒 E2E）
+- **日常**：`pwsh -File scripts/check.ps1 l1|l2 <crate> -Compact` ｜ `pwsh -File scripts/check.ps1 hygiene -Compact`
+- **终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e -Compact`（快速演练加 `-E2eProfile drill`，全工具加 `-StrictTools`）
 - **实机宿主**：`node scripts/verify-antigravity.mjs --workflows`（或 `--oracle`）｜ `node scripts/verify-install.mjs`
 - **同步**：`pwsh -File scripts/sync-plugin.ps1`（`-SkipShell` 纯代码）

@@ -12,8 +12,11 @@ import {
   checkCrateDependencyBoundaries,
   checkDocDriftPatterns,
   checkEmbeddedHelpAndSchemaDocs,
+  checkForbiddenPlanArchiveDirs,
+  checkOrphanDocsAndSpecs,
   checkWin32LintsLockstep,
   checkWorkspaceLibPubExports,
+  extractCrateTargets,
   extractProdEntries,
   findProdAllowViolations,
   findProdExpectViolations,
@@ -694,4 +697,51 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
     ),
     JSON.stringify(sessionIssues)
   );
+});
+
+test("extractProdEntries skips cfg(all(..., test, ...)) while keeping not(test) and any(test, ...)", () => {
+  const src = [
+    "pub fn prod_before() {}",
+    "#[cfg(all(test, windows))]",
+    "mod win_tests {",
+    "    fn t() { Some(1).unwrap(); }",
+    "}",
+    "#[cfg(all(not(test), windows))]",
+    "pub fn prod_only() { Some(2).unwrap(); }",
+    "#[cfg(any(test, doctest))]",
+    "pub fn doctest_shared() { Some(3).unwrap(); }",
+  ].join("\n");
+  const prod = extractProdEntries(src);
+  const unwraps = findProdUnwraps(prod).map((e) => e.lineNo);
+  assert.deepEqual(unwraps, [7, 9]);
+});
+
+test("extractCrateTargets includes top-level super:: imports only when requested", () => {
+  const src = "use super::{alpha::Item, beta, self};\nfn f() { super::gamma::run(); crate::delta::go(); }";
+  assert.deepEqual([...extractCrateTargets(src)].sort(), ["delta"]);
+  assert.deepEqual([...extractCrateTargets(src, { includeSuper: true })].sort(), [
+    "alpha",
+    "beta",
+    "delta",
+    "gamma",
+  ]);
+});
+
+test("anti-regrowth guards block plans/archives/specs/changes and unindexed specs/*.md", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-anti-regrowth-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(tmp, "plans"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "specs", "changes"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "specs", "NON_GOALS.md"), "# Non-Goals\n");
+  fs.writeFileSync(path.join(tmp, "specs", "orphan.md"), "# Orphan\n");
+
+  const dirIssues = checkForbiddenPlanArchiveDirs(tmp);
+  assert.equal(dirIssues.length, 2, JSON.stringify(dirIssues));
+  assert.ok(dirIssues.some((i) => i.rule === "FORBIDDEN_PLAN_ARCHIVE_DIR" && i.location.includes("plans/")));
+  assert.ok(dirIssues.some((i) => i.rule === "FORBIDDEN_PLAN_ARCHIVE_DIR" && i.location.includes("specs/changes/")));
+
+  const docIssues = checkOrphanDocsAndSpecs(tmp, "See [Non-Goals](specs/NON_GOALS.md).");
+  assert.equal(docIssues.length, 1, JSON.stringify(docIssues));
+  assert.equal(docIssues[0].rule, "ORPHAN_DOC");
+  assert.ok(docIssues[0].location.includes("specs/orphan.md"));
 });
