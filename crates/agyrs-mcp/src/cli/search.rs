@@ -266,7 +266,7 @@ impl QueryFlags {
             self.query_type.as_deref(),
             "text",
             "query type",
-            "text, regex, glob, git",
+            "text, regex, glob, git, fuzzy, symbol",
         )?;
         let pattern = if kind == "git" {
             join_git_tokens(positionals)
@@ -307,14 +307,11 @@ impl QueryFlags {
         let mut query = Map::from_iter([
             ("type".into(), json!(kind)),
             ("pattern".into(), json!(pattern)),
-            ("kind".into(), json!(glob_kind)),
-            ("output_mode".into(), json!(mode)),
-            ("sort_by".into(), json!(sort_by)),
-            (
-                "context_lines".into(),
-                json!(self.context_lines.unwrap_or(0)),
-            ),
         ]);
+        insert_opt(&mut query, "kind", self.kind.map(|_| glob_kind));
+        insert_opt(&mut query, "output_mode", self.output_mode.map(|_| mode));
+        insert_opt(&mut query, "sort_by", self.sort_by.map(|_| sort_by));
+        insert_opt(&mut query, "context_lines", self.context_lines);
         insert_opt(&mut query, "path", self.path_filter);
         if !self.globs.is_empty() {
             query.insert("glob".into(), json!(self.globs.join(",")));

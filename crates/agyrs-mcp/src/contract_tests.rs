@@ -273,6 +273,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("cwd", "--cwd"),
             ("queries", "--json-stdin"),
+            ("result_offset", "result_offset"),
+            ("expected_rev", "expected_rev"),
             ("max_chars", "--max-chars"),
         ],
     );
@@ -1039,6 +1041,7 @@ async fn batch_search_and_checkpoint_schema_keys_match_validator_whitelists_and_
         search_types.iter().any(|v| v.as_str() == Some("fuzzy")),
         "batch_search queries[].type enum must include 'fuzzy'"
     );
+    assert!(search_types.iter().any(|value| value == "symbol"));
     let slices_schema = registered_schema_by_name("read_slices");
     assert!(
         slices_schema["properties"]

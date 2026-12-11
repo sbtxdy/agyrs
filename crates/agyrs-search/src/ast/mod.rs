@@ -284,6 +284,10 @@ pub struct AstCaches {
 }
 
 impl AstCaches {
+    pub(crate) fn file_cache(&self) -> Option<&agyrs_core::workspace::FileAstCache> {
+        self.workspace_engine.map(WorkspaceEngine::ast_cache)
+    }
+
     #[cfg(test)]
     pub fn new() -> Self {
         Self::default()

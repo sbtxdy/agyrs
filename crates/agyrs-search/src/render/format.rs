@@ -536,6 +536,7 @@ pub fn format_text_or_regex_section(
             header,
             is_error: false,
             content_result: None,
+            result_page: None,
         };
     }
 
@@ -562,5 +563,6 @@ pub fn format_text_or_regex_section(
         text,
         is_error: false,
         content_result,
+        result_page: None,
     }
 }

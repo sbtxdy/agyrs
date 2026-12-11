@@ -171,7 +171,7 @@ pub const QUERY_KEYS: &[&str] = &[
 
 const QUERY_FOLDED_HINTS: &[(&str, &str)] = &[("caseinsensitive", "case_sensitive")];
 
-const FUZZY_DISALLOWED_KEYS: &[&str] = &[
+const RANKED_DISALLOWED_KEYS: &[&str] = &[
     "multiline",
     "context_lines",
     "word_boundary",
@@ -188,8 +188,8 @@ const FUZZY_DISALLOWED_KEYS: &[&str] = &[
     "case_sensitive",
 ];
 
-fn collect_fuzzy_disallowed_keys(raw: &Map<String, Value>) -> Vec<&'static str> {
-    FUZZY_DISALLOWED_KEYS
+fn collect_ranked_disallowed_keys(raw: &Map<String, Value>) -> Vec<&'static str> {
+    RANKED_DISALLOWED_KEYS
         .iter()
         .copied()
         .filter(|&key| raw.get(key).is_some_and(|val| !val.is_null()))
@@ -215,11 +215,17 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         None => return Err(example_err("Unsupported query type: undefined")),
     };
 
-    if query_type == SearchQueryType::Fuzzy {
-        let disallowed = collect_fuzzy_disallowed_keys(raw);
+    if matches!(query_type, SearchQueryType::Fuzzy | SearchQueryType::Symbol) {
+        let disallowed = collect_ranked_disallowed_keys(raw);
         if !disallowed.is_empty() {
+            let hint = if query_type == SearchQueryType::Fuzzy {
+                "fuzzy only matches file paths/names"
+            } else {
+                "symbol ranks AST declarations by name, path and docs"
+            };
             return Err(format!(
-                "Parameter(s) not supported for type: \"fuzzy\" queries: {} (fuzzy only matches file paths/names)",
+                "Parameter(s) not supported for type: \"{}\" queries: {} ({hint})",
+                query_type.as_str(),
                 disallowed.join(", ")
             ));
         }
@@ -283,6 +289,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         context_lines,
         max_results,
         max_results_explicit,
+        result_page: None,
         max_line_chars,
         include_ignored: parse_opt_bool(raw, "include_ignored", false)?,
         with_stats: parse_opt_bool(raw, "with_stats", false)?,

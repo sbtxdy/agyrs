@@ -13,7 +13,10 @@ mod trigram;
 mod trigram_hash;
 mod watcher_idle;
 
-pub use ast_cache::{CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint};
+pub use ast_cache::{
+    CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint, SymbolSearchIndex,
+    SymbolSearchRow,
+};
 pub use catalog::collect_walk_errors;
 pub use content_scope::SearchContentScope;
 pub use repo::{

@@ -73,7 +73,10 @@ pub(crate) fn query_requires_cold_scan(query: &SearchQuery) -> bool {
     }
     match query.query_type {
         SearchQueryType::Git => true,
-        SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Fuzzy => {
+        SearchQueryType::Text
+        | SearchQueryType::Regex
+        | SearchQueryType::Fuzzy
+        | SearchQueryType::Symbol => {
             if query.query_type != SearchQueryType::Fuzzy
                 && !matches!(
                     query.encoding,

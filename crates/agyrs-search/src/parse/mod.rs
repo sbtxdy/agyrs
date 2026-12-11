@@ -1,6 +1,7 @@
 //! Input parsing, typed query schema, validation, and host-corruption diagnostics.
 
 pub mod json;
+pub(crate) mod paging;
 pub mod types;
 
 pub use json::{format_query_header, parse_batch_queries, parse_single_query};
@@ -120,7 +121,7 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
                 bad.push("with_stats");
             }
         }
-        SearchQueryType::Fuzzy => {
+        SearchQueryType::Fuzzy | SearchQueryType::Symbol => {
             if query.multiline {
                 bad.push("multiline");
             }
@@ -178,7 +179,7 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
     if query.kind != GlobKind::File
         && !matches!(
             query.query_type,
-            SearchQueryType::Glob | SearchQueryType::Fuzzy
+            SearchQueryType::Glob | SearchQueryType::Fuzzy | SearchQueryType::Symbol
         )
     {
         return Err("kind is only supported for type: \"glob\" queries".to_string());
@@ -227,6 +228,7 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
                 "with_stats is only supported for type: \"glob\" queries"
             }
             SearchQueryType::Fuzzy => "fuzzy only matches file paths/names",
+            SearchQueryType::Symbol => "symbol ranks AST declarations by name, path and docs",
         };
         return Err(format!(
             "Parameter(s) not supported for type: \"{type_name}\" queries: {list} ({hint})"

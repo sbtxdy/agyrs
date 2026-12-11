@@ -15,6 +15,7 @@ pub(crate) struct MatchedFileOutcome {
     pub(crate) lines: Vec<SearchLine>,
     pub(crate) count: usize,
     pub(crate) file_truncated: bool,
+    pub(crate) source_rev: String,
     pub(crate) filtered_noise: usize,
     pub(crate) filtered_defs: usize,
     pub(crate) filtered_refs: usize,
@@ -41,6 +42,7 @@ impl FileScanOutcome {
             lines: Vec::new(),
             count,
             file_truncated: false,
+            source_rev: String::new(),
             filtered_noise: 0,
             filtered_defs: 0,
             filtered_refs: 0,
@@ -184,6 +186,7 @@ impl<'a> QueryAccumulator<'a> {
                             && self.query.enclosing);
                     self.files.push(FileMatches {
                         file: m.rel_file,
+                        source_rev: m.source_rev,
                         abs_path: m.abs_path,
                         lines: if keep_lines { m.lines } else { Vec::new() },
                         count: m.count,
@@ -237,6 +240,7 @@ impl<'a> QueryAccumulator<'a> {
                 if kept_count > 0 {
                     self.files.push(FileMatches {
                         file: m.rel_file,
+                        source_rev: m.source_rev,
                         abs_path: m.abs_path,
                         lines: kept_lines,
                         count: kept_count,

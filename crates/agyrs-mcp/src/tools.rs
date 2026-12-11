@@ -542,8 +542,8 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     let query_props = json!({
-        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy"], "Search mode: text, regex, glob, fuzzy path, or read-only git."),
-        "pattern": s_str("Text/regex, glob pattern, fuzzy terms, or read-only git args."),
+        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol"], "fuzzy: paths; symbol: name, path and doc terms."),
+        "pattern": s_str("Pattern, terms, or read-only git args."),
         "path": s_str("File or subdirectory scope (relative or abs)."),
         "glob": s_str("File glob filter (supports '!dir/' exclusions)."),
         "kind": s_enum(&["file", "directory", "all"], "Entry kind for glob queries (default file)."),
@@ -571,19 +571,20 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Run 1-20 parallel text, regex, glob, fuzzy path, or read-only git searches. Use queries[].output_mode (content, summary, count, files_with_matches) and max_depth for wide scans; defaults max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B."
+            "Run 1-20 parallel searches. Use queries[].output_mode and max_depth for wide scans; defaults max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Workspace root (optional when query paths are absolute)."),
+                "cwd": s_str("Workspace root."),
+                "result_offset": s_int(1, Some(MAX_MAX_RESULTS-1), "Cursor offset."),
+                "expected_rev": s_str("Search cursor revision."),
                 "queries": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_QUERIES_PER_CALL,
-                    "description": "1-20 parallel queries.",
                     "items": {
                         "type": "object",
                         "additionalProperties": false,

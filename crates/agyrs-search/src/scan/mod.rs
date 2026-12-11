@@ -14,4 +14,5 @@ pub(crate) mod indexed_glob;
 pub(crate) mod literal_counts;
 pub mod matcher;
 pub mod stats;
+pub(crate) mod symbol;
 pub mod walk;

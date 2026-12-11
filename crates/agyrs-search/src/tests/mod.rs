@@ -6,9 +6,11 @@ mod fuzzy_and_spill;
 mod glob_filters_depth_and_omitted;
 mod glob_git_budget;
 mod indexed_lockfile_and_paths;
+mod paging;
 mod paths_encoding_and_omitted;
 mod proptest_invariants;
 mod search_and_parse;
+mod symbol;
 
 use agyrs_core::{AstAnalyzer, NoiseKind, NoiseSpan, OutlineSymbol};
 use std::fs;

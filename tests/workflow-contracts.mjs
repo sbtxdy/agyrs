@@ -223,11 +223,13 @@ for (const layout of ['project', 'tests/.project', 'junction']) {
       assert.doesNotMatch(`${search}\n${refs}`, /other\.ts/)
       const scoped = await call('batch_search', { ...scope, queries: [{ ...query, path: 'SRC' }] })
       assert.match(scoped, /^src\/Main\.ts$/m)
-      for (const output of [outline, search, refs, scoped]) {
+      const symbols = await call('batch_search', { ...scope, queries: [{ ...query, type: 'symbol', path: 'SRC' }] })
+      assert.ok(symbols.includes(`src/Main.ts:1: function ${name}`), symbols)
+      for (const output of [outline, search, refs, scoped, symbols]) {
         assert.ok(output.includes(name), output)
         assert.ok(!output.includes(name === 'cachedAlpha' ? 'cachedBravo' : 'cachedAlpha'), output)
       }
-      return { outline, search, refs, scoped }
+      return { outline, search, refs, scoped, symbols }
     }
 
     const cold = await snapshot('cachedAlpha')

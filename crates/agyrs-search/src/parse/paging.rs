@@ -1,0 +1,172 @@
+use super::types::{MAX_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, TextSearchResult};
+use agyrs_core::args::parse_strict_optional_usize;
+use agyrs_core::continuation;
+use agyrs_core::rev::content_rev;
+use serde_json::{Map, Value, json};
+use std::path::Path;
+use std::sync::Arc;
+
+pub(crate) const STALE_PAGE: &str =
+    "Search cursor expected_rev mismatch or incomplete prefix; restart the original query.";
+
+#[derive(Debug)]
+pub(crate) struct ResultPage {
+    pub offset: usize,
+    expected_rev: Option<String>,
+    arguments: Value,
+}
+
+type ResultKey<'a> = (&'a str, &'a str, usize);
+
+impl ResultPage {
+    pub fn prepare(
+        query: &mut SearchQuery,
+        raw: Map<String, Value>,
+        args: &Map<String, Value>,
+        cwd: &Path,
+        inline_max_bytes: usize,
+    ) -> Result<(), String> {
+        let offset = parse_strict_optional_usize(args.get("result_offset"), "result_offset")?;
+        let expected_rev = args.get("expected_rev").filter(|value| !value.is_null());
+        let supported = matches!(
+            query.query_type,
+            SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol
+        ) && query.output_mode == OutputMode::Content
+            && !query.multiline;
+        let (offset, expected_rev) = match (offset, expected_rev) {
+            (None, None) if !supported || query.max_results == MAX_MAX_RESULTS => return Ok(()),
+            (None, None) => (0, None),
+            (Some(offset), Some(Value::String(rev)))
+                if supported
+                    && (1..MAX_MAX_RESULTS).contains(&offset)
+                    && rev.len() == 12
+                    && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                (offset, Some(rev.to_ascii_lowercase()))
+            }
+            _ => {
+                return Err(format!(
+                    "Use result_offset (1..{}) and expected_rev (12 hex digits) together for one symbol or single-line text/regex content query.",
+                    MAX_MAX_RESULTS - 1
+                ));
+            }
+        };
+        let mut arguments = json!({"cwd":cwd,"queries":[raw]});
+        if let Some(max_chars) = args.get("max_chars") {
+            arguments["max_chars"] = max_chars.clone();
+        }
+        arguments.sort_all_objects();
+        if offset == 0 && arguments.to_string().len() + 160 > inline_max_bytes / 2 {
+            return Ok(());
+        }
+        query.max_results = (query.max_results + offset).min(MAX_MAX_RESULTS);
+        query.result_page = Some(Arc::new(Self {
+            offset,
+            expected_rev,
+            arguments,
+        }));
+        Ok(())
+    }
+
+    fn revision(&self, keys: &[ResultKey<'_>]) -> String {
+        content_rev(&json!([self.arguments["cwd"], self.arguments["queries"], keys]).to_string())
+    }
+
+    pub fn cursor(
+        &self,
+        keys: &[ResultKey<'_>],
+        partial: bool,
+        has_more: bool,
+        remaining: Option<usize>,
+    ) -> Result<Option<Value>, &'static str> {
+        if let Some(rev) = &self.expected_rev
+            && (partial || keys.len() <= self.offset || &self.revision(&keys[..self.offset]) != rev)
+        {
+            return Err(STALE_PAGE);
+        }
+        if partial || !has_more || keys.len() >= MAX_MAX_RESULTS || keys.is_empty() {
+            return Ok(None);
+        }
+        let mut arguments = self.arguments.clone();
+        arguments["result_offset"] = json!(keys.len());
+        arguments["expected_rev"] = json!(self.revision(keys));
+        let mut page = continuation::page(
+            "batch_search",
+            arguments,
+            remaining.unwrap_or_default() as u64,
+        );
+        if remaining.is_none() {
+            page["remaining"] = Value::Null;
+        }
+        Ok(Some(page))
+    }
+
+    pub fn slice_content(
+        &self,
+        query: &SearchQuery,
+        result: &mut TextSearchResult,
+    ) -> Result<Option<Value>, &'static str> {
+        let partial = result.budget_exceeded
+            || result.discovery_truncated
+            || result.skip_notes.unreachable_dirs > 0
+            || result.skip_notes.skipped_errors > 0;
+        let has_more = result.truncated
+            && result.total_matches == query.max_results
+            && (!result.omitted_files.is_empty()
+                || result
+                    .files
+                    .last()
+                    .is_some_and(|last| !result.per_file_cap_files.contains(&last.file)));
+        if self.offset == 0 && !has_more {
+            return Ok(None);
+        }
+        let keys: Vec<_> = result
+            .files
+            .iter()
+            .flat_map(|file| {
+                file.lines.iter().filter(|line| line.is_match).map(|line| {
+                    (
+                        file.file.as_str(),
+                        file.source_rev.as_str(),
+                        line.line_number,
+                    )
+                })
+            })
+            .collect();
+        if keys.len() != result.total_matches || keys.iter().any(|(_, rev, _)| rev.is_empty()) {
+            return if self.offset == 0 {
+                Ok(None)
+            } else {
+                Err(STALE_PAGE)
+            };
+        }
+        let cursor = self.cursor(&keys, partial, has_more, None)?;
+        if self.offset == 0 {
+            return Ok(cursor);
+        }
+        let mut skip = self.offset;
+        result.files.retain_mut(|file| {
+            if skip >= file.count {
+                skip -= file.count;
+                return false;
+            }
+            if skip > 0 {
+                let first = file
+                    .lines
+                    .iter()
+                    .filter(|line| line.is_match)
+                    .nth(skip)
+                    .map_or(usize::MAX, |line| line.line_number);
+                file.lines.retain(|line| {
+                    line.line_number >= first
+                        || (!line.is_match && first - line.line_number <= query.context_lines)
+                });
+                file.count -= skip;
+                skip = 0;
+            }
+            true
+        });
+        result.total_matches -= self.offset;
+        Ok(cursor)
+    }
+}

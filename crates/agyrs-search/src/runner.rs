@@ -23,6 +23,7 @@ use crate::scan::indexed::{
     eligible_repo_sub_prefix, eligible_repo_sub_prefix_fast, query_requires_cold_scan,
     try_run_indexed_fuzzy, try_run_indexed_glob, try_run_indexed_text_or_regex,
 };
+use crate::scan::symbol::{run_symbol_search, try_run_indexed_symbol};
 use crate::scan::walk::explicit_path_penetrates_ignored;
 use agyrs_core::args::{
     HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
@@ -49,7 +50,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub const TOP_LEVEL_KEYS: &[&str] = &["cwd", "queries", "max_chars"];
+pub const TOP_LEVEL_KEYS: &[&str] = &[
+    "cwd",
+    "queries",
+    "max_chars",
+    "result_offset",
+    "expected_rev",
+];
 
 enum PreparedQuery {
     Ready { header: String, query: SearchQuery },
@@ -243,10 +250,10 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                 }
             }
         }
-        SearchQueryType::Text | SearchQueryType::Regex => {
+        SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol => {
             let err_header = header.clone();
             match tokio::task::spawn_blocking(move || {
-                let (res, ast_stats) = run_text_or_regex_search(&TextSearchParams {
+                let params = TextSearchParams {
                     query: &query,
                     search_root: &search_root,
                     base_cwd: &base_cwd,
@@ -254,7 +261,11 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                     budget: &budget,
                     ast_analyzer: ast_analyzer.as_ref(),
                     ast_caches: &ast_caches,
-                })?;
+                };
+                if query.query_type == SearchQueryType::Symbol {
+                    return run_symbol_search(&params).map(|body| body.into_section(header));
+                }
+                let (res, ast_stats) = run_text_or_regex_search(&params)?;
                 Ok::<ExecutedQuerySection, String>(finalize_text_or_regex_section(
                     &query,
                     header,
@@ -457,8 +468,8 @@ fn execute_indexed_batch(
                     Ok(out) => ExecutedQuerySection::ok(header.clone(), &out),
                     Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
                 }),
-                SearchQueryType::Text | SearchQueryType::Regex => {
-                    try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+                SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol => {
+                    let params = IndexedTextSearchParams {
                         query: &query,
                         search_root: &search_root,
                         base_cwd,
@@ -468,19 +479,26 @@ fn execute_indexed_batch(
                         engine,
                         pre_synced_repo: pre_repo,
                         pre_sub_prefix: pre_sub,
-                    })
-                    .map(|res| match res {
-                        Ok((search_res, ast_stats)) => finalize_text_or_regex_section(
-                            &query,
-                            header.clone(),
-                            search_res,
-                            ast_stats,
-                            ast_analyzer,
-                            ast_caches,
-                            budget.preview_budget,
-                        ),
-                        Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
-                    })
+                    };
+                    if query.query_type == SearchQueryType::Symbol {
+                        try_run_indexed_symbol(&params).map(|result| match result {
+                            Ok(body) => body.into_section(header.clone()),
+                            Err(message) => ExecutedQuerySection::err(header.clone(), &message),
+                        })
+                    } else {
+                        try_run_indexed_text_or_regex(&params).map(|res| match res {
+                            Ok((search_res, ast_stats)) => finalize_text_or_regex_section(
+                                &query,
+                                header.clone(),
+                                search_res,
+                                ast_stats,
+                                ast_analyzer,
+                                ast_caches,
+                                budget.preview_budget,
+                            ),
+                            Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
+                        })
+                    }
                 }
                 SearchQueryType::Git => None,
             };
@@ -564,7 +582,9 @@ async fn run_prepared_queries(
                 executed[idx] = Some(ExecutedQuerySection::err(header, &error));
             }
             PreparedQuery::Ready { mut header, query } => {
-                if !matches!(
+                if query.query_type == SearchQueryType::Symbol {
+                    header.push_str(" [static]");
+                } else if !matches!(
                     query.query_type,
                     SearchQueryType::Text | SearchQueryType::Regex
                 ) {
@@ -811,10 +831,24 @@ async fn run_prepared_queries(
         })
         .collect();
 
-    let (mut text, all_failed, was_truncated) =
+    let result_page = final_executed
+        .first()
+        .and_then(|section| section.result_page.clone());
+    let (text, all_failed, was_truncated) =
         format_batch_search_output_with_status(&final_executed, max_chars, inline_max_bytes);
-    let wire_overflow =
-        config.spill_enabled && agyrs_core::spill::exceeds_wire_budget(&text, inline_max_bytes);
+    let metadata = result_page.unwrap_or_else(|| {
+        agyrs_core::continuation::end(
+            !was_truncated
+                && !final_executed
+                    .iter()
+                    .any(|section| section.is_error || section.header.ends_with(" [partial]")),
+        )
+    });
+    let wire_overflow = config.spill_enabled
+        && agyrs_core::spill::exceeds_wire_budget(
+            &text,
+            inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata)),
+        );
     if !all_failed && config.spill_enabled && (was_truncated || wire_overflow) {
         let spill_chars = config.spill_max_chars.max(1);
         let spill_bytes = spill_chars.saturating_mul(4).max(inline_max_bytes);
@@ -824,20 +858,42 @@ async fn run_prepared_queries(
             && let Some(spilled) =
                 agyrs_core::spill::spill_large_output("batch_search", &validated_cwd, &full_text)
         {
-            text = agyrs_core::spill::pack_spilled_output(
-                max_chars,
-                inline_max_bytes,
-                &spilled,
-                |chars, bytes| {
-                    format_batch_search_output_with_status(&final_executed, chars, bytes).0
-                },
-            );
+            let next_results =
+                metadata["cursor"].is_object() && full_text.starts_with(&final_executed[0].text);
+            let limit = if next_results {
+                inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata))
+            } else {
+                inline_max_bytes
+            };
+            let mut output = spilled.paged_output(&full_text, limit, |limit| {
+                agyrs_core::spill::pack_spilled_output(
+                    max_chars,
+                    limit,
+                    &spilled,
+                    |chars, bytes| {
+                        format_batch_search_output_with_status(&final_executed, chars, bytes).0
+                    },
+                )
+            });
+            if next_results && let Some(page) = &mut output.structured_content {
+                page["next_results"] = metadata;
+            }
+            return output;
         }
     }
     if all_failed {
         ToolOutput::err(text)
     } else {
-        ToolOutput::ok(text)
+        let clipped = metadata["cursor"].is_object() && !text.starts_with(&final_executed[0].text);
+        ToolOutput {
+            text,
+            is_error: false,
+            structured_content: Some(if wire_overflow || clipped {
+                agyrs_core::continuation::end(false)
+            } else {
+                metadata
+            }),
+        }
     }
 }
 
@@ -936,12 +992,32 @@ pub async fn run_batch_search_with_cancel(
     };
     let max_chars =
         resolve_search_max_chars(config.inline_max_bytes, None, args_obj.get("max_chars"));
+    let single = raw_queries.len() == 1;
+    if !single
+        && ["result_offset", "expected_rev"]
+            .iter()
+            .any(|key| args_obj.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        return ToolOutput::err("Error: search continuation requires exactly one query.");
+    }
     let prepared: Vec<PreparedQuery> = raw_queries
         .into_iter()
         .enumerate()
         .map(|(idx, raw)| {
             let header = format_query_header(idx, &raw);
-            match parse_single_query(&raw) {
+            let parsed = parse_single_query(&raw).and_then(|mut query| {
+                if single {
+                    crate::parse::paging::ResultPage::prepare(
+                        &mut query,
+                        raw,
+                        &args_obj,
+                        base_cwd,
+                        config.inline_max_bytes,
+                    )?;
+                }
+                Ok(query)
+            });
+            match parsed {
                 Ok(query) => PreparedQuery::Ready { header, query },
                 Err(error) => PreparedQuery::Failed { header, error },
             }

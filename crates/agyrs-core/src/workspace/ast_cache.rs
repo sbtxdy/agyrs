@@ -64,10 +64,47 @@ pub struct CachedOutlineEntry {
     pub symbols: Arc<[OutlineSymbol]>,
 }
 
+pub struct SymbolSearchRow {
+    pub name: String,
+    pub kind: String,
+    pub line: usize,
+    pub words: String,
+    pub doc_words: String,
+}
+
+pub struct SymbolSearchIndex {
+    pub relative_path: String,
+    pub source_rev: String,
+    pub path_words: String,
+    pub rows: Box<[SymbolSearchRow]>,
+}
+
+impl SymbolSearchIndex {
+    fn approx_bytes(&self) -> usize {
+        let row_bytes: usize = self
+            .rows
+            .iter()
+            .map(|row| {
+                size_of::<SymbolSearchRow>()
+                    + row.name.capacity()
+                    + row.kind.capacity()
+                    + row.words.capacity()
+                    + row.doc_words.capacity()
+            })
+            .sum();
+        size_of::<Self>()
+            + self.relative_path.capacity()
+            + self.source_rev.capacity()
+            + self.path_words.capacity()
+            + row_bytes
+    }
+}
+
 struct AstCacheEntry {
     fingerprint: FileFingerprint,
     source_text: Option<Arc<str>>,
     symbols: Option<Arc<[OutlineSymbol]>>,
+    search_index: Option<Arc<SymbolSearchIndex>>,
     noise_spans: Option<Arc<[NoiseSpan]>>,
     imports: Option<Arc<[ImportedModule]>>,
     approx_bytes: usize,
@@ -195,6 +232,7 @@ impl FileAstCache {
                     fingerprint,
                     source_text: None,
                     symbols: None,
+                    search_index: None,
                     noise_spans: None,
                     imports: None,
                     approx_bytes: 0,
@@ -204,6 +242,7 @@ impl FileAstCache {
                 entry.fingerprint = fingerprint;
                 entry.source_text = None;
                 entry.symbols = None;
+                entry.search_index = None;
                 entry.noise_spans = None;
                 entry.imports = None;
             }
@@ -340,6 +379,52 @@ impl FileAstCache {
         }
     }
 
+    pub fn get_symbol_index(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+    ) -> Option<Arc<SymbolSearchIndex>> {
+        let lookup = |key: &Path| {
+            let mut guard = self.shard_for_key(key).lock();
+            let entry = guard.entries.get_mut(key)?;
+            if entry.fingerprint != fingerprint {
+                return None;
+            }
+            let index = Arc::clone(entry.search_index.as_ref()?);
+            entry.last_used = self.next_clock();
+            Some(index)
+        };
+        let lexical = lexical_ast_cache_key(abs_path);
+        lookup(&lexical).or_else(|| {
+            let canonical = normalize_ast_cache_key(abs_path);
+            (canonical != lexical).then(|| lookup(&canonical)).flatten()
+        })
+    }
+
+    pub fn put_symbol_index(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+        index: Arc<SymbolSearchIndex>,
+    ) {
+        let key = normalize_ast_cache_key(abs_path);
+        {
+            let mut guard = self.shard_for_key(&key).lock();
+            let Some(entry) = guard.entries.get_mut(&key) else {
+                return;
+            };
+            if entry.fingerprint != fingerprint || entry.symbols.is_none() {
+                return;
+            }
+            entry.search_index = Some(index);
+            let new_bytes = estimate_entry_bytes(entry);
+            self.adjust_total_bytes(entry.approx_bytes, new_bytes);
+            entry.approx_bytes = new_bytes;
+            entry.last_used = self.next_clock();
+        }
+        self.evict_if_over_cap();
+    }
+
     fn get_outline_by_key(
         &self,
         cache_key: &Path,
@@ -409,6 +494,7 @@ impl FileAstCache {
                     fingerprint,
                     source_text: None,
                     symbols: None,
+                    search_index: None,
                     noise_spans: None,
                     imports: None,
                     approx_bytes: 0,
@@ -416,6 +502,7 @@ impl FileAstCache {
                 });
             if entry.fingerprint != fingerprint {
                 entry.fingerprint = fingerprint;
+                entry.search_index = None;
                 entry.noise_spans = None;
                 entry.imports = None;
             }
@@ -551,7 +638,11 @@ fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {
     let sym_bytes = entry.symbols.as_ref().map_or(0, |v| count_symbols(v) * 160);
     let noise_bytes = entry.noise_spans.as_ref().map_or(0, |v| v.len() * 24);
     let imp_bytes = entry.imports.as_ref().map_or(0, |v| v.len() * 96);
-    text_bytes + sym_bytes + noise_bytes + imp_bytes + 128
+    let index_bytes = entry
+        .search_index
+        .as_ref()
+        .map_or(0, |index| index.approx_bytes());
+    text_bytes + sym_bytes + noise_bytes + imp_bytes + index_bytes + 128
 }
 
 fn count_symbols(syms: &[OutlineSymbol]) -> usize {

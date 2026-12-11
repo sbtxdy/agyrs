@@ -35,6 +35,7 @@ pub enum SearchQueryType {
     Glob,
     Git,
     Fuzzy,
+    Symbol,
 }
 
 impl SearchQueryType {
@@ -45,6 +46,7 @@ impl SearchQueryType {
             Self::Glob => "glob",
             Self::Git => "git",
             Self::Fuzzy => "fuzzy",
+            Self::Symbol => "symbol",
         }
     }
 }
@@ -58,6 +60,7 @@ impl FromStr for SearchQueryType {
             "glob" => Ok(Self::Glob),
             "git" => Ok(Self::Git),
             "fuzzy" => Ok(Self::Fuzzy),
+            "symbol" => Ok(Self::Symbol),
             _ => Err(()),
         }
     }
@@ -174,6 +177,7 @@ pub struct SearchQuery {
     pub context_lines: usize,
     pub max_results: usize,
     pub max_results_explicit: bool,
+    pub result_page: Option<std::sync::Arc<super::paging::ResultPage>>,
     pub max_line_chars: usize,
     pub include_ignored: bool,
     pub with_stats: bool,
@@ -207,6 +211,7 @@ impl SearchQuery {
             context_lines: 0,
             max_results: DEFAULT_MAX_RESULTS,
             max_results_explicit: false,
+            result_page: None,
             max_line_chars: DEFAULT_MAX_LINE_CHARS,
             include_ignored: false,
             with_stats: false,
@@ -426,6 +431,7 @@ pub struct FileMatches {
     pub abs_path: PathBuf,
     pub lines: Vec<SearchLine>,
     pub count: usize,
+    pub source_rev: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -582,6 +588,7 @@ pub struct ExecutedQuerySection {
     pub text: String,
     pub is_error: bool,
     pub content_result: Option<ContentSectionData>,
+    pub result_page: Option<serde_json::Value>,
 }
 
 impl ExecutedQuerySection {
@@ -603,6 +610,7 @@ impl ExecutedQuerySection {
             header,
             is_error: false,
             content_result: None,
+            result_page: None,
         }
     }
 
@@ -612,6 +620,7 @@ impl ExecutedQuerySection {
             header,
             is_error: true,
             content_result: None,
+            result_page: None,
         }
     }
 }

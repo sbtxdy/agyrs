@@ -297,6 +297,46 @@ fn fuzzy_file_search_run_filtered_preserves_cli_and_supports_filters() {
 }
 
 #[tokio::test]
+async fn spill_and_result_limit_preserve_both_continuations() {
+    let workspace = TempWorkspace::new("result-and-spill");
+    for index in 0..52 {
+        workspace.write_file(
+            &format!("source_{index:02}.rs"),
+            &format!("pub fn query_marker_{index:02}() {{}}\n"),
+        );
+    }
+    let config = ToolRuntimeConfig {
+        spill_enabled: true,
+        spill_max_chars: 32_000,
+        ..ToolRuntimeConfig::default()
+    };
+    let out = run_batch_search(
+        json!({"queries":[{"type":"text", "pattern":"query_marker", "max_results":40}],"max_chars":500}),
+        &workspace.root, config, Arc::new(NoopAstAnalyzer),
+    ).await;
+    if resolve_plugin_data_dir().is_some() {
+        let _cleanup = SpillFileGuard(extract_spill_path(&out.text));
+        let meta = out.structured_content.expect("spill and result cursors");
+        assert_eq!(meta["cursor"]["tool"], "read_slices", "{meta}");
+        let next = &meta["next_results"]["cursor"];
+        assert_eq!(next["tool"], "batch_search", "{meta}");
+        assert_eq!(next["arguments"]["result_offset"], 40);
+        let resumed = run_batch_search(
+            next["arguments"].clone(),
+            &workspace.root,
+            ToolRuntimeConfig::default(),
+            Arc::new(NoopAstAnalyzer),
+        )
+        .await;
+        assert!(
+            resumed.text.contains("query_marker_40") && !resumed.text.contains("query_marker_39"),
+            "{}",
+            resumed.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn batch_search_spills_oversized_results_and_respects_budget() {
     let ws = TempWorkspace::new("batch-spill");
     for idx in 0..45 {
@@ -340,6 +380,14 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
             out.text
         );
         let spilled_path = extract_spill_path(&out.text).expect("extract spilled path");
+        let metadata = out
+            .structured_content
+            .as_ref()
+            .expect("structured continuation");
+        assert_eq!(metadata["complete"], false);
+        assert_eq!(metadata["cursor"]["tool"], "read_slices");
+        let range = &metadata["cursor"]["arguments"]["slices"][0];
+        assert_eq!(range["path"], json!(spilled_path));
         let _cleanup = SpillFileGuard(Some(spilled_path.clone()));
         let meta = std::fs::metadata(&spilled_path).expect("spilled file metadata");
         assert!(
@@ -347,6 +395,7 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
             "spilled file must be readonly"
         );
         let full = std::fs::read_to_string(&spilled_path).expect("read spilled file");
+        assert_eq!(range["expected_rev"], agyrs_core::rev::content_rev(&full));
         assert!(
             full.contains("item_00.rs") && full.contains("item_44.rs"),
             "{full}"

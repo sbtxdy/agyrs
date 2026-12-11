@@ -80,6 +80,17 @@ fn initials_byte_limit(text: &str, exclude_extension: bool) -> usize {
     }
 }
 
+pub(super) fn starts_word(previous: char, current: char, next: Option<char>) -> bool {
+    current.is_alphanumeric()
+        && (!previous.is_alphanumeric()
+            || (previous.is_lowercase() && current.is_uppercase())
+            || (previous.is_uppercase()
+                && current.is_uppercase()
+                && next.is_some_and(char::is_lowercase))
+            || (previous.is_ascii_digit() && current.is_alphabetic())
+            || (previous.is_alphabetic() && current.is_ascii_digit()))
+}
+
 impl MatchText {
     fn new(text: &str) -> Self {
         Self::with_options(text, true)
@@ -98,15 +109,7 @@ impl MatchText {
         let mut chars = text.char_indices().peekable();
         while let Some((raw_idx, ch)) = chars.next() {
             let next = chars.peek().map(|&(_, next_ch)| next_ch);
-            let starts_word = ch.is_alphanumeric()
-                && (!previous.is_alphanumeric()
-                    || (previous.is_lowercase() && ch.is_uppercase())
-                    || (previous.is_uppercase()
-                        && ch.is_uppercase()
-                        && next.is_some_and(char::is_lowercase))
-                    || (previous.is_ascii_digit() && ch.is_alphabetic())
-                    || (previous.is_alphabetic() && ch.is_ascii_digit()));
-            if starts_word {
+            if starts_word(previous, ch, next) {
                 word_starts.push(folded.len());
                 if raw_idx < initials_limit {
                     initials.extend(ch.to_lowercase());
@@ -336,7 +339,7 @@ fn greedy_subsequence_raw(term_chars: &[char], text_chars: &[char], word_starts:
     raw
 }
 
-fn is_subsequence(term: &str, text: &str) -> bool {
+pub(super) fn is_subsequence(term: &str, text: &str) -> bool {
     let mut chars = text.chars();
     term.chars().all(|wanted| chars.any(|ch| ch == wanted))
 }

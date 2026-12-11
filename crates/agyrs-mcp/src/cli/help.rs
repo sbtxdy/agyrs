@@ -294,13 +294,14 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs search --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              In-process ripgrep text/regex/glob/read-only-git search. Supports 1..=20 parallel queries via JSON.\n\
+             Replay search cursor.arguments as JSON with result_offset and expected_rev.\n\
              For `-t git`, place options before <GIT_SUBCOMMAND> (or pass `--` to forward everything verbatim;\n\
              trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
              \n\
              Options:\n\
                --fuzzy                  Rank file paths by basename, contiguous text and word initials (default top 5; MCP uses type: \"fuzzy\").\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
-               -t, --type <KIND>        text (default) | regex | glob | git | fuzzy\n\
+               -t, --type <KIND>        text (default) | regex | glob | git | fuzzy | symbol (name, path, docs)\n\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\
                --kind <KIND>            Glob entry kind: file (default) | directory | all\n\

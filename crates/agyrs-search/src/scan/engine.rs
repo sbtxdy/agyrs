@@ -172,6 +172,17 @@ pub(crate) fn finalize_text_or_regex_section(
     ast_caches: &AstCaches,
     preview_budget: TextCost,
 ) -> ExecutedQuerySection {
+    let mut result_page = None;
+    if let Some(page) = &query.result_page {
+        result_page = match page.slice_content(query, &mut res) {
+            Ok(cursor) => cursor,
+            Err(message) => return ExecutedQuerySection::err(header, message),
+        };
+        if page.offset > 0 && ast_stats.has_enclosing {
+            (ast_stats.total_defs, ast_stats.total_refs) =
+                crate::ast::ast_filter::count_defs_and_refs(&res.files);
+        }
+    }
     if !query.has_ast_filters() {
         ast_stats = annotate_enclosing_postpass(query, &mut res, ast_analyzer, ast_caches);
     }
@@ -211,7 +222,9 @@ pub(crate) fn finalize_text_or_regex_section(
             preview_budget,
         );
     }
-    format_text_or_regex_section(query, section_header, res)
+    let mut section = format_text_or_regex_section(query, section_header, res);
+    section.result_page = result_page;
+    section
 }
 
 fn classify_raw_io_error(rel: &str, err: &std::io::Error) -> RawReadResult {
@@ -406,6 +419,11 @@ pub(crate) fn scan_decoded_content_with_seed(
     FileScanOutcome::Matched(Box::new(MatchedFileOutcome {
         rel_file: target.rel.clone(),
         abs_path: target.abs.clone(),
+        source_rev: if ctx.query.result_page.is_some() && count != 0 && !ctx.probe_files_only {
+            agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(content))
+        } else {
+            String::new()
+        },
         lines,
         count,
         file_truncated,

@@ -591,6 +591,7 @@ mod tests {
         let count = lines.iter().filter(|l| l.is_match).count();
         FileMatches {
             file: path.to_string(),
+            source_rev: String::new(),
             abs_path: PathBuf::from(path),
             lines,
             count,

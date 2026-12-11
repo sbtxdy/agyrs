@@ -362,6 +362,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
                                 lines: Vec::new(),
                                 count: 1,
                                 file_truncated: false,
+                                source_rev: String::new(),
                                 filtered_noise: 0,
                                 filtered_defs: 0,
                                 filtered_refs: 0,

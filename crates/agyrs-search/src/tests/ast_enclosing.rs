@@ -874,6 +874,7 @@ async fn definition_body_dedups_same_definition_and_preserves_large_match_snippe
     let mut res = TextSearchResult {
         files: vec![FileMatches {
             file: "src/dedup.rs".to_string(),
+            source_rev: String::new(),
             abs_path: direct_abs,
             lines: vec![
                 make_def_line(4, "    let c = short_fn;", "short_fn", 1, 5),
