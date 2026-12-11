@@ -29,6 +29,10 @@ function run(command, args, options) {
 }
 
 // Read structured host events, never the model's paraphrase of the tool reply.
+// A resident host server also spills the unbudgeted output to private storage and appends one
+// footer naming that file; the one-shot `--no-ipc` CLI never does, so compare the reply without it.
+const HOST_SPILL_FOOTER = /\n\[full output spilled \([^)\n]+\): [^\n]+ \u2014 read ranges with read_file\]$/
+
 export function verifyHostEvents(events, workspace, expected) {
   const last = events.at(-1)
   if (last?.event !== 'result' || last.result?.status !== 'SUCCESS' || last.result?.denied_actions?.length) {
@@ -64,7 +68,9 @@ export function verifyHostEvents(events, workspace, expected) {
       throw new Error(`Wrong workspace or arguments in ${name}`)
     }
     if (expected[name].validate) expected[name].validate(info.output)
-    else if (info.output !== expected[name].output) throw new Error(`Host output differs from the direct CLI for ${name}`)
+    else if (info.output?.replace(HOST_SPILL_FOOTER, '') !== expected[name].output) {
+      throw new Error(`Host output differs from the direct CLI for ${name}`)
+    }
     completed.add(name)
   }
   for (const name of Object.keys(expected)) {

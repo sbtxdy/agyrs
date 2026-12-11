@@ -95,3 +95,15 @@ test('a paraphrase cannot mask a missing call, changed query, or partial reply',
   info.output = info.output.slice(0, -1)
   assert.throws(() => verifyHostEvents(events, workspace, expected), /output differs/)
 })
+
+test('ignores only a trailing host spill footer when comparing outputs', () => {
+  const footer = '\n[full output spilled (10548 B, 209 lines): C:\\data\\read_slices-0001.txt \u2014 read ranges with read_file]'
+  const events = successfulEvents()
+  const info = events[2].step_update.tool_info
+  info.output = expected.read_slices.output + footer
+  verifyHostEvents(events, workspace, expected)
+  info.output = expected.read_slices.output + footer + '\nextra'
+  assert.throws(() => verifyHostEvents(events, workspace, expected), /output differs/)
+  info.output = 'changed' + footer
+  assert.throws(() => verifyHostEvents(events, workspace, expected), /output differs/)
+})
