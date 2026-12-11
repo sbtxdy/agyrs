@@ -4,6 +4,7 @@ mod affected_tests;
 mod dep_graph;
 mod diff_impact;
 mod dispatch;
+pub mod inspection;
 mod pack;
 mod refs;
 mod repo_map;

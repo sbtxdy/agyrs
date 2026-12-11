@@ -291,22 +291,14 @@ fn push_truncated_first_line(out: &mut String, line: &str, budget: DualBudget) -
     true
 }
 
-pub(crate) fn suggest(
+fn ranked_checks(
     root: &Path,
     paths: Vec<String>,
     analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
-    budget: DualBudget,
-) -> String {
+) -> Vec<(String, Reason)> {
     let paths: BTreeSet<_> = paths.into_iter().collect();
-    if paths.is_empty() {
-        return agyrs_core::budget::enforce_char_and_byte_budget(
-            "No changed files provided; no affected tests to suggest.",
-            budget.chars,
-            budget.bytes,
-        );
-    }
     let dirs: Vec<_> = paths.iter().filter(|p| root.join(p).is_dir()).collect();
     let mut changed: BTreeSet<_> = paths
         .iter()
@@ -578,7 +570,39 @@ pub(crate) fn suggest(
             },
         );
     }
-    let ranked = rank(checks);
+    rank(checks)
+}
+
+pub fn tier_one_checks(
+    root: &Path,
+    path: String,
+    analyzer: &dyn AstAnalyzer,
+    engine: Option<&WorkspaceEngine>,
+    deadline: Instant,
+) -> Vec<String> {
+    ranked_checks(root, vec![path], analyzer, engine, deadline)
+        .into_iter()
+        .filter(|(_, reason)| reason.priority.tier() == 1)
+        .map(|(command, _)| command)
+        .collect()
+}
+
+pub(crate) fn suggest(
+    root: &Path,
+    paths: Vec<String>,
+    analyzer: &dyn AstAnalyzer,
+    engine: Option<&WorkspaceEngine>,
+    deadline: Instant,
+    budget: DualBudget,
+) -> String {
+    if paths.is_empty() {
+        return agyrs_core::budget::enforce_char_and_byte_budget(
+            "No changed files provided; no affected tests to suggest.",
+            budget.chars,
+            budget.bytes,
+        );
+    }
+    let ranked = ranked_checks(root, paths, analyzer, engine, deadline);
     let header = "Suggested Checks (run each command from the workspace root)";
     let mut out = String::from(header);
     if ranked.is_empty() {

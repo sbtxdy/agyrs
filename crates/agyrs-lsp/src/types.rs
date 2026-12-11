@@ -10,6 +10,7 @@ pub enum LspLanguage {
     TypeScript,
     Python,
     Go,
+    Cpp,
 }
 
 impl LspLanguage {
@@ -19,6 +20,7 @@ impl LspLanguage {
             Self::TypeScript => "typescript",
             Self::Python => "python",
             Self::Go => "go",
+            Self::Cpp => "cpp",
         }
     }
 
@@ -28,6 +30,7 @@ impl LspLanguage {
             "typescript" | "ts" | "tsx" | "javascript" | "js" | "jsx" => Some(Self::TypeScript),
             "python" | "py" | "pyright" | "basedpyright" => Some(Self::Python),
             "go" | "golang" | "gopls" => Some(Self::Go),
+            "c" | "c++" | "cpp" | "clangd" => Some(Self::Cpp),
             _ => None,
         }
     }
@@ -39,6 +42,7 @@ impl LspLanguage {
             "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::TypeScript),
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
+            "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => Some(Self::Cpp),
             _ => None,
         }
     }
@@ -56,6 +60,8 @@ impl LspLanguage {
             (Self::TypeScript, _) => "typescript",
             (Self::Python, _) => "python",
             (Self::Go, _) => "go",
+            (Self::Cpp, Some("c")) => "c",
+            (Self::Cpp, _) => "cpp",
         }
     }
 
@@ -65,6 +71,7 @@ impl LspLanguage {
             Self::TypeScript => "AGYRS_LSP_TS_BIN",
             Self::Python => "AGYRS_LSP_PYTHON_BIN",
             Self::Go => "AGYRS_LSP_GO_BIN",
+            Self::Cpp => "AGYRS_LSP_CPP_BIN",
         }
     }
 }

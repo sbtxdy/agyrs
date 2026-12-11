@@ -383,7 +383,7 @@ struct DefCandidateFile {
     ram_text: Option<Arc<str>>,
 }
 
-fn discover_definitions(
+pub(crate) fn discover_definitions(
     root: &Path,
     explicit_def: Option<(&Path, &str)>,
     query: &ParsedSymbolQuery,

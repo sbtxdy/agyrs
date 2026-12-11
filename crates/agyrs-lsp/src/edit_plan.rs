@@ -5,7 +5,9 @@ use agyrs_core::encoding::{
     read_text_file_bounded_auto_gb_with_meta,
 };
 use agyrs_core::paths::{
-    canonicalize_best_effort, file_uri_to_path, normalize_lexical, rel_posix_under, to_posix_path,
+    canonicalize_best_effort, file_uri_to_path, has_windows_ntfs_ads,
+    is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical, rel_posix_under,
+    to_posix_path,
 };
 use agyrs_core::rev::content_rev;
 use serde_json::Value;
@@ -640,6 +642,16 @@ fn resolve_allowed_uri_raw(
 ) -> Result<(PathBuf, PathBuf), LspError> {
     let raw_path =
         file_uri_to_path(uri).ok_or_else(|| LspError::OutOfWorkspace(uri.to_string()))?;
+    let display = raw_path.to_string_lossy();
+    if is_windows_reserved_device_path(&display)
+        || has_windows_ntfs_ads(&display)
+        || (is_windows_unc_path(&display)
+            && !allowed_roots
+                .iter()
+                .any(|root| rel_posix_under(root, &raw_path).is_some()))
+    {
+        return Err(LspError::OutOfWorkspace(display.into_owned()));
+    }
     let canon = canonicalize_best_effort(&raw_path);
     if allowed_roots.iter().any(|root| {
         let canon_root = canonicalize_best_effort(root);

@@ -1,4 +1,6 @@
+pub(crate) mod code_actions;
 mod diagnostics;
+pub(crate) mod inspection;
 
 use crate::client_ready::{
     self, ProgressSettle, StartCancelToken, build_initialize_params, indexing_timeout,

@@ -567,6 +567,24 @@ impl LspManager {
             .collect()
     }
 
+    pub async fn inspect_at(
+        &self,
+        file: &Path,
+        cursor: ((u32, u32), &str),
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<crate::LspInspection, LspError> {
+        let lang = LspLanguage::from_path(file)
+            .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
+        let project_root = find_project_root(file, lang, boundary_root);
+        let (client, _lease) = self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .await?;
+        client
+            .inspect(file, cursor, timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT))
+            .await
+    }
+
     /// Queries semantic references at 0-based `(line0, utf8_byte_col0)` returning `(server_name, locations)`.
     pub async fn references_at(
         &self,
@@ -637,6 +655,30 @@ impl LspManager {
                 file,
                 cursor,
                 new_name,
+                allowed_roots,
+                timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
+            )
+            .await
+    }
+
+    pub async fn code_actions(
+        &self,
+        file: &Path,
+        cursor: ((u32, u32), &str),
+        allowed_roots: &[PathBuf],
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<crate::LspCodeAction>, LspError> {
+        let lang = LspLanguage::from_path(file)
+            .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
+        let project_root = find_project_root(file, lang, boundary_root);
+        let (client, _lease) = self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .await?;
+        client
+            .code_actions(
+                file,
+                cursor,
                 allowed_roots,
                 timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
             )

@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 const MAX_DISPLAY_DEFS: usize = 12;
 
 #[derive(Debug, Clone)]
-pub(crate) struct DiscoveredDef {
+pub struct DiscoveredDef {
     pub rel_path: String,
     pub kind: String,
     pub qualified_name: String,

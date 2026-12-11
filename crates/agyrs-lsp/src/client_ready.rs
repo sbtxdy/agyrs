@@ -446,8 +446,16 @@ pub(crate) fn build_initialize_params(detected: &LspDetectedServer, root_uri: &s
                 "diagnostic": {
                     "dynamicRegistration": false
                 },
+                "definition": { "linkSupport": true },
+                "implementation": { "linkSupport": true },
+                "hover": { "contentFormat": ["plaintext", "markdown"] },
                 "references": {
                     "dynamicRegistration": false
+                },
+                "codeAction": {
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": { "valueSet": ["quickfix", "source.addMissingImports"] }
+                    }
                 },
                 "rename": {
                     "dynamicRegistration": false,

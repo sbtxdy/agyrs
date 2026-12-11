@@ -130,6 +130,19 @@ function handleMsg(msg) {{
     }});
     return;
   }}
+  if (msg.method === "textDocument/definition" || msg.method === "textDocument/implementation") {{
+    const uri = msg.params.textDocument.uri;
+    const range = {{ start: msg.params.position, end: msg.params.position }};
+    const result = msg.method === "textDocument/definition"
+      ? {{ uri, range }}
+      : [{{ targetUri: uri, targetRange: range, targetSelectionRange: range }}];
+    send({{ jsonrpc: "2.0", id: msg.id, result }});
+    return;
+  }}
+  if (msg.method === "textDocument/hover") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ contents: {{ kind: "markdown", value: "oldFn: number" }} }} }});
+    return;
+  }}
   if (msg.method === "textDocument/references") {{
     refAttempts += 1;
     if (refAttempts === 1) {{
@@ -151,6 +164,18 @@ function handleMsg(msg) {{
         }},
       ],
     }});
+    return;
+  }}
+  if (msg.method === "textDocument/codeAction") {{
+    const uri = msg.params.textDocument.uri;
+    const missing = msg.params.context.diagnostics.find(diagnostic => diagnostic.code === "TS999");
+    const origin = {{ line: 0, character: 0 }};
+    const importEdit = {{ range: {{ start: origin, end: origin }}, newText: "import {{ TYPE_ERR }} from './types';\n" }};
+    const edit = {{ documentChanges: [{{ textDocument: {{ uri, version: docs.get(uri).version }}, edits: [importEdit] }}] }};
+    send({{ jsonrpc: "2.0", id: msg.id, result: missing ? [
+      {{ title: "Untrusted command", kind: "quickfix", edit, command: {{ command: "no" }} }},
+      {{ title: "Import TYPE_ERR", kind: "quickfix", edit }},
+    ] : [] }});
     return;
   }}
   if (msg.method === "textDocument/prepareRename") {{
@@ -292,6 +317,36 @@ async fn mock_lsp_covers_push_pull_utf16_retry_rename_and_singleflight() {
     assert_eq!(diags[0].severity, LspDiagnosticSeverity::Error);
     assert_eq!(diags[0].line, 2);
 
+    let initial = fs::read_to_string(&ts_file).unwrap();
+    let revision = agyrs_core::rev::content_rev(&initial);
+    let actions = mgr
+        .code_actions(
+            &ts_file,
+            ((1, 13), &revision),
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("preview code actions");
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].title, "Import TYPE_ERR");
+    assert!(
+        matches!(&actions[0].plan.ops[..], [LspWorkspaceFileOp::Modify {expected_rev,patch,..}] if expected_rev == &revision && patch.contains("+import { TYPE_ERR }"))
+    );
+    assert_eq!(fs::read_to_string(&ts_file).unwrap(), initial);
+    assert!(
+        mgr.code_actions(
+            &ts_file,
+            ((1, 13), "000000000000"),
+            std::slice::from_ref(&root),
+            &root,
+            None,
+        )
+        .await
+        .is_err()
+    );
+
     // Status snapshot check
     let snap: LspStatusSnapshot = mgr.status_snapshot(std::slice::from_ref(&root));
     assert!(!snap.disabled);
@@ -337,6 +392,25 @@ async fn mock_lsp_covers_push_pull_utf16_retry_rename_and_singleflight() {
     assert_eq!(locs.len(), 1);
     assert_eq!(locs[0].line, 1);
     assert_eq!(locs[0].column, col0_utf8 + 1);
+
+    let revision = agyrs_core::rev::content_rev(&fs::read_to_string(&ts_file).expect("read ts"));
+    let info = mgr
+        .inspect_at(&ts_file, ((0, col0_utf8), &revision), &root, None)
+        .await
+        .expect("inspect");
+    assert_eq!(info.hover.unwrap().as_deref(), Some("oldFn: number"));
+    for section in [info.definitions, info.implementations, info.references] {
+        let sites = section
+            .expect("valid locations")
+            .expect("non-null locations");
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].byte_column0(line0), col0_utf8 as usize);
+    }
+    let stale = mgr
+        .inspect_at(&ts_file, ((0, col0_utf8), "stale"), &root, None)
+        .await
+        .expect_err("source changed");
+    assert!(stale.to_string().contains("changed"));
 
     // prepareRename rejects NO_RENAME line
     let prep_err = mgr
@@ -458,6 +532,58 @@ async fn assert_pid_exits(pid: u32, context: &str) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(exited, "child pid {pid} leaked after {context}");
+}
+
+#[tokio::test]
+async fn cpp_requires_explicit_configuration_and_routes_to_nearest_project() {
+    let root = temp_dir("cpp-config");
+    let project = root.join("nested");
+    let source_dir = project.join("src");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(project.join("compile_flags.txt"), "-std=c++17\n").unwrap();
+    let file = source_dir.join("probe.cpp");
+    let source =
+        "int increment(int input) { return input + 1; }\nint caller() { return increment(4); }\n";
+    fs::write(&file, source).unwrap();
+    let lang = LspLanguage::from_path(&file).unwrap();
+    assert_eq!(lang, LspLanguage::Cpp);
+    assert_eq!(lang.language_id_for_path(Path::new("source.c")), "c");
+    assert_eq!(lang.language_id_for_path(&file), "cpp");
+    let boundary = find_project_root(&file, lang, &root);
+    assert_eq!(
+        boundary,
+        agyrs_core::paths::canonicalize_best_effort(&project)
+    );
+    let detected = resolve_language_server(lang, &boundary);
+    if std::env::var_os(lang.env_override_var()).is_none_or(|value| value.is_empty()) {
+        assert!(matches!(detected, Err(LspError::ServerNotInstalled { .. })));
+    } else {
+        let detected = detected.expect("explicit clangd configuration");
+        assert!(
+            detected
+                .args
+                .iter()
+                .any(|arg| arg == "--background-index=false")
+        );
+        let manager = LspManager::new_ephemeral();
+        let rev = agyrs_core::rev::content_rev(source);
+        let data = manager
+            .inspect_at(&file, ((1, 22), &rev), &root, None)
+            .await;
+        manager.shutdown_all().await;
+        let info = data.expect("inspect C++ call site");
+        assert!(info.hover.unwrap().unwrap().contains("increment"));
+        assert_eq!(info.definitions.unwrap().unwrap()[0].line, 1);
+        assert!(
+            info.references
+                .unwrap()
+                .unwrap()
+                .iter()
+                .any(|site| site.line == 2)
+        );
+        assert!(!project.join(".cache").exists());
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

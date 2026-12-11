@@ -80,6 +80,19 @@ pub fn find_project_root(file_or_dir: &Path, lang: LspLanguage, boundary_root: &
             }
             boundary
         }
+        LspLanguage::Cpp => ancestors
+            .into_iter()
+            .find(|dir| {
+                [
+                    "compile_commands.json",
+                    "compile_flags.txt",
+                    ".clangd",
+                    "CMakeLists.txt",
+                ]
+                .iter()
+                .any(|marker| dir.join(marker).is_file())
+            })
+            .unwrap_or(boundary),
     }
 }
 
@@ -92,6 +105,10 @@ pub fn candidate_specs(lang: LspLanguage) -> &'static [(&'static str, &'static [
             ("pyright-langserver", &["--stdio"]),
         ],
         LspLanguage::Go => &[("gopls", &[])],
+        LspLanguage::Cpp => &[(
+            "clangd",
+            &["--background-index=false", "--enable-config=false"],
+        )],
     }
 }
 
@@ -101,6 +118,17 @@ pub fn resolve_language_server(
     project_root: &Path,
 ) -> Result<LspDetectedServer, LspError> {
     let specs = candidate_specs(lang);
+
+    if lang == LspLanguage::Cpp {
+        let program = std::env::var_os(lang.env_override_var())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+            .ok_or_else(|| LspError::ServerNotInstalled {
+                language: lang.as_str().to_string(),
+                tried: format!("{} (absolute clangd executable)", lang.env_override_var()),
+            })?;
+        return resolve_explicit_path(lang, &program, project_root);
+    }
 
     if let Some(raw_override) = std::env::var_os(lang.env_override_var()) {
         let trimmed = raw_override.to_string_lossy().trim().to_string();
@@ -292,6 +320,7 @@ pub fn detect_available_servers(
         LspLanguage::TypeScript,
         LspLanguage::Python,
         LspLanguage::Go,
+        LspLanguage::Cpp,
     ]
     .into_iter()
     .map(|lang| {
@@ -474,7 +503,7 @@ fn build_search_dirs(lang: LspLanguage, project_root: &Path) -> Vec<PathBuf> {
             dirs.push(project_root.join("venv").join("Scripts"));
             dirs.push(project_root.join("node_modules").join(".bin"));
         }
-        LspLanguage::Rust | LspLanguage::Go => {}
+        LspLanguage::Rust | LspLanguage::Go | LspLanguage::Cpp => {}
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {

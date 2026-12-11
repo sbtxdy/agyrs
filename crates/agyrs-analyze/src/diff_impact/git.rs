@@ -401,7 +401,7 @@ pub(crate) fn parse_untracked_ls_files_output(
 }
 
 /// Include changes outside a path-scoped diff when tests or callers depend on the worktree.
-pub(super) async fn workspace_changes(
+pub(crate) async fn workspace_changes(
     repo_root: &Path,
     deadline: Instant,
 ) -> (Vec<String>, Option<String>) {
