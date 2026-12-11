@@ -28,10 +28,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: clippy, rustfmt
+      - name: Setup Rust toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          rustup install
+          rustup show active-toolchain
+          rustc -vV
+          cargo -V
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -44,10 +47,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install cargo-deny
+      - name: Install Rust gate tools
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
-          tool: cargo-deny
+          tool: cargo-deny,cargo-nextest,cargo-machete
 
       - name: Run unified L3 + E2E verification gate
         shell: pwsh
@@ -56,4 +59,4 @@ jobs:
           GIT_AUTHOR_EMAIL: ci@example.com
           GIT_COMMITTER_NAME: CI Test
           GIT_COMMITTER_EMAIL: ci@example.com
-        run: pwsh -File scripts/check.ps1 l3 -WithE2e -RequireCargoDeny
+        run: pwsh -File scripts/check.ps1 l3 -WithE2e -StrictTools

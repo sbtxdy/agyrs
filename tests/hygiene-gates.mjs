@@ -86,15 +86,24 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   );
   check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: .*Repository hygiene & boundary guard: 1 env-skipped \(\[SKIP\]\)/);
 
-  // Singular `1 test run:` nextest summary must still be caught for skips and zero-run rejections.
+  // Singular `1 test run:` nextest summary must report partial skips when passing,
+  // and reject zero-passing, zero-run, or missing-summary Rust test outputs.
   check([
     "-Command",
-    "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 0 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+    "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 1 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
   ], 0, /SKIPPED: .*L1 fast unit tests \(fake-crate\): 1 skipped/);
   check([
     "-Command",
+    "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 1 test run: 0 passed, 1 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+  ], 4, /executed 0 passing nextest tests/);
+  check([
+    "-Command",
     "function cargo-nextest {}; function cargo { if ($args[0] -eq 'nextest') { Write-Output 'Summary [ 0.01s] 0 tests run: 0 passed, 0 skipped' }; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
-  ], 4, /executed 0 tests/);
+  ], 4, /executed 0 passing nextest tests/);
+  check([
+    "-Command",
+    "function cargo-nextest {}; function cargo { $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
+  ], 4, /missing Rust test summary/);
 });
 
 test("Inspect-StepSummary enforces RequirePattern when present", t => {

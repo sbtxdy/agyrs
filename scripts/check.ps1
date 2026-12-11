@@ -80,7 +80,7 @@ function Format-FirstRootCause([string]$LogFile) {
     return @($lines[$tailStart..($lines.Count - 1)])
 }
 
-function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary, [string]$RequirePattern = "") {
+function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireNodeSummary, [switch]$RequireRustTestSummary, [string]$RequirePattern = "") {
     $raw = if (Test-Path -LiteralPath $LogFile) { Get-Content -LiteralPath $LogFile -Raw }
     if ($RequireNodeSummary) {
         if (-not $raw -or $raw -notmatch '(?m)^# pass (\d+)\r?$') {
@@ -99,13 +99,20 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
             [Console]::Error.WriteLine("ERROR: Step '$Label' is missing required output pattern '$RequirePattern'. Log: $LogFile")
             exit 4
         }
-        if (-not $raw) { return }
+        if (-not $raw) {
+            if ($RequireRustTestSummary) {
+                [Console]::Error.WriteLine("ERROR: Step '$Label' is missing Rust test summary output. Log: $LogFile")
+                exit 4
+            }
+            return
+        }
         $nextestMatches = [regex]::Matches($raw, 'Summary \[[^\]]+\]\s+(\d+)\s+tests? run:\s+(\d+)\s+passed,\s*(?:[^,\r\n]*,\s*)?(\d+)\s+skipped')
         foreach ($m in $nextestMatches) {
             $run = [int]$m.Groups[1].Value
+            $passed = [int]$m.Groups[2].Value
             $skipped = [int]$m.Groups[3].Value
-            if ($run -eq 0) {
-                [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 tests.")
+            if ($run -eq 0 -or $passed -eq 0) {
+                [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 passing nextest tests (run=$run, passed=$passed, skipped=$skipped). Log: $LogFile")
                 exit 4
             }
             if ($skipped -gt 0) {
@@ -115,19 +122,22 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
         if ($nextestMatches.Count -eq 0) {
             $cargoTestMatches = [regex]::Matches($raw, 'test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;')
             if ($cargoTestMatches.Count -gt 0) {
-                $totalRan = 0
+                $totalPassed = 0
                 $totalIgnored = 0
                 foreach ($cm in $cargoTestMatches) {
-                    $totalRan += [int]$cm.Groups[1].Value + [int]$cm.Groups[2].Value
+                    $totalPassed += [int]$cm.Groups[1].Value
                     $totalIgnored += [int]$cm.Groups[3].Value
                 }
-                if ($totalRan -eq 0) {
-                    [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 cargo tests.")
+                if ($totalPassed -eq 0) {
+                    [Console]::Error.WriteLine("ERROR: Step '$Label' executed 0 passing cargo tests (ignored=$totalIgnored). Log: $LogFile")
                     exit 4
                 }
                 if ($totalIgnored -gt 0) {
                     $SkippedNotes.Add("${Label}: $totalIgnored ignored")
                 }
+            } elseif ($RequireRustTestSummary) {
+                [Console]::Error.WriteLine("ERROR: Step '$Label' is missing Rust test summary output. Log: $LogFile")
+                exit 4
             }
         }
     }
@@ -167,6 +177,7 @@ function Invoke-Step {
         [scriptblock]$Action,
         [string]$RerunHint = "",
         [switch]$RequireNodeSummary,
+        [switch]$RequireRustTestSummary,
         [string]$RequirePattern = ""
     )
     $script:StepIndex += 1
@@ -216,7 +227,7 @@ function Invoke-Step {
         exit $exitCode
     }
 
-    Inspect-StepSummary -Label $Label -LogFile $logFile -RequireNodeSummary:$RequireNodeSummary -RequirePattern $RequirePattern
+    Inspect-StepSummary -Label $Label -LogFile $logFile -RequireNodeSummary:$RequireNodeSummary -RequireRustTestSummary:$RequireRustTestSummary -RequirePattern $RequirePattern
     if (-not $Compact) {
         Write-Host "    OK ($([Math]::Round($sw.Elapsed.TotalSeconds, 2))s)" -ForegroundColor Green
     }
@@ -275,7 +286,7 @@ try {
                 exit 2
             }
             Invoke-Step "L1 cargo check -p $Crate" { cargo check -p $Crate } "cargo check -p $Crate"
-            Invoke-Step "L1 fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly } "cargo nextest run -p $Crate --lib"
+            Invoke-Step "L1 fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly } "cargo nextest run -p $Crate --lib" -RequireRustTestSummary
         }
         "l2" {
             if (-not $Crate) {
@@ -283,7 +294,7 @@ try {
                 exit 2
             }
             Invoke-Step "L2 clippy ($Crate)" { cargo clippy -p $Crate --all-targets -- -D warnings } "cargo clippy -p $Crate --all-targets -- -D warnings"
-            Invoke-Step "L2 all tests ($Crate)" { Run-CrateTests $Crate } "cargo nextest run -p $Crate"
+            Invoke-Step "L2 all tests ($Crate)" { Run-CrateTests $Crate } "cargo nextest run -p $Crate" -RequireRustTestSummary
             Invoke-Step "L2 rustfmt check ($Crate)" { cargo fmt -p $Crate -- --check } "cargo fmt -p $Crate -- --check"
             Invoke-Step "L2 hygiene guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
             Invoke-Step "L2 PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
@@ -313,7 +324,7 @@ try {
                         $env:AGYRS_REQUIRE_ENV_TESTS = $prevReqEnv
                     }
                 }
-            } "cargo test --locked --workspace"
+            } "cargo test --locked --workspace" -RequireRustTestSummary
             if (Has-Command "cargo-machete") {
                 Invoke-Step "L3 unused dependency check (cargo-machete)" { cargo machete } "cargo machete"
             } else {
