@@ -1,5 +1,6 @@
 //! Codex-style `@@ <anchor>` block/section scope resolution for count-free patches.
 
+use crate::plan::anchor_literal::{LiteralFlavor, LiteralScan};
 use crate::plan::anchored::is_anchor_prefix_match;
 use crate::plan::matcher::get_line_info;
 use crate::plan::reindent::{get_leading_whitespace, measure_indent_cols};
@@ -8,8 +9,9 @@ use crate::plan::reindent::{get_leading_whitespace, measure_indent_cols};
 pub(crate) struct AnchorScope {
     pub(crate) start_row: usize,
     pub(crate) end_row: usize,
-    pub(crate) is_bounded: bool,
 }
+
+pub(crate) const FLAT_ANCHOR_RADIUS: usize = 30;
 
 fn is_ini_section_header(trimmed: &str) -> bool {
     trimmed.len() >= 3 && trimmed.starts_with('[') && trimmed.ends_with(']')
@@ -184,7 +186,7 @@ fn strip_trailing_line_comment(trimmed: &str) -> &str {
 
 fn is_continuation_opener(trimmed: &str) -> bool {
     let code = strip_trailing_line_comment(trimmed);
-    if code == "{" || code == "where" || code.starts_with("where ") {
+    if code == "{" || code == "where" || code.starts_with("where ") || code.starts_with("->") {
         return true;
     }
     if (code.starts_with(')')
@@ -245,7 +247,6 @@ fn next_non_empty_row_skipping_brace_trivia<'a>(
     line_starts: &[usize],
     from_row: usize,
     to_row: usize,
-    anchor_cols: usize,
 ) -> Option<(usize, usize, &'a str)> {
     let mut in_block_comment = false;
     for row in from_row..=to_row {
@@ -261,7 +262,7 @@ fn next_non_empty_row_skipping_brace_trivia<'a>(
             continue;
         }
         let cols = measure_indent_cols(get_leading_whitespace(text), 4);
-        if cols <= anchor_cols && is_brace_block_trivia(trimmed) {
+        if is_brace_block_trivia(trimmed) {
             if let Some(rest) = trimmed.strip_prefix("/*")
                 && !rest.contains("*/")
             {
@@ -279,6 +280,7 @@ fn compute_anchor_scope(
     line_starts: &[usize],
     anchor_row: usize,
     outer_end_row: usize,
+    flavor: LiteralFlavor,
 ) -> AnchorScope {
     let anchor_text = get_line_info(content, line_starts, anchor_row).text;
     let anchor_trimmed = anchor_text.trim();
@@ -300,7 +302,6 @@ fn compute_anchor_scope(
         return AnchorScope {
             start_row: anchor_row,
             end_row,
-            is_bounded: true,
         };
     }
 
@@ -329,15 +330,29 @@ fn compute_anchor_scope(
         return AnchorScope {
             start_row: anchor_row,
             end_row,
-            is_bounded: true,
         };
     }
 
     let anchor_shape = analyze_anchor_line(anchor_trimmed);
-    let first_body = next_non_empty_row(content, line_starts, anchor_row + 1, outer_end_row);
+    let first_body = next_non_empty_row_skipping_brace_trivia(
+        content,
+        line_starts,
+        anchor_row + 1,
+        outer_end_row,
+    );
+    let closes_before_continuation = |row: usize, line: &str| {
+        strip_trailing_line_comment(line) == ")"
+            && next_non_empty_row_skipping_brace_trivia(
+                content,
+                line_starts,
+                row + 1,
+                outer_end_row,
+            )
+            .is_some_and(|(_, cols, next)| cols == anchor_cols && is_continuation_opener(next))
+    };
     let has_indented_or_allman_body = matches!(
         first_body,
-        Some((_, cols, trimmed)) if cols > anchor_cols || (cols == anchor_cols && trimmed == "{")
+        Some((_, cols, trimmed)) if cols > anchor_cols || (cols == anchor_cols && strip_trailing_line_comment(trimmed) == "{")
     );
     if !anchor_shape.is_comment_or_directive
         && !has_indented_or_allman_body
@@ -346,91 +361,62 @@ fn compute_anchor_scope(
         return AnchorScope {
             start_row: anchor_row,
             end_row: anchor_row,
-            is_bounded: true,
         };
     }
 
-    let brace_body_start = if anchor_shape.has_unclosed_brace {
+    let opens_allman = first_body.is_some_and(|(_, cols, line)| {
+        cols == anchor_cols && strip_trailing_line_comment(line) == "{"
+    });
+    let scan_from = if anchor_shape.has_unclosed_brace {
         Some(anchor_row + 1)
-    } else if let Some((row, cols, "{")) = first_body
-        && cols == anchor_cols
-    {
-        // Support Allman-style opening brace on the line directly below the header.
-        Some(row + 1)
+    } else if opens_allman {
+        first_body.map(|(row, _, _)| row + 1)
     } else {
-        None
-    };
-
-    let (scan_from, skip_brace_trivia) = if let Some(body_start) = brace_body_start {
-        match next_non_empty_row_skipping_brace_trivia(
-            content,
-            line_starts,
-            body_start,
-            outer_end_row,
-            anchor_cols,
-        ) {
-            Some((row, cols, _)) if cols > anchor_cols => (Some(row + 1), true),
-            Some((row, cols, trimmed))
-                if cols == anchor_cols
-                    && trimmed.starts_with('}')
-                    && is_continuation_opener(trimmed) =>
-            {
-                (Some(row + 1), true)
-            }
-            Some((row, cols, trimmed)) if cols == anchor_cols && is_block_closer(trimmed) => {
-                if let Some((_, next_cols, next_trimmed)) =
-                    next_non_empty_row(content, line_starts, row + 1, outer_end_row)
-                    && next_cols == anchor_cols
-                    && is_continuation_opener(next_trimmed)
-                {
-                    (Some(row + 1), true)
-                } else {
-                    return AnchorScope {
-                        start_row: anchor_row,
-                        end_row: row,
-                        is_bounded: true,
-                    };
-                }
-            }
-            _ => (None, false),
-        }
-    } else {
-        match first_body {
-            Some((row, cols, _)) if cols > anchor_cols => (Some(row + 1), false),
-            _ => (None, false),
-        }
+        first_body
+            .filter(|(row, cols, trimmed)| {
+                *cols > anchor_cols
+                    || (*cols == anchor_cols
+                        && (is_continuation_opener(trimmed)
+                            || closes_before_continuation(*row, trimmed)))
+            })
+            .map(|(row, _, _)| row)
     };
 
     if let Some(start_scan) = scan_from {
-        let mut end_row = outer_end_row;
-        let mut in_brace_body = skip_brace_trivia;
-        let mut in_block_comment = false;
+        let mut in_brace_body = anchor_shape.has_unclosed_brace || opens_allman;
+        let mut literals = LiteralScan::default();
+        if anchor_shape.has_unclosed_brace {
+            literals.structural_text(anchor_text, flavor);
+        }
         for row in start_scan..=outer_end_row {
             let text = get_line_info(content, line_starts, row).text;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if in_brace_body && in_block_comment {
-                if trimmed.contains("*/") {
-                    in_block_comment = false;
-                }
+            let trimmed = if in_brace_body {
+                let Some(structural) = literals.structural_text(text, flavor) else {
+                    continue;
+                };
+                structural
+            } else {
+                text.trim()
+            };
+            if trimmed.is_empty()
+                || is_brace_block_trivia(trimmed)
+                || (literals.is_open() && !trimmed.starts_with('}'))
+            {
                 continue;
             }
             let cols = measure_indent_cols(get_leading_whitespace(text), 4);
-            if in_brace_body && cols <= anchor_cols && is_brace_block_trivia(trimmed) {
-                if let Some(rest) = trimmed.strip_prefix("/*")
-                    && !rest.contains("*/")
-                {
-                    in_block_comment = true;
-                }
-                continue;
-            }
             if cols < anchor_cols {
-                end_row = row - 1;
-                break;
+                return AnchorScope {
+                    start_row: anchor_row,
+                    end_row: row - 1,
+                };
             }
             if cols == anchor_cols {
+                // A multiline argument list may close on its own line before a
+                // Rust where clause, return type or Allman opening brace.
+                if !in_brace_body && closes_before_continuation(row, trimmed) {
+                    continue;
+                }
                 if is_continuation_opener(trimmed) {
                     if analyze_anchor_line(trimmed).has_unclosed_brace {
                         in_brace_body = true;
@@ -445,24 +431,44 @@ fn compute_anchor_scope(
                     {
                         continue;
                     }
-                    end_row = row;
-                } else {
-                    end_row = row - 1;
+                    return AnchorScope {
+                        start_row: anchor_row,
+                        end_row: row,
+                    };
                 }
-                break;
+                return AnchorScope {
+                    start_row: anchor_row,
+                    end_row: row - 1,
+                };
             }
         }
         return AnchorScope {
             start_row: anchor_row,
-            end_row,
-            is_bounded: true,
+            end_row: if literals.is_open() {
+                anchor_row
+            } else {
+                outer_end_row
+            },
         };
     }
 
     AnchorScope {
         start_row: anchor_row,
-        end_row: outer_end_row,
-        is_bounded: false,
+        end_row: if !anchor_shape.is_comment_or_directive
+            && anchor_trimmed
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| {
+                    matches!(
+                        (flavor, word),
+                        (LiteralFlavor::Rust, "fn") | (LiteralFlavor::JavaScript, "function")
+                    )
+                }) {
+            anchor_row
+        } else {
+            anchor_row
+                .saturating_add(FLAT_ANCHOR_RADIUS)
+                .min(outer_end_row)
+        },
     }
 }
 
@@ -494,14 +500,15 @@ pub(crate) fn resolve_anchor_scopes<'a>(
     line_starts: &[usize],
     line_count: usize,
     anchors: &'a [String],
+    path: &str,
 ) -> Result<Vec<AnchorScope>, &'a str> {
+    let flavor = LiteralFlavor::for_path(path);
     if line_count == 0 {
         return Err(anchors.first().map_or("", String::as_str));
     }
     let mut scopes = vec![AnchorScope {
         start_row: 1,
         end_row: line_count,
-        is_bounded: false,
     }];
     for (depth, anchor) in anchors.iter().enumerate() {
         let mut next_scopes = Vec::new();
@@ -514,7 +521,7 @@ pub(crate) fn resolve_anchor_scopes<'a>(
             for row in
                 find_anchor_rows_in_range(content, line_starts, search_from, scope.end_row, anchor)
             {
-                let child = compute_anchor_scope(content, line_starts, row, scope.end_row);
+                let child = compute_anchor_scope(content, line_starts, row, scope.end_row, flavor);
                 if !next_scopes.contains(&child) {
                     next_scopes.push(child);
                 }

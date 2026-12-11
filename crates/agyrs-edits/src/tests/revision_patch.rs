@@ -1402,6 +1402,93 @@ async fn codex_patch_anchors_support_ini_markdown_and_allman_blocks() {
         "def first(\n    x: int,\n) -> int:\n    return x + 1\n\ndef second(\n    x: int,\n) -> int:\n    return x\n"
     );
 }
+#[tokio::test]
+async fn codex_patch_anchor_multiline_signatures_and_literals_remain_bounded() {
+    let dir = TestDir::new("codex-anchor-where-allman-literals");
+    let cases = [
+        ("where.rs", "fn alpha<T>()", "where\n    T: Copy,\n{"),
+        (
+            "ret.rs",
+            "fn alpha()",
+            "-> ()\n/* signature details */\n{ // body",
+        ),
+        (
+            "empty_args.rs",
+            "fn alpha(",
+            ")\n// bounds below\nwhere\n    (): Copy,\n{",
+        ),
+        (
+            "allman.c",
+            "void alpha()",
+            "// documentation\n/* details\n * here\n */\n{ // body",
+        ),
+        (
+            "raw.rs",
+            "fn alpha() {",
+            "    let s = br##\"\n}\nraw text\n\"# is content\n\"##;",
+        ),
+        (
+            "template.ts",
+            "function alpha() {",
+            "const s = `\n}\nescaped \\` and ${`nested`}\n`;",
+        ),
+        (
+            "header_raw.rs",
+            "fn alpha() { let s = r#\"",
+            "}\nraw text\n\"#;",
+        ),
+        (
+            "literal_trivia.ts",
+            "function alpha() {",
+            "    const key = '`';\n    const regex = /[`]/;\n    /*\n ignored `\n */",
+        ),
+    ];
+    for (path, signature, body_start) in cases {
+        let sibling = match path {
+            "allman.c" => "void beta() {",
+            "template.ts" | "literal_trivia.ts" => "function beta() {",
+            _ => "fn beta() {",
+        };
+        let source = format!(
+            "{signature}\n{body_start}\n    alpha_only();\n}} /* closing comment\n */\n{sibling}\n    beta_only();\n}}\n"
+        );
+        let file = dir.path().join(path);
+        fs::write(&file, &source).expect("seed");
+        let patch = format!("@@ {signature}\n-    beta_only();\n+    hijacked();\n");
+        let rejected = apply(&dir, json!({"path": path, "patch": patch})).await;
+        assert!(
+            rejected.is_error && rejected.text.contains("within patch anchor"),
+            "{path}: {}",
+            rejected.text
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+        let patch = format!("@@ {signature}\n-    alpha_only();\n+    updated();\n");
+        let accepted = apply(&dir, json!({"path": path, "patch": patch})).await;
+        assert!(!accepted.is_error, "{path}: {}", accepted.text);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            source.replace("alpha_only();", "updated();")
+        );
+    }
+
+    // Even a globally unique hit cannot grant an unstructured label unbounded reach.
+    let source = format!("// section A\n{}unrelated();\n", "// padding\n".repeat(35));
+    fs::write(dir.path().join("flat.rs"), &source).unwrap();
+    let rejected = apply(
+        &dir,
+        json!({"path":"flat.rs", "patch":"@@ // section A\n-unrelated();\n+incorrect();\n"}),
+    )
+    .await;
+    assert!(
+        rejected.is_error && rejected.text.contains("within patch anchor"),
+        "{}",
+        rejected.text
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("flat.rs")).unwrap(),
+        source
+    );
+}
 
 #[tokio::test]
 async fn patch_opt_in_ignore_indentation_handles_trailing_ws_reindent_and_preserves_context() {

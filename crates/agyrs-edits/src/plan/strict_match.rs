@@ -1,7 +1,7 @@
 //! Exact matching for rebasing stale revisions and patch matching (including Codex-style
 //! `@@ <anchor>` scopes and opt-in `ignore_indentation: true` whitespace/reindent fallback).
 
-use crate::plan::anchor_scope::{AnchorScope, resolve_anchor_scopes};
+use crate::plan::anchor_scope::{AnchorScope, FLAT_ANCHOR_RADIUS, resolve_anchor_scopes};
 use crate::plan::closest_region::find_closest_region_snippet;
 use crate::plan::diagnostics::{
     format_ambiguous_match_snippets, get_content_line_count, offset_to_line,
@@ -11,8 +11,6 @@ use crate::plan::reindent::{
     detect_file_indent_step, get_leading_whitespace, measure_indent_cols, reindent_replacement,
 };
 use crate::types::{MatchSpan, PatchAnchor};
-
-const ANCHOR_FLAT_DISAMBIG_RADIUS: usize = 30;
 
 pub(crate) enum PatchMatchOutcome {
     Matched {
@@ -61,22 +59,6 @@ fn select_patch_candidate(
             return SelectOutcome::Unique(in_scope[0]);
         }
         if in_scope.len() > 1 {
-            if scopes.iter().all(|sc| !sc.is_bounded) {
-                let nearby: Vec<PatchCandidate> = in_scope
-                    .iter()
-                    .copied()
-                    .filter(|c| {
-                        scopes.iter().any(|sc| {
-                            c.start_row >= sc.start_row
-                                && c.start_row
-                                    <= sc.start_row.saturating_add(ANCHOR_FLAT_DISAMBIG_RADIUS)
-                        })
-                    })
-                    .collect();
-                if nearby.len() == 1 {
-                    return SelectOutcome::Unique(nearby[0]);
-                }
-            }
             return SelectOutcome::Ambiguous(in_scope);
         }
         if anchor.anchors_required {
@@ -92,7 +74,7 @@ fn select_patch_candidate(
         let nearby: Vec<PatchCandidate> = candidates
             .iter()
             .copied()
-            .filter(|c| c.start_row.abs_diff(hint) <= ANCHOR_FLAT_DISAMBIG_RADIUS)
+            .filter(|c| c.start_row.abs_diff(hint) <= FLAT_ANCHOR_RADIUS)
             .collect();
         if nearby.len() == 1 {
             return SelectOutcome::Unique(nearby[0]);
@@ -357,6 +339,7 @@ pub(crate) fn match_patch(ctx: &HunkMatchContext<'_>, stale: bool) -> PatchMatch
             ctx.line_starts,
             line_count,
             &anchor.context_anchors,
+            ctx.display_path,
         ) {
             Ok(resolved) => Some(resolved),
             Err(missing) if anchor.anchors_required => {

@@ -138,13 +138,21 @@ impl TrailingWsMap {
         Self { norm, segs }
     }
 
-    fn map_span(&self, norm_start: usize, norm_end_excl: usize) -> (usize, usize) {
+    fn map_span(
+        &self,
+        norm_start: usize,
+        norm_end_excl: usize,
+        leading_blank: bool,
+        trailing_blank: bool,
+    ) -> (usize, usize) {
         let s_idx = self
             .segs
             .partition_point(|s| s.norm_start <= norm_start)
             .saturating_sub(1);
         let s = &self.segs[s_idx];
-        let orig_start = if norm_start == s.norm_end {
+        let orig_start = if leading_blank {
+            s.orig_start
+        } else if norm_start == s.norm_end {
             s.orig_end
         } else {
             s.orig_start + (norm_start - s.norm_start)
@@ -156,7 +164,9 @@ impl TrailingWsMap {
             .partition_point(|seg| seg.norm_start <= last_byte)
             .saturating_sub(1);
         let e = &self.segs[e_idx];
-        let orig_end = if last_byte == e.norm_end {
+        let orig_end = if trailing_blank {
+            self.segs[e_idx + 1].orig_end
+        } else if last_byte == e.norm_end {
             e.orig_end + 1
         } else if norm_end_excl == e.norm_end {
             e.orig_end
@@ -196,6 +206,10 @@ pub(crate) fn match_trailing_ws_fallback(
     // only accept hits whose stripped end aligns with a line end / EOF (and whose
     // single-line identifier start does not split an identifier mid-word).
     let target_trimmed_end = ctx.norm_target.ends_with([' ', '\t']);
+    let leading_blank = tw_target.starts_with('\n') && ctx.norm_target.starts_with([' ', '\t']);
+    let trailing_blank = tw_target.ends_with('\n') && target_trimmed_end;
+    let map_hit =
+        |hit| tw_mapped.map_span(hit, hit + tw_target.len(), leading_blank, trailing_blank);
     let single_line_word_start = target_trimmed_end
         && !tw_target.contains('\n')
         && tw_target
@@ -203,6 +217,9 @@ pub(crate) fn match_trailing_ws_fallback(
             .first()
             .is_some_and(|&b| is_ascii_word_byte(b));
     let is_valid_hit = |hit: usize| -> bool {
+        if leading_blank && hit > 0 && tw_mapped.norm.as_bytes()[hit - 1] != b'\n' {
+            return false;
+        }
         if !target_trimmed_end {
             return true;
         }
@@ -244,13 +261,13 @@ pub(crate) fn match_trailing_ws_fallback(
         if find_next_valid(hit + next_char_step(hit)).is_some() {
             return None;
         }
-        let (s, e) = tw_mapped.map_span(hit, hit + tw_target.len());
+        let (s, e) = map_hit(hit);
         tw_spans.push((ctx.window_start + s, ctx.window_start + e));
         tw_norm_hits.push(hit);
     } else {
         let mut tw_pos = 0usize;
         while let Some(hit) = find_next_valid(tw_pos) {
-            let (s, e) = tw_mapped.map_span(hit, hit + tw_target.len());
+            let (s, e) = map_hit(hit);
             tw_spans.push((ctx.window_start + s, ctx.window_start + e));
             tw_norm_hits.push(hit);
             tw_pos = hit + tw_target.len().max(1);
@@ -289,7 +306,7 @@ pub(crate) fn match_trailing_ws_fallback(
             let chosen_line = match_lines[chosen_idx];
             let overlap_start = chosen_hit + next_char_step(chosen_hit);
             let has_same_line_overlap = find_next_valid(overlap_start).is_some_and(|next_hit| {
-                let (orig_s, _) = tw_mapped.map_span(next_hit, next_hit + tw_target.len());
+                let (orig_s, _) = map_hit(next_hit);
                 offset_to_line(ctx.line_starts, ctx.window_start + orig_s) == chosen_line
             });
             if has_same_line_overlap {

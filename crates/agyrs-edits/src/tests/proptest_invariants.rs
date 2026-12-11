@@ -656,6 +656,53 @@ proptest! {
     }
 
     #[test]
+    fn multiline_trailing_ws_fallback_consumes_whole_blank_edge_lines(
+        first_indent in "[ \t]{1,6}",
+        last_indent in "[ \t]{1,6}",
+        interior in prop::collection::vec("[a-z]{1,5}", 1..5),
+        final_newline in any::<bool>(),
+        include_first in any::<bool>(),
+        include_last in any::<bool>(),
+    ) {
+        let prefix = "header\n";
+        let suffix = if final_newline { "\n    neighbor\n" } else { "" };
+        let mut actual_lines = Vec::new();
+        let mut target_lines = Vec::new();
+        if include_first {
+            actual_lines.push(first_indent);
+            target_lines.push("\t".to_owned());
+        }
+        for line in interior {
+            actual_lines.push(format!("{line}  "));
+            target_lines.push(format!("{line}\t"));
+        }
+        if include_last {
+            actual_lines.push(last_indent);
+            target_lines.push("\t".to_owned());
+        }
+        let content = format!("{prefix}{}{suffix}", actual_lines.join("\n"));
+        let target = target_lines.join("\n");
+        let hunk = EditHunk { target: target.clone(), replacement: "new".into(), ..Default::default() };
+        let ctx = HunkMatchContext {
+            normalized_content: &content,
+            line_starts: &compute_line_starts(&content),
+            window_start: 0,
+            window_end: content.len(),
+            norm_target: &target,
+            norm_replacement: &hunk.replacement,
+            hunk: &hunk,
+            idx: 0,
+            display_path: "prop.txt",
+            has_range: false,
+            range_note: "",
+        };
+        let (hits, _) = match_trailing_ws_fallback(&ctx).expect("unique full-line match");
+        let hit = &hits[0];
+        prop_assert_eq!(hits.len(), 1);
+        prop_assert_eq!(format!("{}{}{}", &content[..hit.start], hit.replacement, &content[hit.end..]), format!("{prefix}new{suffix}"));
+    }
+
+    #[test]
     fn trailing_ws_fallback_hits_unique_line_end_when_target_ends_with_ws(
         leading_indent in "[ \t]{0,4}",
         ident in "[a-z]{2,6}_[0-9]{1,4}",

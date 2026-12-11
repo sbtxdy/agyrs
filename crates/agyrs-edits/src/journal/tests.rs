@@ -177,6 +177,61 @@ async fn rollback_restores_file_directory_transitions_without_touching_foreign_c
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn locked_discarded_transaction_keeps_checkpoint_history_on_reload() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TestDir::new("checkpoint-locked-index");
+    let root = dir.path().join("workspace");
+    let store = dir.path().join("tx");
+    let mut session = Session::open_persistent_in(&store, 64 * 1024).expect("open");
+    let mut plan = PlannedWrite::new(crate::types::PlanKind::Write, root.join("a"), "a".into());
+    for i in 1..=5 {
+        plan.new_bytes = vec![i; 128];
+        session
+            .record(&root, &[plan.clone()], &[], &[])
+            .expect("record");
+    }
+    session.labels.insert((root.clone(), "earlier".into()), 4);
+    let index = store.join("t005.json");
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3) // allow reads and writes, deny deletion
+        .open(&index)
+        .expect("lock index");
+    session.remove_record(5);
+    let unique_hash = digest(&[5; 128]).expect("hash");
+    assert!(
+        store.join(&unique_hash).is_file(),
+        "live index lost its blob"
+    );
+    drop(session);
+    let mut reopened = Session::open_persistent_in(&store, 64 * 1024).expect("reopen");
+    assert_eq!(reopened.floor, 0);
+    assert_eq!(reopened.resolve(&root, "earlier"), Ok(4));
+    assert_eq!(
+        reopened.records.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    // A second process can still checkpoint identical content while the retired index
+    // is locked. After cleanup the shared blob belongs to t006.
+    plan.new_bytes = vec![5; 128];
+    assert_eq!(
+        reopened
+            .record(&root, &[plan], &[], &[])
+            .expect("reuse retired blob"),
+        6
+    );
+    drop(locked);
+    reopened.reload_from_disk_locked().expect("retry cleanup");
+    assert!(!index.exists());
+    assert_eq!(reopened.floor, 0);
+    assert_eq!(reopened.resolve(&root, "earlier"), Ok(4));
+    assert!(store.join(&unique_hash).exists());
+    reopened.remove_record(6);
+    assert!(!store.join(unique_hash).exists());
+}
 #[test]
 fn failed_blob_cleanup_releases_all_references_and_retries() {
     let dir = TestDir::new("checkpoint-locked-blob");
@@ -1393,7 +1448,26 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         crate::commit::fs_ops::resolve_actual_disk_path(&canon_e2e.join("CaseName.txt")),
         Some(canon_e2e.join("casename.txt"))
     );
-    checkpoint(&e2e, json!({"action": "rollback", "target": "base"})).await;
+    let mut clipped = cfg();
+    clipped.inline_max_bytes = 64;
+    let out = run_checkpoint(
+        json!({"action": "rollback", "target": "base"}),
+        &e2e,
+        clipped,
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.len() <= 64);
+    let paths = out.structured_content.expect("rollback notification");
+    let paths = paths["changed_paths"].as_array().unwrap();
+    for name in ["a.txt", "c.txt", "CaseName.txt", "casename.txt"] {
+        assert!(
+            paths.iter().any(|p| p
+                .as_str()
+                .is_some_and(|s| Path::new(s).file_name() == Some(name.as_ref()))),
+            "missing {name} from rollback notification {paths:?}"
+        );
+    }
     assert_eq!(
         fs::read(e2e.join("a.txt")).expect("e2e a restored"),
         b"chain-start\n"
@@ -3265,6 +3339,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
         latest: 1,
         floor: 0,
         labels: BTreeMap::new(),
+        discarded: Default::default(),
         updated_at_ms: now_ms().saturating_sub(8 * 24 * 60 * 60 * 1000),
     };
     fs::write(

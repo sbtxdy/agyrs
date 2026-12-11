@@ -310,6 +310,7 @@ pub(super) fn execute_rollback_snapshot(
     opts: RollbackOptions,
     cfg: ToolRuntimeConfig,
     locks: &LockConflicts,
+    changed_paths: &mut Vec<PathBuf>,
 ) -> Result<RollbackExecOutcome, String> {
     let RollbackOptions {
         force,
@@ -575,24 +576,30 @@ pub(super) fn execute_rollback_snapshot(
         };
         return Ok(RollbackExecOutcome::DryRun(format!("{header}\n{paths}")));
     }
-    let mutated_refs: Vec<PathBuf> = refs.iter().map(|p| p.to_path_buf()).collect();
+    let affected: BTreeSet<_> = plans
+        .iter()
+        .flat_map(|p| std::iter::once(&p.write_target_path).chain(p.rename_target_path.iter()))
+        .chain(remove_dirs.iter())
+        .chain(restore_dirs.iter())
+        .cloned()
+        .collect();
+    let affected: Vec<_> = affected.into_iter().collect();
     let (plans, created_dirs, warnings) =
         match commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, locks) {
             Ok(res) => res,
             Err(err) => {
-                if err.maybe_mutated
-                    && let Some(engine) = cfg.workspace_engine
-                    && !mutated_refs.is_empty()
-                {
-                    engine.notify_paths_mutated(&mutated_refs);
+                if err.maybe_mutated {
+                    *changed_paths = affected;
+                    if let Some(engine) = cfg.workspace_engine {
+                        engine.notify_paths_mutated(changed_paths);
+                    }
                 }
                 return Err(err.message);
             }
         };
-    if let Some(engine) = cfg.workspace_engine
-        && !mutated_refs.is_empty()
-    {
-        engine.notify_paths_mutated(&mutated_refs);
+    *changed_paths = affected;
+    if let Some(engine) = cfg.workspace_engine {
+        engine.notify_paths_mutated(changed_paths);
     }
     Ok(RollbackExecOutcome::Committed(RollbackCommitted {
         plans,
@@ -615,7 +622,7 @@ pub(super) fn rollback(
     locks: &LockConflicts,
 ) -> Result<String, String> {
     let snapshot = snapshot_from_session(s, changes.to_vec(), opts.range);
-    match execute_rollback_snapshot(&snapshot, scope, opts, cfg, locks)? {
+    match execute_rollback_snapshot(&snapshot, scope, opts, cfg, locks, &mut Vec::new())? {
         RollbackExecOutcome::NoOp(msg) | RollbackExecOutcome::DryRun(msg) => Ok(msg),
         RollbackExecOutcome::Committed(committed) => {
             let suffix = match s.record(

@@ -1,5 +1,6 @@
 //! Phase 1 planning, matching, re-indentation, rename resolution, and syntax preflight.
 
+mod anchor_literal;
 pub(crate) mod anchor_scope;
 pub(crate) mod anchored;
 pub(crate) mod closest_region;

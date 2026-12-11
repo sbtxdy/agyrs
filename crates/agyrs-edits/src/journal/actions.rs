@@ -205,15 +205,17 @@ impl Request {
         locks: &LockConflicts,
         prepared: PreparedCheckpointWork,
         record_committed: impl FnOnce(&Path, &restore::RollbackCommitted) -> String,
-    ) -> Result<String, String> {
+    ) -> Result<ToolOutput, String> {
         let snapshot = match prepared {
-            PreparedCheckpointWork::Early(msg) => return Ok(msg),
+            PreparedCheckpointWork::Early(msg) => return Ok(ToolOutput::ok(msg)),
             PreparedCheckpointWork::Snapshot(snap) => snap,
         };
         if self.action == Action::Diff {
             restore::summarize_snapshot(&snapshot.dir, snapshot.limit, &snapshot.changes, max_bytes)
+                .map(ToolOutput::ok)
         } else {
-            match restore::execute_rollback_snapshot(
+            let mut changed_paths = Vec::new();
+            let mut out = match restore::execute_rollback_snapshot(
                 &snapshot,
                 scope,
                 restore::RollbackOptions {
@@ -223,14 +225,22 @@ impl Request {
                 },
                 config,
                 locks,
-            )? {
-                restore::RollbackExecOutcome::NoOp(msg)
-                | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
-                restore::RollbackExecOutcome::Committed(committed) => {
+                &mut changed_paths,
+            ) {
+                Ok(
+                    restore::RollbackExecOutcome::NoOp(msg)
+                    | restore::RollbackExecOutcome::DryRun(msg),
+                ) => ToolOutput::ok(msg),
+                Ok(restore::RollbackExecOutcome::Committed(committed)) => {
                     let suffix = record_committed(&snapshot.dir, &committed);
-                    Ok(restore::format_rollback_committed(committed, &suffix))
+                    ToolOutput::ok(restore::format_rollback_committed(committed, &suffix))
                 }
+                Err(err) => ToolOutput::err(err),
+            };
+            if !changed_paths.is_empty() {
+                out.structured_content = Some(serde_json::json!({"changed_paths": changed_paths}));
             }
+            Ok(out)
         }
     }
 
@@ -240,7 +250,7 @@ impl Request {
         max_bytes: usize,
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
-    ) -> Result<String, String> {
+    ) -> Result<ToolOutput, String> {
         let inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
         let explicit_sid = self.session_id.as_deref().map(str::trim);
@@ -298,6 +308,7 @@ impl Request {
                 }
             },
         )
+        .and_then(checkpoint_text)
     }
 
     #[cfg(test)]
@@ -315,6 +326,16 @@ impl Request {
         self.finish_prepared(scope, max_bytes, config, locks, prepared, |_, committed| {
             format_record_suffix(s, canon_root, committed)
         })
+        .and_then(checkpoint_text)
+    }
+}
+
+#[cfg(test)]
+fn checkpoint_text(out: ToolOutput) -> Result<String, String> {
+    if out.is_error {
+        Err(out.text)
+    } else {
+        Ok(out.text)
     }
 }
 
@@ -398,7 +419,7 @@ async fn run_checkpoint_inner(
     })
     .await;
     let out = match result {
-        Ok(Ok(msg)) => ToolOutput::ok(msg),
+        Ok(Ok(out)) => out,
         Ok(Err(err)) => ToolOutput::err(err),
         Err(e) => ToolOutput::err(format!("Checkpoint task failed: {e}")),
     };

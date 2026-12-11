@@ -1094,14 +1094,19 @@ mod tests {
 
     #[test]
     fn formats_rust_2024_let_chains_when_rustfmt_is_available() {
-        let Ok(probe) = Command::new("rustfmt")
+        let probe = Command::new("rustfmt")
             .arg("--version")
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            return;
-        };
-        if !probe.status.success() {
+            .output();
+        if !probe.as_ref().is_ok_and(|out| out.status.success()) {
+            let required = ["CI", "AGYRS_REQUIRE_ENV_TESTS"]
+                .into_iter()
+                .any(agyrs_core::env_flags::env_var_is_truthy);
+            assert!(
+                !required,
+                "rustfmt required for Rust 2024 formatter test: {probe:?}"
+            );
+            eprintln!("[SKIP] rustfmt unavailable: {probe:?}");
             return;
         }
 

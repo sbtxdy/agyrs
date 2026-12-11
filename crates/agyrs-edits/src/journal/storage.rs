@@ -1,11 +1,13 @@
+mod reload;
+
 use super::registry::CheckpointScope;
 use super::{Record, digest, now_ms};
-use crate::commit::fs_ops::read_file_bytes_capped;
+use crate::commit::fs_ops::{read_file_bytes_capped, retry_windows_sharing};
 use agyrs_core::paths::{is_safe_private_storage_dir, resolve_plugin_data_dir};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{self, Write};
@@ -153,6 +155,9 @@ pub(crate) struct SessionMeta {
     pub version: u32,
     pub latest: u64,
     pub floor: u64,
+    // A discarded transaction can remain on disk while another Windows handle denies deletion.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub discarded: BTreeSet<u64>,
     #[serde(with = "labels_serde")]
     pub labels: BTreeMap<(PathBuf, String), u64>,
     pub updated_at_ms: u128,
@@ -558,6 +563,7 @@ impl Session {
             version: SESSION_META_VERSION,
             latest: self.latest,
             floor: self.floor,
+            discarded: self.discarded_ids(),
             labels: self.labels.clone(),
             updated_at_ms: now_ms(),
         };
@@ -587,179 +593,6 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn reload_from_disk_locked(&mut self) -> io::Result<()> {
-        let meta_path = self.dir.join("meta.json");
-        let (meta_opt, raw_meta_bytes) = match fs::read(&meta_path) {
-            Ok(bytes) => match serde_json::from_slice::<SessionMeta>(&bytes) {
-                Ok(meta) if meta.version == SESSION_META_VERSION => (Some(meta), Some(bytes)),
-                _ => (None, None),
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None),
-            Err(err) => return Err(err),
-        };
-
-        let mut tx_files: Vec<(u64, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(&self.dir)?.flatten() {
-            let name = entry.file_name();
-            if let Some(s) = name.to_str()
-                && let Some(id) = parse_tx_filename(s)
-            {
-                tx_files.push((id, entry.path()));
-            }
-        }
-        tx_files.sort_by_key(|(id, _)| *id);
-
-        let max_file_id = tx_files.iter().map(|(id, _)| *id).max().unwrap_or(0);
-        let (latest, orig_floor, mut labels, mut meta_dirty) = match meta_opt {
-            Some(meta) => {
-                let dirty = max_file_id > meta.latest;
-                (meta.latest.max(max_file_id), meta.floor, meta.labels, dirty)
-            }
-            None => (max_file_id, 0, BTreeMap::new(), true),
-        };
-
-        let mut safe_floor = orig_floor;
-        let mut candidate_records: Vec<Record> = Vec::new();
-        let mut verified_blobs: HashMap<String, Option<usize>> = HashMap::new();
-        let mut broken_or_expired: Vec<(PathBuf, Option<Record>)> = Vec::new();
-
-        for (id, path) in tx_files {
-            if id <= safe_floor {
-                let parsed = fs::read(&path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
-                broken_or_expired.push((path, parsed));
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else {
-                safe_floor = safe_floor.max(id);
-                broken_or_expired.push((path, None));
-                continue;
-            };
-            if bytes.len() > self.limit {
-                safe_floor = safe_floor.max(id);
-                broken_or_expired.push((path, None));
-                continue;
-            }
-            let Ok(mut rec) = serde_json::from_slice::<Record>(&bytes) else {
-                safe_floor = safe_floor.max(id);
-                broken_or_expired.push((path, None));
-                continue;
-            };
-            if rec.id != id {
-                safe_floor = safe_floor.max(id);
-                broken_or_expired.push((path, Some(rec)));
-                continue;
-            }
-            rec.disk_bytes = bytes.len();
-
-            let mut rec_broken = false;
-            for hash in rec.blob_hashes() {
-                let valid = if let Some(entry) = verified_blobs.get(hash) {
-                    entry.is_some()
-                } else {
-                    let check = read_file_bytes_capped(&self.dir.join(hash), self.limit as u64)
-                        .ok()
-                        .and_then(|(blob_bytes, _)| {
-                            (digest(&blob_bytes).ok().as_deref() == Some(hash))
-                                .then_some(blob_bytes.len())
-                        });
-                    let ok = check.is_some();
-                    verified_blobs.insert(hash.to_owned(), check);
-                    ok
-                };
-                if !valid {
-                    rec_broken = true;
-                    break;
-                }
-            }
-            if rec_broken {
-                safe_floor = safe_floor.max(id);
-                broken_or_expired.push((path, Some(rec)));
-            } else {
-                candidate_records.push(rec);
-            }
-        }
-
-        let mut surviving = VecDeque::new();
-        for rec in candidate_records {
-            if rec.id <= safe_floor {
-                let path = self.dir.join(format!("t{:03}.json", rec.id));
-                broken_or_expired.push((path, Some(rec)));
-            } else {
-                surviving.push_back(rec);
-            }
-        }
-
-        let mut blobs: HashMap<String, (usize, usize)> = HashMap::new();
-        let mut total_bytes: usize = self.pending_deletions.values().sum();
-        for rec in &surviving {
-            total_bytes += rec.disk_bytes;
-            for hash in rec.blob_hashes() {
-                let size = verified_blobs.get(hash).and_then(|o| *o).unwrap_or(0);
-                let entry = blobs.entry(hash.to_owned()).or_insert((size, 0));
-                if entry.1 == 0 {
-                    total_bytes += size;
-                }
-                entry.1 += 1;
-            }
-        }
-
-        while total_bytes > self.limit {
-            let Some(evicted) = surviving.pop_front() else {
-                break;
-            };
-            safe_floor = safe_floor.max(evicted.id);
-            total_bytes = total_bytes.saturating_sub(evicted.disk_bytes);
-            for hash in evicted.blob_hashes() {
-                if let Some((size, refs)) = blobs.get_mut(hash) {
-                    if *refs > 1 {
-                        *refs -= 1;
-                    } else {
-                        total_bytes = total_bytes.saturating_sub(*size);
-                        blobs.remove(hash);
-                    }
-                }
-            }
-            let path = self.dir.join(format!("t{:03}.json", evicted.id));
-            broken_or_expired.push((path, Some(evicted)));
-        }
-
-        let prev_label_len = labels.len();
-        labels.retain(|_, anchor| *anchor >= safe_floor);
-        if safe_floor > orig_floor || labels.len() != prev_label_len {
-            meta_dirty = true;
-        }
-
-        for (tx_path, maybe_rec) in broken_or_expired {
-            let _ = fs::remove_file(&tx_path);
-            if let Some(rec) = maybe_rec {
-                for hash in rec.blob_hashes() {
-                    if !blobs.contains_key(hash) {
-                        let _ = fs::remove_file(self.dir.join(hash));
-                    }
-                }
-            }
-        }
-
-        self.latest = latest;
-        self.floor = safe_floor;
-        self.bytes = total_bytes;
-        self.records = surviving;
-        self.blobs = blobs;
-        self.labels = labels;
-        self.pending
-            .retain(|id| self.records.iter().any(|r| r.id == *id));
-        self.clean_pending_deletions();
-
-        if meta_dirty {
-            self.write_meta_locked()?;
-        } else if let Some(raw) = raw_meta_bytes {
-            self.last_meta_bytes = raw;
-        }
-        Ok(())
-    }
-
     pub(crate) fn write_blob_if_missing(&self, hash: &str, bytes: &[u8]) -> io::Result<()> {
         let path = self.dir.join(hash);
         if path.exists() {
@@ -784,17 +617,38 @@ impl Session {
         Ok(bytes)
     }
 
-    // Locked files still consume the session quota. Keep their sizes separately
-    // from live references and try unlinking again on the next store.
-    fn clean_pending_deletions(&mut self) {
+    fn discarded_ids(&self) -> BTreeSet<u64> {
         self.pending_deletions
-            .retain(|name, size| match fs::remove_file(self.dir.join(name)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => true,
-                _ => {
-                    self.bytes -= *size;
-                    false
+            .keys()
+            .filter_map(|name| parse_tx_filename(name))
+            .collect()
+    }
+
+    // A transaction index is the durable reference to its blobs. If any unlink is
+    // blocked, keep the blobs until all retired indices are gone, including on reload.
+    fn clean_pending_deletions(&mut self) {
+        for deleting_indices in [true, false] {
+            let mut blocked = false;
+            self.pending_deletions.retain(|name, size| {
+                if parse_tx_filename(name).is_some() != deleting_indices {
+                    return true;
+                }
+                let path = self.dir.join(name);
+                match retry_windows_sharing(|| fs::remove_file(&path)) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                        blocked = true;
+                        true
+                    }
+                    _ => {
+                        self.bytes -= *size;
+                        false
+                    }
                 }
             });
+            if blocked {
+                break;
+            }
+        }
     }
 
     pub fn remove_record(&mut self, id: u64) {
@@ -863,7 +717,10 @@ impl Session {
                 + hashes
                     .iter()
                     .filter(|h| !self.blobs.contains_key(**h))
-                    .map(|h| blob_size_for(h))
+                    .map(|h| {
+                        blob_size_for(h)
+                            .saturating_sub(self.pending_deletions.get(*h).copied().unwrap_or(0))
+                    })
                     .sum::<usize>();
             if needed > self.limit {
                 return Err(io::Error::other(format!(
@@ -871,11 +728,7 @@ impl Session {
                     format_byte_limit(self.limit)
                 )));
             }
-            if needed + self.pending_deletions.values().sum::<usize>() > self.limit
-                || hashes
-                    .iter()
-                    .any(|hash| self.pending_deletions.contains_key(*hash))
-            {
+            if needed + self.pending_deletions.values().sum::<usize>() > self.limit {
                 return Err(io::Error::other(
                     "checkpoint storage is waiting for locked files to be removed",
                 ));
@@ -900,7 +753,9 @@ impl Session {
                     && let Some(bytes) = new_blobs.get(*hash)
                 {
                     let path = self.dir.join(hash);
-                    if self.persistent && path.exists() {
+                    if self.pending_deletions.contains_key(*hash) {
+                        self.write_blob_if_missing(hash, bytes)?;
+                    } else if self.persistent && path.exists() {
                         let reused = read_file_bytes_capped(&path, self.limit as u64)
                             .ok()
                             .is_some_and(|(existing, _)| {
@@ -927,6 +782,11 @@ impl Session {
         }
         self.bytes += record.disk_bytes;
         for hash in hashes {
+            // A retired index may have kept this content alive. Transfer its quota
+            // charge back to live references only after the new index was written.
+            if let Some(pending_size) = self.pending_deletions.remove(hash) {
+                self.bytes -= pending_size;
+            }
             let size = blob_size_for(hash);
             let (tracked_size, refs) = self.blobs.entry(hash.to_owned()).or_insert((size, 0));
             if *refs == 0 {
