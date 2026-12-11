@@ -3,8 +3,9 @@
 use super::{TempWorkspace, block_on};
 use crate::{parse_read_slices_from_json, run_quick_outline, run_read_slices};
 use agyrs_core::ToolRuntimeConfig;
+use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use agyrs_core::paths::resolve_plugin_data_dir;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 struct SpillFileGuard(Option<PathBuf>);
@@ -118,8 +119,8 @@ fn read_slices_skeleton_fallback_replaces_oversized_symbol_and_keeps_full_small_
     assert!(
         single
             .text
-            .contains("[resume slice: path=\"lib.rs\", start_line=1, end_line=63]"),
-        "expected resume hint in skeleton fallback:\n{}",
+            .contains(r#"[resume slice: {"path":"lib.rs","start_line":1,"end_line":63}]"#),
+        "expected JSON resume hint in skeleton fallback:\n{}",
         single.text
     );
     assert!(
@@ -148,8 +149,8 @@ fn read_slices_skeleton_fallback_replaces_oversized_symbol_and_keeps_full_small_
     assert!(
         multi
             .text
-            .contains("[resume slice: path=\"lib.rs\", start_line=1, end_line=63]"),
-        "oversized symbol must carry skeleton resume hint:\n{}",
+            .contains(r#"[resume slice: {"path":"lib.rs","start_line":1,"end_line":63}]"#),
+        "oversized symbol must carry JSON skeleton resume hint:\n{}",
         multi.text
     );
     assert!(!multi.text.contains("work_step_40"), "{}", multi.text);
@@ -167,6 +168,105 @@ fn read_slices_skeleton_fallback_replaces_oversized_symbol_and_keeps_full_small_
     assert!(!ample.is_error, "{}", ample.text);
     assert!(ample.text.contains("work_step_40"), "{}", ample.text);
     assert!(!ample.text.contains("[resume slice:"), "{}", ample.text);
+}
+
+#[test]
+fn read_slices_skeleton_fallback_preserves_explicit_encoding_and_replayability() {
+    let ws = TempWorkspace::new("skeleton-fallback-encoding");
+    let mut src = String::from("pub fn oversized_alpha(alpha: i32, beta: &str) -> usize {\n");
+    for i in 1..=60 {
+        src.push_str(&format!(
+            "    let work_step_{i} = alpha as usize + {i}; // 中文注释_{i}\n"
+        ));
+    }
+    src.push_str("    work_step_60 + beta.len()\n}\n");
+    src.push_str("pub fn compact_beta() -> usize { 77 }\n");
+
+    for (rel, detected, enc_label) in [
+        ("gb.rs", DetectedEncoding::Gb18030, "gb18030"),
+        ("utf16le.rs", DetectedEncoding::Utf16Le, "utf-16le"),
+    ] {
+        ws.write_bytes(rel, &encode_text_buffer(&src, detected, false));
+
+        let out = block_on(run_read_slices(
+            json!({
+                "slices": [{ "path": rel, "symbol": "oversized_alpha" }],
+                "encoding": enc_label,
+                "max_chars": 500,
+                "skeleton_fallback": true
+            }),
+            &ws.dir,
+            ToolRuntimeConfig::default(),
+        ));
+        assert!(!out.is_error, "{enc_label}: {}", out.text);
+        assert!(out.text.chars().count() <= 500, "{enc_label}: {}", out.text);
+        assert!(
+            out.text.contains("oversized_alpha")
+                && out.text.contains("beta: &str")
+                && !out.text.contains("work_step_40"),
+            "{enc_label}: expected skeleton signature without full body:\n{}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("start_line=1") && !out.text.contains("[resume slice:"),
+            "{enc_label}: must emit [resume request: ...] instead of legacy/utf-8 hint:\n{}",
+            out.text
+        );
+
+        let (_, hint) = out
+            .text
+            .split_once("[resume request: ")
+            .unwrap_or_else(|| panic!("{enc_label}: missing [resume request: in:\n{}", out.text));
+        let request: Value = serde_json::from_str(
+            hint.trim_end()
+                .strip_suffix(']')
+                .expect("closing bracket on resume request"),
+        )
+        .expect("valid resume request JSON");
+        assert_eq!(request["encoding"], enc_label, "{request}");
+        assert_eq!(request["slices"][0]["start_line"], 1, "{request}");
+        assert_eq!(request["slices"][0]["end_line"], 63, "{request}");
+        assert!(
+            std::path::Path::new(request["slices"][0]["path"].as_str().expect("abs path"))
+                .is_absolute(),
+            "{request}"
+        );
+
+        let replayed = block_on(run_read_slices(
+            request,
+            &ws.dir,
+            ToolRuntimeConfig::default(),
+        ));
+        assert!(!replayed.is_error, "{enc_label}: {}", replayed.text);
+        assert!(
+            replayed.text.contains("work_step_40") && replayed.text.contains("中文注释_40"),
+            "{enc_label}: replayed resume request lost decoded text:\n{}",
+            replayed.text
+        );
+    }
+
+    // Ultra-tight budget: full [resume request: {...}] cannot fit, so skeleton_fallback must
+    // degrade to compact_encoded_hint while still preserving the explicit encoding.
+    let tight = block_on(run_read_slices(
+        json!({
+            "slices": [{ "path": "gb.rs", "symbol": "oversized_alpha" }],
+            "encoding": "gb18030",
+            "max_chars": 110,
+            "skeleton_fallback": true
+        }),
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+    ));
+    assert!(!tight.is_error, "{}", tight.text);
+    assert!(tight.text.chars().count() <= 110, "{}", tight.text);
+    assert!(
+        tight
+            .text
+            .contains("[slices[0]: L1-L63; top-level encoding=gb18030]")
+            && !tight.text.contains("[resume request:"),
+        "expected compact_encoded_hint fallback under ultra-tight budget:\n{}",
+        tight.text
+    );
 }
 
 #[test]

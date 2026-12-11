@@ -8,6 +8,18 @@ fn read(ws: &TempWorkspace, args: Value) -> ToolOutput {
     block_on(run_read_slices(args, &ws.dir, ToolRuntimeConfig::default()))
 }
 
+fn parse_resume_slice(text: &str) -> Value {
+    let (_, rest) = text
+        .rsplit_once("[resume slice: ")
+        .unwrap_or_else(|| panic!("expected [resume slice: ...] in:\n{text}"));
+    let line = rest.lines().next().unwrap_or(rest).trim_end();
+    let raw = line
+        .strip_suffix(']')
+        .unwrap_or_else(|| panic!("missing closing ']' in:\n{text}"));
+    serde_json::from_str(raw)
+        .unwrap_or_else(|e| panic!("invalid resume slice JSON ({e}) in:\n{text}"))
+}
+
 #[test]
 fn mixed_ranges_merge_gap_lines_and_keep_original_priority() {
     let ws = TempWorkspace::new("read-mixed");
@@ -100,14 +112,19 @@ fn path_only_read_and_start_line_resume_preserve_every_numbered_line() {
         let mut next = start;
         for row in lines {
             if row.starts_with('[') {
-                assert!(row.ends_with(&format!("start_line={next}]")), "{row}");
+                let resume = parse_resume_slice(row);
+                assert_eq!(
+                    resume,
+                    json!({"path": "source.txt", "start_line": next, "end_line": rows.len() - 1}),
+                    "{row}"
+                );
                 break;
             }
             assert_eq!(row, format!("{next}:{}", rows[next - 1]));
             next += 1;
         }
         assert!(next > start, "{}", out.text);
-        if !out.text.contains("start_line=") {
+        if !out.text.contains("[resume slice: ") {
             // A final newline terminates the preceding line, without creating another.
             assert_eq!(next - 1, rows.len() - 1);
             break;
@@ -239,14 +256,10 @@ fn truncation_is_line_aligned_and_matches_resume_position() {
         "{}",
         out.text
     );
-    let next = out
-        .text
-        .rsplit_once("start_line=")
-        .expect("continuation")
-        .1
-        .trim_end_matches(']')
-        .parse::<usize>()
-        .expect("line");
+    let resume = parse_resume_slice(&out.text);
+    assert_eq!(resume["path"], "long");
+    assert_eq!(resume["end_line"], 59);
+    let next = resume["start_line"].as_u64().expect("start_line") as usize;
     assert!(next > 1 && next < 60);
     assert!(out.text.contains(&format!(":abc-你好-{}\n", next - 1)));
     assert!(!out.text.contains(&format!(":abc-你好-{next}\n")));
@@ -269,8 +282,10 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
             "{}",
             out.text
         );
-        assert!(
-            out.text.contains("budget") && out.text.contains("start_line=2"),
+        assert!(out.text.contains("budget"), "{}", out.text);
+        assert_eq!(
+            parse_resume_slice(&out.text),
+            json!({"path": "min.js", "start_line": 2, "end_line": 2}),
             "{}",
             out.text
         );
@@ -282,7 +297,8 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
     assert!(
         last.text.contains(">1 | 字")
             && last.text.contains("budget")
-            && !last.text.contains("start_line="),
+            && !last.text.contains("[resume slice:")
+            && !last.text.contains("start_line"),
         "{}",
         last.text
     );
@@ -308,7 +324,8 @@ fn clipped_first_slice_preserves_later_content_and_tiny_budget_avoids_a_retry_lo
     let tiny = read(&ws, json!({"slices":slices,"max_chars":20}));
     assert!(
         tiny.text.contains("budget")
-            && !tiny.text.contains("start_line=")
+            && !tiny.text.contains("[resume slice:")
+            && !tiny.text.contains("start_line")
             && tiny.text.chars().count() <= 20,
         "{}",
         tiny.text
@@ -499,7 +516,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
         out_l1.text.contains("3:a3")
             && out_l1
                 .text
-                .contains("[b.rs: continue from start_line=1, end_line=5]")
+                .contains(r#"[resume slice: {"path":"b.rs","start_line":1,"end_line":5}]"#)
             && !out_l1.text.contains("== b.rs")
             && !out_l1.text.contains("--- L1-L5")
             && !out_l1.text.contains("truncated at L0"),
@@ -521,7 +538,7 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
         out_l50.text.contains("3:a3")
             && out_l50
                 .text
-                .contains("[b.rs: continue from start_line=50, end_line=55]")
+                .contains(r#"[resume slice: {"path":"b.rs","start_line":50,"end_line":55}]"#)
             && !out_l50.text.contains("== b.rs")
             && !out_l50.text.contains("--- L50-L55")
             && !out_l50.text.contains("truncated at L49"),
@@ -591,15 +608,13 @@ fn truncated_symbol_returns_a_replayable_slice_for_its_remaining_lines() {
     let slice: serde_json::Value =
         serde_json::from_str(hint.trim().strip_suffix(']').unwrap()).unwrap();
     let last_line: usize = before
-        .trim_end()
         .lines()
-        .last()
-        .unwrap()
-        .split(':')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+        .filter_map(|row| {
+            row.split_once(':')
+                .and_then(|(n, _)| n.parse::<usize>().ok())
+        })
+        .next_back()
+        .expect("last emitted source line");
     assert_eq!(
         slice,
         json!({"path":"a.rs","start_line":last_line + 1,"end_line":32})
@@ -697,7 +712,8 @@ fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
         mid.text
     );
     assert!(
-        mid.text.contains("continue from start_line=2")
+        mid.text
+            .contains(r#"[resume slice: {"path":"a.rs","start_line":2,"end_line":30}]"#)
             && mid.text.contains("2:beta-2")
             && mid.text.contains("2:gamma-2"),
         "{}",
@@ -711,7 +727,9 @@ fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
         tight.text
     );
     assert!(
-        tight.text.contains("continue from start_line=")
+        tight
+            .text
+            .contains(r#"[resume slice: {"path":"a.rs","start_line":1,"end_line":30}]"#)
             && tight.text.contains("2:beta-2")
             && tight.text.contains("2:gamma-2"),
         "{}",
@@ -739,7 +757,9 @@ fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
     );
     assert!(
         omit_mid.text.contains("2:a2")
-            && omit_mid.text.contains("continue from start_line=1")
+            && omit_mid
+                .text
+                .contains(r#"[resume slice: {"path":"b.rs","start_line":1,"end_line":1}]"#)
             && omit_mid.text.contains("1:c1"),
         "{}",
         omit_mid.text
@@ -1020,20 +1040,16 @@ fn ambiguous_symbol_hint_mentions_qualified_name_and_truncation_includes_total_l
         "{}",
         page.text
     );
-    let next = page
-        .text
-        .rsplit_once("start_line=")
-        .expect("continuation")
-        .1
-        .trim_end_matches(']')
-        .parse::<usize>()
-        .expect("next start_line");
+    let resume = parse_resume_slice(&page.text);
+    assert_eq!(resume["path"], "many.txt");
+    assert_eq!(resume["end_line"], total_lines);
+    let next = resume["start_line"].as_u64().expect("next start_line") as usize;
     let last = next - 1;
     assert!(
         page.text.contains(&format!(
-            "[many.txt truncated at L{last}/{total_lines}; continue from start_line={next}]"
+            r#"[many.txt truncated at L{last}/{total_lines}] [resume slice: {{"path":"many.txt","start_line":{next},"end_line":{total_lines}}}]"#
         )),
-        "expected total line count in truncation notice:\n{}",
+        "expected total line count and JSON resume hint in truncation notice:\n{}",
         page.text
     );
 }
@@ -1062,8 +1078,10 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
             && clipped.text.contains(&format!(
                 " of {total_line1_chars}; clipped to output budget"
             ))
-            && clipped.text.contains("continue from start_line=2"),
-        "expected L1 char-range annotation:\n{}",
+            && clipped.text.contains(
+                r#"[resume slice: {"path":"bundle.min.js","start_line":2,"end_line":2}]"#
+            ),
+        "expected L1 char-range annotation and JSON resume hint:\n{}",
         clipped.text
     );
 
@@ -1097,7 +1115,9 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
         multi.text
     );
     assert!(
-        multi.text.contains("continue from start_line=")
+        multi.text.contains("[resume slice: ")
+            && multi.text.contains(r#""path":"first.rs""#)
+            && multi.text.contains(r#""end_line":20"#)
             && multi.text.contains("15:fn beta()")
             && multi.text.contains("25:fn gamma()"),
         "expected complete shorter slices with continuation for the long slice:\n{}",
@@ -1285,8 +1305,13 @@ fn escaped_multi_slice_output_survives_mcp_wire_fitting_with_both_pages_intact()
     let after =
         clamp_tool_output_to_wire_bytes(output, agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES);
     assert_eq!(before_wire, after.text);
+    let resume = parse_resume_slice(&after.text);
+    assert_eq!(resume["path"], "large.txt");
+    assert_eq!(resume["end_line"], 200);
     assert!(
-        after.text.contains("continue from start_line="),
+        resume["start_line"]
+            .as_u64()
+            .is_some_and(|n| n > 1 && n <= 200),
         "{}",
         after.text
     );
@@ -1310,8 +1335,11 @@ fn fair_budget_completes_short_later_selection_and_symbols_filter_by_kind() {
         "{}",
         out.text
     );
+    let resume = parse_resume_slice(&out.text);
+    assert_eq!(resume["path"], "large.rs");
+    assert_eq!(resume["end_line"], 250);
     assert!(
-        out.text.contains("continue from start_line=")
+        out.text.contains("[resume slice: ")
             && out.text.contains("return 42")
             && out.text.contains("return 64"),
         "{}",
@@ -1319,4 +1347,89 @@ fn fair_budget_completes_short_later_selection_and_symbols_filter_by_kind() {
     );
     assert!(!out.text.contains("interface Same"), "{}", out.text);
     assert!(out.text.find("large.rs") < out.text.find("return 42"));
+}
+
+#[test]
+fn bounded_range_mid_truncation_preserves_end_line_and_utf8_resume_slice_prefix() {
+    let ws = TempWorkspace::new("read-bounded-mid-resume");
+    let body: String = (1..=60)
+        .map(|n| format!("row-{n:02}-xxxxxxxxxx\n"))
+        .collect();
+    ws.write("bounded.txt", &body);
+
+    // Header (42) + L1..=L10 (201) + Rich note (103) = 346 <= 350; L11 would require 367 > 350.
+    let page = read(
+        &ws,
+        json!({"slices": [{"path": "bounded.txt", "start_line": 1, "end_line": 30}], "max_chars": 350}),
+    );
+    assert!(
+        !page.is_error && page.text.chars().count() <= 350,
+        "{}",
+        page.text
+    );
+    assert!(
+        page.text.contains("10:row-10-xxxxxxxxxx")
+            && !page.text.contains("11:row-11-xxxxxxxxxx")
+            && page.text.contains("[bounded.txt truncated at L10/60] ")
+            && page.text.contains("[resume slice: "),
+        "expected mid-truncation at L10/60 with [resume slice: ...] prefix:\n{}",
+        page.text
+    );
+    let resume = parse_resume_slice(&page.text);
+    assert_eq!(
+        resume,
+        json!({"path": "bounded.txt", "start_line": 11, "end_line": 30}),
+        "bounded Range(1, 30) mid-truncation must keep end_line=30:\n{}",
+        page.text
+    );
+
+    let rest = read(&ws, json!({"slices": [resume]}));
+    assert!(
+        !rest.is_error
+            && rest.text.contains("11:row-11-xxxxxxxxxx")
+            && rest.text.contains("30:row-30-xxxxxxxxxx")
+            && !rest.text.contains("31:row-31-xxxxxxxxxx"),
+        "replaying bounded resume slice must stop at L30:\n{}",
+        rest.text
+    );
+
+    // Bounded range with explicit non-UTF-8 encoding must preserve both end_line and encoding.
+    let gb_body: String = (1..=60)
+        .map(|n| format!("行-{n:02}-xxxxxxxxxx\n"))
+        .collect();
+    ws.write_bytes(
+        "bounded_gb.txt",
+        &encode_text_buffer(&gb_body, DetectedEncoding::Gb18030, false),
+    );
+    let gb_page = read(
+        &ws,
+        json!({
+            "slices": [{"path": "bounded_gb.txt", "start_line": 1, "end_line": 30}],
+            "encoding": "gb18030",
+            "max_chars": 460
+        }),
+    );
+    assert!(
+        !gb_page.is_error && gb_page.text.chars().count() <= 460,
+        "{}",
+        gb_page.text
+    );
+    let (_, hint) = gb_page
+        .text
+        .split_once("[resume request: ")
+        .unwrap_or_else(|| panic!("missing [resume request: in:\n{}", gb_page.text));
+    let request: Value = serde_json::from_str(
+        hint.trim_end()
+            .strip_suffix(']')
+            .expect("closing bracket on resume request"),
+    )
+    .expect("valid resume request JSON");
+    assert_eq!(request["encoding"], "gb18030", "{request}");
+    assert_eq!(request["slices"][0]["end_line"], 30, "{request}");
+    assert!(
+        request["slices"][0]["start_line"]
+            .as_u64()
+            .is_some_and(|n| n > 1 && n <= 30),
+        "{request}"
+    );
 }

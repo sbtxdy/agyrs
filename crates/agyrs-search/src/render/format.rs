@@ -149,18 +149,18 @@ fn line_prefix(line: &SearchLine) -> String {
 }
 
 pub fn format_annotated_line(line: &SearchLine, max_line_chars: usize) -> String {
+    let prefix = line_prefix(line);
     if let Some(definition) = line.definition.as_ref() {
-        return format!(
-            "{}{}",
-            line_prefix(line),
-            definition.body.as_ref().unwrap_or(&definition.locator)
-        );
+        if let Some(body) = definition.body.as_ref() {
+            return format!("{prefix}{body}");
+        }
+        let snippet = format_line_snippet(line, max_line_chars);
+        if snippet.trim().is_empty() {
+            return format!("{prefix}{}", definition.locator);
+        }
+        return format!("{prefix}{snippet} — {}", definition.locator);
     }
-    format!(
-        "{}{}",
-        line_prefix(line),
-        format_line_snippet(line, max_line_chars)
-    )
+    format!("{prefix}{}", format_line_snippet(line, max_line_chars))
 }
 
 pub fn file_omission_marker(omitted: usize) -> String {

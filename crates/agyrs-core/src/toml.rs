@@ -55,7 +55,7 @@ pub fn parse_toml_string(raw: &str) -> Option<String> {
 }
 
 /// Extracts non-empty quoted string literals up to the first closing `]` in a TOML array fragment.
-fn extract_toml_string_array(raw: &str) -> Vec<String> {
+pub fn extract_toml_string_array(raw: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -106,14 +106,50 @@ pub struct CargoManifestInfo {
     pub lib_path: Option<String>,
     pub is_workspace: bool,
     pub workspace_members: Vec<String>,
+    pub workspace_exclude: Vec<String>,
 }
 
-/// Parses `[package].name`, `[lib].path`, and `[workspace].members` from `Cargo.toml` text.
+/// Returns true if `raw` contains a closing `]` outside quoted TOML strings.
+fn contains_unquoted_close_bracket(raw: &str) -> bool {
+    let (mut in_double, mut in_single, mut escaped) = (false, false, false);
+    for ch in raw.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Parses `[package].name`, `[lib].path`, `[workspace].members`, and `[workspace].exclude` from `Cargo.toml` text.
 pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
+    #[derive(Clone, Copy)]
+    enum ActiveArray {
+        Members,
+        Exclude,
+    }
+
     let mut info = CargoManifestInfo::default();
     let mut section = String::new();
-    let mut in_members_array = false;
+    let mut active_array: Option<ActiveArray> = None;
     let mut members_buf = String::new();
+    let mut exclude_buf = String::new();
 
     for line in raw.lines() {
         let cleaned = strip_toml_comment(line).trim();
@@ -121,7 +157,7 @@ pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
             continue;
         }
         if let Some(inner) = cleaned.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            in_members_array = false;
+            active_array = None;
             if inner.starts_with('[') && inner.ends_with(']') {
                 section.clear();
             } else if !inner.starts_with('[') {
@@ -132,11 +168,15 @@ pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
             }
             continue;
         }
-        if in_members_array {
-            members_buf.push(' ');
-            members_buf.push_str(cleaned);
-            if cleaned.contains(']') {
-                in_members_array = false;
+        if let Some(kind) = active_array {
+            let buf = match kind {
+                ActiveArray::Members => &mut members_buf,
+                ActiveArray::Exclude => &mut exclude_buf,
+            };
+            buf.push(' ');
+            buf.push_str(cleaned);
+            if contains_unquoted_close_bracket(cleaned) {
+                active_array = None;
             }
             continue;
         }
@@ -158,8 +198,16 @@ pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
             ("workspace", "members") if members_buf.is_empty() => {
                 if let Some(after_bracket) = val.strip_prefix('[') {
                     members_buf.push_str(after_bracket);
-                    if !after_bracket.contains(']') {
-                        in_members_array = true;
+                    if !contains_unquoted_close_bracket(after_bracket) {
+                        active_array = Some(ActiveArray::Members);
+                    }
+                }
+            }
+            ("workspace", "exclude") if exclude_buf.is_empty() => {
+                if let Some(after_bracket) = val.strip_prefix('[') {
+                    exclude_buf.push_str(after_bracket);
+                    if !contains_unquoted_close_bracket(after_bracket) {
+                        active_array = Some(ActiveArray::Exclude);
                     }
                 }
             }
@@ -169,6 +217,9 @@ pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
 
     if !members_buf.is_empty() {
         info.workspace_members = extract_toml_string_array(&members_buf);
+    }
+    if !exclude_buf.is_empty() {
+        info.workspace_exclude = extract_toml_string_array(&exclude_buf);
     }
     info
 }
@@ -233,5 +284,30 @@ path = "benches/perf.rs"
         );
         assert!(info.is_workspace);
         assert_eq!(info.workspace_members, vec!["crates/one", "crates/two"]);
+        assert!(info.workspace_exclude.is_empty());
+    }
+
+    #[test]
+    fn parses_workspace_exclude_without_confusing_package_exclude_or_comments() {
+        let raw = r#"
+[package]
+name = "root-pkg"
+exclude = ["fixtures/**", "docs/**"]
+
+[workspace]
+# exclude = ["commented-out"]
+members = ["crates/*"]
+exclude = [
+  "crates/excluded",
+  'examples/sandbox',
+]
+"#;
+        let info = parse_cargo_toml_str(raw);
+        assert!(info.is_workspace);
+        assert_eq!(info.workspace_members, vec!["crates/*"]);
+        assert_eq!(
+            info.workspace_exclude,
+            vec!["crates/excluded", "examples/sandbox"]
+        );
     }
 }

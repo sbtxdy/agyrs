@@ -16,13 +16,14 @@ pub(super) struct SkeletonSource {
     pub(super) lang: Option<FileLang>,
 }
 
-pub(super) fn format_skeleton_resume_hint(display: &str, start: usize, end: usize) -> String {
-    let quoted = serde_json::to_string(display).unwrap_or_else(|_| format!("{display:?}"));
-    format!("[resume slice: path={quoted}, start_line={start}, end_line={end}]")
+#[derive(Clone, Copy)]
+pub(super) struct SkeletonCaps {
+    pub(super) chars: usize,
+    pub(super) bytes: usize,
 }
 
-fn fits_caps(text: &str, char_cap: usize, byte_cap: usize) -> bool {
-    text.chars().count() <= char_cap && wire_bytes(text) <= byte_cap
+fn fits_caps(text: &str, caps: SkeletonCaps) -> bool {
+    text.chars().count() <= caps.chars && wire_bytes(text) <= caps.bytes
 }
 
 fn select_window_symbols(flat: Vec<FlatSymbol>, w: &Window) -> Vec<FlatSymbol> {
@@ -66,14 +67,13 @@ fn pack_progressive_items(
     header: &str,
     items: &[String],
     resume: &str,
-    char_cap: usize,
-    byte_cap: usize,
+    caps: SkeletonCaps,
 ) -> Option<String> {
     if items.is_empty() {
         return None;
     }
     let full = format!("{header}\n{}\n{resume}", items.join("\n"));
-    if fits_caps(&full, char_cap, byte_cap) {
+    if fits_caps(&full, caps) {
         return Some(full);
     }
 
@@ -91,7 +91,7 @@ fn pack_progressive_items(
         } else {
             format!("{header}\n{candidate_body}\n{resume}")
         };
-        if fits_caps(&candidate, char_cap, byte_cap) {
+        if fits_caps(&candidate, caps) {
             body = candidate_body;
             kept += 1;
         } else {
@@ -105,22 +105,21 @@ fn pack_progressive_items(
         } else {
             format!("{header}\n{body}\n{resume}")
         };
-        if fits_caps(&out, char_cap, byte_cap) {
+        if fits_caps(&out, caps) {
             return Some(out);
         }
     }
     None
 }
 
-pub(super) fn render_symbol_skeleton(
+fn render_skeleton_with_resume(
     file: &FileResult,
     w: &Window,
     skeleton: Option<&SkeletonSource>,
     header: &str,
-    char_cap: usize,
-    byte_cap: usize,
+    resume: &str,
+    caps: SkeletonCaps,
 ) -> Option<String> {
-    let resume = format_skeleton_resume_hint(&file.display, w.start, w.end);
     let compact_header = format!(
         "{} L{}-L{} ({})",
         file.display,
@@ -138,9 +137,7 @@ pub(super) fn render_symbol_skeleton(
                 .iter()
                 .map(|sym| format_signature_item(&lines, sym, skel.lang, true))
                 .collect();
-            if let Some(out) =
-                pack_progressive_items(header, &full_sigs, &resume, char_cap, byte_cap)
-            {
+            if let Some(out) = pack_progressive_items(header, &full_sigs, resume, caps) {
                 return Some(out);
             }
 
@@ -148,31 +145,25 @@ pub(super) fn render_symbol_skeleton(
                 .iter()
                 .map(|sym| format_compact_signature_item(&lines, sym, skel.lang))
                 .collect();
-            if let Some(out) =
-                pack_progressive_items(header, &compact_sigs, &resume, char_cap, byte_cap)
-            {
+            if let Some(out) = pack_progressive_items(header, &compact_sigs, resume, caps) {
                 return Some(out);
             }
 
             let symbol_lines: Vec<String> = matched.iter().map(format_symbol_line).collect();
-            if let Some(out) =
-                pack_progressive_items(header, &symbol_lines, &resume, char_cap, byte_cap)
-            {
+            if let Some(out) = pack_progressive_items(header, &symbol_lines, resume, caps) {
                 return Some(out);
             }
 
-            if let Some(out) =
-                pack_progressive_items(&compact_header, &compact_sigs, &resume, char_cap, byte_cap)
+            if let Some(out) = pack_progressive_items(&compact_header, &compact_sigs, resume, caps)
             {
                 return Some(out);
             }
-            if let Some(out) =
-                pack_progressive_items(&compact_header, &symbol_lines, &resume, char_cap, byte_cap)
+            if let Some(out) = pack_progressive_items(&compact_header, &symbol_lines, resume, caps)
             {
                 return Some(out);
             }
             let min_line = format!("{}\n{resume}", symbol_lines[0]);
-            if fits_caps(&min_line, char_cap, byte_cap) {
+            if fits_caps(&min_line, caps) {
                 return Some(min_line);
             }
         }
@@ -180,13 +171,31 @@ pub(super) fn render_symbol_skeleton(
 
     for hdr in [header, compact_header.as_str()] {
         let with_note = format!("{hdr}\n[skeleton fallback: AST symbols unavailable]\n{resume}");
-        if fits_caps(&with_note, char_cap, byte_cap) {
+        if fits_caps(&with_note, caps) {
             return Some(with_note);
         }
         let plain = format!("{hdr}\n{resume}");
-        if fits_caps(&plain, char_cap, byte_cap) {
+        if fits_caps(&plain, caps) {
             return Some(plain);
         }
+    }
+    None
+}
+
+pub(super) fn render_symbol_skeleton(
+    file: &FileResult,
+    w: &Window,
+    input: usize,
+    skeleton: Option<&SkeletonSource>,
+    header: &str,
+    caps: SkeletonCaps,
+) -> Option<String> {
+    let primary = file.resume_hint(w.start, w.end);
+    if let Some(out) = render_skeleton_with_resume(file, w, skeleton, header, &primary, caps) {
+        return Some(out);
+    }
+    if let Some(compact) = file.compact_encoded_hint(input, w.start, w.end) {
+        return render_skeleton_with_resume(file, w, skeleton, header, &compact, caps);
     }
     None
 }

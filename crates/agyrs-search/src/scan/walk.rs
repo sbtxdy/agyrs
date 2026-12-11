@@ -150,22 +150,6 @@ pub fn walk_files<F>(opts: &WalkOptions<'_>, file_filter: F) -> WalkResult
 where
     F: Fn(&str, bool) -> bool + Sync,
 {
-    walk_with_visitor(opts, file_filter, None)
-}
-
-/// Visit entries in stable walk order, retaining only what the caller needs.
-pub(super) fn visit_files(opts: &WalkOptions<'_>, mut visit: impl FnMut(String)) -> WalkResult {
-    walk_with_visitor(opts, |_, _| true, Some(&mut visit))
-}
-
-fn walk_with_visitor<F>(
-    opts: &WalkOptions<'_>,
-    file_filter: F,
-    mut visit: Option<&mut dyn FnMut(String)>,
-) -> WalkResult
-where
-    F: Fn(&str, bool) -> bool + Sync,
-{
     let mut result = WalkResult::default();
     if opts.budget.is_cancelled() {
         result.cancelled = true;
@@ -411,7 +395,7 @@ where
         true
     });
 
-    if opts.max_files < 256 || visit.is_some() {
+    if opts.max_files < 256 {
         let mut accepted = 0;
         let mut seen_canon_files: HashSet<PathBuf> = HashSet::new();
         let mut seen_errors: HashSet<String> = HashSet::new();
@@ -459,11 +443,7 @@ where
                         break;
                     }
                     accepted += 1;
-                    if let Some(accept) = &mut visit {
-                        accept(rel);
-                    } else {
-                        result.files.push(rel);
-                    }
+                    result.files.push(rel);
                 }
                 Err(err) => {
                     let mut classified = Vec::new();

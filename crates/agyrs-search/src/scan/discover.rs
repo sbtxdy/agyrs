@@ -121,7 +121,7 @@ pub(crate) fn prepare_single_file_target(
     let rel = display_path_for_file_target(base_cwd, search_root);
     let matches_filters =
         type_matcher.matches(&rel) && glob_filter.is_none_or(|gf| gf.matches(&rel));
-    if !matches_filters || !query.includes_test_path(search_root, "") {
+    if !matches_filters || !query.includes_test_path(&rel) {
         return Ok(SingleFileDiscovery::EarlyReturn(TextSearchResult::default()));
     }
     let file_size = target_meta.len() as usize;
@@ -167,7 +167,6 @@ pub(crate) fn classify_text_file(
     type_matcher: &FileTypeMatcher,
     glob_filter: Option<&ParsedGlobFilter>,
     display_prefix: Option<&str>,
-    search_root: &Path,
     rel_posix: &str,
     is_dir: bool,
 ) -> TextFileMatch {
@@ -181,7 +180,7 @@ pub(crate) fn classify_text_file(
         return TextFileMatch::Included;
     }
     let display_rel = display_prefix.map(|prefix| format!("{prefix}/{rel_posix}"));
-    if (is_dir || query.includes_test_path(search_root, rel_posix))
+    if (is_dir || query.includes_test_path(display_rel.as_deref().unwrap_or(rel_posix)))
         && glob_filter.is_none_or(|gf| gf.matches_paths(rel_posix, display_rel.as_deref(), is_dir))
     {
         TextFileMatch::Included
@@ -199,7 +198,6 @@ pub(crate) fn discover_target_files(p: &DiscoveryParams<'_>) -> DiscoveryOutcome
         p.type_matcher,
         p.glob_filter,
         display_prefix,
-        p.search_root,
         rel_posix,
         is_dir,
     ) {

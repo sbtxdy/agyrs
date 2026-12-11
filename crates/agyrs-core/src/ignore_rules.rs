@@ -23,9 +23,6 @@ pub struct RootIgnore {
     matcher: Option<Gitignore>,
 }
 
-#[cfg(test)]
-type AntigravityIgnore = RootIgnore;
-
 impl RootIgnore {
     /// Loads only the root `.antigravityignore`.
     pub fn from_root(root: &Path) -> Self {
@@ -233,7 +230,7 @@ mod tests {
         )
         .expect("write .antigravityignore");
 
-        let matcher = AntigravityIgnore::from_root(&tmp.0);
+        let matcher = RootIgnore::from_root(&tmp.0);
         assert!(matcher.has_rules());
         assert!(matcher.is_ignored(Path::new("archive"), true));
         assert!(matcher.is_ignored(Path::new("archive/old.rs"), false));

@@ -16,11 +16,20 @@ async fn exclude_tests_checks_the_same_path_for_external_directory_file_and_nest
     engine
         .get_or_create_repo(&external.root)
         .sync_if_needed(true);
-    for (cwd, path) in [
-        (ws.root.as_path(), tests_dir),
-        (ws.root.as_path(), test_file.as_path()),
-        (tests_dir, std::path::Path::new(".")),
-        (tests_dir, std::path::Path::new("fixtures.rs")),
+    // Workspace-relative `tests/` paths are excluded, whereas ancestor `tests/` directories
+    // at or above `cwd` / external `search_root` do not exclude files inside them.
+    for (cwd, path, should_exclude) in [
+        (external.root.as_path(), std::path::Path::new("tests"), true),
+        (
+            external.root.as_path(),
+            std::path::Path::new("tests/fixtures.rs"),
+            true,
+        ),
+        (ws.root.as_path(), external.root.as_path(), true),
+        (ws.root.as_path(), test_file.as_path(), true),
+        (ws.root.as_path(), tests_dir, false),
+        (tests_dir, std::path::Path::new("."), false),
+        (tests_dir, std::path::Path::new("fixtures.rs"), false),
     ] {
         for cfg in [
             ToolRuntimeConfig::default(),
@@ -31,7 +40,8 @@ async fn exclude_tests_checks_the_same_path_for_external_directory_file_and_nest
                     {"type":"text","path":path,"pattern":"sentinel","exclude_tests":true},
                     {"type":"text","path":path,"pattern":"sentinel"},
                     {"type":"glob","path":path,"pattern":"*.rs","exclude_tests":true},
-                    {"type":"glob","path":path,"pattern":"*.rs"}
+                    {"type":"glob","path":path,"pattern":"*.rs"},
+                    {"type":"fuzzy","path":path,"pattern":"fixtures","exclude_tests":true}
                 ]}),
                 cwd,
                 cfg,
@@ -45,9 +55,16 @@ async fn exclude_tests_checks_the_same_path_for_external_directory_file_and_nest
                 .skip(1)
                 .map(|part| part.split_once('\n').unwrap().1)
                 .collect();
-            assert!(!bodies[0].contains("fn sentinel"), "{}", output.text);
+            if should_exclude {
+                assert!(!bodies[0].contains("fn sentinel"), "{}", output.text);
+                assert!(!bodies[2].contains("fixtures.rs"), "{}", output.text);
+                assert!(!bodies[4].contains("fixtures.rs"), "{}", output.text);
+            } else {
+                assert!(bodies[0].contains("fn sentinel"), "{}", output.text);
+                assert!(bodies[2].contains("fixtures.rs"), "{}", output.text);
+                assert!(bodies[4].contains("fixtures.rs"), "{}", output.text);
+            }
             assert!(bodies[1].contains("fn sentinel"), "{}", output.text);
-            assert!(!bodies[2].contains("fixtures.rs"), "{}", output.text);
             assert!(bodies[3].contains("fixtures.rs"), "{}", output.text);
         }
     }
@@ -398,7 +415,11 @@ async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_r
     );
     assert!(!sections[0].contains("integration.rs"));
     assert!(
-        sections[1].contains("read_slices {") && sections[1].contains("\"path\":\"src/module.rs\"")
+        sections[1].contains("fn long() {")
+            && sections[1].contains("read_slices {")
+            && sections[1].contains("\"path\":\"src/module.rs\""),
+        "{}",
+        sections[1]
     );
     assert!(!sections[1].contains("ignored as body"));
     assert!(sections[2].contains("integration.rs") && !sections[2].contains("[rev:"));
@@ -591,5 +612,289 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
         follow_up.text.contains("updated_fn_after_read") && !follow_up.text.contains("old_fn"),
         "follow-up search must see updated_fn_after_read:\n{}",
         follow_up.text
+    );
+}
+
+#[tokio::test]
+async fn exclude_tests_ignores_ancestor_tests_dir_outside_workspace_across_routes() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ANCESTOR_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ANCESTOR_ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let parent = TempWorkspace::new("ancestor-tests-parent");
+    parent.write_file(
+        "tests/my-app/src/lib.rs",
+        "pub fn ancestor_prod_needle() {}\n",
+    );
+    parent.write_file(
+        "tests/my-app/src/app.ts",
+        "export function ancestor_prod_needle() {}\n",
+    );
+    parent.write_file(
+        "tests/my-app/tests/unit.rs",
+        "fn ancestor_prod_needle() {}\n",
+    );
+    let app_root = parent.root.join("tests/my-app");
+
+    // Pre-warm the parent repo so `file.rel_posix` starts with `tests/my-app/...` while `cwd` is `app_root`.
+    engine.get_or_create_repo(&parent.root).sync_if_needed(true);
+
+    let queries = json!({
+        "queries": [
+            { "type": "text", "pattern": "ancestor_prod_needle", "exclude_tests": true },
+            { "type": "regex", "pattern": "ancestor_prod_\\w+", "exclude_tests": true },
+            { "type": "text", "path": "src/lib.rs", "pattern": "ancestor_prod_needle", "exclude_tests": true },
+            { "type": "text", "path": "src/app.ts", "pattern": "ancestor_prod_needle", "exclude_tests": true },
+            { "type": "text", "path": "tests/unit.rs", "pattern": "ancestor_prod_needle", "exclude_tests": true },
+            { "type": "glob", "pattern": "**/*", "exclude_tests": true },
+            { "type": "fuzzy", "pattern": "lib", "exclude_tests": true },
+            { "type": "fuzzy", "pattern": "app", "exclude_tests": true },
+            { "type": "fuzzy", "pattern": "unit", "exclude_tests": true },
+            { "type": "fuzzy", "path": "src/lib.rs", "pattern": "lib", "exclude_tests": true },
+            { "type": "fuzzy", "path": "tests/unit.rs", "pattern": "unit", "exclude_tests": true }
+        ]
+    });
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let cold = run_batch_search(
+        queries.clone(),
+        &app_root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot = run_batch_search(
+        queries,
+        &app_root,
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        analyzer,
+    )
+    .await;
+
+    assert!(!cold.is_error, "cold error:\n{}", cold.text);
+    assert!(!hot.is_error, "hot error:\n{}", hot.text);
+    assert_eq!(
+        cold.text, hot.text,
+        "cold/hot mismatch under ancestor tests/"
+    );
+
+    let bodies: Vec<_> = hot
+        .text
+        .split("## Query ")
+        .skip(1)
+        .map(|part| part.split_once('\n').unwrap().1)
+        .collect();
+    for idx in [0, 1, 5] {
+        assert!(
+            bodies[idx].contains("src/lib.rs") && bodies[idx].contains("src/app.ts"),
+            "query {} missed prod files:\n{}",
+            idx + 1,
+            bodies[idx]
+        );
+        assert!(
+            !bodies[idx].contains("tests/unit.rs"),
+            "query {} leaked repo test file:\n{}",
+            idx + 1,
+            bodies[idx]
+        );
+    }
+    assert!(bodies[2].contains("src/lib.rs") && bodies[2].contains("ancestor_prod_needle"));
+    assert!(bodies[3].contains("src/app.ts") && bodies[3].contains("ancestor_prod_needle"));
+    assert!(!bodies[4].contains("ancestor_prod_needle"), "{}", bodies[4]);
+    assert!(bodies[6].contains("src/lib.rs"), "{}", bodies[6]);
+    assert!(bodies[7].contains("src/app.ts"), "{}", bodies[7]);
+    assert!(!bodies[8].contains("tests/unit.rs"), "{}", bodies[8]);
+    assert!(bodies[9].contains("src/lib.rs"), "{}", bodies[9]);
+    assert!(!bodies[10].contains("tests/unit.rs"), "{}", bodies[10]);
+
+    // Explicitly verify direct `indexed_fuzzy` hits the warm repo and uses `rel_from_search`.
+    let budget = crate::parse::types::QueryBudget::from_timeout_secs(10);
+    for (pat, expect_hit) in [("lib", true), ("app", true), ("unit", false)] {
+        let mut q = crate::SearchQuery::new(crate::SearchQueryType::Fuzzy, pat);
+        q.exclude_tests = true;
+        let out = crate::scan::indexed::try_run_indexed_fuzzy(
+            &q, &app_root, &app_root, &budget, engine, None, None,
+        )
+        .expect("indexed_fuzzy should hit pre-warmed parent repo")
+        .expect("indexed_fuzzy ok");
+        if expect_hit {
+            assert!(out.contains("src/"), "expected prod hit for {pat}: {out}");
+        } else {
+            assert!(!out.contains("unit.rs"), "expected unit.rs excluded: {out}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn definition_body_dedups_same_definition_and_preserves_large_match_snippet() {
+    use crate::ast::AstCaches;
+    use crate::ast::enclosing::attach_definition_previews;
+    use crate::parse::types::{
+        EnclosingTag, FileMatches, SearchLine, SearchQuery, SearchQueryType, TextSearchResult,
+    };
+    use crate::render::format::format_annotated_line;
+    use agyrs_core::encoding::RequestedEncoding;
+
+    let ws = TempWorkspace::new("definition-body-dedup");
+    let short_src = concat!(
+        "fn short_fn() {\n",
+        "    let a = short_fn;\n",
+        "    let b = short_fn;\n",
+        "    let c = short_fn;\n",
+        "}\n",
+    );
+    let large_sig = "fn large_fn_with_long_signature(param_0123456789_abcdefghijklmnopqrstuvwxyz_padding: usize) {";
+    let large_body = format!(
+        "{large_sig}\n{}    let hit = large_fn_with_long_signature;\n}}\n",
+        "    // pad line\n".repeat(14)
+    );
+    let full_src = format!("{short_src}{large_body}");
+    ws.write_file("src/dedup.rs", &full_src);
+
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(MockAstAnalyzer::new());
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "short_fn", "definition_body": true },
+                { "type": "text", "pattern": "large_fn_with_long_signature", "definition_body": true, "max_line_chars": 80 }
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let sections: Vec<_> = out.text.split("## Query ").skip(1).collect();
+
+    // Short function with 4 hits expands body once; the 3 subsequent hits render normally.
+    assert_eq!(
+        sections[0].matches("[rev:").count(),
+        1,
+        "expected single definition body expansion:\n{}",
+        sections[0]
+    );
+    assert!(
+        sections[0].contains("  2: [ref in fn short_fn L1-L5]     let a = short_fn;")
+            && sections[0].contains("  3: [ref in fn short_fn L1-L5]     let b = short_fn;")
+            && sections[0].contains("  4: [ref in fn short_fn L1-L5]     let c = short_fn;"),
+        "expected remaining 3 hits as normal lines:\n{}",
+        sections[0]
+    );
+
+    // Large function preserves matched line snippet alongside `read_slices {...}` once.
+    assert_eq!(
+        sections[1].matches("read_slices {").count(),
+        1,
+        "expected single read_slices pointer for large fn:\n{}",
+        sections[1]
+    );
+    assert!(
+        sections[1].contains("fn large_fn_with_long_signature")
+            && sections[1].contains(" — read_slices {")
+            && !sections[1].contains("// pad line"),
+        "expected matched line snippet + read_slices pointer without body dump:\n{}",
+        sections[1]
+    );
+    assert!(
+        sections[1].contains("[ref in fn large_fn_with_long_signature"),
+        "expected second match inside large fn as normal ref line:\n{}",
+        sections[1]
+    );
+
+    // Direct dedup verification when multiple matched lines share the exact same `Def` span.
+    let direct_abs = ws.root.join("src/dedup.rs");
+    let caches = AstCaches::new();
+    caches.seed_source(&direct_abs, RequestedEncoding::Auto, &full_src);
+    let make_def_line = |ln: usize, text: &str, name: &str, start: usize, end: usize| {
+        let mut line = SearchLine::matched(
+            ln,
+            text.to_string(),
+            Some((0, text.len().min(8))),
+            Vec::new(),
+        );
+        line.annotation = Some(EnclosingTag::Def {
+            kind: "fn".to_string(),
+            name: name.to_string(),
+            start_line: start,
+            end_line: end,
+        });
+        line
+    };
+    let mut res = TextSearchResult {
+        files: vec![FileMatches {
+            file: "src/dedup.rs".to_string(),
+            abs_path: direct_abs,
+            lines: vec![
+                make_def_line(4, "    let c = short_fn;", "short_fn", 1, 5),
+                make_def_line(1, "fn short_fn() {", "short_fn", 1, 5),
+                make_def_line(3, "    let b = short_fn;", "short_fn", 1, 5),
+                make_def_line(2, "    let a = short_fn;", "short_fn", 1, 5),
+                make_def_line(
+                    20,
+                    "    let hit = large_fn_with_long_signature_0123456789;",
+                    "large_fn",
+                    6,
+                    21,
+                ),
+                make_def_line(6, large_sig, "large_fn", 6, 21),
+                make_def_line(10, "    // hit inside large", "large_fn", 6, 21),
+            ],
+            count: 7,
+        }],
+        total_matches: 7,
+        ..TextSearchResult::default()
+    };
+    let mut query = SearchQuery::new(SearchQueryType::Text, "fn");
+    query.definition_body = true;
+    attach_definition_previews(&query, &mut res, &caches);
+
+    let file = &res.files[0];
+    let def_lines: Vec<usize> = file
+        .lines
+        .iter()
+        .filter(|l| l.definition.is_some())
+        .map(|l| l.line_number)
+        .collect();
+    assert_eq!(
+        def_lines,
+        vec![1, 6],
+        "only first matched line per definition span should attach preview"
+    );
+
+    let rendered: Vec<String> = file
+        .lines
+        .iter()
+        .map(|l| format_annotated_line(l, 80))
+        .collect();
+    let joined = rendered.join("\n");
+    assert_eq!(joined.matches("[rev:").count(), 1, "{joined}");
+    assert_eq!(joined.matches("read_slices {").count(), 1, "{joined}");
+    assert!(
+        !rendered[0].contains("[rev:") && rendered[0].contains("let c = short_fn;"),
+        "{}",
+        rendered[0]
+    );
+    assert!(
+        !rendered[2].contains("[rev:") && rendered[2].contains("let b = short_fn;"),
+        "{}",
+        rendered[2]
+    );
+    assert!(
+        !rendered[3].contains("[rev:") && rendered[3].contains("let a = short_fn;"),
+        "{}",
+        rendered[3]
+    );
+    assert!(
+        rendered[5].contains("fn large_fn_with_long_signature")
+            && rendered[5].contains(" — read_slices {"),
+        "{}",
+        rendered[5]
+    );
+    assert!(
+        !rendered[4].contains("read_slices {") && !rendered[6].contains("read_slices {"),
+        "{joined}"
     );
 }

@@ -221,7 +221,6 @@ pub(crate) fn try_run_indexed_text_or_regex(
             &type_matcher,
             glob_filter.as_ref(),
             rel_prefix_non_empty,
-            search_root,
             rel_sub,
             false,
         ) {

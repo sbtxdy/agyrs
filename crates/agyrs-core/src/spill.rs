@@ -1,6 +1,6 @@
 //! Large-result spill storage in `PLUGIN_DATA/results` for read-only inspection via `read_file`.
 
-use crate::budget::slice_utf8_bytes;
+use crate::budget::{slice_safe_chars, slice_utf8_bytes};
 use crate::paths::{is_safe_private_storage_dir, resolve_plugin_data_dir};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -223,35 +223,148 @@ pub fn format_spill_footer(res: &SpillResult) -> String {
     )
 }
 
+fn slice_within_char_and_byte_budget(text: &str, max_chars: usize, max_bytes: usize) -> &str {
+    let byte_sliced = slice_utf8_bytes(text, max_bytes);
+    if max_chars == usize::MAX {
+        byte_sliced
+    } else {
+        slice_safe_chars(byte_sliced, max_chars)
+    }
+}
+
+fn is_truncation_summary_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("[truncated")
+        || trimmed.starts_with("... [truncated")
+        || trimmed.starts_with("...[truncated")
+}
+
+fn is_optional_trailing_note_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("... [tip:") || trimmed.starts_with("[partial:")
+}
+
+fn split_truncation_tail(body: &str) -> Option<(&str, &str)> {
+    let mut cur = body;
+    for _ in 0..3 {
+        match cur.rsplit_once('\n') {
+            Some((prefix, last)) if is_truncation_summary_line(last) => {
+                return Some((prefix, last));
+            }
+            Some((prefix, last)) if is_optional_trailing_note_line(last) => {
+                cur = prefix;
+            }
+            None if is_truncation_summary_line(cur) => {
+                return Some(("", cur));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn trim_prefix_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> &str {
+    let mut trimmed = slice_within_char_and_byte_budget(text, max_chars, max_bytes);
+    if trimmed.len() == text.len() {
+        return trimmed;
+    }
+    if let Some(last_nl) = trimmed.rfind('\n')
+        && last_nl.saturating_mul(10) > trimmed.len().saturating_mul(6)
+    {
+        trimmed = &trimmed[..last_nl];
+    }
+    trimmed
+}
+
+/// Attaches the spill footer to `inline_text` while guaranteeing total Unicode scalar count
+/// stays `<= max_chars` and UTF-8 bytes stay `<= max_bytes`.
+///
+/// When `inline_text` must be trimmed to fit the footer and carries a trailing `[truncated...]`
+/// summary line, that summary line is preserved (trimming only the preceding body) whenever the
+/// summary line and footer fit within both budgets.
+pub fn attach_spill_footer_within_char_and_byte_budget(
+    inline_text: &str,
+    max_chars: usize,
+    max_bytes: usize,
+    res: &SpillResult,
+) -> String {
+    if max_chars == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    let footer = format_spill_footer(res);
+    let marker = footer.trim_start_matches('\n');
+    let marker_chars = marker.chars().count();
+    let marker_bytes = marker.len();
+    let body = inline_text.trim_end_matches('\n');
+    if body.is_empty() {
+        return slice_within_char_and_byte_budget(marker, max_chars, max_bytes).to_string();
+    }
+    let body_bytes = body.len();
+    let body_chars = if max_chars == usize::MAX {
+        0
+    } else {
+        body.chars().count()
+    };
+    if body_bytes.saturating_add(1).saturating_add(marker_bytes) <= max_bytes
+        && (max_chars == usize::MAX
+            || body_chars.saturating_add(1).saturating_add(marker_chars) <= max_chars)
+    {
+        return format!("{body}\n{marker}");
+    }
+    if max_bytes <= marker_bytes.saturating_add(1) || max_chars <= marker_chars.saturating_add(1) {
+        return slice_within_char_and_byte_budget(marker, max_chars, max_bytes).to_string();
+    }
+
+    let avail_bytes = max_bytes - marker_bytes - 1;
+    let avail_chars = if max_chars == usize::MAX {
+        usize::MAX
+    } else {
+        max_chars - marker_chars - 1
+    };
+
+    if let Some((prefix, trunc_line)) = split_truncation_tail(body) {
+        let tail_bytes = trunc_line.len();
+        let tail_chars = if avail_chars == usize::MAX {
+            0
+        } else {
+            trunc_line.chars().count()
+        };
+        if tail_bytes <= avail_bytes && (avail_chars == usize::MAX || tail_chars <= avail_chars) {
+            if !prefix.is_empty()
+                && avail_bytes > tail_bytes.saturating_add(1)
+                && (avail_chars == usize::MAX || avail_chars > tail_chars.saturating_add(1))
+            {
+                let prefix_max_bytes = avail_bytes - tail_bytes - 1;
+                let prefix_max_chars = if avail_chars == usize::MAX {
+                    usize::MAX
+                } else {
+                    avail_chars - tail_chars - 1
+                };
+                let trimmed_prefix =
+                    trim_prefix_to_budget(prefix, prefix_max_chars, prefix_max_bytes);
+                if !trimmed_prefix.is_empty() {
+                    return format!("{trimmed_prefix}\n{trunc_line}\n{marker}");
+                }
+            }
+            return format!("{trunc_line}\n{marker}");
+        }
+    }
+
+    let trimmed = trim_prefix_to_budget(body, avail_chars, avail_bytes);
+    if trimmed.is_empty() {
+        slice_within_char_and_byte_budget(marker, max_chars, max_bytes).to_string()
+    } else {
+        format!("{trimmed}\n{marker}")
+    }
+}
+
 /// Attaches the spill footer to `inline_text` while guaranteeing total UTF-8 bytes stay `<= max_bytes`.
 pub fn attach_spill_footer_within_budget(
     inline_text: &str,
     max_bytes: usize,
     res: &SpillResult,
 ) -> String {
-    if max_bytes == 0 {
-        return String::new();
-    }
-    let footer = format_spill_footer(res);
-    let marker = footer.trim_start_matches('\n');
-    let body = inline_text.trim_end_matches('\n');
-    if body.is_empty() {
-        return slice_utf8_bytes(marker, max_bytes).to_string();
-    }
-    if body.len().saturating_add(1).saturating_add(marker.len()) <= max_bytes {
-        return format!("{body}\n{marker}");
-    }
-    if max_bytes <= marker.len().saturating_add(1) {
-        return slice_utf8_bytes(marker, max_bytes).to_string();
-    }
-    let cutoff = max_bytes - marker.len() - 1;
-    let mut trimmed = slice_utf8_bytes(body, cutoff);
-    if let Some(last_nl) = trimmed.rfind('\n')
-        && last_nl.saturating_mul(10) > cutoff.saturating_mul(6)
-    {
-        trimmed = &trimmed[..last_nl];
-    }
-    format!("{trimmed}\n{marker}")
+    attach_spill_footer_within_char_and_byte_budget(inline_text, usize::MAX, max_bytes, res)
 }
 
 /// Removes stale `PLUGIN_DATA/results/*` session directories older than 24 hours.
@@ -343,5 +456,52 @@ mod tests {
         // Clear manager entries by deleting via helper.
         remove_spill_dir_all(base.parent().expect("data parent"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attach_spill_footer_enforces_char_and_byte_budget_and_preserves_truncated_summary() {
+        let spilled = SpillResult {
+            path: PathBuf::from("/tmp/agyrs/results/batch_search-0001.txt"),
+            bytes: 12_345,
+            lines: 200,
+        };
+        let trunc_line = "... [truncated: showed 8 of 45 matches across 8 of 45 files]";
+        let body = format!(
+            "{}{trunc_line}\n... [tip: for broad scans, use output_mode: \"summary\"]",
+            "src/item.rs\n  1: 中文测试行🚀 payload\n".repeat(12)
+        );
+
+        let char_cap = 260;
+        let byte_cap = 2_000;
+        let out =
+            attach_spill_footer_within_char_and_byte_budget(&body, char_cap, byte_cap, &spilled);
+        assert!(
+            out.chars().count() <= char_cap && out.len() <= byte_cap,
+            "exceeded budget: chars={} bytes={}\n{out}",
+            out.chars().count(),
+            out.len()
+        );
+        assert!(
+            out.contains(trunc_line),
+            "expected preserved truncation summary line:\n{out}"
+        );
+        assert!(
+            out.contains("[full output spilled (12345 B, 200 lines):"),
+            "expected spill footer:\n{out}"
+        );
+
+        // Byte-only helper also preserves trailing `[truncated: ...]` summary line when trimming.
+        let byte_tight_body = format!(
+            "{}{trunc_line}",
+            "src/line.rs\n  1: match_value\n".repeat(15)
+        );
+        let byte_out = attach_spill_footer_within_budget(&byte_tight_body, 280, &spilled);
+        assert!(byte_out.len() <= 280, "byte_out len={}", byte_out.len());
+        assert!(byte_out.contains(trunc_line), "{byte_out}");
+        assert!(byte_out.contains("[full output spilled ("), "{byte_out}");
+
+        // Tighter than marker + trunc_line still obeys both caps without panicking.
+        let tiny = attach_spill_footer_within_char_and_byte_budget(&body, 40, 40, &spilled);
+        assert!(tiny.chars().count() <= 40 && tiny.len() <= 40, "{tiny}");
     }
 }

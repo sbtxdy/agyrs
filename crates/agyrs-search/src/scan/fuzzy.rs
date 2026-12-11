@@ -4,13 +4,14 @@ use super::discover::DIR_DISCOVERY_MAX_FILES;
 use super::glob::prepend_scan_banner;
 use super::glob_filter::{parse_glob_filter, resolve_unignored_dirs};
 use super::matcher::FileTypeMatcher;
-use super::walk::{WalkOptions, visit_files, walk_files};
+use super::walk::{WalkOptions, walk_files};
 use crate::parse::types::{
     DEFAULT_MAX_LINE_CHARS, GlobKind, QueryBudget, abs_posix_display, display_path_for_file_target,
     is_non_prod_path, relative_prefix,
 };
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::paths::resolve_checked_path;
+use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::Path;
@@ -67,15 +68,36 @@ struct MatchText {
     initials: String,
 }
 
+fn initials_byte_limit(text: &str, exclude_extension: bool) -> usize {
+    if !exclude_extension {
+        return text.len();
+    }
+    let base_start = text.rfind('/').map_or(0, |i| i + 1);
+    let base = &text[base_start..];
+    match base.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < base.len() => base_start + dot,
+        _ => text.len(),
+    }
+}
+
 impl MatchText {
     fn new(text: &str) -> Self {
+        Self::with_options(text, true)
+    }
+
+    fn new_dir_segment(text: &str) -> Self {
+        Self::with_options(text, false)
+    }
+
+    fn with_options(text: &str, exclude_extension: bool) -> Self {
+        let initials_limit = initials_byte_limit(text, exclude_extension);
         let mut folded = String::with_capacity(text.len());
         let mut word_starts = Vec::new();
         let mut initials = String::new();
         let mut previous = ' ';
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            let next = chars.peek().copied();
+        let mut chars = text.char_indices().peekable();
+        while let Some((raw_idx, ch)) = chars.next() {
+            let next = chars.peek().map(|&(_, next_ch)| next_ch);
             let starts_word = ch.is_alphanumeric()
                 && (!previous.is_alphanumeric()
                     || (previous.is_lowercase() && ch.is_uppercase())
@@ -86,7 +108,9 @@ impl MatchText {
                     || (previous.is_alphabetic() && ch.is_ascii_digit()));
             if starts_word {
                 word_starts.push(folded.len());
-                initials.extend(ch.to_lowercase());
+                if raw_idx < initials_limit {
+                    initials.extend(ch.to_lowercase());
+                }
             }
             folded.extend(ch.to_lowercase());
             previous = ch;
@@ -332,7 +356,7 @@ fn score_segmented_term(path: &str, basename: &MatchText, q_segs: &[&str]) -> Op
     let dir_texts: Vec<MatchText> = p_segs[..p_len - 1]
         .iter()
         .copied()
-        .map(MatchText::new)
+        .map(MatchText::new_dir_segment)
         .collect();
     let seg_text = |pi: usize| -> &MatchText {
         if pi == p_len - 1 {
@@ -410,10 +434,28 @@ fn score_segmented_term(path: &str, basename: &MatchText, q_segs: &[&str]) -> Op
     Some((false, normalize(best_dir_total)))
 }
 
+fn strip_root_anchored_basename_term(term: &str) -> Option<&str> {
+    let rest = term.strip_prefix('/')?;
+    if !rest.is_empty() && !rest.contains('/') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// Prefer matches inside the basename (exact > exact stem > prefix > word boundary > acronym >
 /// substring > tight subsequence), segment-aware multi-part `/` queries, then mild tie-breaks
 /// (production path > shallower depth > shorter basename) before final lexical order.
+#[cfg(test)]
 pub(crate) fn rank_fuzzy_path(path: &str, terms: &[String]) -> Option<FuzzyScore> {
+    rank_fuzzy_path_with_rel(path, path, terms)
+}
+
+pub(crate) fn rank_fuzzy_path_with_rel(
+    path: &str,
+    rel_from_search: &str,
+    terms: &[String],
+) -> Option<FuzzyScore> {
     let basename = path.rsplit('/').next().unwrap_or(path);
     let name = MatchText::new(basename);
     let mut full_path = None;
@@ -421,7 +463,14 @@ pub(crate) fn rank_fuzzy_path(path: &str, terms: &[String]) -> Option<FuzzyScore
     let mut quality = 0u32;
 
     for term in terms {
-        if term.contains('/') {
+        if let Some(root_term) = strip_root_anchored_basename_term(term) {
+            if rel_from_search.contains('/') {
+                return None;
+            }
+            let score = name.detailed_score(root_term, true)?;
+            basename_hits += 1;
+            quality = quality.saturating_add(score);
+        } else if term.contains('/') {
             let q_segs: Vec<&str> = term.split('/').filter(|s| !s.is_empty()).collect();
             if q_segs.len() >= 2
                 && let Some((hit_basename, seg_score)) = score_segmented_term(path, &name, &q_segs)
@@ -498,6 +547,25 @@ pub(crate) fn format_fuzzy_matches(
     }
 }
 
+pub(crate) fn push_fuzzy_candidate_with_rel(
+    top: &mut BinaryHeap<(Reverse<FuzzyScore>, String)>,
+    display: String,
+    rel_from_search: &str,
+    terms: &[String],
+    max_results: usize,
+) {
+    if max_results == 0 {
+        return;
+    }
+    if let Some(score) = rank_fuzzy_path_with_rel(&display, rel_from_search, terms) {
+        top.push((Reverse(score), display));
+        if top.len() > max_results {
+            top.pop();
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn push_fuzzy_candidate(
     top: &mut BinaryHeap<(Reverse<FuzzyScore>, String)>,
     display: String,
@@ -513,6 +581,52 @@ pub(crate) fn push_fuzzy_candidate(
             top.pop();
         }
     }
+}
+
+fn merge_fuzzy_heaps(
+    mut left: BinaryHeap<(Reverse<FuzzyScore>, String)>,
+    right: BinaryHeap<(Reverse<FuzzyScore>, String)>,
+    max_results: usize,
+) -> BinaryHeap<(Reverse<FuzzyScore>, String)> {
+    if max_results == 0 {
+        left.clear();
+        return left;
+    }
+    for item in right {
+        left.push(item);
+        if left.len() > max_results {
+            left.pop();
+        }
+    }
+    left
+}
+
+fn collect_fuzzy_matches<F>(
+    rels: &[String],
+    format_display: &F,
+    terms: &[String],
+    max_results: usize,
+) -> BinaryHeap<(Reverse<FuzzyScore>, String)>
+where
+    F: Fn(&str) -> String + Sync,
+{
+    const PARALLEL_SCORE_THRESHOLD: usize = 1_024;
+    if max_results == 0 || rels.is_empty() {
+        return BinaryHeap::new();
+    }
+    if rels.len() < PARALLEL_SCORE_THRESHOLD {
+        let mut top = BinaryHeap::new();
+        for rel in rels {
+            push_fuzzy_candidate_with_rel(&mut top, format_display(rel), rel, terms, max_results);
+        }
+        return top;
+    }
+    rels.par_iter()
+        .fold(BinaryHeap::new, |mut local, rel| {
+            push_fuzzy_candidate_with_rel(&mut local, format_display(rel), rel, terms, max_results);
+            local
+        })
+        .reduce(BinaryHeap::new, |a, b| merge_fuzzy_heaps(a, b, max_results))
 }
 
 pub(crate) struct FuzzyResolveOptions<'a> {
@@ -580,11 +694,18 @@ impl FuzzyFileSearch<'_> {
 
         if meta.is_file() {
             let display = display_path_for_file_target(base_cwd, root);
+            let rel_for_root = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&display);
             let allowed = type_matcher.matches(&display)
-                && (!exclude_tests || agyrs_core::lang::test_base(root).is_none())
+                && (!exclude_tests || agyrs_core::lang::test_base(Path::new(&display)).is_none())
                 && glob_filter.as_ref().is_none_or(|gf| gf.matches(&display));
             return Ok(
-                if self.max_results > 0 && allowed && rank_fuzzy_path(&display, &terms).is_some() {
+                if self.max_results > 0
+                    && allowed
+                    && rank_fuzzy_path_with_rel(&display, rel_for_root, &terms).is_some()
+                {
                     clamp_fuzzy_line(&display, max_line_chars)
                 } else {
                     no_match.to_owned()
@@ -624,30 +745,34 @@ impl FuzzyFileSearch<'_> {
             None => abs_posix_display(&root.join(rel)),
         };
 
-        let mut top = BinaryHeap::new();
         let has_filters = glob_filter.is_some() || file_type.is_some() || exclude_tests;
         let walked = if has_filters {
-            let walked = walk_files(&options, |rel, _| {
+            walk_files(&options, |rel, _| {
                 if !type_matcher.matches(rel) {
                     return false;
                 }
-                if exclude_tests && agyrs_core::lang::test_base(&root.join(rel)).is_some() {
+                let display_rel = if exclude_tests || glob_filter.is_some() {
+                    display_prefix.map(|p| format!("{p}/{rel}"))
+                } else {
+                    None
+                };
+                if exclude_tests
+                    && agyrs_core::lang::test_base(Path::new(display_rel.as_deref().unwrap_or(rel)))
+                        .is_some()
+                {
                     return false;
                 }
-                let display_rel = display_prefix.map(|p| format!("{p}/{rel}"));
                 glob_filter
                     .as_ref()
                     .is_none_or(|gf| gf.matches_paths(rel, display_rel.as_deref(), false))
-            });
-            for rel in &walked.files {
-                push_fuzzy_candidate(&mut top, format_display(rel), &terms, self.max_results);
-            }
-            walked
-        } else {
-            visit_files(&options, |rel| {
-                push_fuzzy_candidate(&mut top, format_display(&rel), &terms, self.max_results);
             })
+        } else {
+            walk_files(&options, |_, _| true)
         };
+        if walked.cancelled || budget.is_cancelled() {
+            return Err("Search cancelled.".to_string());
+        }
+        let top = collect_fuzzy_matches(&walked.files, &format_display, &terms, self.max_results);
         let body = format_fuzzy_matches(top, max_line_chars);
         let discovery_capped = walked.truncated && !walked.timed_out && !walked.dirs_truncated;
         Ok(prepend_scan_banner(body, &walked, discovery_capped))
@@ -799,6 +924,53 @@ mod tests {
                 "src/worker_helper.rs",
                 "a_crate/tests/worker_test.rs",
             ]
+        );
+    }
+
+    #[test]
+    fn filename_initials_exclude_extension_and_leading_slash_anchors_root() {
+        let bar = MatchText::new("bar.rs");
+        assert_eq!(bar.initials, "b");
+        assert_eq!(bar.quality("br"), Some(1));
+
+        let dotfile = MatchText::new(".gitignore");
+        assert_eq!(dotfile.initials, "g");
+
+        let br_terms = parse_fuzzy_terms("br").expect("br");
+        assert!(
+            rank("src/bar_runner.rs", &br_terms) > rank("src/bar.rs", &br_terms),
+            "bar_runner.rs acronym must outrank bar.rs extension-letter subsequence"
+        );
+
+        let root_file = parse_fuzzy_terms("/worker.rs").expect("root file");
+        assert!(rank("worker.rs", &root_file).is_some());
+        assert!(rank("src/worker.rs", &root_file).is_none());
+
+        let root_stem = parse_fuzzy_terms("/worker").expect("root stem");
+        assert!(rank("worker.rs", &root_stem) > rank("worker_helper.rs", &root_stem));
+        assert!(rank("src/worker.rs", &root_stem).is_none());
+
+        let multi_seg = parse_fuzzy_terms("/src/worker.rs").expect("multi seg");
+        assert!(rank("src/worker.rs", &multi_seg).is_some());
+    }
+
+    #[test]
+    fn collect_fuzzy_matches_parallel_matches_sequential_deterministically() {
+        let rels: Vec<String> = (0..1_200)
+            .map(|i| format!("pkg_{:02}/sub_{:02}/worker_{i:04}.rs", i % 17, i % 11))
+            .collect();
+        let terms = parse_fuzzy_terms("worker").expect("terms");
+        let fmt = |rel: &str| rel.to_string();
+
+        let par_heap = collect_fuzzy_matches(&rels, &fmt, &terms, 25);
+        let mut seq_heap = BinaryHeap::new();
+        for rel in &rels {
+            push_fuzzy_candidate_with_rel(&mut seq_heap, fmt(rel), rel, &terms, 25);
+        }
+
+        assert_eq!(
+            format_fuzzy_matches(par_heap, DEFAULT_MAX_LINE_CHARS),
+            format_fuzzy_matches(seq_heap, DEFAULT_MAX_LINE_CHARS)
         );
     }
 

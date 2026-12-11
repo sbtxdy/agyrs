@@ -1,11 +1,11 @@
 //! In-memory `type: "fuzzy"` file path ranking backed by `WorkspaceEngine`.
 
-use super::fuzzy::{format_fuzzy_matches, parse_fuzzy_terms, push_fuzzy_candidate};
+use super::fuzzy::{format_fuzzy_matches, parse_fuzzy_terms, push_fuzzy_candidate_with_rel};
 use super::glob::prepend_scan_banner;
 use super::glob_filter::parse_glob_filter;
 use super::indexed_glob::{
-    has_blind_spot_scope_mismatch, is_indexed_subdir_tracked, resolve_indexed_repo,
-    strip_sub_prefix, within_max_depth,
+    align_indexed_sub_prefix, has_blind_spot_scope_mismatch, is_indexed_subdir_tracked,
+    resolve_indexed_repo, strip_sub_prefix, within_max_depth,
 };
 use super::matcher::FileTypeMatcher;
 use super::walk::WalkResult;
@@ -53,6 +53,12 @@ pub(crate) fn try_run_indexed_fuzzy(
     )?;
 
     let state = repo.read_state();
+    let sub_prefix =
+        if cfg!(windows) && !sub_prefix.is_empty() && state.initialized && !state.has_symlinks {
+            align_indexed_sub_prefix(&state, &sub_prefix).unwrap_or(sub_prefix)
+        } else {
+            sub_prefix
+        };
     if !state.initialized
         || state.has_symlinks
         || state.catalog_truncated
@@ -79,10 +85,19 @@ pub(crate) fn try_run_indexed_fuzzy(
         if !type_matcher.matches(rel_from_search) {
             continue;
         }
-        if query.exclude_tests && agyrs_core::lang::test_base(&file.abs_path).is_some() {
+        let display_rel = if query.exclude_tests || glob_filter.is_some() {
+            display_prefix.map(|p| format!("{p}/{rel_from_search}"))
+        } else {
+            None
+        };
+        if query.exclude_tests
+            && agyrs_core::lang::test_base(Path::new(
+                display_rel.as_deref().unwrap_or(rel_from_search),
+            ))
+            .is_some()
+        {
             continue;
         }
-        let display_rel = display_prefix.map(|p| format!("{p}/{rel_from_search}"));
         if let Some(gf) = glob_filter.as_ref()
             && !gf.matches_paths(rel_from_search, display_rel.as_deref(), false)
         {
@@ -93,7 +108,13 @@ pub(crate) fn try_run_indexed_fuzzy(
             Some(p) => format!("{p}/{rel_from_search}"),
             None => abs_posix_display(&file.abs_path),
         };
-        push_fuzzy_candidate(&mut top, display, &terms, query.max_results);
+        push_fuzzy_candidate_with_rel(
+            &mut top,
+            display,
+            rel_from_search,
+            &terms,
+            query.max_results,
+        );
     }
 
     let walked = WalkResult {

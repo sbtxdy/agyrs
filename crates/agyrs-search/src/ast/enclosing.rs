@@ -333,7 +333,7 @@ pub(crate) fn attach_definition_previews(
         if defs.is_empty() {
             continue;
         }
-        defs.sort_by_key(|(start, _, _)| *start);
+        defs.sort_by_key(|(start, end, line)| (*start, *end, line.line_number));
         let entry = caches.entry(&file.abs_path, query.encoding);
         let source = entry
             .source
@@ -350,7 +350,13 @@ pub(crate) fn attach_definition_previews(
         } else {
             file.file.clone()
         };
+        let mut prev_def_span: Option<(usize, usize)> = None;
         for (start, end, line) in defs {
+            if prev_def_span == Some((start, end)) {
+                line.definition = None;
+                continue;
+            }
+            prev_def_span = Some((start, end));
             let locator = format!(
                 "read_slices {}",
                 serde_json::json!({

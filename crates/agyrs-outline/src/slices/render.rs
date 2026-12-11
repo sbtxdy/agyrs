@@ -1,4 +1,4 @@
-use super::fallback::{SkeletonSource, format_skeleton_resume_hint, render_symbol_skeleton};
+use super::fallback::{SkeletonCaps, SkeletonSource, render_symbol_skeleton};
 use super::window::Window;
 use agyrs_core::budget::{
     MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, compute_floored_water_fill_budgets,
@@ -47,10 +47,31 @@ impl Entry<'_> {
 
 #[derive(Clone, Copy)]
 enum LocKind {
-    SliceMid { line: usize, total_lines: usize },
-    SliceOmitted { line: usize },
+    SliceMid {
+        line: usize,
+        total_lines: usize,
+        range_end: Option<usize>,
+    },
+    SliceOmitted {
+        line: usize,
+        range_end: Option<usize>,
+    },
     ErrorOmitted,
     ErrorMid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TruncationMode {
+    None,
+    FullHintOnly,
+    AllowCompact,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteTier {
+    Rich,
+    FullHint,
+    Compact,
 }
 
 impl LocKind {
@@ -85,99 +106,146 @@ struct Writer<'a> {
     byte_cap: usize,
     char_cap: usize,
     boundaries: Vec<Boundary<'a>>,
-    allow_truncation: bool,
+    truncation: TruncationMode,
 }
 
 impl FileResult {
-    fn resume_hint(&self, start: usize, end: usize) -> String {
-        let slice =
-            |path: &str| serde_json::json!({ "path": path, "start_line": start, "end_line": end });
+    pub(super) fn resume_hint(&self, start: usize, end: usize) -> String {
+        let format_slice = |path: &str| {
+            let quoted = serde_json::to_string(path).unwrap_or_else(|_| format!("{path:?}"));
+            format!(r#"{{"path":{quoted},"start_line":{start},"end_line":{end}}}"#)
+        };
         if let Some((path, encoding)) = &self.encoded_source {
-            let request = serde_json::json!({ "encoding": encoding, "slices": [slice(path)] });
-            format!("[resume request: {request}]")
+            let quoted_enc =
+                serde_json::to_string(encoding).unwrap_or_else(|_| format!("{encoding:?}"));
+            let slice = format_slice(path);
+            format!(r#"[resume request: {{"encoding":{quoted_enc},"slices":[{slice}]}}]"#)
         } else {
-            format!("[resume slice: {}]", slice(&self.display))
+            format!("[resume slice: {}]", format_slice(&self.display))
         }
     }
 
-    fn compact_encoded_hint(&self, input: usize, start: usize, end: usize) -> Option<String> {
+    pub(super) fn compact_encoded_hint(
+        &self,
+        input: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<String> {
         self.encoded_source.as_ref().map(|(_, encoding)| {
             format!("[slices[{input}]: L{start}-L{end}; top-level encoding={encoding}]")
         })
     }
 }
 
-fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
+fn format_compact_slice_notes(
+    file: &FileResult,
+    order: usize,
+    rem: usize,
+    line: usize,
+    resume_end: usize,
+    prefix: &str,
+) -> Vec<String> {
+    if let Some(compact) = file.compact_encoded_hint(order, line, resume_end) {
+        vec![format!("{prefix}{compact}")]
+    } else if rem == 0 {
+        vec![format!("{prefix}[slices[{order}]: L{line}-L{resume_end}]")]
+    } else {
+        vec![
+            format!("{prefix}[slices[{order}]: L{line}-L{resume_end}; +{rem} more]"),
+            format!("{prefix}[slices[{order}]: L{line}-L{resume_end}]"),
+        ]
+    }
+}
+
+fn format_slice_notes(
+    file: &FileResult,
+    loc: Location<'_>,
+    prefix: &str,
+    tier: NoteTier,
+) -> Vec<String> {
     let rem = loc.remaining_after;
     let plural = if rem == 1 { "" } else { "s" };
     match loc.kind {
-        LocKind::SliceMid { line, total_lines } => {
+        LocKind::SliceMid {
+            line,
+            total_lines,
+            range_end,
+        } => {
             let last = line.saturating_sub(1);
-            if rem == 0 {
-                vec![
-                    format!(
-                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from start_line={line}]",
-                        loc.path
-                    ),
-                    format!(
-                        "{prefix}[slices[{}]: continue from start_line={line}]",
-                        loc.order
-                    ),
-                ]
-            } else {
-                vec![
-                    format!(
-                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from start_line={line}; {rem} more slice{plural} omitted]",
-                        loc.path
-                    ),
-                    format!(
-                        "{prefix}[{} truncated at L{last}/{total_lines}; continue from start_line={line}; +{rem} more]",
-                        loc.path
-                    ),
-                    format!(
-                        "{prefix}[slices[{}]: continue from start_line={line}; +{rem} more]",
-                        loc.order
-                    ),
-                    format!(
-                        "{prefix}[slices[{}]: continue from start_line={line}]",
-                        loc.order
-                    ),
-                ]
+            let resume_end = range_end.unwrap_or(total_lines);
+            match tier {
+                NoteTier::Rich => {
+                    let resume = file.resume_hint(line, resume_end);
+                    if rem == 0 {
+                        vec![format!(
+                            "{prefix}[{} truncated at L{last}/{total_lines}] {resume}",
+                            file.display
+                        )]
+                    } else {
+                        vec![
+                            format!(
+                                "{prefix}[{} truncated at L{last}/{total_lines}; {rem} more slice{plural} omitted] {resume}",
+                                file.display
+                            ),
+                            format!(
+                                "{prefix}[{} truncated at L{last}/{total_lines}; +{rem} more] {resume}",
+                                file.display
+                            ),
+                            format!(
+                                "{prefix}[{} truncated at L{last}/{total_lines}] {resume}",
+                                file.display
+                            ),
+                        ]
+                    }
+                }
+                NoteTier::FullHint => {
+                    vec![format!("{prefix}{}", file.resume_hint(line, resume_end))]
+                }
+                NoteTier::Compact => {
+                    format_compact_slice_notes(file, loc.order, rem, line, resume_end, prefix)
+                }
             }
         }
-        LocKind::SliceOmitted { line } => {
-            if rem == 0 {
-                vec![
-                    format!(
-                        "{prefix}[{} omitted for budget; continue from start_line={line}]",
-                        loc.path
-                    ),
-                    format!(
-                        "{prefix}[slices[{}]: continue from start_line={line}]",
-                        loc.order
-                    ),
-                ]
-            } else {
-                vec![
-                    format!(
-                        "{prefix}[{} omitted for budget; continue from start_line={line}; {rem} more slice{plural} omitted]",
-                        loc.path
-                    ),
-                    format!(
-                        "{prefix}[{} omitted for budget; continue from start_line={line}; +{rem} more]",
-                        loc.path
-                    ),
-                    format!(
-                        "{prefix}[slices[{}]: continue from start_line={line}; +{rem} more]",
-                        loc.order
-                    ),
-                    format!(
-                        "{prefix}[slices[{}]: continue from start_line={line}]",
-                        loc.order
-                    ),
-                ]
+        LocKind::SliceOmitted { line, range_end } => {
+            let resume_end = range_end.unwrap_or(file.lines);
+            match tier {
+                NoteTier::Rich => {
+                    let resume = file.resume_hint(line, resume_end);
+                    if rem == 0 {
+                        vec![
+                            format!("{prefix}[{} omitted for budget] {resume}", file.display),
+                            format!("{prefix}{resume}"),
+                        ]
+                    } else {
+                        vec![
+                            format!(
+                                "{prefix}[{} omitted for budget; {rem} more slice{plural} omitted] {resume}",
+                                file.display
+                            ),
+                            format!(
+                                "{prefix}[{} omitted for budget; +{rem} more] {resume}",
+                                file.display
+                            ),
+                            format!("{prefix}{resume}"),
+                        ]
+                    }
+                }
+                NoteTier::FullHint => {
+                    vec![format!("{prefix}{}", file.resume_hint(line, resume_end))]
+                }
+                NoteTier::Compact => {
+                    format_compact_slice_notes(file, loc.order, rem, line, resume_end, prefix)
+                }
             }
         }
+        LocKind::ErrorOmitted | LocKind::ErrorMid => Vec::new(),
+    }
+}
+
+fn format_error_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
+    let rem = loc.remaining_after;
+    let plural = if rem == 1 { "" } else { "s" };
+    match loc.kind {
         LocKind::ErrorOmitted => {
             if rem == 0 {
                 vec![
@@ -224,6 +292,7 @@ fn format_truncation_notes(loc: Location<'_>, prefix: &str) -> Vec<String> {
                 ]
             }
         }
+        LocKind::SliceMid { .. } | LocKind::SliceOmitted { .. } => Vec::new(),
     }
 }
 
@@ -248,26 +317,26 @@ impl<'a> Writer<'a> {
     }
 
     fn truncate(self, entries: &[Entry<'_>], loc: Location<'a>) -> Option<String> {
-        if !self.allow_truncation {
+        if self.truncation == TruncationMode::None {
             return None;
         }
-        let has_encoded = entries
-            .iter()
-            .any(|e| matches!(e, Entry::Slice(file, _, _, _) if file.encoded_source.is_some()));
-        if has_encoded {
-            if let Some(full) = self.clone().truncate_pass(entries, loc, false) {
-                return Some(full);
-            }
-            return self.truncate_pass(entries, loc, true);
+        if let Some(rich) = self.clone().truncate_pass(entries, loc, NoteTier::Rich) {
+            return Some(rich);
         }
-        self.truncate_pass(entries, loc, true)
+        if let Some(full) = self.clone().truncate_pass(entries, loc, NoteTier::FullHint) {
+            return Some(full);
+        }
+        if self.truncation == TruncationMode::AllowCompact {
+            return self.truncate_pass(entries, loc, NoteTier::Compact);
+        }
+        None
     }
 
     fn truncate_pass(
         mut self,
         entries: &[Entry<'_>],
         mut loc: Location<'a>,
-        allow_compact_encoded: bool,
+        tier: NoteTier,
     ) -> Option<String> {
         loop {
             if loc.kind.is_omitted() {
@@ -289,20 +358,9 @@ impl<'a> Writer<'a> {
                 return None;
             }
             let prefix = if self.output.is_empty() { "" } else { "\n" };
-            let notes = match (entries[loc.entry_idx], loc.kind) {
-                (
-                    Entry::Slice(file, w, input, _),
-                    LocKind::SliceMid { line, .. } | LocKind::SliceOmitted { line },
-                ) if w.has_symbol() || file.encoded_source.is_some() => {
-                    let mut notes = vec![format!("{prefix}{}", file.resume_hint(line, w.end))];
-                    if allow_compact_encoded
-                        && let Some(compact) = file.compact_encoded_hint(input, line, w.end)
-                    {
-                        notes.push(format!("{prefix}{compact}"));
-                    }
-                    notes
-                }
-                _ => format_truncation_notes(loc, prefix),
+            let notes = match entries[loc.entry_idx] {
+                Entry::Slice(file, _, _, _) => format_slice_notes(file, loc, prefix, tier),
+                Entry::Error(_, _) => format_error_notes(loc, prefix),
             };
             let next_hint = format_remaining_slices_hint(entries, loc.entry_idx);
             let next_hint_chars = next_hint.as_deref().map_or(0, |h| h.chars().count());
@@ -340,7 +398,7 @@ impl<'a> Writer<'a> {
                 }
             }
             let Some(boundary) = self.boundaries.pop() else {
-                if !allow_compact_encoded {
+                if tier != NoteTier::Compact {
                     return None;
                 }
                 let fallback = notes.last().map(String::as_str).unwrap_or("");
@@ -428,7 +486,7 @@ pub(super) fn render_with_options(
     entries.sort_by_key(|entry| entry.order());
     let bytes = bytes.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 2);
     if entries.len() > 1 {
-        if let Some(full) = render_whole_lines(&entries, chars, bytes, false) {
+        if let Some(full) = render_whole_lines(&entries, chars, bytes, TruncationMode::None) {
             return (full, false);
         }
         if let Some(fair) = render_fair(&entries, file_skeletons, chars, bytes, skeleton_fallback) {
@@ -437,17 +495,22 @@ pub(super) fn render_with_options(
         return (render_page(&entries, chars, bytes), true);
     }
     if entries.len() == 1 {
-        if let Some(full) = render_whole_lines(&entries, chars, bytes, false) {
+        if let Some(full) = render_whole_lines(&entries, chars, bytes, TruncationMode::None) {
             return (full, false);
         }
         if skeleton_fallback
-            && let Entry::Slice(file, w, _, file_idx) = entries[0]
+            && let Entry::Slice(file, w, input, file_idx) = entries[0]
             && w.has_symbol()
         {
             let skel = file_skeletons.get(file_idx).and_then(Option::as_ref);
-            if let Some(out) =
-                render_symbol_skeleton(file, w, skel, &single_header(file, w), chars, bytes)
-            {
+            if let Some(out) = render_symbol_skeleton(
+                file,
+                w,
+                input,
+                skel,
+                &single_header(file, w),
+                SkeletonCaps { chars, bytes },
+            ) {
                 return (out, true);
             }
         }
@@ -456,8 +519,8 @@ pub(super) fn render_with_options(
 }
 
 fn render_page(entries: &[Entry<'_>], chars: usize, bytes: usize) -> String {
-    render_whole_lines(entries, chars, bytes, true)
-        .or_else(|| render_first_prefix(entries, chars, bytes))
+    render_whole_lines(entries, chars, bytes, TruncationMode::AllowCompact)
+        .or_else(|| render_first_prefix(entries, chars, bytes, true))
         .unwrap_or_else(|| {
             let hint = format!("Output budget too small ({bytes} bytes, {chars} chars); increase max_chars or the inline byte limit.");
             slice_safe_chars(wire_prefix(&hint, bytes), chars).to_owned()
@@ -481,20 +544,11 @@ fn render_fair(
     let mut hints = Vec::new();
     for entry in entries {
         let one = std::slice::from_ref(entry);
-        let complete = render_whole_lines(one, chars, bytes, false);
+        let complete = render_whole_lines(one, chars, bytes, TruncationMode::None);
         raw_chars.push(complete.as_ref().map_or(chars, |s| s.chars().count()));
         raw_bytes.push(complete.as_deref().map_or(bytes, wire_bytes));
         let hint = match entry {
-            Entry::Slice(file, w, _, _) if skeleton_fallback && w.has_symbol() => {
-                format_skeleton_resume_hint(&file.display, w.start, w.end)
-            }
-            Entry::Slice(file, w, _, _) if file.encoded_source.is_some() || w.has_symbol() => {
-                file.resume_hint(w.start, w.end)
-            }
-            Entry::Slice(file, w, _, _) => format!(
-                "[{}: continue from start_line={}, end_line={}]",
-                file.display, w.start, w.end
-            ),
+            Entry::Slice(file, w, _, _) => file.resume_hint(w.start, w.end),
             Entry::Error(err, _) => format!("[{}: error omitted for budget]", err.display),
         };
         hints.push(hint);
@@ -523,20 +577,32 @@ fn render_fair(
     {
         let one = std::slice::from_ref(entry);
         let page = if skeleton_fallback
-            && let Entry::Slice(file, w, _, file_idx) = *entry
+            && let Entry::Slice(file, w, input, file_idx) = *entry
             && w.has_symbol()
         {
-            if let Some(full) = render_whole_lines(one, char_cap, byte_cap, false) {
+            if let Some(full) = render_whole_lines(one, char_cap, byte_cap, TruncationMode::None) {
                 Some(full)
             } else {
                 let skel = file_skeletons.get(file_idx).and_then(Option::as_ref);
-                render_symbol_skeleton(file, w, skel, &single_header(file, w), char_cap, byte_cap)
-                    .or_else(|| render_whole_lines(one, char_cap, byte_cap, true))
-                    .or_else(|| render_first_prefix(one, char_cap, byte_cap))
+                render_symbol_skeleton(
+                    file,
+                    w,
+                    input,
+                    skel,
+                    &single_header(file, w),
+                    SkeletonCaps {
+                        chars: char_cap,
+                        bytes: byte_cap,
+                    },
+                )
+                .or_else(|| {
+                    render_whole_lines(one, char_cap, byte_cap, TruncationMode::FullHintOnly)
+                })
+                .or_else(|| render_first_prefix(one, char_cap, byte_cap, false))
             }
         } else {
-            render_whole_lines(one, char_cap, byte_cap, true)
-                .or_else(|| render_first_prefix(one, char_cap, byte_cap))
+            render_whole_lines(one, char_cap, byte_cap, TruncationMode::FullHintOnly)
+                .or_else(|| render_first_prefix(one, char_cap, byte_cap, false))
         };
         has_content |= page.is_some();
         let section = page.unwrap_or(hint);
@@ -583,28 +649,39 @@ fn next_slice_suffixes(
     window: &Window,
     input: usize,
     extra: usize,
+    allow_compact: bool,
 ) -> Vec<String> {
-    if let Some(compact) = file.compact_encoded_hint(input, window.start, window.end) {
-        return vec![
-            format!("]\n{}", file.resume_hint(window.start, window.end)),
-            format!("]\n{compact}"),
-        ];
-    }
+    let resume = file.resume_hint(window.start, window.end);
     let mut suffixes = Vec::new();
     if extra > 0 {
-        suffixes.push(format!(
-            "; continue slices[{input}] from start_line={} (+{extra} more)]",
-            window.start
-        ));
+        suffixes.push(format!("; +{extra} more]\n{resume}"));
     }
-    suffixes.push(format!(
-        "; continue slices[{input}] from start_line={}]",
-        window.start
-    ));
+    suffixes.push(format!("]\n{resume}"));
+    if allow_compact {
+        if let Some(compact) = file.compact_encoded_hint(input, window.start, window.end) {
+            suffixes.push(format!("]\n{compact}"));
+        } else {
+            if extra > 0 {
+                suffixes.push(format!(
+                    "; +{extra} more]\n[slices[{input}]: L{}-L{}]",
+                    window.start, window.end
+                ));
+            }
+            suffixes.push(format!(
+                "]\n[slices[{input}]: L{}-L{}]",
+                window.start, window.end
+            ));
+        }
+    }
     suffixes
 }
 
-fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Option<String> {
+fn render_first_prefix(
+    entries: &[Entry<'_>],
+    chars: usize,
+    bytes: usize,
+    allow_compact: bool,
+) -> Option<String> {
     let &first = entries.first()?;
     let remaining = entries.len().saturating_sub(1);
     let more_suffix = if remaining > 0 {
@@ -629,16 +706,21 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
                 .max(row.map_or(0, |r| r.chars().count()));
             let mut suffixes = Vec::new();
             if line < window.end {
-                if window.has_symbol() || file.encoded_source.is_some() {
-                    suffixes.push(format!("]\n{}", file.resume_hint(line + 1, window.end)));
+                let resume = file.resume_hint(line + 1, window.end);
+                if let Some(more) = &more_suffix {
+                    suffixes.push(format!("{more}]\n{resume}"));
                 }
-                if let Some(compact) = file.compact_encoded_hint(input, line + 1, window.end) {
-                    suffixes.push(format!("]\n{compact}"));
-                } else {
-                    if let Some(more) = &more_suffix {
-                        suffixes.push(format!("; continue from start_line={}{more}]", line + 1));
+                suffixes.push(format!("]\n{resume}"));
+                if allow_compact {
+                    if let Some(compact) = file.compact_encoded_hint(input, line + 1, window.end) {
+                        suffixes.push(format!("]\n{compact}"));
+                    } else {
+                        suffixes.push(format!(
+                            "]\n[slices[{input}]: L{}-L{}]",
+                            line + 1,
+                            window.end
+                        ));
                     }
-                    suffixes.push(format!("; continue from start_line={}]", line + 1));
                 }
             } else if let Some(next) = entries.get(1) {
                 match next {
@@ -648,6 +730,7 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
                             next_win,
                             *next_input,
                             entries.len() - 2,
+                            allow_compact,
                         );
                     }
                     Entry::Error(_, _) => {
@@ -666,7 +749,13 @@ fn render_first_prefix(entries: &[Entry<'_>], chars: usize, bytes: usize) -> Opt
             let prefix = format!("== {} ==\nERROR: ", err.display);
             let mut suffixes = Vec::new();
             if let Some(Entry::Slice(next_file, next_win, next_input, _)) = entries.get(1) {
-                suffixes = next_slice_suffixes(next_file, next_win, *next_input, entries.len() - 2);
+                suffixes = next_slice_suffixes(
+                    next_file,
+                    next_win,
+                    *next_input,
+                    entries.len() - 2,
+                    allow_compact,
+                );
             } else if let Some(more) = &more_suffix {
                 suffixes.push(format!("{more}]"));
                 suffixes.push("]".to_string());
@@ -719,7 +808,7 @@ fn render_whole_lines(
     entries: &[Entry<'_>],
     chars: usize,
     bytes: usize,
-    allow_truncation: bool,
+    truncation: TruncationMode,
 ) -> Option<String> {
     let mut writer = Writer {
         output: String::new(),
@@ -728,7 +817,7 @@ fn render_whole_lines(
         byte_cap: bytes,
         char_cap: chars,
         boundaries: Vec::new(),
-        allow_truncation,
+        truncation,
     };
     let mut has_output = false;
     let mut previous_slice_file: Option<&str> = None;
@@ -736,12 +825,16 @@ fn render_whole_lines(
         let remaining_after = entries.len() - 1 - entry_idx;
         match entry {
             Entry::Slice(file, w, input, _) => {
+                let range_end = (w.end < file.lines).then_some(w.end);
                 let base_loc = Location {
                     path: &file.display,
                     order: *input,
                     entry_idx,
                     remaining_after,
-                    kind: LocKind::SliceOmitted { line: w.start },
+                    kind: LocKind::SliceOmitted {
+                        line: w.start,
+                        range_end,
+                    },
                 };
                 let mut header = String::new();
                 if entries.len() == 1 {
@@ -772,11 +865,15 @@ fn render_whole_lines(
                     let number = w.start + index;
                     let line = format!("\n{}{row}", row_prefix(w, number));
                     let kind = if index == 0 {
-                        LocKind::SliceOmitted { line: number }
+                        LocKind::SliceOmitted {
+                            line: number,
+                            range_end,
+                        }
                     } else {
                         LocKind::SliceMid {
                             line: number,
                             total_lines: file.lines,
+                            range_end,
                         }
                     };
                     let loc = Location { kind, ..base_loc };
@@ -787,11 +884,15 @@ fn render_whole_lines(
                 let next = w.start + w.rows.len();
                 if next <= w.end {
                     let kind = if w.rows.is_empty() {
-                        LocKind::SliceOmitted { line: next }
+                        LocKind::SliceOmitted {
+                            line: next,
+                            range_end,
+                        }
                     } else {
                         LocKind::SliceMid {
                             line: next,
                             total_lines: file.lines,
+                            range_end,
                         }
                     };
                     return writer.truncate(entries, Location { kind, ..base_loc });

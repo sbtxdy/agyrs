@@ -226,9 +226,10 @@ impl SearchQuery {
 }
 
 impl SearchQuery {
-    /// Path-only classification; inline test modules remain in ordinary source files.
-    pub(crate) fn includes_test_path(&self, root: &Path, relative: &str) -> bool {
-        !self.exclude_tests || agyrs_core::lang::test_base(&root.join(relative)).is_none()
+    /// Path-only classification using workspace-relative paths; inline test modules remain
+    /// in ordinary source files, and ancestor directories above `cwd` do not trigger exclusion.
+    pub(crate) fn includes_test_path(&self, relative: &str) -> bool {
+        !self.exclude_tests || agyrs_core::lang::test_base(Path::new(relative)).is_none()
     }
 
     pub fn has_ast_filters(&self) -> bool {

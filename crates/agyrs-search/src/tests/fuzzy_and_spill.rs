@@ -352,3 +352,175 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
         );
     }
 }
+
+#[tokio::test]
+async fn batch_search_spill_respects_explicit_max_chars_and_preserves_truncated_summary() {
+    let ws = TempWorkspace::new("batch-spill-max-chars");
+    for idx in 0..45 {
+        ws.write_file(
+            &format!("src/item_{idx:02}.rs"),
+            &format!("pub fn spill_char_budget_marker_{idx:02}() {{}}\n"),
+        );
+    }
+
+    let max_chars = 600;
+    let cfg = ToolRuntimeConfig {
+        inline_max_bytes: 9_800,
+        spill_enabled: true,
+        spill_max_chars: 32_000,
+        ..ToolRuntimeConfig::default()
+    };
+    let out = run_batch_search(
+        json!({
+            "max_chars": max_chars,
+            "queries": [
+                { "type": "text", "pattern": "spill_char_budget_marker", "max_results": 50 }
+            ]
+        }),
+        &ws.root,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.chars().count() <= max_chars && out.text.len() <= cfg.inline_max_bytes,
+        "output exceeded explicit max_chars={max_chars} (chars={}, bytes={}):\n{}",
+        out.text.chars().count(),
+        out.text.len(),
+        out.text
+    );
+
+    if resolve_plugin_data_dir().is_some() {
+        let spilled_path = extract_spill_path(&out.text).expect("extract spilled path");
+        let _cleanup = SpillFileGuard(Some(spilled_path));
+        assert!(
+            out.text.contains("[truncated:"),
+            "expected preserved truncation summary line alongside spill footer:\n{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("[full output spilled ("),
+            "expected spill footer:\n{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn fuzzy_leading_single_slash_anchors_root_top_level_cold_and_hot() {
+    let ws = TempWorkspace::new("fuzzy-root-slash");
+    ws.write_file("worker.rs", "pub fn top() {}\n");
+    ws.write_file("worker_extra.rs", "pub fn extra() {}\n");
+    ws.write_file("src/worker.rs", "pub fn nested() {}\n");
+    ws.write_file("src/nested/worker.rs", "pub fn deep() {}\n");
+
+    let queries = json!({
+        "queries": [
+            { "type": "fuzzy", "pattern": "/worker.rs" },
+            { "type": "fuzzy", "pattern": "/worker" },
+            { "type": "fuzzy", "pattern": "/worker.rs", "path": "src" },
+            { "type": "fuzzy", "pattern": "/src/worker.rs" }
+        ]
+    });
+
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let cold = run_batch_search(
+        queries.clone(),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(hot_engine()));
+    let _warm = run_batch_search(queries.clone(), &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+    let hot = run_batch_search(queries, &ws.root, hot_cfg, analyzer).await;
+
+    assert!(!cold.is_error, "{}", cold.text);
+    assert!(!hot.is_error, "{}", hot.text);
+    assert_eq!(cold.text, hot.text, "cold/hot leading-slash mismatch");
+
+    let bodies: Vec<Vec<&str>> = hot
+        .text
+        .split("## Query ")
+        .skip(1)
+        .map(|sec| {
+            sec.split_once('\n')
+                .map_or("", |(_, b)| b)
+                .trim()
+                .lines()
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        bodies[0],
+        vec!["worker.rs", "worker_extra.rs"],
+        "q1:\n{}",
+        hot.text
+    );
+    assert_eq!(
+        bodies[1],
+        vec!["worker.rs", "worker_extra.rs"],
+        "q2:\n{}",
+        hot.text
+    );
+    assert_eq!(bodies[2], vec!["src/worker.rs"], "q3:\n{}", hot.text);
+    assert_eq!(
+        bodies[3].first().copied(),
+        Some("src/worker.rs"),
+        "q4:\n{}",
+        hot.text
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn indexed_fuzzy_direct_call_aligns_windows_mismatched_subdir_casing() {
+    static WIN_FUZZY_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = WIN_FUZZY_ENGINE.get_or_init(WorkspaceEngine::new_default);
+
+    let ws = TempWorkspace::new("indexed-fuzzy-win-case");
+    ws.write_file("crates/core/worker.rs", "pub fn w() {}\n");
+    ws.write_file("other/worker.rs", "pub fn o() {}\n");
+
+    let repo = engine.get_or_create_repo(&ws.root);
+    repo.sync_if_needed(false);
+
+    let mut q = crate::SearchQuery::new(crate::SearchQueryType::Fuzzy, "worker");
+    q.path = Some("Crates/Core".to_string());
+    let budget = crate::parse::types::QueryBudget::from_timeout_secs(10);
+    let search_root = ws.root.join("Crates/Core");
+
+    let with_pre = crate::scan::indexed::try_run_indexed_fuzzy(
+        &q,
+        &search_root,
+        &ws.root,
+        &budget,
+        engine,
+        Some(&repo),
+        Some("Crates/Core"),
+    )
+    .expect("direct indexed_fuzzy with unaligned pre_sub_prefix should hit warm index")
+    .expect("ok");
+    assert!(
+        with_pre.contains("worker.rs") && !with_pre.contains("other/worker.rs"),
+        "{with_pre}"
+    );
+
+    let direct = crate::scan::indexed::try_run_indexed_fuzzy(
+        &q,
+        &search_root,
+        &ws.root,
+        &budget,
+        engine,
+        None,
+        None,
+    )
+    .expect("direct indexed_fuzzy without pre-sync should hit warm index")
+    .expect("ok");
+    assert!(
+        direct.contains("worker.rs") && !direct.contains("other/worker.rs"),
+        "{direct}"
+    );
+}
