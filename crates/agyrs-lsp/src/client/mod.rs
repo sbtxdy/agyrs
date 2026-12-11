@@ -1,12 +1,13 @@
+mod diagnostics;
+
 use crate::client_ready::{
-    self, ProgressSettle, PublishedDiagWait, StartCancelToken, build_initialize_params,
-    indexing_timeout,
+    self, ProgressSettle, StartCancelToken, build_initialize_params, indexing_timeout,
 };
-use crate::diag_parse::{parse_diagnostics_for_file, parse_reference_locations, to_lsp_col};
+use crate::diag_parse::{parse_reference_locations, to_lsp_col};
 use crate::edit_plan::{DocumentRevision, WorkspaceEdit, workspace_edit_to_plan};
 use crate::position::PositionEncoding;
 use crate::transport::LspTransport;
-use crate::types::{LspDetectedServer, LspDiagnostic, LspError, LspLocation, LspRenamePlan};
+use crate::types::{LspDetectedServer, LspError, LspLocation, LspRenamePlan};
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
@@ -15,7 +16,7 @@ use agyrs_core::rev::content_rev;
 use agyrs_core::workspace::FileFingerprint;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -49,6 +50,16 @@ struct OpenDocState {
     mtime_ns: i128,
     rev: String,
     diagnostics_floor: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SyncedDoc {
+    path: PathBuf,
+    uri: String,
+    version: i64,
+    raw_content: String,
+    before_seq: u64,
+    target_changed: bool,
 }
 
 // The reader tasks own the transport too. Dropping the initialize future alone
@@ -191,11 +202,11 @@ impl LspClient {
     }
 
     /// Synchronizes target document and resyncs other open docs, returning
-    /// `(uri, version, text, before_seq, target_changed, others_changed)`.
+    /// `(synced, others_changed)`.
     async fn sync_target_and_other_open_docs(
         &self,
         path: &Path,
-    ) -> Result<(String, i64, String, u64, bool, bool), LspError> {
+    ) -> Result<(SyncedDoc, bool), LspError> {
         let _guard = self.doc_sync_lock.lock().await;
         let canon = canonicalize_best_effort(path);
         let prev_target = self
@@ -209,21 +220,92 @@ impl LspClient {
             .as_ref()
             .is_none_or(|(prev_uri, prev_ver)| prev_uri != &uri || *prev_ver != version);
         Ok((
-            uri,
-            version,
-            raw_content,
-            before_seq,
-            target_changed,
+            SyncedDoc {
+                path: canon,
+                uri,
+                version,
+                raw_content,
+                before_seq,
+                target_changed,
+            },
             others_changed,
         ))
     }
 
+    /// Synchronizes non-batch open docs once, then synchronizes every path in `paths`.
+    /// Returns `(per_file_synced, others_changed, any_existing_batch_doc_mutated)`.
+    async fn sync_batch_open_docs(
+        &self,
+        paths: &[PathBuf],
+    ) -> (Vec<Result<SyncedDoc, LspError>>, bool, bool) {
+        let _guard = self.doc_sync_lock.lock().await;
+        let canonicals: Vec<(PathBuf, String)> = paths
+            .iter()
+            .map(|p| {
+                let canon = canonicalize_best_effort(p);
+                let key = open_doc_key(&canon);
+                (canon, key)
+            })
+            .collect();
+        let exclude_keys: HashSet<String> = canonicals.iter().map(|(_, k)| k.clone()).collect();
+        let others_changed = self.resync_other_open_docs_excluding(&exclude_keys).await;
+
+        let batch_seq_before = self.transport.diagnostic_sequence();
+        let mut any_existing_mutated = false;
+        let mut synced_by_key: HashMap<String, SyncedDoc> =
+            HashMap::with_capacity(exclude_keys.len());
+        let mut results = Vec::with_capacity(paths.len());
+
+        for (canon, doc_key) in canonicals {
+            if let Some(existing) = synced_by_key.get(&doc_key) {
+                results.push(Ok(existing.clone()));
+                continue;
+            }
+            let prev_target = self
+                .open_docs
+                .lock()
+                .get(&doc_key)
+                .map(|d| (d.uri.clone(), d.version));
+            match self.sync_document_inner(&canon).await {
+                Ok((uri, version, raw_content, before_seq)) => {
+                    let target_changed = prev_target.as_ref().is_none_or(|(prev_uri, prev_ver)| {
+                        prev_uri != &uri || *prev_ver != version
+                    });
+                    if prev_target.is_some() && target_changed {
+                        any_existing_mutated = true;
+                    }
+                    let doc = SyncedDoc {
+                        path: canon,
+                        uri,
+                        version,
+                        raw_content,
+                        before_seq,
+                        target_changed,
+                    };
+                    synced_by_key.insert(doc_key, doc.clone());
+                    results.push(Ok(doc));
+                }
+                Err(err) => results.push(Err(err)),
+            }
+        }
+
+        if any_existing_mutated {
+            self.record_workspace_change(batch_seq_before);
+        }
+        (results, others_changed, any_existing_mutated)
+    }
+
     async fn resync_other_open_docs_inner(&self, exclude_canon: &Path) -> bool {
-        let exclude_key = open_doc_key(exclude_canon);
+        let mut exclude = HashSet::with_capacity(1);
+        exclude.insert(open_doc_key(exclude_canon));
+        self.resync_other_open_docs_excluding(&exclude).await
+    }
+
+    async fn resync_other_open_docs_excluding(&self, exclude_keys: &HashSet<String>) -> bool {
         let other_open: Vec<PathBuf> = {
             let docs = self.open_docs.lock();
             docs.iter()
-                .filter(|(k, _)| k.as_str() != exclude_key)
+                .filter(|(k, _)| !exclude_keys.contains(k.as_str()))
                 .map(|(_, doc)| doc.path.clone())
                 .collect()
         };
@@ -570,130 +652,6 @@ impl LspClient {
         .await
     }
 
-    pub async fn diagnostics(
-        &self,
-        path: &Path,
-        timeout: Duration,
-    ) -> Result<Vec<LspDiagnostic>, LspError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let (uri, version, raw_content, before_seq, target_changed, others_changed) =
-            self.sync_target_and_other_open_docs(path).await?;
-        let ready = self.wait_for_initial_ready(deadline).await?;
-        if self.active_progress_count() > 0 {
-            match self
-                .wait_for_progress_settle(deadline, Duration::from_millis(250))
-                .await?
-            {
-                ProgressSettle::TimedOut => {
-                    return Err(indexing_timeout("diagnostics", timeout));
-                }
-                ProgressSettle::Settled | ProgressSettle::IdleNoActivity => {}
-            }
-        }
-
-        let recent_ws_change_seq = if !target_changed {
-            let mark = *self.last_workspace_change.lock();
-            mark.and_then(|m| {
-                (others_changed || m.at.elapsed() <= RECENT_WORKSPACE_CHANGE_WINDOW)
-                    .then_some(m.diag_seq)
-            })
-        } else {
-            None
-        };
-
-        if self.caps.supports_pull_diagnostics
-            && let Some(diags) = self
-                .pull_diagnostics(path, &uri, &raw_content, deadline, timeout, ready)
-                .await?
-        {
-            return Ok(diags);
-        }
-
-        let published = client_ready::wait_for_published_diagnostics(
-            &self.transport,
-            &self.detected.server_name,
-            PublishedDiagWait {
-                uri: &uri,
-                version,
-                before_seq,
-                recent_ws_change_seq,
-                deadline,
-                timeout,
-            },
-        )
-        .await?;
-        Ok(parse_diagnostics_for_file(
-            path,
-            &published.raw_items,
-            Some(&raw_content),
-            self.caps.position_encoding,
-        ))
-    }
-
-    async fn pull_diagnostics(
-        &self,
-        path: &Path,
-        uri: &str,
-        raw_content: &str,
-        deadline: tokio::time::Instant,
-        timeout: Duration,
-        ready: bool,
-    ) -> Result<Option<Vec<LspDiagnostic>>, LspError> {
-        if !ready {
-            return Err(indexing_timeout("textDocument/diagnostic", timeout));
-        }
-        let params = json!({ "textDocument": { "uri": uri } });
-        for attempt in 0..2 {
-            let val = match self
-                .request_with_retry("textDocument/diagnostic", params.clone(), deadline, timeout)
-                .await
-            {
-                Ok(v) => v,
-                Err(LspError::Rpc { code: -32601, .. }) => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let Some(items) = val.get("items").and_then(|v| v.as_array()) else {
-                return Ok(None);
-            };
-            if self.active_progress_count() > 0 {
-                if attempt == 0 {
-                    match self
-                        .wait_for_progress_settle(deadline, Duration::from_millis(250))
-                        .await?
-                    {
-                        ProgressSettle::TimedOut => {
-                            return Err(indexing_timeout("textDocument/diagnostic", timeout));
-                        }
-                        ProgressSettle::IdleNoActivity => {
-                            if tokio::time::Instant::now() >= deadline {
-                                return Ok(Some(parse_diagnostics_for_file(
-                                    path,
-                                    items,
-                                    Some(raw_content),
-                                    self.caps.position_encoding,
-                                )));
-                            }
-                        }
-                        ProgressSettle::Settled => {
-                            if tokio::time::Instant::now() >= deadline {
-                                return Err(indexing_timeout("textDocument/diagnostic", timeout));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                return Err(indexing_timeout("textDocument/diagnostic", timeout));
-            }
-            return Ok(Some(parse_diagnostics_for_file(
-                path,
-                items,
-                Some(raw_content),
-                self.caps.position_encoding,
-            )));
-        }
-        Ok(None)
-    }
-
     pub async fn references(
         &self,
         path: &Path,
@@ -703,18 +661,18 @@ impl LspClient {
         timeout: Duration,
     ) -> Result<Vec<LspLocation>, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let (uri, _ver, raw_content, _, _, _) = self.sync_target_and_other_open_docs(path).await?;
+        let (synced, _) = self.sync_target_and_other_open_docs(path).await?;
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout("textDocument/references", timeout));
         }
         let lsp_col = to_lsp_col(
-            &raw_content,
+            &synced.raw_content,
             line0,
             utf8_byte_col0,
             self.caps.position_encoding,
         );
         let params = json!({
-            "textDocument": { "uri": uri },
+            "textDocument": { "uri": synced.uri },
             "position": { "line": line0, "character": lsp_col },
             "context": { "includeDeclaration": include_declaration }
         });

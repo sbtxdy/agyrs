@@ -14,6 +14,7 @@ mod types;
 pub use detect::{find_project_root, resolve_language_server};
 pub use manager::{LspManager, is_lsp_disabled};
 pub use types::{
-    LspDetectedServer, LspDiagnostic, LspDiagnosticSeverity, LspError, LspLanguage, LspLocation,
-    LspRenamePlan, LspServerState, LspServerStatusSnapshot, LspStatusSnapshot, LspWorkspaceFileOp,
+    LspDetectedServer, LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspError,
+    LspLanguage, LspLocation, LspRenamePlan, LspServerState, LspServerStatusSnapshot,
+    LspStatusSnapshot, LspWorkspaceFileOp,
 };

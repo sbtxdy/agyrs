@@ -441,7 +441,7 @@ pub(crate) fn build_initialize_params(detected: &LspDetectedServer, root_uri: &s
                 },
                 "publishDiagnostics": {
                     "versionSupport": true,
-                    "relatedInformation": false
+                    "relatedInformation": true
                 },
                 "diagnostic": {
                     "dynamicRegistration": false

@@ -10,7 +10,7 @@ use crate::types::{
 use agyrs_core::env_flags::env_var_is_truthy;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -328,6 +328,96 @@ impl LspManager {
             .diagnostics(file, timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT))
             .await?;
         Ok((server_name, diags))
+    }
+
+    /// Queries diagnostics for multiple files, batching per `(project_root, language)` client
+    /// to avoid O(N^2) open-document resyncs while strictly preserving input path order.
+    pub async fn diagnostics_for_files(
+        &self,
+        targets: &[(&Path, &Path)],
+        per_file_cap: Duration,
+        total_budget: Duration,
+    ) -> Vec<Result<(String, Vec<LspDiagnostic>), LspError>> {
+        type FileDiagResult = Result<(String, Vec<LspDiagnostic>), LspError>;
+
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let overall_deadline = tokio::time::Instant::now() + total_budget;
+        let mut results: Vec<Option<FileDiagResult>> = (0..targets.len()).map(|_| None).collect();
+
+        let mut group_order: Vec<(PathBuf, LspLanguage)> = Vec::new();
+        let mut groups: HashMap<(PathBuf, LspLanguage), Vec<(usize, PathBuf)>> = HashMap::new();
+        for (idx, &(file, boundary_root)) in targets.iter().enumerate() {
+            let Some(lang) = LspLanguage::from_path(file) else {
+                results[idx] = Some(Err(LspError::UnsupportedLanguage(
+                    file.display().to_string(),
+                )));
+                continue;
+            };
+            let project_root =
+                canonicalize_best_effort(&find_project_root(file, lang, boundary_root));
+            let key = (project_root, lang);
+            match groups.entry(key) {
+                Entry::Occupied(mut occ) => {
+                    occ.get_mut().push((idx, file.to_path_buf()));
+                }
+                Entry::Vacant(vac) => {
+                    group_order.push(vac.key().clone());
+                    vac.insert(vec![(idx, file.to_path_buf())]);
+                }
+            }
+        }
+
+        for key in group_order {
+            let Some(group_items) = groups.remove(&key) else {
+                continue;
+            };
+            let (project_root, lang) = key;
+            let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let err = LspError::Timeout {
+                    method: "diagnostics (shared batch budget exhausted)".to_string(),
+                    timeout_ms: crate::client_ready::timeout_ms(total_budget),
+                };
+                for (idx, _) in group_items {
+                    results[idx] = Some(Err(err.clone_for_batch()));
+                }
+                continue;
+            }
+            let client = match self
+                .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT.min(remaining))
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    for (idx, _) in group_items {
+                        results[idx] = Some(Err(err.clone_for_batch()));
+                    }
+                    continue;
+                }
+            };
+            let server_name = client.detected().server_name.clone();
+            let batch_paths: Vec<PathBuf> = group_items.iter().map(|(_, p)| p.clone()).collect();
+            let batch_res = client
+                .diagnostics_batch(&batch_paths, per_file_cap, overall_deadline, total_budget)
+                .await;
+            for ((idx, _), res) in group_items.into_iter().zip(batch_res) {
+                results[idx] = Some(res.map(|diags| (server_name.clone(), diags)));
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(LspError::Protocol {
+                        method: "diagnostics".to_string(),
+                        message: "Missing batch diagnostics slot".to_string(),
+                    })
+                })
+            })
+            .collect()
     }
 
     /// Queries semantic references at 0-based `(line0, utf8_byte_col0)` returning `(server_name, locations)`.

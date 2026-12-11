@@ -1,7 +1,8 @@
 use agyrs_lsp::{
-    LspDetectedServer, LspDiagnostic, LspDiagnosticSeverity, LspError, LspLanguage, LspLocation,
-    LspManager, LspRenamePlan, LspServerState, LspServerStatusSnapshot, LspStatusSnapshot,
-    LspWorkspaceFileOp, find_project_root, is_lsp_disabled, resolve_language_server,
+    LspDetectedServer, LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspError,
+    LspLanguage, LspLocation, LspManager, LspRenamePlan, LspServerState, LspServerStatusSnapshot,
+    LspStatusSnapshot, LspWorkspaceFileOp, find_project_root, is_lsp_disabled,
+    resolve_language_server,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -2395,6 +2396,607 @@ async fn non_npm_cmd_in_spaced_directory_launches_successfully() {
         .expect("spaced non-npm .cmd LSP must launch and return diagnostics");
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0].code.as_deref(), Some("TS999"));
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pull_empty_merges_fresh_push_flycheck_and_parses_related_information() {
+    let root = temp_dir("pull-push-related");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    let main_rs = src_dir.join("main.rs");
+    let helper_rs = src_dir.join("helper.rs");
+    let dup_rs = src_dir.join("dup.rs");
+    fs::write(&main_rs, "let 🦀 = 1;\nlet r = &data;\ndata.push(1);\n").expect("write main.rs");
+    fs::write(&helper_rs, "pub fn 中(x: &str) {}\n").expect("write helper.rs");
+    fs::write(&dup_rs, "fn dup() {}\n").expect("write dup.rs");
+
+    let cap_log = root.join("init_caps.txt");
+    let script = root.join("pull_push_related_lsp.mjs");
+    let helper_uri = agyrs_core::paths::path_to_file_uri(
+        &agyrs_core::paths::canonicalize_best_effort(&helper_rs),
+    )
+    .expect("helper uri");
+    let script_body = format!(
+        r#"
+import fs from "node:fs";
+const CAP_LOG = {cap_log_json};
+const HELPER_URI = {helper_uri_json};
+let buffer = Buffer.alloc(0);
+function send(msg) {{
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${{payload.length}}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}}
+function lowerDriveUri(u) {{
+  return u.replace(/^file:\/\/\/([A-Z]):\//, (_, d) => `file:///${{d.toLowerCase()}}:/`);
+}}
+process.stdin.on("data", (chunk) => {{
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {{
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {{
+      const relCap = Boolean(msg.params?.capabilities?.textDocument?.publishDiagnostics?.relatedInformation);
+      fs.writeFileSync(CAP_LOG, String(relCap), "utf8");
+      send({{
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {{
+          capabilities: {{
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            diagnosticProvider: {{ interFileDependencies: false, workspaceDiagnostics: false }},
+          }},
+        }},
+      }});
+    }} else if (msg.method === "textDocument/didOpen") {{
+      const td = msg.params.textDocument;
+      const pushUri = lowerDriveUri(td.uri);
+      if (td.uri.endsWith("/main.rs")) {{
+        send({{
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: {{
+            uri: pushUri,
+            version: td.version,
+            diagnostics: [
+              {{
+                range: {{ start: {{ line: 2, character: 0 }}, end: {{ line: 2, character: 4 }} }},
+                severity: 1,
+                code: "E0502",
+                source: "rustc",
+                message: "cannot borrow `data` as mutable\nmutable borrow occurs here",
+                relatedInformation: [
+                  {{
+                    location: {{ uri: "invalid://ignored", range: {{ start: {{ line: 0, character: 0 }}, end: {{ line: 0, character: 1 }} }} }},
+                    message: "bad uri"
+                  }},
+                  {{
+                    location: {{ uri: pushUri, range: {{ start: {{ line: 0, character: 6 }}, end: {{ line: 0, character: 7 }} }} }},
+                    message: "   "
+                  }},
+                  {{
+                    location: {{ uri: pushUri, range: {{ start: {{ line: 0, character: 6 }}, end: {{ line: 0, character: 7 }} }} }},
+                    message: "immutable borrow occurs here"
+                  }},
+                  {{
+                    location: {{ uri: lowerDriveUri(HELPER_URI), range: {{ start: {{ line: 0, character: 8 }}, end: {{ line: 0, character: 9 }} }} }},
+                    message: "helper borrow signature here"
+                  }}
+                ]
+              }},
+              {{
+                range: {{ start: {{ line: 1, character: 0 }}, end: {{ line: 1, character: 3 }} }},
+                severity: 2,
+                code: "clippy::needless_return",
+                source: "clippy",
+                message: "unneeded `return` statement"
+              }}
+            ]
+          }}
+        }});
+      }} else if (td.uri.endsWith("/dup.rs")) {{
+        send({{
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: {{
+            uri: pushUri,
+            version: td.version,
+            diagnostics: [
+              {{
+                range: {{ start: {{ line: 0, character: 0 }}, end: {{ line: 0, character: 2 }} }},
+                severity: 1,
+                code: "E0502",
+                source: "rustc",
+                message: "duplicate borrow error",
+                relatedInformation: [
+                  {{
+                    location: {{ uri: pushUri, range: {{ start: {{ line: 0, character: 0 }}, end: {{ line: 0, character: 2 }} }} }},
+                    message: "rich note from push"
+                  }}
+                ]
+              }}
+            ]
+          }}
+        }});
+      }}
+    }} else if (msg.method === "textDocument/diagnostic") {{
+      const uri = msg.params.textDocument.uri;
+      if (uri.endsWith("/dup.rs")) {{
+        send({{
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {{
+            kind: "full",
+            items: [
+              {{
+                range: {{ start: {{ line: 0, character: 0 }}, end: {{ line: 0, character: 2 }} }},
+                severity: 1,
+                code: "E0502",
+                message: "duplicate  borrow\nerror"
+              }}
+            ]
+          }}
+        }});
+      }} else {{
+        send({{ jsonrpc: "2.0", id: msg.id, result: {{ kind: "full", items: [] }} }});
+      }}
+    }} else if (msg.method === "shutdown") {{
+      send({{ jsonrpc: "2.0", id: msg.id, result: null }});
+    }} else if (msg.method === "exit") {{
+      process.exit(0);
+    }}
+  }}
+}});
+"#,
+        cap_log_json =
+            serde_json::to_string(&cap_log.to_string_lossy().into_owned()).expect("json"),
+        helper_uri_json = serde_json::to_string(&helper_uri).expect("json"),
+    );
+    fs::write(&script, script_body).expect("write script");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::Rust, script);
+    let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, ov);
+
+    let (_, diags) = mgr
+        .diagnostics_for_file(&main_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("pull+push merged diagnostics");
+    assert_eq!(
+        fs::read_to_string(&cap_log).unwrap_or_default(),
+        "true",
+        "initialize must advertise publishDiagnostics.relatedInformation = true"
+    );
+    assert_eq!(
+        diags.len(),
+        2,
+        "expected merged rustc + clippy diagnostics: {diags:?}"
+    );
+    assert_eq!(diags[0].severity, LspDiagnosticSeverity::Error);
+    assert_eq!(diags[0].code.as_deref(), Some("E0502"));
+    assert_eq!(diags[0].source.as_deref(), Some("rustc"));
+    let expected_related = vec![
+        LspDiagnosticRelated {
+            path: agyrs_core::paths::canonicalize_best_effort(&main_rs),
+            line: 1,
+            column: 9,
+            message: "immutable borrow occurs here".to_string(),
+        },
+        LspDiagnosticRelated {
+            path: agyrs_core::paths::canonicalize_best_effort(&helper_rs),
+            line: 1,
+            column: 11,
+            message: "helper borrow signature here".to_string(),
+        },
+    ];
+    assert_eq!(diags[0].related, expected_related);
+    assert_eq!(diags[1].severity, LspDiagnosticSeverity::Warning);
+    assert_eq!(diags[1].code.as_deref(), Some("clippy::needless_return"));
+
+    let (_, dup_diags) = mgr
+        .diagnostics_for_file(&dup_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("pull+push dedup diagnostics");
+    assert_eq!(
+        dup_diags.len(),
+        1,
+        "overlapping pull+push must dedup: {dup_diags:?}"
+    );
+    assert_eq!(dup_diags[0].source.as_deref(), Some("rustc"));
+    assert_eq!(dup_diags[0].related.len(), 1);
+    assert_eq!(dup_diags[0].related[0].message, "rich note from push");
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pull_diagnostics_rejects_stale_versioned_and_unversioned_push_diagnostics() {
+    let root = temp_dir("pull-stale-guard");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"stale\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    let ver_rs = src_dir.join("versioned.rs");
+    let unver_rs = src_dir.join("unversioned.rs");
+    fs::write(&ver_rs, "fn broken_v1() {}\n").expect("write versioned v1");
+    fs::write(&unver_rs, "fn broken_v1() {}\n").expect("write unversioned v1");
+
+    let script = root.join("stale_pull_push_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+let buffer = Buffer.alloc(0);
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          capabilities: {
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+          },
+        },
+      });
+    } else if (msg.method === "textDocument/didOpen") {
+      const td = msg.params.textDocument;
+      const isUnver = td.uri.endsWith("/unversioned.rs");
+      send({
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: {
+          uri: td.uri,
+          version: isUnver ? undefined : td.version,
+          diagnostics: [{
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 2 } },
+            severity: 1,
+            code: isUnver ? "STALE_UNVER" : "STALE_V1",
+            source: "rustc",
+            message: "v1 push error"
+          }]
+        }
+      });
+    } else if (msg.method === "textDocument/didChange") {
+      const td = msg.params.textDocument;
+      const text = msg.params.contentChanges[0].text;
+      // Only push fresh unversioned diagnostics on explicit FRESH_V3 marker; stay silent otherwise.
+      if (td.uri.endsWith("/unversioned.rs") && text.includes("FRESH_V3")) {
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: {
+            uri: td.uri,
+            diagnostics: [{
+              range: { start: { line: 0, character: 0 }, end: { line: 0, character: 2 } },
+              severity: 1,
+              code: "FRESH_V3",
+              source: "rustc",
+              message: "fresh v3 unversioned error"
+            }]
+          }
+        });
+      }
+    } else if (msg.method === "textDocument/diagnostic") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { kind: "full", items: [] } });
+    } else if (msg.method === "shutdown") {
+      send({ jsonrpc: "2.0", id: msg.id, result: null });
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+"#,
+    )
+    .expect("write script");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::Rust, script);
+    let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, ov);
+
+    // 1. Versioned push: v1 present, v2 must NOT inherit stale v1 push.
+    let (_, v1) = mgr
+        .diagnostics_for_file(&ver_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("versioned v1");
+    assert_eq!(v1.len(), 1);
+    assert_eq!(v1[0].code.as_deref(), Some("STALE_V1"));
+
+    fs::write(&ver_rs, "fn fixed_v2() {}\n").expect("write versioned v2");
+    let (_, v2) = mgr
+        .diagnostics_for_file(&ver_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("versioned v2");
+    assert!(
+        v2.is_empty(),
+        "stale v1 versioned push must never poison v2 pull: {v2:?}"
+    );
+
+    // 2. Unversioned push: v1 present, v2 silent must NOT inherit stale v1 push.
+    let (_, u1) = mgr
+        .diagnostics_for_file(&unver_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("unversioned v1");
+    assert_eq!(u1.len(), 1);
+    assert_eq!(u1[0].code.as_deref(), Some("STALE_UNVER"));
+
+    fs::write(&unver_rs, "fn fixed_v2() {}\n").expect("write unversioned v2");
+    let (_, u2) = mgr
+        .diagnostics_for_file(&unver_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("unversioned v2");
+    assert!(
+        u2.is_empty(),
+        "stale unversioned push must never poison v2 pull: {u2:?}"
+    );
+
+    // 3. Fresh unversioned push on v3 is merged; then notify_paths_changed to v4 must not keep v3.
+    fs::write(&unver_rs, "fn FRESH_V3() {}\n").expect("write unversioned v3");
+    let (_, u3) = mgr
+        .diagnostics_for_file(&unver_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("unversioned v3");
+    assert_eq!(u3.len(), 1);
+    assert_eq!(u3[0].code.as_deref(), Some("FRESH_V3"));
+
+    fs::write(&unver_rs, "fn fixed_v4() {}\n").expect("write unversioned v4");
+    mgr.notify_paths_changed(std::slice::from_ref(&unver_rs))
+        .await;
+    let (_, u4) = mgr
+        .diagnostics_for_file(&unver_rs, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("unversioned v4");
+    assert!(
+        u4.is_empty(),
+        "stale unversioned push after notify_paths_changed must never poison v4 pull: {u4:?}"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn diagnostics_for_files_batches_sync_without_quadratic_resync_and_preserves_order() {
+    let root = temp_dir("batch-no-quadratic");
+    fs::write(root.join("tsconfig.json"), "{}").expect("write tsconfig");
+    let other_ts = root.join("other.ts");
+    let f1 = root.join("f1.ts");
+    let f2 = root.join("f2.ts");
+    let f3 = root.join("f3.ts");
+    let f4 = root.join("f4.ts");
+    let notes_txt = root.join("notes.txt");
+    fs::write(&other_ts, "const other = 1;\n").expect("write other");
+    fs::write(&f1, "const a = ERR_1;\n").expect("write f1");
+    fs::write(&f2, "const b = ERR_2;\n").expect("write f2");
+    fs::write(&f3, "const c = ERR_3;\n").expect("write f3");
+    fs::write(&f4, "const d = ERR_4;\n").expect("write f4");
+    fs::write(&notes_txt, "plain text\n").expect("write notes");
+
+    let log_file = root.join("events.log");
+    let script = root.join("batch_log_lsp.mjs");
+    let script_body = format!(
+        r#"
+import fs from "node:fs";
+const LOG_FILE = {log_file_json};
+const docs = new Map();
+let buffer = Buffer.alloc(0);
+function log(line) {{
+  fs.appendFileSync(LOG_FILE, line + "\n", "utf8");
+}}
+function leaf(uri) {{
+  const idx = uri.lastIndexOf("/");
+  return idx >= 0 ? uri.slice(idx + 1) : uri;
+}}
+function send(msg) {{
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${{payload.length}}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}}
+process.stdin.on("data", (chunk) => {{
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {{
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {{
+      send({{
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {{
+          capabilities: {{
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            diagnosticProvider: {{ interFileDependencies: false, workspaceDiagnostics: false }},
+          }},
+        }},
+      }});
+    }} else if (msg.method === "textDocument/didOpen") {{
+      const td = msg.params.textDocument;
+      docs.set(td.uri, td.text);
+      log(`didOpen:${{leaf(td.uri)}}`);
+    }} else if (msg.method === "textDocument/didChange") {{
+      const td = msg.params.textDocument;
+      docs.set(td.uri, msg.params.contentChanges[0].text);
+      log(`didChange:${{leaf(td.uri)}}`);
+    }} else if (msg.method === "textDocument/diagnostic") {{
+      const uri = msg.params.textDocument.uri;
+      const text = docs.get(uri) || "";
+      const match = /ERR_\d+/.exec(text);
+      const items = match ? [{{
+        range: {{ start: {{ line: 0, character: match.index }}, end: {{ line: 0, character: match.index + match[0].length }} }},
+        severity: 1,
+        code: match[0],
+        source: "mock-ts",
+        message: `found ${{match[0]}}`,
+      }}] : [];
+      send({{ jsonrpc: "2.0", id: msg.id, result: {{ kind: "full", items }} }});
+    }} else if (msg.method === "shutdown") {{
+      send({{ jsonrpc: "2.0", id: msg.id, result: null }});
+    }} else if (msg.method === "exit") {{
+      process.exit(0);
+    }}
+  }}
+}});
+"#,
+        log_file_json =
+            serde_json::to_string(&log_file.to_string_lossy().into_owned()).expect("json"),
+    );
+    fs::write(&script, script_body).expect("write script");
+
+    let mut ov = HashMap::new();
+    ov.insert(LspLanguage::TypeScript, script);
+    let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, ov);
+
+    // Pre-open other.ts, then modify it on disk before calling diagnostics_for_files.
+    let (_, init_other) = mgr
+        .diagnostics_for_file(&other_ts, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("pre-open other.ts");
+    assert!(init_other.is_empty());
+    fs::write(&other_ts, "const other = 2;\n").expect("modify other.ts");
+
+    let targets = [
+        (f3.as_path(), root.as_path()),
+        (notes_txt.as_path(), root.as_path()),
+        (f1.as_path(), root.as_path()),
+        (f4.as_path(), root.as_path()),
+        (f2.as_path(), root.as_path()),
+    ];
+    let batch = mgr
+        .diagnostics_for_files(&targets, Duration::from_secs(5), Duration::from_secs(15))
+        .await;
+    assert_eq!(batch.len(), 5);
+    assert_eq!(
+        batch[0].as_ref().expect("f3").1[0].code.as_deref(),
+        Some("ERR_3")
+    );
+    assert!(matches!(batch[1], Err(LspError::UnsupportedLanguage(_))));
+    assert_eq!(
+        batch[2].as_ref().expect("f1").1[0].code.as_deref(),
+        Some("ERR_1")
+    );
+    assert_eq!(
+        batch[3].as_ref().expect("f4").1[0].code.as_deref(),
+        Some("ERR_4")
+    );
+    assert_eq!(
+        batch[4].as_ref().expect("f2").1[0].code.as_deref(),
+        Some("ERR_2")
+    );
+
+    let events: Vec<String> = fs::read_to_string(&log_file)
+        .expect("read events.log")
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let other_changes: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e == "didChange:other.ts").then_some(i))
+        .collect();
+    assert_eq!(
+        other_changes.len(),
+        1,
+        "other.ts must be resynced once per batch, not once per file: {events:?}"
+    );
+    for name in ["f1.ts", "f2.ts", "f3.ts", "f4.ts"] {
+        let opens = events
+            .iter()
+            .filter(|e| e.as_str() == format!("didOpen:{name}"))
+            .count();
+        let changes = events
+            .iter()
+            .filter(|e| e.as_str() == format!("didChange:{name}"))
+            .count();
+        assert_eq!(
+            opens, 1,
+            "expected exactly 1 didOpen for {name}: {events:?}"
+        );
+        assert_eq!(changes, 0, "expected 0 didChange for {name}: {events:?}");
+    }
+    let first_batch_open = events
+        .iter()
+        .position(|e| e == "didOpen:f3.ts")
+        .expect("didOpen:f3.ts");
+    assert!(
+        other_changes[0] < first_batch_open,
+        "non-batch open doc resync must run once before opening batch files: {events:?}"
+    );
+
+    // Second batch after modifying other.ts again: still only 1 additional didChange for other.ts.
+    fs::write(&other_ts, "const other = 3;\n").expect("modify other.ts again");
+    let batch2 = mgr
+        .diagnostics_for_files(
+            &[
+                (f3.as_path(), root.as_path()),
+                (f1.as_path(), root.as_path()),
+                (f4.as_path(), root.as_path()),
+                (f2.as_path(), root.as_path()),
+            ],
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+        )
+        .await;
+    assert_eq!(batch2.len(), 4);
+    assert_eq!(
+        batch2[0].as_ref().expect("f3 again").1[0].code.as_deref(),
+        Some("ERR_3")
+    );
+    let events_after: Vec<String> = fs::read_to_string(&log_file)
+        .expect("read events.log after")
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        events_after
+            .iter()
+            .filter(|e| e.as_str() == "didChange:other.ts")
+            .count(),
+        2,
+        "second batch must trigger only 1 additional didChange for other.ts: {events_after:?}"
+    );
 
     mgr.shutdown_all().await;
     let _ = fs::remove_dir_all(&root);

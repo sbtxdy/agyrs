@@ -11,7 +11,9 @@ use agyrs_core::encoding::{
 };
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use agyrs_lsp::{LspDiagnostic, LspDiagnosticSeverity, LspError, LspLanguage, LspManager};
+use agyrs_lsp::{
+    LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspLanguage, LspManager,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -28,6 +30,8 @@ const MAX_DIAG_PATHS: usize = 20;
 const DEFAULT_DIAG_RESULTS: usize = 60;
 const DEFAULT_REFS_RESULTS: usize = 60;
 const MAX_RESULTS_CEILING: usize = 200;
+const MAX_DIAG_INLINE_MSG_CHARS: usize = 240;
+const MAX_RELATED_INLINE_MSG_CHARS: usize = 160;
 
 pub(crate) fn trim_opt_str(val: Option<&str>) -> Option<String> {
     val.and_then(|s| {
@@ -331,6 +335,25 @@ fn parse_diagnostics_args(args: Value) -> Result<ParsedDiagnosticsArgs, ToolOutp
     })
 }
 
+fn collapse_inline_message(raw: &str, max_chars: usize) -> String {
+    let mut collapsed = String::new();
+    for part in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !collapsed.is_empty() {
+            collapsed.push_str(" | ");
+        }
+        collapsed.push_str(part);
+    }
+    if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let cut: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
+        format!("{cut}...")
+    }
+}
+
 fn format_lsp_diag(rel: &str, d: &LspDiagnostic) -> String {
     let mut tags = vec![d.severity.as_str().to_string()];
     if let Some(src) = d.source.as_deref().filter(|s| !s.is_empty()) {
@@ -344,8 +367,32 @@ fn format_lsp_diag(rel: &str, d: &LspDiagnostic) -> String {
         d.line,
         d.column,
         tags.join(" "),
-        d.message.lines().next().unwrap_or("")
+        collapse_inline_message(&d.message, MAX_DIAG_INLINE_MSG_CHARS)
     )
+}
+
+fn format_lsp_related_entry(
+    cwd: &Path,
+    allowed_roots: &[PathBuf],
+    rel_info: &LspDiagnosticRelated,
+) -> (String, Value) {
+    let loc_display = if is_path_within_roots(&rel_info.path, allowed_roots) {
+        display_rel_path(cwd, &rel_info.path)
+    } else {
+        "[external]".to_string()
+    };
+    let msg = collapse_inline_message(&rel_info.message, MAX_RELATED_INLINE_MSG_CHARS);
+    let line_text = format!(
+        "    related: {loc_display}:{}:{}: {msg}",
+        rel_info.line, rel_info.column
+    );
+    let json_val = json!({
+        "path": loc_display,
+        "line": rel_info.line,
+        "column": rel_info.column,
+        "message": rel_info.message,
+    });
+    (line_text, json_val)
 }
 
 pub async fn run_diagnostics_tool(
@@ -400,35 +447,41 @@ async fn run_diagnostics_inner(
     } = parse_diagnostics_args(args)?;
 
     let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
-    let overall_deadline = tokio::time::Instant::now() + total_budget;
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        return Err(ToolOutput::err(
+            "Cancelled while waiting for LSP diagnostics.",
+        ));
+    }
+
+    let mut resolved = Vec::with_capacity(paths.len());
+    for raw in &paths {
+        let (abs, boundary_root) =
+            resolve_path_in_allowed_roots(raw, cwd, &allowed_roots).map_err(ToolOutput::err)?;
+        let rel = display_rel_path(cwd, &abs);
+        resolved.push((abs, boundary_root, rel));
+    }
+
+    let target_refs: Vec<(&Path, &Path)> = resolved
+        .iter()
+        .map(|(abs, boundary_root, _)| (abs.as_path(), *boundary_root))
+        .collect();
+    let batch_results = await_with_cancel(
+        manager.diagnostics_for_files(&target_refs, per_file_cap, total_budget),
+        cancel.as_ref(),
+        "Cancelled while waiting for LSP diagnostics.",
+    )
+    .await?;
+
     let mut lines_out = Vec::new();
     let mut json_items = Vec::new();
     let mut total_hits = 0usize;
 
-    for raw in &paths {
+    for ((abs, _boundary_root, rel), diag_res) in resolved.into_iter().zip(batch_results) {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(ToolOutput::err(
                 "Cancelled while waiting for LSP diagnostics.",
             ));
         }
-        let (abs, boundary_root) =
-            resolve_path_in_allowed_roots(raw, cwd, &allowed_roots).map_err(ToolOutput::err)?;
-        let rel = display_rel_path(cwd, &abs);
-        let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let diag_res = if remaining.is_zero() {
-            Err(LspError::Timeout {
-                method: "diagnostics (shared batch budget exhausted)".to_string(),
-                timeout_ms: u64::try_from(total_budget.as_millis()).unwrap_or(u64::MAX),
-            })
-        } else {
-            let file_budget = remaining.min(per_file_cap);
-            await_with_cancel(
-                manager.diagnostics_for_file(&abs, boundary_root, Some(file_budget)),
-                cancel.as_ref(),
-                "Cancelled while waiting for LSP diagnostics.",
-            )
-            .await?
-        };
         match diag_res {
             Ok((server_name, diags)) => {
                 let filtered: Vec<&LspDiagnostic> = diags
@@ -442,13 +495,26 @@ async fn run_diagnostics_inner(
                 for d in filtered {
                     if total_hits < max_results {
                         lines_out.push(format!("  {}", format_lsp_diag(&rel, d)));
-                        json_items.push(json!({
+                        let mut item_json = json!({
                             "path": rel, "line": d.line, "column": d.column,
                             "end_line": d.end_line, "end_column": d.end_column,
                             "severity": d.severity.as_str(), "source": d.source,
                             "code": d.code, "message": d.message,
                             "mode": "lsp", "server": server_name,
-                        }));
+                        });
+                        if !d.related.is_empty() {
+                            let mut related_json = Vec::with_capacity(d.related.len());
+                            for rel_info in &d.related {
+                                let (rel_line, rel_val) =
+                                    format_lsp_related_entry(cwd, &allowed_roots, rel_info);
+                                lines_out.push(rel_line);
+                                related_json.push(rel_val);
+                            }
+                            if let Some(obj) = item_json.as_object_mut() {
+                                obj.insert("related".to_string(), Value::Array(related_json));
+                            }
+                        }
+                        json_items.push(item_json);
                     }
                     total_hits += 1;
                 }
@@ -1287,5 +1353,202 @@ process.stdin.on("data", (chunk) => {
             "{}",
             status_unknown.text
         );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_renders_related_information_masks_external_paths_and_preserves_batch_order()
+     {
+        let base = temp_test_dir("related-order");
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::fs::write(repo.join("tsconfig.json"), "{}").expect("tsconfig");
+
+        let z_first = repo.join("z_first.ts");
+        let a_second = repo.join("a_second.ts");
+        let helper = repo.join("helper.ts");
+        let secret = outside.join("secret_outside.ts");
+        std::fs::write(&z_first, "const bad = 1;\n").expect("write z_first");
+        std::fs::write(&a_second, "const warn = 2;\n").expect("write a_second");
+        std::fs::write(&helper, "export const helper = 3;\n").expect("write helper");
+        std::fs::write(&secret, "export const hidden = 4;\n").expect("write secret");
+
+        let helper_uri = agyrs_core::paths::path_to_file_uri(&canonicalize_best_effort(&helper))
+            .expect("helper uri");
+        let secret_uri = agyrs_core::paths::path_to_file_uri(&canonicalize_best_effort(&secret))
+            .expect("secret uri");
+        let long_note = format!("helper detail line 1\n{}", "x".repeat(200));
+
+        let script = base.join("related_order_lsp.mjs");
+        let script_body = format!(
+            r#"
+const HELPER_URI = {helper_uri_json};
+const SECRET_URI = {secret_uri_json};
+const LONG_NOTE = {long_note_json};
+let buffer = Buffer.alloc(0);
+function send(msg) {{
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${{payload.length}}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}}
+process.stdin.on("data", (chunk) => {{
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {{
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const m = /Content-Length:\s*(\d+)/i.exec(buffer.slice(0, sep).toString("utf8"));
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buffer.length < sep + 4 + len) break;
+    const body = buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buffer = buffer.slice(sep + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {{
+      send({{
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {{
+          capabilities: {{
+            positionEncoding: "utf-16",
+            textDocumentSync: 1,
+            diagnosticProvider: {{ interFileDependencies: false, workspaceDiagnostics: false }},
+          }},
+        }},
+      }});
+    }} else if (msg.method === "textDocument/diagnostic") {{
+      const uri = msg.params.textDocument.uri;
+      if (uri.endsWith("/z_first.ts")) {{
+        send({{
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {{
+            kind: "full",
+            items: [{{
+              range: {{ start: {{ line: 0, character: 6 }}, end: {{ line: 0, character: 9 }} }},
+              severity: 1,
+              code: "E0502",
+              source: "mock-ts",
+              message: "primary line 1\nprimary line 2",
+              relatedInformation: [
+                {{
+                  location: {{ uri: HELPER_URI, range: {{ start: {{ line: 0, character: 0 }}, end: {{ line: 0, character: 6 }} }} }},
+                  message: LONG_NOTE
+                }},
+                {{
+                  location: {{ uri: SECRET_URI, range: {{ start: {{ line: 0, character: 0 }}, end: {{ line: 0, character: 6 }} }} }},
+                  message: "external origin note"
+                }}
+              ]
+            }}]
+          }}
+        }});
+      }} else {{
+        send({{
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {{
+            kind: "full",
+            items: [{{
+              range: {{ start: {{ line: 0, character: 6 }}, end: {{ line: 0, character: 10 }} }},
+              severity: 2,
+              code: "W001",
+              source: "mock-ts",
+              message: "second file warning"
+            }}]
+          }}
+        }});
+      }}
+    }} else if (msg.method === "shutdown") {{
+      send({{ jsonrpc: "2.0", id: msg.id, result: null }});
+    }} else if (msg.method === "exit") {{
+      process.exit(0);
+    }}
+  }}
+}});
+"#,
+            helper_uri_json = serde_json::to_string(&helper_uri).expect("json"),
+            secret_uri_json = serde_json::to_string(&secret_uri).expect("json"),
+            long_note_json = serde_json::to_string(&long_note).expect("json"),
+        );
+        std::fs::write(&script, script_body).expect("write script");
+
+        let mut ov = HashMap::new();
+        ov.insert(LspLanguage::TypeScript, script);
+        let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, ov);
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+        let out = match run_diagnostics_inner(
+            json!({ "paths": ["z_first.ts", "a_second.ts"] }),
+            &repo,
+            (Duration::from_secs(5), Duration::from_secs(15)),
+            analyzer,
+            None,
+            &[],
+            &mgr,
+        )
+        .await
+        {
+            Ok(out) | Err(out) => out,
+        };
+        assert!(!out.is_error, "{}", out.text);
+
+        // Input order must be preserved strictly: z_first.ts before a_second.ts.
+        let z_pos = out.text.find("[z_first.ts]").expect("z_first header");
+        let a_pos = out.text.find("[a_second.ts]").expect("a_second header");
+        assert!(z_pos < a_pos, "batch path order drifted:\n{}", out.text);
+
+        assert!(
+            out.text.contains("primary line 1 | primary line 2"),
+            "multiline diagnostic must fold cleanly:\n{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("    related: helper.ts:1:1: helper detail line 1 | ")
+                && out.text.contains("..."),
+            "related helper entry should fold and truncate long message:\n{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("    related: [external]:1:1: external origin note"),
+            "out-of-workspace related path must be masked as [external]:\n{}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("secret_outside.ts"),
+            "external filename must not leak in text:\n{}",
+            out.text
+        );
+
+        let structured = out.structured_content.expect("structured_content");
+        let diags = structured["diagnostics"]
+            .as_array()
+            .expect("diagnostics array");
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0]["path"].as_str(), Some("z_first.ts"));
+        assert_eq!(
+            diags[0]["message"].as_str(),
+            Some("primary line 1\nprimary line 2")
+        );
+        let rels = diags[0]["related"].as_array().expect("related array");
+        assert_eq!(rels.len(), 2);
+        assert_eq!(rels[0]["path"].as_str(), Some("helper.ts"));
+        assert_eq!(rels[1]["path"].as_str(), Some("[external]"));
+        assert!(
+            !structured.to_string().contains("secret_outside.ts"),
+            "external filename must not leak in JSON: {structured}"
+        );
+
+        assert_eq!(diags[1]["path"].as_str(), Some("a_second.ts"));
+        assert!(
+            diags[1].get("related").is_none(),
+            "empty related must be omitted from compact JSON: {}",
+            diags[1]
+        );
+
+        mgr.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

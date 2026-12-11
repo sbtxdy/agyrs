@@ -91,7 +91,7 @@ pub struct LspDetectedServer {
     pub tsserver_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LspDiagnosticSeverity {
     Error,
@@ -121,6 +121,16 @@ impl LspDiagnosticSeverity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspDiagnosticRelated {
+    pub path: PathBuf,
+    /// 1-based start line.
+    pub line: u32,
+    /// 1-based UTF-8 byte column within the line.
+    pub column: u32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspDiagnostic {
     pub path: PathBuf,
     /// 1-based start line.
@@ -135,6 +145,8 @@ pub struct LspDiagnostic {
     pub code: Option<String>,
     pub source: Option<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<LspDiagnosticRelated>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,4 +242,36 @@ pub enum LspError {
     OutOfWorkspace(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl LspError {
+    pub(crate) fn clone_for_batch(&self) -> Self {
+        match self {
+            Self::Disabled => Self::Disabled,
+            Self::UnsupportedLanguage(s) => Self::UnsupportedLanguage(s.clone()),
+            Self::ServerNotInstalled { language, tried } => Self::ServerNotInstalled {
+                language: language.clone(),
+                tried: tried.clone(),
+            },
+            Self::SpawnFailed { server, reason } => Self::SpawnFailed {
+                server: server.clone(),
+                reason: reason.clone(),
+            },
+            Self::Protocol { method, message } => Self::Protocol {
+                method: method.clone(),
+                message: message.clone(),
+            },
+            Self::Rpc { code, message } => Self::Rpc {
+                code: *code,
+                message: message.clone(),
+            },
+            Self::Timeout { method, timeout_ms } => Self::Timeout {
+                method: method.clone(),
+                timeout_ms: *timeout_ms,
+            },
+            Self::CannotRename(s) => Self::CannotRename(s.clone()),
+            Self::OutOfWorkspace(s) => Self::OutOfWorkspace(s.clone()),
+            Self::Io(err) => Self::Io(std::io::Error::new(err.kind(), err.to_string())),
+        }
+    }
 }
