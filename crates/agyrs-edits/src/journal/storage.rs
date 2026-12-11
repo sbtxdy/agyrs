@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::Session;
 
@@ -24,6 +24,7 @@ pub const MAX_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024 * 1024;
 pub(super) const SESSION_META_VERSION: u32 = 1;
 const PERSISTENT_CHECKPOINT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PERIODIC_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const SWEEP_STAMP_FILE: &str = ".sweep-stamp";
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_SWEEP_AT: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -47,13 +48,60 @@ fn claim_periodic_sweep_in(
     }
 }
 
-fn claim_periodic_sweep(root: &Path) -> bool {
-    claim_periodic_sweep_in(
+fn claim_cross_process_sweep(root: &Path, interval: Duration) -> Option<File> {
+    let stamp = root.join(SWEEP_STAMP_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&stamp) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        if meta.len() > 0
+            && meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|elapsed| elapsed < interval)
+        {
+            return None;
+        }
+    }
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&stamp)
+        .ok()?;
+    if lock_file.try_lock().is_err() {
+        return None;
+    }
+    if let Ok(meta) = lock_file.metadata()
+        && meta.len() > 0
+        && meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|elapsed| elapsed < interval)
+    {
+        return None;
+    }
+    if lock_file.metadata().is_ok_and(|m| m.len() == 0) {
+        let _ = (&lock_file).write_all(b"1");
+    } else {
+        let _ = lock_file.set_modified(SystemTime::now());
+    }
+    Some(lock_file)
+}
+
+fn claim_periodic_sweep(root: &Path) -> Option<File> {
+    if !claim_periodic_sweep_in(
         &LAST_SWEEP_AT,
         root,
         PERIODIC_SWEEP_INTERVAL,
         Instant::now(),
-    )
+    ) {
+        return None;
+    }
+    claim_cross_process_sweep(root, PERIODIC_SWEEP_INTERVAL)
 }
 
 mod labels_serde {
@@ -320,13 +368,21 @@ pub fn sweep_orphan_tx_dirs() {
             && let Ok(meta) = fs::symlink_metadata(&store)
             && !meta.file_type().is_symlink()
             && meta.is_dir()
+            && let Some(_guard) = claim_cross_process_sweep(&store, PERIODIC_SWEEP_INTERVAL)
         {
             collect_orphans(&store);
         }
     }
     if let Some(plugin_data) = resolve_plugin_data_dir() {
         let checkpoints_root = plugin_data.join("checkpoints");
-        sweep_expired_checkpoints_with_ttl(&checkpoints_root, PERSISTENT_CHECKPOINT_TTL, None);
+        if let Ok(meta) = fs::symlink_metadata(&checkpoints_root)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && let Some(_guard) =
+                claim_cross_process_sweep(&checkpoints_root, PERIODIC_SWEEP_INTERVAL)
+        {
+            sweep_expired_checkpoints_with_ttl(&checkpoints_root, PERSISTENT_CHECKPOINT_TTL, None);
+        }
     }
 }
 
@@ -390,7 +446,7 @@ impl Session {
                 ));
             }
             let checkpoints_root = plugin_data.join("checkpoints");
-            if claim_periodic_sweep(&checkpoints_root) {
+            if let Some(_guard) = claim_periodic_sweep(&checkpoints_root) {
                 sweep_expired_checkpoints_with_ttl(
                     &checkpoints_root,
                     PERSISTENT_CHECKPOINT_TTL,
@@ -448,7 +504,7 @@ impl Session {
             .ok_or_else(|| io::Error::other("invalid checkpoint directory"))?;
         private_dir(parent, true)?;
         private_dir(base, true)?;
-        if claim_periodic_sweep(base) {
+        if let Some(_guard) = claim_periodic_sweep(base) {
             collect_orphans(base);
         }
         let salt = RandomState::new().hash_one((std::process::id(), now_ms()));
@@ -991,5 +1047,34 @@ mod limit_tests {
             interval,
             t0 + Duration::from_secs(60)
         ));
+    }
+
+    #[test]
+    fn cross_process_sweep_stamp_allows_single_winner_and_throttles_repeat_callers() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-sweep-stamp-{}-{}",
+            std::process::id(),
+            now_ms() % 100_000
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let first = claim_cross_process_sweep(&dir, Duration::from_secs(60));
+        assert!(first.is_some(), "first caller must claim the sweep lock");
+        assert!(
+            claim_cross_process_sweep(&dir, Duration::from_secs(60)).is_none(),
+            "concurrent caller while locked must back off immediately"
+        );
+        drop(first);
+        assert!(
+            claim_cross_process_sweep(&dir, Duration::from_secs(60)).is_none(),
+            "subsequent caller within interval must skip via fresh mtime"
+        );
+        assert!(
+            claim_cross_process_sweep(&dir, Duration::ZERO).is_some(),
+            "caller after interval elapses must be allowed to sweep again"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
