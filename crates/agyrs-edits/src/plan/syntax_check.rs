@@ -2,7 +2,7 @@
 //! and byte-budgeted warning rendering.
 
 use crate::commit::fs_ops::normalize_path_key;
-use crate::types::{PlanKind, PlannedWrite, SyntaxCheckMode};
+use crate::types::{PlanOp, PlannedWrite, SyntaxCheckMode};
 use agyrs_core::encoding::{
     RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
 };
@@ -30,11 +30,7 @@ pub(crate) struct SyntaxPreflightResult {
 }
 
 fn plan_target_key(plan: &PlannedWrite) -> String {
-    normalize_path_key(
-        plan.rename_target_path
-            .as_deref()
-            .unwrap_or(&plan.write_target_path),
-    )
+    normalize_path_key(plan.effective_path())
 }
 
 fn insert_dropped_vacator_keys(
@@ -66,14 +62,11 @@ fn find_dropped_vacator_for_plan(
     plan: &PlannedWrite,
     dropped_vacator_keys: &HashMap<String, String>,
 ) -> Option<String> {
-    if plan.is_no_op || plan.kind == PlanKind::Delete {
+    if plan.is_no_op || plan.is_delete() {
         return None;
     }
-    let dest_path = plan
-        .rename_target_path
-        .as_deref()
-        .unwrap_or(&plan.write_target_path);
-    if plan.dest_was_vacated_in_batch
+    let dest_path = plan.effective_path();
+    if plan.destination_vacated_in_batch()
         && let Some(vacator_rel) = lookup_dropped_vacator(dest_path, dropped_vacator_keys)
     {
         return Some(vacator_rel);
@@ -232,21 +225,18 @@ pub(crate) fn format_issue_line(
 }
 
 fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) -> Vec<SyntaxIssue> {
-    if plan.kind == PlanKind::Delete
+    if plan.is_delete()
         || plan.is_no_op
-        || (plan.kind == PlanKind::Rename && plan.original_symlink_target.is_some())
+        || (plan.is_rename() && plan.source.symlink_target().is_some())
     {
         return Vec::new();
     }
 
-    let target_path = plan
-        .rename_target_path
-        .as_deref()
-        .unwrap_or(&plan.write_target_path);
+    let target_path = plan.effective_path();
     if !analyzer.is_supported_path(target_path) {
         return Vec::new();
     }
-    let display_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
+    let display_path = plan.effective_rel_path();
     let new_text: Cow<'_, str> = if let Some(ref pre) = plan.diff_new_text {
         Cow::Borrowed(pre.as_str())
     } else {
@@ -265,10 +255,10 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
         return Vec::new();
     }
 
-    let old_text: Option<Cow<'_, str>> = if plan.existed {
+    let old_text: Option<Cow<'_, str>> = if plan.source.existed() {
         if let Some(ref pre) = plan.diff_old_text {
             Some(Cow::Borrowed(pre.as_str()))
-        } else if let Some(ref orig_bytes) = plan.original_bytes {
+        } else if let Some(orig_bytes) = plan.source.bytes() {
             decode_text_buffer_with_gb_fallback(
                 orig_bytes,
                 &plan.rel_path,
@@ -339,11 +329,7 @@ pub(crate) fn run_syntax_preflight(
                 if net_new.is_empty() {
                     continue;
                 }
-                let rel_path = plan
-                    .rename_rel_path
-                    .as_deref()
-                    .unwrap_or(&plan.rel_path)
-                    .to_string();
+                let rel_path = plan.effective_rel_path().to_string();
                 let target_key = plan_target_key(plan);
                 for issue in net_new.into_iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
                     warnings.push(SyntaxWarningEntry {
@@ -369,7 +355,7 @@ pub(crate) fn run_syntax_preflight(
                     valid_plans.push(plan);
                     continue;
                 }
-                let rel_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
+                let rel_path = plan.effective_rel_path();
                 for issue in net_new.iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
                     errors.push(format_issue_line("", rel_path, issue, " "));
                 }
@@ -379,7 +365,7 @@ pub(crate) fn run_syntax_preflight(
                         net_new.len() - MAX_REPORTED_SYNTAX_ISSUES
                     ));
                 }
-                if best_effort && plan.kind == PlanKind::Rename && !plan.is_case_only_rename {
+                if best_effort && matches!(plan.op, PlanOp::MoveRename(_)) {
                     insert_dropped_vacator_keys(
                         &mut dropped_vacator_keys,
                         &plan.write_target_path,
@@ -401,7 +387,7 @@ pub(crate) fn run_syntax_preflight(
                                 "{}: skipped because vacating rename '{vacator_rel}' failed syntax check",
                                 plan.rel_path
                             ));
-                            if plan.kind == PlanKind::Rename && !plan.is_case_only_rename {
+                            if matches!(plan.op, PlanOp::MoveRename(_)) {
                                 insert_dropped_vacator_keys(
                                     &mut dropped_vacator_keys,
                                     &plan.write_target_path,
@@ -438,7 +424,7 @@ pub(crate) fn retain_warnings_for_plans(
     }
     let active_keys: HashSet<String> = active_plans
         .iter()
-        .filter(|p| p.kind != PlanKind::Delete && !p.is_no_op)
+        .filter(|p| !p.is_delete() && !p.is_no_op)
         .map(plan_target_key)
         .collect();
     warnings

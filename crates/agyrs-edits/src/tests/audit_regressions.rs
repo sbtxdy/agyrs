@@ -1391,10 +1391,10 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
     let replace_link = workspace.join("replace_link.txt");
     match mk_file_link(&out_file, &replace_link) {
         Ok(()) => {
-            let mut create_plan = crate::types::PlannedWrite::new(
-                crate::types::PlanKind::Write,
+            let mut create_plan = crate::types::PlannedWrite::new_write(
                 replace_link.clone(),
                 "replace_link.txt".to_string(),
+                false,
             );
             create_plan.hunk_count = 1;
             create_plan.replace_symlink_entry = true;
@@ -1522,7 +1522,7 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
     use crate::commit::fs_ops::resolve_actual_disk_path;
     use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
     use crate::plan::planner::cas_meta_from_fs;
-    use crate::types::{PlanKind, PlannedWrite};
+    use crate::types::{DiskSnapshot, PlannedWrite};
     use std::path::Path;
 
     fn set_readonly(path: &Path, readonly: bool) {
@@ -1553,19 +1553,18 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
     let mut readonly_perms = fs::metadata(&src_path).expect("meta").permissions();
     readonly_perms.set_readonly(true);
 
-    let mut perm_plan = PlannedWrite::new(
-        PlanKind::Rename,
+    let mut perm_plan = PlannedWrite::new_case_rename(
         src_path.clone(),
         "renamed.txt".to_string(),
+        dest_path.clone(),
+        "Original.txt".to_string(),
     );
-    perm_plan.rename_target_path = Some(dest_path.clone());
-    perm_plan.rename_rel_path = Some("Original.txt".to_string());
-    perm_plan.is_case_only_rename = true;
-    perm_plan.existed = true;
-    perm_plan.original_bytes = Some(b"new-content\n".to_vec());
-    perm_plan.original_meta = Some(cas_meta_from_fs(
-        &fs::metadata(&src_path).expect("orig meta"),
-    ));
+    perm_plan.source = DiskSnapshot::regular(
+        b"new-content\n".to_vec(),
+        Some(cas_meta_from_fs(
+            &fs::metadata(&src_path).expect("orig meta"),
+        )),
+    );
     perm_plan.new_bytes = b"restored-content\n".to_vec();
     perm_plan.restore_permissions = Some(readonly_perms);
 
@@ -1619,19 +1618,18 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
     let sym_dest = dir.path().join("CasedLink.txt");
     fs::write(&sym_src, "replaced-regular\n").expect("seed sym_src");
 
-    let mut sym_plan = PlannedWrite::new(
-        PlanKind::Rename,
+    let mut sym_plan = PlannedWrite::new_case_rename(
         sym_src.clone(),
         "casedlink.txt".to_string(),
+        sym_dest.clone(),
+        "CasedLink.txt".to_string(),
     );
-    sym_plan.rename_target_path = Some(sym_dest.clone());
-    sym_plan.rename_rel_path = Some("CasedLink.txt".to_string());
-    sym_plan.is_case_only_rename = true;
-    sym_plan.existed = true;
-    sym_plan.original_bytes = Some(b"replaced-regular\n".to_vec());
-    sym_plan.original_meta = Some(cas_meta_from_fs(
-        &fs::metadata(&sym_src).expect("sym_src meta"),
-    ));
+    sym_plan.source = DiskSnapshot::regular(
+        b"replaced-regular\n".to_vec(),
+        Some(cas_meta_from_fs(
+            &fs::metadata(&sym_src).expect("sym_src meta"),
+        )),
+    );
     sym_plan.restore_link = Some(target_file.clone());
 
     let sym_receipt = commit_planned_writes(std::slice::from_ref(&sym_plan), &Default::default())
@@ -1670,7 +1668,7 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     use crate::commit::fs_ops::resolve_actual_disk_path;
     use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
     use crate::plan::planner::cas_meta_from_fs;
-    use crate::types::{PlanKind, PlannedWrite};
+    use crate::types::{DiskSnapshot, MoveDestination, PlannedWrite};
     use std::path::PathBuf;
 
     let dir = TestDir::new("rollback-mutants-hardening");
@@ -1683,13 +1681,16 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     let edited_bytes = b"edited\n";
     fs::write(&case_src, orig_bytes).expect("seed foo.rs");
 
-    let mut case_plan = PlannedWrite::new(PlanKind::Rename, case_src.clone(), "foo.rs".to_string());
-    case_plan.rename_target_path = Some(case_dest.clone());
-    case_plan.rename_rel_path = Some("Foo.rs".to_string());
-    case_plan.is_case_only_rename = true;
-    case_plan.existed = true;
-    case_plan.original_bytes = Some(orig_bytes.to_vec());
-    case_plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&case_src).expect("meta")));
+    let mut case_plan = PlannedWrite::new_case_rename(
+        case_src.clone(),
+        "foo.rs".to_string(),
+        case_dest.clone(),
+        "Foo.rs".to_string(),
+    );
+    case_plan.source = DiskSnapshot::regular(
+        orig_bytes.to_vec(),
+        Some(cas_meta_from_fs(&fs::metadata(&case_src).expect("meta"))),
+    );
     case_plan.new_bytes = edited_bytes.to_vec();
     case_plan.hunk_count = 1;
 
@@ -1725,23 +1726,21 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     let fail_target = dir.path().join("fail_step.rs");
     fs::write(&mid_src, orig_bytes).expect("seed mid.rs");
 
-    let mut mid_case = PlannedWrite::new(PlanKind::Rename, mid_src.clone(), "mid.rs".to_string());
-    mid_case.rename_target_path = Some(mid_dest);
-    mid_case.rename_rel_path = Some("Mid.rs".to_string());
-    mid_case.is_case_only_rename = true;
-    mid_case.existed = true;
-    mid_case.original_bytes = Some(orig_bytes.to_vec());
-    mid_case.original_meta = Some(cas_meta_from_fs(&fs::metadata(&mid_src).expect("meta")));
+    let mut mid_case = PlannedWrite::new_case_rename(
+        mid_src.clone(),
+        "mid.rs".to_string(),
+        mid_dest,
+        "Mid.rs".to_string(),
+    );
+    mid_case.source = DiskSnapshot::regular(
+        orig_bytes.to_vec(),
+        Some(cas_meta_from_fs(&fs::metadata(&mid_src).expect("meta"))),
+    );
     mid_case.new_bytes = edited_bytes.to_vec();
     mid_case.hunk_count = 1;
 
-    let mut fail_write = PlannedWrite::new(
-        PlanKind::Write,
-        fail_target.clone(),
-        "fail_step.rs".to_string(),
-    );
-    fail_write.existed = false;
-    fail_write.created = true;
+    let mut fail_write =
+        PlannedWrite::new_write(fail_target.clone(), "fail_step.rs".to_string(), true);
     fail_write.new_bytes = b"never\n".to_vec();
 
     let err = commit_planned_writes_with_hook(&[mid_case, fail_write], |path| {
@@ -1785,10 +1784,11 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     fs::create_dir_all(&w_dir).expect("mkdir preserve_ok");
     let w_file = w_dir.join("w.txt");
     fs::write(&w_file, b"orig_w\n").expect("seed w.txt");
-    let mut w_plan = PlannedWrite::new(PlanKind::Write, w_file.clone(), "w.txt".to_string());
-    w_plan.existed = true;
-    w_plan.original_bytes = Some(b"orig_w\n".to_vec());
-    w_plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&w_file).expect("meta")));
+    let mut w_plan = PlannedWrite::new_write(w_file.clone(), "w.txt".to_string(), false);
+    w_plan.source = DiskSnapshot::regular(
+        b"orig_w\n".to_vec(),
+        Some(cas_meta_from_fs(&fs::metadata(&w_file).expect("meta"))),
+    );
     w_plan.new_bytes = b"new_w\n".to_vec();
     let w_receipt = commit_planned_writes(std::slice::from_ref(&w_plan), &Default::default())
         .expect("commit w_plan");
@@ -1815,15 +1815,22 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     let rw_dst = rw_dir.join("dst.txt");
     fs::write(&rw_src, b"orig_src\n").expect("seed src");
     fs::write(&rw_dst, b"orig_dst\n").expect("seed dst");
-    let mut rw_plan = PlannedWrite::new(PlanKind::Rename, rw_src.clone(), "src.txt".to_string());
-    rw_plan.rename_target_path = Some(rw_dst.clone());
-    rw_plan.rename_rel_path = Some("dst.txt".to_string());
-    rw_plan.existed = true;
-    rw_plan.original_bytes = Some(b"orig_src\n".to_vec());
-    rw_plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&rw_src).expect("src meta")));
-    rw_plan.dest_existed = true;
-    rw_plan.dest_original_bytes = Some(b"orig_dst\n".to_vec());
-    rw_plan.dest_original_meta = Some(cas_meta_from_fs(&fs::metadata(&rw_dst).expect("dst meta")));
+    let mut rw_plan = PlannedWrite::new_move_rename(
+        rw_src.clone(),
+        "src.txt".to_string(),
+        MoveDestination::new(
+            rw_dst.clone(),
+            "dst.txt".to_string(),
+            DiskSnapshot::regular(
+                b"orig_dst\n".to_vec(),
+                Some(cas_meta_from_fs(&fs::metadata(&rw_dst).expect("dst meta"))),
+            ),
+        ),
+    );
+    rw_plan.source = DiskSnapshot::regular(
+        b"orig_src\n".to_vec(),
+        Some(cas_meta_from_fs(&fs::metadata(&rw_src).expect("src meta"))),
+    );
     rw_plan.new_bytes = b"orig_src\n".to_vec();
     let rw_receipt = commit_planned_writes(std::slice::from_ref(&rw_plan), &Default::default())
         .expect("commit rw_plan");
@@ -1844,30 +1851,26 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
     );
     assert_eq!(fs::read(&rw_baks[0]).expect("read rw bak"), b"orig_dst\n");
 
-    // 3B. Negative exclusion matrix: when `!existed`, `dest_was_vacated_in_batch`, or
-    //     `original_symlink_target.is_some()` (for Written / RenameWritten), failed rollback must NOT
-    //     write bogus `.agy-bak` recovery files even if original_bytes is populated.
+    // 3B. Negative exclusion matrix: for non-regular-file snapshots (`Absent`, `VacatedInBatch`,
+    //     `Symlink`), failed rollback must NOT write bogus `.agy-bak` recovery files.
     let no_bak_w_dir = dir.path().join("no_bak_w");
     fs::create_dir_all(&no_bak_w_dir).expect("mkdir no_bak_w");
-    for (idx, (existed, vacated, sym)) in [
-        (false, false, None),
-        (true, true, None),
-        (true, false, Some(PathBuf::from("dummy_target"))),
+    for (idx, snap) in [
+        DiskSnapshot::Absent,
+        DiskSnapshot::VacatedInBatch,
+        DiskSnapshot::symlink(PathBuf::from("dummy_target")),
     ]
     .into_iter()
     .enumerate()
     {
         let p_path = no_bak_w_dir.join(format!("f_{idx}.txt"));
-        if existed && !vacated {
+        if snap.existed() {
             fs::write(&p_path, b"seed\n").expect("seed");
         }
-        let mut plan = PlannedWrite::new(PlanKind::Write, p_path.clone(), format!("f_{idx}.txt"));
-        plan.existed = existed;
-        plan.dest_was_vacated_in_batch = vacated;
-        plan.original_symlink_target = sym;
-        plan.original_bytes = Some(b"bogus_orig\n".to_vec());
-        plan.created = !existed;
-        plan.replace_symlink_entry = plan.original_symlink_target.is_some();
+        let mut plan =
+            PlannedWrite::new_write(p_path.clone(), format!("f_{idx}.txt"), !snap.existed());
+        plan.replace_symlink_entry = snap.symlink_target().is_some();
+        plan.source = snap;
         plan.new_bytes = b"written\n".to_vec();
         let rec = commit_planned_writes(std::slice::from_ref(&plan), &Default::default())
             .expect("commit no_bak_w plan");
@@ -1891,10 +1894,10 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
 
     let no_bak_rw_dir = dir.path().join("no_bak_rw");
     fs::create_dir_all(&no_bak_rw_dir).expect("mkdir no_bak_rw");
-    for (idx, (dest_existed, vacated, sym)) in [
-        (false, false, None),
-        (true, true, None),
-        (true, false, Some(PathBuf::from("dummy_target"))),
+    for (idx, dest_snap) in [
+        DiskSnapshot::Absent,
+        DiskSnapshot::VacatedInBatch,
+        DiskSnapshot::symlink(PathBuf::from("dummy_target")),
     ]
     .into_iter()
     .enumerate()
@@ -1902,20 +1905,18 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
         let s_path = no_bak_rw_dir.join(format!("src_{idx}.txt"));
         let d_path = no_bak_rw_dir.join(format!("dst_{idx}.txt"));
         fs::write(&s_path, b"src_bytes\n").expect("seed s_path");
-        if dest_existed && !vacated {
+        if dest_snap.existed() {
             fs::write(&d_path, b"seed_dst\n").expect("seed d_path");
         }
-        let mut plan =
-            PlannedWrite::new(PlanKind::Rename, s_path.clone(), format!("src_{idx}.txt"));
-        plan.rename_target_path = Some(d_path.clone());
-        plan.rename_rel_path = Some(format!("dst_{idx}.txt"));
-        plan.existed = true;
-        plan.original_bytes = Some(b"src_bytes\n".to_vec());
-        plan.original_meta = Some(cas_meta_from_fs(&fs::metadata(&s_path).expect("src meta")));
-        plan.dest_existed = dest_existed;
-        plan.dest_was_vacated_in_batch = vacated;
-        plan.dest_original_symlink_target = sym;
-        plan.dest_original_bytes = Some(b"bogus_dst\n".to_vec());
+        let mut plan = PlannedWrite::new_move_rename(
+            s_path.clone(),
+            format!("src_{idx}.txt"),
+            MoveDestination::new(d_path.clone(), format!("dst_{idx}.txt"), dest_snap),
+        );
+        plan.source = DiskSnapshot::regular(
+            b"src_bytes\n".to_vec(),
+            Some(cas_meta_from_fs(&fs::metadata(&s_path).expect("src meta"))),
+        );
         plan.new_bytes = b"src_bytes\n".to_vec();
         let rec = commit_planned_writes(std::slice::from_ref(&plan), &Default::default())
             .expect("commit no_bak_rw plan");

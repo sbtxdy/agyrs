@@ -12,7 +12,7 @@ use crate::plan::hunk_plan::{HunkPlanResult, count_lines, plan_hunks_for_content
 use crate::plan::matcher::get_line_info;
 use crate::plan::rename_plan::plan_rename_batch;
 use crate::types::{
-    CasMetadata, InsertMode, MAX_EDIT_FILE_BYTES, MatchSpan, MergedEditEntry, PlanKind,
+    CasMetadata, DiskSnapshot, InsertMode, MAX_EDIT_FILE_BYTES, MatchSpan, MergedEditEntry, PlanOp,
     PlannedWrite, SymbolEditKind,
 };
 use agyrs_core::encoding::{
@@ -439,9 +439,8 @@ pub(crate) fn build_write_plan_from_hunks(
     item: &MergedEditEntry,
     planned: PlannedTextHunks,
 ) -> PlannedWrite {
-    let mut plan = item.new_plan(PlanKind::Write, write_target_path);
-    plan.original_bytes = Some(planned.raw_bytes);
-    plan.original_meta = Some(planned.meta);
+    let mut plan = item.new_plan(PlanOp::Write { created: false }, write_target_path);
+    plan.source = DiskSnapshot::regular(planned.raw_bytes, Some(planned.meta));
     plan.new_bytes = planned.new_bytes;
     plan.hunk_count = planned.applied_matches;
     plan.line_delta = planned.line_delta;
@@ -535,8 +534,8 @@ pub(crate) fn plan_delete_entry(
             }
         };
         confirmed_vacated_keys.insert(normalize_path_key(&actual_path));
-        let mut plan = item.new_plan(PlanKind::Delete, actual_path);
-        plan.original_symlink_target = Some(link_target);
+        let mut plan = item.new_plan(PlanOp::Delete, actual_path);
+        plan.source = DiskSnapshot::symlink(link_target);
         plans.push(plan);
         return;
     }
@@ -567,20 +566,11 @@ pub(crate) fn plan_delete_entry(
     let old_lines = orig_text.as_deref().map_or(0, count_lines) as isize;
     confirmed_vacated_keys.insert(normalize_path_key(&actual_path));
 
-    let mut plan = item.new_plan(PlanKind::Delete, actual_path);
-    plan.original_bytes = Some(orig_buf);
-    plan.original_meta = Some(cas_meta_from_fs(&read_meta));
+    let mut plan = item.new_plan(PlanOp::Delete, actual_path);
+    plan.source = DiskSnapshot::regular(orig_buf, Some(cas_meta_from_fs(&read_meta)));
     plan.line_delta = -old_lines;
     plan.diff_old_text = orig_text;
     plans.push(plan);
-}
-
-#[derive(Default)]
-struct ExistingCreateInspection {
-    exists: bool,
-    original_bytes: Option<Vec<u8>>,
-    original_meta: Option<CasMetadata>,
-    original_symlink_target: Option<PathBuf>,
 }
 
 fn has_vacated_ancestor(path: &Path, confirmed_vacated_keys: &HashSet<String>) -> bool {
@@ -598,7 +588,7 @@ fn inspect_existing_create_target(
     item: &MergedEditEntry,
     confirmed_vacated_keys: &HashSet<String>,
     conflicts: &LockConflicts,
-) -> Result<ExistingCreateInspection, String> {
+) -> Result<DiskSnapshot, String> {
     let lst = match fs::symlink_metadata(&item.write_target_path) {
         Ok(m) => m,
         Err(err)
@@ -606,7 +596,7 @@ fn inspect_existing_create_target(
                 || (err.kind() == io::ErrorKind::NotADirectory
                     && has_vacated_ancestor(&item.write_target_path, confirmed_vacated_keys)) =>
         {
-            return Ok(ExistingCreateInspection::default());
+            return Ok(DiskSnapshot::Absent);
         }
         Err(err) => {
             return Err(format!(
@@ -651,11 +641,7 @@ fn inspect_existing_create_target(
                 conflicts.format(&item.write_target_path, &e)
             )
         })?;
-        return Ok(ExistingCreateInspection {
-            exists: true,
-            original_symlink_target: Some(target),
-            ..Default::default()
-        });
+        return Ok(DiskSnapshot::symlink(target));
     }
 
     if lst.is_dir() {
@@ -674,12 +660,10 @@ fn inspect_existing_create_target(
         &item.rel_path,
         conflicts,
     )?;
-    Ok(ExistingCreateInspection {
-        exists: true,
-        original_bytes: Some(orig_bytes),
-        original_meta: Some(cas_meta_from_fs(&read_meta)),
-        original_symlink_target: None,
-    })
+    Ok(DiskSnapshot::regular(
+        orig_bytes,
+        Some(cas_meta_from_fs(&read_meta)),
+    ))
 }
 
 const OVERWRITE_PLACEHOLDER_MIN_OLD_LINES: usize = 30;
@@ -799,18 +783,18 @@ pub(crate) fn plan_create_entry(
         write_target_path = actual;
         vacated_in_batch = true;
     }
-    let info = if vacated_in_batch {
-        ExistingCreateInspection::default()
+    let source_snapshot = if vacated_in_batch {
+        DiskSnapshot::VacatedInBatch
     } else {
         match inspect_existing_create_target(item, confirmed_vacated_keys, conflicts) {
-            Ok(info) => {
-                if info.exists
+            Ok(snap) => {
+                if snap.existed()
                     && let Some(actual) =
                         dir_cache.resolve_actual_disk_path(&item.write_target_path)
                 {
                     write_target_path = actual;
                 }
-                info
+                snap
             }
             Err(err) => {
                 errors.push(err);
@@ -819,7 +803,8 @@ pub(crate) fn plan_create_entry(
         }
     };
 
-    let orig_decoded = info.original_bytes.as_deref().and_then(|buf| {
+    let existed = source_snapshot.existed();
+    let orig_decoded = source_snapshot.bytes().and_then(|buf| {
         decode_text_buffer_with_gb_fallback(buf, &item.rel_path, RequestedEncoding::Auto, true).ok()
     });
     let old_text = orig_decoded.as_ref().map(|d| d.raw_content.clone());
@@ -840,28 +825,23 @@ pub(crate) fn plan_create_entry(
                 }
             }
         }
-        None if !info.exists => create_text.as_bytes().to_vec(),
+        None if !existed => create_text.as_bytes().to_vec(),
         None => encode_text_buffer(create_body, DetectedEncoding::Utf8, false),
     };
 
-    let mut plan = item.new_plan(PlanKind::Write, write_target_path);
-    plan.existed = info.exists;
-    plan.original_bytes = info.original_bytes;
-    plan.original_meta = info.original_meta;
-    plan.original_symlink_target = info.original_symlink_target;
-    plan.dest_was_vacated_in_batch = vacated_in_batch;
+    let mut plan = item.new_plan(PlanOp::Write { created: !existed }, write_target_path);
+    plan.source = source_snapshot;
     plan.new_bytes = new_bytes;
     plan.hunk_count = 1;
     plan.line_delta = count_lines(create_body) as isize - old_lines;
-    plan.created = !info.exists;
     plan.replace_symlink_entry = true;
-    if info.exists
+    if existed
         && let Some(ref old) = old_text
         && let Some(warn) = detect_overwrite_truncation_warning(old, create_body)
     {
         plan.match_notes.push(warn);
     }
-    plan.diff_old_text = info.exists.then_some(old_text).flatten();
+    plan.diff_old_text = existed.then_some(old_text).flatten();
     plan.diff_new_text = Some(create_body.to_string());
     plans.push(plan);
 }

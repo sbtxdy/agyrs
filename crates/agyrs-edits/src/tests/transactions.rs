@@ -1137,7 +1137,7 @@ proptest::proptest! {
         op_specs in proptest::collection::vec((0u8..5u8, 0usize..5usize, 0usize..5usize, proptest::prelude::any::<bool>(), "[a-z0-9]{1,8}"), 1..=5),
         fail_step_seed in 0usize..32usize,
     ) {
-        use crate::types::PlanKind;
+        use crate::types::PlanOp;
 
         let dir = TestDir::new("model-atomic-rollback");
         let root = dir.path();
@@ -1255,10 +1255,9 @@ proptest::proptest! {
         let total_hook_steps: usize = plans
             .iter()
             .filter(|p| !p.is_no_op)
-            .map(|p| match p.kind {
-                PlanKind::Delete | PlanKind::Write => 1,
-                PlanKind::Rename if p.is_case_only_rename => 1,
-                PlanKind::Rename => 2,
+            .map(|p| match p.op {
+                PlanOp::Delete | PlanOp::Write { .. } | PlanOp::CaseOnlyRename { .. } => 1,
+                PlanOp::MoveRename(_) => 2,
             })
             .sum();
         if total_hook_steps == 0 {

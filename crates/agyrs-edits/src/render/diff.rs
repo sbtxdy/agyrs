@@ -1,6 +1,6 @@
 //! Compact unified diff generation powered by `similar::TextDiff`.
 
-use crate::types::{PlanKind, PlannedWrite};
+use crate::types::{PlanOp, PlannedWrite};
 use agyrs_core::budget::{TruncateMode, fit_sections_to_byte_budget};
 use agyrs_core::encoding::normalize_crlf_cow;
 use rayon::prelude::*;
@@ -85,8 +85,8 @@ fn build_plan_diff_block(p: &PlannedWrite) -> Option<String> {
     if p.is_no_op {
         return None;
     }
-    match p.kind {
-        PlanKind::Delete => {
+    match &p.op {
+        PlanOp::Delete => {
             if let Some(old_text) = p.diff_old_text.as_deref() {
                 let d = format_compact_whole_file_diff(
                     old_text,
@@ -102,8 +102,8 @@ fn build_plan_diff_block(p: &PlannedWrite) -> Option<String> {
                 ))
             }
         }
-        PlanKind::Rename => {
-            let rename_rel = p.rename_rel_path.as_deref().unwrap_or(&p.rel_path);
+        PlanOp::CaseOnlyRename { .. } | PlanOp::MoveRename(_) => {
+            let rename_rel = p.effective_rel_path();
             let header = format!("rename from {}\nrename to {rename_rel}", p.rel_path);
             if let (Some(old_text), Some(new_text)) =
                 (p.diff_old_text.as_deref(), p.diff_new_text.as_deref())
@@ -124,8 +124,8 @@ fn build_plan_diff_block(p: &PlannedWrite) -> Option<String> {
                 Some(header)
             }
         }
-        PlanKind::Write => {
-            if p.created {
+        PlanOp::Write { created } => {
+            if *created {
                 let text = p.diff_new_text.as_deref().unwrap_or("");
                 let d = format_compact_whole_file_diff(
                     text,

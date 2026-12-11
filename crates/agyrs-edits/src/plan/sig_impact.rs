@@ -4,7 +4,7 @@
 //! and zero cross-crate dependency on `agyrs-analyze`). Emits a single-line hint only when an
 //! exported symbol's signature changes or disappears, guiding callers to run `agyrs diff-impact`.
 
-use crate::types::{CasMetadata, PlanKind, PlannedWrite};
+use crate::types::{CasMetadata, PlannedWrite};
 use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
 use agyrs_core::workspace::{FileAstCache, FileFingerprint, TrigramQueryResult, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
@@ -44,13 +44,10 @@ fn fingerprint_from_cas_meta(meta: &CasMetadata) -> FileFingerprint {
 }
 
 fn is_eligible_for_sig_impact(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) -> bool {
-    if plan.kind == PlanKind::Delete || plan.created || plan.is_no_op || plan.hunk_count == 0 {
+    if plan.is_delete() || plan.is_created() || plan.is_no_op || plan.hunk_count == 0 {
         return false;
     }
-    let target_path = plan
-        .rename_target_path
-        .as_deref()
-        .unwrap_or(&plan.write_target_path);
+    let target_path = plan.effective_path();
     if !is_code_file_for_callers(target_path) || !analyzer.is_supported_path(target_path) {
         return false;
     }
@@ -82,13 +79,10 @@ pub(crate) fn prefetch_cached_old_symbols(
         if !is_eligible_for_sig_impact(plan, analyzer) {
             continue;
         }
-        let target_path = plan
-            .rename_target_path
-            .as_deref()
-            .unwrap_or(&plan.write_target_path);
-        let cached = if plan.original_symlink_target.is_none()
+        let target_path = plan.effective_path();
+        let cached = if plan.source.symlink_target().is_none()
             && plan.write_target_path.extension() == target_path.extension()
-            && let Some(meta) = plan.original_meta.as_ref()
+            && let Some(meta) = plan.source.meta()
         {
             let fp = fingerprint_from_cas_meta(meta);
             ast_cache
@@ -115,10 +109,7 @@ fn compute_plan_sig_deltas(
     if old_text == new_text {
         return Vec::new();
     }
-    let target_path = plan
-        .rename_target_path
-        .as_deref()
-        .unwrap_or(&plan.write_target_path);
+    let target_path = plan.effective_path();
 
     let owned_old_syms;
     let old_syms: &[OutlineSymbol] = if let Some(cached) = cached_old_syms {
@@ -136,7 +127,7 @@ fn compute_plan_sig_deltas(
     let new_syms = analyzer.extract_symbols_from_str(target_path, new_text);
     let new_map = collect_exported_map(&new_syms, new_text, lang);
 
-    let display_path = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
+    let display_path = plan.effective_rel_path();
     let mut deltas = Vec::new();
     for (key, old_sigs) in &old_map {
         match new_map.get(key) {
@@ -185,10 +176,7 @@ fn add_external_candidate_counts(
     let Some(index) = state.trigrams.as_ref() else {
         return;
     };
-    let target = plan
-        .rename_target_path
-        .as_deref()
-        .unwrap_or(&plan.write_target_path);
+    let target = plan.effective_path();
     let own_id = state
         .lookup_abs_idx(target)
         .or_else(|| state.lookup_abs_idx(&plan.write_target_path))

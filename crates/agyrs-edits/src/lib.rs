@@ -635,8 +635,8 @@ async fn run_transaction(
         for plan in &active_plans {
             if !plan.is_no_op {
                 paths.push(plan.write_target_path.clone());
-                if let Some(ref target) = plan.rename_target_path {
-                    paths.push(target.clone());
+                if let Some(target) = plan.rename_target_path() {
+                    paths.push(target.to_path_buf());
                 }
             }
         }

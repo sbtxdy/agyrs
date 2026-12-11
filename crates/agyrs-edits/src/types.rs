@@ -1,6 +1,6 @@
 use agyrs_core::ToolOutput;
 use std::fs::Permissions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
 
@@ -266,39 +266,120 @@ pub(crate) struct CasMetadata {
     pub(crate) captured_at: SystemTime,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlanKind {
-    Write,
+/// Snapshot of a disk entry's pre-commit state captured during Phase 1 planning
+/// (shared by both source paths and rename destinations).
+#[derive(Debug, Clone, Default)]
+pub(crate) enum DiskSnapshot {
+    /// Entry was absent on disk at planning time (or expected absent).
+    #[default]
+    Absent,
+    /// Path is being vacated by an earlier `Delete` or `MoveRename` in the same batch;
+    /// CAS defers to the vacating plan and rollback does not restore the prior occupant.
+    VacatedInBatch,
+    /// Entry existed as a regular file with captured bytes and optional CAS metadata.
+    RegularFile {
+        bytes: Vec<u8>,
+        meta: Option<CasMetadata>,
+    },
+    /// Entry existed as a symbolic link pointing to `target`.
+    Symlink { target: PathBuf },
+}
+
+impl DiskSnapshot {
+    pub(crate) fn regular(bytes: Vec<u8>, meta: Option<CasMetadata>) -> Self {
+        Self::RegularFile { bytes, meta }
+    }
+
+    pub(crate) fn symlink(target: PathBuf) -> Self {
+        Self::Symlink { target }
+    }
+
+    pub(crate) fn existed(&self) -> bool {
+        matches!(self, Self::RegularFile { .. } | Self::Symlink { .. })
+    }
+
+    pub(crate) fn is_vacated_in_batch(&self) -> bool {
+        matches!(self, Self::VacatedInBatch)
+    }
+
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::RegularFile { bytes, .. } => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn meta(&self) -> Option<&CasMetadata> {
+        match self {
+            Self::RegularFile { meta, .. } => meta.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn symlink_target(&self) -> Option<&Path> {
+        match self {
+            Self::Symlink { target } => Some(target.as_path()),
+            _ => None,
+        }
+    }
+}
+
+/// Destination state for a cross-path rename (non-case-only move).
+#[derive(Debug, Clone)]
+pub(crate) struct MoveDestination {
+    pub(crate) target_path: PathBuf,
+    pub(crate) rel_path: String,
+    /// Actual on-disk casing of the overwritten destination when different from `target_path`
+    /// (Windows case-preserving overwrite restore).
+    pub(crate) original_path: Option<PathBuf>,
+    pub(crate) snapshot: DiskSnapshot,
+}
+
+impl MoveDestination {
+    pub(crate) fn new(target_path: PathBuf, rel_path: String, snapshot: DiskSnapshot) -> Self {
+        Self {
+            target_path,
+            rel_path,
+            original_path: None,
+            snapshot,
+        }
+    }
+
+    pub(crate) fn restore_path(&self) -> &Path {
+        self.original_path.as_deref().unwrap_or(&self.target_path)
+    }
+}
+
+/// Operation kind of a `PlannedWrite`, carrying variant-specific destination fields so
+/// invalid flag/Option combinations are unrepresentable at compile time.
+#[derive(Debug, Clone)]
+pub(crate) enum PlanOp {
+    /// Write or create a file at `write_target_path`.
+    Write { created: bool },
+    /// Delete the entry at `write_target_path`.
     Delete,
-    Rename,
+    /// Windows case-only rename of the same path identity (`foo.rs` -> `Foo.rs`).
+    CaseOnlyRename {
+        target_path: PathBuf,
+        rel_path: String,
+    },
+    /// Cross-path rename / move from `write_target_path` to `dest.target_path`.
+    MoveRename(Box<MoveDestination>),
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedWrite {
     pub(crate) request_indices: Vec<usize>,
-    pub(crate) kind: PlanKind,
+    pub(crate) op: PlanOp,
     pub(crate) write_target_path: PathBuf,
     pub(crate) rel_path: String,
-    pub(crate) rename_target_path: Option<PathBuf>,
-    pub(crate) rename_rel_path: Option<String>,
-    pub(crate) is_case_only_rename: bool,
-    pub(crate) existed: bool,
-    pub(crate) original_bytes: Option<Vec<u8>>,
-    pub(crate) original_meta: Option<CasMetadata>,
-    pub(crate) original_symlink_target: Option<PathBuf>,
-    pub(crate) dest_existed: bool,
-    pub(crate) dest_was_vacated_in_batch: bool,
-    pub(crate) dest_original_path: Option<PathBuf>,
-    pub(crate) dest_original_bytes: Option<Vec<u8>>,
-    pub(crate) dest_original_meta: Option<CasMetadata>,
-    pub(crate) dest_original_symlink_target: Option<PathBuf>,
+    pub(crate) source: DiskSnapshot,
     pub(crate) new_bytes: Vec<u8>,
     /// File entry to restore if a checkpoint captured a symbolic link.
     pub(crate) restore_link: Option<PathBuf>,
     pub(crate) restore_permissions: Option<Permissions>,
     pub(crate) hunk_count: usize,
     pub(crate) line_delta: isize,
-    pub(crate) created: bool,
     pub(crate) replace_symlink_entry: bool,
     pub(crate) is_no_op: bool,
     pub(crate) match_notes: Vec<String>,
@@ -307,44 +388,132 @@ pub(crate) struct PlannedWrite {
 }
 
 impl MergedEditEntry {
-    pub(crate) fn new_plan(&self, kind: PlanKind, path: PathBuf) -> PlannedWrite {
-        let mut plan = PlannedWrite::new(kind, path, self.rel_path.clone());
+    pub(crate) fn new_plan(&self, op: PlanOp, path: PathBuf) -> PlannedWrite {
+        let mut plan = PlannedWrite::new(op, path, self.rel_path.clone());
         plan.request_indices.clone_from(&self.request_indices);
         plan
     }
 }
 
 impl PlannedWrite {
-    pub(crate) fn new(kind: PlanKind, write_target_path: PathBuf, rel_path: String) -> Self {
+    pub(crate) fn new(op: PlanOp, write_target_path: PathBuf, rel_path: String) -> Self {
         Self {
             request_indices: Vec::new(),
-            kind,
+            op,
             write_target_path,
             rel_path,
-            rename_target_path: None,
-            rename_rel_path: None,
-            is_case_only_rename: false,
-            existed: true,
-            original_bytes: None,
-            original_meta: None,
-            original_symlink_target: None,
-            dest_existed: false,
-            dest_was_vacated_in_batch: false,
-            dest_original_path: None,
-            dest_original_bytes: None,
-            dest_original_meta: None,
-            dest_original_symlink_target: None,
+            source: DiskSnapshot::Absent,
             new_bytes: Vec::new(),
             restore_link: None,
             restore_permissions: None,
             hunk_count: 0,
             line_delta: 0,
-            created: false,
             replace_symlink_entry: false,
             is_no_op: false,
             match_notes: Vec::new(),
             diff_old_text: None,
             diff_new_text: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_write(write_target_path: PathBuf, rel_path: String, created: bool) -> Self {
+        Self::new(PlanOp::Write { created }, write_target_path, rel_path)
+    }
+
+    pub(crate) fn new_delete(write_target_path: PathBuf, rel_path: String) -> Self {
+        Self::new(PlanOp::Delete, write_target_path, rel_path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_case_rename(
+        write_target_path: PathBuf,
+        rel_path: String,
+        target_path: PathBuf,
+        target_rel_path: String,
+    ) -> Self {
+        Self::new(
+            PlanOp::CaseOnlyRename {
+                target_path,
+                rel_path: target_rel_path,
+            },
+            write_target_path,
+            rel_path,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_move_rename(
+        write_target_path: PathBuf,
+        rel_path: String,
+        dest: MoveDestination,
+    ) -> Self {
+        Self::new(
+            PlanOp::MoveRename(Box::new(dest)),
+            write_target_path,
+            rel_path,
+        )
+    }
+
+    pub(crate) fn is_delete(&self) -> bool {
+        matches!(self.op, PlanOp::Delete)
+    }
+
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(self.op, PlanOp::Write { .. })
+    }
+
+    pub(crate) fn is_rename(&self) -> bool {
+        matches!(
+            self.op,
+            PlanOp::CaseOnlyRename { .. } | PlanOp::MoveRename(_)
+        )
+    }
+
+    pub(crate) fn is_created(&self) -> bool {
+        matches!(self.op, PlanOp::Write { created: true })
+    }
+
+    pub(crate) fn vacates_source(&self) -> bool {
+        !self.is_no_op && matches!(self.op, PlanOp::Delete | PlanOp::MoveRename(_))
+    }
+
+    pub(crate) fn rename_target_path(&self) -> Option<&Path> {
+        match &self.op {
+            PlanOp::CaseOnlyRename { target_path, .. } => Some(target_path.as_path()),
+            PlanOp::MoveRename(dest) => Some(dest.target_path.as_path()),
+            PlanOp::Write { .. } | PlanOp::Delete => None,
+        }
+    }
+
+    pub(crate) fn rename_rel_path(&self) -> Option<&str> {
+        match &self.op {
+            PlanOp::CaseOnlyRename { rel_path, .. } => Some(rel_path.as_str()),
+            PlanOp::MoveRename(dest) => Some(dest.rel_path.as_str()),
+            PlanOp::Write { .. } | PlanOp::Delete => None,
+        }
+    }
+
+    pub(crate) fn effective_path(&self) -> &Path {
+        self.rename_target_path().unwrap_or(&self.write_target_path)
+    }
+
+    pub(crate) fn effective_rel_path(&self) -> &str {
+        self.rename_rel_path().unwrap_or(&self.rel_path)
+    }
+
+    pub(crate) fn destination_snapshot(&self) -> Option<&DiskSnapshot> {
+        match &self.op {
+            PlanOp::MoveRename(dest) => Some(&dest.snapshot),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn destination_vacated_in_batch(&self) -> bool {
+        match &self.op {
+            PlanOp::Write { .. } => self.source.is_vacated_in_batch(),
+            PlanOp::MoveRename(dest) => dest.snapshot.is_vacated_in_batch(),
+            PlanOp::Delete | PlanOp::CaseOnlyRename { .. } => false,
         }
     }
 }

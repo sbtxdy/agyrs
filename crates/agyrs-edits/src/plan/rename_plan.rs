@@ -11,7 +11,9 @@ use crate::plan::planner::{
     build_write_plan_from_hunks, cas_meta_from_fs, check_max_edit_file_size,
     read_and_plan_text_hunks,
 };
-use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, MergedEditEntry, PlanKind, PlannedWrite};
+use crate::types::{
+    DiskSnapshot, MAX_EDIT_FILE_BYTES, MergedEditEntry, MoveDestination, PlanOp, PlannedWrite,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -19,19 +21,15 @@ use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 struct RenameDestInfo {
-    dest_existed: bool,
-    dest_was_vacated_in_batch: bool,
-    dest_original_path: Option<PathBuf>,
-    dest_original_bytes: Option<Vec<u8>>,
-    dest_original_meta: Option<CasMetadata>,
-    dest_original_symlink_target: Option<PathBuf>,
+    original_path: Option<PathBuf>,
+    snapshot: DiskSnapshot,
 }
 
 impl RenameDestInfo {
     fn vacated() -> Self {
         Self {
-            dest_was_vacated_in_batch: true,
-            ..Default::default()
+            original_path: None,
+            snapshot: DiskSnapshot::VacatedInBatch,
         }
     }
 }
@@ -39,9 +37,7 @@ impl RenameDestInfo {
 #[derive(Default)]
 struct MoveSourceState {
     effective_src_path: PathBuf,
-    original_bytes: Option<Vec<u8>>,
-    original_meta: Option<CasMetadata>,
-    original_symlink_target: Option<PathBuf>,
+    source: DiskSnapshot,
     new_bytes: Vec<u8>,
     hunk_count: usize,
     line_delta: isize,
@@ -92,10 +88,8 @@ fn inspect_rename_destination(
             )
         })?;
         return Ok(RenameDestInfo {
-            dest_existed: true,
-            dest_original_path,
-            dest_original_symlink_target: Some(link_target),
-            ..Default::default()
+            original_path: dest_original_path,
+            snapshot: DiskSnapshot::symlink(link_target),
         });
     }
 
@@ -124,11 +118,8 @@ fn inspect_rename_destination(
             )
         })?;
     Ok(RenameDestInfo {
-        dest_existed: true,
-        dest_original_path,
-        dest_original_bytes: Some(bytes),
-        dest_original_meta: Some(cas_meta_from_fs(&read_meta)),
-        ..Default::default()
+        original_path: dest_original_path,
+        snapshot: DiskSnapshot::regular(bytes, Some(cas_meta_from_fs(&read_meta))),
     })
 }
 
@@ -181,7 +172,7 @@ fn inspect_rename_source(
             })?;
             return Ok(MoveSourceState {
                 effective_src_path,
-                original_symlink_target: Some(link_target),
+                source: DiskSnapshot::symlink(link_target),
                 ..Default::default()
             });
         }
@@ -208,8 +199,7 @@ fn inspect_rename_source(
         }
         return Ok(MoveSourceState {
             effective_src_path,
-            original_bytes: Some(orig_buf.clone()),
-            original_meta: Some(cas_meta_from_fs(&read_meta)),
+            source: DiskSnapshot::regular(orig_buf.clone(), Some(cas_meta_from_fs(&read_meta))),
             new_bytes: orig_buf,
             ..Default::default()
         });
@@ -229,38 +219,18 @@ fn inspect_rename_source(
     let planned = read_and_plan_text_hunks(&effective_src_path, item, true, options, conflicts)?;
     Ok(MoveSourceState {
         effective_src_path,
-        original_bytes: Some(planned.raw_bytes),
-        original_meta: Some(planned.meta),
+        source: DiskSnapshot::regular(planned.raw_bytes, Some(planned.meta)),
         new_bytes: planned.new_bytes,
         hunk_count: planned.applied_matches,
         line_delta: planned.line_delta,
         match_notes: planned.match_notes,
         diff_old_text: Some(planned.normalized_original),
         diff_new_text: Some(planned.new_normalized),
-        ..Default::default()
     })
 }
 
-fn build_rename_plan(
-    item: &MergedEditEntry,
-    source: MoveSourceState,
-    effective_dest_path: PathBuf,
-    is_case_only_rename: bool,
-    dest_info: RenameDestInfo,
-) -> PlannedWrite {
-    let mut plan = item.new_plan(PlanKind::Rename, source.effective_src_path);
-    plan.rename_target_path = Some(effective_dest_path);
-    plan.rename_rel_path = item.rename_rel_path.clone();
-    plan.is_case_only_rename = is_case_only_rename;
-    plan.original_bytes = source.original_bytes;
-    plan.original_meta = source.original_meta;
-    plan.original_symlink_target = source.original_symlink_target;
-    plan.dest_existed = dest_info.dest_existed;
-    plan.dest_was_vacated_in_batch = dest_info.dest_was_vacated_in_batch;
-    plan.dest_original_path = dest_info.dest_original_path;
-    plan.dest_original_bytes = dest_info.dest_original_bytes;
-    plan.dest_original_meta = dest_info.dest_original_meta;
-    plan.dest_original_symlink_target = dest_info.dest_original_symlink_target;
+fn populate_rename_plan(mut plan: PlannedWrite, source: MoveSourceState) -> PlannedWrite {
+    plan.source = source.source;
     plan.new_bytes = source.new_bytes;
     plan.hunk_count = source.hunk_count;
     plan.line_delta = source.line_delta;
@@ -268,6 +238,47 @@ fn build_rename_plan(
     plan.diff_old_text = source.diff_old_text;
     plan.diff_new_text = source.diff_new_text;
     plan
+}
+
+fn build_case_rename_plan(
+    item: &MergedEditEntry,
+    source: MoveSourceState,
+    effective_dest_path: PathBuf,
+) -> PlannedWrite {
+    let rename_rel = item
+        .rename_rel_path
+        .clone()
+        .unwrap_or_else(|| item.rel_path.clone());
+    let plan = item.new_plan(
+        PlanOp::CaseOnlyRename {
+            target_path: effective_dest_path,
+            rel_path: rename_rel,
+        },
+        source.effective_src_path.clone(),
+    );
+    populate_rename_plan(plan, source)
+}
+
+fn build_move_rename_plan(
+    item: &MergedEditEntry,
+    source: MoveSourceState,
+    effective_dest_path: PathBuf,
+    dest_info: RenameDestInfo,
+) -> PlannedWrite {
+    let rename_rel = item
+        .rename_rel_path
+        .clone()
+        .unwrap_or_else(|| item.rel_path.clone());
+    let plan = item.new_plan(
+        PlanOp::MoveRename(Box::new(MoveDestination {
+            target_path: effective_dest_path,
+            rel_path: rename_rel,
+            original_path: dest_info.original_path,
+            snapshot: dest_info.snapshot,
+        })),
+        source.effective_src_path.clone(),
+    );
+    populate_rename_plan(plan, source)
 }
 
 fn plan_same_key_rename(
@@ -318,13 +329,7 @@ fn plan_same_key_rename(
             .unwrap_or_else(|| Path::new("."))
             .join(&dst_base);
         match inspect_rename_source(item, src_path, !item.has_text_edits(), options, conflicts) {
-            Ok(source) => plans.push(build_rename_plan(
-                item,
-                source,
-                effective_dest,
-                true,
-                RenameDestInfo::default(),
-            )),
+            Ok(source) => plans.push(build_case_rename_plan(item, source, effective_dest)),
             Err(errs) => errors.extend(errs),
         }
         return;
@@ -334,8 +339,7 @@ fn plan_same_key_rename(
         if item.expected_rev.is_some() {
             match inspect_rename_source(item, src_path.clone(), true, options, conflicts) {
                 Ok(source) => {
-                    let mut plan =
-                        build_rename_plan(item, source, src_path, false, RenameDestInfo::default());
+                    let mut plan = build_case_rename_plan(item, source, src_path);
                     plan.is_no_op = true;
                     plans.push(plan);
                 }
@@ -372,9 +376,17 @@ fn plan_same_key_rename(
                 return;
             }
         }
-        let mut plan = item.new_plan(PlanKind::Rename, src_path.clone());
-        plan.rename_target_path = Some(src_path);
-        plan.rename_rel_path = item.rename_rel_path.clone();
+        let rename_rel = item
+            .rename_rel_path
+            .clone()
+            .unwrap_or_else(|| item.rel_path.clone());
+        let mut plan = item.new_plan(
+            PlanOp::CaseOnlyRename {
+                target_path: src_path.clone(),
+                rel_path: rename_rel,
+            },
+            src_path,
+        );
         plan.is_no_op = true;
         plans.push(plan);
         return;
@@ -518,11 +530,10 @@ pub(crate) fn plan_rename_batch(
             && let (Some(source), Some(dest_info)) = (state.source, state.dest_info)
         {
             confirmed_vacated_keys.insert(state.src_key);
-            plans.push(build_rename_plan(
+            plans.push(build_move_rename_plan(
                 state.item,
                 source,
                 state.effective_dest_path,
-                false,
                 dest_info,
             ));
         }

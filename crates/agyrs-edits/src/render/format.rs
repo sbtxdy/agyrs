@@ -2,7 +2,7 @@
 
 use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::plan::syntax_check::{SyntaxWarningEntry, format_issue_line};
-use crate::types::{EditEffects, PlanKind, PlannedWrite};
+use crate::types::{EditEffects, PlanOp, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
 use agyrs_core::budget::{
@@ -311,9 +311,7 @@ pub(crate) fn add_partial_paths(
 }
 
 fn committed_revision(plan: &PlannedWrite) -> Option<String> {
-    if plan.kind == PlanKind::Delete
-        || (plan.kind == PlanKind::Rename && plan.original_bytes.is_none())
-    {
+    if plan.is_delete() || (plan.is_rename() && plan.source.bytes().is_none()) {
         return None;
     }
     revision_from_bytes(&plan.new_bytes, &plan.rel_path)
@@ -344,8 +342,8 @@ fn revision_from_bytes(bytes: &[u8], path: &str) -> Option<String> {
 
 fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
     let rev = if dry_run {
-        p.original_bytes
-            .as_deref()
+        p.source
+            .bytes()
             .and_then(|bytes| revision_from_bytes(bytes, &p.rel_path))
     } else {
         committed_revision(p)
@@ -365,13 +363,13 @@ fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
     let delta = p.line_delta;
     let matches = p.hunk_count;
     let plural = if matches == 1 { "" } else { "es" };
-    match p.kind {
-        PlanKind::Delete => format!(
+    match &p.op {
+        PlanOp::Delete => format!(
             "- {}: deleted, lines {delta:+}{revision_suffix}",
             p.rel_path
         ),
-        PlanKind::Rename => {
-            let dest = p.rename_rel_path.as_deref().unwrap_or(&p.rel_path);
+        PlanOp::CaseOnlyRename { .. } | PlanOp::MoveRename(_) => {
+            let dest = p.effective_rel_path();
             let hunk_part = if matches > 0 {
                 format!(" + updated ({matches} match{plural}{notes_suffix}), lines {delta:+}")
             } else {
@@ -382,8 +380,8 @@ fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
                 p.rel_path
             )
         }
-        PlanKind::Write => {
-            let action = if p.created {
+        PlanOp::Write { created } => {
+            let action = if *created {
                 "created".to_string()
             } else {
                 format!("updated ({matches} match{plural})")

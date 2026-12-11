@@ -7,7 +7,7 @@ use crate::commit::fs_ops::{
     resolve_actual_disk_path,
 };
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
-use crate::types::{PlanKind, PlannedWrite};
+use crate::types::{PlanOp, PlannedWrite};
 use agyrs_core::paths::{strip_windows_verbatim_if_short, to_windows_io_path};
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -303,13 +303,12 @@ impl CommittedStep {
             Self::Deleted { plan_idx, .. }
             | Self::RenameVacated { plan_idx, .. }
             | Self::Written { plan_idx, .. } => plans[*plan_idx].rel_path.clone(),
-            Self::RenameWritten { plan_idx, .. } => plans[*plan_idx]
-                .rename_rel_path
-                .clone()
-                .unwrap_or_else(|| plans[*plan_idx].rel_path.clone()),
+            Self::RenameWritten { plan_idx, .. } => {
+                plans[*plan_idx].effective_rel_path().to_string()
+            }
             Self::CaseRenamed { plan_idx, .. } => {
                 let p = &plans[*plan_idx];
-                match p.rename_rel_path.as_deref() {
+                match p.rename_rel_path() {
                     Some(ren) if ren != p.rel_path => format!("{} -> {ren}", p.rel_path),
                     _ => p.rel_path.clone(),
                 }
@@ -536,8 +535,7 @@ fn commit_parallel_writes<'a>(
         .par_iter()
         .map(|&idx| {
             let plan = &plans[idx];
-            let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
-            if target_occupied {
+            if plan.source.existed() {
                 reject_if_readonly_file(&plan.write_target_path)?;
             }
             stage_temp_file(&plan.write_target_path, &plan.new_bytes)
@@ -580,14 +578,16 @@ fn commit_parallel_writes<'a>(
         .par_iter()
         .map(|(idx, tmp)| {
             let plan = &plans[*idx];
-            let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
+            let target_occupied = plan.source.existed();
             let dst = AtomicSwapTarget {
                 target: &plan.write_target_path,
                 restore_target: &plan.write_target_path,
                 label: &plan.rel_path,
                 existed_on_disk: target_occupied,
-                is_symlink: plan.original_symlink_target.is_some(),
-                exclusive_create: plan.created && !plan.existed && plan.restore_link.is_none(),
+                is_symlink: plan.source.symlink_target().is_some(),
+                exclusive_create: plan.is_created()
+                    && !target_occupied
+                    && plan.restore_link.is_none(),
             };
             let res = swap_staged_temp_into_target(&dst, tmp, Some(&plan.new_bytes));
             (*idx, res)
@@ -646,11 +646,11 @@ where
         if plan.is_no_op {
             continue;
         }
-        match plan.kind {
-            PlanKind::Delete => deletes.push(i),
-            PlanKind::Rename if plan.is_case_only_rename => case_renames.push(i),
-            PlanKind::Rename => move_renames.push(i),
-            PlanKind::Write => writes.push(i),
+        match &plan.op {
+            PlanOp::Delete => deletes.push(i),
+            PlanOp::CaseOnlyRename { .. } => case_renames.push(i),
+            PlanOp::MoveRename(_) => move_renames.push(i),
+            PlanOp::Write { .. } => writes.push(i),
         }
     }
 
@@ -670,7 +670,7 @@ where
         for &idx in &case_renames {
             let plan = &plans[idx];
             let src = &plan.write_target_path;
-            let dest = plan.rename_target_path.as_deref().unwrap_or(src);
+            let dest = plan.effective_path();
             failed_path = Some(dest);
             before_step(dest)?;
             failed_path = Some(src);
@@ -751,18 +751,18 @@ where
 
         for &idx in &move_renames {
             let plan = &plans[idx];
-            let dest = plan
-                .rename_target_path
-                .as_deref()
-                .unwrap_or(&plan.write_target_path);
+            let PlanOp::MoveRename(dest_info) = &plan.op else {
+                unreachable!("move_renames only contains MoveRename plans");
+            };
+            let dest = dest_info.target_path.as_path();
             failed_path = Some(dest);
             before_step(dest)?;
-            let dest_occupied = plan.dest_existed && !plan.dest_was_vacated_in_batch;
-            let dest_label = plan.rename_rel_path.as_deref().unwrap_or(&plan.rel_path);
-            let restore_dest = plan.dest_original_path.as_deref().unwrap_or(dest);
+            let dest_occupied = dest_info.snapshot.existed();
+            let dest_label = dest_info.rel_path.as_str();
+            let restore_dest = dest_info.restore_path();
             let dest_symlink = plan.restore_link.as_deref().or_else(|| {
                 (!plan.replace_symlink_entry && plan.hunk_count == 0)
-                    .then_some(plan.original_symlink_target.as_deref())
+                    .then_some(plan.source.symlink_target())
                     .flatten()
             });
             let dest_bak = if let Some(sym) = dest_symlink {
@@ -795,7 +795,7 @@ where
                     restore_target: restore_dest,
                     label: dest_label,
                     existed_on_disk: dest_occupied,
-                    is_symlink: plan.dest_original_symlink_target.is_some(),
+                    is_symlink: dest_info.snapshot.symlink_target().is_some(),
                     exclusive_create: false,
                 };
                 let outcome = write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx)?;
@@ -837,14 +837,16 @@ where
                 let plan = &plans[idx];
                 failed_path = Some(plan.write_target_path.as_path());
                 before_step(&plan.write_target_path)?;
-                let target_occupied = plan.existed && !plan.dest_was_vacated_in_batch;
+                let target_occupied = plan.source.existed();
                 let dst = AtomicSwapTarget {
                     target: &plan.write_target_path,
                     restore_target: &plan.write_target_path,
                     label: &plan.rel_path,
                     existed_on_disk: target_occupied,
-                    is_symlink: plan.original_symlink_target.is_some(),
-                    exclusive_create: plan.created && !plan.existed && plan.restore_link.is_none(),
+                    is_symlink: plan.source.symlink_target().is_some(),
+                    exclusive_create: plan.is_created()
+                        && !target_occupied
+                        && plan.restore_link.is_none(),
                 };
                 let outcome = if let Some(link) = &plan.restore_link {
                     if dst.existed_on_disk {

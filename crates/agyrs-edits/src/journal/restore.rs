@@ -16,7 +16,9 @@ use crate::commit::fs_ops::{
 use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::cas_meta_from_fs;
-use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES, PlanKind, PlannedWrite};
+use crate::types::{
+    CasMetadata, DiskSnapshot, MAX_EDIT_FILE_BYTES, MoveDestination, PlanOp, PlannedWrite,
+};
 use agyrs_core::ToolRuntimeConfig;
 use std::collections::BTreeSet;
 use std::fs;
@@ -28,6 +30,17 @@ struct Disk {
     image: Image,
 }
 impl Disk {
+    fn into_snapshot(self) -> DiskSnapshot {
+        match self.image {
+            Image::Link(target) => DiskSnapshot::symlink(target),
+            Image::File(_) => match self.bytes {
+                Some(bytes) => DiskSnapshot::regular(bytes, self.meta),
+                None => DiskSnapshot::Absent,
+            },
+            Image::Absent | Image::Directory => DiskSnapshot::Absent,
+        }
+    }
+
     fn read(path: &Path, locks: &LockConflicts) -> Result<Self, String> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
@@ -140,29 +153,36 @@ fn plan_restore(
     } else {
         &c.before_path
     };
-    let kind = if matches!(c.before, Image::Absent | Image::Directory) {
-        PlanKind::Delete
+    let is_case_only_rename =
+        normalize_path_key(&c.before_path) == normalize_path_key(disk_after_path);
+    let op = if matches!(c.before, Image::Absent | Image::Directory) {
+        PlanOp::Delete
     } else if c.before_path != disk_after_path && has_entry {
-        PlanKind::Rename
+        let dest_rel = c.before_path.display().to_string();
+        if is_case_only_rename {
+            PlanOp::CaseOnlyRename {
+                target_path: c.before_path.clone(),
+                rel_path: dest_rel,
+            }
+        } else {
+            PlanOp::MoveRename(Box::new(MoveDestination::new(
+                c.before_path.clone(),
+                dest_rel,
+                DiskSnapshot::Absent,
+            )))
+        }
     } else {
-        PlanKind::Write
+        PlanOp::Write { created: false }
     };
-    let mut plan = PlannedWrite::new(kind, path.to_path_buf(), path.display().to_string());
-    plan.existed = has_entry;
-    plan.original_bytes = disk.bytes;
-    plan.original_meta = disk.meta;
     let same_content = c.before.same_content(&disk.image);
-    if let Image::Link(link) = disk.image {
-        plan.original_symlink_target = Some(link);
+    let mut plan = PlannedWrite::new(op, path.to_path_buf(), path.display().to_string());
+    if matches!(disk.image, Image::Link(_)) {
         plan.replace_symlink_entry = true;
     }
-    if kind == PlanKind::Rename {
-        plan.rename_target_path = Some(c.before_path.clone());
-        plan.rename_rel_path = Some(c.before_path.display().to_string());
-        plan.is_case_only_rename =
-            normalize_path_key(&c.before_path) == normalize_path_key(disk_after_path);
+    plan.source = disk.into_snapshot();
+    if plan.is_rename() {
         plan.hunk_count = usize::from(
-            matches!(c.before, Image::File(_)) && !(plan.is_case_only_rename && same_content),
+            matches!(c.before, Image::File(_)) && !(is_case_only_rename && same_content),
         );
     }
     match &c.before {
@@ -340,7 +360,7 @@ pub(super) fn execute_rollback_snapshot(
     // Check parent confinement and read-only roots before reading potentially retargeted paths.
     let checks = refs
         .iter()
-        .map(|p| PlannedWrite::new(PlanKind::Delete, p.to_path_buf(), p.display().to_string()))
+        .map(|p| PlannedWrite::new_delete(p.to_path_buf(), p.display().to_string()))
         .collect();
     let checked = verify_plans_boundaries_under_lock(checks, &policy);
     if checked.stale_count > 0 {
@@ -487,31 +507,32 @@ pub(super) fn execute_rollback_snapshot(
             item.actual_after.as_deref(),
         )?;
         if before_vacated {
-            plan.dest_was_vacated_in_batch = true;
+            match &mut plan.op {
+                PlanOp::MoveRename(dest) => dest.snapshot = DiskSnapshot::VacatedInBatch,
+                PlanOp::Write { .. } => plan.source = DiskSnapshot::VacatedInBatch,
+                PlanOp::Delete | PlanOp::CaseOnlyRename { .. } => {}
+            }
         } else if let Some(dest_disk) = before_disk {
-            if plan.kind == PlanKind::Rename {
-                plan.dest_existed = true;
-                plan.dest_original_path = resolve_actual_disk_path(&c.before_path);
-                plan.dest_original_bytes = dest_disk.bytes;
-                plan.dest_original_meta = dest_disk.meta;
-                if let Image::Link(link) = dest_disk.image {
-                    plan.dest_original_symlink_target = Some(link);
+            let snap = dest_disk.into_snapshot();
+            match &mut plan.op {
+                PlanOp::MoveRename(dest) => {
+                    dest.original_path = resolve_actual_disk_path(&c.before_path);
+                    dest.snapshot = snap;
                 }
-            } else {
-                plan.existed = true;
-                plan.original_bytes = dest_disk.bytes;
-                plan.original_meta = dest_disk.meta;
-                if let Image::Link(link) = dest_disk.image {
-                    plan.original_symlink_target = Some(link);
-                    plan.replace_symlink_entry = true;
+                PlanOp::Write { .. } => {
+                    if snap.symlink_target().is_some() {
+                        plan.replace_symlink_entry = true;
+                    }
+                    plan.source = snap;
                 }
+                PlanOp::Delete | PlanOp::CaseOnlyRename { .. } => {}
             }
         }
-        let opt_bytes = |b: &Option<Vec<u8>>| b.as_ref().map_or(0, |v| v.len() as u64);
+        let snap_bytes = |s: &DiskSnapshot| s.bytes().map_or(0, |v| v.len() as u64);
         plan_bytes = plan_bytes
             .saturating_add(plan.new_bytes.len() as u64)
-            .saturating_add(opt_bytes(&plan.original_bytes))
-            .saturating_add(opt_bytes(&plan.dest_original_bytes));
+            .saturating_add(snap_bytes(&plan.source))
+            .saturating_add(plan.destination_snapshot().map_or(0, snap_bytes));
         if plan_bytes > restore_budget {
             return Err(
                 "Rollback exceeds the in-memory restore budget. Select fewer paths in each call."
@@ -535,8 +556,7 @@ pub(super) fn execute_rollback_snapshot(
     // checked as directories above, then checked for absence after removing the tree.
     let (held_dirs, other): (Vec<_>, Vec<_>) = plans.into_iter().partition(|p| {
         dir_keys.contains(&normalize_path_key(&p.write_target_path))
-            || p.rename_target_path
-                .as_deref()
+            || p.rename_target_path()
                 .is_some_and(|dest| dir_keys.contains(&normalize_path_key(dest)))
     });
     let checked = verify_plans_unchanged_on_disk(other, locks);
@@ -551,11 +571,9 @@ pub(super) fn execute_rollback_snapshot(
     }
     let paths: BTreeSet<_> = plans
         .iter()
-        .map(|p| {
-            p.rename_target_path
-                .as_deref()
-                .filter(|_| p.is_case_only_rename)
-                .unwrap_or(&p.write_target_path)
+        .map(|p| match &p.op {
+            PlanOp::CaseOnlyRename { target_path, .. } => target_path.as_path(),
+            _ => p.write_target_path.as_path(),
         })
         .chain(remove_dirs.iter().map(PathBuf::as_path))
         .chain(restore_dirs.iter().map(PathBuf::as_path))
@@ -578,10 +596,10 @@ pub(super) fn execute_rollback_snapshot(
     }
     let affected: BTreeSet<_> = plans
         .iter()
-        .flat_map(|p| std::iter::once(&p.write_target_path).chain(p.rename_target_path.iter()))
-        .chain(remove_dirs.iter())
-        .chain(restore_dirs.iter())
-        .cloned()
+        .flat_map(|p| std::iter::once(p.write_target_path.as_path()).chain(p.rename_target_path()))
+        .chain(remove_dirs.iter().map(PathBuf::as_path))
+        .chain(restore_dirs.iter().map(PathBuf::as_path))
+        .map(Path::to_path_buf)
         .collect();
     let affected: Vec<_> = affected.into_iter().collect();
     let (plans, created_dirs, warnings) =
@@ -665,7 +683,7 @@ fn commit_with_directory_changes(
     remove_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     restore_dirs.sort_by_key(|p| p.components().count());
     let (mut early, mut later): (Vec<_>, Vec<_>) =
-        plans.into_iter().partition(|p| p.kind == PlanKind::Delete);
+        plans.into_iter().partition(PlannedWrite::is_delete);
     let early_vacated_keys: BTreeSet<String> = early
         .iter()
         .map(|p| normalize_path_key(&p.write_target_path))
@@ -687,14 +705,21 @@ fn commit_with_directory_changes(
             created.push(dir.clone());
         }
         for plan in &mut later {
-            if plan.dest_was_vacated_in_batch {
-                let dest = plan
-                    .rename_target_path
-                    .as_deref()
-                    .unwrap_or(&plan.write_target_path);
-                if early_vacated_keys.contains(&normalize_path_key(dest)) {
-                    plan.dest_was_vacated_in_batch = false;
+            match &mut plan.op {
+                PlanOp::MoveRename(dest)
+                    if dest.snapshot.is_vacated_in_batch()
+                        && early_vacated_keys.contains(&normalize_path_key(&dest.target_path)) =>
+                {
+                    dest.snapshot = DiskSnapshot::Absent;
                 }
+                PlanOp::Write { .. }
+                    if plan.source.is_vacated_in_batch()
+                        && early_vacated_keys
+                            .contains(&normalize_path_key(&plan.write_target_path)) =>
+                {
+                    plan.source = DiskSnapshot::Absent;
+                }
+                _ => {}
             }
         }
         let checked = verify_plans_unchanged_on_disk(later, conflicts);

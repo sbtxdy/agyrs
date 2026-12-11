@@ -787,7 +787,7 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
     };
     use crate::lock_diagnostics::LockConflicts;
     use crate::plan::planner::cas_meta_from_fs;
-    use crate::types::{PlanKind, PlannedWrite};
+    use crate::types::{DiskSnapshot, PlannedWrite};
 
     fn query_short_leaf(dir: &Path, long_leaf: &str) -> Option<String> {
         let cmd = format!("for %I in ({long_leaf}) do @echo %~sI");
@@ -865,15 +865,11 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
 
     // Phase 2 CAS vacate matching works directly in both directions (short vacator -> long create, and reverse).
     let meta = cas_meta_from_fs(&fs::symlink_metadata(&short_path).expect("short meta"));
-    let mut del_short = PlannedWrite::new(PlanKind::Delete, short_path.clone(), short_leaf.clone());
-    del_short.original_bytes = Some(b"seed-v1\n".to_vec());
-    del_short.original_meta = Some(meta.clone());
-    let mut create_long =
-        PlannedWrite::new(PlanKind::Write, long_path.clone(), long_leaf.to_string());
-    create_long.existed = false;
-    create_long.dest_was_vacated_in_batch = true;
+    let mut del_short = PlannedWrite::new_delete(short_path.clone(), short_leaf.clone());
+    del_short.source = DiskSnapshot::regular(b"seed-v1\n".to_vec(), Some(meta.clone()));
+    let mut create_long = PlannedWrite::new_write(long_path.clone(), long_leaf.to_string(), true);
+    create_long.source = DiskSnapshot::VacatedInBatch;
     create_long.new_bytes = b"recreated\n".to_vec();
-    create_long.created = true;
     let cas_forward =
         verify_plans_unchanged_on_disk(vec![del_short, create_long], &LockConflicts::default());
     assert_eq!(
@@ -882,16 +878,11 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
         cas_forward.errors
     );
 
-    let mut del_long =
-        PlannedWrite::new(PlanKind::Delete, long_path.clone(), long_leaf.to_string());
-    del_long.original_bytes = Some(b"seed-v1\n".to_vec());
-    del_long.original_meta = Some(meta);
-    let mut create_short =
-        PlannedWrite::new(PlanKind::Write, short_path.clone(), short_leaf.clone());
-    create_short.existed = false;
-    create_short.dest_was_vacated_in_batch = true;
+    let mut del_long = PlannedWrite::new_delete(long_path.clone(), long_leaf.to_string());
+    del_long.source = DiskSnapshot::regular(b"seed-v1\n".to_vec(), Some(meta));
+    let mut create_short = PlannedWrite::new_write(short_path.clone(), short_leaf.clone(), true);
+    create_short.source = DiskSnapshot::VacatedInBatch;
     create_short.new_bytes = b"recreated\n".to_vec();
-    create_short.created = true;
     let cas_reverse =
         verify_plans_unchanged_on_disk(vec![del_long, create_short], &LockConflicts::default());
     assert_eq!(

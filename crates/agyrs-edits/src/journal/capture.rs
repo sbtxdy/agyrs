@@ -1,6 +1,6 @@
 use super::{Change, Image, Record, digest};
 use crate::commit::fs_ops::normalize_path_key;
-use crate::types::{PlanKind, PlannedWrite};
+use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,18 @@ impl<'a> Capture<'a> {
         Ok(Image::File(hash))
     }
 
+    fn image_from_snapshot(&mut self, snap: &'a DiskSnapshot) -> io::Result<Image> {
+        match snap {
+            DiskSnapshot::Symlink { target } => Ok(Image::Link(target.clone())),
+            DiskSnapshot::RegularFile { bytes, .. } => {
+                let hash = digest(bytes)?;
+                self.blobs.entry(hash.clone()).or_insert(bytes.as_slice());
+                Ok(Image::File(hash))
+            }
+            DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch => Ok(Image::Absent),
+        }
+    }
+
     pub fn from_plans(
         id: u64,
         root: PathBuf,
@@ -37,11 +49,8 @@ impl<'a> Capture<'a> {
         batch.record.time_ms = super::now_ms();
         let mut paths = BTreeMap::new();
         // Capture occupied sources first, including rename cycles and delete + recreate.
-        for p in plans.iter().filter(|p| !p.is_no_op && p.existed) {
-            let img = batch.image(
-                p.original_bytes.as_deref(),
-                p.original_symlink_target.as_deref(),
-            )?;
+        for p in plans.iter().filter(|p| !p.is_no_op && p.source.existed()) {
+            let img = batch.image_from_snapshot(&p.source)?;
             paths.insert(
                 normalize_path_key(&p.write_target_path),
                 Change::new(&p.write_target_path, img),
@@ -52,36 +61,35 @@ impl<'a> Capture<'a> {
             paths
                 .entry(normalize_path_key(src))
                 .or_insert_with(|| Change::new(src, Image::Absent));
-            if let Some(dest) = &p.rename_target_path {
-                let original = p.dest_original_path.as_deref().unwrap_or(dest);
-                let img = batch.image(
-                    p.dest_original_bytes.as_deref(),
-                    p.dest_original_symlink_target.as_deref(),
-                )?;
-                paths
-                    .entry(normalize_path_key(dest))
-                    .or_insert_with(|| Change::new(original, img));
+            match &p.op {
+                PlanOp::MoveRename(dest) => {
+                    let original = dest.restore_path();
+                    let img = batch.image_from_snapshot(&dest.snapshot)?;
+                    paths
+                        .entry(normalize_path_key(&dest.target_path))
+                        .or_insert_with(|| Change::new(original, img));
+                }
+                PlanOp::CaseOnlyRename { target_path, .. } => {
+                    paths
+                        .entry(normalize_path_key(target_path))
+                        .or_insert_with(|| Change::new(target_path, Image::Absent));
+                }
+                PlanOp::Write { .. } | PlanOp::Delete => {}
             }
         }
         // Populate in-memory `after` images after all `before` states are recorded (deleted sources stay `Image::Absent`).
-        for p in plans
-            .iter()
-            .filter(|p| !p.is_no_op && p.kind != PlanKind::Delete)
-        {
-            let dest = p
-                .rename_target_path
-                .as_ref()
-                .unwrap_or(&p.write_target_path);
+        for p in plans.iter().filter(|p| !p.is_no_op && !p.is_delete()) {
+            let dest = p.effective_path();
             let link = p.restore_link.as_deref().or_else(|| {
-                (p.kind == PlanKind::Rename && !p.replace_symlink_entry && p.hunk_count == 0)
-                    .then_some(p.original_symlink_target.as_deref())
+                (p.is_rename() && !p.replace_symlink_entry && p.hunk_count == 0)
+                    .then_some(p.source.symlink_target())
                     .flatten()
             });
             let new = batch.image(Some(&p.new_bytes), link)?;
             let change = paths
                 .get_mut(&normalize_path_key(dest))
                 .expect("destination registered");
-            change.after_path = dest.clone();
+            change.after_path = dest.to_path_buf();
             change.after = new;
         }
         for dir in created_dirs {

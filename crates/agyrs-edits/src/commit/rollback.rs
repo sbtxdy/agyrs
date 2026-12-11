@@ -7,7 +7,7 @@ use super::transaction::{
 };
 use crate::commit::fs_ops::{create_file_symlink, remove_file_ignore_not_found, rename_with_retry};
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
-use crate::types::PlannedWrite;
+use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
 use agyrs_core::paths::to_windows_io_path;
 use rayon::prelude::*;
 use std::fs;
@@ -25,15 +25,14 @@ struct RollbackTarget<'a> {
     dest: &'a Path,
     restore_dest: &'a Path,
     backup_path: Option<&'a Path>,
-    existed: bool,
-    vacated_in_batch: bool,
-    orig_symlink: Option<&'a Path>,
-    orig_bytes: Option<&'a [u8]>,
+    snapshot: &'a DiskSnapshot,
 }
 
 fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
-    let nothing_to_restore =
-        t.vacated_in_batch || (t.orig_symlink.is_none() && (!t.existed || t.orig_bytes.is_none()));
+    let nothing_to_restore = matches!(
+        t.snapshot,
+        DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch
+    );
     if t.backup_path.is_none() && nothing_to_restore {
         remove_file_ignore_not_found(t.dest)?;
         return Ok(());
@@ -44,17 +43,17 @@ fn rollback_written_target(t: RollbackTarget<'_>) -> io::Result<()> {
             return Ok(());
         }
     }
-    if !t.vacated_in_batch {
-        if let Some(sym) = t.orig_symlink {
+    match t.snapshot {
+        DiskSnapshot::Symlink { target } => {
             let _ = remove_file_ignore_not_found(t.dest);
-            create_file_symlink(sym, t.restore_dest)?;
-        } else if t.existed
-            && let Some(bytes) = t.orig_bytes
-        {
+            create_file_symlink(target, t.restore_dest)?;
+        }
+        DiskSnapshot::RegularFile { bytes, .. } => {
             // Keep existing target intact on disk until sibling temp staging and atomic swap succeed.
             restore_regular_file_bytes(t.restore_dest, bytes)?;
             restore_casing_on_windows(t.restore_dest)?;
         }
+        DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch => {}
     }
     Ok(())
 }
@@ -84,10 +83,10 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                     return Ok(());
                 }
             }
-            if let Some(ref sym) = plan.original_symlink_target {
+            if let Some(sym) = plan.source.symlink_target() {
                 let _ = remove_file_ignore_not_found(target);
                 create_file_symlink(sym, target)?;
-            } else if let Some(ref orig_bytes) = plan.original_bytes {
+            } else if let Some(orig_bytes) = plan.source.bytes() {
                 restore_regular_file_bytes(target, orig_bytes)?;
                 restore_casing_on_windows(target)?;
             }
@@ -99,7 +98,7 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
         } => {
             let plan = &plans[*plan_idx];
             let src = &plan.write_target_path;
-            let dest = plan.rename_target_path.as_deref().unwrap_or(src);
+            let dest = plan.effective_path();
             if let Some(bak) = backup_path.as_deref() {
                 let _ = remove_file_ignore_not_found(dest);
                 if try_restore_backup(Some(bak), src) {
@@ -128,13 +127,13 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
             {
                 return Ok(());
             }
-            if let Some(ref sym) = plan.original_symlink_target {
+            if let Some(sym) = plan.source.symlink_target() {
                 if moved_to_hop {
                     let _ = remove_file_ignore_not_found(&hop);
                 }
                 let _ = remove_file_ignore_not_found(dest);
                 create_file_symlink(sym, src)?;
-            } else if let Some(ref orig_bytes) = plan.original_bytes {
+            } else if let Some(orig_bytes) = plan.source.bytes() {
                 if let Err(err) = restore_regular_file_bytes(src, orig_bytes) {
                     if moved_to_hop && let Err(undo_err) = rename_with_retry(&hop, dest) {
                         return Err(io::Error::new(
@@ -161,18 +160,15 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
             backup_path,
         } => {
             let p = &plans[*plan_idx];
-            let dest = p
-                .rename_target_path
-                .as_deref()
-                .unwrap_or(&p.write_target_path);
+            let PlanOp::MoveRename(dest) = &p.op else {
+                debug_assert!(false, "RenameWritten step must reference a MoveRename plan");
+                return Ok(());
+            };
             rollback_written_target(RollbackTarget {
-                dest,
-                restore_dest: p.dest_original_path.as_deref().unwrap_or(dest),
+                dest: &dest.target_path,
+                restore_dest: dest.restore_path(),
                 backup_path: backup_path.as_deref(),
-                existed: p.dest_existed,
-                vacated_in_batch: p.dest_was_vacated_in_batch,
-                orig_symlink: p.dest_original_symlink_target.as_deref(),
-                orig_bytes: p.dest_original_bytes.as_deref(),
+                snapshot: &dest.snapshot,
             })
         }
         CommittedStep::Written {
@@ -184,10 +180,7 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
                 dest: &p.write_target_path,
                 restore_dest: &p.write_target_path,
                 backup_path: backup_path.as_deref(),
-                existed: p.existed,
-                vacated_in_batch: p.dest_was_vacated_in_batch,
-                orig_symlink: p.original_symlink_target.as_deref(),
-                orig_bytes: p.original_bytes.as_deref(),
+                snapshot: &p.source,
             })
         }
     }
@@ -222,7 +215,7 @@ fn record_step_lock_conflict(
         | CommittedStep::RenameWritten { plan_idx, .. } => {
             let p = &plans[*plan_idx];
             conflicts.record(&p.write_target_path);
-            if let Some(dest) = p.rename_target_path.as_deref() {
+            if let Some(dest) = p.rename_target_path() {
                 conflicts.record(dest);
             }
         }
@@ -242,34 +235,20 @@ fn maybe_preserve_step_recovery_backup(
         CommittedStep::DirCreated { .. } => return None,
         CommittedStep::Written { plan_idx, .. } => {
             let p = &plans[*plan_idx];
-            if !p.existed || p.dest_was_vacated_in_batch || p.original_symlink_target.is_some() {
-                return None;
-            }
-            (p.write_target_path.as_path(), p.original_bytes.as_deref()?)
+            (p.write_target_path.as_path(), p.source.bytes()?)
         }
         CommittedStep::RenameWritten { plan_idx, .. } => {
             let p = &plans[*plan_idx];
-            if !p.dest_existed
-                || p.dest_was_vacated_in_batch
-                || p.dest_original_symlink_target.is_some()
-            {
+            let PlanOp::MoveRename(dest) = &p.op else {
                 return None;
-            }
-            let dest = p
-                .rename_target_path
-                .as_deref()
-                .unwrap_or(&p.write_target_path);
-            let restore_dest = p.dest_original_path.as_deref().unwrap_or(dest);
-            (restore_dest, p.dest_original_bytes.as_deref()?)
+            };
+            (dest.restore_path(), dest.snapshot.bytes()?)
         }
         CommittedStep::Deleted { plan_idx, .. }
         | CommittedStep::RenameVacated { plan_idx, .. }
         | CommittedStep::CaseRenamed { plan_idx, .. } => {
             let p = &plans[*plan_idx];
-            if p.original_symlink_target.is_some() {
-                return None;
-            }
-            (p.write_target_path.as_path(), p.original_bytes.as_deref()?)
+            (p.write_target_path.as_path(), p.source.bytes()?)
         }
     };
     preserve_recovery_backup(target, bytes)

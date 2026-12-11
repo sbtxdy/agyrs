@@ -115,8 +115,7 @@ fn blobs_deduplicate_and_oldest_eviction_invalidates_old_marks() {
     let root = dir.path().join("workspace");
     let mut session = Session::open_in(&dir.path().join("private/tx"), 5000).expect("open");
     let stored = session.dir.clone();
-    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, root.join("a"), "a".into());
-    p.existed = false;
+    let mut p = PlannedWrite::new_write(root.join("a"), "a".into(), false);
     p.new_bytes = vec![7; 3000];
     let mut q = p.clone();
     q.write_target_path = root.join("b");
@@ -186,7 +185,7 @@ fn locked_discarded_transaction_keeps_checkpoint_history_on_reload() {
     let root = dir.path().join("workspace");
     let store = dir.path().join("tx");
     let mut session = Session::open_persistent_in(&store, 64 * 1024).expect("open");
-    let mut plan = PlannedWrite::new(crate::types::PlanKind::Write, root.join("a"), "a".into());
+    let mut plan = PlannedWrite::new_write(root.join("a"), "a".into(), false);
     for i in 1..=5 {
         plan.new_bytes = vec![i; 128];
         session
@@ -237,8 +236,8 @@ fn failed_blob_cleanup_releases_all_references_and_retries() {
     let dir = TestDir::new("checkpoint-locked-blob");
     let root = dir.path().join("workspace");
     let mut session = Session::open_in(&dir.path().join("private/tx"), 5000).expect("open");
-    let mut a = PlannedWrite::new(crate::types::PlanKind::Write, root.join("a"), "a".into());
-    let mut b = PlannedWrite::new(crate::types::PlanKind::Write, root.join("b"), "b".into());
+    let mut a = PlannedWrite::new_write(root.join("a"), "a".into(), false);
+    let mut b = PlannedWrite::new_write(root.join("b"), "b".into(), false);
     a.new_bytes = vec![1; 128];
     b.new_bytes = vec![2; 128];
     let id = session
@@ -712,12 +711,7 @@ async fn rollback_restores_file_replaced_by_different_case_directory() {
     fs::create_dir_all(&ws).expect("mkdir ws");
     let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
     let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
-    let mut seed_plan = PlannedWrite::new(
-        crate::types::PlanKind::Write,
-        canon_ws.join("Config"),
-        "Config".into(),
-    );
-    seed_plan.existed = false;
+    let mut seed_plan = PlannedWrite::new_write(canon_ws.join("Config"), "Config".into(), false);
     seed_plan.new_bytes = b"original\n".to_vec();
     session
         .record(&canon_ws, &[seed_plan], &[], &[])
@@ -997,8 +991,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
     let record_create = |session: &mut Session, name: &str, bytes: Vec<u8>| -> u64 {
         let path = canon_ws.join(name);
         fs::write(&path, &bytes).expect("seed file");
-        let mut plan = PlannedWrite::new(crate::types::PlanKind::Write, path, name.to_string());
-        plan.existed = false;
+        let mut plan = PlannedWrite::new_write(path, name.to_string(), false);
         plan.new_bytes = bytes;
         session
             .record(&canon_ws, &[plan], &[], &[])
@@ -1216,12 +1209,7 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
     let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
 
     let record_blob = |session: &mut Session, name: &str, bytes: &[u8]| -> Image {
-        let mut p = PlannedWrite::new(
-            crate::types::PlanKind::Write,
-            canon_ws.join(name),
-            name.to_string(),
-        );
-        p.existed = false;
+        let mut p = PlannedWrite::new_write(canon_ws.join(name), name.to_string(), false);
         p.new_bytes = bytes.to_vec();
         session
             .record(&canon_ws, &[p], &[], &[])
@@ -1710,12 +1698,7 @@ fn checkpoint_floor_bump_purges_expired_records_blobs_and_reclaims_quota() {
     let mut session = Session::open_in(&journal_dir, 4_096).expect("open session");
 
     let mk_plan = |name: &str, bytes: Vec<u8>| {
-        let mut plan = PlannedWrite::new(
-            crate::types::PlanKind::Write,
-            canon_ws.join(name),
-            name.to_string(),
-        );
-        plan.existed = false;
+        let mut plan = PlannedWrite::new_write(canon_ws.join(name), name.to_string(), false);
         plan.new_bytes = bytes;
         plan
     };
@@ -2309,9 +2292,7 @@ proptest! {
                     }
                     let path = canon_root.join(name);
                     let new_bytes = vec![fill; len];
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, name.into());
-                    p.existed = false;
-                    p.created = true;
+                    let mut p = PlannedWrite::new_write(path, name.into(), true);
                     p.new_bytes = new_bytes.clone();
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
                         .expect("commit create");
@@ -2332,9 +2313,8 @@ proptest! {
                     if new_bytes == orig {
                         new_bytes.push(b'!');
                     }
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, name.into());
-                    p.existed = true;
-                    p.original_bytes = Some(orig);
+                    let mut p = PlannedWrite::new_write(path, name.into(), false);
+                    p.source = crate::types::DiskSnapshot::regular(orig, None);
                     p.new_bytes = new_bytes.clone();
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
                         .expect("commit modify");
@@ -2351,9 +2331,8 @@ proptest! {
                         continue;
                     };
                     let path = canon_root.join(name);
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Delete, path, name.into());
-                    p.existed = true;
-                    p.original_bytes = Some(orig);
+                    let mut p = PlannedWrite::new_delete(path, name.into());
+                    p.source = crate::types::DiskSnapshot::regular(orig, None);
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
                         .expect("commit delete");
                     current_mem.remove(name);
@@ -2377,13 +2356,16 @@ proptest! {
                     let src_path = canon_root.join(src_name);
                     let dst_path = canon_root.join(dst_name);
                     let dest_orig = current_mem.get(dst_name).cloned();
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Rename, src_path, src_name.into());
-                    p.existed = true;
-                    p.original_bytes = Some(orig.clone());
-                    p.rename_target_path = Some(dst_path);
-                    p.rename_rel_path = Some(dst_name.into());
-                    p.dest_existed = dest_orig.is_some();
-                    p.dest_original_bytes = dest_orig;
+                    let dest_snap = match dest_orig {
+                        Some(b) => crate::types::DiskSnapshot::regular(b, None),
+                        None => crate::types::DiskSnapshot::Absent,
+                    };
+                    let mut p = PlannedWrite::new_move_rename(
+                        src_path,
+                        src_name.into(),
+                        crate::types::MoveDestination::new(dst_path, dst_name.into(), dest_snap),
+                    );
+                    p.source = crate::types::DiskSnapshot::regular(orig.clone(), None);
                     p.new_bytes = orig.clone();
                     crate::commit::transaction::commit_planned_writes(&[p.clone()], &locks)
                         .expect("commit rename");
@@ -2690,9 +2672,7 @@ proptest! {
                     }
                     let path = canon_root.join(rel);
                     let bytes = vec![fill; len];
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, rel.into());
-                    p.existed = false;
-                    p.created = true;
+                    let mut p = PlannedWrite::new_write(path, rel.into(), true);
                     p.new_bytes = bytes.clone();
                     let rec = crate::commit::transaction::commit_planned_writes(
                         std::slice::from_ref(&p),
@@ -2726,9 +2706,8 @@ proptest! {
                     if bytes == orig {
                         bytes.push(b'!');
                     }
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Write, path, exact_rel.clone());
-                    p.existed = true;
-                    p.original_bytes = Some(orig);
+                    let mut p = PlannedWrite::new_write(path, exact_rel.clone(), false);
+                    p.source = crate::types::DiskSnapshot::regular(orig, None);
                     p.new_bytes = bytes.clone();
                     let rec = crate::commit::transaction::commit_planned_writes(
                         std::slice::from_ref(&p),
@@ -2756,9 +2735,8 @@ proptest! {
                         continue;
                     };
                     let path = canon_root.join(&exact_rel);
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Delete, path, exact_rel);
-                    p.existed = true;
-                    p.original_bytes = Some(orig);
+                    let mut p = PlannedWrite::new_delete(path, exact_rel);
+                    p.source = crate::types::DiskSnapshot::regular(orig, None);
                     let rec = crate::commit::transaction::commit_planned_writes(
                         std::slice::from_ref(&p),
                         &locks,
@@ -2790,20 +2768,23 @@ proptest! {
                     };
                     let src_path = canon_root.join(&exact_rel);
                     let dst_path = canon_root.join(new_rel);
-                    let mut p = PlannedWrite::new(crate::types::PlanKind::Rename, src_path, exact_rel);
-                    p.rename_target_path = Some(dst_path);
-                    p.rename_rel_path = Some(new_rel.to_string());
-                    p.is_case_only_rename = true;
-                    p.existed = true;
-                    p.original_bytes = Some(orig.clone());
-                    p.original_meta = Some(crate::plan::planner::cas_meta_from_fs(
-                        &fs::metadata(canon_root.join(if new_rel == "sub/case.txt" {
-                            "sub/Case.txt"
-                        } else {
-                            "sub/case.txt"
-                        }))
-                        .expect("case flip meta"),
-                    ));
+                    let mut p = PlannedWrite::new_case_rename(
+                        src_path,
+                        exact_rel,
+                        dst_path,
+                        new_rel.to_string(),
+                    );
+                    p.source = crate::types::DiskSnapshot::regular(
+                        orig.clone(),
+                        Some(crate::plan::planner::cas_meta_from_fs(
+                            &fs::metadata(canon_root.join(if new_rel == "sub/case.txt" {
+                                "sub/Case.txt"
+                            } else {
+                                "sub/case.txt"
+                            }))
+                            .expect("case flip meta"),
+                        )),
+                    );
                     p.new_bytes = orig.clone();
                     let rec = crate::commit::transaction::commit_planned_writes(
                         std::slice::from_ref(&p),
@@ -2927,12 +2908,7 @@ async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label()
     let mut session = Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open");
 
     let mk_create = |name: &str, bytes: &[u8]| {
-        let mut p = PlannedWrite::new(
-            crate::types::PlanKind::Write,
-            canon_ws.join(name),
-            name.to_string(),
-        );
-        p.existed = false;
+        let mut p = PlannedWrite::new_write(canon_ws.join(name), name.to_string(), false);
         p.new_bytes = bytes.to_vec();
         p
     };
@@ -3246,13 +3222,8 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
             !ckpt_dir.join("owner.lock").exists(),
             "persistent session must not create exclusive owner.lock"
         );
-        let mut p1 = PlannedWrite::new(
-            crate::types::PlanKind::Write,
-            target.clone(),
-            "f.txt".into(),
-        );
-        p1.existed = true;
-        p1.original_bytes = Some(b"v0\n".to_vec());
+        let mut p1 = PlannedWrite::new_write(target.clone(), "f.txt".into(), false);
+        p1.source = crate::types::DiskSnapshot::regular(b"v0\n".to_vec(), None);
         p1.new_bytes = b"v1\n".to_vec();
         fs::write(&target, b"v1\n").expect("write v1");
         assert_eq!(s1.record(&canon_ws, &[p1], &[], &[]).expect("t1"), 1);
@@ -3270,24 +3241,14 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
         .execute(&mut s1, scope, 8192, cfg(), &LockConflicts::default())
         .expect("mark");
 
-        let mut p2 = PlannedWrite::new(
-            crate::types::PlanKind::Write,
-            target.clone(),
-            "f.txt".into(),
-        );
-        p2.existed = true;
-        p2.original_bytes = Some(b"v1\n".to_vec());
+        let mut p2 = PlannedWrite::new_write(target.clone(), "f.txt".into(), false);
+        p2.source = crate::types::DiskSnapshot::regular(b"v1\n".to_vec(), None);
         p2.new_bytes = b"v2\n".to_vec();
         fs::write(&target, b"v2\n").expect("write v2");
         assert_eq!(s1.record(&canon_ws, &[p2], &[], &[]).expect("t2"), 2);
 
-        let mut p3 = PlannedWrite::new(
-            crate::types::PlanKind::Write,
-            target.clone(),
-            "f.txt".into(),
-        );
-        p3.existed = true;
-        p3.original_bytes = Some(b"v2\n".to_vec());
+        let mut p3 = PlannedWrite::new_write(target.clone(), "f.txt".into(), false);
+        p3.source = crate::types::DiskSnapshot::regular(b"v2\n".to_vec(), None);
         p3.new_bytes = b"v3\n".to_vec();
         fs::write(&target, b"v3\n").expect("write v3");
         assert_eq!(s1.record(&canon_ws, &[p3], &[], &[]).expect("t3"), 3);

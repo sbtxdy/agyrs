@@ -1,6 +1,6 @@
 //! Pre-commit external formatter runner (stdin -> stdout) with 10s watchdog and encoding/EOL preservation.
 
-use crate::types::{MAX_EDIT_FILE_BYTES, PlanKind, PlannedWrite};
+use crate::types::{MAX_EDIT_FILE_BYTES, PlannedWrite};
 use agyrs_core::encoding::{
     DetectedEncoding, RequestedEncoding, decode_text_buffer_with_gb_fallback,
     encode_text_buffer_strict,
@@ -678,29 +678,23 @@ fn format_single_plan(
     extra_roots: &[PathBuf],
     cancel: Option<&CancellationToken>,
 ) {
-    if plan.kind == PlanKind::Delete || plan.is_no_op || plan.restore_link.is_some() {
+    if plan.is_delete() || plan.is_no_op || plan.restore_link.is_some() {
         return;
     }
-    if plan.kind == PlanKind::Rename
-        && !plan.replace_symlink_entry
-        && plan.original_symlink_target.is_some()
-    {
+    if plan.is_rename() && !plan.replace_symlink_entry && plan.source.symlink_target().is_some() {
         return;
     }
-    if plan.kind == PlanKind::Rename && plan.hunk_count == 0 && !plan.created {
+    if plan.is_rename() && plan.hunk_count == 0 {
         return;
     }
 
-    let target_path = plan
-        .rename_target_path
-        .as_deref()
-        .unwrap_or(&plan.write_target_path);
+    let target_path = plan.effective_path();
     let effective_root = effective_format_root(target_path, workspace_root, extra_roots);
     let Some(spec) = select_formatter(target_path, effective_root) else {
         return;
     };
 
-    let orig_decoded = plan.original_bytes.as_deref().and_then(|orig| {
+    let orig_decoded = plan.source.bytes().and_then(|orig| {
         decode_text_buffer_with_gb_fallback(orig, &plan.rel_path, RequestedEncoding::Auto, true)
             .ok()
     });
@@ -780,10 +774,7 @@ fn format_single_plan(
         .map_or(0, count_lines_normalized) as isize;
     plan.line_delta = count_lines_normalized(&formatted_norm) as isize - old_lines;
     plan.diff_new_text = Some(formatted_norm);
-    if plan.kind == PlanKind::Write
-        && plan.existed
-        && plan.original_bytes.as_deref() == Some(plan.new_bytes.as_slice())
-    {
+    if plan.is_write() && plan.source.bytes() == Some(plan.new_bytes.as_slice()) {
         plan.is_no_op = true;
     }
     plan.match_notes.push(format!("formatted: {tool_label}"));
@@ -1122,8 +1113,8 @@ mod tests {
         let raw_code = "pub fn pair(a: Option<i32>, b: Option<i32>) -> i32 { if let Some(x) = a && let Some(y) = b { x + y } else { 0 } }\n";
         std::fs::write(&rs_file, raw_code).expect("write lib.rs");
 
-        let mut plan = PlannedWrite::new(PlanKind::Write, rs_file, "src/lib.rs".to_string());
-        plan.original_bytes = Some(raw_code.as_bytes().to_vec());
+        let mut plan = PlannedWrite::new_write(rs_file, "src/lib.rs".to_string(), false);
+        plan.source = crate::types::DiskSnapshot::regular(raw_code.as_bytes().to_vec(), None);
         plan.new_bytes = raw_code.as_bytes().to_vec();
         plan.diff_old_text = Some(raw_code.to_string());
 
