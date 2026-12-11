@@ -158,6 +158,58 @@ fn classify_failure_line_detects_root_cause_windows_paths_and_ignores_passes() {
         classify_failure_line("test suite::error_case ... ok"),
         FailureLineSignal::None
     );
+    assert_eq!(
+        classify_failure_line("--- FAIL: TestAuth (0.01s)"),
+        FailureLineSignal::RootCause
+    );
+    assert_eq!(
+        classify_failure_line("    --- FAIL: TestAuth/expired (0.00s)"),
+        FailureLineSignal::RootCause
+    );
+    assert_eq!(
+        classify_failure_line("FAIL\tgithub.com/org/app/pkg/auth\t0.015s"),
+        FailureLineSignal::RootCause
+    );
+    assert_eq!(
+        classify_failure_line("        FAIL [   0.042s] my-crate auth::rejects_expired"),
+        FailureLineSignal::RootCause
+    );
+    assert_eq!(
+        classify_failure_line("     TIMEOUT [  60.001s] my-crate slow_case"),
+        FailureLineSignal::RootCause
+    );
+    assert_eq!(
+        classify_failure_line("       ABORT [   0.120s] my-crate segfault_case"),
+        FailureLineSignal::RootCause
+    );
+    assert_eq!(
+        classify_failure_line("--- PASS: TestErrorRecovery (0.00s)"),
+        FailureLineSignal::None
+    );
+    assert_eq!(
+        classify_failure_line("        PASS [   0.010s] my-crate auth::error_case"),
+        FailureLineSignal::None
+    );
+    assert_eq!(
+        classify_failure_line("ok  \tgithub.com/org/error_pkg\t0.012s"),
+        FailureLineSignal::None
+    );
+    assert_eq!(
+        other_runner_test_count("ok  \tgithub.com/org/pkg\t0.012s"),
+        Some(1)
+    );
+    assert_eq!(
+        other_runner_test_count("ok  \tgithub.com/org/pkg\t(cached)"),
+        Some(1)
+    );
+    assert_eq!(
+        other_runner_test_count("ok  \tgithub.com/org/pkg\t0.002s [no tests to run]"),
+        Some(0)
+    );
+    assert_eq!(
+        other_runner_test_count("?   \tgithub.com/org/cmd\t[no test files]"),
+        Some(0)
+    );
 }
 
 #[test]

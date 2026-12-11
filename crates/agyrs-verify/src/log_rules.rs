@@ -128,9 +128,9 @@ pub(crate) fn is_root_cause_header_line(line: &str) -> bool {
         }
         let trimmed = line.trim();
         let first = trimmed.as_bytes().first().copied().unwrap_or(0);
-        return matches!(first, b'=' | b'E')
+        return matches!(first, b'=' | b'E' | b'-' | b'F' | b'T' | b'A' | b'L')
             && static_bytes_re!(
-                r"(?-u)^(?:={3,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={3,}$|E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b))"
+                r"(?-u)^(?:={3,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={3,}$|E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b)|---\s+FAIL:\s+\S|FAIL\t\S|(?:TRY\s+\d+\s+)?(?:FAIL|TIMEOUT|ABORT|EXECFAIL|LEAK)\s+\[[^\]]*\d[^\]]*\]\s+\S)"
             )
             .is_match(trimmed.as_bytes());
     }
@@ -139,7 +139,7 @@ pub(crate) fn is_root_cause_header_line(line: &str) -> bool {
     )
     .is_match(line)
         || static_re!(
-            r"^(?:={3,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={3,}$|E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b))"
+            r"^(?:={3,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={3,}$|E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b)|---\s+FAIL:\s+\S|FAIL\t\S|(?:TRY\s+\d+\s+)?(?:FAIL|TIMEOUT|ABORT|EXECFAIL|LEAK)\s+\[[^\]]*\d[^\]]*\]\s+\S)"
         )
         .is_match(line.trim())
 }
@@ -375,9 +375,11 @@ fn ascii_might_have_fold_blocker(bytes: &[u8]) -> bool {
                 | [b'f', b'a', b'i' | b't']
                 | [b'w', b'a', b'r']
                 | [b'p', b'a', b'n']
-                | [b'e', b'x', b'c' | b'i']
+                | [b'e', b'x', b'c' | b'i' | b'e']
                 | [b't', b'r', b'a']
                 | [b'a', b's', b's']
+                | [b'a', b'b', b'o']
+                | [b'l', b'e', b'a']
                 | [b's', b'y', b'n']
                 | [b't', b'y', b'p']
                 | [b'r', b'e', b'f']
@@ -479,9 +481,36 @@ pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
     })
 }
 
+fn parse_go_test_summary_count(trimmed: &str) -> Option<u64> {
+    if trimmed == "testing: warning: no tests to run" {
+        return Some(0);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix('?')
+        .and_then(|r| r.trim_start_matches(' ').strip_prefix('\t'))
+        && rest.ends_with("[no test files]")
+    {
+        return Some(0);
+    }
+    let rest = trimmed
+        .strip_prefix("ok")
+        .and_then(|r| r.trim_start_matches(' ').strip_prefix('\t'))?;
+    if rest.contains("[no tests to run]") {
+        return Some(0);
+    }
+    let (pkg, tail) = rest.split_once('\t')?;
+    let tail = tail.trim();
+    (!pkg.trim().is_empty()
+        && (tail.starts_with(|c: char| c.is_ascii_digit()) || tail.starts_with("(cached)")))
+    .then_some(1)
+}
+
 /// Explicit runner totals supplement cargo's per-target result lines in mixed logs.
 pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
     let trimmed = line.trim();
+    if let Some(count) = parse_go_test_summary_count(trimmed) {
+        return Some(count);
+    }
     if let Some(count) = trimmed
         .strip_prefix("# tests ")
         .or_else(|| trimmed.strip_prefix("ℹ tests "))
@@ -636,8 +665,12 @@ pub(crate) fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
         && (trimmed.is_ascii() || !trimmed.contains(['✖', '✕', '✘', '✗', '×']))
         && (is_test_pass_item_line(trimmed)
             || trimmed
-                .strip_prefix("ok\t")
-                .is_some_and(|rest| rest.chars().next().is_some_and(|c| !c.is_whitespace())))
+                .strip_prefix("ok")
+                .and_then(|rest| rest.trim_start_matches(' ').strip_prefix('\t'))
+                .is_some_and(|rest| {
+                    rest.chars().next().is_some_and(|c| !c.is_whitespace())
+                        && !rest.contains("[no tests to run]")
+                }))
 }
 
 fn is_green_phase_line(trimmed: &str) -> bool {
@@ -710,6 +743,23 @@ pub fn is_summary_line(line: &str) -> bool {
         )
         .is_match(trimmed)
     }
+}
+
+/// High-signal test-runner aggregate summary lines preserved across diagnostic packing stages.
+pub(crate) fn is_test_runner_summary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    (trimmed.starts_with("Summary [") && trimmed.contains(" run:"))
+        || trimmed.starts_with("test result:")
+        || trimmed.starts_with("Test Files ")
+        || trimmed.starts_with("Test Suites:")
+        || trimmed.starts_with("Tests ")
+        || trimmed.starts_with("Tests:")
+        || trimmed.starts_with("ℹ fail ")
+        || trimmed.starts_with("ℹ tests ")
+        || trimmed.starts_with("# fail ")
+        || trimmed.starts_with("# tests ")
+        || (trimmed.starts_with("===") && trimmed.ends_with("===") && trimmed.contains(" failed"))
+        || static_re!(r"^\d+\s+failed\b").is_match(trimmed)
 }
 
 fn is_green_build_or_pass_line(line: &str) -> bool {

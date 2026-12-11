@@ -1,17 +1,19 @@
 //! Failure-line candidate compaction and budget-convergent command output rendering.
 
 use crate::log_rules::{
-    FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line, mark_warning_section_lines,
-    normalize_and_fold_failure_lines, normalize_terminal_output,
+    FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line, is_test_runner_summary_line,
+    mark_warning_section_lines, normalize_and_fold_failure_lines, normalize_terminal_output,
 };
 use crate::passing::{
     PASS_SUMMARY_MAX_CHARS, PASS_VERBATIM_MAX_CHARS, PASS_VERBATIM_MAX_LINES,
     prepare_passing_output, render_passing_summary,
 };
 use crate::root_cause::{
-    DiagnosticKind, collect_diagnostic_diff_lines, diagnostics, group_failure_lines, is_hint,
-    is_js_test_error_line, is_js_test_frame_line, is_pytest_error_line, is_pytest_frame_line,
-    is_rust_panic_header, is_rust_panic_payload_line,
+    DiagnosticKind, collect_diagnostic_diff_lines, diagnostics, find_node_test_error_line,
+    group_failure_lines, is_bare_rust_eq_assertion, is_dedup_summary_line, is_go_test_error_line,
+    is_go_test_frame_line, is_hint, is_js_test_error_line, is_js_test_frame_line,
+    is_nextest_error_line, is_nextest_frame_line, is_node_test_frame_line, is_pytest_error_line,
+    is_pytest_frame_line, is_rust_panic_header, is_rust_panic_payload_line,
 };
 use crate::source_context::{extract_top_error_contexts, is_dependency_frame_line};
 use crate::template_fold::fold_repetitive_log_templates;
@@ -130,11 +132,16 @@ fn omitted_marker_len(omitted: usize) -> usize {
     OMITTED_PREFIX.len() + decimal_digits(omitted) + OMITTED_SUFFIX.len()
 }
 
-fn gap_sep_len(prev: usize, next: usize) -> usize {
+fn gap_sep_len_with(prev: usize, next: usize, compact_gaps: bool) -> usize {
     match next.saturating_sub(prev + 1) {
         0 => 1,
-        omitted => omitted_marker_len(omitted) + 2,
+        omitted if !compact_gaps => omitted_marker_len(omitted) + 2,
+        _ => 5,
     }
+}
+
+fn gap_sep_len(prev: usize, next: usize) -> usize {
+    gap_sep_len_with(prev, next, false)
 }
 
 fn omitted_marker(omitted: usize) -> String {
@@ -148,7 +155,12 @@ fn gap_sep(prev: usize, next: usize) -> String {
     }
 }
 
-fn rendered_indices_bytes(lines: &[String], indices: &[usize], leading_omission: bool) -> usize {
+fn rendered_indices_bytes_with(
+    lines: &[String],
+    indices: &[usize],
+    leading_omission: bool,
+    compact_gaps: bool,
+) -> usize {
     let Some(&first) = indices.first() else {
         return 0;
     };
@@ -159,18 +171,32 @@ fn rendered_indices_bytes(lines: &[String], indices: &[usize], leading_omission:
     };
     for (pos, &idx) in indices.iter().enumerate() {
         if pos > 0 {
-            total += gap_sep_len(indices[pos - 1], idx);
+            total += gap_sep_len_with(indices[pos - 1], idx, compact_gaps);
         }
         total += lines[idx].len();
     }
     total
 }
 
-fn render_indices(lines: &[String], indices: &[usize], leading_omission: bool) -> String {
+fn rendered_indices_bytes(lines: &[String], indices: &[usize], leading_omission: bool) -> usize {
+    rendered_indices_bytes_with(lines, indices, leading_omission, false)
+}
+
+fn render_indices_with(
+    lines: &[String],
+    indices: &[usize],
+    leading_omission: bool,
+    compact_gaps: bool,
+) -> String {
     let Some(&first) = indices.first() else {
         return String::new();
     };
-    let mut out = String::with_capacity(rendered_indices_bytes(lines, indices, leading_omission));
+    let mut out = String::with_capacity(rendered_indices_bytes_with(
+        lines,
+        indices,
+        leading_omission,
+        compact_gaps,
+    ));
     if leading_omission && first > 0 {
         let _ = writeln!(out, "{OMITTED_PREFIX}{first}{OMITTED_SUFFIX}");
     }
@@ -178,14 +204,19 @@ fn render_indices(lines: &[String], indices: &[usize], leading_omission: bool) -
         if pos > 0 {
             match idx.saturating_sub(indices[pos - 1] + 1) {
                 0 => out.push('\n'),
-                omitted => {
+                omitted if !compact_gaps => {
                     let _ = writeln!(out, "\n{OMITTED_PREFIX}{omitted}{OMITTED_SUFFIX}");
                 }
+                _ => out.push_str("\n...\n"),
             }
         }
         out.push_str(&lines[idx]);
     }
     out
+}
+
+fn render_indices(lines: &[String], indices: &[usize], leading_omission: bool) -> String {
+    render_indices_with(lines, indices, leading_omission, false)
 }
 
 fn pack_tail(
@@ -299,117 +330,133 @@ fn select_preferred_frame(
     fallback
 }
 
-fn pack_diagnostic_headers(
+struct BlockSlots {
+    header: usize,
+    primary: Vec<usize>,
+    hints: Vec<usize>,
+    diffs: Vec<usize>,
+}
+
+fn collect_block_primary(
     lines: &[String],
-    blocks: &[crate::root_cause::Diagnostic],
-    in_warning: &[bool],
+    block: &crate::root_cause::Diagnostic,
+    cwd: Option<&Path>,
+) -> Vec<usize> {
+    let mut primary = Vec::new();
+    let header = block.start;
+    let mut body = block.start + 1..block.end;
+    let mut add = |cand: Option<usize>| {
+        if let Some(idx) = cand
+            && idx != header
+            && !primary.contains(&idx)
+        {
+            primary.push(idx);
+        }
+    };
+    match block.kind {
+        DiagnosticKind::Traceback => {
+            add(Some(block.end - 1));
+            add(select_preferred_frame(
+                (header..block.end).rev(),
+                lines,
+                cwd,
+                |l| l.trim_start().starts_with("File \""),
+            ));
+        }
+        DiagnosticKind::JsTest => {
+            add(body.clone().find(|&i| is_js_test_error_line(&lines[i])));
+            add(select_preferred_frame(
+                body,
+                lines,
+                cwd,
+                is_js_test_frame_line,
+            ));
+        }
+        DiagnosticKind::Pytest => {
+            add(body.clone().find(|&i| is_pytest_error_line(&lines[i])));
+            add(select_preferred_frame(
+                body.rev(),
+                lines,
+                cwd,
+                is_pytest_frame_line,
+            ));
+        }
+        DiagnosticKind::Nextest => {
+            if let Some(p) = body.clone().find(|&i| is_rust_panic_header(&lines[i])) {
+                let has_lr = body.clone().any(|i| {
+                    let t = lines[i].trim_start();
+                    t.starts_with("left:") || t.starts_with("right:")
+                });
+                if p + 1 < block.end
+                    && is_rust_panic_payload_line(&lines[p + 1])
+                    && !(has_lr && is_bare_rust_eq_assertion(&lines[p + 1]))
+                {
+                    add(Some(p + 1));
+                }
+                add(Some(p));
+                if !is_nextest_frame_line(&lines[p]) || is_dependency_frame_line(&lines[p], cwd) {
+                    add(select_preferred_frame(
+                        body,
+                        lines,
+                        cwd,
+                        is_nextest_frame_line,
+                    ));
+                }
+            } else {
+                add(body.clone().find(|&i| is_nextest_error_line(&lines[i])));
+                add(select_preferred_frame(
+                    body,
+                    lines,
+                    cwd,
+                    is_nextest_frame_line,
+                ));
+            }
+        }
+        DiagnosticKind::GoTest => {
+            add(body.clone().find(|&i| is_go_test_error_line(&lines[i])));
+            let frame = select_preferred_frame(body.clone(), lines, cwd, |l| {
+                l.trim_start().starts_with("Error Trace:") && is_go_test_frame_line(l)
+            })
+            .filter(|&i| !is_dependency_frame_line(&lines[i], cwd))
+            .or_else(|| select_preferred_frame(body, lines, cwd, is_go_test_frame_line));
+            add(frame);
+        }
+        DiagnosticKind::NodeTest => {
+            add(find_node_test_error_line(lines, header + 1, block.end));
+            add(select_preferred_frame(
+                body,
+                lines,
+                cwd,
+                is_node_test_frame_line,
+            ));
+        }
+        DiagnosticKind::Compiler => {
+            add(select_preferred_frame(body.clone(), lines, cwd, |l| {
+                l.trim_start().starts_with("-->")
+            }));
+            if is_rust_panic_header(&lines[header]) {
+                add(body.find(|&i| is_rust_panic_payload_line(&lines[i])));
+            } else {
+                add(body.find(|&i| lines[i].trim_start().starts_with("assertion ")));
+            }
+        }
+    }
+    primary
+}
+
+fn try_pack_with_extras(
+    lines: &[String],
+    mut core: BTreeSet<usize>,
+    block_extras: &[Vec<usize>],
     max_chars: usize,
     max_bytes: usize,
-    cwd: Option<&Path>,
+    compact_gaps: bool,
 ) -> Option<String> {
-    let mut core = BTreeSet::new();
-    let mut block_extras: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
-    let mut end = 0;
-    for block in blocks {
-        for (i, line) in lines[end..block.start].iter().enumerate() {
-            let idx = end + i;
-            let sig = classify_failure_line(line);
-            if sig == FailureLineSignal::RootCause
-                || (sig == FailureLineSignal::Error && !in_warning[idx])
-            {
-                core.insert(idx);
-            }
-        }
-        core.insert(block.start);
-        match block.kind {
-            DiagnosticKind::Traceback => {
-                if let Some(frame) =
-                    select_preferred_frame((block.start..block.end).rev(), lines, cwd, |line| {
-                        line.trim_start().starts_with("File \"")
-                    })
-                {
-                    core.insert(frame);
-                }
-                core.insert(block.end - 1);
-            }
-            DiagnosticKind::JsTest => {
-                if let Some(err) =
-                    (block.start + 1..block.end).find(|&i| is_js_test_error_line(&lines[i]))
-                {
-                    core.insert(err);
-                }
-                if let Some(frame) = select_preferred_frame(
-                    block.start + 1..block.end,
-                    lines,
-                    cwd,
-                    is_js_test_frame_line,
-                ) {
-                    core.insert(frame);
-                }
-            }
-            DiagnosticKind::Pytest => {
-                if let Some(err) =
-                    (block.start + 1..block.end).find(|&i| is_pytest_error_line(&lines[i]))
-                {
-                    core.insert(err);
-                }
-                if let Some(frame) = select_preferred_frame(
-                    (block.start + 1..block.end).rev(),
-                    lines,
-                    cwd,
-                    is_pytest_frame_line,
-                ) {
-                    core.insert(frame);
-                }
-            }
-            DiagnosticKind::Compiler => {
-                if let Some(arrow) =
-                    select_preferred_frame(block.start + 1..block.end, lines, cwd, |line| {
-                        line.trim_start().starts_with("-->")
-                    })
-                {
-                    core.insert(arrow);
-                }
-                if is_rust_panic_header(&lines[block.start]) {
-                    if let Some(payload) = (block.start + 1..block.end)
-                        .find(|&i| is_rust_panic_payload_line(&lines[i]))
-                    {
-                        core.insert(payload);
-                    }
-                } else if let Some(assertion) = (block.start + 1..block.end)
-                    .find(|&i| lines[i].trim_start().starts_with("assertion "))
-                {
-                    core.insert(assertion);
-                }
-            }
-        }
-        core.extend(
-            (block.start + 1..block.end)
-                .filter(|&i| is_hint(&lines[i]))
-                .take(2),
-        );
-        let extras =
-            collect_diagnostic_diff_lines(block.kind, lines, block.start + 1, block.end, &core);
-        if !extras.is_empty() {
-            block_extras.push(extras);
-        }
-        end = block.end;
-    }
-    for (i, line) in lines[end..].iter().enumerate() {
-        let idx = end + i;
-        let sig = classify_failure_line(line);
-        if sig == FailureLineSignal::RootCause
-            || (sig == FailureLineSignal::Error && !in_warning[idx])
-        {
-            core.insert(idx);
-        }
-    }
-    core.insert(lines.len() - 1);
     let base_indices: Vec<_> = core.iter().copied().collect();
-    if rendered_indices_bytes(lines, &base_indices, true) > max_bytes {
+    if rendered_indices_bytes_with(lines, &base_indices, true, compact_gaps) > max_bytes {
         return None;
     }
-    let mut best = render_indices(lines, &base_indices, true);
+    let mut best = render_indices_with(lines, &base_indices, true, compact_gaps);
     if !fits(&best, max_chars, max_bytes) {
         return None;
     }
@@ -417,19 +464,19 @@ fn pack_diagnostic_headers(
         return Some(best);
     }
     let mut all = core.clone();
-    for extras in &block_extras {
+    for extras in block_extras {
         all.extend(extras.iter().copied());
     }
     let all_indices: Vec<_> = all.iter().copied().collect();
-    if rendered_indices_bytes(lines, &all_indices, true) <= max_bytes {
-        let rendered = render_indices(lines, &all_indices, true);
+    if rendered_indices_bytes_with(lines, &all_indices, true, compact_gaps) <= max_bytes {
+        let rendered = render_indices_with(lines, &all_indices, true, compact_gaps);
         if fits(&rendered, max_chars, max_bytes) {
             return Some(rendered);
         }
     }
     let max_slots = block_extras.iter().map(Vec::len).max().unwrap_or(0);
     for slot in 0..max_slots {
-        for extras in &block_extras {
+        for extras in block_extras {
             let Some(&idx) = extras.get(slot) else {
                 continue;
             };
@@ -437,8 +484,8 @@ fn pack_diagnostic_headers(
                 continue;
             }
             let cand_indices: Vec<_> = core.iter().copied().collect();
-            if rendered_indices_bytes(lines, &cand_indices, true) <= max_bytes {
-                let cand = render_indices(lines, &cand_indices, true);
+            if rendered_indices_bytes_with(lines, &cand_indices, true, compact_gaps) <= max_bytes {
+                let cand = render_indices_with(lines, &cand_indices, true, compact_gaps);
                 if fits(&cand, max_chars, max_bytes) {
                     best = cand;
                     continue;
@@ -448,6 +495,123 @@ fn pack_diagnostic_headers(
         }
     }
     Some(best)
+}
+
+fn pack_diagnostic_headers(
+    lines: &[String],
+    blocks: &[crate::root_cause::Diagnostic],
+    in_warning: &[bool],
+    max_chars: usize,
+    max_bytes: usize,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let mut slots: Vec<BlockSlots> = Vec::with_capacity(blocks.len());
+    let mut essential_anchors = BTreeSet::new();
+    let mut outside_root = BTreeSet::new();
+    let mut outside_err = BTreeSet::new();
+    let mut end = 0;
+    for block in blocks {
+        for (i, line) in lines[end..block.start].iter().enumerate() {
+            let idx = end + i;
+            if is_dedup_summary_line(line)
+                || (is_test_runner_summary_line(line) && !in_warning[idx])
+            {
+                essential_anchors.insert(idx);
+                continue;
+            }
+            let sig = classify_failure_line(line);
+            if sig == FailureLineSignal::RootCause {
+                outside_root.insert(idx);
+            } else if sig == FailureLineSignal::Error && !in_warning[idx] {
+                outside_err.insert(idx);
+            }
+        }
+        let primary = collect_block_primary(lines, block, cwd);
+        let mut existing = BTreeSet::new();
+        existing.insert(block.start);
+        existing.extend(primary.iter().copied());
+        let hints: Vec<usize> = (block.start + 1..block.end)
+            .filter(|&i| !existing.contains(&i) && is_hint(&lines[i]))
+            .take(2)
+            .collect();
+        existing.extend(hints.iter().copied());
+        let diffs =
+            collect_diagnostic_diff_lines(block.kind, lines, block.start + 1, block.end, &existing);
+        slots.push(BlockSlots {
+            header: block.start,
+            primary,
+            hints,
+            diffs,
+        });
+        end = block.end;
+    }
+    let mut trailing_root = BTreeSet::new();
+    for (i, line) in lines[end..].iter().enumerate() {
+        let idx = end + i;
+        if is_dedup_summary_line(line) || (is_test_runner_summary_line(line) && !in_warning[idx]) {
+            essential_anchors.insert(idx);
+            continue;
+        }
+        let sig = classify_failure_line(line);
+        if sig == FailureLineSignal::RootCause {
+            outside_root.insert(idx);
+            trailing_root.insert(idx);
+        } else if sig == FailureLineSignal::Error && !in_warning[idx] {
+            outside_err.insert(idx);
+        }
+    }
+    essential_anchors.insert(lines.len() - 1);
+
+    // Progressive packing: (0, full gaps) full core + diffs, (1, full gaps) drop outside Error
+    // noise & demote hints, (1, compact gaps) preserve every block's primary + diffs before
+    // shedding detail, (2, compact gaps) headers + essential summary + cause-first round-robin.
+    for (stage, compact_gaps) in [(0, false), (1, false), (1, true), (2, true)] {
+        let mut core = essential_anchors.clone();
+        if stage < 2 {
+            core.extend(outside_root.iter().copied());
+        } else {
+            core.extend(trailing_root.iter().copied());
+        }
+        if stage == 0 {
+            core.extend(outside_err.iter().copied());
+        }
+        let mut extras = Vec::new();
+        for s in &slots {
+            core.insert(s.header);
+            let mut extra = Vec::new();
+            if stage < 2 {
+                core.extend(s.primary.iter().copied());
+                extra.extend(s.diffs.iter().copied());
+            } else if !s.diffs.is_empty()
+                && s.primary
+                    .first()
+                    .is_some_and(|&i| is_rust_panic_header(&lines[i]))
+            {
+                extra.extend(s.diffs.iter().copied());
+                extra.extend(s.primary.iter().copied());
+            } else {
+                if let Some(&first_primary) = s.primary.first() {
+                    extra.push(first_primary);
+                }
+                extra.extend(s.diffs.iter().copied());
+                extra.extend(s.primary.iter().skip(1).copied());
+            }
+            if stage == 0 {
+                core.extend(s.hints.iter().copied());
+            } else {
+                extra.extend(s.hints.iter().copied());
+            }
+            if !extra.is_empty() {
+                extras.push(extra);
+            }
+        }
+        if let Some(rendered) =
+            try_pack_with_extras(lines, core, &extras, max_chars, max_bytes, compact_gaps)
+        {
+            return Some(rendered);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -489,6 +653,10 @@ fn compact_failure_lines_with_cwd(
     let in_warning = mark_warning_section_lines(lines);
     let (mut first_root, mut first_err, mut keep) = (None, None, BTreeSet::new());
     for (i, line) in lines.iter().enumerate() {
+        if is_dedup_summary_line(line) || (is_test_runner_summary_line(line) && !in_warning[i]) {
+            keep.insert(i);
+            continue;
+        }
         let after = match classify_failure_line(line) {
             FailureLineSignal::RootCause => {
                 first_root.get_or_insert(i);
@@ -1640,6 +1808,427 @@ mod tests {
             split_prep.body_text.contains("Tests  12 passed (12)"),
             "stderr summary after stdout nextest block must not be masked:\n{}",
             split_prep.body_text
+        );
+    }
+
+    #[test]
+    fn compacts_nextest_multi_failure_log_fairly_with_diffs_dedup_and_summary() {
+        let mut log = String::new();
+        for i in 0..12 {
+            let _ = writeln!(
+                log,
+                "   Compiling dep_{i:02} v0.1.0 (padding padding padding)"
+            );
+        }
+        for i in 0..8 {
+            let _ = writeln!(log, "        PASS [   0.004s] my-crate health::ok_{i}");
+        }
+        let verbs = ["boot", "dial", "auth", "read", "parse", "write", "flush"];
+        let append_noise = |buf: &mut String, tag: &str| {
+            for i in 0..24 {
+                let _ = writeln!(
+                    buf,
+                    "    [debug] {tag} {} step_{i:02} payload={}",
+                    verbs[i % verbs.len()],
+                    "x".repeat(42)
+                );
+            }
+        };
+        log.push_str(
+            "        FAIL [   0.042s] (1/5) my-crate auth::rejects_expired\n  stdout ───\n",
+        );
+        append_noise(&mut log, "auth_a");
+        log.push_str(concat!(
+            "    thread 'auth::rejects_expired' panicked at src/fixture.rs:18:5:\n",
+            "    missing DATABASE_URL env var\n",
+            "    test auth::rejects_expired ... FAILED\n",
+            "        FAIL [   0.015s] (2/5) my-crate auth::rejects_revoked\n",
+            "  stdout ───\n",
+        ));
+        append_noise(&mut log, "auth_b");
+        log.push_str(concat!(
+            "    thread 'auth::rejects_revoked' panicked at src/fixture.rs:18:5:\n",
+            "    missing DATABASE_URL env var\n",
+            "        FAIL [   0.019s] (3/5) my-crate auth::rejects_tampered\n",
+            "─── STDOUT:              my-crate auth::rejects_tampered ───\n",
+            "thread 'auth::rejects_tampered' panicked at src/fixture.rs:18:5:\n",
+            "missing DATABASE_URL env var\n",
+            "        FAIL [   0.021s] (4/5) my-crate math::sum_exact\n",
+            "  stdout ───\n",
+        ));
+        append_noise(&mut log, "math");
+        log.push_str(concat!(
+            "    thread 'math::sum_exact' panicked at src/math.rs:14:9:\n",
+            "    assertion `left == right` failed: sum mismatch\n",
+            "      left: 4\n",
+            "     right: 5\n",
+            "        FAIL [   0.017s] (5/5) my-crate cfg::missing_port\n",
+            "  stderr ───\n",
+        ));
+        append_noise(&mut log, "cfg");
+        log.push_str(concat!(
+            "    Error: PORT env var not set\n",
+            "────────────\n",
+            "     Summary [   0.420s] 13 tests run: 8 passed, 5 failed, 0 skipped\n",
+            "error: test run failed\n",
+        ));
+
+        let prepared = prepare_compact_command_output(&log, "", Some(100), false, None);
+        assert_eq!(prepared.kind, PreparedKind::FailLines);
+        let rendered = render_prepared_to_bytes(&prepared, 1_100, 2_200);
+        assert!(rendered.chars().count() <= 1_100, "{rendered}");
+        for needle in [
+            "auth::rejects_expired",
+            "(+2 more: auth::rejects_revoked, auth::rejects_tampered)",
+            "missing DATABASE_URL env var",
+            "math::sum_exact",
+            "left: 4",
+            "right: 5",
+            "cfg::missing_port",
+            "Error: PORT env var not set",
+            "Summary [   0.420s] 13 tests run: 8 passed, 5 failed, 0 skipped",
+        ] {
+            assert!(rendered.contains(needle), "missing {needle}:\n{rendered}");
+        }
+
+        // Even under an ultra-tight budget, all 3 independent failing test names and Summary survive.
+        let tight = render_prepared_to_bytes(&prepared, 620, 1_200);
+        assert!(tight.chars().count() <= 620, "{tight}");
+        for needle in [
+            "auth::rejects_expired",
+            "math::sum_exact",
+            "cfg::missing_port",
+            "Summary [   0.420s]",
+        ] {
+            assert!(
+                tight.contains(needle),
+                "tight budget lost {needle}:\n{tight}"
+            );
+        }
+    }
+
+    #[test]
+    fn compacts_go_test_subtests_and_testify_diffs_under_tight_budget() {
+        let mut log = String::new();
+        for i in 0..8 {
+            let _ = writeln!(log, "ok  \tgithub.com/org/app/pkg/p{i}\t0.012s");
+        }
+        let verbs = ["boot", "dial", "auth", "read", "parse", "write", "flush"];
+        log.push_str("=== RUN   TestAuth\n=== RUN   TestAuth/expired\n--- FAIL: TestAuth (0.01s)\n    --- FAIL: TestAuth/expired (0.00s)\n");
+        for i in 0..18 {
+            let _ = writeln!(
+                log,
+                "        {} trace #{i:02} {}",
+                verbs[i % verbs.len()],
+                "a".repeat(45)
+            );
+        }
+        log.push_str("        auth_test.go:42: got status 200, want 401\n");
+        log.push_str("--- FAIL: TestCalc (0.00s)\n");
+        for i in 0..18 {
+            let _ = writeln!(
+                log,
+                "    {} calc #{i:02} {}",
+                verbs[i % verbs.len()],
+                "b".repeat(45)
+            );
+        }
+        log.push_str(concat!(
+            "    calc_test.go:18:\n",
+            "        \tError Trace:\t/repo/pkg/calc/calc_test.go:18\n",
+            "        \tError:      \tNot equal:\n",
+            "        \t            \texpected: 4\n",
+            "        \t            \tactual  : 5\n",
+            "        \tTest:       \tTestCalc\n",
+            "        \tMessages:   \tsum mismatch\n",
+            "--- FAIL: TestCrash (0.00s)\n",
+            "panic: runtime error: nil pointer dereference [recovered]\n",
+            "goroutine 19 [running]:\n",
+            "testing.tRunner.func1.2({0x1, 0x2})\n",
+            "\t/usr/local/go/src/testing/testing.go:1631 +0x24a\n",
+            "github.com/org/app/pkg/auth.Verify()\n",
+            "\t/repo/pkg/auth/verify.go:28 +0x1c\n",
+            "FAIL\n",
+            "FAIL\tgithub.com/org/app/pkg/calc\t0.015s\n",
+        ));
+
+        let prepared = prepare_compact_command_output(&log, "", Some(1), false, None);
+        let rendered = render_prepared_to_bytes(&prepared, 950, 1_900);
+        assert!(rendered.chars().count() <= 950, "{rendered}");
+        for needle in [
+            "--- FAIL: TestAuth/expired (0.00s)",
+            "auth_test.go:42: got status 200, want 401",
+            "--- FAIL: TestCalc (0.00s)",
+            "Error Trace:",
+            "expected: 4",
+            "actual  : 5",
+            "--- FAIL: TestCrash (0.00s)",
+            "/repo/pkg/auth/verify.go:28",
+            "FAIL\tgithub.com/org/app/pkg/calc\t0.015s",
+        ] {
+            assert!(rendered.contains(needle), "missing {needle}:\n{rendered}");
+        }
+        assert!(
+            !rendered.contains("/usr/local/go/src/testing/testing.go:1631"),
+            "go stdlib frame should be demoted below workspace frame:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn compacts_node_test_spec_and_tap_failures_preserving_diffs_and_workspace_frames() {
+        let mut log = String::new();
+        for i in 0..10 {
+            let _ = writeln!(log, "✔ passing case {i} (1.1ms)");
+        }
+        let verbs = ["boot", "dial", "auth", "read", "parse", "write", "flush"];
+        log.push_str(concat!(
+            "✖ rejects expired token (3.18ms)\n",
+            "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+        ));
+        for i in 0..16 {
+            let _ = writeln!(
+                log,
+                "    {} console #{i:02} {}",
+                verbs[i % verbs.len()],
+                "n".repeat(44)
+            );
+        }
+        log.push_str(concat!(
+            "      at Test.run (node:internal/test_runner/test:811:25)\n",
+            "      at TestContext.<anonymous> (file:///D:/repo/test/auth.test.mjs:18:10) {\n",
+            "    actual: 200,\n",
+            "    expected: 401,\n",
+            "    operator: 'strictEqual'\n",
+            "  }\n",
+            "✖ parses malformed header (1.92ms)\n",
+            "  TypeError: Cannot read properties of undefined (reading 'split')\n",
+        ));
+        for i in 0..16 {
+            let _ = writeln!(
+                log,
+                "    {} parser #{i:02} {}",
+                verbs[i % verbs.len()],
+                "m".repeat(44)
+            );
+        }
+        log.push_str(concat!(
+            "      at parse (file:///D:/repo/src/header.mjs:27:12)\n",
+            "ℹ tests 12\n",
+            "ℹ pass 10\n",
+            "ℹ fail 2\n",
+        ));
+
+        let prepared = prepare_compact_command_output(&log, "", Some(1), false, None);
+        let rendered = render_prepared_to_bytes(&prepared, 850, 1_700);
+        assert!(rendered.chars().count() <= 850, "{rendered}");
+        for needle in [
+            "✖ rejects expired token (3.18ms)",
+            "AssertionError [ERR_ASSERTION]",
+            "file:///D:/repo/test/auth.test.mjs:18:10",
+            "actual: 200,",
+            "expected: 401,",
+            "operator: 'strictEqual'",
+            "✖ parses malformed header (1.92ms)",
+            "TypeError: Cannot read properties of undefined",
+            "file:///D:/repo/src/header.mjs:27:12",
+            "ℹ fail 2",
+        ] {
+            assert!(rendered.contains(needle), "missing {needle}:\n{rendered}");
+        }
+        assert!(
+            !rendered.contains("node:internal/test_runner/test:811:25"),
+            "node internal frame should be demoted below workspace frame:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn compacts_cascading_e0308_and_ts2345_preserving_distinct_root_causes() {
+        let mut rust_log = String::new();
+        for i in 1..=10 {
+            let _ = writeln!(
+                rust_log,
+                "error[E0308]: mismatched types\n  --> src/call_{i}.rs:10:12\n   |\n10 |     accept(v_{i});\n   |            ^^^^ expected `String`, found `i32`\n"
+            );
+        }
+        rust_log.push_str(concat!(
+            "error[E0308]: mismatched types\n",
+            "  --> src/flag.rs:22:20\n",
+            "   |\n",
+            "22 |     let ok: bool = count;\n",
+            "   |                    ^^^^^ expected `bool`, found `usize`\n",
+            "error[E0599]: no method named `verify_sig` found for struct `Token` in the current scope\n",
+            "  --> src/auth.rs:44:11\n",
+            "   |\n",
+            "44 |     token.verify_sig();\n",
+            "   |           ^^^^^^^^^^ method not found in `Token`\n",
+            "error: could not compile `demo` due to 12 previous errors\n",
+        ));
+
+        let rust_prep = prepare_compact_command_output(&rust_log, "", Some(101), false, None);
+        let rust_out = render_prepared_to_bytes(&rust_prep, 900, 1_800);
+        assert!(rust_out.chars().count() <= 900, "{rust_out}");
+        for needle in [
+            "(+9 cascaded/similar errors omitted)",
+            "src/call_1.rs:10:12",
+            "expected `String`, found `i32`",
+            "src/flag.rs:22:20",
+            "expected `bool`, found `usize`",
+            "error[E0599]",
+            "src/auth.rs:44:11",
+        ] {
+            assert!(rust_out.contains(needle), "missing {needle}:\n{rust_out}");
+        }
+
+        let mut ts_log = String::new();
+        for i in 1..=10 {
+            let _ = writeln!(
+                ts_log,
+                "src/m{i}.ts(12,5): error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'."
+            );
+        }
+        ts_log.push_str(
+            "src/user.ts(40,9): error TS2345: Argument of type 'boolean' is not assignable to parameter of type 'UserId'.\n",
+        );
+        let ts_prep = prepare_compact_command_output(&ts_log, "", Some(2), false, None);
+        let ts_out = render_prepared_to_bytes(&ts_prep, 700, 1_400);
+        assert!(ts_out.chars().count() <= 700, "{ts_out}");
+        assert!(
+            ts_out.contains("(+9 cascaded/similar errors omitted)"),
+            "{ts_out}"
+        );
+        assert!(ts_out.contains("src/m1.ts(12,5)"), "{ts_out}");
+        assert!(!ts_out.contains("src/m10.ts(12,5)"), "{ts_out}");
+        assert!(
+            ts_out.contains("src/user.ts(40,9)") && ts_out.contains("UserId"),
+            "{ts_out}"
+        );
+    }
+
+    #[test]
+    fn go_test_passing_summary_and_zero_tests_warning_behave_accurately() {
+        const NOTICE: &str = "Warning: test summaries report zero tests run.";
+        let pass_log = (0..25)
+            .map(|i| format!("ok  \tgithub.com/org/app/pkg/p{i}\t0.012s"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pass_prep = prepare_compact_command_output(&pass_log, "", Some(0), false, None);
+        assert_eq!(pass_prep.kind, PreparedKind::PassSummary);
+        assert!(
+            !pass_prep.body_text.contains(NOTICE),
+            "passing go test packages must not emit zero-tests warning:\n{}",
+            pass_prep.body_text
+        );
+
+        let zero_log = "testing: warning: no tests to run\nPASS\nok  \tgithub.com/org/app/pkg/a\t0.002s [no tests to run]\n";
+        let zero_prep = prepare_compact_command_output(zero_log, "", Some(0), false, None);
+        assert!(
+            zero_prep.body_text.starts_with(NOTICE),
+            "go test [no tests to run] must emit zero-tests warning:\n{}",
+            zero_prep.body_text
+        );
+
+        let mixed_log = "?   \tgithub.com/org/app/cmd/types\t[no test files]\nok  \tgithub.com/org/app/pkg/a\t0.012s\n";
+        let mixed_prep = prepare_compact_command_output(mixed_log, "", Some(0), false, None);
+        assert!(
+            !mixed_prep.body_text.contains(NOTICE),
+            "mixed go test with real passing package must not emit zero-tests warning:\n{}",
+            mixed_prep.body_text
+        );
+    }
+
+    #[test]
+    fn compacts_real_nextest_run_with_trailing_recap_list_under_750_chars() {
+        let verbs = ["boot", "dial", "auth", "read", "parse", "write", "flush"];
+        let mut log = String::from(concat!(
+            "   Compiling verify_probe v0.1.0 (D:\\tmp\\verify_probe)\n",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s\n",
+            "────────────\n",
+            " Nextest run ID 11111111-2222-3333-4444-555555555555 with nextest profile: default\n",
+            "    Starting 5 tests across 1 binary\n",
+            "        PASS [   0.005s] (2/5) verify_probe tests::pass_ok\n",
+        ));
+        let append_case = |buf: &mut String, hdr: &str, name: &str, stderr_body: &str| {
+            let _ = writeln!(buf, "{hdr}");
+            buf.push_str("  stdout ───\n\n    running 1 test\n");
+            for i in 0..25 {
+                let _ = writeln!(
+                    buf,
+                    "    [probe] {name} {} step_{i:02} {}",
+                    verbs[i % verbs.len()],
+                    "z".repeat(36)
+                );
+            }
+            let _ = writeln!(buf, "    test {name} ... FAILED\n");
+            let _ = writeln!(buf, "    failures:\n\n    failures:\n        {name}\n");
+            buf.push_str(
+                "    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s\n\n",
+            );
+            buf.push_str("  stderr ───\n\n");
+            buf.push_str(stderr_body);
+            buf.push_str(
+                "    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n",
+            );
+        };
+        append_case(
+            &mut log,
+            "        FAIL [   0.007s] (1/5) verify_probe tests::fail_shared_b",
+            "tests::fail_shared_b",
+            "    thread 'tests::fail_shared_b' panicked at src/lib.rs:14:9:\n    missing DATABASE_URL\n",
+        );
+        append_case(
+            &mut log,
+            "        FAIL [   0.010s] (3/5) verify_probe tests::fail_diff_status",
+            "tests::fail_diff_status",
+            "    thread 'tests::fail_diff_status' panicked at src/lib.rs:28:9:\n    assertion `left == right` failed\n      left: \"ok\"\n     right: \"timeout\"\n",
+        );
+        append_case(
+            &mut log,
+            "        FAIL [   0.011s] (4/5) verify_probe tests::fail_diff_price",
+            "tests::fail_diff_price",
+            "    thread 'tests::fail_diff_price' panicked at src/lib.rs:34:9:\n    assertion `left == right` failed\n      left: 100\n     right: 250\n",
+        );
+        append_case(
+            &mut log,
+            "        FAIL [   0.012s] (5/5) verify_probe tests::fail_shared_a",
+            "tests::fail_shared_a",
+            "    thread 'tests::fail_shared_a' panicked at src/lib.rs:14:9:\n    missing DATABASE_URL\n",
+        );
+        log.push_str(concat!(
+            "────────────\n",
+            "     Summary [   0.013s] 5 tests run: 1 passed, 4 failed, 0 skipped\n",
+            "        FAIL [   0.007s] (1/5) verify_probe tests::fail_shared_b\n",
+            "        FAIL [   0.010s] (3/5) verify_probe tests::fail_diff_status\n",
+            "        FAIL [   0.011s] (4/5) verify_probe tests::fail_diff_price\n",
+            "        FAIL [   0.012s] (5/5) verify_probe tests::fail_shared_a\n",
+            "error: test run failed\n",
+        ));
+
+        let prepared = prepare_compact_command_output(&log, "", Some(100), false, None);
+        assert_eq!(prepared.kind, PreparedKind::FailLines);
+        let rendered = render_prepared_to_bytes(&prepared, 750, 3_000);
+        assert!(
+            rendered.chars().count() <= 750,
+            "chars={}\n{rendered}",
+            rendered.chars().count()
+        );
+        for needle in [
+            "tests::fail_shared_b",
+            "(+1 more: tests::fail_shared_a)",
+            "missing DATABASE_URL",
+            "tests::fail_diff_status",
+            "left: \"ok\"",
+            "right: \"timeout\"",
+            "tests::fail_diff_price",
+            "left: 100",
+            "right: 250",
+            "Summary [   0.013s] 5 tests run: 1 passed, 4 failed, 0 skipped",
+        ] {
+            assert!(rendered.contains(needle), "missing {needle}:\n{rendered}");
+        }
+        assert_eq!(
+            rendered.matches("FAIL [").count(),
+            3,
+            "trailing recap list must not inflate failure headers:\n{rendered}"
         );
     }
 }

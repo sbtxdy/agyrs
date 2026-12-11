@@ -160,24 +160,45 @@ fn is_absolute_raw_path(path: &str) -> bool {
 }
 
 fn is_dependency_path_scoped(path: &str, check_build_dirs: bool) -> bool {
-    let mut segments = path
+    let segments: Vec<&str> = path
         .split(['/', '\\'])
-        .filter(|s| !s.is_empty() && *s != ".");
-    let Some(mut prev) = segments.next() else {
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.len() < 2 {
         return false;
-    };
+    }
+    let dir_segments = &segments[..segments.len() - 1];
     let mut under_source_root = false;
-    for seg in segments {
-        if is_always_dependency_dir_segment(prev) {
+    for (idx, &seg) in dir_segments.iter().enumerate() {
+        if is_always_dependency_dir_segment(seg)
+            || (check_build_dirs && !under_source_root && is_build_dependency_dir_segment(seg))
+            || (idx == 0 && seg.eq_ignore_ascii_case("rustc"))
+            || (seg.eq_ignore_ascii_case(".cargo")
+                && dir_segments
+                    .get(idx + 1)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("registry")))
+            || (seg.eq_ignore_ascii_case(".rustup")
+                && dir_segments
+                    .get(idx + 1)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("toolchains")))
+            || (seg.eq_ignore_ascii_case("pkg")
+                && dir_segments
+                    .get(idx + 1)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("mod"))
+                && dir_segments[idx + 2..].iter().any(|s| s.contains('@')))
+            || ((seg.eq_ignore_ascii_case("go") || seg.eq_ignore_ascii_case("libexec"))
+                && dir_segments
+                    .get(idx + 1)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+                && dir_segments.get(idx + 2).is_some_and(|n| {
+                    n.eq_ignore_ascii_case("testing") || n.eq_ignore_ascii_case("runtime")
+                }))
+        {
             return true;
         }
-        if check_build_dirs && !under_source_root && is_build_dependency_dir_segment(prev) {
-            return true;
-        }
-        if is_source_root_segment(prev) {
+        if is_source_root_segment(seg) {
             under_source_root = true;
         }
-        prev = seg;
     }
     false
 }
@@ -1595,6 +1616,73 @@ mod tests {
             r"      at dep (D:\vendor\my-app\node_modules\zod\index.js:10:3)",
             Some(vendor_ws)
         ));
+        assert!(is_dependency_path("/usr/local/go/src/testing/testing.go"));
+        assert!(is_dependency_path(
+            "/home/u/go/pkg/mod/github.com/stretchr/testify@v1.9.0/assert/assertions.go"
+        ));
+        assert!(!is_dependency_path("/repo/pkg/mod/helper.go"));
+        assert!(is_dependency_path(
+            "/home/u/.cargo/registry/src/index.crates.io/tokio-1.0/src/lib.rs"
+        ));
+        assert!(is_dependency_path(
+            "/rustc/abc123/library/core/src/panicking.rs"
+        ));
+    }
+
+    #[test]
+    fn source_context_attaches_for_nextest_go_test_and_node_test_failures() {
+        let work = TempDir::new("modern_runners");
+        fs::create_dir_all(work.path().join("src")).expect("src dir");
+        fs::create_dir_all(work.path().join("test")).expect("test dir");
+        fs::write(
+            work.path().join("src/auth.rs"),
+            "fn a() {}\nfn b() {}\nfn check() { assert_eq!(200, 401); }\n",
+        )
+        .expect("write auth.rs");
+        fs::write(
+            work.path().join("auth_test.go"),
+            "package auth\nfunc TestAuth() {\n\tt.Fatalf(\"got 200, want 401\")\n}\n",
+        )
+        .expect("write auth_test.go");
+        fs::write(
+            work.path().join("test/auth.test.mjs"),
+            "import assert from 'node:assert/strict';\nassert.strictEqual(200, 401);\n",
+        )
+        .expect("write auth.test.mjs");
+
+        let nextest_log = concat!(
+            "        FAIL [   0.012s] my-crate auth::check\n",
+            "  stdout ───\n",
+            "    thread 'auth::check' panicked at src/auth.rs:3:14:\n",
+            "    assertion `left == right` failed\n",
+        );
+        let nx_ctx = extract_top_error_contexts(nextest_log, work.path(), 3, 4_000);
+        assert_eq!(nx_ctx.len(), 1, "{nx_ctx:?}");
+        assert!(nx_ctx[0].contains("src/auth.rs:3") && nx_ctx[0].contains("assert_eq!(200, 401)"));
+
+        let go_log = concat!(
+            "--- FAIL: TestAuth (0.01s)\n",
+            "    auth_test.go:3: got 200, want 401\n",
+            "FAIL\tgithub.com/org/app\t0.010s\n",
+        );
+        let go_ctx = extract_top_error_contexts(go_log, work.path(), 3, 4_000);
+        assert_eq!(go_ctx.len(), 1, "{go_ctx:?}");
+        assert!(go_ctx[0].contains("auth_test.go:3") && go_ctx[0].contains("t.Fatalf"));
+
+        let node_uri = format!(
+            "file:///{}",
+            to_posix_path(&work.path().join("test/auth.test.mjs").to_string_lossy())
+                .trim_start_matches('/')
+        );
+        let node_log = format!(
+            "✖ rejects expired (2.1ms)\n  AssertionError [ERR_ASSERTION]: 200 !== 401\n      at Test.run (node:internal/test_runner/test:811:25)\n      at TestContext.<anonymous> ({node_uri}:2:8)\n"
+        );
+        let node_ctx = extract_top_error_contexts(&node_log, work.path(), 3, 4_000);
+        assert_eq!(node_ctx.len(), 1, "{node_ctx:?}");
+        assert!(
+            node_ctx[0].contains("test/auth.test.mjs:2")
+                && node_ctx[0].contains("assert.strictEqual(200, 401)")
+        );
     }
 
     #[test]
