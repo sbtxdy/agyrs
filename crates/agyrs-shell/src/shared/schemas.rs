@@ -344,10 +344,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 "minLength": 1,
                 "maxLength": 32,
                 "pattern": NODE_ID_PATTERN,
-                "description": "Node ID for $OUT_<id> / $FILE_<id>.",
+                "description": "Node ID exporting OUT_<id> (FILE_<id> on raw_file or >4KiB/total >24KiB; pwsh: $env:OUT_<id>/$env:FILE_<id>).",
             }),
         )
-        .bool("raw_file", "Expose raw stdout path as $FILE_<id>.")
+        .bool("raw_file", "Always export raw stdout path as FILE_<id> (pwsh: $env:FILE_<id>).")
         .str_len("name", 1, 64, "Display label.")
         .nonempty("command", "Command text to execute.")
         .p(
@@ -406,7 +406,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-16 commands in parallel (up to 8 concurrent; optional DAG via $OUT_<id>/$FILE_<id>). Failures set ok=false and failure_summary.",
+            "Run 1-16 commands in parallel (up to 8 concurrent; optional DAG via OUT_<id>/FILE_<id>). Failures set ok=false and failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
@@ -660,6 +660,24 @@ mod tests {
         assert_eq!(
             item_props["after_any"]["items"]["pattern"],
             json!(EXPECTED_PATTERN)
+        );
+        let id_desc = item_props["id"]["description"]
+            .as_str()
+            .expect("id description");
+        assert!(
+            id_desc.contains("OUT_<id>")
+                && id_desc.contains("FILE_<id>")
+                && id_desc.contains("4KiB")
+                && id_desc.contains("$env:OUT_<id>")
+                && id_desc.contains("$env:FILE_<id>"),
+            "unexpected id description: {id_desc}"
+        );
+        let raw_file_desc = item_props["raw_file"]["description"]
+            .as_str()
+            .expect("raw_file description");
+        assert!(
+            raw_file_desc.contains("FILE_<id>") && raw_file_desc.contains("$env:FILE_<id>"),
+            "unexpected raw_file description: {raw_file_desc}"
         );
     }
 }

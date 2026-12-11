@@ -3,6 +3,7 @@
 //! Windows native switch advice, and unified session failure auditing.
 
 mod policy;
+mod policy_subshell;
 mod policy_targets;
 mod workspace;
 

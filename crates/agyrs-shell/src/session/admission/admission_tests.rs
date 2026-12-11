@@ -339,7 +339,12 @@ async fn admit_execution_with_policy_blocks_high_risk_and_allows_quoted_echo() {
     std::fs::create_dir_all(&ro).expect("mkdir ro");
     let ws = StaticWorkspaceProvider::new(base.clone());
 
-    for cmd in ["git clean -fd", "echo evil > ro/secret.txt"] {
+    for cmd in [
+        "git clean -fd",
+        "echo evil > ro/secret.txt",
+        "pwsh -ExecutionPolicy Bypass -Command 'git push origin main'",
+        "pwsh -EncodedCommand not-valid-base64!!!",
+    ] {
         let req = sample_req(cmd, None);
         let out = super::admit_execution_with_policy(
             &req,

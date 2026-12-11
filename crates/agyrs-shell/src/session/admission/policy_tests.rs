@@ -1,4 +1,7 @@
 use super::*;
+use crate::exec::encode_pwsh_utf16le_base64;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use uuid::Uuid;
 
 #[test]
@@ -181,6 +184,277 @@ fn blocks_env_wrapper_subshell_grouping_and_pwsh_colon_path_bypasses() {
         assert!(
             check_command_policy(cmd, rt, &cwd, &[]).is_ok(),
             "unexpected false positive for ({rt:?}): {cmd}"
+        );
+    }
+}
+
+#[test]
+fn blocks_nested_pwsh_flags_and_command_abbreviations_while_allowing_safe_invocations() {
+    let cwd = std::env::temp_dir();
+    for (cmd, rt) in [
+        (
+            "pwsh -ExecutionPolicy Bypass -Command 'git push origin main'",
+            Runtime::Pwsh,
+        ),
+        (
+            r"pwsh -ep Bypass -WorkingDirectory C:\tmp -Co 'git push origin main'",
+            Runtime::Pwsh,
+        ),
+        (
+            r"pwsh -ep Bypass -wd C:\tmp -if Text -of Text -w Hidden -config MyEp -cu pipe -se settings.json -ConfigurationFile ep.pssc -SSHServerMode -NoProfile -NoLogo -NonInteractive -NoExit -Sta -Login -l -com 'git push origin main'",
+            Runtime::Bash,
+        ),
+        (
+            "pwsh -ConfigurationName MyEp -Command 'git push origin main'",
+            Runtime::Pwsh,
+        ),
+        ("pwsh -Command:'git push origin main'", Runtime::Pwsh),
+        ("pwsh -c:git push origin main", Runtime::Pwsh),
+        ("pwsh -Command 'git' push origin main", Runtime::Pwsh),
+        (
+            "powershell -Version 5.1 -ep Bypass -Comman 'git reset --hard'",
+            Runtime::Bash,
+        ),
+    ] {
+        assert!(
+            check_command_policy(cmd, rt, &cwd, &[]).is_err(),
+            "expected pwsh nested block for ({rt:?}): {cmd}"
+        );
+    }
+
+    for (cmd, rt) in [
+        (
+            "pwsh -ExecutionPolicy:Bypass -Command 'echo safe'",
+            Runtime::Pwsh,
+        ),
+        (
+            "pwsh -ep:Bypass -wd:C:\\tmp -of:Text -c 'echo safe'",
+            Runtime::Pwsh,
+        ),
+        ("pwsh -config MyEp -Command 'echo safe'", Runtime::Pwsh),
+        ("pwsh -Command:\"echo safe\"", Runtime::Pwsh),
+        (
+            "pwsh -ep Bypass -File safe_build.ps1 -e not-base64",
+            Runtime::Pwsh,
+        ),
+        ("pwsh -NoProfile ./safe_script.ps1", Runtime::Bash),
+    ] {
+        assert!(
+            check_command_policy(cmd, rt, &cwd, &[]).is_ok(),
+            "unexpected false positive for ({rt:?}): {cmd}"
+        );
+    }
+}
+
+#[test]
+fn decodes_and_enforces_pwsh_encoded_command_strictly() {
+    let cwd = std::env::temp_dir();
+    let blocked_push = encode_pwsh_utf16le_base64("git push origin main");
+    let blocked_bom = encode_pwsh_utf16le_base64("\u{FEFF}git push origin main");
+    let blocked_nested = encode_pwsh_utf16le_base64("pwsh -c 'git reset --hard'");
+    let safe_write = encode_pwsh_utf16le_base64("Write-Output ok");
+    let blank_cmd = encode_pwsh_utf16le_base64("   \t\r\n");
+    let odd_len_b64 = BASE64_STANDARD.encode(*b"a");
+    let lone_surrogate_b64 = BASE64_STANDARD.encode([0x00u8, 0xD8u8]);
+
+    for (cmd, rt) in [
+        (
+            format!("pwsh -EncodedCommand {blocked_push}"),
+            Runtime::Pwsh,
+        ),
+        (
+            format!("pwsh -NoProfile -ep Bypass -ec {blocked_push}"),
+            Runtime::Bash,
+        ),
+        (format!("pwsh -e {blocked_push}"), Runtime::Pwsh),
+        (format!("pwsh -enc:{blocked_push}"), Runtime::Pwsh),
+        (format!("pwsh -EncodedCommand {blocked_bom}"), Runtime::Pwsh),
+        (format!("pwsh -ec {blocked_nested}"), Runtime::Pwsh),
+        (
+            "pwsh -EncodedCommand \"not-valid-base64!!!\"".to_string(),
+            Runtime::Pwsh,
+        ),
+        ("pwsh -EncodedCommand".to_string(), Runtime::Pwsh),
+        ("pwsh -EncodedCommand \"\"".to_string(), Runtime::Pwsh),
+        (format!("pwsh -ec {blank_cmd}"), Runtime::Pwsh),
+        (format!("pwsh -ec {odd_len_b64}"), Runtime::Pwsh),
+        (format!("pwsh -ec {lone_surrogate_b64}"), Runtime::Pwsh),
+    ] {
+        assert!(
+            check_command_policy(&cmd, rt, &cwd, &[]).is_err(),
+            "expected encoded pwsh block for ({rt:?}): {cmd}"
+        );
+    }
+
+    for (cmd, rt) in [
+        (format!("pwsh -ec {safe_write}"), Runtime::Pwsh),
+        (format!("pwsh -ep Bypass -ec:{safe_write}"), Runtime::Bash),
+        (
+            format!("pwsh -EncodedCommand \"  {safe_write}  \""),
+            Runtime::Pwsh,
+        ),
+    ] {
+        assert!(
+            check_command_policy(&cmd, rt, &cwd, &[]).is_ok(),
+            "unexpected encoded pwsh false positive for ({rt:?}): {cmd}"
+        );
+    }
+}
+
+#[test]
+fn blocks_posix_and_cmd_subshell_bypasses_with_value_options_and_plus_flags() {
+    let cwd = std::env::temp_dir();
+    for (cmd, rt) in [
+        ("bash -O extglob -c 'git push origin main'", Runtime::Bash),
+        ("bash +O nocaseglob -lc 'git reset --hard'", Runtime::Bash),
+        (
+            "bash -o pipefail +o errexit --rcfile /tmp/rc --init-file=/tmp/init -ec 'git push'",
+            Runtime::Bash,
+        ),
+        ("bash -co errexit 'git push origin main'", Runtime::Bash),
+        ("bash -c -- 'git push origin main'", Runtime::Bash),
+        (
+            "zsh -o shwordsplit -c 'git push origin main'",
+            Runtime::Bash,
+        ),
+        ("dash +e -c 'git reset --hard'", Runtime::Bash),
+        ("ash -e -c 'rm -rf build'", Runtime::Bash),
+        ("cmd /d /e:on /c \"git push origin main\"", Runtime::Bash),
+        ("cmd /d /e:on /c \"git push origin main\"", Runtime::Pwsh),
+        (
+            "cmd /d /a /u /q /s /t:0a /e:on /f:on /v:on /k \"git reset --hard\"",
+            Runtime::Pwsh,
+        ),
+        ("cmd /d/e:on/c \"git push origin main\"", Runtime::Pwsh),
+        ("cmd /c\"git push origin main\"", Runtime::Pwsh),
+    ] {
+        assert!(
+            check_command_policy(cmd, rt, &cwd, &[]).is_err(),
+            "expected nested shell block for ({rt:?}): {cmd}"
+        );
+    }
+
+    for (cmd, rt) in [
+        ("bash -O extglob -c 'echo safe'", Runtime::Bash),
+        ("bash +O nocaseglob -lc 'git status'", Runtime::Bash),
+        ("bash -- -c 'git push'", Runtime::Bash),
+        ("sh -o errexit -c 'echo safe'", Runtime::Bash),
+        ("cmd /d /e:on /c \"echo safe\"", Runtime::Pwsh),
+    ] {
+        assert!(
+            check_command_policy(cmd, rt, &cwd, &[]).is_ok(),
+            "unexpected nested shell false positive for ({rt:?}): {cmd}"
+        );
+    }
+}
+
+#[test]
+fn blocks_subshell_nesting_beyond_depth_limit_conservatively() {
+    let cwd = std::env::temp_dir();
+    // 3 nested subshells (depth 0 -> 1 -> 2 -> 3) still inspect normally.
+    assert!(
+        check_command_policy(
+            r#"pwsh -c "pwsh -c \"pwsh -c 'echo safe'\"""#,
+            Runtime::Bash,
+            &cwd,
+            &[],
+        )
+        .is_ok()
+    );
+    assert!(
+        check_command_policy(
+            r#"pwsh -c "pwsh -c \"pwsh -c 'git push'\"""#,
+            Runtime::Bash,
+            &cwd,
+            &[],
+        )
+        .is_err()
+    );
+
+    // 4 nested subshells exceed depth 3 and must fail closed regardless of inner command.
+    let err_bash = check_command_policy(
+        r#"pwsh -c "pwsh -c \"pwsh -c 'pwsh -c echo safe'\"""#,
+        Runtime::Bash,
+        &cwd,
+        &[],
+    )
+    .expect_err("4-level nested subshell under bash must fail closed");
+    assert!(err_bash.contains("depth"), "{err_bash}");
+
+    let err_pwsh = check_command_policy(
+        r#"pwsh -c "pwsh -c `"pwsh -c 'pwsh -c echo safe'`"""#,
+        Runtime::Pwsh,
+        &cwd,
+        &[],
+    )
+    .expect_err("4-level nested subshell under pwsh must fail closed");
+    assert!(err_pwsh.contains("depth"), "{err_pwsh}");
+
+    let d3 = encode_pwsh_utf16le_base64("Write-Output ok");
+    let d2 = encode_pwsh_utf16le_base64(&format!("pwsh -ec {d3}"));
+    let d1 = encode_pwsh_utf16le_base64(&format!("pwsh -ec {d2}"));
+    let d0 = encode_pwsh_utf16le_base64(&format!("pwsh -ec {d1}"));
+    let err_enc = check_command_policy(&format!("pwsh -ec {d0}"), Runtime::Pwsh, &cwd, &[])
+        .expect_err("4-level encoded pwsh nesting must fail closed");
+    assert!(err_enc.contains("depth"), "{err_enc}");
+}
+
+#[test]
+fn blocks_pwsh_slash_switches_joined_trailing_args_and_cmd_slash_r_variants() {
+    let cwd = PathBuf::from("C:\\work\\repo");
+    let enc_push = encode_pwsh_utf16le_base64("git push origin main");
+
+    for (cmd, rt) in [
+        (
+            r#"pwsh /c "git push origin main""#.to_string(),
+            Runtime::Pwsh,
+        ),
+        (
+            r#"pwsh /ep Bypass /Command "git push origin main""#.to_string(),
+            Runtime::Pwsh,
+        ),
+        (format!("pwsh /ec {enc_push}"), Runtime::Pwsh),
+        (
+            r#"pwsh -Command "echo ok;" git push origin main"#.to_string(),
+            Runtime::Pwsh,
+        ),
+        (
+            r#"pwsh -Command echo ok ';' git push origin main"#.to_string(),
+            Runtime::Pwsh,
+        ),
+        (
+            r#"cmd /c "echo ok &" git push origin main"#.to_string(),
+            Runtime::Pwsh,
+        ),
+        (
+            r#"cmd /r "git push origin main""#.to_string(),
+            Runtime::Pwsh,
+        ),
+        (r#"cmd /r"git push origin main""#.to_string(), Runtime::Pwsh),
+        (
+            r#"cmd /q/c"git push origin main""#.to_string(),
+            Runtime::Pwsh,
+        ),
+        (
+            r#"cmd /d/e:on/r"git push origin main""#.to_string(),
+            Runtime::Pwsh,
+        ),
+    ] {
+        assert!(
+            check_command_policy(&cmd, rt, &cwd, &[]).is_err(),
+            "expected bypass variant blocked: {cmd}"
+        );
+    }
+
+    for (cmd, rt) in [
+        ("pwsh /tmp/build.ps1", Runtime::Bash),
+        (r#"pwsh /c "Write-Output ok""#, Runtime::Pwsh),
+        (r#"cmd /q/cecho ok"#, Runtime::Pwsh),
+        (r#"cmd /r "echo ok""#, Runtime::Pwsh),
+    ] {
+        assert!(
+            check_command_policy(cmd, rt, &cwd, &[]).is_ok(),
+            "expected safe variant allowed: {cmd}"
         );
     }
 }

@@ -1,5 +1,6 @@
 //! Lexical command-policy gate blocking high-risk operations unless run via `run_command`.
 
+use super::policy_subshell::{ShellExec, find_shell_exec_flag};
 use super::policy_targets::{
     check_protected_target, check_write_delete_targets, collect_protected_roots,
 };
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub(super) struct SegToken {
     pub(super) text: String,
-    quoted: bool,
+    pub(super) quoted: bool,
 }
 #[derive(Default, Debug)]
 struct Segment {
@@ -52,6 +53,8 @@ const GIT_ARG_FLAGS: &[&str] = &[
     "--exec-path",
 ];
 
+const MAX_SHELL_NESTING_DEPTH: usize = 3;
+
 pub(super) fn check_command_policy(
     command: &str,
     runtime: Runtime,
@@ -72,8 +75,8 @@ fn check_segments(
     protected: &[(PathBuf, PathBuf)],
     depth: usize,
 ) -> Result<(), String> {
-    if depth > 3 {
-        return Ok(());
+    if depth > MAX_SHELL_NESTING_DEPTH {
+        return Err("nested shell depth limit exceeded".into());
     }
     for seg in scan_segments(command, pwsh) {
         for redir in &seg.redirects {
@@ -107,16 +110,61 @@ fn check_segment_tokens(
             }
             continue;
         }
-        if matches!(stem.as_str(), "bash" | "sh" | "pwsh" | "powershell" | "cmd")
-            && let Some((inner_pwsh, flag_idx)) = find_shell_exec_flag(&stem, tokens, idx + 1)
+        if matches!(
+            stem.as_str(),
+            "bash" | "sh" | "zsh" | "dash" | "ash" | "pwsh" | "powershell" | "cmd"
+        ) && let Some(exec) = find_shell_exec_flag(&stem, tokens, idx + 1)?
         {
-            let rest = &tokens[flag_idx + 1..];
-            if let Some(script) = rest.first() {
-                check_segments(&script.text, inner_pwsh, cwd, protected, depth + 1)?;
-                if rest.len() > 1 && !script.quoted {
-                    check_segment_tokens(rest, cwd, protected, depth + 1)?;
+            match exec {
+                ShellExec::EncodedPwsh(decoded) => {
+                    check_segments(&decoded, true, cwd, protected, depth + 1)?;
+                    return Ok(());
                 }
-                return Ok(());
+                ShellExec::Plain {
+                    inner_pwsh,
+                    join_trailing_args,
+                    inline_arg,
+                    inline_quoted,
+                    rest_start,
+                } => {
+                    let rest = tokens.get(rest_start..).unwrap_or_default();
+                    if let Some(inline) = inline_arg {
+                        check_segments(inline, inner_pwsh, cwd, protected, depth + 1)?;
+                        if !rest.is_empty() && (join_trailing_args || !inline_quoted) {
+                            if join_trailing_args {
+                                let mut joined = String::from(inline);
+                                for tok in rest {
+                                    joined.push(' ');
+                                    joined.push_str(&tok.text);
+                                }
+                                check_segments(&joined, inner_pwsh, cwd, protected, depth + 1)?;
+                            }
+                            let mut combined = Vec::with_capacity(rest.len() + 1);
+                            combined.push(SegToken {
+                                text: inline.to_string(),
+                                quoted: false,
+                            });
+                            combined.extend(rest.iter().cloned());
+                            check_segment_tokens(&combined, cwd, protected, depth + 1)?;
+                        }
+                        return Ok(());
+                    }
+                    if let Some(script) = rest.first() {
+                        check_segments(&script.text, inner_pwsh, cwd, protected, depth + 1)?;
+                        if rest.len() > 1 && (join_trailing_args || !script.quoted) {
+                            if join_trailing_args {
+                                let joined = rest
+                                    .iter()
+                                    .map(|tok| tok.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                check_segments(&joined, inner_pwsh, cwd, protected, depth + 1)?;
+                            }
+                            check_segment_tokens(rest, cwd, protected, depth + 1)?;
+                        }
+                        return Ok(());
+                    }
+                }
             }
         }
         break;
@@ -333,29 +381,6 @@ fn skip_env_prefix(tokens: &[SegToken], mut idx: usize) -> usize {
         }
     }
     idx
-}
-
-fn find_shell_exec_flag(stem: &str, tokens: &[SegToken], mut idx: usize) -> Option<(bool, usize)> {
-    let is_pwsh = matches!(stem, "pwsh" | "powershell");
-    while idx < tokens.len() {
-        let low = tokens[idx].text.to_ascii_lowercase();
-        let hit = match stem {
-            "cmd" => matches!(low.as_str(), "/c" | "/k"),
-            "pwsh" | "powershell" => matches!(low.as_str(), "-c" | "-command"),
-            _ => {
-                low == "-c" || (low.starts_with('-') && !low.starts_with("--") && low.contains('c'))
-            }
-        };
-        if hit {
-            return Some((is_pwsh, idx));
-        }
-        if (stem == "cmd" && low.starts_with('/')) || (stem != "cmd" && low.starts_with('-')) {
-            idx += 1;
-        } else {
-            return None;
-        }
-    }
-    None
 }
 
 fn has_posix_flag(args: &[SegToken], short: char, long: &str) -> bool {

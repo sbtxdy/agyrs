@@ -1,5 +1,7 @@
 //! Lightweight DAG validation, Kahn cycle detection, upstream stdout/file env passing
-//! (`$OUT_<id>` / `$FILE_<id>`), and concurrent worker scheduling for `exec_batch`.
+//! (`OUT_<id>` inline up to 16 KiB / 24 KiB total; `FILE_<id>` when `raw_file: true` or
+//! stdout spills >4 KiB / total `OUT_*` >24 KiB — read as `$OUT_<id>` / `$FILE_<id>` in bash
+//! and `$env:OUT_<id>` / `$env:FILE_<id>` in pwsh), and concurrent worker scheduling for `exec_batch`.
 
 use crate::exec::ExecOptions;
 use crate::jobs::JobRegistry;
