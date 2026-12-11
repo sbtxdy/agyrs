@@ -27,7 +27,7 @@ pub(crate) fn c_contains_func_declarator(node: Node<'_>) -> bool {
             .is_some_and(c_contains_func_declarator)
 }
 
-fn extract_c_declarator_name(node: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
+pub(super) fn c_declarator_name_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     match node.kind() {
         "identifier"
         | "field_identifier"
@@ -35,19 +35,22 @@ fn extract_c_declarator_name(node: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> 
         | "qualified_identifier"
         | "destructor_name"
         | "operator_name"
-        | "template_function" => ctx.clean_text(node),
+        | "template_function" => Some(node),
         _ => {
             if let Some(inner) = node
                 .child_by_field_name("declarator")
                 .or_else(|| node.child_by_field_name("name"))
             {
-                return extract_c_declarator_name(inner, ctx);
+                return c_declarator_name_node(inner);
             }
             let mut c = node.walk();
-            node.named_children(&mut c)
-                .find_map(|ch| extract_c_declarator_name(ch, ctx))
+            node.named_children(&mut c).find_map(c_declarator_name_node)
         }
     }
+}
+
+fn extract_c_declarator_name(node: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
+    c_declarator_name_node(node).and_then(|n| ctx.clean_text(n))
 }
 
 fn emit_c_callable(

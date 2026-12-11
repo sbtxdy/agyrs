@@ -104,3 +104,13 @@ pub(crate) fn strip_utf8_bom(source: &str) -> (&str, usize) {
         None => (source, 0),
     }
 }
+
+pub(crate) fn unwrap_parens<'tree>(mut node: Node<'tree>) -> Node<'tree> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}

@@ -35,7 +35,7 @@ struct GdRawItem {
     start_idx: usize,
 }
 
-pub(super) fn indent_width(line: &str) -> usize {
+fn indent_width(line: &str) -> usize {
     let mut cols = 0usize;
     for b in line.bytes() {
         match b {
@@ -47,11 +47,7 @@ pub(super) fn indent_width(line: &str) -> usize {
     cols
 }
 
-pub(super) fn strip_at_annotations(
-    mut text: &str,
-    allow_dotted: bool,
-    require_ws_boundary: bool,
-) -> &str {
+fn strip_at_annotations(mut text: &str, allow_dotted: bool, require_ws_boundary: bool) -> &str {
     while text.starts_with('@') {
         let bytes = text.as_bytes();
         let mut idx = 1usize;
@@ -111,7 +107,7 @@ pub(super) fn strip_at_annotations(
     text
 }
 
-fn skip_quoted_bytes(bytes: &[u8], start: usize) -> usize {
+pub(super) fn skip_quoted_bytes(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut idx = start + 1;
     while idx < bytes.len() && bytes[idx] != quote {
@@ -471,7 +467,7 @@ fn swift_init_re() -> &'static Regex {
     })
 }
 
-pub(super) fn get_symbol_mut<'a>(
+fn get_symbol_mut<'a>(
     roots: &'a mut [OutlineSymbol],
     path: &[usize],
 ) -> Option<&'a mut OutlineSymbol> {
@@ -485,10 +481,10 @@ pub(super) fn get_symbol_mut<'a>(
 
 #[derive(Default)]
 pub(super) struct BraceLexState {
-    pub(super) block_comment_depth: usize,
-    pub(super) in_triple_quote: bool,
-    pub(super) triple_quote_delim: u8,
-    pub(super) raw_triple_quote: bool,
+    block_comment_depth: usize,
+    in_triple_quote: bool,
+    triple_quote_delim: u8,
+    raw_triple_quote: bool,
 }
 
 fn is_raw_quote_prefix(bytes: &[u8], quote_idx: usize) -> bool {
@@ -508,11 +504,7 @@ fn skip_raw_quoted_bytes(bytes: &[u8], start: usize) -> usize {
     (idx + 1).min(bytes.len())
 }
 
-pub(super) fn scan_brace_line(line: &str, state: &mut BraceLexState) -> (usize, usize) {
-    scan_brace_line_ex(line, state, false)
-}
-
-pub(super) fn scan_brace_line_ex(
+fn scan_brace_line_ex(
     line: &str,
     state: &mut BraceLexState,
     allow_triple_single: bool,
@@ -623,7 +615,96 @@ impl BraceLexState {
     }
 }
 
-pub(super) fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
+pub(super) struct BraceOutlineBuilder {
+    symbols: Vec<OutlineSymbol>,
+    state: BraceLexState,
+    type_stack: Vec<(usize, Vec<usize>)>,
+    current_fn_end: usize,
+    allow_triple_single: bool,
+}
+
+impl BraceOutlineBuilder {
+    pub(super) fn new(allow_triple_single: bool) -> Self {
+        Self {
+            symbols: Vec::new(),
+            state: BraceLexState::default(),
+            type_stack: Vec::new(),
+            current_fn_end: 0,
+            allow_triple_single,
+        }
+    }
+
+    pub(super) fn next_decl_line<'a>(&mut self, line_no: usize, line: &'a str) -> Option<&'a str> {
+        while self
+            .type_stack
+            .last()
+            .is_some_and(|(end_line, _)| *end_line < line_no)
+        {
+            self.type_stack.pop();
+        }
+        let was_in_multiline = self.state.block_comment_depth > 0 || self.state.in_triple_quote;
+        scan_brace_line_ex(line, &mut self.state, self.allow_triple_single);
+        if was_in_multiline || line_no <= self.current_fn_end {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('*') {
+            return None;
+        }
+        if indent_width(line) > 64 {
+            return None;
+        }
+        let decl_text = strip_at_annotations(trimmed, true, true);
+        if decl_text.is_empty() || decl_text.starts_with("//") || decl_text.starts_with('*') {
+            return None;
+        }
+        Some(decl_text)
+    }
+
+    pub(super) fn in_type(&self) -> bool {
+        !self.type_stack.is_empty()
+    }
+
+    pub(super) fn push_type(&mut self, sym: OutlineSymbol, open_scope: bool) {
+        let start_line = sym.start_line;
+        let end_line = sym.end_line;
+        let new_path = if let Some((_, parent_path)) = self.type_stack.last()
+            && let Some(parent) = get_symbol_mut(&mut self.symbols, parent_path)
+        {
+            parent.children.push(sym);
+            let mut child_path = parent_path.clone();
+            child_path.push(parent.children.len() - 1);
+            child_path
+        } else {
+            self.symbols.push(sym);
+            vec![self.symbols.len() - 1]
+        };
+        if open_scope && end_line > start_line && self.type_stack.len() < MAX_CONTAINER_DEPTH {
+            self.type_stack.push((end_line, new_path));
+        }
+    }
+
+    pub(super) fn push_callable(&mut self, sym: OutlineSymbol) {
+        let start_line = sym.start_line;
+        let end_line = sym.end_line;
+        if let Some((_, parent_path)) = self.type_stack.last()
+            && let Some(parent) = get_symbol_mut(&mut self.symbols, parent_path)
+        {
+            parent.children.push(sym);
+        } else {
+            self.symbols.push(sym);
+        }
+        if end_line > start_line {
+            self.current_fn_end = self.current_fn_end.max(end_line);
+        }
+    }
+
+    pub(super) fn finish(self) -> Vec<OutlineSymbol> {
+        self.symbols
+    }
+}
+
+fn find_brace_end(lines: &[&str], start_idx: usize) -> usize {
     find_brace_end_ex(lines, start_idx, false)
 }
 
@@ -687,35 +768,13 @@ fn is_kt_swift_public(trimmed: &str) -> bool {
 }
 
 pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> Vec<OutlineSymbol> {
-    let mut symbols: Vec<OutlineSymbol> = Vec::new();
-    let mut state = BraceLexState::default();
-    let mut type_stack: Vec<(usize, Vec<usize>)> = Vec::new();
-    let mut current_fn_end = 0usize;
+    let mut builder = BraceOutlineBuilder::new(false);
 
     for (i, &line) in lines.iter().enumerate() {
         let line_no = i + 1;
-        while type_stack
-            .last()
-            .is_some_and(|(end_line, _)| *end_line < line_no)
-        {
-            type_stack.pop();
-        }
-        let was_in_multiline = state.block_comment_depth > 0 || state.in_triple_quote;
-        scan_brace_line(line, &mut state);
-        if was_in_multiline || line_no <= current_fn_end {
+        let Some(decl_text) = builder.next_decl_line(line_no, line) else {
             continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('*') {
-            continue;
-        }
-        if indent_width(line) > 64 {
-            continue;
-        }
-        let decl_text = strip_at_annotations(trimmed, true, true);
-        if decl_text.is_empty() || decl_text.starts_with("//") || decl_text.starts_with('*') {
-            continue;
-        }
+        };
 
         let type_match = if is_kotlin {
             kt_companion_re()
@@ -766,21 +825,7 @@ pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> V
                 find_brace_end(lines, i)
             };
             let exported = is_kt_swift_public(decl_text);
-            let sym = leaf_symbol(kind, name, (line_no, end_line), exported);
-            let new_path = if let Some((_, parent_path)) = type_stack.last()
-                && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
-            {
-                parent.children.push(sym);
-                let mut child_path = parent_path.clone();
-                child_path.push(parent.children.len() - 1);
-                child_path
-            } else {
-                symbols.push(sym);
-                vec![symbols.len() - 1]
-            };
-            if end_line > line_no && type_stack.len() < MAX_CONTAINER_DEPTH {
-                type_stack.push((end_line, new_path));
-            }
+            builder.push_type(leaf_symbol(kind, name, (line_no, end_line), exported), true);
             continue;
         }
 
@@ -799,22 +844,15 @@ pub(crate) fn extract_kotlin_swift_symbols(lines: &[&str], is_kotlin: bool) -> V
 
         if let Some(name) = fn_name {
             let end_line = find_brace_end(lines, i);
-            let in_type = !type_stack.is_empty();
-            let kind = if in_type { "method" } else { "function" };
-            let exported = is_kt_swift_public(decl_text);
-            let sym = leaf_symbol(kind, name, (line_no, end_line), exported);
-            if let Some((_, parent_path)) = type_stack.last()
-                && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
-            {
-                parent.children.push(sym);
+            let kind = if builder.in_type() {
+                "method"
             } else {
-                symbols.push(sym);
-            }
-            if end_line > line_no {
-                current_fn_end = current_fn_end.max(end_line);
-            }
+                "function"
+            };
+            let exported = is_kt_swift_public(decl_text);
+            builder.push_callable(leaf_symbol(kind, name, (line_no, end_line), exported));
         }
     }
 
-    symbols
+    builder.finish()
 }

@@ -1,6 +1,7 @@
 //! Host-injected build/test output compaction contract and shared budget fitting
 //! helpers (`options.verify_compact`) for `exec`, `exec_batch`, `job_wait`, and `log_read`.
 
+use super::ansi::strip_ansi;
 use super::channel::OutputChannel;
 use super::encoding::{StreamEncoding, decode_bytes};
 use super::log_lines_fast::DecodedLine;
@@ -75,8 +76,10 @@ pub fn compile_log_pattern(pattern: &str, case_insensitive: bool) -> Result<Rege
 }
 
 const MAX_COMPACT_TAIL_BYTES: usize = 64 * 1024;
-pub const DEFAULT_VERIFY_SUMMARY_BYTES: usize = 3_600;
-pub const MIN_VERIFY_SUMMARY_BYTES: usize = 320;
+const DEFAULT_VERIFY_SUMMARY_BYTES: usize = 3_600;
+const MIN_VERIFY_SUMMARY_BYTES: usize = 320;
+pub(crate) const MISSING_COMPACTOR_WARN: &str =
+    "options.verify_compact requires the unified agyrs binary; returning standard preview.";
 
 /// Raw captured command output passed to an injected [`BuildOutputCompactor`].
 pub struct CompactCommandInput<'a> {
@@ -135,10 +138,7 @@ pub(super) fn coverage_note(stdout: &CapturedStream, stderr: &CapturedStream) ->
     coverage
 }
 
-pub(super) fn capture_stream(
-    ch: &OutputChannel,
-    encoding_override: Option<StreamEncoding>,
-) -> CapturedStream {
+fn capture_stream(ch: &OutputChannel, encoding_override: Option<StreamEncoding>) -> CapturedStream {
     if ch.total_bytes() == 0 {
         return CapturedStream::default();
     }
@@ -180,24 +180,39 @@ pub(super) fn capture_stream(
     }
 }
 
-/// Invoke `args.compactor` on captured streams and shrink `max_bytes` up to 3 times if
+pub(super) fn capture_stream_pair(
+    stdout: &OutputChannel,
+    stderr: &OutputChannel,
+    include_stdout: bool,
+    include_stderr: bool,
+    encoding: Option<StreamEncoding>,
+    strip_ansi_out: bool,
+) -> (CapturedStream, CapturedStream) {
+    let capture_one = |ch: &OutputChannel, enabled: bool| {
+        if !enabled {
+            return CapturedStream::default();
+        }
+        let mut captured = capture_stream(ch, encoding);
+        if strip_ansi_out {
+            captured.text = strip_ansi(&captured.text);
+        }
+        captured
+    };
+    (
+        capture_one(stdout, include_stdout),
+        capture_one(stderr, include_stderr),
+    )
+}
+
+/// Render a summary or digest with `coverage` prepended and shrink `max_bytes` up to 3 times if
 /// `measure_wire_len(&candidate)` exceeds the target compact envelope.
-pub fn compact_channels_to_budget(
-    args: &CompactChannelsArgs<'_>,
+pub(super) fn fit_summary_to_screen_budget(
+    screen_budget: Option<usize>,
+    coverage: &str,
+    mut render: impl FnMut(usize) -> Option<String>,
     mut measure_wire_len: impl FnMut(&str) -> usize,
 ) -> Option<String> {
-    let stdout_raw = if args.include_stdout {
-        capture_stream(args.stdout, args.encoding)
-    } else {
-        CapturedStream::default()
-    };
-    let stderr_raw = if args.merge_stderr || !args.include_stderr {
-        CapturedStream::default()
-    } else {
-        capture_stream(args.stderr, args.encoding)
-    };
-    let coverage = coverage_note(&stdout_raw, &stderr_raw);
-    let initial_cap = match args.screen_budget {
+    let initial_cap = match screen_budget {
         Some(budget) => {
             let upper = budget.saturating_sub(384).max(MIN_VERIFY_SUMMARY_BYTES);
             ((budget * 70) / 100).clamp(MIN_VERIFY_SUMMARY_BYTES, upper)
@@ -205,21 +220,14 @@ pub fn compact_channels_to_budget(
         None => DEFAULT_VERIFY_SUMMARY_BYTES,
     };
 
-    let call = |max_bytes: usize| {
-        let mut body = args.compactor.compact(&CompactCommandInput {
-            stdout: &stdout_raw.text,
-            stderr: &stderr_raw.text,
-            exit_code: args.exit_code,
-            timed_out: args.timed_out,
-            cwd: args.cwd,
-            max_bytes: max_bytes.saturating_sub(coverage.len()),
-        })?;
-        body.insert_str(0, &coverage);
+    let mut render_with_coverage = |max_bytes: usize| -> Option<String> {
+        let mut body = render(max_bytes.saturating_sub(coverage.len()))?;
+        body.insert_str(0, coverage);
         Some(body)
     };
 
-    let mut summary = call(initial_cap)?;
-    if let Some(budget) = args.screen_budget {
+    let mut summary = render_with_coverage(initial_cap)?;
+    if let Some(budget) = screen_budget {
         // Reserve ~384 bytes for `log_id`/`job_id`, `read_hint`, and envelope JSON overhead.
         let target_envelope = budget.saturating_sub(384).max(MIN_VERIFY_SUMMARY_BYTES);
         let mut probe_cap = initial_cap;
@@ -232,7 +240,7 @@ pub fn compact_channels_to_budget(
             probe_cap = ((probe_cap as f64) * ratio * 0.90)
                 .floor()
                 .max(MIN_VERIFY_SUMMARY_BYTES as f64) as usize;
-            if let Some(smaller) = call(probe_cap) {
+            if let Some(smaller) = render_with_coverage(probe_cap) {
                 summary = smaller;
             } else {
                 break;
@@ -242,9 +250,41 @@ pub fn compact_channels_to_budget(
     Some(summary)
 }
 
-/// Secondary safety trim for `verify_summary` after `log_id`/`read_hint`/`hint` fields have
-/// been attached, returning `Some(next_opt)` if `summary` was clipped or cleared to fit `budget`.
-pub fn shrink_verify_summary_with(
+/// Invoke `args.compactor` on captured streams and shrink `max_bytes` up to 3 times if
+/// `measure_wire_len(&candidate)` exceeds the target compact envelope.
+pub fn compact_channels_to_budget(
+    args: &CompactChannelsArgs<'_>,
+    measure_wire_len: impl FnMut(&str) -> usize,
+) -> Option<String> {
+    let (stdout_raw, stderr_raw) = capture_stream_pair(
+        args.stdout,
+        args.stderr,
+        args.include_stdout,
+        !args.merge_stderr && args.include_stderr,
+        args.encoding,
+        false,
+    );
+    let coverage = coverage_note(&stdout_raw, &stderr_raw);
+    fit_summary_to_screen_budget(
+        args.screen_budget,
+        &coverage,
+        |max_bytes| {
+            args.compactor.compact(&CompactCommandInput {
+                stdout: &stdout_raw.text,
+                stderr: &stderr_raw.text,
+                exit_code: args.exit_code,
+                timed_out: args.timed_out,
+                cwd: args.cwd,
+                max_bytes,
+            })
+        },
+        measure_wire_len,
+    )
+}
+
+/// Secondary safety trim for `verify_summary` or `digest` after `log_id`/`read_hint`/`hint` fields
+/// have been attached, returning `Some(next_opt)` if `summary` was clipped or cleared to fit `budget`.
+pub fn shrink_summary_with(
     summary: &str,
     budget: usize,
     mut measure_wire_len: impl FnMut(Option<&str>) -> usize,

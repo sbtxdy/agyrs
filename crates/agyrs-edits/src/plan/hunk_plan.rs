@@ -2,11 +2,10 @@
 
 use crate::plan::anchored::{convert_spans_to_line_insertions, match_anchored_range_hunk};
 use crate::plan::closest_region::{
-    MAX_NEARBY_LINES, find_closest_region_inline_diff, find_closest_region_snippet,
-    format_nearby_lines,
+    TargetMissHintContext, build_target_miss_hint, find_closest_region_inline_diff,
 };
 use crate::plan::diagnostics::{
-    compute_line_starts, detect_eof_trailing_newline_mismatch_hint, detect_whitespace_mismatch,
+    compute_line_starts, detect_eof_trailing_newline_mismatch_hint,
     detect_whitespace_mismatch_exact, format_ambiguous_match_snippets, format_match_line_range,
     get_content_line_count, get_line_window_offsets, offset_to_line,
 };
@@ -108,39 +107,7 @@ fn shifted_literal(ctx: &HunkMatchContext<'_>, hits: &[usize]) -> Option<SingleH
 }
 
 fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>, global_offsets: &[usize]) -> String {
-    let ws_match = if !ctx.hunk.ignore_indentation {
-        detect_whitespace_mismatch(
-            ctx.normalized_content,
-            ctx.norm_target,
-            ctx.window_start,
-            ctx.window_end,
-            ctx.has_range,
-            ctx.line_starts,
-        )
-    } else {
-        None
-    };
-    let ws_hint = ws_match
-        .as_ref()
-        .map(|h| format!("\n  {}", h.message))
-        .unwrap_or_default();
-    let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
-        ctx.normalized_content,
-        ctx.norm_target,
-        ctx.window_start,
-        ctx.window_end,
-        ctx.hunk.symbol.is_some(),
-    )
-    .map(|h| format!("\n  Hint: {h}"))
-    .unwrap_or_default();
-
-    if !ctx.has_range {
-        let snippet =
-            find_closest_region_snippet(ctx.normalized_content, ctx.norm_target, None, None);
-        return format!("{ws_hint}{snippet}{eof_nl_hint}");
-    }
-
-    if !global_offsets.is_empty() {
+    if ctx.has_range && !global_offsets.is_empty() {
         let hit_lines = global_offsets
             .iter()
             .map(|&o| format_match_line_range(ctx.line_starts, o, ctx.norm_target.len(), "L"))
@@ -156,78 +123,22 @@ fn build_not_found_diagnostic_hint(ctx: &HunkMatchContext<'_>, global_offsets: &
         };
     }
 
-    if let Some(ws) = ws_match.as_ref().filter(|m| m.outside_range) {
-        let inline_diff = find_closest_region_inline_diff(
-            ctx.normalized_content,
-            ctx.norm_target,
-            Some(ws.start_line),
-            Some(ws.end_line),
-        );
-        let nearby = format_nearby_lines(
-            ctx.normalized_content,
-            Some(ws.start_line),
-            Some(ws.end_line),
-            &inline_diff,
-        );
-        return format!("{ws_hint}{nearby}{eof_nl_hint}");
-    }
-
-    let actual_line_count = get_content_line_count(ctx.normalized_content, ctx.line_starts);
-    let eff_start = ctx.hunk.start_line.unwrap_or(1);
-    let clamped_end = ctx
-        .hunk
-        .end_line
-        .map_or(actual_line_count, |e| e.min(actual_line_count));
-
-    if eff_start > actual_line_count {
-        let mut snippet =
-            find_closest_region_snippet(ctx.normalized_content, ctx.norm_target, None, None);
-        if snippet.is_empty() && actual_line_count > 0 {
-            snippet = format_nearby_lines(
-                ctx.normalized_content,
-                Some(actual_line_count.saturating_sub(5).max(1)),
-                Some(actual_line_count),
-                "",
-            );
-        }
-        return format!("{ws_hint}{snippet}{eof_nl_hint}");
-    }
-
-    if clamped_end.saturating_sub(eff_start) + 1 > MAX_NEARBY_LINES - 4 {
-        let mut snippet = find_closest_region_snippet(
-            ctx.normalized_content,
-            ctx.norm_target,
-            Some(eff_start),
-            Some(clamped_end),
-        );
-        if snippet.is_empty() {
-            snippet =
-                find_closest_region_snippet(ctx.normalized_content, ctx.norm_target, None, None);
-        }
-        if snippet.is_empty() {
-            snippet = format_nearby_lines(
-                ctx.normalized_content,
-                Some(eff_start),
-                Some(clamped_end),
-                "",
-            );
-        }
-        return format!("{ws_hint}{snippet}{eof_nl_hint}");
-    }
-
-    let inline_diff = find_closest_region_inline_diff(
-        ctx.normalized_content,
-        ctx.norm_target,
-        Some(eff_start),
-        Some(clamped_end),
-    );
-    let nearby = format_nearby_lines(
-        ctx.normalized_content,
-        Some(eff_start),
-        Some(clamped_end),
-        &inline_diff,
-    );
-    format!("{ws_hint}{nearby}{eof_nl_hint}")
+    let line_count = get_content_line_count(ctx.normalized_content, ctx.line_starts);
+    let search_start = ctx.hunk.start_line.unwrap_or(1);
+    let search_end = ctx.hunk.end_line.map_or(line_count, |e| e.min(line_count));
+    build_target_miss_hint(TargetMissHintContext {
+        content: ctx.normalized_content,
+        line_starts: ctx.line_starts,
+        line_count,
+        norm_target: ctx.norm_target,
+        window_start: ctx.window_start,
+        window_end: ctx.window_end,
+        search_start,
+        search_end,
+        has_range: ctx.has_range,
+        ignore_indentation: ctx.hunk.ignore_indentation,
+        has_symbol: ctx.hunk.symbol.is_some(),
+    })
 }
 
 fn build_exact_not_found_hints(ctx: &HunkMatchContext<'_>) -> String {

@@ -5,6 +5,7 @@ pub mod present;
 pub mod preview;
 pub mod schemas;
 pub mod settings;
+pub(crate) mod shell_lex;
 pub mod tools;
 pub mod win_path;
 

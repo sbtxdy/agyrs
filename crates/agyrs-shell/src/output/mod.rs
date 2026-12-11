@@ -28,9 +28,9 @@ pub(crate) use channel::{OutputChannel, RawByteTap};
 pub(crate) use compact::capture_channel_for_compact;
 pub use compact::{BuildOutputCompactor, CompactCommandInput};
 pub(crate) use compact::{
-    CompactChannelsArgs, compact_channels_to_budget, shrink_verify_summary_with,
+    CompactChannelsArgs, MISSING_COMPACTOR_WARN, compact_channels_to_budget, shrink_summary_with,
 };
-pub(crate) use digest::{DigestChannelsArgs, digest_channels_to_budget, shrink_digest_with};
+pub(crate) use digest::{DigestChannelsArgs, digest_channels_to_budget};
 pub(crate) use encoding::{
     StreamEncoding, bytes_through_text_with_fallback, decode_bytes, decode_bytes_with_fallback,
     legacy_fallback_encoding, legacy_fallback_encoding_name, starts_with_utf8_bom,

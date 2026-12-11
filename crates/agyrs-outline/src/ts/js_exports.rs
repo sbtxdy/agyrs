@@ -9,6 +9,7 @@ use super::js::{
     build_js_class, collect_js_pattern_idents, collect_ts_default_value, has_direct_anon_token,
     is_js_class_expr, is_js_fn_expr,
 };
+use super::walk::unwrap_parens;
 
 #[derive(Default)]
 pub(super) struct ContainerScope {
@@ -21,18 +22,8 @@ enum CjsExportTarget {
     NamedProp(String),
 }
 
-pub(crate) fn unwrap_js_parens(mut node: Node<'_>) -> Node<'_> {
-    while node.kind() == "parenthesized_expression" {
-        let Some(inner) = node.named_child(0) else {
-            break;
-        };
-        node = inner;
-    }
-    node
-}
-
 fn insert_ident(node: Node<'_>, ctx: &TsCtx<'_>, set: &mut HashSet<String>) {
-    let inner = unwrap_js_parens(node);
+    let inner = unwrap_parens(node);
     if inner.kind() == "identifier"
         && let Some(name) = ctx.clean_text(inner)
     {
@@ -113,7 +104,7 @@ fn record_declared_symbols(
                 if name_node.kind() == "identifier"
                     && let Some(name) = ctx.clean_text(name_node)
                 {
-                    let val = ch.child_by_field_name("value").map(unwrap_js_parens);
+                    let val = ch.child_by_field_name("value").map(unwrap_parens);
                     let kind = if val.is_some_and(is_js_fn_expr) {
                         "function"
                     } else if val.is_some_and(is_js_class_expr) {
@@ -197,7 +188,7 @@ fn record_deferred_exports(
             ) else {
                 return;
             };
-            let rhs = unwrap_js_parens(right);
+            let rhs = unwrap_parens(right);
             match classify_cjs_export_lhs(left, ctx) {
                 Some(CjsExportTarget::ModuleExports) => match rhs.kind() {
                     "identifier" => insert_ident(rhs, ctx, deferred),
@@ -216,7 +207,7 @@ fn record_deferred_exports(
                                         ch.child_by_field_name("value"),
                                     ) && let Some(key_name) = js_property_key_name(key_node, ctx)
                                     {
-                                        let val = unwrap_js_parens(val_node);
+                                        let val = unwrap_parens(val_node);
                                         if val.kind() == "identifier" {
                                             let val_name = clean_name(ctx.text(val), 80);
                                             if val_name == key_name && !val_name.is_empty() {
@@ -337,6 +328,31 @@ fn emit_cjs_exported_value(
     }
 }
 
+fn emit_cjs_named_binding(
+    val: Node<'_>,
+    export_name: String,
+    span: (usize, usize),
+    depth: usize,
+    scope: &ContainerScope,
+    ctx: &TsCtx<'_>,
+    out: &mut Vec<OutlineSymbol>,
+) {
+    if val.kind() == "identifier" {
+        let val_name = clean_name(ctx.text(val), 80);
+        if val_name == export_name && scope.declared_kinds.contains_key(&val_name) {
+            return;
+        }
+        let kind = scope
+            .declared_kinds
+            .get(&val_name)
+            .copied()
+            .unwrap_or("const");
+        out.push(leaf_symbol(kind, export_name, span, true));
+    } else {
+        emit_cjs_exported_value(val, export_name, span, depth, ctx, out);
+    }
+}
+
 pub(super) fn try_extract_cjs_export(
     expr: Node<'_>,
     ctx: &TsCtx<'_>,
@@ -357,7 +373,7 @@ pub(super) fn try_extract_cjs_export(
     let Some(target) = classify_cjs_export_lhs(left, ctx) else {
         return false;
     };
-    let rhs = unwrap_js_parens(right);
+    let rhs = unwrap_parens(right);
 
     match target {
         CjsExportTarget::ModuleExports => match rhs.kind() {
@@ -394,30 +410,16 @@ pub(super) fn try_extract_cjs_export(
                             let Some(key_name) = js_property_key_name(key_node, ctx) else {
                                 continue;
                             };
-                            let val = unwrap_js_parens(val_node);
-                            if val.kind() == "identifier" {
-                                let val_name = clean_name(ctx.text(val), 80);
-                                if val_name == key_name
-                                    && scope.declared_kinds.contains_key(&val_name)
-                                {
-                                    continue;
-                                }
-                                let kind = scope
-                                    .declared_kinds
-                                    .get(&val_name)
-                                    .copied()
-                                    .unwrap_or("const");
-                                out.push(leaf_symbol(kind, key_name, ctx.span(ch), true));
-                            } else {
-                                emit_cjs_exported_value(
-                                    val,
-                                    key_name,
-                                    ctx.span(ch),
-                                    depth,
-                                    ctx,
-                                    out,
-                                );
-                            }
+                            let val = unwrap_parens(val_node);
+                            emit_cjs_named_binding(
+                                val,
+                                key_name,
+                                ctx.span(ch),
+                                depth,
+                                scope,
+                                ctx,
+                                out,
+                            );
                         }
                         _ => {}
                     }
@@ -426,20 +428,7 @@ pub(super) fn try_extract_cjs_export(
             _ => collect_ts_default_value(rhs, ctx, stmt_span, &[], depth, out),
         },
         CjsExportTarget::NamedProp(prop_name) => {
-            if rhs.kind() == "identifier" {
-                let rhs_name = clean_name(ctx.text(rhs), 80);
-                if rhs_name == prop_name && scope.declared_kinds.contains_key(&rhs_name) {
-                    return true;
-                }
-                let kind = scope
-                    .declared_kinds
-                    .get(&rhs_name)
-                    .copied()
-                    .unwrap_or("const");
-                out.push(leaf_symbol(kind, prop_name, stmt_span, true));
-            } else {
-                emit_cjs_exported_value(rhs, prop_name, stmt_span, depth, ctx, out);
-            }
+            emit_cjs_named_binding(rhs, prop_name, stmt_span, depth, scope, ctx, out);
         }
     }
     true

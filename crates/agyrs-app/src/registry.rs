@@ -35,7 +35,15 @@ pub enum Engine {
     Shell,
 }
 
+const MCP_TOOL_PREFIX: &str = "agyrs_agyrs_";
+const EXECUTION_TOOLS: &[&str] = &["exec", "exec_batch", "job_start"];
+const EDIT_TOOLS: &[&str] = &["apply_edits", "checkpoint"];
+
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
+
+pub(crate) fn strip_tool_prefix(raw: &str) -> &str {
+    raw.strip_prefix(MCP_TOOL_PREFIX).unwrap_or(raw)
+}
 
 #[derive(Clone, Copy)]
 pub struct Entry {
@@ -131,10 +139,7 @@ fn selection(flag: &str, csv: &str) -> Result<HashSet<String>, String> {
                 .ok_or_else(|| {
                     format!(
                         "Unknown or empty tool '{name}' in {flag}. Valid tools: {}",
-                        catalog()
-                            .map(|entry| entry.name)
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        Registry::all_tool_names().join(", ")
                     )
                 })
         })
@@ -191,7 +196,7 @@ impl Registry {
     }
 
     pub fn find(&self, raw: &str) -> Option<Entry> {
-        let name = raw.strip_prefix("agyrs_agyrs_").unwrap_or(raw);
+        let name = strip_tool_prefix(raw);
         self.enabled
             .iter()
             .copied()
@@ -199,7 +204,7 @@ impl Registry {
     }
 
     pub fn is_shell_name(raw: &str) -> bool {
-        TOOL_NAMES.contains(&raw.strip_prefix("agyrs_agyrs_").unwrap_or(raw))
+        TOOL_NAMES.contains(&strip_tool_prefix(raw))
     }
 
     pub fn cli_entry(name: &str) -> Option<Entry> {
@@ -209,14 +214,16 @@ impl Registry {
         })
     }
 
+    fn has_any_enabled(&self, names: &[&str]) -> bool {
+        names.iter().any(|name| self.find(name).is_some())
+    }
+
     pub fn can_execute(&self) -> bool {
-        ["exec", "exec_batch", "job_start"]
-            .iter()
-            .any(|name| self.find(name).is_some())
+        self.has_any_enabled(EXECUTION_TOOLS)
     }
 
     pub fn can_edit(&self) -> bool {
-        self.find("apply_edits").is_some() || self.find("checkpoint").is_some()
+        self.has_any_enabled(EDIT_TOOLS)
     }
 
     pub fn code_names(&self) -> HashSet<String> {
@@ -242,23 +249,7 @@ impl Registry {
         self.enabled.iter().map(|entry| entry.name).collect()
     }
 
-    #[cfg(test)]
-    pub fn definitions(&self) -> Vec<Value> {
-        let inline_max_bytes = resolve_inline_max_bytes(None);
-        let can_execute = self.can_execute();
-        self.enabled
-            .iter()
-            .map(|entry| {
-                entry.definition(
-                    self.eager.contains(entry.name),
-                    inline_max_bytes,
-                    can_execute,
-                )
-            })
-            .collect()
-    }
-
-    pub fn definitions_reusing_code(&self, code: &CodeTools) -> Vec<Value> {
+    fn build_definitions(&self, code: Option<&CodeTools>) -> Vec<Value> {
         let max_bytes = resolve_inline_max_bytes(None);
         let can_execute = self.can_execute();
         self.enabled
@@ -266,7 +257,7 @@ impl Registry {
             .map(|entry| {
                 let eager = self.eager.contains(entry.name);
                 if matches!(entry.engine, Engine::Code(_))
-                    && let Some(def) = code.tool_definition(entry.name)
+                    && let Some(def) = code.and_then(|c| c.tool_definition(entry.name))
                 {
                     let mut value = def.clone();
                     Entry::apply_meta(&mut value, eager, max_bytes);
@@ -277,49 +268,105 @@ impl Registry {
             .collect()
     }
 
-    pub fn schema(&self, args: &[String]) -> CliOutcome {
-        let mut pretty = false;
-        let mut target = None;
-        let mut literal = false;
-        for arg in args {
-            if literal {
-                if target.is_none() {
-                    target = Some(arg.as_str());
-                    continue;
-                }
-                return CliOutcome::usage_err(format!("Unexpected schema argument '{arg}'."));
-            }
-            if arg == "--" {
-                literal = true;
-                continue;
-            }
-            let (flag, inline) = agyrs_mcp::cli::split_flag(arg);
-            match flag {
-                "--pretty" => match inline {
-                    None => pretty = true,
-                    Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" => pretty = true,
-                        "false" | "0" => pretty = false,
-                        _ => {
-                            return CliOutcome::usage_err(format!(
-                                "Invalid --pretty value '{raw}'. Expected true or false."
-                            ));
-                        }
-                    },
-                },
-                "-h" | "--help" if inline.is_none() => {
-                    return CliOutcome::ok(
-                        agyrs_mcp::cli::subcommand_help_text("schema")
-                            .unwrap_or("Usage: agyrs schema [TOOL] [--pretty]"),
-                    );
-                }
-                s if s.starts_with('-') => {
-                    return CliOutcome::usage_err(format!("Unknown schema option '{arg}'."));
-                }
-                s if target.is_none() => target = Some(s),
-                s => return CliOutcome::usage_err(format!("Unexpected schema argument '{s}'.")),
-            }
+    #[cfg(test)]
+    pub fn definitions(&self) -> Vec<Value> {
+        self.build_definitions(None)
+    }
+
+    pub fn definitions_reusing_code(&self, code: &CodeTools) -> Vec<Value> {
+        self.build_definitions(Some(code))
+    }
+
+    fn resolve_schema_target(
+        &self,
+        raw: &str,
+        build: &impl Fn(&Entry) -> Value,
+    ) -> Result<Value, CliOutcome> {
+        let unprefixed = strip_tool_prefix(raw);
+        let normalized = unprefixed.replace('-', "_");
+        let matches_target =
+            |e: &Entry| e.name == normalized || e.cli == Some(unprefixed) || e.cli == Some(raw);
+        if let Some(entry) = self.enabled.iter().copied().find(matches_target) {
+            return Ok(build(&entry));
         }
+        let enabled_list = self.tool_names().join(", ");
+        enum MovedHint {
+            Analyze {
+                cli: &'static str,
+                action: &'static str,
+            },
+            CliOnly {
+                cli: &'static str,
+            },
+        }
+        let moved = match normalized.as_str() {
+            "diff_impact" => Some(MovedHint::Analyze {
+                cli: "diff-impact",
+                action: "diff_impact",
+            }),
+            "dep_graph" => Some(MovedHint::Analyze {
+                cli: "dep-graph",
+                action: "dep_graph",
+            }),
+            "affected_tests" => Some(MovedHint::Analyze {
+                cli: "affected-tests",
+                action: "affected_tests",
+            }),
+            "symbol_refs" | "refs" => Some(MovedHint::Analyze {
+                cli: "refs",
+                action: "symbol_refs",
+            }),
+            "repo_map" => Some(MovedHint::Analyze {
+                cli: "repo-map",
+                action: "repo_map",
+            }),
+            "pack_context" | "pack" => Some(MovedHint::Analyze {
+                cli: "pack",
+                action: "pack_context",
+            }),
+            "doctor" => Some(MovedHint::CliOnly { cli: "doctor" }),
+            "port_listeners" => Some(MovedHint::CliOnly {
+                cli: "port-listeners",
+            }),
+            "file_locks" => Some(MovedHint::CliOnly { cli: "file-locks" }),
+            "diagnostics" => Some(MovedHint::Analyze {
+                cli: "diagnostics",
+                action: "diagnostics",
+            }),
+            "semantic_refs" => Some(MovedHint::Analyze {
+                cli: "semantic-refs",
+                action: "semantic_refs",
+            }),
+            "lsp" | "lsp_status" => Some(MovedHint::CliOnly { cli: "lsp" }),
+            _ => None,
+        };
+        if let Some(hint) = moved {
+            let msg = match hint {
+                MovedHint::Analyze { cli, action } => format!(
+                    "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help' (or MCP `analyze` with action '{action}'). Enabled tools: {enabled_list}"
+                ),
+                MovedHint::CliOnly { cli } => format!(
+                    "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help'. Enabled tools: {enabled_list}"
+                ),
+            };
+            return Err(CliOutcome::usage_err(msg));
+        }
+        if let Some(disabled) = catalog().find(matches_target) {
+            return Err(CliOutcome::usage_err(format!(
+                "Tool '{}' is not enabled in the active profile/filter. Enabled tools: {enabled_list}",
+                disabled.name
+            )));
+        }
+        Err(CliOutcome::usage_err(format!(
+            "Unknown tool or subcommand '{raw}'. Enabled tools: {enabled_list}"
+        )))
+    }
+
+    pub fn schema(&self, args: &[String]) -> CliOutcome {
+        let parsed = match parse_schema_args(args) {
+            Ok(parsed) => parsed,
+            Err(outcome) => return outcome,
+        };
         let inline_max_bytes = resolve_inline_max_bytes(None);
         let can_execute = self.can_execute();
         let build = |e: &Entry| {
@@ -330,102 +377,78 @@ impl Registry {
             }
             value
         };
-        let value = match target {
-            Some(raw) => {
-                let unprefixed = raw.strip_prefix("agyrs_agyrs_").unwrap_or(raw);
-                let normalized = unprefixed.replace('-', "_");
-                let matches_target = |e: &Entry| {
-                    e.name == normalized || e.cli == Some(unprefixed) || e.cli == Some(raw)
-                };
-                if let Some(entry) = self.enabled.iter().copied().find(matches_target) {
-                    build(&entry)
-                } else {
-                    let enabled_list = self
-                        .enabled
-                        .iter()
-                        .map(|e| e.name)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    enum MovedHint {
-                        Analyze {
-                            cli: &'static str,
-                            action: &'static str,
-                        },
-                        CliOnly {
-                            cli: &'static str,
-                        },
-                    }
-                    let moved = match normalized.as_str() {
-                        "diff_impact" => Some(MovedHint::Analyze {
-                            cli: "diff-impact",
-                            action: "diff_impact",
-                        }),
-                        "dep_graph" => Some(MovedHint::Analyze {
-                            cli: "dep-graph",
-                            action: "dep_graph",
-                        }),
-                        "affected_tests" => Some(MovedHint::Analyze {
-                            cli: "affected-tests",
-                            action: "affected_tests",
-                        }),
-                        "symbol_refs" | "refs" => Some(MovedHint::Analyze {
-                            cli: "refs",
-                            action: "symbol_refs",
-                        }),
-                        "repo_map" => Some(MovedHint::Analyze {
-                            cli: "repo-map",
-                            action: "repo_map",
-                        }),
-                        "pack_context" | "pack" => Some(MovedHint::Analyze {
-                            cli: "pack",
-                            action: "pack_context",
-                        }),
-                        "doctor" => Some(MovedHint::CliOnly { cli: "doctor" }),
-                        "port_listeners" => Some(MovedHint::CliOnly {
-                            cli: "port-listeners",
-                        }),
-                        "file_locks" => Some(MovedHint::CliOnly { cli: "file-locks" }),
-                        "diagnostics" => Some(MovedHint::Analyze {
-                            cli: "diagnostics",
-                            action: "diagnostics",
-                        }),
-                        "semantic_refs" => Some(MovedHint::Analyze {
-                            cli: "semantic-refs",
-                            action: "semantic_refs",
-                        }),
-                        "lsp" | "lsp_status" => Some(MovedHint::CliOnly { cli: "lsp" }),
-                        _ => None,
-                    };
-                    if let Some(hint) = moved {
-                        let msg = match hint {
-                            MovedHint::Analyze { cli, action } => format!(
-                                "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help' (or MCP `analyze` with action '{action}'). Enabled tools: {enabled_list}"
-                            ),
-                            MovedHint::CliOnly { cli } => format!(
-                                "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help'. Enabled tools: {enabled_list}"
-                            ),
-                        };
-                        return CliOutcome::usage_err(msg);
-                    }
-                    if let Some(disabled) = catalog().find(matches_target) {
-                        return CliOutcome::usage_err(format!(
-                            "Tool '{}' is not enabled in the active profile/filter. Enabled tools: {enabled_list}",
-                            disabled.name
-                        ));
-                    }
-                    return CliOutcome::usage_err(format!(
-                        "Unknown tool or subcommand '{raw}'. Enabled tools: {enabled_list}"
-                    ));
-                }
-            }
+        let value = match parsed.target {
+            Some(raw) => match self.resolve_schema_target(raw, &build) {
+                Ok(v) => v,
+                Err(outcome) => return outcome,
+            },
             None => json!({"tools": self.enabled.iter().map(build).collect::<Vec<_>>()}),
         };
-        if pretty {
+        if parsed.pretty {
             CliOutcome::ok(serde_json::to_string_pretty(&value).expect("JSON serialization"))
         } else {
             CliOutcome::ok(value.to_string())
         }
     }
+}
+
+struct SchemaArgs<'a> {
+    pretty: bool,
+    target: Option<&'a str>,
+}
+
+fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
+    let mut pretty = false;
+    let mut target = None;
+    let mut literal = false;
+    for arg in args {
+        if literal {
+            if target.is_none() {
+                target = Some(arg.as_str());
+                continue;
+            }
+            return Err(CliOutcome::usage_err(format!(
+                "Unexpected schema argument '{arg}'."
+            )));
+        }
+        if arg == "--" {
+            literal = true;
+            continue;
+        }
+        let (flag, inline) = agyrs_mcp::cli::split_flag(arg);
+        match flag {
+            "--pretty" => match inline {
+                None => pretty = true,
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => pretty = true,
+                    "false" | "0" => pretty = false,
+                    _ => {
+                        return Err(CliOutcome::usage_err(format!(
+                            "Invalid --pretty value '{raw}'. Expected true or false."
+                        )));
+                    }
+                },
+            },
+            "-h" | "--help" if inline.is_none() => {
+                return Err(CliOutcome::ok(
+                    agyrs_mcp::cli::subcommand_help_text("schema")
+                        .unwrap_or("Usage: agyrs schema [TOOL] [--pretty]"),
+                ));
+            }
+            s if s.starts_with('-') => {
+                return Err(CliOutcome::usage_err(format!(
+                    "Unknown schema option '{arg}'."
+                )));
+            }
+            s if target.is_none() => target = Some(s),
+            s => {
+                return Err(CliOutcome::usage_err(format!(
+                    "Unexpected schema argument '{s}'."
+                )));
+            }
+        }
+    }
+    Ok(SchemaArgs { pretty, target })
 }
 
 #[cfg(test)]

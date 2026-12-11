@@ -4,11 +4,8 @@ use agyrs_core::OutlineSymbol;
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::code::{
-    BraceLexState, QuoteMode, find_brace_end_ex, get_symbol_mut, indent_width, scan_brace_line_ex,
-    strip_at_annotations,
-};
-use crate::ts::extract::{MAX_CONTAINER_DEPTH, leaf_symbol};
+use super::code::{BraceLexState, BraceOutlineBuilder, QuoteMode, find_brace_end_ex};
+use crate::ts::extract::leaf_symbol;
 
 const DART_GENERIC: &str = r"<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>";
 
@@ -123,26 +120,43 @@ fn find_semicolon_end(lines: &[&str], start_idx: usize) -> usize {
     start_idx + 1
 }
 
-/// Finds the end of a Dart getter body while skipping strings and comments.
-fn find_dart_getter_end(lines: &[&str], start_idx: usize) -> Option<usize> {
-    let limit = (start_idx + 6).min(lines.len());
-    let mut state = BraceLexState::default();
-    for (idx, line) in lines.iter().enumerate().take(limit).skip(start_idx) {
-        let bytes = line.as_bytes();
+fn scan_dart_body_end(
+    lines: &[&str],
+    decl_start_idx: usize,
+    scan_start_idx: usize,
+    first_col: usize,
+    limit: usize,
+    allow_semi: bool,
+    state: &mut BraceLexState,
+) -> Option<usize> {
+    for (idx, line) in lines.iter().enumerate().take(limit).skip(scan_start_idx) {
+        let slice = if idx == scan_start_idx {
+            &line[first_col..]
+        } else {
+            line
+        };
+        let bytes = slice.as_bytes();
         for (i, b) in state.code_bytes(bytes, 0, QuoteMode::DartHeader) {
             let next = bytes.get(i + 1).copied();
             if b == b'{' {
-                return Some(find_brace_end_ex(lines, start_idx, true));
+                return Some(find_brace_end_ex(lines, decl_start_idx, true));
             }
             if b == b'=' && next == Some(b'>') {
                 return Some(find_semicolon_end(lines, idx));
             }
             if b == b';' {
-                return Some(idx + 1);
+                return allow_semi.then_some(idx + 1);
             }
         }
     }
     None
+}
+
+/// Finds the end of a Dart getter body while skipping strings and comments.
+fn find_dart_getter_end(lines: &[&str], start_idx: usize) -> Option<usize> {
+    let limit = (start_idx + 6).min(lines.len());
+    let mut state = BraceLexState::default();
+    scan_dart_body_end(lines, start_idx, start_idx, 0, limit, true, &mut state)
 }
 
 /// Resolves the ending line of a Dart callable declaration starting at `start_idx`,
@@ -196,59 +210,25 @@ fn find_dart_callable_end(
     }
 
     let (close_idx, close_col) = after_close_pos?;
-    for (idx, line) in lines.iter().enumerate().take(limit).skip(close_idx) {
-        let slice = if idx == close_idx {
-            &line[close_col..]
-        } else {
-            line
-        };
-        let bytes = slice.as_bytes();
-        for (i, b) in state.code_bytes(bytes, 0, QuoteMode::DartHeader) {
-            let next = bytes.get(i + 1).copied();
-            if b == b'{' {
-                return Some(find_brace_end_ex(lines, start_idx, true));
-            }
-            if b == b'=' && next == Some(b'>') {
-                return Some(find_semicolon_end(lines, idx));
-            }
-            if b == b';' {
-                return (in_type || allow_abstract_semi).then_some(idx + 1);
-            }
-        }
-    }
-    None
+    scan_dart_body_end(
+        lines,
+        start_idx,
+        close_idx,
+        close_col,
+        limit,
+        in_type || allow_abstract_semi,
+        &mut state,
+    )
 }
 
 pub(crate) fn extract_dart_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
-    let mut symbols: Vec<OutlineSymbol> = Vec::new();
-    let mut state = BraceLexState::default();
-    let mut type_stack: Vec<(usize, Vec<usize>)> = Vec::new();
-    let mut current_fn_end = 0usize;
+    let mut builder = BraceOutlineBuilder::new(true);
 
     for (i, &line) in lines.iter().enumerate() {
         let line_no = i + 1;
-        while type_stack
-            .last()
-            .is_some_and(|(end_line, _)| *end_line < line_no)
-        {
-            type_stack.pop();
-        }
-        let was_in_multiline = state.block_comment_depth > 0 || state.in_triple_quote;
-        scan_brace_line_ex(line, &mut state, true);
-        if was_in_multiline || line_no <= current_fn_end {
+        let Some(decl_text) = builder.next_decl_line(line_no, line) else {
             continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('*') {
-            continue;
-        }
-        if indent_width(line) > 64 {
-            continue;
-        }
-        let decl_text = strip_at_annotations(trimmed, true, true);
-        if decl_text.is_empty() || decl_text.starts_with("//") || decl_text.starts_with('*') {
-            continue;
-        }
+        };
 
         let type_match = dart_typedef_re()
             .captures(decl_text)
@@ -277,46 +257,26 @@ pub(crate) fn extract_dart_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
                 find_semicolon_end(lines, i)
             };
             let exported = is_dart_public(&name);
-            let sym = leaf_symbol(kind, name, (line_no, end_line), exported);
-            let new_path = if let Some((_, parent_path)) = type_stack.last()
-                && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
-            {
-                parent.children.push(sym);
-                let mut child_path = parent_path.clone();
-                child_path.push(parent.children.len() - 1);
-                child_path
-            } else {
-                symbols.push(sym);
-                vec![symbols.len() - 1]
-            };
-            if has_body && end_line > line_no && type_stack.len() < MAX_CONTAINER_DEPTH {
-                type_stack.push((end_line, new_path));
-            }
+            builder.push_type(
+                leaf_symbol(kind, name, (line_no, end_line), exported),
+                has_body,
+            );
             continue;
         }
 
-        let in_type = !type_stack.is_empty();
+        let in_type = builder.in_type();
+        let callable_kind = if in_type { "method" } else { "function" };
         if let Some(c) = dart_getter_re().captures(decl_text)
             && let Some(end_line) = find_dart_getter_end(lines, i)
         {
             let name = c[1].to_string();
-            let kind = if in_type { "method" } else { "function" };
-            let sym = leaf_symbol(
-                kind,
-                name.clone(),
+            let exported = is_dart_public(&name);
+            builder.push_callable(leaf_symbol(
+                callable_kind,
+                name,
                 (line_no, end_line),
-                is_dart_public(&name),
-            );
-            if let Some((_, parent_path)) = type_stack.last()
-                && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
-            {
-                parent.children.push(sym);
-            } else {
-                symbols.push(sym);
-            }
-            if end_line > line_no {
-                current_fn_end = current_fn_end.max(end_line);
-            }
+                exported,
+            ));
             continue;
         }
 
@@ -339,25 +299,15 @@ pub(crate) fn extract_dart_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
         if let Some((name, allow_semi)) = fn_candidate
             && let Some(end_line) = find_dart_callable_end(lines, i, in_type, allow_semi)
         {
-            let kind = if in_type { "method" } else { "function" };
-            let sym = leaf_symbol(
-                kind,
-                name.clone(),
+            let exported = is_dart_public(&name);
+            builder.push_callable(leaf_symbol(
+                callable_kind,
+                name,
                 (line_no, end_line),
-                is_dart_public(&name),
-            );
-            if let Some((_, parent_path)) = type_stack.last()
-                && let Some(parent) = get_symbol_mut(&mut symbols, parent_path)
-            {
-                parent.children.push(sym);
-            } else {
-                symbols.push(sym);
-            }
-            if end_line > line_no {
-                current_fn_end = current_fn_end.max(end_line);
-            }
+                exported,
+            ));
         }
     }
 
-    symbols
+    builder.finish()
 }

@@ -292,18 +292,18 @@ fn extract_rust_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol>
     out
 }
 
-fn rust_is_pub(node: Node<'_>) -> bool {
+pub(super) fn rust_has_visibility(node: Node<'_>) -> bool {
     let mut c = node.walk();
     node.children(&mut c)
         .any(|ch| ch.kind() == "visibility_modifier")
 }
 
-fn rust_has_cfg_test(node: Node<'_>, ctx: &TsCtx<'_>) -> bool {
+pub(super) fn rust_has_cfg_test(node: Node<'_>, src: &[u8]) -> bool {
     let mut prev = node.prev_named_sibling();
     while let Some(sib) = prev {
         match sib.kind() {
             "attribute_item" => {
-                if agyrs_core::lang::is_rust_cfg_test_attr(ctx.text(sib)) {
+                if agyrs_core::lang::is_rust_cfg_test_attr(sib.utf8_text(src).unwrap_or("")) {
                     return true;
                 }
             }
@@ -313,6 +313,23 @@ fn rust_has_cfg_test(node: Node<'_>, ctx: &TsCtx<'_>) -> bool {
         prev = sib.prev_named_sibling();
     }
     false
+}
+
+pub(super) fn rust_impl_symbol_name(node: Node<'_>, src: &[u8]) -> Option<(String, bool)> {
+    let field = |name: &str| {
+        let raw = node.child_by_field_name(name)?.utf8_text(src).ok()?;
+        let cleaned = clean_name(raw, 80);
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+    let ty = field("type").unwrap_or_default();
+    let trait_name = field("trait");
+    let is_trait_impl = trait_name.is_some();
+    let name = match trait_name {
+        Some(tr) if !ty.is_empty() => format!("{tr} for {ty}"),
+        Some(tr) => tr,
+        None => ty,
+    };
+    (!name.is_empty()).then_some((name, is_trait_impl))
 }
 
 fn rust_attr_head(raw: &str) -> Option<&str> {
@@ -500,13 +517,13 @@ fn collect_rust_items(
             "const_item" => "const",
             "static_item" => "static",
             "macro_definition" => "macro",
-            "use_declaration" if rust_is_pub(node) => "reexport",
+            "use_declaration" if rust_has_visibility(node) => "reexport",
             _ => continue,
         };
         let (span, decl_line, detail, has_macro_export) =
             rust_item_meta(node, ctx, inherited_conditions);
         let child_conditions = inherited_conditions.map(|_| detail.as_deref().unwrap_or_default());
-        let eff_cfg_test = in_cfg_test || rust_has_cfg_test(node, ctx);
+        let eff_cfg_test = in_cfg_test || rust_has_cfg_test(node, ctx.src);
 
         let mut sym = match node.kind() {
             "use_declaration" => {
@@ -527,17 +544,9 @@ fn collect_rust_items(
                 )
             }
             "impl_item" => {
-                let ty = ctx.field_text(node, "type").unwrap_or_default();
-                let trait_name = ctx.field_text(node, "trait");
-                let is_trait_impl = trait_name.is_some();
-                let name = match trait_name {
-                    Some(tr) if !ty.is_empty() => format!("{tr} for {ty}"),
-                    Some(tr) => tr,
-                    None => ty,
-                };
-                if name.is_empty() {
+                let Some((name, is_trait_impl)) = rust_impl_symbol_name(node, ctx.src) else {
                     continue;
-                }
+                };
                 let mut children = Vec::new();
                 if depth < MAX_CONTAINER_DEPTH
                     && let Some(body) = node.child_by_field_name("body")
@@ -569,7 +578,7 @@ fn collect_rust_items(
                 let Some(name) = ctx.field_text(node, "name") else {
                     continue;
                 };
-                let node_is_pub = rust_is_pub(node);
+                let node_is_pub = rust_has_visibility(node);
                 let is_pub = !eff_cfg_test && !in_private_mod && node_is_pub;
                 let mut children = Vec::new();
                 if depth < MAX_CONTAINER_DEPTH
@@ -605,8 +614,10 @@ fn collect_rust_items(
                             | "function_signature_item"
                             | "type_item"
                             | "associated_type"
-                            | "const_item" => inherit_exported.unwrap_or_else(|| rust_is_pub(node)),
-                            _ => rust_is_pub(node),
+                            | "const_item" => {
+                                inherit_exported.unwrap_or_else(|| rust_has_visibility(node))
+                            }
+                            _ => rust_has_visibility(node),
                         };
                         !eff_cfg_test && !in_private_mod && base_exported
                     }
@@ -825,29 +836,40 @@ fn extract_go_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
                 }
             }
             "const_declaration" | "var_declaration" => {
-                let (sym_kind, spec_kind, list_kind) = if node.kind() == "const_declaration" {
-                    ("const", "const_spec", "const_spec_list")
+                let sym_kind = if node.kind() == "const_declaration" {
+                    "const"
                 } else {
-                    ("var", "var_spec", "var_spec_list")
+                    "var"
                 };
-                let mut c = node.walk();
-                for ch in node.named_children(&mut c) {
-                    if ch.kind() == spec_kind {
-                        emit_go_value_spec(sym_kind, ch, ctx, &mut out);
-                    } else if ch.kind() == list_kind {
-                        let mut lc = ch.walk();
-                        for spec in ch.named_children(&mut lc) {
-                            if spec.kind() == spec_kind {
-                                emit_go_value_spec(sym_kind, spec, ctx, &mut out);
-                            }
-                        }
-                    }
-                }
+                for_each_go_value_spec(node, |spec| {
+                    emit_go_value_spec(sym_kind, spec, ctx, &mut out);
+                });
             }
             _ => {}
         }
     }
     out
+}
+
+pub(super) fn for_each_go_value_spec<'tree>(node: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
+    let (spec_kind, list_kind) = if node.kind() == "const_declaration" {
+        ("const_spec", "const_spec_list")
+    } else {
+        ("var_spec", "var_spec_list")
+    };
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if ch.kind() == spec_kind {
+            visit(ch);
+        } else if ch.kind() == list_kind {
+            let mut lc = ch.walk();
+            for spec in ch.named_children(&mut lc) {
+                if spec.kind() == spec_kind {
+                    visit(spec);
+                }
+            }
+        }
+    }
 }
 
 fn emit_go_value_spec(kind: &str, spec: Node<'_>, ctx: &TsCtx<'_>, out: &mut Vec<OutlineSymbol>) {

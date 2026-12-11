@@ -1,14 +1,15 @@
 //! Windows edit backend bridging `agyrs-edits` verification and lock diagnostics
 //! onto the unified `agyrs-shell` execution service and `agyrs-win32` Restart Manager.
 
+use crate::session_helpers::one_shot_execution_config;
 use agyrs_edits::{
     FileIdentity, LockOwner, PlatformFsBackend, VerifyLogHandle, VerifyRequest, VerifyResult,
     register_platform_fs_backend,
 };
 use agyrs_mcp::edit_services::{EditServices, EditSessionBackend};
 use agyrs_shell::session::{
-    BuildOutputCompactor, CompactCommandInput, ExecutionService, ExecutionServiceConfig,
-    InlineVerifyRequest, PendingRetainedLog,
+    BuildOutputCompactor, CompactCommandInput, ExecutionService, InlineVerifyRequest,
+    PendingRetainedLog,
 };
 use std::future::Future;
 use std::path::Path;
@@ -49,12 +50,10 @@ struct LazyWindowsEditBackend {
 
 impl LazyWindowsEditBackend {
     fn execution(&self) -> Arc<ExecutionService> {
-        Arc::clone(self.execution.get_or_init(|| {
-            ExecutionService::with_config(ExecutionServiceConfig {
-                one_shot: true,
-                ..Default::default()
-            })
-        }))
+        Arc::clone(
+            self.execution
+                .get_or_init(|| ExecutionService::with_config(one_shot_execution_config())),
+        )
     }
 }
 
@@ -259,26 +258,15 @@ impl EditSessionBackend for LazyWindowsEditBackend {
 mod tests {
     use super::{
         CancellationToken, EditSessionBackend, ExecutionService, Instant, WindowsEditBackend,
+        one_shot_execution_config,
     };
     use agyrs_edits::VerifyRequest;
-    use agyrs_shell::session::ExecutionServiceConfig;
     use std::sync::Arc;
     use std::time::Duration;
 
     #[tokio::test]
     async fn windows_session_and_portable_verifier_render_the_same_capture() {
-        let jobs = Arc::new(agyrs_shell::jobs::JobRegistry::with_limits(
-            agyrs_shell::jobs::RegistryLimits {
-                audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
-                ..Default::default()
-            },
-        ));
-        let service = ExecutionService::with_config(ExecutionServiceConfig {
-            one_shot: true,
-            jobs,
-            audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
-            ..Default::default()
-        });
+        let service = ExecutionService::with_config(one_shot_execution_config());
         let backend = WindowsEditBackend {
             execution: Arc::clone(&service),
         };

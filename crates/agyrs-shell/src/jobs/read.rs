@@ -329,17 +329,12 @@ pub async fn read_prepared_job(
     };
 
     if !matches!(prepared.target, ReadTarget::Missing) {
-        let used_compacted = crate::jobs::verify_compact::maybe_apply_verify_compact(
+        let used_compacted = crate::jobs::verify_compact::maybe_apply_summary(
             &prepared.target,
             req,
             &mut body,
             compact_screen_budget,
             compactor,
-        ) || crate::jobs::verify_compact::maybe_apply_digest(
-            &prepared.target,
-            req,
-            &mut body,
-            compact_screen_budget,
         );
         if !used_compacted {
             if body.raw_window_skipped {
@@ -623,13 +618,12 @@ async fn read_target_body(
         }
     }
 
-    if crate::jobs::verify_compact::will_attempt_verify_compact(
+    if crate::jobs::verify_compact::will_attempt_summary(
         target,
         req,
         render_opts.summary,
         has_compactor,
-    ) || crate::jobs::verify_compact::will_attempt_digest(target, req, render_opts.summary)
-    {
+    ) {
         let skeleton_opts = PayloadRenderOptions {
             summary: true,
             ..render_opts.clone()

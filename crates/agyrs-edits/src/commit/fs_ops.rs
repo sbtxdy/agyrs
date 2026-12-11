@@ -11,6 +11,7 @@ use agyrs_core::paths::{
     validate_existing_dir,
 };
 use parking_lot::{Mutex, RwLock};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -70,21 +71,23 @@ static PROCESS_READ_ONLY_DIRS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 // Freeze each grant's destination at startup so replacing a symlink cannot expand the grant.
 static PROCESS_WRITABLE_DIRS: RwLock<Vec<(PathBuf, PathBuf)>> = RwLock::new(Vec::new());
 
+fn anchor_existing_writable_dir(raw: &str, base: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let norm = resolve_checked_path(raw, base)?;
+    let canon = fs::canonicalize(to_windows_io_path(&norm).as_ref())
+        .ok()
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| {
+            format!(
+                "--writable-dir path is not an existing directory: {}",
+                norm.display()
+            )
+        })?;
+    Ok((strip_windows_verbatim(norm), strip_windows_verbatim(canon)))
+}
+
 fn anchor_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     dirs.iter()
-        .map(|raw| {
-            let norm = agyrs_core::paths::resolve_checked_path(&raw.to_string_lossy(), base)?;
-            let canon = fs::canonicalize(to_windows_io_path(&norm).as_ref())
-                .ok()
-                .filter(|dir| dir.is_dir())
-                .ok_or_else(|| {
-                    format!(
-                        "--writable-dir path is not an existing directory: {}",
-                        norm.display()
-                    )
-                })?;
-            Ok((strip_windows_verbatim(norm), strip_windows_verbatim(canon)))
-        })
+        .map(|raw| anchor_existing_writable_dir(&raw.to_string_lossy(), base))
         .collect()
 }
 
@@ -95,22 +98,15 @@ pub fn set_process_writable_dirs(base: &Path, dirs: &[PathBuf]) -> Result<(), St
 }
 
 fn parse_writable_dirs_os(env_val: &std::ffi::OsStr, base: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let mut roots = Vec::new();
-    for raw in std::env::split_paths(env_val) {
-        let trimmed = raw.to_string_lossy().trim().to_string();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(norm) = agyrs_core::paths::resolve_checked_path(&trimmed, base) else {
-            continue;
-        };
-        if let Ok(canon) = fs::canonicalize(to_windows_io_path(&norm).as_ref())
-            && canon.is_dir()
-        {
-            roots.push((strip_windows_verbatim(norm), strip_windows_verbatim(canon)));
-        }
-    }
-    roots
+    std::env::split_paths(env_val)
+        .filter_map(|raw| {
+            let trimmed = raw.to_string_lossy();
+            let trimmed = trimmed.trim();
+            (!trimmed.is_empty())
+                .then(|| anchor_existing_writable_dir(trimmed, base).ok())
+                .flatten()
+        })
+        .collect()
 }
 
 fn collect_env_writable_dirs(base: &Path) -> Vec<(PathBuf, PathBuf)> {
@@ -471,6 +467,10 @@ pub(crate) fn normalize_path_key(path: &Path) -> String {
     crate::commit::identity::normalize_identity_path_key(path)
 }
 
+fn format_io_path(path: &Path) -> PathBuf {
+    strip_windows_verbatim_if_short(to_windows_io_path(path).into_owned())
+}
+
 pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {
     let io_path = to_windows_io_path(abs_path);
     if let Ok(canon) = fs::canonicalize(io_path.as_ref()) {
@@ -480,10 +480,10 @@ pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {
     let mut current = abs_path.to_path_buf();
     loop {
         let Some(parent) = current.parent() else {
-            return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
+            return format_io_path(abs_path);
         };
         if parent == current {
-            return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
+            return format_io_path(abs_path);
         }
         if let Some(name) = current.file_name() {
             trailing.push(name.to_os_string());
@@ -497,25 +497,22 @@ pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {
             for seg in trailing.into_iter().rev() {
                 joined.push(seg);
             }
-            return strip_windows_verbatim_if_short(to_windows_io_path(&joined).into_owned());
+            return format_io_path(&joined);
         }
     }
 }
 
 /// Canonicalizes ancestor directories without following a symlink at the final leaf name.
 pub(crate) fn canonicalize_link_path(abs_path: &Path) -> PathBuf {
-    let Some(parent) = abs_path.parent() else {
-        return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
+    let Some(parent) = abs_path.parent().filter(|&p| p != abs_path) else {
+        return format_io_path(abs_path);
     };
-    if parent == abs_path {
-        return strip_windows_verbatim_if_short(to_windows_io_path(abs_path).into_owned());
-    }
     let real_parent = strip_windows_verbatim(canonicalize_target_path(parent));
     let joined = match abs_path.file_name() {
         Some(name) => real_parent.join(name),
         None => real_parent,
     };
-    strip_windows_verbatim_if_short(to_windows_io_path(&joined).into_owned())
+    format_io_path(&joined)
 }
 
 /// Per-batch cache of directory entry names keyed by parent directory, avoiding repeated
@@ -552,9 +549,35 @@ fn resolve_windows_short_leaf(dir: &Path, link_path: &Path) -> Option<PathBuf> {
         return None;
     }
     let canon_name = canon.file_name()?;
-    Some(strip_windows_verbatim_if_short(
-        to_windows_io_path(&dir.join(canon_name)).into_owned(),
+    Some(format_io_path(&dir.join(canon_name)))
+}
+
+fn split_parent_and_lower_name(link_path: &Path) -> Option<(&Path, String)> {
+    Some((
+        link_path.parent()?,
+        link_path.file_name()?.to_string_lossy().to_lowercase(),
     ))
+}
+
+fn lookup_cached_dir_entry(
+    dir: &Path,
+    cached: Option<&HashMap<String, OsString>>,
+    base_lower: &str,
+) -> Option<PathBuf> {
+    cached
+        .and_then(|map| map.get(base_lower))
+        .map(|name| format_io_path(&dir.join(name)))
+}
+
+fn find_dir_entry_uncached(dir: &Path, base_lower: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(to_windows_io_path(dir).as_ref()).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().to_lowercase() == base_lower {
+            return Some(format_io_path(&dir.join(name)));
+        }
+    }
+    None
 }
 
 impl DirCaseCache {
@@ -562,14 +585,7 @@ impl DirCaseCache {
         {
             let guard = self.dirs.lock();
             if let Some(cached) = guard.get(dir) {
-                return cached
-                    .as_ref()
-                    .and_then(|map| map.get(base_lower))
-                    .map(|name| {
-                        strip_windows_verbatim_if_short(
-                            to_windows_io_path(&dir.join(name)).into_owned(),
-                        )
-                    });
+                return lookup_cached_dir_entry(dir, cached.as_ref(), base_lower);
             }
         }
         let scanned = fs::read_dir(to_windows_io_path(dir).as_ref())
@@ -585,17 +601,11 @@ impl DirCaseCache {
             });
         let mut guard = self.dirs.lock();
         let entry_map = guard.entry(dir.to_path_buf()).or_insert(scanned);
-        entry_map
-            .as_ref()
-            .and_then(|map| map.get(base_lower))
-            .map(|name| {
-                strip_windows_verbatim_if_short(to_windows_io_path(&dir.join(name)).into_owned())
-            })
+        lookup_cached_dir_entry(dir, entry_map.as_ref(), base_lower)
     }
 
     pub(crate) fn resolve_actual_disk_path(&self, link_path: &Path) -> Option<PathBuf> {
-        let dir = link_path.parent()?;
-        let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
+        let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
         self.lookup_dir_entry(dir, &base_lower)
             .or_else(|| resolve_windows_short_leaf(dir, link_path))
     }
@@ -603,8 +613,7 @@ impl DirCaseCache {
     /// Resolves `link_path` to its on-disk long filename only when its leaf is a Windows 8.3
     /// short-name alias (contains `'~'` and does not match any literal directory entry).
     pub(crate) fn resolve_windows_short_alias_path(&self, link_path: &Path) -> Option<PathBuf> {
-        let dir = link_path.parent()?;
-        let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
+        let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
         if !base_lower.contains('~') || self.lookup_dir_entry(dir, &base_lower).is_some() {
             return None;
         }
@@ -615,17 +624,9 @@ impl DirCaseCache {
 /// Resolves `link_path` to its on-disk long filename only when its leaf is a Windows 8.3
 /// short-name alias (contains `'~'` and does not match any literal directory entry).
 pub(crate) fn resolve_windows_short_alias_path(link_path: &Path) -> Option<PathBuf> {
-    let dir = link_path.parent()?;
-    let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
-    if !base_lower.contains('~') {
+    let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
+    if !base_lower.contains('~') || find_dir_entry_uncached(dir, &base_lower).is_some() {
         return None;
-    }
-    if let Ok(entries) = fs::read_dir(to_windows_io_path(dir).as_ref()) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().to_lowercase() == base_lower {
-                return None;
-            }
-        }
     }
     resolve_windows_short_leaf(dir, link_path)
 }
@@ -633,19 +634,8 @@ pub(crate) fn resolve_windows_short_alias_path(link_path: &Path) -> Option<PathB
 /// Resolves the exact on-disk path without following leaf symlinks, returning the true
 /// directory-entry casing (and long filename for 8.3 short aliases) on Windows, or `None` if absent.
 pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
-    let dir = link_path.parent()?;
-    let base_lower = link_path.file_name()?.to_string_lossy().to_lowercase();
-    if let Ok(entries) = fs::read_dir(to_windows_io_path(dir).as_ref()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().to_lowercase() == base_lower {
-                return Some(strip_windows_verbatim_if_short(
-                    to_windows_io_path(&dir.join(name)).into_owned(),
-                ));
-            }
-        }
-    }
-    resolve_windows_short_leaf(dir, link_path)
+    let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
+    find_dir_entry_uncached(dir, &base_lower).or_else(|| resolve_windows_short_leaf(dir, link_path))
 }
 
 pub(crate) fn create_file_symlink(original: &Path, link: &Path) -> io::Result<()> {
@@ -669,37 +659,33 @@ fn clear_readonly_for_windows_remove(path: &Path, meta: &fs::Metadata) -> bool {
 pub(crate) fn remove_file_ignore_not_found(path: &Path) -> io::Result<()> {
     let io_path = to_windows_io_path(path);
     let mut cleared_readonly = false;
-    let mut attempt = 0usize;
-    loop {
-        match fs::remove_file(io_path.as_ref()) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                if err.kind() == io::ErrorKind::PermissionDenied
-                    && let Ok(meta) = fs::symlink_metadata(io_path.as_ref())
-                {
-                    if meta.is_dir() {
-                        return Err(err);
-                    }
-                    if !cleared_readonly
-                        && clear_readonly_for_windows_remove(io_path.as_ref(), &meta)
+    let is_dir_err = Cell::new(false);
+    retry_windows_sharing_until(
+        || loop {
+            match fs::remove_file(io_path.as_ref()) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        && let Ok(meta) = fs::symlink_metadata(io_path.as_ref())
                     {
-                        cleared_readonly = true;
-                        continue;
+                        if meta.is_dir() {
+                            is_dir_err.set(true);
+                            return Err(err);
+                        }
+                        if !cleared_readonly
+                            && clear_readonly_for_windows_remove(io_path.as_ref(), &meta)
+                        {
+                            cleared_readonly = true;
+                            continue;
+                        }
                     }
+                    return Err(err);
                 }
-                if attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS
-                    && is_transient_windows_sharing_error(&err)
-                {
-                    let wait_ms = WINDOWS_SHARING_RETRY_BASE_MS.saturating_mul(1u64 << attempt);
-                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                    attempt += 1;
-                    continue;
-                }
-                return Err(err);
             }
-        }
-    }
+        },
+        |_| is_dir_err.get(),
+    )
 }
 
 pub(crate) fn read_overwrite_original(
@@ -785,16 +771,19 @@ pub(crate) fn resolve_and_validate_verify_cwd(
 ) -> Result<PathBuf, String> {
     let resolved = resolve_checked_path(raw_cwd, norm_base)
         .map_err(|err| err.replacen("Error: path ", "Error: 'verify_cwd' ", 1))?;
+    let escape_err = |via_symlink: &str| {
+        let cwd_display = to_posix_path(&norm_base.to_string_lossy());
+        format!(
+            "Error: 'verify_cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
+        )
+    };
     if let Some(roots) = writable_roots
         && is_windows_unc_path(&resolved.to_string_lossy())
         && !roots.iter().any(|(norm, canon)| {
             is_path_within_dir(&resolved, norm) || is_path_within_dir(&resolved, canon)
         })
     {
-        let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-        return Err(format!(
-            "Error: 'verify_cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-        ));
+        return Err(escape_err(""));
     }
     let canon_verify = canonicalize_target_path(&resolved);
     if let Some(roots) = writable_roots {
@@ -811,10 +800,7 @@ pub(crate) fn resolve_and_validate_verify_cwd(
             }
         }
         if !allowed {
-            let cwd_display = to_posix_path(&norm_base.to_string_lossy());
-            return Err(format!(
-                "Error: 'verify_cwd' cannot escape workspace cwd ({cwd_display}) or configured writable directories{via_symlink}. Pass a directory inside 'cwd', use --writable-dir DIR / AGYRS_WRITABLE_DIRS, or set AGYRS_ALLOW_OUTSIDE_CWD=1."
-            ));
+            return Err(escape_err(via_symlink));
         }
     }
     if let Some(ro_dir) =

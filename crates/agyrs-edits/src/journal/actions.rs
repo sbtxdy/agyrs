@@ -8,6 +8,7 @@ use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -85,6 +86,71 @@ enum PreparedCheckpointWork {
     Snapshot(restore::SessionSnapshot),
 }
 
+enum PreparedInputs {
+    Mark(Option<String>),
+    List,
+    Inspect {
+        target: String,
+        selected: Option<BTreeSet<String>>,
+        is_rollback: bool,
+        force: bool,
+    },
+}
+
+impl PreparedInputs {
+    fn into_work(
+        self,
+        s: &mut Session,
+        canon_root: &Path,
+    ) -> Result<PreparedCheckpointWork, String> {
+        match self {
+            Self::Mark(label) => {
+                mark_label_in_session(s, canon_root, label).map(PreparedCheckpointWork::Early)
+            }
+            Self::List => Ok(PreparedCheckpointWork::Early(s.list(canon_root))),
+            Self::Inspect {
+                target,
+                selected,
+                is_rollback,
+                force,
+            } => {
+                let id = s.resolve(canon_root, &target)?;
+                let (changes, range) =
+                    restore::since_selected(s, canon_root, id, selected, force, is_rollback)?;
+                if changes.is_empty()
+                    && let Some(hint) = s.previous_baseline_hint(canon_root, id)
+                {
+                    return Ok(PreparedCheckpointWork::Early(if !is_rollback {
+                        format!("No changes since t{id:03}. {hint}")
+                    } else {
+                        format!("No changes to restore. {hint}")
+                    }));
+                }
+                Ok(PreparedCheckpointWork::Snapshot(
+                    restore::snapshot_from_session(s, changes, range),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn format_record_suffix(
+    session: &mut Session,
+    canon_root: &Path,
+    committed: &restore::RollbackCommitted,
+) -> String {
+    match session.record(
+        canon_root,
+        &committed.plans,
+        &committed.created_dirs,
+        &committed.remove_dirs,
+    ) {
+        Ok(id) => format!(" [tx: t{id:03}]"),
+        Err(e) => format!(" [checkpoint unavailable: {e}]"),
+    }
+}
+
 impl Request {
     fn validate_shape(&self) -> Result<(), String> {
         if self.action != Action::Rollback && (self.force || self.dry_run) {
@@ -107,269 +173,148 @@ impl Request {
         Ok(())
     }
 
-    fn execute_detached(
-        self,
+    fn prepare_inputs(
+        &mut self,
+        scope: restore::RestoreScope<'_>,
+    ) -> Result<PreparedInputs, String> {
+        self.validate_shape()?;
+        match self.action {
+            Action::Mark => Ok(PreparedInputs::Mark(self.label.take())),
+            Action::List => Ok(PreparedInputs::List),
+            Action::Rollback | Action::Diff => {
+                let target = self
+                    .target
+                    .take()
+                    .ok_or("target must name a checkpoint or transaction")?;
+                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
+                Ok(PreparedInputs::Inspect {
+                    target,
+                    selected,
+                    is_rollback: self.action == Action::Rollback,
+                    force: self.force,
+                })
+            }
+        }
+    }
+
+    fn finish_prepared(
+        &self,
         scope: restore::RestoreScope<'_>,
         max_bytes: usize,
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
+        prepared: PreparedCheckpointWork,
+        record_committed: impl FnOnce(&Path, &restore::RollbackCommitted) -> String,
     ) -> Result<String, String> {
-        self.validate_shape()?;
-        let canon_root = scope.canon_root;
-        let explicit_sid = self.session_id.as_deref().map(str::trim);
-        let ckpt_scope = resolve_scope(canon_root, explicit_sid);
-        match self.action {
-            Action::Mark => {
-                let label = self.label;
-                registry::with_session_for_scope(canon_root, explicit_sid, |s| {
-                    mark_label_in_session(s, canon_root, label)
-                })
-            }
-            Action::List => registry::with_session_for_scope(canon_root, explicit_sid, |s| {
-                Ok(s.list(canon_root))
-            }),
-            Action::Rollback | Action::Diff => {
-                let target = self
-                    .target
-                    .as_deref()
-                    .ok_or("target must name a checkpoint or transaction")?;
-                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
-                let is_rollback = self.action == Action::Rollback;
-                let force = self.force;
-                // Extract the snapshot while briefly holding SESSIONS, then release locks before
-                // waiting on cross-process file locks, reading disk files, or writing commits.
-                let prepared = registry::with_session_for_scope(canon_root, explicit_sid, |s| {
-                    let id = s.resolve(canon_root, target)?;
-                    let (changes, range) =
-                        restore::since_selected(s, canon_root, id, selected, force, is_rollback)?;
-                    if changes.is_empty()
-                        && let Some(hint) = s.previous_baseline_hint(canon_root, id)
-                    {
-                        return Ok(PreparedCheckpointWork::Early(if !is_rollback {
-                            format!("No changes since t{id:03}. {hint}")
-                        } else {
-                            format!("No changes to restore. {hint}")
-                        }));
-                    }
-                    Ok(PreparedCheckpointWork::Snapshot(
-                        restore::snapshot_from_session(s, changes, range),
-                    ))
-                })?;
-
-                let snapshot = match prepared {
-                    PreparedCheckpointWork::Early(msg) => return Ok(msg),
-                    PreparedCheckpointWork::Snapshot(snap) => snap,
-                };
-                if !is_rollback {
-                    restore::summarize_snapshot(
-                        &snapshot.dir,
-                        snapshot.limit,
-                        &snapshot.changes,
-                        max_bytes,
-                    )
-                } else {
-                    match restore::execute_rollback_snapshot(
-                        &snapshot,
-                        scope,
-                        restore::RollbackOptions {
-                            force: self.force,
-                            dry_run: self.dry_run,
-                            range: snapshot.range,
-                        },
-                        config,
-                        locks,
-                    )? {
-                        restore::RollbackExecOutcome::NoOp(msg)
-                        | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
-                        restore::RollbackExecOutcome::Committed(committed) => {
-                            let suffix = registry::record_rollback_for_scope(
-                                &ckpt_scope,
-                                &snapshot.dir,
-                                canon_root,
-                                &committed.plans,
-                                &committed.created_dirs,
-                                &committed.remove_dirs,
-                            );
-                            Ok(restore::format_rollback_committed(committed, &suffix))
-                        }
-                    }
+        let snapshot = match prepared {
+            PreparedCheckpointWork::Early(msg) => return Ok(msg),
+            PreparedCheckpointWork::Snapshot(snap) => snap,
+        };
+        if self.action == Action::Diff {
+            restore::summarize_snapshot(&snapshot.dir, snapshot.limit, &snapshot.changes, max_bytes)
+        } else {
+            match restore::execute_rollback_snapshot(
+                &snapshot,
+                scope,
+                restore::RollbackOptions {
+                    force: self.force,
+                    dry_run: self.dry_run,
+                    range: snapshot.range,
+                },
+                config,
+                locks,
+            )? {
+                restore::RollbackExecOutcome::NoOp(msg)
+                | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
+                restore::RollbackExecOutcome::Committed(committed) => {
+                    let suffix = record_committed(&snapshot.dir, &committed);
+                    Ok(restore::format_rollback_committed(committed, &suffix))
                 }
             }
         }
     }
 
+    fn execute_detached(
+        mut self,
+        scope: restore::RestoreScope<'_>,
+        max_bytes: usize,
+        config: ToolRuntimeConfig,
+        locks: &LockConflicts,
+    ) -> Result<String, String> {
+        let inputs = self.prepare_inputs(scope)?;
+        let canon_root = scope.canon_root;
+        let explicit_sid = self.session_id.as_deref().map(str::trim);
+        let ckpt_scope = resolve_scope(canon_root, explicit_sid);
+        // Extract the snapshot while briefly holding SESSIONS, then release locks before
+        // waiting on cross-process file locks, reading disk files, or writing commits.
+        let prepared = registry::with_session_for_scope(canon_root, explicit_sid, |s| {
+            inputs.into_work(s, canon_root)
+        })?;
+        self.finish_prepared(
+            scope,
+            max_bytes,
+            config,
+            locks,
+            prepared,
+            |dir, committed| {
+                registry::record_rollback_for_scope(
+                    &ckpt_scope,
+                    dir,
+                    canon_root,
+                    &committed.plans,
+                    &committed.created_dirs,
+                    &committed.remove_dirs,
+                )
+            },
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn execute_detached_in(
-        self,
+        mut self,
         store: &parking_lot::Mutex<Option<Session>>,
         scope: restore::RestoreScope<'_>,
         max_bytes: usize,
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
     ) -> Result<String, String> {
-        self.validate_shape()?;
+        let inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
-        match self.action {
-            Action::Mark => {
-                let label = self.label;
-                with_session_in(store, Some(canon_root), |s| {
-                    mark_label_in_session(s, canon_root, label)
-                })
-            }
-            Action::List => with_session_in(store, Some(canon_root), |s| Ok(s.list(canon_root))),
-            Action::Rollback | Action::Diff => {
-                let target = self
-                    .target
-                    .as_deref()
-                    .ok_or("target must name a checkpoint or transaction")?;
-                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
-                let is_rollback = self.action == Action::Rollback;
-                let force = self.force;
-                let prepared = with_session_in(store, Some(canon_root), |s| {
-                    let id = s.resolve(canon_root, target)?;
-                    let (changes, range) =
-                        restore::since_selected(s, canon_root, id, selected, force, is_rollback)?;
-                    if changes.is_empty()
-                        && let Some(hint) = s.previous_baseline_hint(canon_root, id)
-                    {
-                        return Ok(PreparedCheckpointWork::Early(if !is_rollback {
-                            format!("No changes since t{id:03}. {hint}")
-                        } else {
-                            format!("No changes to restore. {hint}")
-                        }));
+        let prepared =
+            with_session_in(store, Some(canon_root), |s| inputs.into_work(s, canon_root))?;
+        self.finish_prepared(
+            scope,
+            max_bytes,
+            config,
+            locks,
+            prepared,
+            |dir, committed| {
+                let mut guard = store.lock();
+                match guard.as_mut() {
+                    Some(session) if session.dir == dir => {
+                        format_record_suffix(session, canon_root, committed)
                     }
-                    Ok(PreparedCheckpointWork::Snapshot(
-                        restore::snapshot_from_session(s, changes, range),
-                    ))
-                })?;
-                let snapshot = match prepared {
-                    PreparedCheckpointWork::Early(msg) => return Ok(msg),
-                    PreparedCheckpointWork::Snapshot(snap) => snap,
-                };
-                if !is_rollback {
-                    restore::summarize_snapshot(
-                        &snapshot.dir,
-                        snapshot.limit,
-                        &snapshot.changes,
-                        max_bytes,
-                    )
-                } else {
-                    match restore::execute_rollback_snapshot(
-                        &snapshot,
-                        scope,
-                        restore::RollbackOptions {
-                            force: self.force,
-                            dry_run: self.dry_run,
-                            range: snapshot.range,
-                        },
-                        config,
-                        locks,
-                    )? {
-                        restore::RollbackExecOutcome::NoOp(msg)
-                        | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
-                        restore::RollbackExecOutcome::Committed(committed) => {
-                            let suffix = {
-                                let mut guard = store.lock();
-                                match guard.as_mut() {
-                                    Some(session) if session.dir == snapshot.dir => {
-                                        match session.record(
-                                            canon_root,
-                                            &committed.plans,
-                                            &committed.created_dirs,
-                                            &committed.remove_dirs,
-                                        ) {
-                                            Ok(id) => format!(" [tx: t{id:03}]"),
-                                            Err(e) => format!(" [checkpoint unavailable: {e}]"),
-                                        }
-                                    }
-                                    _ => " [checkpoint unavailable: Checkpoint session changed]"
-                                        .to_string(),
-                                }
-                            };
-                            Ok(restore::format_rollback_committed(committed, &suffix))
-                        }
-                    }
+                    _ => " [checkpoint unavailable: Checkpoint session changed]".to_string(),
                 }
-            }
-        }
+            },
+        )
     }
 
     #[cfg(test)]
     pub(super) fn execute(
-        self,
+        mut self,
         s: &mut Session,
         scope: restore::RestoreScope<'_>,
         max_bytes: usize,
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
     ) -> Result<String, String> {
-        self.validate_shape()?;
+        let inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
-        match self.action {
-            Action::Mark => mark_label_in_session(s, canon_root, self.label),
-            Action::List => Ok(s.list(canon_root)),
-            Action::Rollback | Action::Diff => {
-                let target = self
-                    .target
-                    .as_deref()
-                    .ok_or("target must name a checkpoint or transaction")?;
-                let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
-                let id = s.resolve(canon_root, target)?;
-                let (changes, range) = restore::since_selected(
-                    s,
-                    canon_root,
-                    id,
-                    selected,
-                    self.force,
-                    self.action == Action::Rollback,
-                )?;
-                if changes.is_empty()
-                    && let Some(hint) = s.previous_baseline_hint(canon_root, id)
-                {
-                    return Ok(if self.action == Action::Diff {
-                        format!("No changes since t{id:03}. {hint}")
-                    } else {
-                        format!("No changes to restore. {hint}")
-                    });
-                }
-                let snapshot = restore::snapshot_from_session(s, changes, range);
-                if self.action == Action::Diff {
-                    restore::summarize_snapshot(
-                        &snapshot.dir,
-                        snapshot.limit,
-                        &snapshot.changes,
-                        max_bytes,
-                    )
-                } else {
-                    match restore::execute_rollback_snapshot(
-                        &snapshot,
-                        scope,
-                        restore::RollbackOptions {
-                            force: self.force,
-                            dry_run: self.dry_run,
-                            range: snapshot.range,
-                        },
-                        config,
-                        locks,
-                    )? {
-                        restore::RollbackExecOutcome::NoOp(msg)
-                        | restore::RollbackExecOutcome::DryRun(msg) => Ok(msg),
-                        restore::RollbackExecOutcome::Committed(committed) => {
-                            let suffix = match s.record(
-                                canon_root,
-                                &committed.plans,
-                                &committed.created_dirs,
-                                &committed.remove_dirs,
-                            ) {
-                                Ok(id) => format!(" [tx: t{id:03}]"),
-                                Err(e) => format!(" [checkpoint unavailable: {e}]"),
-                            };
-                            Ok(restore::format_rollback_committed(committed, &suffix))
-                        }
-                    }
-                }
-            }
-        }
+        let prepared = inputs.into_work(s, canon_root)?;
+        self.finish_prepared(scope, max_bytes, config, locks, prepared, |_, committed| {
+            format_record_suffix(s, canon_root, committed)
+        })
     }
 }
 

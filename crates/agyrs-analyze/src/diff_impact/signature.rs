@@ -2,7 +2,9 @@
 
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::lang::{DepLangFamily, FileLang};
-use agyrs_core::lex::{lang_uses_char_single_quote, match_char_literal_byte};
+use agyrs_core::lex::{
+    lang_has_angle_generics, lang_uses_char_single_quote, match_char_literal_byte,
+};
 
 const MAX_SIGNATURE_SCAN_LINES: usize = 24;
 
@@ -241,22 +243,6 @@ fn scan_sig_line(line: &str, opts: LineScanOpts, mut visit: impl FnMut(usize, &s
             return;
         }
     }
-}
-
-fn lang_has_angle_generics(lang: Option<FileLang>) -> bool {
-    !matches!(
-        lang,
-        Some(
-            FileLang::Python
-                | FileLang::Go
-                | FileLang::Bash
-                | FileLang::Sql
-                | FileLang::Ruby
-                | FileLang::GdScript
-                | FileLang::Css
-                | FileLang::Html
-        )
-    )
 }
 
 fn is_js_ts_or_auto(lang: Option<FileLang>) -> bool {
@@ -595,7 +581,8 @@ pub(crate) fn extract_signature_fingerprint_with_lang(
     let mut is_colon_header: Option<bool> = None;
     let mut decl_kind = DeclKind::Other;
     let mut effective_scan_opts = base_scan_opts;
-    let track_angles = lang_has_angle_generics(lang);
+    // Preserve angle-generic tracking for auto-detect (`None`) and `.h` headers (`FileLang::C`).
+    let track_angles = lang.is_none() || lang == Some(FileLang::C) || lang_has_angle_generics(lang);
     let js_ts_or_auto = is_js_ts_or_auto(lang);
     let mut in_type_annotation = false;
     let mut in_return_type_annotation = false;

@@ -4,6 +4,7 @@ use super::policy_targets::{
     check_protected_target, check_write_delete_targets, collect_protected_roots,
 };
 use crate::exec::Runtime;
+use crate::shared::shell_lex::{QuoteDialect, QuoteMode, step_quote_chars, try_open_quote};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -15,12 +16,6 @@ pub(super) struct SegToken {
 struct Segment {
     tokens: Vec<SegToken>,
     redirects: Vec<String>,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Quote {
-    Single,
-    Double,
-    AnsiSingle,
 }
 
 const PRINT_OR_SEARCH: &[&str] = &[
@@ -140,69 +135,23 @@ fn check_segment_tokens(
     check_write_delete_targets(&cmd, args, cwd, protected)
 }
 
-fn step_quote(
-    chars: &[char],
-    i: &mut usize,
-    quote: &mut Option<Quote>,
-    out: &mut String,
-    pwsh: bool,
-) -> bool {
-    let ch = chars[*i];
-    match *quote {
-        Some(Quote::Single) if ch == '\'' && !(pwsh && chars.get(*i + 1) == Some(&'\'')) => {
-            *quote = None;
-            *i += 1;
-            true
-        }
-        Some(Quote::Single) => {
-            out.push(ch);
-            *i += if ch == '\'' { 2 } else { 1 };
-            true
-        }
-        Some(Quote::AnsiSingle) if ch == '\\' && *i + 1 < chars.len() => {
-            out.push(chars[*i + 1]);
-            *i += 2;
-            true
-        }
-        Some(Quote::AnsiSingle) => {
-            if ch == '\'' {
-                *quote = None;
-            } else {
-                out.push(ch);
-            }
-            *i += 1;
-            true
-        }
-        Some(Quote::Double) => {
-            let esc = if pwsh { '`' } else { '\\' };
-            if ch == esc
-                && *i + 1 < chars.len()
-                && (pwsh || matches!(chars[*i + 1], '"' | '\\' | '$' | '`' | '\n' | '\r'))
-            {
-                out.push(chars[*i + 1]);
-                *i += 2;
-            } else {
-                if ch == '"' {
-                    *quote = None;
-                } else {
-                    out.push(ch);
-                }
-                *i += 1;
-            }
-            true
-        }
-        None => false,
+const fn policy_dialect(pwsh: bool) -> QuoteDialect {
+    if pwsh {
+        QuoteDialect::Pwsh
+    } else {
+        QuoteDialect::Bash
     }
 }
 
 fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
+    let dialect = policy_dialect(pwsh);
     let chars: Vec<char> = input.chars().collect();
     let (mut out, mut seg, mut tok, mut tok_q, mut quote, mut i) = (
         Vec::new(),
         Segment::default(),
         String::new(),
         false,
-        None,
+        None::<QuoteMode>,
         0usize,
     );
     let push_tok = |seg: &mut Segment, tok: &mut String, q: &mut bool| {
@@ -221,22 +170,12 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
         }
     };
     while i < chars.len() {
-        if step_quote(&chars, &mut i, &mut quote, &mut tok, pwsh) {
+        if step_quote_chars(&chars, &mut i, &mut quote, &mut tok, dialect) {
             continue;
         }
         let ch = chars[i];
-        if !pwsh && ch == '$' && chars.get(i + 1) == Some(&'\'') {
-            (quote, tok_q, i) = (Some(Quote::AnsiSingle), true, i + 2);
-        } else if ch == '\'' || ch == '"' {
-            (quote, tok_q, i) = (
-                Some(if ch == '\'' {
-                    Quote::Single
-                } else {
-                    Quote::Double
-                }),
-                true,
-                i + 1,
-            );
+        if let Some((mode, open_len)) = try_open_quote(ch, chars.get(i + 1).copied(), dialect) {
+            (quote, tok_q, i) = (Some(mode), true, i + open_len);
         } else if pwsh && ch == '`' && i + 1 < chars.len() {
             tok.push(chars[i + 1]);
             i += 2;
@@ -336,19 +275,16 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
 }
 
 fn read_redirect_target(chars: &[char], mut i: usize, pwsh: bool) -> Option<(String, usize)> {
-    let (mut target, mut quote) = (String::new(), None);
+    let dialect = policy_dialect(pwsh);
+    let (mut target, mut quote) = (String::new(), None::<QuoteMode>);
     while i < chars.len() {
-        if step_quote(chars, &mut i, &mut quote, &mut target, pwsh) {
+        if step_quote_chars(chars, &mut i, &mut quote, &mut target, dialect) {
             continue;
         }
         let ch = chars[i];
-        if ch == '\'' || ch == '"' {
-            quote = Some(if ch == '\'' {
-                Quote::Single
-            } else {
-                Quote::Double
-            });
-            i += 1;
+        if let Some((mode, open_len)) = try_open_quote(ch, chars.get(i + 1).copied(), dialect) {
+            quote = Some(mode);
+            i += open_len;
         } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '>' | '<' | ')') {
             break;
         } else {

@@ -18,7 +18,7 @@ use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text, walk_repo_fil
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::test_base;
 use agyrs_core::paths::canonicalize_best_effort;
-use agyrs_core::workspace::{FileFingerprint, RepoHandle, WorkspaceEngine};
+use agyrs_core::workspace::{FileFingerprint, IndexedFile, RepoHandle, RepoState, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, ImportedModule, ToolOutput};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -59,91 +59,150 @@ struct DepGraphCacheState {
     rendered_cache: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy)]
+struct GenerationSnapshot {
+    catalog: u64,
+    manifest: u64,
+    content: u64,
+}
+
+impl GenerationSnapshot {
+    fn from_state(state: &RepoState) -> Self {
+        Self {
+            catalog: state.catalog_generation,
+            manifest: state.manifest_generation,
+            content: state.content_generation,
+        }
+    }
+
+    fn matches_state(self, state: &RepoState) -> bool {
+        state.catalog_generation == self.catalog
+            && state.manifest_generation == self.manifest
+            && state.content_generation == self.content
+    }
+}
+
 impl DepGraphCacheState {
-    fn remove_file_edges(&mut self, rel: &str) {
-        if let Some(old) = self.files.remove(rel) {
-            self.forward_edges.remove(rel);
-            self.cycle_forward_edges.remove(rel);
-            self.external_edges.remove(rel);
-            for dst in &old.edges.locals {
-                if let Some(rev) = self.reverse_edges.get_mut(dst) {
-                    rev.remove(rel);
-                    if rev.is_empty() {
-                        self.reverse_edges.remove(dst);
-                    }
+    fn unlink_reverse_edges(&mut self, rel: &str, locals: &BTreeSet<String>) {
+        for dst in locals {
+            if let Some(rev) = self.reverse_edges.get_mut(dst) {
+                rev.remove(rel);
+                if rev.is_empty() {
+                    self.reverse_edges.remove(dst);
                 }
             }
         }
     }
 
-    fn insert_file_edges(&mut self, rel: String, entry: CachedFileEntry) {
-        self.remove_file_edges(&rel);
-        for dst in &entry.edges.locals {
-            self.reverse_edges
-                .entry(dst.clone())
-                .or_default()
-                .insert(rel.clone());
-        }
-        if !entry.edges.locals.is_empty() {
-            self.forward_edges
-                .insert(rel.clone(), entry.edges.locals.clone());
-        }
-        if !entry.edges.cycle_locals.is_empty() {
-            self.cycle_forward_edges
-                .insert(rel.clone(), entry.edges.cycle_locals.clone());
-        }
-        if !entry.edges.externals.is_empty() {
-            self.external_edges
-                .insert(rel.clone(), entry.edges.externals.clone());
-        }
-        self.files.insert(rel, entry);
-    }
-
-    fn apply_recomputed_edges(&mut self, rel: &str, new_edges: ResolvedFileEdges) {
-        let changed = self
-            .files
-            .get(rel)
-            .is_some_and(|old| old.edges != new_edges);
-        if !changed {
-            return;
-        }
-        if let Some(old) = self.files.get(rel) {
-            for dst in &old.edges.locals {
-                if let Some(rev) = self.reverse_edges.get_mut(dst) {
-                    rev.remove(rel);
-                    if rev.is_empty() {
-                        self.reverse_edges.remove(dst);
-                    }
-                }
-            }
-        }
-        if new_edges.locals.is_empty() {
+    fn link_file_edges(&mut self, rel: &str, edges: &ResolvedFileEdges) {
+        if edges.locals.is_empty() {
             self.forward_edges.remove(rel);
         } else {
-            for dst in &new_edges.locals {
+            for dst in &edges.locals {
                 self.reverse_edges
                     .entry(dst.clone())
                     .or_default()
                     .insert(rel.to_string());
             }
             self.forward_edges
-                .insert(rel.to_string(), new_edges.locals.clone());
+                .insert(rel.to_string(), edges.locals.clone());
         }
-        if new_edges.cycle_locals.is_empty() {
+        if edges.cycle_locals.is_empty() {
             self.cycle_forward_edges.remove(rel);
         } else {
             self.cycle_forward_edges
-                .insert(rel.to_string(), new_edges.cycle_locals.clone());
+                .insert(rel.to_string(), edges.cycle_locals.clone());
         }
-        if new_edges.externals.is_empty() {
+        if edges.externals.is_empty() {
             self.external_edges.remove(rel);
         } else {
             self.external_edges
-                .insert(rel.to_string(), new_edges.externals.clone());
+                .insert(rel.to_string(), edges.externals.clone());
         }
-        if let Some(entry) = self.files.get_mut(rel) {
+    }
+
+    fn remove_file_edges(&mut self, rel: &str) {
+        if let Some(old) = self.files.remove(rel) {
+            self.forward_edges.remove(rel);
+            self.cycle_forward_edges.remove(rel);
+            self.external_edges.remove(rel);
+            self.unlink_reverse_edges(rel, &old.edges.locals);
+        }
+    }
+
+    fn insert_file_edges(&mut self, rel: String, entry: CachedFileEntry) {
+        self.remove_file_edges(&rel);
+        self.link_file_edges(&rel, &entry.edges);
+        self.files.insert(rel, entry);
+    }
+
+    fn apply_recomputed_edges(&mut self, rel: &str, new_edges: ResolvedFileEdges) {
+        if !self
+            .files
+            .get(rel)
+            .is_some_and(|old| old.edges != new_edges)
+        {
+            return;
+        }
+        if let Some((key, mut entry)) = self.files.remove_entry(rel) {
+            self.unlink_reverse_edges(&key, &entry.edges.locals);
+            self.link_file_edges(&key, &new_edges);
             entry.edges = new_edges;
+            self.files.insert(key, entry);
         }
+    }
+
+    fn has_advanced_past(&self, snap: GenerationSnapshot) -> bool {
+        self.catalog_generation > snap.catalog
+            || self.manifest_generation > snap.manifest
+            || self.synced_content_generation > snap.content
+            || self.rendered_generation > snap.content
+    }
+
+    fn has_resolver_advanced_past(&self, snap: GenerationSnapshot) -> bool {
+        self.catalog_generation > snap.catalog || self.manifest_generation > snap.manifest
+    }
+
+    fn has_fresh_resolver_for(
+        &self,
+        snap: GenerationSnapshot,
+        extra_configs_stale: bool,
+        prev_resolver: Option<&Arc<ImportResolver>>,
+    ) -> bool {
+        let same_stale_resolver = extra_configs_stale
+            && prev_resolver.is_some_and(|prev| {
+                self.resolver
+                    .as_ref()
+                    .is_some_and(|curr| Arc::ptr_eq(curr, prev))
+            });
+        self.catalog_generation == snap.catalog
+            && self.manifest_generation == snap.manifest
+            && self.resolver.is_some()
+            && !same_stale_resolver
+    }
+
+    fn filter_dirty_tasks(&self, candidates: Vec<ExtractTask>) -> Vec<ExtractTask> {
+        candidates
+            .into_iter()
+            .filter(|t| {
+                !self
+                    .files
+                    .get(&t.rel_path)
+                    .is_some_and(|e| e.fingerprint == t.fingerprint)
+            })
+            .collect()
+    }
+
+    fn apply_extracted_entries(&mut self, fresh: Vec<(String, Option<CachedFileEntry>)>) -> bool {
+        let mut had_transient_read_error = false;
+        for (rel, maybe_entry) in fresh {
+            if let Some(entry) = maybe_entry {
+                self.insert_file_edges(rel, entry);
+            } else {
+                had_transient_read_error = true;
+            }
+        }
+        had_transient_read_error
     }
 
     fn is_stale_writeback(&self, catalog_gen: u64, manifest_gen: u64, content_gen: u64) -> bool {
@@ -227,6 +286,17 @@ struct ExtractTask {
     abs_path: PathBuf,
     fingerprint: FileFingerprint,
     ram_text: Option<Arc<str>>,
+}
+
+impl ExtractTask {
+    fn from_indexed(f: &IndexedFile) -> Self {
+        Self {
+            rel_path: f.rel_posix.clone(),
+            abs_path: f.abs_path.clone(),
+            fingerprint: f.fingerprint,
+            ram_text: f.text.clone(),
+        }
+    }
 }
 
 fn extract_one_cached(
@@ -352,7 +422,7 @@ pub(super) fn execute_cached(
     repo.sync_if_needed(false);
 
     let state = repo.read_state();
-    if !state.initialized || state.has_symlinks || state.catalog_truncated {
+    if !state.has_healthy_catalog() {
         return None;
     }
 
@@ -418,20 +488,14 @@ pub(super) fn execute_cached(
     // Capture generation snapshot and drop `state` BEFORE acquiring `cache_ext.inner` so
     // `RepoHandle::state` and `DepGraphCacheState::inner` are NEVER held simultaneously
     // (eliminating lock-order inversion with write-preferring `parking_lot::RwLock`).
-    let snap_content_gen = state.content_generation;
-    let snap_catalog_gen = state.catalog_generation;
-    let snap_manifest_gen = state.manifest_generation;
+    let snap = GenerationSnapshot::from_state(&state);
     drop(state);
 
     let focus_set: HashSet<String> = focus_files.iter().cloned().collect();
     let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
     let initial_resolver = {
         let cache = cache_ext.inner.lock();
-        if cache.catalog_generation > snap_catalog_gen
-            || cache.manifest_generation > snap_manifest_gen
-            || cache.synced_content_generation > snap_content_gen
-            || cache.rendered_generation > snap_content_gen
-        {
+        if cache.has_advanced_past(snap) {
             return None;
         }
         cache.resolver.as_ref().map(Arc::clone)
@@ -442,11 +506,7 @@ pub(super) fn execute_cached(
 
     let mut cache = cache_ext.inner.lock();
 
-    if cache.catalog_generation > snap_catalog_gen
-        || cache.manifest_generation > snap_manifest_gen
-        || cache.synced_content_generation > snap_content_gen
-        || cache.rendered_generation > snap_content_gen
-    {
+    if cache.has_advanced_past(snap) {
         return None;
     }
 
@@ -457,11 +517,7 @@ pub(super) fn execute_cached(
             drop(cache);
             let stale = curr_arc.extra_config_files_stale();
             cache = cache_ext.inner.lock();
-            if cache.catalog_generation > snap_catalog_gen
-                || cache.manifest_generation > snap_manifest_gen
-                || cache.synced_content_generation > snap_content_gen
-                || cache.rendered_generation > snap_content_gen
-            {
+            if cache.has_advanced_past(snap) {
                 return None;
             }
             if !cache
@@ -492,14 +548,14 @@ pub(super) fn execute_cached(
     );
     if !extra_configs_stale
         && matches!(sink, CachedGraphSink::Render)
-        && cache.rendered_generation == snap_content_gen
-        && cache.catalog_generation == snap_catalog_gen
-        && cache.manifest_generation == snap_manifest_gen
+        && cache.rendered_generation == snap.content
+        && cache.catalog_generation == snap.catalog
+        && cache.manifest_generation == snap.manifest
         && let Some(cached_out) = cache.rendered_cache.get(&render_key)
     {
         return Some(ToolOutput::ok(cached_out.clone()));
     }
-    if !cache.prepare_render_generation(snap_content_gen) {
+    if !cache.prepare_render_generation(snap.content) {
         return None;
     }
 
@@ -509,29 +565,22 @@ pub(super) fn execute_cached(
     // edges paired with advanced generations.
     let need_resolver_rebuild = extra_configs_stale
         || cache.resolver.is_none()
-        || cache.catalog_generation != snap_catalog_gen
-        || cache.manifest_generation != snap_manifest_gen;
+        || cache.catalog_generation != snap.catalog
+        || cache.manifest_generation != snap.manifest;
 
     let cache = if need_resolver_rebuild {
-        if cache.catalog_generation > snap_catalog_gen
-            || cache.manifest_generation > snap_manifest_gen
-        {
+        if cache.has_resolver_advanced_past(snap) {
             return None;
         }
         let manifest_changed = extra_configs_stale
             || cache.resolver.is_none()
-            || cache.manifest_generation != snap_manifest_gen;
+            || cache.manifest_generation != snap.manifest;
         let prev_resolver = cache.resolver.clone();
         drop(cache);
 
         let known_files: HashSet<String> = {
             let state = repo.read_state();
-            if state.catalog_generation != snap_catalog_gen
-                || state.manifest_generation != snap_manifest_gen
-                || state.content_generation != snap_content_gen
-                || state.has_symlinks
-                || state.catalog_truncated
-            {
+            if !snap.matches_state(&state) || !state.has_healthy_catalog() {
                 return None;
             }
             state.files.iter().map(|f| f.rel_posix.clone()).collect()
@@ -546,22 +595,9 @@ pub(super) fn execute_cached(
         // Snapshot existing cached imports under lock WITHOUT advancing generations yet.
         let reresolve_items: Option<Vec<(String, Arc<[ImportedModule]>)>> = {
             let guard = cache_ext.inner.lock();
-            let same_stale_resolver = extra_configs_stale
-                && prev_resolver.as_ref().is_some_and(|prev| {
-                    guard
-                        .resolver
-                        .as_ref()
-                        .is_some_and(|curr| Arc::ptr_eq(curr, prev))
-                });
-            if guard.catalog_generation == snap_catalog_gen
-                && guard.manifest_generation == snap_manifest_gen
-                && guard.resolver.is_some()
-                && !same_stale_resolver
-            {
+            if guard.has_fresh_resolver_for(snap, extra_configs_stale, prev_resolver.as_ref()) {
                 None
-            } else if guard.catalog_generation > snap_catalog_gen
-                || guard.manifest_generation > snap_manifest_gen
-            {
+            } else if guard.has_resolver_advanced_past(snap) {
                 return None;
             } else {
                 Some(
@@ -599,22 +635,9 @@ pub(super) fn execute_cached(
             };
 
             let mut guard = cache_ext.inner.lock();
-            let same_stale_resolver = extra_configs_stale
-                && prev_resolver.as_ref().is_some_and(|prev| {
-                    guard
-                        .resolver
-                        .as_ref()
-                        .is_some_and(|curr| Arc::ptr_eq(curr, prev))
-                });
-            if guard.catalog_generation == snap_catalog_gen
-                && guard.manifest_generation == snap_manifest_gen
-                && guard.resolver.is_some()
-                && !same_stale_resolver
-            {
+            if guard.has_fresh_resolver_for(snap, extra_configs_stale, prev_resolver.as_ref()) {
                 guard
-            } else if guard.catalog_generation > snap_catalog_gen
-                || guard.manifest_generation > snap_manifest_gen
-            {
+            } else if guard.has_resolver_advanced_past(snap) {
                 return None;
             } else {
                 let removed: Vec<String> = guard
@@ -652,8 +675,8 @@ pub(super) fn execute_cached(
                     }
                 }
                 guard.resolver = Some(new_resolver);
-                guard.catalog_generation = snap_catalog_gen;
-                guard.manifest_generation = snap_manifest_gen;
+                guard.catalog_generation = snap.catalog;
+                guard.manifest_generation = snap.manifest;
                 guard.full_graph_built = false;
                 guard.rendered_cache.clear();
                 guard
@@ -664,7 +687,7 @@ pub(super) fn execute_cached(
     } else {
         cache
     };
-    if cache.is_stale_writeback(snap_catalog_gen, snap_manifest_gen, snap_content_gen) {
+    if cache.is_stale_writeback(snap.catalog, snap.manifest, snap.content) {
         return None;
     }
 
@@ -707,10 +730,7 @@ pub(super) fn execute_cached(
             // Read `state` alone, then drop it before touching `cache` (zero lock nesting).
             {
                 let state = repo.read_state();
-                if state.catalog_generation != snap_catalog_gen
-                    || state.manifest_generation != snap_manifest_gen
-                    || state.content_generation != snap_content_gen
-                {
+                if !snap.matches_state(&state) {
                     return None;
                 }
                 for rel in &frontier {
@@ -729,12 +749,7 @@ pub(super) fn execute_cached(
                         break;
                     }
                     batch_rels.push(rel.clone());
-                    candidate_tasks.push(ExtractTask {
-                        rel_path: f.rel_posix.clone(),
-                        abs_path: f.abs_path.clone(),
-                        fingerprint: f.fingerprint,
-                        ram_text: f.text.clone(),
-                    });
+                    candidate_tasks.push(ExtractTask::from_indexed(f));
                 }
             }
             if batch_rels.is_empty() {
@@ -743,20 +758,12 @@ pub(super) fn execute_cached(
 
             let dirty_tasks: Vec<ExtractTask> = {
                 let cache = cache_ext.inner.lock();
-                if cache.catalog_generation != snap_catalog_gen
-                    || cache.manifest_generation != snap_manifest_gen
+                if cache.catalog_generation != snap.catalog
+                    || cache.manifest_generation != snap.manifest
                 {
                     return None;
                 }
-                candidate_tasks
-                    .into_iter()
-                    .filter(|t| {
-                        !cache
-                            .files
-                            .get(&t.rel_path)
-                            .is_some_and(|e| e.fingerprint == t.fingerprint)
-                    })
-                    .collect()
+                cache.filter_dirty_tasks(candidate_tasks)
             };
 
             let fresh = extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), engine);
@@ -765,16 +772,10 @@ pub(super) fn execute_cached(
             let mut next_frontier = Vec::new();
             {
                 let mut cache = cache_ext.inner.lock();
-                if cache.is_stale_writeback(snap_catalog_gen, snap_manifest_gen, snap_content_gen) {
+                if cache.is_stale_writeback(snap.catalog, snap.manifest, snap.content) {
                     return None;
                 }
-                for (rel, maybe_entry) in fresh {
-                    if let Some(entry) = maybe_entry {
-                        cache.insert_file_edges(rel, entry);
-                    } else {
-                        had_transient_read_error = true;
-                    }
-                }
+                had_transient_read_error |= cache.apply_extracted_entries(fresh);
                 for rel in batch_rels {
                     if let Some(entry) = cache.files.get(&rel) {
                         for dst in &entry.edges.locals {
@@ -823,16 +824,15 @@ pub(super) fn execute_cached(
             cache_ext.inner.lock().store_rendered(
                 render_key,
                 output.clone(),
-                snap_content_gen,
-                snap_catalog_gen,
-                snap_manifest_gen,
+                snap.content,
+                snap.catalog,
+                snap.manifest,
             );
         }
         return Some(ToolOutput::ok(output));
     }
 
-    let need_full_sync =
-        !cache.full_graph_built || cache.synced_content_generation != snap_content_gen;
+    let need_full_sync = !cache.full_graph_built || cache.synced_content_generation != snap.content;
     let mut had_transient_read_error = false;
 
     let mut cache = if need_full_sync {
@@ -841,10 +841,7 @@ pub(super) fn execute_cached(
 
         let (candidates, supported_count, supported_truncated) = {
             let state = repo.read_state();
-            if state.catalog_generation != snap_catalog_gen
-                || state.manifest_generation != snap_manifest_gen
-                || state.content_generation != snap_content_gen
-            {
+            if !snap.matches_state(&state) {
                 return None;
             }
             let mut tasks: Vec<ExtractTask> = Vec::new();
@@ -859,33 +856,20 @@ pub(super) fn execute_cached(
                     break;
                 }
                 count += 1;
-                tasks.push(ExtractTask {
-                    rel_path: f.rel_posix.clone(),
-                    abs_path: f.abs_path.clone(),
-                    fingerprint: f.fingerprint,
-                    ram_text: f.text.clone(),
-                });
+                tasks.push(ExtractTask::from_indexed(f));
             }
             (tasks, count, truncated)
         };
 
         let (dirty_tasks, maybe_ready_guard) = {
             let mut guard = cache_ext.inner.lock();
-            if guard.is_stale_writeback(snap_catalog_gen, snap_manifest_gen, snap_content_gen) {
+            if guard.is_stale_writeback(snap.catalog, snap.manifest, snap.content) {
                 return None;
             }
-            let dirty: Vec<ExtractTask> = candidates
-                .into_iter()
-                .filter(|t| {
-                    !guard
-                        .files
-                        .get(&t.rel_path)
-                        .is_some_and(|e| e.fingerprint == t.fingerprint)
-                })
-                .collect();
+            let dirty = guard.filter_dirty_tasks(candidates);
             if dirty.is_empty() {
                 guard.full_graph_built = true;
-                guard.synced_content_generation = snap_content_gen;
+                guard.synced_content_generation = snap.content;
                 guard.supported_count = supported_count;
                 guard.supported_truncated = supported_truncated;
                 (dirty, Some(guard))
@@ -900,20 +884,13 @@ pub(super) fn execute_cached(
         } else {
             let fresh = extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), engine);
             let mut reacquired = cache_ext.inner.lock();
-            if reacquired.is_stale_writeback(snap_catalog_gen, snap_manifest_gen, snap_content_gen)
-            {
+            if reacquired.is_stale_writeback(snap.catalog, snap.manifest, snap.content) {
                 return None;
             }
-            for (rel, maybe_entry) in fresh {
-                if let Some(entry) = maybe_entry {
-                    reacquired.insert_file_edges(rel, entry);
-                } else {
-                    had_transient_read_error = true;
-                }
-            }
+            had_transient_read_error |= reacquired.apply_extracted_entries(fresh);
             if !had_transient_read_error {
                 reacquired.full_graph_built = true;
-                reacquired.synced_content_generation = snap_content_gen;
+                reacquired.synced_content_generation = snap.content;
             }
             reacquired.supported_count = supported_count;
             reacquired.supported_truncated = supported_truncated;
@@ -965,9 +942,9 @@ pub(super) fn execute_cached(
         cache.store_rendered(
             render_key,
             output,
-            snap_content_gen,
-            snap_catalog_gen,
-            snap_manifest_gen,
+            snap.content,
+            snap.catalog,
+            snap.manifest,
         );
     }
     Some(out)

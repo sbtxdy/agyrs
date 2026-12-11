@@ -2,18 +2,18 @@
 
 use crate::edit_services::EditServices;
 use crate::lsp_tools::{
-    opt_bool, opt_str, opt_u64, opt_usize, read_text_for_lsp, reject_unknown, req_str, resolve_pos0,
+    LspTargetPos, await_with_cancel, build_allowed_roots, check_range, deserialize_lsp_args,
+    deserialize_null_default_bool, deserialize_trimmed_opt_string, resolve_lsp_target,
+    trim_opt_str,
 };
 use crate::protocol::ToolCallOverrides;
-use crate::roots::sibling_workspace_roots;
 use agyrs_core::args::parse_maybe_json_array;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
     MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_max_verify_chars_upper,
 };
 use agyrs_core::paths::{
-    canonicalize_best_effort, is_full_abs_path, normalize_abs_target, rel_posix_under,
-    resolve_checked_path,
+    canonicalize_best_effort, normalize_abs_target, rel_posix_under, resolve_checked_path,
 };
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::{
@@ -21,7 +21,8 @@ use agyrs_edits::{
     check_execution_permission,
 };
 use agyrs_lsp::{LspManager, LspWorkspaceFileOp};
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -71,28 +72,71 @@ pub fn build_rename_symbol_definition(inline_max_bytes: usize) -> Value {
     })
 }
 
-fn resolve_file_within_roots(
-    raw: &str,
-    cwd: &Path,
-    allowed_roots: &[PathBuf],
-) -> Result<PathBuf, String> {
-    if let Ok(resolved) = resolve_checked_path(raw, cwd) {
-        return Ok(resolved);
-    }
-    if is_full_abs_path(raw) {
-        for root in allowed_roots {
-            if let Ok(resolved) = resolve_checked_path(raw, root) {
-                return Ok(resolved);
-            }
-        }
-    }
-    resolve_checked_path(raw, cwd)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameSymbolArgs {
+    #[serde(default, rename = "cwd")]
+    _cwd: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<usize>,
+    #[serde(default)]
+    character: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    symbol: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    new_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    dry_run: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    show_diff: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    strict_rev: bool,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    syntax_check: Option<String>,
+    #[serde(default)]
+    verify: Option<String>,
+    #[serde(default)]
+    verify_cwd: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    verify_shell: Option<String>,
+    #[serde(default)]
+    verify_foreground_wait_ms: Option<u64>,
+    #[serde(default)]
+    verify_timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_verify_chars: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    session_id: Option<String>,
 }
 
-fn parse_verify_fields(obj: &Map<String, Value>) -> Result<Option<VerifySpec>, String> {
-    let cmd = opt_str(obj, "verify")?.map(str::to_string);
-    let v_cwd = opt_str(obj, "verify_cwd")?.map(str::to_string);
-    let v_shell = match opt_str(obj, "verify_shell")? {
+struct ParsedRenameSymbolArgs {
+    raw_path: String,
+    new_name: String,
+    line: Option<usize>,
+    character: Option<usize>,
+    symbol: Option<String>,
+    dry_run: bool,
+    show_diff: bool,
+    strict_rev: bool,
+    syntax_check: SyntaxCheckMode,
+    verify: Option<VerifySpec>,
+    verify_present: bool,
+    max_verify_chars: Option<usize>,
+    session_id: Option<String>,
+}
+
+fn parse_verify_fields(
+    verify: Option<&str>,
+    verify_cwd: Option<&str>,
+    verify_shell: Option<&str>,
+    verify_foreground_wait_ms: Option<u64>,
+    verify_timeout_ms: Option<u64>,
+) -> Result<Option<VerifySpec>, String> {
+    let cmd = trim_opt_str(verify);
+    let v_cwd = trim_opt_str(verify_cwd);
+    let v_shell = match verify_shell {
         None => None,
         Some(s) => Some(match s.to_ascii_lowercase().as_str() {
             "bash" => VerifyShell::Bash,
@@ -101,9 +145,14 @@ fn parse_verify_fields(obj: &Map<String, Value>) -> Result<Option<VerifySpec>, S
             _ => return Err(format!("Error: invalid verify_shell '{s}'.")),
         }),
     };
-    let wait_ms = opt_u64(obj, "verify_foreground_wait_ms", 1, MAX_VERIFY_TIMEOUT_MS)?;
-    let timeout_ms = opt_u64(
-        obj,
+    let wait_ms = check_range(
+        verify_foreground_wait_ms,
+        "verify_foreground_wait_ms",
+        1,
+        MAX_VERIFY_TIMEOUT_MS,
+    )?;
+    let timeout_ms = check_range(
+        verify_timeout_ms,
         "verify_timeout_ms",
         MIN_VERIFY_TIMEOUT_MS,
         MAX_VERIFY_TIMEOUT_MS,
@@ -127,6 +176,49 @@ fn parse_verify_fields(obj: &Map<String, Value>) -> Result<Option<VerifySpec>, S
     }))
 }
 
+fn parse_rename_symbol_args(args: Value) -> Result<ParsedRenameSymbolArgs, ToolOutput> {
+    let raw: RenameSymbolArgs = deserialize_lsp_args(args, "rename_symbol")?;
+    let raw_path = raw
+        .path
+        .ok_or_else(|| ToolOutput::err("Error: 'path' must be a non-empty string."))?;
+    let new_name = raw
+        .new_name
+        .ok_or_else(|| ToolOutput::err("Error: 'new_name' must be a non-empty string."))?;
+    let line = check_range(raw.line, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
+    let syntax_check = match raw.syntax_check.as_deref() {
+        None => SyntaxCheckMode::Warn,
+        Some(s) => SyntaxCheckMode::from_str(s)
+            .map_err(|()| ToolOutput::err(format!("Error: invalid syntax_check '{s}'.")))?,
+    };
+    let verify_present = raw.verify.is_some() || raw.verify_cwd.is_some();
+    let verify = parse_verify_fields(
+        raw.verify.as_deref(),
+        raw.verify_cwd.as_deref(),
+        raw.verify_shell.as_deref(),
+        raw.verify_foreground_wait_ms,
+        raw.verify_timeout_ms,
+    )
+    .map_err(ToolOutput::err)?;
+    let max_verify_chars = check_range(raw.max_verify_chars, "max_verify_chars", 1, 1_048_576)
+        .map_err(ToolOutput::err)?;
+
+    Ok(ParsedRenameSymbolArgs {
+        raw_path,
+        new_name,
+        line,
+        character: raw.character,
+        symbol: raw.symbol,
+        dry_run: raw.dry_run,
+        show_diff: raw.show_diff,
+        strict_rev: raw.strict_rev,
+        syntax_check,
+        verify,
+        verify_present,
+        max_verify_chars,
+        session_id: raw.session_id,
+    })
+}
+
 fn format_lsp_path_for_edit(cwd: &Path, target: &Path) -> String {
     let canon_cwd = canonicalize_best_effort(cwd);
     let canon_target = canonicalize_best_effort(target);
@@ -134,19 +226,22 @@ fn format_lsp_path_for_edit(cwd: &Path, target: &Path) -> String {
         .unwrap_or_else(|| canon_target.to_string_lossy().into_owned())
 }
 
-fn find_owning_boundary_root<'a>(
-    abs_file: &Path,
-    allowed_roots: &'a [PathBuf],
-    fallback: &'a Path,
-) -> &'a Path {
-    let canon_file = canonicalize_best_effort(abs_file);
-    for root in allowed_roots {
-        let canon_root = canonicalize_best_effort(root);
-        if canon_file == canon_root || rel_posix_under(&canon_root, &canon_file).is_some() {
-            return root.as_path();
-        }
+fn output_mutated_disk(out: &ToolOutput) -> bool {
+    out.structured_content
+        .as_ref()
+        .and_then(|v| v.get("effects"))
+        .and_then(Value::as_str)
+        .is_some_and(|e| e == "applied" || e == "partial")
+}
+
+fn resolve_changed_value_path(val: Option<&Value>, cwd: &Path) -> Option<PathBuf> {
+    if let Some(p) = normalize_abs_target(val) {
+        Some(p)
+    } else if let Some(raw) = val.and_then(Value::as_str) {
+        resolve_checked_path(raw, cwd).ok()
+    } else {
+        None
     }
-    fallback
 }
 
 fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
@@ -225,191 +320,95 @@ pub async fn run_rename_symbol_tool(
     edits: EditServices,
     call: ToolCallOverrides,
 ) -> ToolOutput {
-    let Some(obj) = args.as_object() else {
-        return ToolOutput::err("Error: rename_symbol arguments must be a JSON object.");
-    };
-    const ALLOWED: &[&str] = &[
-        "cwd",
-        "path",
-        "line",
-        "character",
-        "symbol",
-        "new_name",
-        "dry_run",
-        "show_diff",
-        "strict_rev",
-        "syntax_check",
-        "verify",
-        "verify_cwd",
-        "verify_shell",
-        "verify_foreground_wait_ms",
-        "verify_timeout_ms",
-        "max_verify_chars",
-        "session_id",
-    ];
-    if let Err(err) = reject_unknown(obj, ALLOWED, "rename_symbol") {
-        return ToolOutput::err(err);
+    match run_rename_symbol_inner(args, cwd, cfg, analyzer, edits, call).await {
+        Ok(out) | Err(out) => out,
     }
+}
 
-    let raw_path = match req_str(obj, "path") {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let new_name = match req_str(obj, "new_name") {
-        Ok(n) => n.to_string(),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let line = match opt_usize(obj, "line", 1, usize::MAX) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let character = match opt_usize(obj, "character", 0, usize::MAX) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let symbol = match opt_str(obj, "symbol") {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let dry_run = match opt_bool(obj, "dry_run") {
-        Ok(v) => v.unwrap_or(false),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let show_diff = match opt_bool(obj, "show_diff") {
-        Ok(v) => v.unwrap_or(false),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let strict_rev = match opt_bool(obj, "strict_rev") {
-        Ok(v) => v.unwrap_or(false),
-        Err(e) => return ToolOutput::err(e),
-    };
-    let syntax_check = match opt_str(obj, "syntax_check") {
-        Ok(None) => SyntaxCheckMode::Warn,
-        Ok(Some(raw)) => match SyntaxCheckMode::from_str(raw) {
-            Ok(mode) => mode,
-            Err(()) => return ToolOutput::err(format!("Error: invalid syntax_check '{raw}'.")),
-        },
-        Err(e) => return ToolOutput::err(e),
-    };
-    let verify = match parse_verify_fields(obj) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let max_verify_chars = match opt_usize(obj, "max_verify_chars", 1, 1_048_576) {
-        Ok(v) => v,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let session_id = match opt_str(obj, "session_id") {
-        Ok(v) => v.map(str::to_string),
-        Err(e) => return ToolOutput::err(e),
-    };
+async fn run_rename_symbol_inner(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    edits: EditServices,
+    call: ToolCallOverrides,
+) -> Result<ToolOutput, ToolOutput> {
+    let parsed = parse_rename_symbol_args(args)?;
 
-    let verify_present = obj.get("verify").is_some_and(|v| !v.is_null())
-        || obj.get("verify_cwd").is_some_and(|v| !v.is_null());
     if let Some(perm_err) = check_execution_permission(
         edits.command_execution_allowed(),
-        dry_run,
-        verify_present,
+        parsed.dry_run,
+        parsed.verify_present,
         false,
     ) {
-        return perm_err;
+        return Err(perm_err);
     }
 
-    let sibling_roots = sibling_workspace_roots(cwd, &call.client_workspace_roots);
-    let mut allowed_roots = Vec::with_capacity(1 + sibling_roots.len());
-    allowed_roots.push(cwd.to_path_buf());
-    allowed_roots.extend(sibling_roots);
-
-    let abs_file = match resolve_file_within_roots(raw_path, cwd, &allowed_roots) {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let source_text = match read_text_for_lsp(&abs_file) {
-        Ok(text) => text,
-        Err(e) => return ToolOutput::err(e),
-    };
-    let (pos0, _) = match resolve_pos0(
-        &abs_file,
-        &source_text,
-        line,
-        character,
-        symbol,
-        analyzer.as_ref(),
-    ) {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(e),
-    };
-
-    let boundary_root = find_owning_boundary_root(&abs_file, &allowed_roots, cwd);
-    let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 60));
-    let source_rev = agyrs_core::rev::content_rev(&source_text);
-    let rename_fut = LspManager::global().prepare_and_rename_checked(
-        &abs_file,
-        (pos0, Some(&source_rev)),
-        &new_name,
+    let allowed_roots = build_allowed_roots(cwd, &call.client_workspace_roots);
+    let target = resolve_lsp_target(
+        &parsed.raw_path,
+        cwd,
         &allowed_roots,
-        boundary_root,
-        Some(timeout_budget),
-    );
-    let plan_res = if let Some(ref cancel) = call.cancel {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return ToolOutput::err(
-                    "Cancelled while waiting for LSP rename_symbol. [effects: none]",
-                );
-            }
-            res = rename_fut => res,
-        }
-    } else {
-        rename_fut.await
-    };
-    let plan = match plan_res {
-        Ok(plan) => plan,
-        Err(err) => {
-            return ToolOutput::err(format!(
-                "Error: LSP rename failed: {err}\n[effects: none] (Use `batch_search` + `apply_edits` for manual fallback if needed.)"
-            ));
-        }
-    };
+        LspTargetPos {
+            line: parsed.line,
+            character: parsed.character,
+            symbol: parsed.symbol.as_deref(),
+        },
+        analyzer.as_ref(),
+    )
+    .map_err(ToolOutput::err)?;
+
+    let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 60));
+    let source_rev = agyrs_core::rev::content_rev(&target.source_text);
+    let plan_res = await_with_cancel(
+        LspManager::global().prepare_and_rename_checked(
+            &target.abs_path,
+            (target.pos0, Some(&source_rev)),
+            &parsed.new_name,
+            &allowed_roots,
+            target.boundary_root,
+            Some(timeout_budget),
+        ),
+        call.cancel.as_ref(),
+        "Cancelled while waiting for LSP rename_symbol. [effects: none]",
+    )
+    .await?;
+    let plan = plan_res.map_err(|err| {
+        ToolOutput::err(format!(
+            "Error: LSP rename failed: {err}\n[effects: none] (Use `batch_search` + `apply_edits` for manual fallback if needed.)"
+        ))
+    })?;
 
     if plan.ops.is_empty() {
-        return ToolOutput::ok(format!(
-            "[effects: none] LSP ({}) returned 0 workspace edits for rename to '{new_name}'.",
-            plan.server_name
-        ));
+        return Ok(ToolOutput::ok(format!(
+            "[effects: none] LSP ({}) returned 0 workspace edits for rename to '{}'.",
+            plan.server_name, parsed.new_name
+        )));
     }
 
     let changed_paths = collect_plan_changed_paths(&plan.ops);
     let edit_inputs = ops_to_edit_inputs(cwd, plan.ops);
 
-    let verify_timeout_ms = verify.as_ref().and_then(|v| v.timeout_ms);
+    let verify_timeout_ms = parsed.verify.as_ref().and_then(|v| v.timeout_ms);
     let req = ApplyEditsRequest {
         edits: edit_inputs,
-        dry_run,
+        dry_run: parsed.dry_run,
         best_effort: false,
-        show_diff,
+        show_diff: parsed.show_diff,
         format: false,
-        syntax_check,
+        syntax_check: parsed.syntax_check,
         rollback_on_verify_fail: false,
-        strict_rev,
-        verify,
+        strict_rev: parsed.strict_rev,
+        verify: parsed.verify,
         verify_timeout_ms,
-        max_verify_chars,
-        session_id,
+        max_verify_chars: parsed.max_verify_chars,
+        session_id: parsed.session_id,
     };
 
     let mut out = edits
         .apply_request_with_cancel(req, cwd, cfg, analyzer, &call)
         .await;
-    if !dry_run
-        && out
-            .structured_content
-            .as_ref()
-            .and_then(|v| v.get("effects"))
-            .and_then(Value::as_str)
-            .is_some_and(|e| e == "applied" || e == "partial")
-    {
+    if !parsed.dry_run && output_mutated_disk(&out) {
         LspManager::global()
             .notify_paths_changed(&changed_paths)
             .await;
@@ -422,20 +421,11 @@ pub async fn run_rename_symbol_tool(
         plan.file_count
     );
     out.text = format!("{prefix}{}", out.text);
-    out
+    Ok(out)
 }
 
 pub(crate) async fn notify_lsp_after_apply(cwd: &Path, args: &Value, out: &ToolOutput) {
-    if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        return;
-    }
-    let mutated = out
-        .structured_content
-        .as_ref()
-        .and_then(|v| v.get("effects"))
-        .and_then(Value::as_str)
-        .is_some_and(|e| e == "applied" || e == "partial");
-    if !mutated {
+    if args.get("dry_run").and_then(Value::as_bool) == Some(true) || !output_mutated_disk(out) {
         return;
     }
     let Ok(items) = parse_maybe_json_array(args.get("edits")) else {
@@ -447,11 +437,7 @@ pub(crate) async fn notify_lsp_after_apply(cwd: &Path, args: &Value, out: &ToolO
             continue;
         };
         for key in ["path", "rename_to"] {
-            if let Some(p) = normalize_abs_target(obj.get(key)) {
-                changed.push(p);
-            } else if let Some(raw) = obj.get(key).and_then(Value::as_str)
-                && let Ok(p) = resolve_checked_path(raw, cwd)
-            {
+            if let Some(p) = resolve_changed_value_path(obj.get(key), cwd) {
                 changed.push(p);
             }
         }
@@ -507,14 +493,7 @@ pub(crate) async fn notify_lsp_after_checkpoint(cwd: &Path, args: &Value, out: &
     }
     if let Ok(items) = parse_maybe_json_array(args.get("paths")) {
         for val in items {
-            let resolved = if let Some(p) = normalize_abs_target(Some(&val)) {
-                Some(p)
-            } else if let Some(raw) = val.as_str() {
-                resolve_checked_path(raw, cwd).ok()
-            } else {
-                None
-            };
-            if let Some(p) = resolved {
+            if let Some(p) = resolve_changed_value_path(Some(&val), cwd) {
                 let canon = canonicalize_best_effort(&p);
                 if seen.insert(canon.clone()) {
                     changed.push(canon);
@@ -531,6 +510,7 @@ pub(crate) async fn notify_lsp_after_checkpoint(cwd: &Path, args: &Value, out: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp_tools::find_owning_boundary_root;
     use agyrs_core::rev::content_rev;
 
     #[test]
@@ -603,5 +583,60 @@ mod tests {
             "pub fn new_name() {}\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_symbol_dto_validates_unknown_fields_null_defaults_and_verify_rules() {
+        let parsed = parse_rename_symbol_args(json!({
+            "path": " src/lib.rs ",
+            "new_name": " renamed_fn ",
+            "dry_run": null,
+            "show_diff": null,
+            "strict_rev": null,
+            "syntax_check": null,
+            "verify": null,
+            "session_id": "   ",
+            "toolSummary": "Rename symbol"
+        }))
+        .expect("valid defaults + toolSummary");
+        assert_eq!(parsed.raw_path, "src/lib.rs");
+        assert_eq!(parsed.new_name, "renamed_fn");
+        assert!(!parsed.dry_run);
+        assert!(!parsed.show_diff);
+        assert!(!parsed.strict_rev);
+        assert_eq!(parsed.syntax_check, SyntaxCheckMode::Warn);
+        assert!(!parsed.verify_present);
+        assert!(parsed.session_id.is_none());
+
+        let unknown = parse_rename_symbol_args(json!({
+            "path": "src/lib.rs",
+            "new_name": "b",
+            "unknown_key": true
+        }))
+        .err()
+        .expect("unknown field rejected");
+        assert!(unknown.text.contains("unknown field"), "{}", unknown.text);
+
+        let verify_dep = parse_rename_symbol_args(json!({
+            "path": "src/lib.rs",
+            "new_name": "b",
+            "verify_shell": "pwsh"
+        }))
+        .err()
+        .expect("verify_shell requires verify");
+        assert!(
+            verify_dep.text.contains("require 'verify'"),
+            "{}",
+            verify_dep.text
+        );
+
+        let empty_verify = parse_rename_symbol_args(json!({
+            "path": "src/lib.rs",
+            "new_name": "b",
+            "verify": ""
+        }))
+        .expect("empty verify preserves verify_present");
+        assert!(empty_verify.verify_present);
+        assert!(empty_verify.verify.is_none());
     }
 }

@@ -5,7 +5,6 @@ use crate::ToolOutput;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TruncateMode {
     Head,
-    HeadTail,
 }
 
 /// Returns the longest UTF-8 prefix of `text` whose byte length is `<= max_bytes`.
@@ -429,75 +428,6 @@ pub fn truncate_fence_safe_bytes(text: &str, max_bytes: usize) -> String {
     }
 }
 
-/// Head-tail truncates `text` to `<= max_bytes` UTF-8 bytes while closing and re-opening
-/// CommonMark fences across the folded middle gap.
-pub fn truncate_head_tail_fence_safe_bytes(text: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || text.is_empty() {
-        return String::new();
-    }
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    if !text.contains("```") && !text.contains("~~~") {
-        return truncate_head_tail_with_byte_notice(text, max_bytes);
-    }
-    if max_bytes < 120 {
-        return truncate_fence_safe_bytes(text, max_bytes);
-    }
-    let total = text.len();
-    let max_marker =
-        format!("\n... [truncated: folded {total} middle bytes; total {total} bytes] ...\n").len();
-    let content_budget = max_bytes.saturating_sub(max_marker);
-    if content_budget < 40 {
-        return truncate_fence_safe_bytes(text, max_bytes);
-    }
-    let head_budget = ((content_budget * 38) / 100).max(16);
-    let tail_budget = content_budget.saturating_sub(head_budget).max(24);
-
-    let mut tail = slice_utf8_bytes_tail(text, tail_budget);
-    if let Some(first_nl) = tail.find('\n')
-        && tail[first_nl + 1..].len() * 2 > tail_budget
-    {
-        tail = &tail[first_nl + 1..];
-    }
-    let tail_start = text.len() - tail.len();
-    let reopen_prefix = FenceTracker::scan(&text[..tail_start])
-        .opening_fence()
-        .map(|f| format!("{f}\n"))
-        .unwrap_or_default();
-
-    let mut tail_part = format!("{reopen_prefix}{tail}");
-    let tail_tracker = FenceTracker::scan(&tail_part);
-    if let Some(closing) = tail_tracker.closing_fence() {
-        let sep = if tail_part.is_empty() || tail_part.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        tail_part.push_str(sep);
-        tail_part.push_str(&closing);
-    }
-
-    let remaining_for_head = max_bytes.saturating_sub(max_marker + tail_part.len());
-    if remaining_for_head < 16 {
-        return truncate_fence_safe_bytes(text, max_bytes);
-    }
-    let head_limit = remaining_for_head.min(tail_start);
-    let head_part = fit_closed_prefix(text, head_limit);
-    if head_part.is_empty() {
-        return truncate_fence_safe_bytes(text, max_bytes);
-    }
-    let omitted = total.saturating_sub(head_part.len() + tail.len()).max(1);
-    let marker =
-        format!("\n... [truncated: folded {omitted} middle bytes; total {total} bytes] ...\n");
-    let candidate = format!("{head_part}{marker}{tail_part}");
-    if candidate.len() <= max_bytes && !FenceTracker::scan(&candidate).is_open() {
-        candidate
-    } else {
-        truncate_fence_safe_bytes(text, max_bytes)
-    }
-}
-
 /// Pure water-filling budget allocator: items smaller than the current fair share keep their
 /// exact size and donate unused share to larger items.
 pub fn compute_water_fill_budgets(sizes: &[usize], total_budget: usize) -> Vec<usize> {
@@ -564,13 +494,9 @@ fn fit_sections_by_unit(
     sections: &[String],
     limit: usize,
     separator: &str,
-    mode: TruncateMode,
     unit: BudgetUnit,
 ) -> (Vec<String>, String) {
-    let trunc = |s: &str, cap: usize| match mode {
-        TruncateMode::Head => truncate_with_notice(s, cap, unit),
-        TruncateMode::HeadTail => truncate_head_tail_with_notice(s, cap, unit),
-    };
+    let trunc = |s: &str, cap: usize| truncate_with_notice(s, cap, unit);
     let sep_total = unit.len(separator) * sections.len().saturating_sub(1);
     if sep_total >= limit {
         let joined = sections.join(separator);
@@ -593,12 +519,7 @@ fn fit_sections_by_unit(
     (fitted_sections, final_str)
 }
 
-fn fit_sections_to_budget(
-    sections: &[String],
-    max_chars: usize,
-    separator: &str,
-    mode: TruncateMode,
-) -> String {
+fn fit_sections_to_budget(sections: &[String], max_chars: usize, separator: &str) -> String {
     if sections.is_empty() || max_chars == 0 {
         return String::new();
     }
@@ -606,7 +527,7 @@ fn fit_sections_to_budget(
     if joined.chars().count() <= max_chars {
         return joined;
     }
-    fit_sections_by_unit(sections, max_chars, separator, mode, BudgetUnit::Chars).1
+    fit_sections_by_unit(sections, max_chars, separator, BudgetUnit::Chars).1
 }
 
 pub fn fit_sections_to_byte_budget(
@@ -614,38 +535,29 @@ pub fn fit_sections_to_byte_budget(
     max_chars: usize,
     max_bytes: usize,
     separator: &str,
-    mode: TruncateMode,
+    _mode: TruncateMode,
 ) -> String {
     if sections.is_empty() || max_chars == 0 || max_bytes == 0 {
         return String::new();
     }
-    let char_fitted = fit_sections_to_budget(sections, max_chars, separator, mode);
+    let char_fitted = fit_sections_to_budget(sections, max_chars, separator);
     if char_fitted.len() <= max_bytes {
         return char_fitted;
     }
     let (byte_sections, mut fitted) =
-        fit_sections_by_unit(sections, max_bytes, separator, mode, BudgetUnit::Bytes);
+        fit_sections_by_unit(sections, max_bytes, separator, BudgetUnit::Bytes);
     if fitted.chars().count() > max_chars {
         fitted = if !byte_sections.is_empty() {
-            fit_sections_to_budget(&byte_sections, max_chars, separator, mode)
+            fit_sections_to_budget(&byte_sections, max_chars, separator)
         } else {
-            match mode {
-                TruncateMode::Head => truncate_with_char_notice(&fitted, max_chars),
-                TruncateMode::HeadTail => truncate_head_tail_with_char_notice(&fitted, max_chars),
-            }
+            truncate_with_char_notice(&fitted, max_chars)
         };
     }
     if fitted.len() > max_bytes {
-        fitted = match mode {
-            TruncateMode::Head => truncate_with_byte_notice(&fitted, max_bytes),
-            TruncateMode::HeadTail => truncate_head_tail_with_byte_notice(&fitted, max_bytes),
-        };
+        fitted = truncate_with_byte_notice(&fitted, max_bytes);
     }
     if fitted.chars().count() > max_chars {
-        fitted = match mode {
-            TruncateMode::Head => truncate_with_char_notice(&fitted, max_chars),
-            TruncateMode::HeadTail => truncate_head_tail_with_char_notice(&fitted, max_chars),
-        };
+        fitted = truncate_with_char_notice(&fitted, max_chars);
     }
     fitted
 }
@@ -824,13 +736,11 @@ mod tests {
     #[test]
     fn fit_sections_to_byte_budget_enforces_max_chars_when_separator_exceeds_max_bytes() {
         let sections = vec!["abcdef".to_string(), "gh".to_string()];
-        for mode in [TruncateMode::Head, TruncateMode::HeadTail] {
-            let out = fit_sections_to_byte_budget(&sections, 4, 5, "中中", mode);
-            assert!(
-                out.chars().count() <= 4 && out.len() <= 5,
-                "mode={mode:?} violated budget: out={out:?}"
-            );
-        }
+        let out = fit_sections_to_byte_budget(&sections, 4, 5, "中中", TruncateMode::Head);
+        assert!(
+            out.chars().count() <= 4 && out.len() <= 5,
+            "Head mode violated budget: out={out:?}"
+        );
     }
 
     #[test]
@@ -985,39 +895,6 @@ mod tests {
         assert!(!FenceTracker::scan(&rewound).is_open());
     }
 
-    #[test]
-    fn truncate_head_tail_fence_safe_bytes_bridges_fenced_cuts() {
-        let mut lines = String::from("Header line\n```rust\n");
-        for i in 0..40 {
-            lines.push_str(&format!("let value_{i:02} = {i};\n"));
-        }
-        lines.push_str("```\nFooter line\n");
-
-        let out = truncate_head_tail_fence_safe_bytes(&lines, 240);
-        assert!(out.len() <= 240, "len={}", out.len());
-        assert!(
-            !FenceTracker::scan(&out).is_open(),
-            "open fence in: {out:?}"
-        );
-        assert!(out.contains("Header line"));
-        assert!(out.contains("folded"));
-        assert!(out.contains("Footer line"));
-
-        // Nested 4-backtick outer fence containing inner 3-backtick snippet.
-        let nested = format!(
-            "````markdown\n```sh\necho hi\n```\n{}\n````\nDone",
-            "prose line inside outer fence\n".repeat(20)
-        );
-        for cap in [0usize, 5, 60, 120, 160, 256] {
-            let sliced = truncate_head_tail_fence_safe_bytes(&nested, cap);
-            assert!(sliced.len() <= cap, "cap={cap} len={}", sliced.len());
-            assert!(
-                !FenceTracker::scan(&sliced).is_open(),
-                "cap={cap} open fence: {sliced:?}"
-            );
-        }
-    }
-
     use proptest::prelude::*;
 
     fn budget_prop_cfg() -> ProptestConfig {
@@ -1069,18 +946,7 @@ mod tests {
                     "head truncation left open fence: max_bytes={max_bytes}, out={head_out:?}"
                 );
             } else {
-                prop_assert_eq!(&head_out, &s);
-            }
-
-            let ht_out = truncate_head_tail_fence_safe_bytes(&s, max_bytes);
-            prop_assert!(ht_out.len() <= max_bytes);
-            if s.len() > max_bytes {
-                prop_assert!(
-                    !FenceTracker::scan(&ht_out).is_open(),
-                    "head-tail truncation left open fence: max_bytes={max_bytes}, out={ht_out:?}"
-                );
-            } else {
-                prop_assert_eq!(ht_out, s);
+                prop_assert_eq!(head_out, s);
             }
         }
     }

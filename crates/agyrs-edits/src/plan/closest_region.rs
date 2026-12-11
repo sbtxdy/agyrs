@@ -1,7 +1,8 @@
 //! Closest-region scoring and nearby-line snippet rendering for failed hunks.
 
 use crate::plan::diagnostics::{
-    clip_chars_with_ellipsis, format_char_level_mismatch_diagnostic, split_content_lines,
+    clip_chars_with_ellipsis, detect_eof_trailing_newline_mismatch_hint,
+    detect_whitespace_mismatch, format_char_level_mismatch_diagnostic, split_content_lines,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -485,4 +486,114 @@ pub(crate) fn find_closest_region_snippet(
         m.best_start + 1,
         snippet.join("\n")
     )
+}
+
+pub(crate) struct TargetMissHintContext<'a> {
+    pub(crate) content: &'a str,
+    pub(crate) line_starts: &'a [usize],
+    pub(crate) line_count: usize,
+    pub(crate) norm_target: &'a str,
+    pub(crate) window_start: usize,
+    pub(crate) window_end: usize,
+    pub(crate) search_start: usize,
+    pub(crate) search_end: usize,
+    pub(crate) has_range: bool,
+    pub(crate) ignore_indentation: bool,
+    pub(crate) has_symbol: bool,
+}
+
+pub(crate) fn build_target_miss_hint(ctx: TargetMissHintContext<'_>) -> String {
+    let ws_match = if !ctx.ignore_indentation {
+        detect_whitespace_mismatch(
+            ctx.content,
+            ctx.norm_target,
+            ctx.window_start,
+            ctx.window_end,
+            ctx.has_range,
+            ctx.line_starts,
+        )
+    } else {
+        None
+    };
+    let ws_hint = ws_match
+        .as_ref()
+        .map(|h| format!("\n  {}", h.message))
+        .unwrap_or_default();
+    let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
+        ctx.content,
+        ctx.norm_target,
+        ctx.window_start,
+        ctx.window_end,
+        ctx.has_symbol,
+    )
+    .map(|h| format!("\n  Hint: {h}"))
+    .unwrap_or_default();
+
+    if !ctx.has_range {
+        let snippet = find_closest_region_snippet(ctx.content, ctx.norm_target, None, None);
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
+    }
+
+    if let Some(ws) = ws_match.as_ref().filter(|m| m.outside_range) {
+        let inline_diff = find_closest_region_inline_diff(
+            ctx.content,
+            ctx.norm_target,
+            Some(ws.start_line),
+            Some(ws.end_line),
+        );
+        let nearby = format_nearby_lines(
+            ctx.content,
+            Some(ws.start_line),
+            Some(ws.end_line),
+            &inline_diff,
+        );
+        return format!("{ws_hint}{nearby}{eof_nl_hint}");
+    }
+
+    if ctx.line_count == 0 {
+        return format!("{ws_hint}{eof_nl_hint}");
+    }
+    if ctx.search_start > ctx.line_count {
+        let mut snippet = find_closest_region_snippet(ctx.content, ctx.norm_target, None, None);
+        if snippet.is_empty() {
+            snippet = format_nearby_lines(
+                ctx.content,
+                Some(ctx.line_count.saturating_sub(5).max(1)),
+                Some(ctx.line_count),
+                "",
+            );
+        }
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
+    }
+
+    let eff_end = ctx.search_end.min(ctx.line_count);
+    if eff_end.saturating_sub(ctx.search_start) + 1 > MAX_NEARBY_LINES - 4 {
+        let mut snippet = find_closest_region_snippet(
+            ctx.content,
+            ctx.norm_target,
+            Some(ctx.search_start),
+            Some(eff_end),
+        );
+        if snippet.is_empty() {
+            snippet = find_closest_region_snippet(ctx.content, ctx.norm_target, None, None);
+        }
+        if snippet.is_empty() {
+            snippet = format_nearby_lines(ctx.content, Some(ctx.search_start), Some(eff_end), "");
+        }
+        return format!("{ws_hint}{snippet}{eof_nl_hint}");
+    }
+
+    let inline_diff = find_closest_region_inline_diff(
+        ctx.content,
+        ctx.norm_target,
+        Some(ctx.search_start),
+        Some(eff_end),
+    );
+    let nearby = format_nearby_lines(
+        ctx.content,
+        Some(ctx.search_start),
+        Some(eff_end),
+        &inline_diff,
+    );
+    format!("{ws_hint}{nearby}{eof_nl_hint}")
 }

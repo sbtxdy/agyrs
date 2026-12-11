@@ -1,69 +1,72 @@
 use super::*;
+use crate::jobs::registry::{OutputSnapshot, wait_for_job_event_since};
 use crate::output::{ChannelConfig, StreamEncoding};
 use crate::shared::limits::MAX_REGEX_LINE;
 use encoding_rs::GB18030;
 use scanner::CONTEXT_UTF16_UNITS;
 use std::time::Duration;
+use wait_loop::run_wait_loop_with;
 
-struct TestChannels<'a> {
-    stdout: &'a OutputChannel,
-    stderr: &'a OutputChannel,
-    merge_stderr: bool,
+async fn wait_channels_event(
+    stdout: &OutputChannel,
+    stderr: &OutputChannel,
+    wait_ms: u64,
+    cancel: CancellationToken,
+    observed: OutputSnapshot,
+) {
+    let is_running = || !stdout.is_finished() || !stderr.is_finished();
+    if wait_ms == 0 || cancel.is_cancelled() || !is_running() {
+        return;
+    }
+    let out_notified = observed.watch_stdout.then(|| stdout.notified());
+    let err_notified = observed.watch_stderr.then(|| stderr.notified());
+    tokio::pin!(out_notified);
+    tokio::pin!(err_notified);
+    if let Some(n) = out_notified.as_mut().as_pin_mut() {
+        n.enable();
+    }
+    if let Some(n) = err_notified.as_mut().as_pin_mut() {
+        n.enable();
+    }
+    if !is_running() || cancel.is_cancelled() || observed.has_changed(stdout, stderr) {
+        return;
+    }
+    let sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
+    tokio::pin!(sleep);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        () = std::future::poll_fn(|cx| match out_notified.as_mut().as_pin_mut() {
+            Some(n) => std::future::Future::poll(n, cx),
+            None => std::task::Poll::Pending,
+        }), if observed.watch_stdout => {}
+        () = std::future::poll_fn(|cx| match err_notified.as_mut().as_pin_mut() {
+            Some(n) => std::future::Future::poll(n, cx),
+            None => std::task::Poll::Pending,
+        }), if observed.watch_stderr => {}
+        () = &mut sleep => {}
+    }
 }
 
-impl WaitTarget for TestChannels<'_> {
-    fn stdout(&self) -> &OutputChannel {
-        self.stdout
-    }
-
-    fn stderr(&self) -> &OutputChannel {
-        self.stderr
-    }
-
-    fn merge_stderr(&self) -> bool {
-        self.merge_stderr
-    }
-
-    fn is_running(&self) -> bool {
-        !self.stdout.is_finished() || (!self.merge_stderr && !self.stderr.is_finished())
-    }
-
-    async fn wait_event(&self, wait_ms: u64, cancel: &CancellationToken, observed: OutputSnapshot) {
-        if wait_ms == 0 || cancel.is_cancelled() || !self.is_running() {
-            return;
-        }
-        let out_notified = observed.watch_stdout.then(|| self.stdout.notified());
-        let err_notified = observed.watch_stderr.then(|| self.stderr.notified());
-        tokio::pin!(out_notified);
-        tokio::pin!(err_notified);
-        if let Some(n) = out_notified.as_mut().as_pin_mut() {
-            n.enable();
-        }
-        if let Some(n) = err_notified.as_mut().as_pin_mut() {
-            n.enable();
-        }
-        if !self.is_running()
-            || cancel.is_cancelled()
-            || observed.has_changed(self.stdout, self.stderr)
-        {
-            return;
-        }
-        let sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
-        tokio::pin!(sleep);
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {}
-            () = std::future::poll_fn(|cx| match out_notified.as_mut().as_pin_mut() {
-                Some(n) => std::future::Future::poll(n, cx),
-                None => std::task::Poll::Pending,
-            }), if observed.watch_stdout => {}
-            () = std::future::poll_fn(|cx| match err_notified.as_mut().as_pin_mut() {
-                Some(n) => std::future::Future::poll(n, cx),
-                None => std::task::Poll::Pending,
-            }), if observed.watch_stderr => {}
-            () = &mut sleep => {}
-        }
-    }
+async fn run_on_channels_with_plan(
+    stdout: &OutputChannel,
+    stderr: &OutputChannel,
+    plan: &WaitPlan<'_>,
+    opts: &WaitOptions,
+) -> TextWaitOutcome {
+    run_wait_loop_with(
+        WaitStreams {
+            stdout,
+            stderr,
+            merge_stderr: false,
+        },
+        plan,
+        opts,
+        CancellationToken::new(),
+        || !stdout.is_finished() || !stderr.is_finished(),
+        |wait_ms, cancel, observed| wait_channels_event(stdout, stderr, wait_ms, cancel, observed),
+    )
+    .await
 }
 
 async fn run_on_channels(
@@ -99,12 +102,7 @@ async fn run_on_channels(
             fallback: legacy_fallback_encoding(),
         },
     };
-    let target = TestChannels {
-        stdout,
-        stderr,
-        merge_stderr: false,
-    };
-    run_wait_loop(&target, &plan, opts, CancellationToken::new()).await
+    run_on_channels_with_plan(stdout, stderr, &plan, opts).await
 }
 
 fn make_channels() -> (OutputChannel, OutputChannel) {
@@ -912,13 +910,8 @@ async fn abort_on_error_wakes_immediately_on_first_error_and_ignores_green_lines
         ..WaitOptions::default()
     };
     let plan = build_abort_plan(None, true, StreamSelection::Both, &opts);
-    let target = TestChannels {
-        stdout: &out,
-        stderr: &err,
-        merge_stderr: false,
-    };
     let started = Instant::now();
-    let outcome = run_wait_loop(&target, &plan, &opts, CancellationToken::new()).await;
+    let outcome = run_on_channels_with_plan(&out, &err, &plan, &opts).await;
     assert_eq!(outcome.wait_reason, "aborted_on_error");
     assert!(
         started.elapsed() < Duration::from_millis(1_000),
@@ -940,39 +933,6 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
     use crate::win32::{SpawnSpec, spawn_process};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CountingTarget<'a> {
-        job: &'a JobRecord,
-        wait_calls: AtomicUsize,
-    }
-
-    impl WaitTarget for CountingTarget<'_> {
-        fn stdout(&self) -> &OutputChannel {
-            self.job.stdout()
-        }
-
-        fn stderr(&self) -> &OutputChannel {
-            self.job.stderr()
-        }
-
-        fn merge_stderr(&self) -> bool {
-            self.job.merge_stderr()
-        }
-
-        fn is_running(&self) -> bool {
-            WaitTarget::is_running(self.job)
-        }
-
-        fn wait_event(
-            &self,
-            wait_ms: u64,
-            cancel: &CancellationToken,
-            observed: OutputSnapshot,
-        ) -> impl Future<Output = ()> + Send {
-            self.wait_calls.fetch_add(1, Ordering::Relaxed);
-            self.job.wait_event(wait_ms, cancel, observed)
-        }
-    }
 
     let ping_exe = system_exe("ping.exe");
     assert!(ping_exe.is_file(), "ping.exe must exist");
@@ -1157,25 +1117,30 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
             fallback: legacy_fallback_encoding(),
         },
     };
-    let counting = CountingTarget {
-        job: &job,
-        wait_calls: AtomicUsize::new(0),
-    };
-    let both_res = run_wait_loop(
-        &counting,
+    let wait_calls = AtomicUsize::new(0);
+    let job_ref: &JobRecord = &job;
+    let both_res = run_wait_loop_with(
+        WaitStreams::from_job(job_ref),
         &both_plan,
         &WaitOptions {
             wait_ms: 5_000,
             ..WaitOptions::default()
         },
         CancellationToken::new(),
+        || job_ref.is_running(),
+        |wait_ms, cancel, observed| {
+            wait_calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                wait_for_job_event_since(job_ref, wait_ms, &cancel, Some(observed)).await;
+            }
+        },
     )
     .await;
     assert_eq!(both_res.wait_reason, "matched");
     let bm = both_res.matched.expect("stderr ready match");
     assert_eq!(bm.stream, "stderr");
     assert_eq!(bm.text, "READY_ON_STDERR");
-    let wait_calls = counting.wait_calls.load(Ordering::Relaxed);
+    let wait_calls = wait_calls.load(Ordering::Relaxed);
     assert!(
         wait_calls <= 4,
         "expected minimal wait_event calls with capped stdout, got {wait_calls}"

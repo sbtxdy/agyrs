@@ -2,16 +2,15 @@
 //! failure diagnostics, compact-screen log retention (1024..=9800 B, plugin default 9216 B),
 //! and silence/prompt reporting.
 
+mod deferred_log;
 mod handoff_hint;
 mod redact;
 mod screen_fit;
 
+pub use deferred_log::DeferredScreenLog;
+pub(in crate::session) use deferred_log::{BatchRefitContext, build_fit_read_hint};
 pub(in crate::session) use redact::redact_exec_outcome;
-pub use screen_fit::DeferredScreenLog;
-pub(in crate::session) use screen_fit::{
-    BatchRefitContext, MIN_FIT_BUDGET, build_hint_for_log, captured_streams,
-    render_head_tail_streams,
-};
+pub(in crate::session) use screen_fit::{render_head_tail_streams, search_head_tail_fit};
 
 use crate::exec::{
     ExecOptions, ExitSnapshot, KillReason, ProcessHandle, diagnose_handle_failure_hint,
@@ -28,13 +27,16 @@ use crate::session::admission::{AdmittedLaunch, elapsed_ms_since};
 use crate::session::foreground::ForegroundRunOpts;
 use crate::session::outcomes::{ExecOutcome, PreviewOverlap};
 use crate::session::validate::ExecuteRequest;
-use crate::session::verify_compact::apply_verify_compact;
+use crate::session::verify_compact::{
+    SummaryKind, apply_output_digest, apply_verify_compact, shrink_summary_to_budget,
+};
 use crate::shared::limits::{FAILURE_TAIL_BYTES, FOREGROUND_MS, OUTPUT_CAP_BYTES};
 use crate::shared::settings::configured_preview_bytes;
+use deferred_log::{DeferredScreenSpec, ScreenFitState, captured_streams, retain_completed_log};
 use handoff_hint::{HandoffHintArgs, build_handoff_hint};
 use screen_fit::{
-    DeferredScreenSpec, exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
-    retain_completed_log, shrink_non_head_outcome_to_budget, tighten_handoff_to_compact_screen,
+    exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
+    shrink_non_head_outcome_to_budget, tighten_handoff_to_compact_screen,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -88,10 +90,7 @@ pub(in crate::session) fn active_streams(merge_stderr: bool) -> &'static [&'stat
     }
 }
 
-pub(in crate::session) fn stream_channel<'a>(
-    handle: &'a ProcessHandle,
-    stream: &str,
-) -> &'a OutputChannel {
+pub(super) fn stream_channel<'a>(handle: &'a ProcessHandle, stream: &str) -> &'a OutputChannel {
     if stream == "stdout" {
         handle.stdout()
     } else {
@@ -254,8 +253,7 @@ pub(crate) fn assemble_completed_result(
     let mut head_next_offsets: (Option<u64>, Option<u64>) = (None, None);
     let mut clipped_starts: (Option<u64>, Option<u64>) = (None, None);
     let mut overlap = PreviewOverlap::default();
-    let mut used_verify_compact = false;
-    let mut used_digest = false;
+    let mut compacted_summary: Option<SummaryKind> = None;
 
     if !one_shot && ctx.omit_passing_output() && !failed {
         let head_budget = preview_budget.clamp(1, OUTPUT_CAP_BYTES) as u64;
@@ -276,19 +274,13 @@ pub(crate) fn assemble_completed_result(
         .applies(failed || snapshot.killed_by.is_some())
         && apply_verify_compact(handle, snapshot, ctx, &mut outcome)
     {
-        used_verify_compact = true;
+        compacted_summary = Some(SummaryKind::VerifySummary);
         unread_streams = captured_streams(handle);
-        any_truncated |= unread_streams
-            .iter()
-            .any(|&s| stream_channel(handle, s).total_bytes() > 0);
-    } else if options.digest == Some(true)
-        && crate::session::verify_compact::apply_output_digest(handle, ctx, &mut outcome)
-    {
-        used_digest = true;
+        any_truncated |= !unread_streams.is_empty();
+    } else if options.digest == Some(true) && apply_output_digest(handle, ctx, &mut outcome) {
+        compacted_summary = Some(SummaryKind::Digest);
         unread_streams = captured_streams(handle);
-        any_truncated |= unread_streams
-            .iter()
-            .any(|&s| stream_channel(handle, s).total_bytes() > 0);
+        any_truncated |= !unread_streams.is_empty();
     } else if line_selection {
         for &stream in streams {
             let ch = stream_channel(handle, stream);
@@ -402,8 +394,7 @@ pub(crate) fn assemble_completed_result(
 
         let use_head_offsets = !line_selection
             && !omit_passing
-            && !used_verify_compact
-            && !used_digest
+            && compacted_summary.is_none()
             && options.tail_bytes.is_none();
 
         if !unread_streams.is_empty() {
@@ -424,8 +415,7 @@ pub(crate) fn assemble_completed_result(
         }
 
         let captured = captured_streams(handle);
-        let mut fitted_within_screen = true;
-        let mut was_fitted_for_screen = false;
+        let mut screen_fit = ScreenFitState::Unchanged;
         let mut fit_unread_streams: Vec<&'static str> = Vec::new();
         let allow_in_place_screen_fit = ctx.req.compact != Some(false);
         if allow_in_place_screen_fit
@@ -444,10 +434,10 @@ pub(crate) fn assemble_completed_result(
                     &mut head_next_offsets,
                 )
             {
-                was_fitted_for_screen = true;
+                screen_fit = ScreenFitState::FittedHeadTail;
                 fit_unread_streams = gap_unread;
             } else {
-                fitted_within_screen = false;
+                screen_fit = ScreenFitState::FallbackRetained;
                 retain_completed_log(
                     handle,
                     ctx,
@@ -457,13 +447,8 @@ pub(crate) fn assemble_completed_result(
                     (Some(0), Some(0)),
                     clipped_starts,
                 );
-                if used_verify_compact {
-                    crate::session::verify_compact::shrink_verify_summary_to_budget(
-                        &mut outcome,
-                        budget,
-                    );
-                } else if used_digest {
-                    crate::session::verify_compact::shrink_digest_to_budget(&mut outcome, budget);
+                if let Some(kind) = compacted_summary {
+                    shrink_summary_to_budget(&mut outcome, kind, budget);
                 } else {
                     shrink_non_head_outcome_to_budget(&mut outcome, ctx, budget);
                 }
@@ -482,8 +467,7 @@ pub(crate) fn assemble_completed_result(
                 snapshot,
                 DeferredScreenSpec {
                     use_head_offsets,
-                    fitted_within_screen,
-                    was_fitted_for_screen,
+                    screen_fit,
                     preview_budget,
                     head_next_offsets,
                     clipped_starts,
@@ -677,7 +661,7 @@ mod tests {
     use crate::exec::{LaunchRequest, Runtime, launch};
     use crate::jobs::{AuditTarget, JobMode, JobRegistration, RegistryLimits};
     use chrono::Utc;
-    use screen_fit::{deferred_head_offset, effective_head_end_offset};
+    use deferred_log::{deferred_head_offset, effective_head_end_offset};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use tokio_util::sync::CancellationToken;

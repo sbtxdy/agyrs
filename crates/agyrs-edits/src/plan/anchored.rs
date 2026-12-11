@@ -1,12 +1,8 @@
 //! Anchored range replacement (`end_target`) and line insertion (`insert: before | after`).
 
-use crate::plan::closest_region::{
-    MAX_NEARBY_LINES, find_closest_region_inline_diff, find_closest_region_snippet,
-    format_nearby_lines,
-};
+use crate::plan::closest_region::{TargetMissHintContext, build_target_miss_hint};
 use crate::plan::diagnostics::{
-    clip_chars_with_ellipsis, detect_eof_trailing_newline_mismatch_hint,
-    detect_whitespace_mismatch, format_ambiguous_match_snippets, get_content_line_count,
+    clip_chars_with_ellipsis, format_ambiguous_match_snippets, get_content_line_count,
     get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
@@ -132,6 +128,17 @@ fn format_anchor_hit_lines(
         .join(", ")
 }
 
+fn format_outside_anchor_hint(target_label: &str, symbol: Option<&str>, hit_lines: &str) -> String {
+    match symbol {
+        Some(sym) => format!(
+            " {target_label} found outside symbol '{sym}' at {hit_lines} — adjust or omit 'symbol'."
+        ),
+        None => format!(
+            " {target_label} found at {hit_lines} — adjust start_line/end_line or omit them."
+        ),
+    }
+}
+
 fn build_anchored_miss_hint(
     doc: &AnchoredDoc<'_>,
     norm_target: &str,
@@ -139,7 +146,8 @@ fn build_anchored_miss_hint(
     search_end: usize,
 ) -> String {
     let has_range = search_start > 1 || search_end < doc.line_count;
-    let (win_start, win_end) = if search_start <= search_end && search_start <= doc.line_count {
+    let (window_start, window_end) = if search_start <= search_end && search_start <= doc.line_count
+    {
         get_line_window_offsets(
             doc.content,
             doc.line_starts,
@@ -150,94 +158,19 @@ fn build_anchored_miss_hint(
     } else {
         (doc.content.len(), doc.content.len())
     };
-    let ws_match = if !doc.ignore_indentation {
-        detect_whitespace_mismatch(
-            doc.content,
-            norm_target,
-            win_start,
-            win_end,
-            has_range,
-            doc.line_starts,
-        )
-    } else {
-        None
-    };
-    let ws_hint = ws_match
-        .as_ref()
-        .map(|h| format!("\n  {}", h.message))
-        .unwrap_or_default();
-    let eof_nl_hint = detect_eof_trailing_newline_mismatch_hint(
-        doc.content,
+    build_target_miss_hint(TargetMissHintContext {
+        content: doc.content,
+        line_starts: doc.line_starts,
+        line_count: doc.line_count,
         norm_target,
-        win_start,
-        win_end,
-        doc.has_symbol,
-    )
-    .map(|h| format!("\n  Hint: {h}"))
-    .unwrap_or_default();
-
-    if !has_range {
-        let snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
-        return format!("{ws_hint}{snippet}{eof_nl_hint}");
-    }
-
-    if let Some(ws) = ws_match.as_ref().filter(|m| m.outside_range) {
-        let inline_diff = find_closest_region_inline_diff(
-            doc.content,
-            norm_target,
-            Some(ws.start_line),
-            Some(ws.end_line),
-        );
-        let nearby = format_nearby_lines(
-            doc.content,
-            Some(ws.start_line),
-            Some(ws.end_line),
-            &inline_diff,
-        );
-        return format!("{ws_hint}{nearby}{eof_nl_hint}");
-    }
-
-    if doc.line_count == 0 {
-        return format!("{ws_hint}{eof_nl_hint}");
-    }
-    if search_start > doc.line_count {
-        let mut snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
-        if snippet.is_empty() {
-            snippet = format_nearby_lines(
-                doc.content,
-                Some(doc.line_count.saturating_sub(5).max(1)),
-                Some(doc.line_count),
-                "",
-            );
-        }
-        return format!("{ws_hint}{snippet}{eof_nl_hint}");
-    }
-
-    let eff_end = search_end.min(doc.line_count);
-    if eff_end.saturating_sub(search_start) + 1 > MAX_NEARBY_LINES - 4 {
-        let mut snippet = find_closest_region_snippet(
-            doc.content,
-            norm_target,
-            Some(search_start),
-            Some(eff_end),
-        );
-        if snippet.is_empty() {
-            snippet = find_closest_region_snippet(doc.content, norm_target, None, None);
-        }
-        if snippet.is_empty() {
-            snippet = format_nearby_lines(doc.content, Some(search_start), Some(eff_end), "");
-        }
-        return format!("{ws_hint}{snippet}{eof_nl_hint}");
-    }
-
-    let inline_diff = find_closest_region_inline_diff(
-        doc.content,
-        norm_target,
-        Some(search_start),
-        Some(eff_end),
-    );
-    let nearby = format_nearby_lines(doc.content, Some(search_start), Some(eff_end), &inline_diff);
-    format!("{ws_hint}{nearby}{eof_nl_hint}")
+        window_start,
+        window_end,
+        search_start,
+        search_end,
+        has_range,
+        ignore_indentation: doc.ignore_indentation,
+        has_symbol: doc.has_symbol,
+    })
 }
 
 fn build_anchored_range_span(
@@ -416,14 +349,7 @@ pub(crate) fn match_anchored_range_hunk(
         };
         let hint = if !global_hits.is_empty() {
             let hit_lines = format_anchor_hit_lines(&global_hits, s_len, "L", 5);
-            match ctx.hunk.symbol.as_deref() {
-                Some(sym) => format!(
-                    " start target found outside symbol '{sym}' at {hit_lines} — adjust or omit 'symbol'."
-                ),
-                None => format!(
-                    " start target found at {hit_lines} — adjust start_line/end_line or omit them."
-                ),
-            }
+            format_outside_anchor_hint("start target", ctx.hunk.symbol.as_deref(), &hit_lines)
         } else {
             build_anchored_miss_hint(&doc, ctx.norm_target, win_start, win_end)
         };
@@ -484,14 +410,7 @@ pub(crate) fn match_anchored_range_hunk(
         };
         let hint = if !forward_hits.is_empty() {
             let hit_lines = format_anchor_hit_lines(&forward_hits, e_len, "L", 5);
-            match ctx.hunk.symbol.as_deref() {
-                Some(sym) => format!(
-                    " end_target found outside symbol '{sym}' at {hit_lines} — adjust or omit 'symbol'."
-                ),
-                None => format!(
-                    " end_target found at {hit_lines} — adjust start_line/end_line or omit them."
-                ),
-            }
+            format_outside_anchor_hint("end_target", ctx.hunk.symbol.as_deref(), &hit_lines)
         } else {
             build_anchored_miss_hint(&doc, &norm_end_target, min_end_block_start, win_end)
         };

@@ -196,8 +196,7 @@ impl WorkspaceEngine {
             target_dir.to_path_buf(),
         ));
         if let Some(existing) = self.find_tracked_ancestor(&lex)
-            && (repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
-                || !existing.read_state().has_symlinks)
+            && existing.accepts_lexical_ancestor(&lex)
         {
             return existing.root.clone();
         }
@@ -348,8 +347,7 @@ impl WorkspaceEngine {
             path.to_path_buf(),
         ));
         if let Some(existing) = self.find_tracked_ancestor(&lex)
-            && (repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
-                || !existing.read_state().has_symlinks)
+            && existing.accepts_lexical_ancestor(&lex)
         {
             existing.touch(self.registry.next_tick());
             return Some(existing);
@@ -380,10 +378,7 @@ impl WorkspaceEngine {
         ));
         let repo = self
             .find_tracked_ancestor(&lex)
-            .filter(|existing| {
-                repo::abs_lookup_key(&lex) == repo::abs_lookup_key(&existing.root)
-                    || !existing.read_state().has_symlinks
-            })
+            .filter(|existing| existing.accepts_lexical_ancestor(&lex))
             .or_else(|| self.find_tracked_ancestor(&canonicalize_best_effort(path)))?;
         if !repo.has_watcher_or_needs_restart() {
             return None;

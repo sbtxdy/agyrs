@@ -2,12 +2,8 @@
 //! classifies JSON, NDJSON, delimited/aligned tables, Markdown/TOML/YAML outlines, and long logs,
 //! rendering a bounded skeleton while preserving the full raw stream behind `log_id`.
 
-use super::ansi::strip_ansi;
 use super::channel::OutputChannel;
-use super::compact::{
-    CapturedStream, DEFAULT_VERIFY_SUMMARY_BYTES, MIN_VERIFY_SUMMARY_BYTES, capture_stream,
-    coverage_note, shrink_verify_summary_with,
-};
+use super::compact::{capture_stream_pair, coverage_note, fit_summary_to_screen_budget};
 use super::digest_outline::{clip_row, render_text_digest, try_render_outline};
 use super::encoding::StreamEncoding;
 use super::sanitize::{collapse_bare_cr, has_bare_cr};
@@ -63,79 +59,32 @@ pub fn classify_and_digest(raw: &str, max_bytes: usize) -> (DigestKind, String) 
 /// `measure_wire_len` just like `compact_channels_to_budget`.
 pub fn digest_channels_to_budget(
     args: &DigestChannelsArgs<'_>,
-    mut measure_wire_len: impl FnMut(&str) -> usize,
+    measure_wire_len: impl FnMut(&str) -> usize,
 ) -> Option<String> {
-    let stdout_raw = if args.include_stdout {
-        capture_digest_stream(args.stdout, args.encoding, args.strip_ansi)
-    } else {
-        CapturedStream::default()
-    };
-    let stderr_raw = if args.merge_stderr || !args.include_stderr {
-        CapturedStream::default()
-    } else {
-        capture_digest_stream(args.stderr, args.encoding, args.strip_ansi)
-    };
+    let (stdout_raw, stderr_raw) = capture_stream_pair(
+        args.stdout,
+        args.stderr,
+        args.include_stdout,
+        !args.merge_stderr && args.include_stderr,
+        args.encoding,
+        args.strip_ansi,
+    );
     if stdout_raw.text.is_empty() && stderr_raw.text.is_empty() {
         return None;
     }
-
-    let initial_cap = match args.screen_budget {
-        Some(budget) => {
-            let upper = budget.saturating_sub(384).max(MIN_VERIFY_SUMMARY_BYTES);
-            ((budget * 70) / 100).clamp(MIN_VERIFY_SUMMARY_BYTES, upper)
-        }
-        None => DEFAULT_VERIFY_SUMMARY_BYTES,
-    };
-
     let coverage = coverage_note(&stdout_raw, &stderr_raw);
-    let render = |max_bytes: usize| -> String {
-        let mut body = render_dual_digest(
-            &stdout_raw.text,
-            &stderr_raw.text,
-            max_bytes.saturating_sub(coverage.len()),
-        );
-        body.insert_str(0, &coverage);
-        body
-    };
-
-    let mut summary = render(initial_cap);
-    if let Some(budget) = args.screen_budget {
-        let target_envelope = budget.saturating_sub(384).max(MIN_VERIFY_SUMMARY_BYTES);
-        let mut probe_cap = initial_cap;
-        for _ in 0..3 {
-            let wire_len = measure_wire_len(&summary);
-            if wire_len <= target_envelope || probe_cap <= MIN_VERIFY_SUMMARY_BYTES {
-                break;
-            }
-            let ratio = target_envelope as f64 / wire_len.max(1) as f64;
-            probe_cap = ((probe_cap as f64) * ratio * 0.90)
-                .floor()
-                .max(MIN_VERIFY_SUMMARY_BYTES as f64) as usize;
-            summary = render(probe_cap);
-        }
-    }
-    Some(summary)
-}
-
-/// Secondary UTF-8 safe budget trim for `digest` after metadata fields have been attached.
-pub fn shrink_digest_with(
-    digest: &str,
-    budget: usize,
-    measure_wire_len: impl FnMut(Option<&str>) -> usize,
-) -> Option<Option<String>> {
-    shrink_verify_summary_with(digest, budget, measure_wire_len)
-}
-
-fn capture_digest_stream(
-    ch: &OutputChannel,
-    encoding: Option<StreamEncoding>,
-    strip: bool,
-) -> CapturedStream {
-    let mut captured = capture_stream(ch, encoding);
-    if strip {
-        captured.text = strip_ansi(&captured.text);
-    }
-    captured
+    fit_summary_to_screen_budget(
+        args.screen_budget,
+        &coverage,
+        |max_bytes| {
+            Some(render_dual_digest(
+                &stdout_raw.text,
+                &stderr_raw.text,
+                max_bytes,
+            ))
+        },
+        measure_wire_len,
+    )
 }
 
 fn render_dual_digest(stdout_raw: &str, stderr_raw: &str, max_bytes: usize) -> String {

@@ -1,10 +1,10 @@
 //! Lazy LSP-backed semantic tools (`rename_symbol`, `diagnostics`, `semantic_refs`, `lsp_status`)
 //! with Tree-sitter fallbacks and CAS-atomic write execution via `EditServices`.
 
-pub(crate) use crate::lsp_pos::resolve_pos0;
+use crate::lsp_pos::resolve_pos0;
 use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
 use agyrs_analyze::run_symbol_refs;
-use agyrs_core::args::parse_maybe_json_array;
+use agyrs_core::args::{HOST_TOP_LEVEL_EXTRA_KEYS, parse_maybe_json_array};
 use agyrs_core::budget::truncate_with_char_notice;
 use agyrs_core::encoding::{BoundedTextRead, RequestedEncoding, read_text_file_bounded};
 use agyrs_core::paths::{
@@ -12,8 +12,11 @@ use agyrs_core::paths::{
 };
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::{LspDiagnostic, LspDiagnosticSeverity, LspLanguage, LspManager};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Display;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,88 +29,72 @@ const DEFAULT_DIAG_RESULTS: usize = 60;
 const DEFAULT_REFS_RESULTS: usize = 60;
 const MAX_RESULTS_CEILING: usize = 200;
 
-pub(crate) fn reject_unknown(
-    obj: &Map<String, Value>,
-    allowed: &[&str],
+pub(crate) fn trim_opt_str(val: Option<&str>) -> Option<String> {
+    val.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+pub(crate) fn deserialize_trimmed_opt_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(trim_opt_str(opt.as_deref()))
+}
+
+pub(crate) fn deserialize_null_default_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_null_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+pub(crate) fn check_range<T: Copy + Ord + Display>(
+    val: Option<T>,
+    key: &str,
+    min: T,
+    max: T,
+) -> Result<Option<T>, String> {
+    if let Some(v) = val
+        && !(min..=max).contains(&v)
+    {
+        return Err(format!("Error: '{key}' must be between {min} and {max}."));
+    }
+    Ok(val)
+}
+
+pub(crate) fn deserialize_lsp_args<T: DeserializeOwned>(
+    mut args: Value,
     tool: &str,
-) -> Result<(), String> {
-    for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(format!("Error: unknown field '{key}' for {tool}."));
-        }
+) -> Result<T, ToolOutput> {
+    let Some(obj) = args.as_object_mut() else {
+        return Err(ToolOutput::err(format!(
+            "Error: {tool} arguments must be a JSON object."
+        )));
+    };
+    for key in HOST_TOP_LEVEL_EXTRA_KEYS {
+        obj.remove(*key);
     }
-    Ok(())
+    serde_json::from_value::<T>(args)
+        .map_err(|err| ToolOutput::err(format!("Error: invalid {tool} arguments: {err}")))
 }
 
-pub(crate) fn opt_str<'a>(
-    obj: &'a Map<String, Value>,
-    key: &str,
-) -> Result<Option<&'a str>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed))
-            }
-        }
-        Some(_) => Err(format!("Error: '{key}' must be a string.")),
-    }
-}
-
-pub(crate) fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
-    opt_str(obj, key)?.ok_or_else(|| format!("Error: '{key}' must be a non-empty string."))
-}
-
-pub(crate) fn opt_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(format!("Error: '{key}' must be a boolean.")),
-    }
-}
-
-pub(crate) fn opt_usize(
-    obj: &Map<String, Value>,
-    key: &str,
-    min: usize,
-    max: usize,
-) -> Result<Option<usize>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) if n.as_u64().is_some() => {
-            let v = usize::try_from(n.as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
-            if v < min || v > max {
-                return Err(format!("Error: '{key}' must be between {min} and {max}."));
-            }
-            Ok(Some(v))
-        }
-        Some(_) => Err(format!("Error: '{key}' must be an integer.")),
-    }
-}
-
-pub(crate) fn opt_u64(
-    obj: &Map<String, Value>,
-    key: &str,
-    min: u64,
-    max: u64,
-) -> Result<Option<u64>, String> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) if n.as_u64().is_some() => {
-            let v = n.as_u64().unwrap_or(0);
-            if v < min || v > max {
-                return Err(format!("Error: '{key}' must be between {min} and {max}."));
-            }
-            Ok(Some(v))
-        }
-        Some(_) => Err(format!("Error: '{key}' must be an integer.")),
-    }
-}
-
-pub(crate) fn read_text_for_lsp(path: &Path) -> Result<String, String> {
+fn read_text_for_lsp(path: &Path) -> Result<String, String> {
     match read_text_file_bounded(path, MAX_READ_BYTES_FOR_LSP, RequestedEncoding::Auto, false) {
         Ok(BoundedTextRead::Ok(decoded)) => Ok(decoded.raw_content),
         Ok(BoundedTextRead::TooLarge(_)) => Err(format!(
@@ -123,15 +110,28 @@ pub(crate) fn read_text_for_lsp(path: &Path) -> Result<String, String> {
     }
 }
 
-fn is_path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+fn find_owning_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
     let canon = canonicalize_best_effort(path);
-    roots.iter().any(|root| {
+    roots.iter().find_map(|root| {
         let canon_root = canonicalize_best_effort(root);
-        canon == canon_root || rel_posix_under(&canon_root, &canon).is_some()
+        (canon == canon_root || rel_posix_under(&canon_root, &canon).is_some())
+            .then_some(root.as_path())
     })
 }
 
-fn build_allowed_roots(cwd: &Path, client_workspace_roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn find_owning_boundary_root<'a>(
+    abs_file: &Path,
+    allowed_roots: &'a [PathBuf],
+    fallback: &'a Path,
+) -> &'a Path {
+    find_owning_root(abs_file, allowed_roots).unwrap_or(fallback)
+}
+
+fn is_path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    find_owning_root(path, roots).is_some()
+}
+
+pub(crate) fn build_allowed_roots(cwd: &Path, client_workspace_roots: &[PathBuf]) -> Vec<PathBuf> {
     let sibling_roots = sibling_workspace_roots(cwd, client_workspace_roots);
     let mut allowed_roots = Vec::with_capacity(1 + sibling_roots.len());
     allowed_roots.push(cwd.to_path_buf());
@@ -150,7 +150,7 @@ fn resolve_path_in_allowed_roots<'a>(
             if is_full_abs_path(raw)
                 && let Some(found) = allowed_roots
                     .iter()
-                    .skip(1)
+                    .filter(|root| root.as_path() != cwd)
                     .find_map(|root| resolve_checked_path(raw, root).ok())
             {
                 found
@@ -159,26 +159,59 @@ fn resolve_path_in_allowed_roots<'a>(
             }
         }
     };
-    let canon = canonicalize_best_effort(&abs);
-    let boundary = allowed_roots
-        .iter()
-        .find(|root| {
-            let canon_root = canonicalize_best_effort(root);
-            canon == canon_root || rel_posix_under(&canon_root, &canon).is_some()
-        })
-        .map_or(cwd, PathBuf::as_path);
+    let boundary = find_owning_boundary_root(&abs, allowed_roots, cwd);
     Ok((abs, boundary))
 }
 
-async fn await_with_cancel<T>(
+pub(crate) struct LspTargetPos<'a> {
+    pub(crate) line: Option<usize>,
+    pub(crate) character: Option<usize>,
+    pub(crate) symbol: Option<&'a str>,
+}
+
+pub(crate) struct ResolvedLspTarget<'a> {
+    pub(crate) abs_path: PathBuf,
+    pub(crate) boundary_root: &'a Path,
+    pub(crate) source_text: String,
+    pub(crate) pos0: (u32, u32),
+    pub(crate) detected_symbol: Option<String>,
+}
+
+pub(crate) fn resolve_lsp_target<'a>(
+    raw_path: &str,
+    cwd: &'a Path,
+    allowed_roots: &'a [PathBuf],
+    pos: LspTargetPos<'_>,
+    analyzer: &dyn AstAnalyzer,
+) -> Result<ResolvedLspTarget<'a>, String> {
+    let (abs_path, boundary_root) = resolve_path_in_allowed_roots(raw_path, cwd, allowed_roots)?;
+    let source_text = read_text_for_lsp(&abs_path)?;
+    let (pos0, detected_symbol) = resolve_pos0(
+        &abs_path,
+        &source_text,
+        pos.line,
+        pos.character,
+        pos.symbol,
+        analyzer,
+    )?;
+    Ok(ResolvedLspTarget {
+        abs_path,
+        boundary_root,
+        source_text,
+        pos0,
+        detected_symbol,
+    })
+}
+
+pub(crate) async fn await_with_cancel<T>(
     fut: impl Future<Output = T>,
     cancel: Option<&CancellationToken>,
-    what: &str,
+    cancel_message: &str,
 ) -> Result<T, ToolOutput> {
     if let Some(token) = cancel {
         tokio::select! {
             biased;
-            () = token.cancelled() => Err(ToolOutput::err(format!("Cancelled while waiting for {what}."))),
+            () = token.cancelled() => Err(ToolOutput::err(cancel_message)),
             res = fut => Ok(res),
         }
     } else {
@@ -222,16 +255,48 @@ fn severity_passes(actual: LspDiagnosticSeverity, min_sev: Option<LspDiagnosticS
     }
 }
 
-fn collect_diag_paths(obj: &Map<String, Value>) -> Result<Vec<String>, String> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticsArgs {
+    #[serde(default, rename = "cwd")]
+    _cwd: Option<Value>,
+    #[serde(default, rename = "action")]
+    _action: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    file: Option<String>,
+    #[serde(default)]
+    paths: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    severity: Option<String>,
+    #[serde(default)]
+    max_results: Option<usize>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+struct ParsedDiagnosticsArgs {
+    paths: Vec<String>,
+    min_sev: Option<LspDiagnosticSeverity>,
+    max_results: usize,
+    max_chars: Option<usize>,
+}
+
+fn collect_diag_paths(
+    path: Option<String>,
+    file: Option<String>,
+    paths: Option<Value>,
+) -> Result<Vec<String>, String> {
     let mut raw_list = Vec::new();
-    if let Some(p) = opt_str(obj, "path")? {
-        raw_list.push(p.to_string());
+    if let Some(p) = path {
+        raw_list.push(p);
     }
-    if let Some(p) = opt_str(obj, "file")? {
-        raw_list.push(p.to_string());
+    if let Some(p) = file {
+        raw_list.push(p);
     }
-    if let Some(arr_val) = obj.get("paths").filter(|v| !v.is_null()) {
-        let items = parse_maybe_json_array(Some(arr_val))
+    if let Some(arr_val) = paths.filter(|v| !v.is_null()) {
+        let items = parse_maybe_json_array(Some(&arr_val))
             .map_err(|_| "Error: 'paths' must be an array of file path strings.".to_string())?;
         for item in items {
             let s = item
@@ -260,6 +325,23 @@ fn collect_diag_paths(obj: &Map<String, Value>) -> Result<Vec<String>, String> {
     Ok(unique)
 }
 
+fn parse_diagnostics_args(args: Value) -> Result<ParsedDiagnosticsArgs, ToolOutput> {
+    let raw: DiagnosticsArgs = deserialize_lsp_args(args, "diagnostics")?;
+    let paths = collect_diag_paths(raw.path, raw.file, raw.paths).map_err(ToolOutput::err)?;
+    let min_sev = parse_severity_filter(raw.severity.as_deref()).map_err(ToolOutput::err)?;
+    let max_results = check_range(raw.max_results, "max_results", 1, MAX_RESULTS_CEILING)
+        .map_err(ToolOutput::err)?
+        .unwrap_or(DEFAULT_DIAG_RESULTS);
+    let max_chars =
+        check_range(raw.max_chars, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
+    Ok(ParsedDiagnosticsArgs {
+        paths,
+        min_sev,
+        max_results,
+        max_chars,
+    })
+}
+
 fn format_lsp_diag(rel: &str, d: &LspDiagnostic) -> String {
     let mut tags = vec![d.severity.as_str().to_string()];
     if let Some(src) = d.source.as_deref().filter(|s| !s.is_empty()) {
@@ -275,11 +357,6 @@ fn format_lsp_diag(rel: &str, d: &LspDiagnostic) -> String {
         tags.join(" "),
         d.message.lines().next().unwrap_or("")
     )
-}
-
-fn require_obj<'a>(args: &'a Value, tool: &str) -> Result<&'a Map<String, Value>, ToolOutput> {
-    args.as_object()
-        .ok_or_else(|| ToolOutput::err(format!("Error: {tool} arguments must be a JSON object.")))
 }
 
 pub async fn run_diagnostics_tool(
@@ -313,26 +390,12 @@ async fn run_diagnostics_inner(
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
 ) -> Result<ToolOutput, ToolOutput> {
-    const ALLOWED: &[&str] = &[
-        "cwd",
-        "path",
-        "file",
-        "paths",
-        "severity",
-        "max_results",
-        "max_chars",
-        "action",
-    ];
-    let obj = require_obj(&args, "diagnostics")?;
-    reject_unknown(obj, ALLOWED, "diagnostics").map_err(ToolOutput::err)?;
-    let paths = collect_diag_paths(obj).map_err(ToolOutput::err)?;
-    let min_sev = opt_str(obj, "severity")
-        .and_then(parse_severity_filter)
-        .map_err(ToolOutput::err)?;
-    let max_results = opt_usize(obj, "max_results", 1, MAX_RESULTS_CEILING)
-        .map_err(ToolOutput::err)?
-        .unwrap_or(DEFAULT_DIAG_RESULTS);
-    let max_chars = opt_usize(obj, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
+    let ParsedDiagnosticsArgs {
+        paths,
+        min_sev,
+        max_results,
+        max_chars,
+    } = parse_diagnostics_args(args)?;
 
     let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
     let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
@@ -347,7 +410,7 @@ async fn run_diagnostics_inner(
         let diag_res = await_with_cancel(
             LspManager::global().diagnostics_for_file(&abs, boundary_root, Some(timeout_budget)),
             cancel.as_ref(),
-            "LSP diagnostics",
+            "Cancelled while waiting for LSP diagnostics.",
         )
         .await?;
         match diag_res {
@@ -435,6 +498,46 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticRefsArgs {
+    #[serde(default, rename = "cwd")]
+    _cwd: Option<Value>,
+    #[serde(default, rename = "action")]
+    _action: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<usize>,
+    #[serde(default)]
+    character: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    symbol: Option<String>,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_default_true"
+    )]
+    include_declaration: bool,
+    #[serde(default)]
+    max_results: Option<usize>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+    #[serde(default)]
+    paths: Option<Value>,
+    #[serde(default)]
+    def_file: Option<Value>,
+    #[serde(default)]
+    exclude_tests: Option<Value>,
+}
+
+fn parse_semantic_refs_args(args: Value) -> Result<SemanticRefsArgs, ToolOutput> {
+    let raw: SemanticRefsArgs = deserialize_lsp_args(args, "semantic_refs")?;
+    check_range(raw.line, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
+    check_range(raw.max_results, "max_results", 1, MAX_RESULTS_CEILING).map_err(ToolOutput::err)?;
+    check_range(raw.max_chars, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
+    Ok(raw)
+}
+
 async fn run_semantic_refs_inner(
     args: Value,
     cwd: &Path,
@@ -443,41 +546,16 @@ async fn run_semantic_refs_inner(
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
 ) -> Result<ToolOutput, ToolOutput> {
-    const ALLOWED: &[&str] = &[
-        "cwd",
-        "path",
-        "line",
-        "character",
-        "symbol",
-        "include_declaration",
-        "max_results",
-        "max_chars",
-        "paths",
-        "def_file",
-        "exclude_tests",
-        "action",
-    ];
-    let obj = require_obj(&args, "semantic_refs")?;
-    reject_unknown(obj, ALLOWED, "semantic_refs").map_err(ToolOutput::err)?;
-    let raw_path = opt_str(obj, "path").map_err(ToolOutput::err)?;
-    let line = opt_usize(obj, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
-    let character = opt_usize(obj, "character", 0, usize::MAX).map_err(ToolOutput::err)?;
-    let symbol = opt_str(obj, "symbol")
-        .map_err(ToolOutput::err)?
-        .map(str::to_string);
-    let include_decl = opt_bool(obj, "include_declaration")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(true);
-    let max_results = opt_usize(obj, "max_results", 1, MAX_RESULTS_CEILING)
-        .map_err(ToolOutput::err)?
-        .unwrap_or(DEFAULT_REFS_RESULTS);
-    let max_chars = opt_usize(obj, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
-
+    let parsed = parse_semantic_refs_args(args)?;
+    let max_results = parsed.max_results.unwrap_or(DEFAULT_REFS_RESULTS);
     let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
-    let single_paths_target: Option<String> = raw_path
+    let single_paths_target: Option<String> = parsed
+        .path
         .is_none()
         .then(|| {
-            obj.get("paths")
+            parsed
+                .paths
+                .as_ref()
                 .and_then(|v| parse_maybe_json_array(Some(v)).ok())
                 .filter(|arr| arr.len() == 1)
                 .and_then(|arr| {
@@ -489,40 +567,38 @@ async fn run_semantic_refs_inner(
                 })
         })
         .flatten();
-    let effective_path = raw_path.or(single_paths_target.as_deref());
+    let effective_path = parsed.path.as_deref().or(single_paths_target.as_deref());
 
     let mut fallback_reason = "provide 'path' for LSP semantic references".to_string();
-    let mut resolved_symbol = symbol.clone();
+    let mut resolved_symbol = parsed.symbol;
 
     if let Some(path_str) = effective_path {
-        let (abs, boundary_root) = resolve_path_in_allowed_roots(path_str, cwd, &allowed_roots)
-            .map_err(ToolOutput::err)?;
-        let (pos0, detected_sym) = read_text_for_lsp(&abs)
-            .and_then(|text| {
-                resolve_pos0(
-                    &abs,
-                    &text,
-                    line,
-                    character,
-                    symbol.as_deref(),
-                    analyzer.as_ref(),
-                )
-            })
-            .map_err(ToolOutput::err)?;
+        let target = resolve_lsp_target(
+            path_str,
+            cwd,
+            &allowed_roots,
+            LspTargetPos {
+                line: parsed.line,
+                character: parsed.character,
+                symbol: resolved_symbol.as_deref(),
+            },
+            analyzer.as_ref(),
+        )
+        .map_err(ToolOutput::err)?;
         if resolved_symbol.is_none() {
-            resolved_symbol = detected_sym;
+            resolved_symbol = target.detected_symbol;
         }
         let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
         match await_with_cancel(
             LspManager::global().references_at(
-                &abs,
-                pos0,
-                include_decl,
-                boundary_root,
+                &target.abs_path,
+                target.pos0,
+                parsed.include_declaration,
+                target.boundary_root,
                 Some(timeout_budget),
             ),
             cancel.as_ref(),
-            "LSP semantic_refs",
+            "Cancelled while waiting for LSP semantic_refs.",
         )
         .await?
         {
@@ -562,7 +638,7 @@ async fn run_semantic_refs_inner(
                     ));
                 }
                 return Ok(ToolOutput {
-                    text: clamp_max_chars(lines_out.join("\n"), max_chars),
+                    text: clamp_max_chars(lines_out.join("\n"), parsed.max_chars),
                     is_error: false,
                     structured_content: Some(json!({
                         "mode": "lsp", "server": server_name, "total": total, "locations": loc_items,
@@ -580,19 +656,20 @@ async fn run_semantic_refs_inner(
     })?;
     let mut fallback_args = Map::new();
     fallback_args.insert("symbol".to_string(), Value::String(sym));
-    for key in ["paths", "exclude_tests"] {
-        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
-            fallback_args.insert(key.to_string(), v.clone());
-        }
+    if let Some(v) = parsed.paths.filter(|v| !v.is_null()) {
+        fallback_args.insert("paths".to_string(), v);
     }
-    if let Some(df) = obj
-        .get("def_file")
+    if let Some(v) = parsed.exclude_tests.filter(|v| !v.is_null()) {
+        fallback_args.insert("exclude_tests".to_string(), v);
+    }
+    if let Some(df) = parsed
+        .def_file
         .filter(|v| !v.is_null())
-        .or_else(|| obj.get("path").filter(|v| !v.is_null()))
+        .or_else(|| parsed.path.map(Value::String))
     {
-        fallback_args.insert("def_file".to_string(), df.clone());
+        fallback_args.insert("def_file".to_string(), df);
     }
-    if let Some(mc) = max_chars {
+    if let Some(mc) = parsed.max_chars {
         fallback_args.insert("max_chars".to_string(), json!(mc));
     }
     fallback_args.insert("max_results".to_string(), json!(max_results));
@@ -605,6 +682,19 @@ async fn run_semantic_refs_inner(
     Ok(out)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LspStatusArgs {
+    #[serde(default, rename = "cwd")]
+    _cwd: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    action: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    language: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    path: Option<String>,
+}
+
 pub async fn run_lsp_status_tool(args: Value, cwd: &Path) -> ToolOutput {
     match run_lsp_status_inner(args, cwd).await {
         Ok(out) | Err(out) => out,
@@ -612,14 +702,11 @@ pub async fn run_lsp_status_tool(args: Value, cwd: &Path) -> ToolOutput {
 }
 
 async fn run_lsp_status_inner(args: Value, cwd: &Path) -> Result<ToolOutput, ToolOutput> {
-    const ALLOWED: &[&str] = &["cwd", "action", "language", "path"];
-    let obj = require_obj(&args, "lsp_status")?;
-    reject_unknown(obj, ALLOWED, "lsp_status").map_err(ToolOutput::err)?;
-    let action = opt_str(obj, "action")
-        .map_err(ToolOutput::err)?
-        .unwrap_or("status");
-    let abs_target = opt_str(obj, "path")
-        .map_err(ToolOutput::err)?
+    let parsed: LspStatusArgs = deserialize_lsp_args(args, "lsp_status")?;
+    let action = parsed.action.as_deref().unwrap_or("status");
+    let abs_target = parsed
+        .path
+        .as_deref()
         .map(|raw| resolve_checked_path(raw, cwd))
         .transpose()
         .map_err(ToolOutput::err)?;
@@ -636,7 +723,7 @@ async fn run_lsp_status_inner(args: Value, cwd: &Path) -> Result<ToolOutput, Too
             cwd.display()
         )));
     }
-    let lang = match opt_str(obj, "language").map_err(ToolOutput::err)? {
+    let lang = match parsed.language.as_deref() {
         Some(raw) => Some(
             LspLanguage::from_str_name(raw)
                 .ok_or_else(|| ToolOutput::err(format!("Error: unknown LSP language '{raw}'.")))?,
@@ -865,5 +952,74 @@ mod tests {
         assert!(out.text.contains("is outside workspace"), "{}", out.text);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lsp_tool_dtos_reject_unknown_fields_and_preserve_null_defaults() {
+        let diag = parse_diagnostics_args(json!({
+            "path": " src/lib.rs ",
+            "file": "   ",
+            "paths": null,
+            "severity": null,
+            "max_results": null,
+            "max_chars": null,
+            "toolSummary": "Check file"
+        }))
+        .expect("diagnostics null defaults + toolSummary");
+        assert_eq!(diag.paths, vec!["src/lib.rs"]);
+        assert_eq!(diag.max_results, DEFAULT_DIAG_RESULTS);
+        assert!(diag.min_sev.is_none());
+        assert!(diag.max_chars.is_none());
+
+        let unknown_diag = parse_diagnostics_args(json!({ "path": "a.rs", "bogus": 1 }))
+            .err()
+            .expect("unknown field rejected");
+        assert!(unknown_diag.is_error);
+        assert!(
+            unknown_diag.text.contains("unknown field"),
+            "{}",
+            unknown_diag.text
+        );
+
+        let bad_range = parse_diagnostics_args(json!({ "path": "a.rs", "max_results": 0 }))
+            .err()
+            .expect("range rejected");
+        assert!(
+            bad_range.text.contains("must be between 1 and 200"),
+            "{}",
+            bad_range.text
+        );
+
+        let refs = parse_semantic_refs_args(json!({
+            "symbol": " foo ",
+            "include_declaration": null,
+            "max_results": null,
+            "toolSummary": "Find refs"
+        }))
+        .expect("semantic_refs null defaults");
+        assert!(refs.include_declaration);
+        assert_eq!(refs.symbol.as_deref(), Some("foo"));
+        assert!(refs.max_results.is_none());
+
+        let bad_line = parse_semantic_refs_args(json!({ "path": "a.rs", "line": 0 }))
+            .err()
+            .expect("line 0 rejected");
+        assert!(
+            bad_line.text.contains("must be between 1"),
+            "{}",
+            bad_line.text
+        );
+
+        let status_unknown = deserialize_lsp_args::<LspStatusArgs>(
+            json!({ "action": "status", "extra": true }),
+            "lsp_status",
+        )
+        .err()
+        .expect("lsp_status unknown field rejected");
+        assert!(
+            status_unknown.text.contains("unknown field"),
+            "{}",
+            status_unknown.text
+        );
     }
 }

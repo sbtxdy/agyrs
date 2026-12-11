@@ -4,6 +4,7 @@
 //! combined with `crate::shared::credentials::is_credential_name`.
 
 use crate::shared::credentials::is_credential_name;
+use crate::shared::shell_lex::{QuoteDialect, split_quote_aware_tokens, strip_outer_quotes};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::Regex;
 use std::borrow::Cow;
@@ -254,161 +255,16 @@ fn is_valid_env_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QuoteMode {
-    Double,
-    Single,
-    AnsiCSingle,
-}
-
 fn is_shell_separator(seg: &str) -> bool {
     matches!(seg, "&" | "&&" | "|" | "||" | ";")
 }
 
-fn is_double_quote_escape(cur: u8, next: Option<u8>, allow_backtick_escape: bool) -> bool {
-    (cur == b'\\' && matches!(next, Some(b'"' | b'\\')))
-        || (allow_backtick_escape && cur == b'`' && matches!(next, Some(b'"' | b'`')))
-}
-
-/// Split `body` into alternating `(slice, is_ws)` chunks while keeping quoted substrings
-/// (`'...'`, `$'...'`, and `"..."`) glued inside a single non-whitespace token and splitting
-/// unquoted shell command separators (`;`, `&`, `&&`, `|`, `||`) into standalone tokens.
-fn split_quote_aware_tokens(body: &str, allow_backtick_escape: bool) -> Vec<(&str, bool)> {
-    let mut segments = Vec::new();
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-            let start = i;
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-                i += 1;
-            }
-            segments.push((&body[start..i], true));
-            continue;
-        }
-        if bytes[i] == b';' {
-            segments.push((&body[i..i + 1], false));
-            i += 1;
-            continue;
-        }
-        if matches!(bytes[i], b'&' | b'|') {
-            let len = if bytes.get(i + 1) == Some(&bytes[i]) {
-                2
-            } else {
-                1
-            };
-            segments.push((&body[i..i + len], false));
-            i += len;
-            continue;
-        }
-        let start = i;
-        let mut quote: Option<QuoteMode> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            match quote {
-                Some(QuoteMode::Double) => {
-                    if is_double_quote_escape(b, bytes.get(i + 1).copied(), allow_backtick_escape) {
-                        i += 2;
-                    } else {
-                        if b == b'"' {
-                            quote = None;
-                        }
-                        i += 1;
-                    }
-                }
-                Some(QuoteMode::AnsiCSingle) => {
-                    if b == b'\\' && matches!(bytes.get(i + 1), Some(b'\'' | b'\\')) {
-                        i += 2;
-                    } else {
-                        if b == b'\'' {
-                            quote = None;
-                        }
-                        i += 1;
-                    }
-                }
-                Some(QuoteMode::Single) => {
-                    if b == b'\'' {
-                        quote = None;
-                    }
-                    i += 1;
-                }
-                None => {
-                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|') {
-                        break;
-                    }
-                    if b == b'\\' && matches!(bytes.get(i + 1), Some(b'"' | b'\'' | b'\\' | b'$')) {
-                        i += 2;
-                    } else if b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
-                        quote = Some(QuoteMode::AnsiCSingle);
-                        i += 2;
-                    } else if b == b'"' {
-                        quote = Some(QuoteMode::Double);
-                        i += 1;
-                    } else if b == b'\'' {
-                        quote = Some(QuoteMode::Single);
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-        }
-        segments.push((&body[start..i], false));
+const fn redaction_dialect(allow_backtick_escape: bool) -> QuoteDialect {
+    if allow_backtick_escape {
+        QuoteDialect::RedactionPwsh
+    } else {
+        QuoteDialect::RedactionBash
     }
-    segments
-}
-
-/// If `seg` is wholly enclosed in a single outer pair of quotes (`"..."`, `'...'`, or `$'...'`),
-/// return `(open_quote, inner, close_quote)`.
-fn strip_outer_quotes(seg: &str, allow_backtick_escape: bool) -> Option<(&str, &str, &str)> {
-    let bytes = seg.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        let end = bytes.len() - 1;
-        let mut i = 1;
-        while i < end {
-            let next = (i + 1 < end).then(|| bytes[i + 1]);
-            if is_double_quote_escape(bytes[i], next, allow_backtick_escape) {
-                i += 2;
-            } else if bytes[i] == b'"' {
-                return None;
-            } else {
-                i += 1;
-            }
-        }
-        return Some(("\"", &seg[1..end], "\""));
-    }
-    if bytes.len() >= 2 && bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
-        let end = bytes.len() - 1;
-        let mut i = 1;
-        while i < end {
-            if bytes[i] == b'\'' {
-                if i + 1 < end && bytes[i + 1] == b'\'' {
-                    i += 2;
-                } else {
-                    return None;
-                }
-            } else {
-                i += 1;
-            }
-        }
-        return Some(("'", &seg[1..end], "'"));
-    }
-    if bytes.len() >= 3 && bytes[0] == b'$' && bytes[1] == b'\'' && bytes[bytes.len() - 1] == b'\''
-    {
-        let end = bytes.len() - 1;
-        let mut i = 2;
-        while i < end {
-            if bytes[i] == b'\\' && i + 1 < end && matches!(bytes[i + 1], b'\'' | b'\\') {
-                i += 2;
-            } else if bytes[i] == b'\'' {
-                return None;
-            } else {
-                i += 1;
-            }
-        }
-        return Some(("$'", &seg[2..end], "'"));
-    }
-    None
 }
 
 fn extract_assignment_var_name(lhs: &str) -> Option<&str> {
@@ -434,7 +290,8 @@ fn mask_assignment_rhs(out: &mut String, lhs: &str, rhs: &str, in_cmd_set: bool)
 }
 
 fn mask_tokens_and_assignments(body: &str, allow_backtick_escape: bool) -> String {
-    let segments = split_quote_aware_tokens(body, allow_backtick_escape);
+    let dialect = redaction_dialect(allow_backtick_escape);
+    let segments = split_quote_aware_tokens(body, dialect);
     let mut out = String::with_capacity(body.len() + 16);
     let mut mask_next_word = false;
     let mut mask_rest_of_line = false;
@@ -484,8 +341,7 @@ fn mask_tokens_and_assignments(body: &str, allow_backtick_escape: bool) -> Strin
         if after_setx {
             after_setx = false;
             out.push_str(seg);
-            let candidate =
-                strip_outer_quotes(seg, allow_backtick_escape).map_or(seg, |(_, inner, _)| inner);
+            let candidate = strip_outer_quotes(seg, dialect).map_or(seg, |(_, inner, _)| inner);
             if is_credential_name(candidate) {
                 mask_next_word = true;
             }
@@ -521,7 +377,7 @@ fn mask_tokens_and_assignments(body: &str, allow_backtick_escape: bool) -> Strin
             }
             continue;
         }
-        if let Some((open_q, inner, close_q)) = strip_outer_quotes(seg, allow_backtick_escape)
+        if let Some((open_q, inner, close_q)) = strip_outer_quotes(seg, dialect)
             && let Some(eq_idx) = inner.find('=')
         {
             let lhs = &inner[..eq_idx];

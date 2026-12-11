@@ -13,8 +13,8 @@ use super::extract::{
 use super::fields::{extract_ts_enum_variants, extract_ts_object_fields};
 use super::js_exports::{
     ContainerScope, emit_renamed_export_clause, scan_container_scope, try_extract_cjs_export,
-    unwrap_js_parens,
 };
+use super::walk::unwrap_parens;
 
 #[derive(Clone, Copy)]
 struct JsStmtCtx<'a, 'tree> {
@@ -142,7 +142,7 @@ fn collect_ts_js_statement<'tree>(
                 };
                 collect_ts_js_statement(decl, ctx, nested_ctx, out);
             } else if let Some(val) = node.child_by_field_name("value") {
-                let inner = unwrap_js_parens(val);
+                let inner = unwrap_parens(val);
                 if inner.kind() == "identifier"
                     && stmt_ctx
                         .scope
@@ -169,7 +169,7 @@ fn collect_ts_js_statement<'tree>(
                         emit_renamed_export_clause(ch, ctx, stmt_ctx.scope, out);
                         emitted_clause = true;
                     } else if !emitted_clause {
-                        let inner = unwrap_js_parens(ch);
+                        let inner = unwrap_parens(ch);
                         if matches!(
                             inner.kind(),
                             "class"
@@ -295,7 +295,7 @@ fn collect_ts_js_statement<'tree>(
                     };
                     let is_exported =
                         stmt_ctx.exported || stmt_ctx.scope.deferred_exports.contains(&name);
-                    let val = decl.child_by_field_name("value").map(unwrap_js_parens);
+                    let val = decl.child_by_field_name("value").map(unwrap_parens);
                     if val.is_some_and(is_js_fn_expr) {
                         out.push(leaf_symbol("function", name, item_span, is_exported));
                     } else if let Some(cls) = val
@@ -475,7 +475,7 @@ pub(super) fn collect_ts_default_value<'tree>(
     depth: usize,
     out: &mut Vec<OutlineSymbol>,
 ) {
-    let val = unwrap_js_parens(val);
+    let val = unwrap_parens(val);
     match val.kind() {
         "function_declaration"
         | "generator_function_declaration"
@@ -657,7 +657,7 @@ fn is_immediately_invoked(mut expr: Node<'_>) -> bool {
     false
 }
 fn is_module_check_call(call: Node<'_>, source: &str) -> bool {
-    let Some(callee) = call.child_by_field_name("function").map(unwrap_js_parens) else {
+    let Some(callee) = call.child_by_field_name("function").map(unwrap_parens) else {
         return false;
     };
     let text = callee.utf8_text(source.as_bytes()).unwrap_or("");

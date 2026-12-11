@@ -4,16 +4,13 @@
 use crate::jobs::read::{ReadBody, ReadJobRequest};
 use crate::jobs::service::{ReadTarget, StreamSelection, suggested_log_page_bytes_with_encoding};
 use crate::output::{
-    BuildOutputCompactor, CompactChannelsArgs, DigestChannelsArgs, OutputChannel, ReadHintArgs,
-    ReadHintHandle, build_read_hint, compact_channels_to_budget, digest_channels_to_budget,
-    shrink_digest_with, shrink_verify_summary_with,
+    BuildOutputCompactor, CompactChannelsArgs, DigestChannelsArgs, MISSING_COMPACTOR_WARN,
+    OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint, compact_channels_to_budget,
+    digest_channels_to_budget, shrink_summary_with,
 };
 use crate::shared::present::compact_wire_len;
 use serde_json::{Map, Value, json};
 use std::path::Path;
-
-const MISSING_COMPACTOR_WARN: &str =
-    "options.verify_compact requires the unified agyrs binary; returning standard preview.";
 
 fn push_missing_compactor_warning(body: &mut ReadBody) {
     let mut warnings = body
@@ -194,6 +191,18 @@ fn extract_target_streams<'a>(
     })
 }
 
+fn probe_compacted_wire_len(
+    base: &Value,
+    raw_hint: Option<&str>,
+    field: &str,
+    summary: Option<&str>,
+) -> usize {
+    compact_wire_len(
+        &build_compacted_payload(base, raw_hint, field, summary),
+        false,
+    )
+}
+
 fn finalize_compacted_field(
     body: &mut ReadBody,
     raw_hint: Option<&str>,
@@ -203,17 +212,9 @@ fn finalize_compacted_field(
 ) {
     let mut next_payload = build_compacted_payload(&body.payload, raw_hint, field, Some(&summary));
     if let Some(budget) = compact_screen_budget {
-        let measure = |cand: Option<&str>| {
-            compact_wire_len(
-                &build_compacted_payload(&body.payload, raw_hint, field, cand),
-                false,
-            )
-        };
-        let adjusted = if field == "digest" {
-            shrink_digest_with(&summary, budget, measure)
-        } else {
-            shrink_verify_summary_with(&summary, budget, measure)
-        };
+        let adjusted = shrink_summary_with(&summary, budget, |cand| {
+            probe_compacted_wire_len(&body.payload, raw_hint, field, cand)
+        });
         if let Some(adjusted) = adjusted
             && let Some(obj) = next_payload.as_object_mut()
         {
@@ -230,31 +231,21 @@ fn finalize_compacted_field(
     body.payload = next_payload;
 }
 
-/// Returns `true` when `read_target_body` can safely skip raw window decoding for `options.digest`.
-pub(super) fn will_attempt_digest(
-    target: &ReadTarget,
-    req: &ReadJobRequest,
-    summary: bool,
-) -> bool {
-    !summary
-        && req.ready.is_none()
-        && req.options.digest == Some(true)
-        && !matches!(target, ReadTarget::Missing)
-}
-
-/// Returns `true` when `read_target_body` can safely skip redundant raw window decoding
-/// because `maybe_apply_verify_compact` is eligible to compact the already-settled target.
-pub(super) fn will_attempt_verify_compact(
+/// Returns `true` when `read_target_body` can safely skip raw window decoding because
+/// `maybe_apply_summary` will attempt either `verify_compact` or `digest`.
+pub(super) fn will_attempt_summary(
     target: &ReadTarget,
     req: &ReadJobRequest,
     summary: bool,
     has_compactor: bool,
 ) -> bool {
-    if !has_compactor
-        || summary
-        || req.ready.is_some()
-        || req.options.verify_compact == Some(crate::exec::VerifyCompact::Off)
-    {
+    if summary || req.ready.is_some() || matches!(target, ReadTarget::Missing) {
+        return false;
+    }
+    if req.options.digest == Some(true) {
+        return true;
+    }
+    if !has_compactor || req.options.verify_compact == Some(crate::exec::VerifyCompact::Off) {
         return false;
     }
     let settled = match target {
@@ -265,12 +256,23 @@ pub(super) fn will_attempt_verify_compact(
     settled && matches_verify_compact_request(target, req, false)
 }
 
-/// Apply `verify_compact` to `body.payload` when explicitly requested on `log_read` / `job_wait`
-/// or inherited from a foreground handoff once that job finishes.
+/// Apply `verify_compact` or `digest` to `body.payload` when requested (or inherited from a
+/// foreground handoff once that job finishes).
 ///
-/// Returns `true` when `verify_summary` replaced raw `stdout`/`stderr` previews (and attached
-/// any raw `read_hint`) so callers skip `attach_job_read_hint` and `fit_default_snapshot_in_place`.
-pub(super) fn maybe_apply_verify_compact(
+/// Returns `true` when `verify_summary`/`digest` replaced raw `stdout`/`stderr` previews (and
+/// attached any raw `read_hint`) so callers skip `attach_job_read_hint` and `fit_default_snapshot_in_place`.
+pub(super) fn maybe_apply_summary(
+    target: &ReadTarget,
+    req: &ReadJobRequest,
+    body: &mut ReadBody,
+    compact_screen_budget: Option<usize>,
+    compactor: Option<&dyn BuildOutputCompactor>,
+) -> bool {
+    maybe_apply_verify_compact(target, req, body, compact_screen_budget, compactor)
+        || maybe_apply_digest(target, req, body, compact_screen_budget)
+}
+
+fn maybe_apply_verify_compact(
     target: &ReadTarget,
     req: &ReadJobRequest,
     body: &mut ReadBody,
@@ -316,13 +318,12 @@ pub(super) fn maybe_apply_verify_compact(
             encoding: req.options.encoding,
         },
         |cand| {
-            let probed = build_compacted_payload(
+            probe_compacted_wire_len(
                 &body.payload,
                 raw_hint.as_deref(),
                 "verify_summary",
                 Some(cand),
-            );
-            compact_wire_len(&probed, false)
+            )
         },
     ) else {
         return false;
@@ -338,8 +339,7 @@ pub(super) fn maybe_apply_verify_compact(
     true
 }
 
-/// Apply structured `options.digest` onto `body.payload` for `log_read`.
-pub(super) fn maybe_apply_digest(
+fn maybe_apply_digest(
     target: &ReadTarget,
     req: &ReadJobRequest,
     body: &mut ReadBody,
@@ -364,11 +364,7 @@ pub(super) fn maybe_apply_digest(
             screen_budget: compact_screen_budget,
             encoding: req.options.encoding,
         },
-        |cand| {
-            let probed =
-                build_compacted_payload(&body.payload, raw_hint.as_deref(), "digest", Some(cand));
-            compact_wire_len(&probed, false)
-        },
+        |cand| probe_compacted_wire_len(&body.payload, raw_hint.as_deref(), "digest", Some(cand)),
     ) else {
         return false;
     };

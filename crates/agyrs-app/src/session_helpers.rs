@@ -1,5 +1,8 @@
 //! Session configuration, hook policy sync, and hot-reload stdio framing helpers.
 
+use agyrs_shell::jobs::{AuditTarget, JobRegistry, RegistryLimits};
+use agyrs_shell::session::ExecutionServiceConfig;
+use agyrs_shell::shared::tools::ReachableExits;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -12,48 +15,58 @@ use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
 const MAX_BOOTSTRAP_LINE_BYTES: usize = 256 * 1024;
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
+fn default_audit_target() -> AuditTarget {
+    if cfg!(test) {
+        AuditTarget::Disabled
+    } else {
+        AuditTarget::Default
+    }
+}
+
+fn execution_config_with_options(
+    reachable_exits: Option<ReachableExits>,
+    read_only_dirs: Vec<PathBuf>,
+    one_shot: bool,
+    audit_target: AuditTarget,
+) -> ExecutionServiceConfig {
+    let mut limits = RegistryLimits {
+        audit_target: audit_target.clone(),
+        ..RegistryLimits::default()
+    };
+    if let Some(exits) = reachable_exits {
+        limits.reachable_exits = exits;
+    }
+    let jobs = Arc::new(JobRegistry::with_limits(limits));
+    ExecutionServiceConfig {
+        jobs,
+        audit_target,
+        one_shot,
+        reachable_exits,
+        read_only_dirs,
+        ..ExecutionServiceConfig::default()
+    }
+}
+
+pub(crate) fn one_shot_execution_config() -> ExecutionServiceConfig {
+    execution_config_with_options(None, Vec::new(), true, default_audit_target())
+}
 
 pub(crate) fn build_execution_config(
-    reachable_exits: agyrs_shell::shared::tools::ReachableExits,
+    reachable_exits: ReachableExits,
     read_only_dirs: &[PathBuf],
-) -> Option<agyrs_shell::session::ExecutionServiceConfig> {
-    #[cfg(test)]
-    {
-        let jobs = Arc::new(agyrs_shell::jobs::JobRegistry::with_limits(
-            agyrs_shell::jobs::RegistryLimits {
-                audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
-                reachable_exits,
-                ..agyrs_shell::jobs::RegistryLimits::default()
-            },
-        ));
-        Some(agyrs_shell::session::ExecutionServiceConfig {
-            jobs,
-            audit_target: agyrs_shell::jobs::AuditTarget::Disabled,
-            reachable_exits: Some(reachable_exits),
-            read_only_dirs: read_only_dirs.to_vec(),
-            ..agyrs_shell::session::ExecutionServiceConfig::default()
-        })
-    }
+) -> Option<ExecutionServiceConfig> {
     #[cfg(not(test))]
-    {
-        if read_only_dirs.is_empty() {
-            return None;
-        }
-        let jobs = Arc::new(agyrs_shell::jobs::JobRegistry::with_limits(
-            agyrs_shell::jobs::RegistryLimits {
-                reachable_exits,
-                ..agyrs_shell::jobs::RegistryLimits::default()
-            },
-        ));
-        let audit_target = jobs.limits().audit_target.clone();
-        Some(agyrs_shell::session::ExecutionServiceConfig {
-            jobs,
-            audit_target,
-            reachable_exits: Some(reachable_exits),
-            read_only_dirs: read_only_dirs.to_vec(),
-            ..agyrs_shell::session::ExecutionServiceConfig::default()
-        })
+    if read_only_dirs.is_empty() {
+        return None;
     }
+    Some(execution_config_with_options(
+        Some(reachable_exits),
+        read_only_dirs.to_vec(),
+        false,
+        default_audit_target(),
+    ))
 }
 
 pub(crate) fn sync_hook_policy_for_roots(
@@ -149,7 +162,7 @@ pub(crate) fn observe_host_exit(
 }
 
 pub(crate) fn format_unknown_tool_error(name: &str) -> String {
-    let bare = name.strip_prefix("agyrs_agyrs_").unwrap_or(name);
+    let bare = crate::registry::strip_tool_prefix(name);
     let normalized = bare.replace('-', "_");
     match normalized.as_str() {
         "doctor" => {
@@ -248,31 +261,23 @@ pub(crate) fn resolve_ambiguous_roots_guard(
         return Err(err_msg());
     };
     let canon_inferred = agyrs_core::paths::canonicalize_best_effort(&inferred);
-    if let Some(matched) = ambiguous_roots
+    let canon_roots: Vec<(&Path, PathBuf)> = ambiguous_roots
         .iter()
-        .filter(|r| {
-            agyrs_core::paths::rel_posix_under(
-                &agyrs_core::paths::canonicalize_best_effort(r),
-                &canon_inferred,
-            )
-            .is_some()
+        .map(|r| (r.as_path(), agyrs_core::paths::canonicalize_best_effort(r)))
+        .collect();
+    if let Some((matched, _)) = canon_roots
+        .iter()
+        .filter(|(_, canon_root)| {
+            agyrs_core::paths::rel_posix_under(canon_root, &canon_inferred).is_some()
         })
-        .max_by_key(|r| {
-            agyrs_core::paths::canonicalize_best_effort(r)
-                .components()
-                .count()
-        })
+        .max_by_key(|(_, canon_root)| canon_root.components().count())
     {
-        return Ok(Some(matched.clone()));
+        return Ok(Some(matched.to_path_buf()));
     }
-    let spanned_roots = ambiguous_roots
+    let spanned_roots = canon_roots
         .iter()
-        .filter(|r| {
-            agyrs_core::paths::rel_posix_under(
-                &canon_inferred,
-                &agyrs_core::paths::canonicalize_best_effort(r),
-            )
-            .is_some()
+        .filter(|(_, canon_root)| {
+            agyrs_core::paths::rel_posix_under(&canon_inferred, canon_root).is_some()
         })
         .count();
     if spanned_roots >= 2 {
@@ -281,21 +286,8 @@ pub(crate) fn resolve_ambiguous_roots_guard(
     Ok(Some(inferred))
 }
 
-fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
-    let mut start = 0;
-    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    &bytes[start..]
-}
-
-fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
-    let bytes = trim_ascii_start(bytes);
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    &bytes[..end]
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
 }
 
 pub(crate) struct WorkerRestoreReader<R> {
@@ -325,11 +317,7 @@ impl<R> WorkerRestoreReader<R> {
     }
 
     fn inspect_completed_line(&mut self) {
-        let without_bom = self
-            .line_buf
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(&self.line_buf);
-        let trimmed = trim_ascii_bytes(without_bom);
+        let trimmed = strip_utf8_bom(&self.line_buf).trim_ascii();
         if trimmed.is_empty() {
             return;
         }
@@ -415,13 +403,10 @@ impl<R: AsyncBufRead + Unpin> AsyncBufRead for WorkerRestoreReader<R> {
             me.line_buf.extend_from_slice(&chunk[..copy_len]);
             Pin::new(&mut me.inner).consume(copy_len);
             let pending_bom_prefix =
-                me.line_buf.len() < 3 && b"\xef\xbb\xbf".starts_with(&me.line_buf);
+                me.line_buf.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(&me.line_buf);
             if !pending_bom_prefix {
-                let after_bom = me
-                    .line_buf
-                    .strip_prefix(b"\xef\xbb\xbf")
-                    .unwrap_or(&me.line_buf);
-                if let Some(first) = trim_ascii_start(after_bom).first().copied()
+                let after_bom = strip_utf8_bom(&me.line_buf);
+                if let Some(first) = after_bom.trim_ascii_start().first().copied()
                     && first != b'{'
                 {
                     me.intercepting = false;

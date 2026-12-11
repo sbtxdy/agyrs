@@ -7,7 +7,7 @@ mod regex_scanner;
 mod scanner;
 mod wait_loop;
 
-use crate::jobs::registry::{JobRecord, OutputSnapshot, wait_for_job_event_since};
+use crate::jobs::registry::JobRecord;
 use crate::jobs::service::StreamSelection;
 use crate::output::{OutputChannel, compile_log_pattern, legacy_fallback_encoding};
 use encoding_rs::Encoding;
@@ -16,10 +16,9 @@ use error_abort::{AbortEngine, AbortHit, AbortQuery};
 use regex::{Regex, RegexBuilder};
 use scanner::{LiteralStreamState, PageCfg, RegexLineState, utf16_len};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
-use wait_loop::{WaitPlan, build_scanners, run_wait_loop};
+use wait_loop::{WaitPlan, WaitStreams, build_scanners, run_wait_loop};
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -208,53 +207,13 @@ pub(crate) fn drain_buffered_abort(
         fallback: plan.query.fallback,
         limit: None,
     };
-    let mut scanners = build_scanners(job, &plan, opts);
+    let mut scanners = build_scanners(WaitStreams::from_job(job), &plan, opts);
     for scanner in &mut scanners {
         if let Some(hit) = scanner.drain_buffered_abort(&plan.query, page_cfg) {
             return Some((hit.matched, hit.reason));
         }
     }
     None
-}
-
-trait WaitTarget {
-    fn stdout(&self) -> &OutputChannel;
-    fn stderr(&self) -> &OutputChannel;
-    fn merge_stderr(&self) -> bool;
-    fn is_running(&self) -> bool;
-    fn wait_event(
-        &self,
-        wait_ms: u64,
-        cancel: &CancellationToken,
-        observed: OutputSnapshot,
-    ) -> impl Future<Output = ()> + Send;
-}
-
-impl WaitTarget for JobRecord {
-    fn stdout(&self) -> &OutputChannel {
-        self.handle.stdout()
-    }
-
-    fn stderr(&self) -> &OutputChannel {
-        self.handle.stderr()
-    }
-
-    fn merge_stderr(&self) -> bool {
-        self.handle.merge_stderr()
-    }
-
-    fn is_running(&self) -> bool {
-        JobRecord::is_running(self)
-    }
-
-    fn wait_event(
-        &self,
-        wait_ms: u64,
-        cancel: &CancellationToken,
-        observed: OutputSnapshot,
-    ) -> impl Future<Output = ()> + Send {
-        wait_for_job_event_since(self, wait_ms, cancel, Some(observed))
-    }
 }
 
 enum LiteralFinderKind {

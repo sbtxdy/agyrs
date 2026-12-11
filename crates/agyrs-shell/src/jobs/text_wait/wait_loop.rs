@@ -4,12 +4,30 @@ use super::error_abort::AbortHit;
 use super::scanner::PageCfg;
 use super::{
     ScanHit, ScanQuery, SearchResume, StreamScanner, TextMatch, TextWaitOutcome, WaitOptions,
-    WaitTarget,
 };
-use crate::jobs::registry::OutputSnapshot;
+use crate::jobs::registry::{JobRecord, OutputSnapshot, wait_for_job_event_since};
 use crate::jobs::service::StreamSelection;
+use crate::output::OutputChannel;
+use std::future::Future;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy)]
+pub(super) struct WaitStreams<'a> {
+    pub(super) stdout: &'a OutputChannel,
+    pub(super) stderr: &'a OutputChannel,
+    pub(super) merge_stderr: bool,
+}
+
+impl<'a> WaitStreams<'a> {
+    pub(super) fn from_job(job: &'a JobRecord) -> Self {
+        Self {
+            stdout: job.handle.stdout(),
+            stderr: job.handle.stderr(),
+            merge_stderr: job.handle.merge_stderr(),
+        }
+    }
+}
 
 pub(super) struct WaitPlan<'a> {
     pub(super) ready_stream: Option<StreamSelection>,
@@ -17,21 +35,21 @@ pub(super) struct WaitPlan<'a> {
     pub(super) query: ScanQuery<'a>,
 }
 
-pub(super) fn build_scanners<'a, T: WaitTarget>(
-    target: &'a T,
+pub(super) fn build_scanners<'a>(
+    streams: WaitStreams<'a>,
     plan: &WaitPlan<'_>,
     opts: &WaitOptions,
 ) -> Vec<StreamScanner<'a>> {
     let mut scanners = Vec::with_capacity(2);
     for (name, ch, start) in [
-        ("stdout", target.stdout(), opts.offset_bytes.unwrap_or(0)),
+        ("stdout", streams.stdout, opts.offset_bytes.unwrap_or(0)),
         (
             "stderr",
-            target.stderr(),
+            streams.stderr,
             opts.stderr_offset_bytes.unwrap_or(0),
         ),
     ] {
-        if name == "stderr" && target.merge_stderr() {
+        if name == "stderr" && streams.merge_stderr {
             continue;
         }
         let watch_ready = plan.ready_stream.is_some_and(|s| s.includes_name(name));
@@ -50,13 +68,37 @@ pub(super) fn build_scanners<'a, T: WaitTarget>(
     scanners
 }
 
-pub(super) async fn run_wait_loop<T: WaitTarget>(
-    target: &T,
+pub(super) async fn run_wait_loop(
+    job: &JobRecord,
     plan: &WaitPlan<'_>,
     opts: &WaitOptions,
     cancel: CancellationToken,
 ) -> TextWaitOutcome {
-    let mut scanners = build_scanners(target, plan, opts);
+    run_wait_loop_with(
+        WaitStreams::from_job(job),
+        plan,
+        opts,
+        cancel,
+        || job.is_running(),
+        |wait_ms, cancel, observed| async move {
+            wait_for_job_event_since(job, wait_ms, &cancel, Some(observed)).await;
+        },
+    )
+    .await
+}
+
+pub(super) async fn run_wait_loop_with<Fut>(
+    streams: WaitStreams<'_>,
+    plan: &WaitPlan<'_>,
+    opts: &WaitOptions,
+    cancel: CancellationToken,
+    mut is_running: impl FnMut() -> bool,
+    mut wait_event: impl FnMut(u64, CancellationToken, OutputSnapshot) -> Fut,
+) -> TextWaitOutcome
+where
+    Fut: Future<Output = ()>,
+{
+    let mut scanners = build_scanners(streams, plan, opts);
 
     let page_cfg = PageCfg {
         strip_ansi: plan.query.strip_ansi,
@@ -75,8 +117,8 @@ pub(super) async fn run_wait_loop<T: WaitTarget>(
         let watch_stdout = scanners.iter().any(|s| s.stream == "stdout" && !s.capped);
         let watch_stderr = scanners.iter().any(|s| s.stream == "stderr" && !s.capped);
         let mut before_scan = OutputSnapshot::capture_watched(
-            target.stdout(),
-            target.stderr(),
+            streams.stdout,
+            streams.stderr,
             watch_stdout,
             watch_stderr,
         );
@@ -125,7 +167,7 @@ pub(super) async fn run_wait_loop<T: WaitTarget>(
         }
 
         let mut wake_at = deadline;
-        let exited = !backlog && !target.is_running();
+        let exited = !backlog && !is_running();
         if abort_hit.is_none()
             && ready_hit.is_none()
             && (exited || plan.query.ready_line_end.is_none())
@@ -175,7 +217,7 @@ pub(super) async fn run_wait_loop<T: WaitTarget>(
             reason = "matched";
             break;
         }
-        if !backlog && !target.is_running() {
+        if !backlog && !is_running() {
             reason = "exited";
             break;
         }
@@ -202,9 +244,7 @@ pub(super) async fn run_wait_loop<T: WaitTarget>(
                 .saturating_duration_since(now)
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64;
-            target
-                .wait_event(wait_ms.max(1), &cancel, before_scan)
-                .await;
+            wait_event(wait_ms.max(1), cancel.clone(), before_scan).await;
         }
     }
 

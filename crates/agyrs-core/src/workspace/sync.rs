@@ -614,11 +614,7 @@ impl RepoHandle {
             if should_write {
                 let write_entries: Option<Vec<DiskCacheWriteEntry>> = {
                     let state = self.state.read();
-                    if state.content_loaded
-                        && !state.content_partial
-                        && !state.catalog_truncated
-                        && !state.has_symlinks
-                    {
+                    if state.has_full_healthy_content() {
                         Some(
                             state
                                 .files
@@ -654,7 +650,7 @@ impl RepoHandle {
     pub(super) fn populate_content_and_trigrams(&self, scopes: &[SearchContentScope]) {
         let (targets, ids_by_idx, paths_by_idx, previous_bytes, previous_index_bytes) = {
             let state = self.state.read();
-            if state.content_loaded || state.content_partial {
+            if state.is_content_ready_for(&[]) {
                 return;
             }
             let targets: Vec<_> = state

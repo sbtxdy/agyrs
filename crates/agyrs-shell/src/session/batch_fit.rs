@@ -6,13 +6,11 @@ mod passing;
 use crate::exec::ProcessHandle;
 use crate::jobs::JobRegistry;
 use crate::session::foreground_result::{
-    BatchRefitContext, DeferredScreenLog, MIN_FIT_BUDGET, active_streams, build_hint_for_log,
-    captured_streams, redact_exec_outcome, render_head_tail_streams, stream_channel,
+    BatchRefitContext, DeferredScreenLog, active_streams, build_fit_read_hint, redact_exec_outcome,
+    render_head_tail_streams, search_head_tail_fit,
 };
 use crate::session::outcomes::{BatchFailureRow, BatchOutcome, BatchSuccessLogRow, ExecOutcome};
-use crate::shared::present::{
-    binary_search_budget, compact_wire_len, estimate_fit_probe, exceeds_screen_budget,
-};
+use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
 use crate::shared::preview::{clip_json_utf8_bytes, clip_json_utf8_bytes_tail, json_content_len};
 use agyrs_core::budget::compute_water_fill_budgets;
 use serde_json::{Map, Value, json};
@@ -182,62 +180,37 @@ fn refit_item_to_budget(
         return false;
     };
     let streams = active_streams(ctx.handle.merge_stderr());
-    let max_stream_bytes = streams
-        .iter()
-        .map(|&s| stream_channel(ctx.handle, s).total_bytes())
-        .max()
-        .unwrap_or(0) as usize;
-    let mut hi = max_stream_bytes.min(ctx.preview_budget).saturating_sub(1);
-    if hi < MIN_FIT_BUDGET {
-        return false;
-    }
-
-    let try_cand = |fit_budget: usize| -> Option<(Value, usize)> {
-        let mut cand = target.clone();
-        let obj = cand.as_object_mut()?;
-        let (head_offsets, gap_unread) = render_head_tail_into_map(
-            ctx.handle,
-            streams,
-            fit_budget,
-            ctx.failed,
-            ctx.strip_ansi,
-            obj,
-        );
-        let fallback_streams;
-        let hint_streams: &[&str] = if !gap_unread.is_empty() {
-            gap_unread.as_slice()
-        } else {
-            fallback_streams = captured_streams(ctx.handle);
-            fallback_streams.as_slice()
-        };
-        if ctx.reachable_log_read && !hint_streams.is_empty() {
-            let hint = build_hint_for_log(
-                &log_rec,
-                hint_streams,
-                head_offsets,
-                (None, None),
-                ctx.fit_screen_budget,
+    let Some(best) =
+        search_head_tail_fit(ctx.handle, ctx.preview_budget, item_budget, |fit_budget| {
+            let mut cand = target.clone();
+            let obj = cand.as_object_mut()?;
+            let (head_offsets, gap_unread) = render_head_tail_into_map(
+                ctx.handle,
+                streams,
+                fit_budget,
+                ctx.failed,
                 ctx.strip_ansi,
+                obj,
             );
-            obj.insert("read_hint".to_string(), json!(hint));
-        }
-        let wire_len = compact_wire_len(&cand, false);
-        (wire_len <= item_budget).then_some((cand, wire_len))
-    };
-
-    let mut lo = MIN_FIT_BUDGET;
-    let Some(best_lo) = try_cand(lo) else {
+            if ctx.reachable_log_read
+                && let Some(hint) = build_fit_read_hint(
+                    ctx.handle,
+                    &log_rec,
+                    &gap_unread,
+                    head_offsets,
+                    ctx.fit_screen_budget,
+                    ctx.strip_ansi,
+                )
+            {
+                obj.insert("read_hint".to_string(), json!(hint));
+            }
+            let wire_len = compact_wire_len(&cand, false);
+            (wire_len <= item_budget).then_some((cand, wire_len))
+        })
+    else {
         return false;
     };
-    let est = estimate_fit_probe(
-        lo,
-        hi,
-        item_budget,
-        best_lo.1,
-        captured_streams(ctx.handle).len(),
-    );
-    let best = binary_search_budget(&mut lo, &mut hi, best_lo, est, try_cand);
-    *target = best.0;
+    *target = best;
     true
 }
 

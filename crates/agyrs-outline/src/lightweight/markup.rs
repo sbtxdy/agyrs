@@ -1,5 +1,6 @@
 //! Lightweight scanners for Markdown/MDX, Vue/Svelte SFC, and Astro components.
 
+use super::code::skip_quoted_bytes;
 use crate::sfc::{attr_has_word, detect_sfc_script_lang, scan_sfc_top_tags};
 use crate::ts::extract::{
     clean_name, extract_ts_js_from_str, leaf_symbol, make_symbol, shift_symbol_lines,
@@ -381,11 +382,7 @@ fn find_astro_frontmatter(lines: &[&str]) -> Option<(usize, usize)> {
                 continue;
             }
             if b == b'"' || b == b'\'' {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i = (i + 1).min(bytes.len());
+                i = skip_quoted_bytes(bytes, i);
                 continue;
             }
             i += 1;

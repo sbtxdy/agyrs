@@ -1,15 +1,18 @@
 //! Multi-language static import / use / mod / include extractor powered by Tree-sitter.
 
 use agyrs_core::ImportedModule;
-use agyrs_core::lang::{FileLang, detect_file_lang, is_rust_cfg_test_attr};
+use agyrs_core::lang::{FileLang, detect_file_lang};
 use std::collections::HashSet;
 use std::path::Path;
 use tree_sitter::Node;
 
-use super::extract::{parse_tree_for_lang, strip_quotes};
-use super::js_exports::unwrap_js_parens;
+use super::extract::{
+    node_line_span, parse_tree_for_lang, rust_has_cfg_test, rust_has_visibility, strip_quotes,
+};
 use super::noise::has_interpolation_child;
-use super::walk::{MAX_AST_ANALYSIS_BYTES, WalkControl, walk_tree_preorder};
+use super::walk::{
+    MAX_AST_ANALYSIS_BYTES, WalkControl, strip_utf8_bom, unwrap_parens, walk_tree_preorder,
+};
 use crate::sfc::extract_sfc_script_blocks;
 
 pub(crate) fn collect_imports_from_root(
@@ -65,7 +68,7 @@ pub(crate) fn source_may_have_imports(lang: FileLang, clean: &str) -> bool {
 }
 
 pub(crate) fn extract_imports(path: &Path, source: &str) -> Vec<ImportedModule> {
-    let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let (clean, _) = strip_utf8_bom(source);
     if clean.is_empty() || clean.len() > MAX_AST_ANALYSIS_BYTES {
         return Vec::new();
     }
@@ -106,17 +109,6 @@ fn clean_path_whitespace(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn node_end_line(node: Node<'_>) -> usize {
-    let start_row = node.start_position().row;
-    let end_pos = node.end_position();
-    let end_row = if end_pos.column == 0 && end_pos.row > start_row {
-        end_pos.row - 1
-    } else {
-        end_pos.row
-    };
-    end_row + 1
-}
-
 fn push_import(
     out: &mut Vec<ImportedModule>,
     specifier: impl Into<String>,
@@ -125,8 +117,9 @@ fn push_import(
     line_offset: usize,
     is_reexport: bool,
 ) {
-    let line = node.start_position().row + 1 + line_offset;
-    let end_line = (node_end_line(node) + line_offset).max(line);
+    let (start_line, raw_end_line) = node_line_span(node, usize::MAX);
+    let line = start_line + line_offset;
+    let end_line = (raw_end_line + line_offset).max(line);
     out.push(ImportedModule {
         specifier: specifier.into(),
         kind: kind.to_string(),
@@ -279,12 +272,6 @@ fn expand_rust_use_tree(root: Node<'_>, src: &[u8]) -> Vec<String> {
         }
     }
     out
-}
-
-fn rust_has_visibility(node: Node<'_>) -> bool {
-    let mut c = node.walk();
-    node.children(&mut c)
-        .any(|ch| ch.kind() == "visibility_modifier")
 }
 
 fn rust_mod_has_body(node: Node<'_>) -> bool {
@@ -476,23 +463,6 @@ fn is_valid_rust_qualified_path(raw: &str) -> bool {
         && bytes
             .iter()
             .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-fn rust_has_cfg_test(node: Node<'_>, src: &[u8]) -> bool {
-    let mut prev = node.prev_named_sibling();
-    while let Some(sib) = prev {
-        match sib.kind() {
-            "attribute_item" => {
-                if is_rust_cfg_test_attr(node_text(sib, src)) {
-                    return true;
-                }
-            }
-            "line_comment" | "block_comment" => {}
-            _ => break,
-        }
-        prev = sib.prev_named_sibling();
-    }
-    false
 }
 
 fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule>) {
@@ -793,7 +763,7 @@ fn collect_php_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule>
             };
             if let Some(first) = node.named_child(0)
                 && let Some(spec) =
-                    static_string_specifier(unwrap_js_parens(first), src, FileLang::Php)
+                    static_string_specifier(unwrap_parens(first), src, FileLang::Php)
             {
                 push_import(out, spec, stmt_kind, node, 0, false);
             }

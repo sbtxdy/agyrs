@@ -6,12 +6,49 @@
 
 use crate::exec::{ExitSnapshot, ProcessHandle};
 use crate::output::{
-    CompactChannelsArgs, DigestChannelsArgs, compact_channels_to_budget, digest_channels_to_budget,
-    shrink_digest_with, shrink_verify_summary_with,
+    CompactChannelsArgs, DigestChannelsArgs, MISSING_COMPACTOR_WARN, compact_channels_to_budget,
+    digest_channels_to_budget, shrink_summary_with,
 };
 use crate::session::foreground_result::CompletedResultContext;
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::present::compact_wire_len;
+
+/// Which compacted summary field replaced raw `stdout`/`stderr` previews on an [`ExecOutcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SummaryKind {
+    VerifySummary,
+    Digest,
+}
+
+impl SummaryKind {
+    fn slot(self, outcome: &mut ExecOutcome) -> &mut Option<String> {
+        match self {
+            Self::VerifySummary => &mut outcome.verify_summary,
+            Self::Digest => &mut outcome.digest,
+        }
+    }
+}
+
+fn clear_raw_previews(outcome: &mut ExecOutcome) {
+    outcome.stdout.clear();
+    outcome.stderr.clear();
+    outcome.stdout_tail = None;
+    outcome.stderr_tail = None;
+}
+
+fn probe_summary_wire_len(
+    outcome: &ExecOutcome,
+    kind: SummaryKind,
+    clear_raw: bool,
+    cand: Option<&str>,
+) -> usize {
+    let mut probe = outcome.clone();
+    if clear_raw {
+        clear_raw_previews(&mut probe);
+    }
+    *kind.slot(&mut probe) = cand.map(str::to_string);
+    compact_wire_len(&probe.into_value(), false)
+}
 
 /// Apply host-injected build/test output compaction onto `outcome`.
 ///
@@ -24,10 +61,7 @@ pub(crate) fn apply_verify_compact(
     outcome: &mut ExecOutcome,
 ) -> bool {
     let Some(compactor) = ctx.compactor else {
-        outcome.warnings.push(
-            "options.verify_compact requires the unified agyrs binary; returning standard preview."
-                .to_string(),
-        );
+        outcome.warnings.push(MISSING_COMPACTOR_WARN.to_string());
         return false;
     };
 
@@ -45,42 +79,14 @@ pub(crate) fn apply_verify_compact(
             screen_budget: ctx.compact_screen_budget(),
             encoding: None,
         },
-        |cand| {
-            let mut probe = outcome.clone();
-            probe.stdout.clear();
-            probe.stderr.clear();
-            probe.stdout_tail = None;
-            probe.stderr_tail = None;
-            probe.verify_summary = Some(cand.to_string());
-            compact_wire_len(&probe.into_value(), false)
-        },
+        |cand| probe_summary_wire_len(outcome, SummaryKind::VerifySummary, true, Some(cand)),
     ) else {
         return false;
     };
 
-    outcome.stdout.clear();
-    outcome.stderr.clear();
-    outcome.stdout_tail = None;
-    outcome.stderr_tail = None;
+    clear_raw_previews(outcome);
     outcome.verify_summary = Some(summary);
     true
-}
-
-/// Secondary safety trim for `outcome.verify_summary` after `log_id`/`read_hint`/`hint`
-/// fields have been attached, ensuring single-command compact envelopes stay <= `budget`.
-pub(super) fn shrink_verify_summary_to_budget(outcome: &mut ExecOutcome, budget: usize) {
-    let Some(summary) = outcome.verify_summary.clone() else {
-        return;
-    };
-    let adjusted = shrink_verify_summary_with(&summary, budget, |cand| {
-        let mut probe = outcome.clone();
-        probe.verify_summary = cand.map(str::to_string);
-        compact_wire_len(&probe.into_value(), false)
-    });
-    if let Some(next) = adjusted {
-        outcome.verify_summary = next;
-        outcome.truncated = true;
-    }
 }
 
 /// Apply structured `options.digest` onto `outcome`, clearing raw inline streams while retaining `log_id`.
@@ -100,39 +106,31 @@ pub(crate) fn apply_output_digest(
             screen_budget: ctx.compact_screen_budget(),
             encoding: ctx.req.options.encoding,
         },
-        |cand| {
-            let mut probe = outcome.clone();
-            probe.stdout.clear();
-            probe.stderr.clear();
-            probe.stdout_tail = None;
-            probe.stderr_tail = None;
-            probe.digest = Some(cand.to_string());
-            compact_wire_len(&probe.into_value(), false)
-        },
+        |cand| probe_summary_wire_len(outcome, SummaryKind::Digest, true, Some(cand)),
     ) else {
         return false;
     };
 
-    outcome.stdout.clear();
-    outcome.stderr.clear();
-    outcome.stdout_tail = None;
-    outcome.stderr_tail = None;
+    clear_raw_previews(outcome);
     outcome.digest = Some(summary);
     true
 }
 
-/// Secondary safety trim for `outcome.digest` after `log_id`/`read_hint` fields are attached.
-pub(super) fn shrink_digest_to_budget(outcome: &mut ExecOutcome, budget: usize) {
-    let Some(summary) = outcome.digest.clone() else {
+/// Secondary safety trim for `outcome.verify_summary` or `outcome.digest` after
+/// `log_id`/`read_hint`/`hint` fields are attached, ensuring compact envelopes stay `<= budget`.
+pub(super) fn shrink_summary_to_budget(
+    outcome: &mut ExecOutcome,
+    kind: SummaryKind,
+    budget: usize,
+) {
+    let Some(summary) = kind.slot(outcome).clone() else {
         return;
     };
-    let adjusted = shrink_digest_with(&summary, budget, |cand| {
-        let mut probe = outcome.clone();
-        probe.digest = cand.map(str::to_string);
-        compact_wire_len(&probe.into_value(), false)
+    let adjusted = shrink_summary_with(&summary, budget, |cand| {
+        probe_summary_wire_len(outcome, kind, false, cand)
     });
     if let Some(next) = adjusted {
-        outcome.digest = next;
+        *kind.slot(outcome) = next;
         outcome.truncated = true;
     }
 }

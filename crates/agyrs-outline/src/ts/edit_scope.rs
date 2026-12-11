@@ -7,7 +7,11 @@ use std::ops::Range;
 use std::path::Path;
 use tree_sitter::Node;
 
-use super::extract::{clean_name, parse_tree_for_lang};
+use super::c_oo::c_declarator_name_node;
+use super::extract::{
+    clean_name, for_each_go_value_spec, parse_tree_for_lang, rust_impl_symbol_name,
+};
+use super::walk::{strip_utf8_bom, unwrap_parens};
 
 fn trimmed_line_range(source: &str, start: usize, end: usize) -> Option<Range<usize>> {
     let mut offset = 0;
@@ -45,38 +49,6 @@ fn find_symbols_on_range<'a>(
     }
 }
 
-fn unwrap_parens_node<'tree>(mut node: Node<'tree>) -> Node<'tree> {
-    while node.kind() == "parenthesized_expression" {
-        let Some(inner) = node.named_child(0) else {
-            break;
-        };
-        node = inner;
-    }
-    node
-}
-
-fn c_declarator_name_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    match node.kind() {
-        "identifier"
-        | "field_identifier"
-        | "type_identifier"
-        | "qualified_identifier"
-        | "destructor_name"
-        | "operator_name"
-        | "template_function" => Some(node),
-        _ => {
-            if let Some(inner) = node
-                .child_by_field_name("declarator")
-                .or_else(|| node.child_by_field_name("name"))
-            {
-                return c_declarator_name_node(inner);
-            }
-            let mut c = node.walk();
-            node.named_children(&mut c).find_map(c_declarator_name_node)
-        }
-    }
-}
-
 fn single_go_spec_name<'tree>(spec: Node<'tree>) -> Option<Node<'tree>> {
     let mut nc = spec.walk();
     let mut names = spec
@@ -95,7 +67,7 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
             let inner = node
                 .child_by_field_name("declaration")
                 .or_else(|| node.child_by_field_name("value"))?;
-            declaration_name(unwrap_parens_node(inner))
+            declaration_name(unwrap_parens(inner))
         }
         "ambient_declaration" => {
             let mut c = node.walk();
@@ -131,30 +103,17 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
         // Go `const X = 1` / `var Y = 2` / single-spec `const ( X = 1 )`.
         "const_spec" | "var_spec" => single_go_spec_name(node),
         "const_declaration" | "var_declaration" => {
-            let (spec_kind, list_kind) = if node.kind() == "const_declaration" {
-                ("const_spec", "const_spec_list")
-            } else {
-                ("var_spec", "var_spec_list")
-            };
             let mut single_spec: Option<Node<'tree>> = None;
-            let mut c = node.walk();
-            for ch in node.named_children(&mut c) {
-                if ch.kind() == spec_kind {
-                    if single_spec.is_some() {
-                        return None;
-                    }
-                    single_spec = Some(ch);
-                } else if ch.kind() == list_kind {
-                    let mut lc = ch.walk();
-                    for spec in ch.named_children(&mut lc) {
-                        if spec.kind() == spec_kind {
-                            if single_spec.is_some() {
-                                return None;
-                            }
-                            single_spec = Some(spec);
-                        }
-                    }
+            let mut multiple = false;
+            for_each_go_value_spec(node, |spec| {
+                if single_spec.is_some() {
+                    multiple = true;
+                } else {
+                    single_spec = Some(spec);
                 }
+            });
+            if multiple {
+                return None;
             }
             single_go_spec_name(single_spec?)
         }
@@ -205,22 +164,6 @@ fn node_clean_text(node: Node<'_>, source: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn rust_impl_symbol_name(node: Node<'_>, source: &str) -> Option<String> {
-    let ty = node
-        .child_by_field_name("type")
-        .and_then(|n| node_clean_text(n, source))
-        .unwrap_or_default();
-    let trait_name = node
-        .child_by_field_name("trait")
-        .and_then(|n| node_clean_text(n, source));
-    let name = match trait_name {
-        Some(tr) if !ty.is_empty() => format!("{tr} for {ty}"),
-        Some(tr) => tr,
-        None => ty,
-    };
-    (!name.is_empty()).then_some(name)
-}
-
 fn go_method_matches_symbol(node: Node<'_>, source: &str, symbol_name: &str) -> bool {
     let Some(method_node) = node.child_by_field_name("name") else {
         return false;
@@ -244,7 +187,8 @@ fn declaration_matches_symbol(
     symbol_name: &str,
 ) -> bool {
     if lang == FileLang::Rust && declaration.kind() == "impl_item" {
-        return rust_impl_symbol_name(declaration, source).is_some_and(|name| name == symbol_name);
+        return rust_impl_symbol_name(declaration, source.as_bytes())
+            .is_some_and(|(name, _)| name == symbol_name);
     }
     if lang == FileLang::Go && declaration.kind() == "method_declaration" {
         return go_method_matches_symbol(declaration, source, symbol_name);
@@ -385,7 +329,7 @@ pub(crate) fn owns_complete_lines(
     start: usize,
     end: usize,
 ) -> bool {
-    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let (source, _) = strip_utf8_bom(source);
     let mut owners = Vec::new();
     find_symbols_on_range(symbols, start, end, &mut owners);
     let [symbol] = owners.as_slice() else {

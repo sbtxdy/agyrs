@@ -146,6 +146,40 @@ impl RepoState {
         }
     }
 
+    /// Returns true when the repository catalog is initialized, complete (non-truncated),
+    /// and free of symlinks/junctions so indexed fast paths are safe to serve.
+    pub fn has_healthy_catalog(&self) -> bool {
+        self.initialized && !self.has_symlinks && !self.catalog_truncated
+    }
+
+    /// Returns true when the repository has both a healthy catalog and complete, non-partial
+    /// in-memory file content coverage.
+    pub fn has_full_healthy_content(&self) -> bool {
+        self.has_healthy_catalog() && self.content_loaded && !self.content_partial
+    }
+
+    /// Returns true when cached file contents or trigrams occupy reclaimable memory.
+    pub fn has_reclaimable_content(&self) -> bool {
+        self.content_loaded
+            || self.content_partial
+            || self.content_bytes > 0
+            || self.trigrams.is_some()
+    }
+
+    pub(super) fn is_content_ready_for(&self, requested: &[SearchContentScope]) -> bool {
+        self.covers_request(requested) || self.content_partial
+    }
+
+    pub(super) fn can_serve_warm_fast_path(
+        &self,
+        want_content: bool,
+        requested: &[SearchContentScope],
+    ) -> bool {
+        self.initialized
+            && self.watcher_active
+            && (!want_content || self.is_content_ready_for(requested))
+    }
+
     fn approx_memory_bytes(&self) -> usize {
         let tri_bytes = self.trigrams.as_ref().map_or(0, TrigramIndex::approx_bytes);
         let meta_bytes = self.files.len() * 192 + self.dirs.len() * 128;
@@ -318,13 +352,25 @@ impl RepoHandle {
         self.state.read().approx_memory_bytes()
     }
 
+    pub(super) fn accepts_lexical_ancestor(&self, lex: &Path) -> bool {
+        abs_lookup_key(lex) == abs_lookup_key(&self.root) || !self.state.read().has_symlinks
+    }
+
+    fn bump_dirty_generations(&self, git_meta_dirty: bool, worktree_event_dirty: bool) {
+        if git_meta_dirty || worktree_event_dirty {
+            let mut state = self.state.write();
+            if git_meta_dirty {
+                state.git_meta_generation += 1;
+            }
+            if worktree_event_dirty {
+                state.worktree_event_generation += 1;
+            }
+        }
+    }
+
     pub(super) fn memory_accounting(&self) -> (usize, bool) {
         let state = self.state.read();
-        let has_reclaimable = state.content_loaded
-            || state.content_partial
-            || state.content_bytes > 0
-            || state.trigrams.is_some();
-        (state.approx_memory_bytes(), has_reclaimable)
+        (state.approx_memory_bytes(), state.has_reclaimable_content())
     }
 
     /// Acquires a shared read guard to the synchronized repository state.
@@ -357,11 +403,7 @@ impl RepoHandle {
         let _sync = self.sync_lock.lock();
         let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
         let mut state = self.state.write();
-        if !state.content_loaded
-            && !state.content_partial
-            && state.content_bytes == 0
-            && state.trigrams.is_none()
-        {
+        if !state.has_reclaimable_content() {
             return 0;
         }
         let before = state.approx_memory_bytes();
@@ -390,8 +432,7 @@ impl RepoHandle {
         // drained `dirty` cannot be bypassed before committing its new state.
         if !self.sync_in_flight.load(Ordering::Acquire) {
             let state = self.state.read();
-            let content_ready = state.covers_request(requested) || state.content_partial;
-            if state.initialized && state.watcher_active && (!want_content || content_ready) {
+            if state.can_serve_warm_fast_path(want_content, requested) {
                 let dirty = self.dirty.lock();
                 let now = Instant::now();
                 let unreadable_due = (want_content || state.trigrams.is_some())
@@ -465,15 +506,7 @@ impl RepoHandle {
                     &scopes,
                     &HashMap::new(),
                 );
-                if pre_git_meta_dirty || pre_worktree_event_dirty {
-                    let mut state = self.state.write();
-                    if pre_git_meta_dirty {
-                        state.git_meta_generation += 1;
-                    }
-                    if pre_worktree_event_dirty {
-                        state.worktree_event_generation += 1;
-                    }
-                }
+                self.bump_dirty_generations(pre_git_meta_dirty, pre_worktree_event_dirty);
                 want_content
             } else {
                 struct DrainedDirty {
@@ -527,15 +560,7 @@ impl RepoHandle {
                     }
                 };
 
-                if drained.git_meta_dirty || drained.worktree_event_dirty {
-                    let mut state = self.state.write();
-                    if drained.git_meta_dirty {
-                        state.git_meta_generation += 1;
-                    }
-                    if drained.worktree_event_dirty {
-                        state.worktree_event_generation += 1;
-                    }
-                }
+                self.bump_dirty_generations(drained.git_meta_dirty, drained.worktree_event_dirty);
 
                 let watcher_restarted =
                     !watcher_active && drained.restart_watcher && self.start_watcher();
@@ -543,20 +568,11 @@ impl RepoHandle {
                     self.dirty.lock().restart_watcher = true;
                 }
                 let watcher_active = watcher_active || watcher_restarted;
-                if !watcher_active {
-                    // A directory without a watcher uses a parallel diff walk on every access.
+                if !watcher_active || drained.full_rescan || watcher_restarted {
+                    // Without an active watcher, fall back to a parallel diff walk on every access.
                     let load = (want_content && !content_partial) || has_content;
                     self.full_catalog_sync_with_retries(
-                        false,
-                        load,
-                        &scopes,
-                        &drained.due_unreadable_attempts,
-                    );
-                    load
-                } else if drained.full_rescan || watcher_restarted {
-                    let load = (want_content && !content_partial) || has_content;
-                    self.full_catalog_sync_with_retries(
-                        true,
+                        watcher_active,
                         load,
                         &scopes,
                         &drained.due_unreadable_attempts,
@@ -586,15 +602,12 @@ impl RepoHandle {
                         }
                     }
 
-                    if !ran_full && want_content {
-                        let (loaded_now, partial_now) = {
-                            let s = self.state.read();
-                            (s.covers_request(requested), s.content_partial)
-                        };
-                        if !loaded_now && !partial_now {
-                            self.populate_content_and_trigrams(&scopes);
-                            updated_content = true;
-                        }
+                    if !ran_full
+                        && want_content
+                        && !self.state.read().is_content_ready_for(requested)
+                    {
+                        self.populate_content_and_trigrams(&scopes);
+                        updated_content = true;
                     }
                     updated_content
                 }
