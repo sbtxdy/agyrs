@@ -2344,4 +2344,93 @@ mod tests {
         h_a.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn pre_invocation_reannounces_until_a_live_server_acknowledges() {
+        use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
+        use crate::protocol::McpServer;
+        use crate::tools::register_tools_with_mode;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        let base = short_ipc_test_base("pre-inv-ann");
+        let ws = base.join("ws");
+        let ipc_dir = base.join("rt");
+        let state_dir = base.join("state");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ipc_dir).expect("mkdir rt");
+        let payload = json!({
+            "invocationNum": 0,
+            "conversationId": "conv-ann",
+            "cwd": ws.to_string_lossy(),
+        })
+        .to_string();
+        let marker = state_dir.join(format!(
+            "announce-{}.json",
+            agyrs_core::paths::short_str_hash("conv-ann")
+        ));
+        let pre_invocation = || {
+            crate::hooks::run_hook_pre_invocation_with(&payload, Some(&ipc_dir), Some(&state_dir))
+        };
+
+        // 1. No server yet (resumed conversation before the MCP server is up): nothing to mark.
+        assert_eq!(pre_invocation().await, "{}");
+        assert!(!marker.exists(), "no acknowledgement must leave no marker");
+
+        let start = |hits: Arc<Mutex<Vec<Vec<PathBuf>>>>| {
+            let ipc_dir = ipc_dir.clone();
+            async move {
+                let srv = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
+                start_ipc_server_with_options(
+                    srv,
+                    IpcServerOptions {
+                        runtime_dir: Some(ipc_dir),
+                        initial_roots: None,
+                        on_session_registered: Some(Arc::new(move |roots, _| {
+                            hits.lock().push(roots.to_vec());
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("start server")
+            }
+        };
+
+        // 2. A server that started after SessionStart is claimed on the next invocation.
+        let hits_a = Arc::new(Mutex::new(Vec::new()));
+        let h_a = start(Arc::clone(&hits_a)).await;
+        assert_eq!(pre_invocation().await, "{}");
+        assert_eq!(
+            hits_a.lock().len(),
+            1,
+            "late server must receive RegisterSession"
+        );
+        assert!(marker.exists(), "acknowledgement must be recorded");
+
+        // 3. While that server is live, later invocations skip the IPC round trip.
+        pre_invocation().await;
+        pre_invocation().await;
+        assert_eq!(
+            hits_a.lock().len(),
+            1,
+            "live acknowledgement must suppress re-announce"
+        );
+
+        // 4. A replacement server (restart / hot swap) is announced again.
+        h_a.shutdown().await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
+        let hits_b = Arc::new(Mutex::new(Vec::new()));
+        let h_b = start(Arc::clone(&hits_b)).await;
+        pre_invocation().await;
+        assert_eq!(
+            hits_b.lock().len(),
+            1,
+            "replacement server must be re-announced"
+        );
+        assert_eq!(hits_a.lock().len(), 1);
+
+        h_b.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

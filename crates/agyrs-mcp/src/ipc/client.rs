@@ -12,6 +12,7 @@ use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, normalize_lexical, rel_posix_under,
     resolve_checked_path, strip_windows_verbatim,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -774,25 +775,72 @@ pub(crate) async fn notify_session_start_in_dir(
     conversation_id: Option<&str>,
     runtime_dir_override: Option<&Path>,
 ) {
+    let _ = announce_session_in_dir(workspace_roots, conversation_id, runtime_dir_override).await;
+}
+
+/// Resident MCP server that acknowledged a `RegisterSession` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionAck {
+    pub(crate) discovery_path: PathBuf,
+    pub(crate) pid: u32,
+    pub(crate) created_at_ms: u64,
+}
+
+fn session_ack_for(candidate: &IpcCandidate) -> Option<SessionAck> {
+    Some(SessionAck {
+        discovery_path: candidate.discovery_path.clone()?,
+        pid: candidate.pid?,
+        created_at_ms: candidate.created_at_ms,
+    })
+}
+
+/// Returns `true` while the acknowledging server still owns its discovery record and is alive.
+/// A restarted or hot-swapped server publishes a new record, so its acknowledgement goes stale.
+pub(crate) fn session_ack_is_live(ack: &SessionAck) -> bool {
+    let Ok(raw) = fs::read_to_string(&ack.discovery_path) else {
+        return false;
+    };
+    let Some(record) = SessionDiscoveryRecord::from_json_str(&raw) else {
+        return false;
+    };
+    if record.pid != ack.pid || record.created_at_ms != ack.created_at_ms {
+        return false;
+    }
+    super::owned_process_alive_hook().is_none_or(|is_alive| {
+        is_alive(
+            record.pid,
+            record.created_at_ms,
+            record.process_creation_100ns,
+        )
+    })
+}
+
+/// Sends `RegisterSession` like [`notify_session_start`] and returns the servers that accepted it.
+/// Root-matched servers are all notified; otherwise at most one unverified fallback server is claimed.
+pub(crate) async fn announce_session_in_dir(
+    workspace_roots: &[PathBuf],
+    conversation_id: Option<&str>,
+    runtime_dir_override: Option<&Path>,
+) -> Vec<SessionAck> {
     if workspace_roots.is_empty() || ipc_disabled_by_env() {
-        return;
+        return Vec::new();
     }
     let deadline = Instant::now() + Duration::from_millis(150);
     let roots_owned = workspace_roots.to_vec();
     let dir_override = runtime_dir_override.map(Path::to_path_buf);
     let conv_owned = conversation_id.map(str::to_owned);
 
-    let _ = tokio::time::timeout_at(deadline, async move {
+    tokio::time::timeout_at(deadline, async move {
         let discover_roots = roots_owned.clone();
         let Ok((candidates, is_unverified_fallback)) = tokio::task::spawn_blocking(move || {
             collect_session_candidates(&discover_roots, dir_override.as_deref())
         })
         .await
         else {
-            return;
+            return Vec::new();
         };
         if candidates.is_empty() {
-            return;
+            return Vec::new();
         }
         let root_strings: Vec<String> = roots_owned
             .iter()
@@ -804,6 +852,7 @@ pub(crate) async fn notify_session_start_in_dir(
                 .as_deref()
                 .is_none_or(|p| p == current_profile)
         });
+        let mut acks = Vec::new();
         if is_unverified_fallback {
             for candidate in eligible.take(MAX_DISCOVERY_CANDIDATES) {
                 if send_register_session_one(
@@ -814,26 +863,34 @@ pub(crate) async fn notify_session_start_in_dir(
                 )
                 .await
                 {
+                    acks.extend(session_ack_for(&candidate));
                     break;
                 }
             }
-            return;
+            return acks;
         }
         let mut pending = tokio::task::JoinSet::new();
         for candidate in eligible.take(MAX_DISCOVERY_CANDIDATES) {
             let roots_for_task = root_strings.clone();
             let conv_for_task = conv_owned.clone();
             pending.spawn(async move {
-                send_register_session_one(
+                let ok = send_register_session_one(
                     &candidate,
                     &roots_for_task,
                     conv_for_task.as_deref(),
                     deadline,
                 )
                 .await;
+                ok.then(|| session_ack_for(&candidate)).flatten()
             });
         }
-        while pending.join_next().await.is_some() {}
+        while let Some(joined) = pending.join_next().await {
+            if let Ok(Some(ack)) = joined {
+                acks.push(ack);
+            }
+        }
+        acks
     })
-    .await;
+    .await
+    .unwrap_or_default()
 }

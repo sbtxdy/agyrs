@@ -12,6 +12,7 @@ pub(crate) use payload::{
     SESSION_START_STDIN_CAP, parse_session_start_ipc_context, read_hook_stdin,
 };
 
+use crate::ipc::client::{SessionAck, announce_session_in_dir, session_ack_is_live};
 use agyrs_core::SyntaxIssue;
 use agyrs_core::paths::{
     canonicalize_best_effort, is_safe_private_storage_dir, resolve_checked_path,
@@ -42,6 +43,7 @@ const MAX_PENDING_SCAN_FILES: usize = 256;
 const MAX_NOTICE_LINES: usize = 6;
 const MAX_NOTICE_LINE_CHARS: usize = 320;
 const HOOK_STATE_DIR_NAME: &str = "hook-state";
+const SESSION_ANNOUNCE_PREFIX: &str = "announce-";
 const ALLOW_JSON: &str = r#"{"decision":"allow"}"#;
 
 const PRE_TOOL_GUARDED_TOOLS: &[&str] = &[
@@ -453,6 +455,50 @@ pub(crate) async fn run_hook_post_tool_with(
     "{}".to_string()
 }
 
+/// Servers that accepted this conversation's workspace via `RegisterSession`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionAnnounceMarker {
+    ws_root: PathBuf,
+    servers: Vec<SessionAck>,
+}
+
+fn same_root_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// Re-announces the workspace when no live server has acknowledged it for this conversation.
+/// `SessionStart` alone misses resumed conversations and servers that start after the hook.
+async fn ensure_session_announced(
+    ws: &Path,
+    conv_id: Option<&str>,
+    state_dir: &Path,
+    conv_hash: &str,
+    ipc_dir_override: Option<&Path>,
+) {
+    let marker_path = state_dir.join(format!("{SESSION_ANNOUNCE_PREFIX}{conv_hash}.json"));
+    let prior = fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SessionAnnounceMarker>(&raw).ok());
+    if prior.is_some_and(|m| {
+        same_root_path(&m.ws_root, ws)
+            && !m.servers.is_empty()
+            && m.servers.iter().all(session_ack_is_live)
+    }) {
+        return;
+    }
+    let acks = announce_session_in_dir(&[ws.to_path_buf()], conv_id, ipc_dir_override).await;
+    if !acks.is_empty() {
+        let _ = write_json_atomic(
+            &marker_path,
+            &SessionAnnounceMarker {
+                ws_root: ws.to_path_buf(),
+                servers: acks,
+            },
+        );
+    }
+}
+
 pub(crate) async fn run_hook_pre_invocation_with(
     raw: &str,
     ipc_dir_override: Option<&Path>,
@@ -473,6 +519,17 @@ pub(crate) async fn run_hook_pre_invocation_with(
         return "{}".to_string();
     };
     let conv_hash = notice_conv_hash(conv_id.as_deref(), ws_root.as_deref());
+
+    if let Some(ref ws) = ws_root {
+        ensure_session_announced(
+            ws,
+            conv_id.as_deref(),
+            &state_dir,
+            &conv_hash,
+            ipc_dir_override,
+        )
+        .await;
+    }
 
     let mut notices = drain_notices(&state_dir, &conv_hash);
 
