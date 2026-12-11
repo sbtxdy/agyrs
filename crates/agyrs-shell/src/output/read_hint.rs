@@ -555,40 +555,42 @@ mod tests {
     }
 
     #[test]
-    fn estimates_page_bytes_dynamically_for_9kib_compact_screen_budget() {
-        use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    fn estimates_page_bytes_for_legacy_and_host_screen_budgets() {
+        use agyrs_core::limits::{ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES};
 
-        let budget = DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
         assert_eq!(body_budget_cap(COMPACT_SCREEN_BYTES), 3_072);
-        assert_eq!(body_budget_cap(budget), 8_192);
+        assert_eq!(body_budget_cap(9_216), 8_192);
 
         let plain = OutputChannel::new(StreamEncoding::Auto, true);
         plain.push(&vec![b'a'; 16 * 1024]);
         plain.finish();
-        assert_eq!(
-            screen_page_bytes_for_budget(&[&plain], true, 512, budget),
-            8_192
-        );
-        assert_eq!(
-            screen_page_bytes_for_budget(&[&plain, &plain], true, 512, budget),
-            4_096
-        );
-        assert_eq!(
-            screen_page_bytes_for_budget(&[&plain], false, 512, budget),
-            4_096
-        );
 
         let multiline = OutputChannel::new(StreamEncoding::Auto, true);
         let line = "2026-12-03 INFO build target=agyrs status=ok elapsed=18ms\n";
         multiline.push(line.repeat(400).as_bytes());
         multiline.finish();
-        let page = screen_page_bytes_for_budget(&[&multiline], true, 512, budget);
-        assert!(
-            (6_500..=8_192).contains(&page),
-            "9 KiB plain log page should scale beyond 4 KiB cap, got {page}"
-        );
-        let raw_bytes = multiline.memory_head_range(0, page);
-        let raw = std::str::from_utf8(&raw_bytes).unwrap();
-        assert!(serde_json::to_string(raw).unwrap().len() + 512 <= budget);
+        for budget in [9_216, ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES] {
+            let available = budget - 1_024;
+            assert_eq!(
+                screen_page_bytes_for_budget(&[&plain], true, 512, budget),
+                available
+            );
+            assert_eq!(
+                screen_page_bytes_for_budget(&[&plain, &plain], true, 512, budget),
+                available / 2
+            );
+            assert_eq!(
+                screen_page_bytes_for_budget(&[&plain], false, 512, budget),
+                available / 2
+            );
+            let page = screen_page_bytes_for_budget(&[&multiline], true, 512, budget);
+            assert!(
+                (6_500..=available).contains(&page),
+                "budget={budget}, page={page}"
+            );
+            let raw_bytes = multiline.memory_head_range(0, page);
+            let raw = std::str::from_utf8(&raw_bytes).unwrap();
+            assert!(serde_json::to_string(raw).unwrap().len() + 512 <= budget);
+        }
     }
 }

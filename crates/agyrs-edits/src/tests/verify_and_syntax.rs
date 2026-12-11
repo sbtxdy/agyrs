@@ -134,6 +134,9 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     )
     .await;
     assert!(strict_fail.is_error);
+    let state = strict_fail.structured_content.expect("strict receipt");
+    assert_eq!(state["write"], "none");
+    assert_eq!(state["syntax"], "failed");
     assert!(
         strict_fail
             .text
@@ -238,6 +241,27 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
     assert!(ren_fail.text.contains("promoted.rs:2:1 [syntax_error]"));
     assert!(draft_path.exists());
     assert!(!dir.path().join("promoted.rs").exists());
+}
+
+#[tokio::test]
+async fn receipt_syntax_only_claims_pass_for_fully_checked_changes() {
+    let dir = TestDir::new("syntax-status");
+    for (edits, expected) in [
+        (json!([{"path":"one.txt","create":"text"}]), "not_run"),
+        (json!([{"path":"one.rs","create":"fn main() {}"}]), "passed"),
+        (json!([{"path":"one.rs","create":"fn main() {"}]), "warning"),
+        (
+            json!([{"path":"one.rs","create":"fn main() {}"},{"path":"two.txt","create":"text"}]),
+            "partial",
+        ),
+    ] {
+        let out = run_with_syntax(json!({"edits":edits,"dry_run":true}), &dir, default_cfg()).await;
+        assert!(!out.is_error, "{}", out.text);
+        let state = out.structured_content.expect("preview");
+        assert_eq!(state["syntax"], expected);
+        assert_eq!(state["write"], "preview");
+        assert!(state.get("revisions").is_none());
+    }
 }
 
 #[tokio::test]
@@ -1041,6 +1065,8 @@ async fn inline_verify_job_handoff_preserves_warnings_sig_impact_and_diff() {
     let state = out.structured_content.as_ref().expect("structured state");
     assert_eq!(state["effects"], "applied");
     assert_eq!(state["verify_status"], "running");
+    assert_eq!(state["verify"], "running");
+    assert_eq!(state["tests"], "unknown");
     assert_eq!(state["job_id"], "job-handoff-1");
 
     // 2. Clipped multi-file handoff under tight byte budget still keeps notice, Diff, warnings, and api-impact.

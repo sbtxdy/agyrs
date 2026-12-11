@@ -1,8 +1,8 @@
 //! Passing build/test output summarization, warning extraction, and nextest filtering.
 
 use crate::log_rules::{
-    CargoTestResult, is_summary_line, is_unambiguous_test_pass_line, other_runner_test_count,
-    parse_cargo_test_result_line, strip_benign_zero_counts,
+    CargoTestResult, is_summary_line, is_unambiguous_test_pass_line, node_summary_reports_run,
+    other_runner_test_count, parse_cargo_test_result_line, strip_benign_zero_counts,
 };
 use crate::root_cause::{NextestOutputSection, parse_nextest_output_header};
 use agyrs_core::budget::{enforce_char_and_byte_budget, slice_safe_chars, slice_utf8_bytes};
@@ -19,6 +19,7 @@ pub(crate) struct PassingPrepared {
     pub(crate) verbatim: bool,
     pub(crate) body_text: String,
     pub(crate) banner_bytes: usize,
+    pub(crate) tests_ran: Option<bool>,
 }
 
 fn is_actionable_passing_warning(line: &str) -> bool {
@@ -154,6 +155,7 @@ pub(crate) fn prepare_passing_output(
             verbatim: false,
             body_text: String::new(),
             banner_bytes: 0,
+            tests_ran: None,
         };
     }
 
@@ -161,6 +163,7 @@ pub(crate) fn prepare_passing_output(
     let mut totals = CargoTestResult::default();
     let mut saw_zero = false;
     let mut saw_tests = false;
+    let mut reported_run = false;
     let mut other_summaries: Vec<&str> = Vec::new();
     let mut warning_count = 0usize;
     let mut first_warning: Option<String> = None;
@@ -191,6 +194,10 @@ pub(crate) fn prepare_passing_output(
             if let Some(count) = other_runner_test_count(line) {
                 saw_zero |= count == 0;
                 saw_tests |= count != 0;
+                reported_run |= count > 0
+                    && !line.starts_with("collected ")
+                    && !line.starts_with("# tests ")
+                    && !line.starts_with("ℹ tests ");
             }
             if !verbatim && is_summary_line(line) {
                 other_summaries.push(line);
@@ -244,14 +251,19 @@ pub(crate) fn prepare_passing_output(
     };
 
     let mut banner = String::new();
-    if (saw_zero || cargo_targets > 0)
-        && !saw_tests
-        && totals.passed == 0
-        && totals.failed == 0
-        && totals.measured == 0
-        && !has_gap
-        && !lines.iter().any(|line| is_unambiguous_test_pass_line(line))
+    let tests_ran = if reported_run
+        || totals.passed > 0
+        || totals.failed > 0
+        || totals.measured > 0
+        || (saw_tests && node_summary_reports_run(lines.iter().copied()))
     {
+        Some(true)
+    } else if (saw_zero || cargo_targets > 0) && !saw_tests && !has_gap {
+        Some(lines.iter().any(|line| is_unambiguous_test_pass_line(line)))
+    } else {
+        None
+    };
+    if tests_ran == Some(false) {
         banner.push_str("Warning: test summaries report zero tests run.\n");
     }
     if !verbatim && let Some(first) = first_warning {
@@ -270,6 +282,7 @@ pub(crate) fn prepare_passing_output(
         verbatim,
         body_text,
         banner_bytes,
+        tests_ran,
     }
 }
 

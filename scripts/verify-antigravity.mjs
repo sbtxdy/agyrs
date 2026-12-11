@@ -31,7 +31,7 @@ function run(command, args, options) {
 // Read structured host events, never the model's paraphrase of the tool reply.
 // A resident host server also spills the unbudgeted output to private storage and appends one
 // footer naming that file; the one-shot `--no-ipc` CLI never does, so compare the reply without it.
-const HOST_SPILL_FOOTER = /\n\[full output spilled \([^)\n]+\): [^\n]+ \u2014 read ranges with read_file\]$/
+const HOST_SPILL_FOOTER = /\n\[full output spilled \([^)\n]+\): [^\n]+ \u2014 (?:read_slices by line range|read ranges with read_file)\]$/
 
 export function verifyHostEvents(events, workspace, expected) {
   const last = events.at(-1)
@@ -67,9 +67,18 @@ export function verifyHostEvents(events, workspace, expected) {
         !isDeepStrictEqual(inputs, expected[name].inputs)) {
       throw new Error(`Wrong workspace or arguments in ${name}`)
     }
-    if (expected[name].validate) expected[name].validate(info.output)
-    else if (info.output?.replace(HOST_SPILL_FOOTER, '') !== expected[name].output) {
-      throw new Error(`Host output differs from the direct CLI for ${name}`)
+    const reference = expected[name]
+    if (reference.validate) reference.validate(info.output)
+    else {
+      const footer = info.output?.match(HOST_SPILL_FOOTER)?.[0]
+      const body = footer ? info.output.slice(0, -footer.length) : info.output
+      let output = reference.output
+      if (footer && reference.outputWithBudget) {
+        const remaining = reference.inputs.max_chars - Array.from(footer).length
+        if (remaining < 64) throw new Error(`Invalid host spill budget for ${name}`)
+        output = reference.outputWithBudget(remaining)
+      }
+      if (body !== output) throw new Error(`Host output differs from the direct CLI for ${name}`)
     }
     completed.add(name)
   }
@@ -187,12 +196,13 @@ function main(argv) {
   }
   for (const req of Object.values(requests)) {
     if (req.validate) continue
-    const input = JSON.stringify({ cwd: workspace, ...req.inputs })
-    const stdout = run(config.command, [req.cli, '--json-stdin', '--no-ipc'], {
-      cwd: workspace, env: { ...process.env, ...config.env }, input,
-    })
-    // The CLI appends one final newline when printing the MCP text result.
-    req.output = stdout.replace(/\r?\n$/, '')
+    const direct = inputs => run(config.command, [req.cli, '--json-stdin', '--no-ipc'], {
+      cwd: workspace, env: { ...process.env, ...config.env }, input: JSON.stringify({ cwd: workspace, ...inputs }),
+    }).replace(/\r?\n$/, '')
+    req.output = direct(req.inputs)
+    if (req.cli === 'read' && req.inputs.max_chars != null) {
+      req.outputWithBudget = max_chars => direct({ ...req.inputs, max_chars })
+    }
     if (golden && createHash('sha256').update(req.output).digest('hex') !== golden[req.key]) {
       throw new Error(`Direct ${req.cli} output differs from frozen oracle ${req.key}`)
     }

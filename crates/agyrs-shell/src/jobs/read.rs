@@ -1,6 +1,5 @@
 //! Protocol-independent `log_read` and `job_wait` request validation, paged/filtered
-//! reading, missing-handle wrong-kind hints, and compact screen-budget `read_hint` guidance
-//! (1024..=9800 B, plugin default 9216 B).
+//! reading, missing-handle wrong-kind hints, and compact screen-budget `read_hint` guidance.
 
 use crate::exec::{Heartbeat, validate_common_option_bounds};
 use crate::jobs::outcomes::MissingHandleOutcome;

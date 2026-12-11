@@ -308,7 +308,10 @@ impl CodeTools {
                         Ok(output) => output,
                         Err(_) => ToolOutput {
                             text: format!("Error: tool '{}' timed out after {} call budget (cleanup grace exceeded). [effects: unknown — inspect disk state before retrying]", tool.name, format_budget_label(base_budget)),
-                            structured_content: Some(json!({"effects":"unknown","verify_status":"unknown"})),
+                            structured_content: Some(json!({
+                                "effects":"unknown", "verify_status":"unknown", "write":"unknown",
+                                "syntax":"unknown", "verify":"unknown", "rollback":"unknown", "tests":"unknown"
+                            })),
                             is_error: true,
                         },
                     }
@@ -1298,7 +1301,10 @@ mod tests {
         assert!(output.is_error);
         assert_eq!(
             output.structured_content,
-            Some(json!({"effects":"unknown","verify_status":"unknown"}))
+            Some(json!({
+                "effects":"unknown", "verify_status":"unknown", "write":"unknown",
+                "syntax":"unknown", "verify":"unknown", "rollback":"unknown", "tests":"unknown"
+            }))
         );
         assert!(
             output.text.contains("timed out") && output.text.contains("cleanup grace exceeded"),

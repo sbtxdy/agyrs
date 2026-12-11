@@ -41,7 +41,7 @@ async fn dispatch_action(
     cfg: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
-    match action {
+    let mut output = match action {
         AnalyzeAction::DiffImpact => crate::run_diff_impact(args, cwd, cfg, analyzer).await,
         AnalyzeAction::DepGraph => crate::run_dep_graph(args, cwd, cfg, analyzer).await,
         AnalyzeAction::AffectedTests => {
@@ -50,7 +50,31 @@ async fn dispatch_action(
         AnalyzeAction::SymbolRefs => crate::run_symbol_refs(args, cwd, cfg, analyzer).await,
         AnalyzeAction::RepoMap => crate::run_repo_map(args, cwd, cfg, analyzer).await,
         AnalyzeAction::PackContext => crate::run_pack_context(args, cwd, cfg, analyzer).await,
+    };
+    if !output.is_error {
+        let header = output.text.lines().next().unwrap_or_default();
+        let partial = header.contains("capped at ")
+            || header.contains("incomplete scan")
+            || output.text.contains("more checks omitted")
+            || output.text.contains("more check omitted")
+            || output.text.contains("caller scan incomplete")
+            || output.text.contains("[warning: git diff output truncated")
+            || has_analyze_budget_truncation(&output.text, cfg.inline_max_bytes)
+            || output.text.len() + "[static] ".len() > cfg.inline_max_bytes;
+        output.text.insert_str(
+            0,
+            if partial {
+                "[static] [partial] "
+            } else {
+                "[static] "
+            },
+        );
+        if output.text.len() > cfg.inline_max_bytes {
+            output.text =
+                agyrs_core::budget::truncate_with_byte_notice(&output.text, cfg.inline_max_bytes);
+        }
     }
+    output
 }
 
 fn has_analyze_budget_truncation(text: &str, inline_max_bytes: usize) -> bool {

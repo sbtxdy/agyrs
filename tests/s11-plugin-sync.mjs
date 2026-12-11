@@ -373,7 +373,7 @@ export async function s11PluginPackagingAndSync({
     assert.equal(mcpJson.mcpServers[serviceName].command, targetBin);
     assert.equal(mcpJson.mcpServers.shell, undefined);
     const codeOnlyEnv = mcpJson.mcpServers[serviceName].env || {};
-    assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "9800");
+    assert.equal(codeOnlyEnv.AGYRS_MAX_INLINE_BYTES, "10200");
     assert.deepEqual(
       Object.keys(codeOnlyEnv).filter((k) => k.startsWith("AGYRS_SHELL_")),
       [],
@@ -767,11 +767,11 @@ export async function s11PluginPackagingAndSync({
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec", "quick_outline", "read_slices"]);
-        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "9800");
+        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "10200");
         assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
         assert.equal(server.env.AGYRS_SHELL_STRUCTURED_CONTENT, "0");
         assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "0");
-        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "9216");
+        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "10200");
         assert.equal(server.env.AGYRS_SHELL_SCRUB_ENV, "0");
         assert.equal(server.env.AGYRS_SHELL_REDACT_OUTPUT, "1");
         const { raw: unifiedHooksRaw, parsed: unifiedHooks } = readJsonNoBom(path.join(unifiedDir, "hooks.json"));
@@ -1020,7 +1020,7 @@ export async function s11PluginPackagingAndSync({
           staleNoticeOut.includes("NOTICE:") &&
             staleNoticeOut.includes("--ipc") &&
             staleNoticeOut.includes("4096") &&
-            staleNoticeOut.includes("9216") &&
+            staleNoticeOut.includes("10200") &&
             staleNoticeOut.includes("AGYRS_SHELL_SCRUB_ENV=0") &&
             staleNoticeOut.includes("AGYRS_SHELL_REDACT_OUTPUT=1") &&
             staleNoticeOut.includes("-ForceTemplates"),
@@ -1059,9 +1059,9 @@ export async function s11PluginPackagingAndSync({
         assert.ok(
           legacy16kOut.includes("NOTICE:") &&
             legacy16kOut.includes("AGYRS_MAX_INLINE_BYTES=16384") &&
-            legacy16kOut.includes("9800") &&
+            legacy16kOut.includes("AGYRS_MAX_INLINE_BYTES=16384 (default is now 10200)") &&
             legacy16kOut.includes("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=16384") &&
-            legacy16kOut.includes("9216") &&
+            legacy16kOut.includes("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=16384 (default is now 10200)") &&
             legacy16kOut.includes("-ForceTemplates"),
           `Expected non-destructive upgrade NOTICE for legacy 16384 inline/preview caps, got:\n${legacy16kOut}`,
         );

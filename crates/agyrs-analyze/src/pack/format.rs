@@ -113,12 +113,12 @@ fn format_file_block(file: &PackedFile) -> String {
 
 fn omission_footer(omitted: usize, compress: PackCompressMode) -> String {
     let compress_hint = match compress {
-        PackCompressMode::None => "use --compress deps|skeleton, ",
-        PackCompressMode::Deps => "use --compress skeleton, ",
+        PackCompressMode::None => "set compress to deps or skeleton, ",
+        PackCompressMode::Deps => "set compress to skeleton, ",
         PackCompressMode::Skeleton => "",
     };
     format!(
-        "\n... ({omitted} more file(s) omitted by budget; {compress_hint}raise --max-bytes, narrow paths, or --out <FILE>)"
+        "\n... ({omitted} more file(s) omitted by budget; {compress_hint}narrow paths or raise max_chars)"
     )
 }
 
@@ -133,7 +133,7 @@ fn try_truncated_first_file_block(
         Some(skel) => (skel, ", skeleton (budget fallback, truncated)"),
         None => (file.body.as_str(), ", truncated"),
     };
-    let marker = "\n... [truncated to fit budget; raise --max-bytes or use --out <FILE>]";
+    let marker = "\n... [truncated to fit budget; raise max_chars or read by line range]";
     let mut kept_lines = Vec::new();
     let mut best: Option<(String, usize, usize)> = None;
     for line in src_body.split('\n') {

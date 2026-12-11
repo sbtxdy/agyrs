@@ -1,6 +1,6 @@
 //! Parallel `exec_batch` orchestration engine: upfront multi-item validation, shared
 //! foreground budget, bounded worker pool, `fail_fast`, bounded compact summaries
-//! (1024..=9800 B, plugin default 9216 B), and screen-fit log retention.
+//! and screen-fit log retention.
 
 use crate::exec::{ExecOptions, Heartbeat, Runtime};
 use crate::output::strip_ansi;

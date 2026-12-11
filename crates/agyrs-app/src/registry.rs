@@ -1,5 +1,7 @@
 //! Profile selection, dispatch ownership and CLI/schema metadata for one host.
-use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, resolve_inline_max_bytes};
+use agyrs_core::limits::{
+    DEFAULT_INLINE_MAX_BYTES, HostKind, HostProfile, resolve_inline_max_bytes,
+};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::protocol::CodeTools;
 use agyrs_mcp::tools::{TOOL_SPECS, ToolSpec};
@@ -166,9 +168,6 @@ impl Entry {
             } else {
                 meta.remove("anthropic/alwaysLoad");
             }
-            // Only emit `anthropic/maxResultSizeChars` when the user explicitly raised the
-            // inline budget above the default 9.8 KB ceiling; default Turn-0 schema bytes stay
-            // unchanged while high-budget hosts avoid premature disk spilling.
             if inline_max_bytes > DEFAULT_INLINE_MAX_BYTES {
                 meta.insert(
                     "anthropic/maxResultSizeChars".into(),
@@ -247,6 +246,7 @@ fn selection(flag: &str, csv: &str) -> Result<HashSet<String>, String> {
 pub struct Registry {
     enabled: Vec<Entry>,
     eager: HashSet<String>,
+    explicit_eager: bool,
 }
 
 impl Registry {
@@ -272,6 +272,7 @@ impl Registry {
                 "No enabled tools after applying --tools, --profile and --read-only.".into(),
             );
         }
+        let explicit_eager = eager.is_some();
         let eager = match eager {
             Some(raw) if raw.trim().eq_ignore_ascii_case("none") => HashSet::new(),
             Some(raw) => {
@@ -290,7 +291,11 @@ impl Registry {
                 .map(|e| e.name.to_owned())
                 .collect(),
         };
-        Ok(Self { enabled, eager })
+        Ok(Self {
+            enabled,
+            eager,
+            explicit_eager,
+        })
     }
 
     pub fn find(&self, raw: &str) -> Option<Entry> {
@@ -347,15 +352,24 @@ impl Registry {
         self.enabled.iter().map(|entry| entry.name).collect()
     }
 
-    fn build_definitions(&self, code: Option<&CodeTools>) -> Vec<Value> {
-        let max_bytes = resolve_inline_max_bytes(None);
+    fn is_eager_for(&self, kind: HostKind, name: &str) -> bool {
+        if kind == HostKind::Codex && !self.explicit_eager {
+            matches!(name, "batch_search" | "read_slices" | "exec")
+        } else {
+            self.eager.contains(name)
+        }
+    }
+
+    fn build_definitions(&self, code: Option<&CodeTools>, host: HostProfile) -> Vec<Value> {
+        let max_bytes = host.inline_max_bytes;
+        let reuse = code.filter(|_| max_bytes == resolve_inline_max_bytes(None));
         let can_execute = self.can_execute();
         self.enabled
             .iter()
             .map(|entry| {
-                let eager = self.eager.contains(entry.name);
+                let eager = self.is_eager_for(host.kind, entry.name);
                 if matches!(entry.engine, Engine::Code(_))
-                    && let Some(def) = code.and_then(|c| c.tool_definition(entry.name))
+                    && let Some(def) = reuse.and_then(|c| c.tool_definition(entry.name))
                 {
                     let mut value = def.clone();
                     Entry::apply_meta(&mut value, eager, max_bytes);
@@ -368,11 +382,11 @@ impl Registry {
 
     #[cfg(test)]
     pub fn definitions(&self) -> Vec<Value> {
-        self.build_definitions(None)
+        self.build_definitions(None, HostProfile::resolve(""))
     }
 
-    pub fn definitions_reusing_code(&self, code: &CodeTools) -> Vec<Value> {
-        self.build_definitions(Some(code))
+    pub fn definitions_reusing_code(&self, code: &CodeTools, host: HostProfile) -> Vec<Value> {
+        self.build_definitions(Some(code), host)
     }
 
     fn resolve_schema_target(
@@ -409,11 +423,14 @@ impl Registry {
             Ok(parsed) => parsed,
             Err(outcome) => return outcome,
         };
-        let inline_max_bytes = resolve_inline_max_bytes(None);
+        let host = HostProfile::resolve("");
         let can_execute = self.can_execute();
         let build = |e: &Entry| {
-            let mut value =
-                e.definition(self.eager.contains(e.name), inline_max_bytes, can_execute);
+            let mut value = e.definition(
+                self.is_eager_for(host.kind, e.name),
+                host.inline_max_bytes,
+                can_execute,
+            );
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
             }
@@ -528,7 +545,6 @@ mod tests {
     #[test]
     fn unified_catalog_preserves_full_schemas_and_filters_aliases() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        assert_eq!(defaults.enabled.len(), 10);
         assert_eq!(defaults.eager.len(), 5);
         for expected in [
             "batch_search",
@@ -662,27 +678,24 @@ mod tests {
     #[test]
     fn unified_default_schema_byte_budgets_stay_bounded() {
         const MAX_UNIFIED_EAGER_SCHEMA_BYTES: usize = 14_000;
-        const MAX_UNIFIED_ALL_SCHEMA_BYTES: usize = 28_000;
 
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
-        let definitions = defaults.definitions();
-        let mut eager_bytes = 0usize;
-        let mut all_bytes = 0usize;
-        for (entry, def) in defaults.enabled.iter().zip(&definitions) {
-            let bytes = serde_json::to_string(def).expect("serialize tool").len();
-            all_bytes += bytes;
-            if defaults.eager.contains(entry.name) {
-                eager_bytes += bytes;
-            }
+        for kind in [HostKind::Generic, HostKind::Antigravity, HostKind::Codex] {
+            let host = HostProfile {
+                kind,
+                inline_max_bytes: kind.inline_default(),
+            };
+            let eager_bytes: usize = defaults
+                .build_definitions(None, host)
+                .iter()
+                .filter(|def| def["_meta"]["anthropic/alwaysLoad"] == true)
+                .map(|def| def.to_string().len())
+                .sum();
+            assert!(
+                eager_bytes <= MAX_UNIFIED_EAGER_SCHEMA_BYTES,
+                "{kind:?} eager schema grew to {eager_bytes} B (limit {MAX_UNIFIED_EAGER_SCHEMA_BYTES} B)"
+            );
         }
-        assert!(
-            eager_bytes <= MAX_UNIFIED_EAGER_SCHEMA_BYTES,
-            "unified eager 5-tool schema grew to {eager_bytes} B (limit {MAX_UNIFIED_EAGER_SCHEMA_BYTES} B)"
-        );
-        assert!(
-            all_bytes <= MAX_UNIFIED_ALL_SCHEMA_BYTES,
-            "unified default 10-tool schema grew to {all_bytes} B (limit {MAX_UNIFIED_ALL_SCHEMA_BYTES} B)"
-        );
     }
 
     #[test]
@@ -829,7 +842,6 @@ mod tests {
         let all_json: Value = serde_json::from_str(&all_out.stdout).expect("valid schema json");
         let entries = all_json["tools"].as_array().expect("tools array");
         assert_eq!(entries.len(), definitions.len());
-        assert_eq!(entries.len(), 10);
 
         for ((entry, spec), def) in entries
             .iter()

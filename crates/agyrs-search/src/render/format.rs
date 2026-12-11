@@ -137,7 +137,7 @@ pub fn format_line_snippet(line: &SearchLine, max_chars: usize) -> String {
     )
 }
 
-fn line_prefix(line: &SearchLine) -> String {
+pub(crate) fn line_prefix(line: &SearchLine) -> String {
     let sep = if line.is_match { ':' } else { '-' };
     if line.is_match
         && let Some(tag) = &line.annotation

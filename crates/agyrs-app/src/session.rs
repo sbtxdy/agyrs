@@ -9,7 +9,9 @@ use crate::session_helpers::{
 use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
-use agyrs_mcp::protocol::{CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result};
+use agyrs_mcp::protocol::{
+    CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result_bounded,
+};
 use agyrs_mcp::{detect_plugin_root_from_exe, tools::register_tools_with_services};
 use agyrs_shell::mcp::{
     McpHandler, McpSession, McpSessionConfig, PeerHandle, RequestContext, RpcError, create_peer,
@@ -126,7 +128,7 @@ impl UnifiedSession {
 
     fn tools_json_pair(&self) -> &(String, String) {
         self.tools_json_cache.get_or_init(|| {
-            let defs = self.registry.definitions_reusing_code(&self.code);
+            let defs = self.list_tools();
             let legacy = json!({"tools": defs}).to_string();
             let modern = json!({
                 "tools": defs,
@@ -229,6 +231,9 @@ impl McpHandler for UnifiedSession {
     fn server_name(&self) -> &'static str {
         "agyrs"
     }
+    fn on_client_info(&self, name: &str) {
+        self.shell.on_client_info(name);
+    }
     fn on_initialize(&self, roots: bool, changed: bool) {
         self.shell
             .on_initialize(roots && self.workspace.is_none(), changed);
@@ -244,7 +249,8 @@ impl McpHandler for UnifiedSession {
     }
 
     fn list_tools(&self) -> Vec<Value> {
-        self.registry.definitions_reusing_code(&self.code)
+        self.registry
+            .definitions_reusing_code(&self.code, self.shell.host_profile())
     }
     fn list_tools_raw_json(&self) -> Option<&str> {
         Some(&self.tools_json_pair().0)
@@ -412,6 +418,7 @@ impl McpHandler for UnifiedSession {
                     result
                 }
                 Engine::Code(_) => {
+                    let inline_max_bytes = self.shell.host_profile().inline_max_bytes;
                     let Value::Object(args) = args else {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
                     };
@@ -437,7 +444,10 @@ impl McpHandler for UnifiedSession {
                             Ok(Some(inferred_root)) => root = Some(inferred_root),
                             Ok(None) => {}
                             Err(msg) => {
-                                return json!({"isError": true, "content": [{"type": "text", "text": msg}]});
+                                let output = agyrs_mcp::tools::rejected_before_dispatch(
+                                    entry.name, &args, msg,
+                                );
+                                return tool_result_bounded(output, inline_max_bytes);
                             }
                         }
                     }
@@ -447,17 +457,24 @@ impl McpHandler for UnifiedSession {
                         Vec::new()
                     };
                     let call = ToolCallOverrides {
+                        inline_max_bytes: Some(inline_max_bytes),
                         entered_at: Some(ctx.entered_at),
                         client_workspace_roots,
                         cancel: Some(ctx.cancel),
                         ..Default::default()
                     };
-                    let output = self
+                    let mut output = self
                         .code
                         .call(entry.name, args, root, call)
                         .await
                         .expect("registry and code dispatch share the same tool selection");
-                    tool_result(output)
+                    if self.registry.find("read_slices").is_none() {
+                        agyrs_core::spill::use_host_range_hint(
+                            &mut output.text,
+                            self.shell.host_profile().kind,
+                        );
+                    }
+                    tool_result_bounded(output, inline_max_bytes)
                 }
             }
         })

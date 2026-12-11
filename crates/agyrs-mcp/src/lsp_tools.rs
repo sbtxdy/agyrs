@@ -215,7 +215,9 @@ pub(crate) async fn await_with_cancel<T>(
 
 fn clamp_max_chars(text: String, max_chars: Option<usize>) -> String {
     match max_chars {
-        Some(limit) if text.chars().count() > limit => truncate_with_char_notice(&text, limit),
+        Some(limit) if text.chars().count() > limit => {
+            truncate_with_char_notice(&format!("[partial] {text}"), limit)
+        }
         _ => text,
     }
 }
@@ -493,7 +495,7 @@ async fn run_diagnostics_inner(
                     .filter(|d| severity_passes(d.severity, min_sev))
                     .collect();
                 lines_out.push(format!(
-                    "[{rel}] lsp ({server_name}): {} diagnostic(s)",
+                    "[semantic] [{rel}] lsp ({server_name}): {} diagnostic(s)",
                     filtered.len()
                 ));
                 for d in filtered {
@@ -528,7 +530,7 @@ async fn run_diagnostics_inner(
                     succeeded += 1;
                     let report = analyzer.check_syntax(&abs, &source);
                     lines_out.push(format!(
-                        "[{rel}] [fallback: tree-sitter syntax only; {err}] supported={} issues={}",
+                        "[static] [{rel}] [fallback: tree-sitter syntax only; {err}] supported={} issues={}",
                         report.supported,
                         report.issues.len()
                     ));
@@ -549,7 +551,7 @@ async fn run_diagnostics_inner(
                 }
                 Err(read_err) => {
                     fallback_read_errors += 1;
-                    lines_out.push(format!("[{rel}] [fallback error: {read_err}]"));
+                    lines_out.push(format!("[partial] [{rel}] [fallback error: {read_err}]"));
                     if total_hits < max_results {
                         json_items.push(json!({
                             "path": rel,
@@ -574,7 +576,7 @@ async fn run_diagnostics_inner(
     }
     if total_hits > max_results {
         lines_out.push(format!(
-            "... truncated to {max_results} of {total_hits} diagnostics."
+            "[partial] ... truncated to {max_results} of {total_hits} diagnostics."
         ));
     }
     Ok(ToolOutput {
@@ -720,7 +722,7 @@ async fn run_semantic_refs_inner(
             Ok((server_name, locs)) => {
                 let total = locs.len();
                 let mut lines_out = vec![format!(
-                    "[lsp ({server_name}): {total} reference(s) for '{}']",
+                    "[semantic] [lsp ({server_name}): {total} reference(s) for '{}']",
                     resolved_symbol.as_deref().unwrap_or("<target>")
                 )];
                 let mut loc_items = Vec::new();
@@ -749,7 +751,7 @@ async fn run_semantic_refs_inner(
                 }
                 if total > max_results {
                     lines_out.push(format!(
-                        "... truncated to {max_results} of {total} references."
+                        "[partial] ... truncated to {max_results} of {total} references."
                     ));
                 }
                 return Ok(ToolOutput {
@@ -792,7 +794,7 @@ async fn run_semantic_refs_inner(
     let mut out = run_symbol_refs(Value::Object(fallback_args), cwd, cfg, analyzer).await;
     out.text = clamp_max_chars(
         format!(
-            "[fallback: tree-sitter symbol_refs; {fallback_reason}]\n{}",
+            "[static] [fallback: tree-sitter symbol_refs; {fallback_reason}]\n{}",
             out.text
         ),
         parsed.max_chars,
@@ -973,7 +975,8 @@ mod tests {
         assert!(!diag_out.is_error, "{}", diag_out.text);
         let first_line = diag_out.text.lines().next().unwrap_or("");
         assert!(
-            first_line.contains("[fallback: tree-sitter syntax only;")
+            first_line.starts_with("[static]")
+                && first_line.contains("[fallback: tree-sitter syntax only;")
                 && first_line.contains("broken.rs")
                 && first_line.contains("supported=true"),
             "expected explicit tree-sitter fallback header on first line, got:\n{}",

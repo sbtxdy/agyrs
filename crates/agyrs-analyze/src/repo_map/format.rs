@@ -79,7 +79,7 @@ fn try_build_blocks(
         let rem = entries.len().saturating_sub(idx + 1);
         let reserve = if rem > 0 {
             format!(
-                "\n... (+{rem} more ranked files omitted; raise --max-chars or use --mode names)"
+                "\n... (+{rem} more ranked files omitted; raise max_chars or set mode to names)"
             )
         } else {
             String::new()
@@ -113,7 +113,7 @@ fn render_body_with_header(
         let rem = entries.len().saturating_sub(idx + 1);
         let reserve = if rem > 0 {
             format!(
-                "\n... (+{rem} more ranked files omitted; raise --max-chars or use --mode names)"
+                "\n... (+{rem} more ranked files omitted; raise max_chars or set mode to names)"
             )
         } else {
             String::new()
@@ -132,7 +132,7 @@ fn render_body_with_header(
     if omitted > 0 {
         let _ = write!(
             out,
-            "\n... (+{omitted} more ranked files omitted; raise --max-chars or use --mode names)"
+            "\n... (+{omitted} more ranked files omitted; raise max_chars or set mode to names)"
         );
     }
     enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)

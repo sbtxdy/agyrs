@@ -172,11 +172,25 @@ fn parse_js_package(manifest: &Path) -> Option<JsPackage> {
     })
 }
 
+pub(super) struct Check {
+    pub text: String,
+    pub covered_by: Vec<String>,
+}
+
+impl Check {
+    pub fn new(text: String) -> Self {
+        Self {
+            text,
+            covered_by: Vec::new(),
+        }
+    }
+}
+
 pub(super) struct Packages<'a> {
     root: &'a Path,
     workspace_members: Vec<String>,
     workspace_exclude: Vec<String>,
-    cargo: HashMap<PathBuf, CargoManifestInfo>,
+    cargo: HashMap<PathBuf, (CargoManifestInfo, bool)>,
     js: HashMap<PathBuf, Option<JsPackage>>,
 }
 
@@ -202,32 +216,23 @@ impl<'a> Packages<'a> {
         }
     }
 
-    pub(super) fn rust(&mut self, rel: &str) -> Option<(String, bool)> {
+    pub(super) fn rust(&mut self, rel: &str) -> Option<(Check, bool)> {
         let path = self.root.join(rel);
         let manifest = nearest_manifest(self.root, &path, "Cargo.toml")?;
         let dir = manifest.parent()?;
-        let info = self.cargo.entry(manifest.clone()).or_insert_with(|| {
-            parse_cargo_toml_str(&read_bounded_text(&manifest, MAX_MANIFEST).unwrap_or_default())
+        let (info, default_tests) = self.cargo.entry(manifest.clone()).or_insert_with(|| {
+            let raw = read_bounded_text(&manifest, MAX_MANIFEST).unwrap_or_default();
+            let default_tests = !raw.lines().any(|line| {
+                line.contains("required-features")
+                    || line.contains("test") && line.contains("false")
+            });
+            (parse_cargo_toml_str(&raw), default_tests)
         });
         let pkg = argument(info.package_name.as_deref()?)?;
         let local = path.strip_prefix(dir).ok()?;
         let target = integration_target(local).filter(|_| path.is_file());
-        let command = if let Some(target) = target {
-            format!("cargo test -p {pkg} --test {}", argument(target)?)
-        } else if local.starts_with("tests") {
-            format!("cargo test -p {pkg} --tests")
-        } else if local == Path::new("src/main.rs") || local.starts_with("src/bin") {
-            // A binary's behavior can be tested in the binary, library, or integration targets.
-            format!("cargo test -p {pkg}")
-        } else if dir
-            .join(info.lib_path.as_deref().unwrap_or("src/lib.rs"))
-            .is_file()
-        {
-            format!("cargo test -p {pkg} --lib")
-        } else {
-            format!("cargo test -p {pkg}")
-        };
-        let command = if crate::dep_graph::cargo_workspace_lists_member(
+        let command = format!("cargo test -p {pkg}");
+        let package = if crate::dep_graph::cargo_workspace_lists_member(
             self.root,
             dir,
             &self.workspace_members,
@@ -240,7 +245,28 @@ impl<'a> Packages<'a> {
         } else {
             from_directory(self.root, dir, command)?
         };
-        Some((command, target.is_some()))
+        let mut check = Check::new(package.clone());
+        if let Some(target) = target {
+            check
+                .text
+                .push_str(&format!(" --test {}", argument(target)?));
+        } else if local.starts_with("tests") {
+            check.text.push_str(" --tests");
+        } else if local != Path::new("src/main.rs")
+            && !local.starts_with("src/bin")
+            && dir
+                .join(info.lib_path.as_deref().unwrap_or("src/lib.rs"))
+                .is_file()
+        {
+            check.text.push_str(" --lib");
+        }
+        if *default_tests && check.text != package {
+            if !check.text.ends_with(" --tests") {
+                check.covered_by.push(format!("{package} --tests"));
+            }
+            check.covered_by.push(package);
+        }
+        Some((check, target.is_some()))
     }
 
     pub(super) fn js(&mut self, rel: &str) -> Option<(String, Option<String>)> {
@@ -322,22 +348,36 @@ impl<'a> Packages<'a> {
         )
     }
 
-    pub(super) fn go(&self, rel: &str) -> Option<String> {
+    pub(super) fn go(&self, rel: &str) -> Option<Check> {
         let path = self.root.join(rel);
         let module = nearest_manifest(self.root, &path, "go.mod")?;
         let dir = module.parent()?;
         let pkg_dir = path.parent()?;
-        let pkg = if pkg_dir.is_dir() { pkg_dir } else { dir }
+        let package = if pkg_dir.is_dir() { pkg_dir } else { dir }
             .strip_prefix(dir)
-            .ok()?
-            .to_str()?
-            .replace('\\', "/");
-        let pattern = if pkg.is_empty() {
-            "./...".into()
-        } else {
-            format!("./{pkg}/...")
+            .ok()?;
+        let command = |path: &Path| {
+            let pkg = path.to_str()?.replace('\\', "/");
+            let pattern = if pkg.is_empty() {
+                "./...".into()
+            } else {
+                format!("./{pkg}/...")
+            };
+            from_directory(self.root, dir, format!("go test {}", argument(&pattern)?))
         };
-        from_directory(self.root, dir, format!("go test {}", argument(&pattern)?))
+        let mut check = Check::new(command(package)?);
+        for ancestor in package.ancestors() {
+            let Some(name) = ancestor.file_name().and_then(|name| name.to_str()) else {
+                break;
+            };
+            if name.starts_with(['.', '_']) || matches!(name, "testdata" | "vendor") {
+                break;
+            }
+            if let Some(parent) = ancestor.parent().and_then(command) {
+                check.covered_by.push(parent);
+            }
+        }
+        Some(check)
     }
 }
 

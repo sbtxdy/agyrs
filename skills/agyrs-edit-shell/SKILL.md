@@ -27,13 +27,15 @@ Use built-in `edit_file` / `write_file` for quick single-file edits without CAS/
 
 ### Effect Receipt Recovery
 
+Check `structuredContent.write`, `syntax`, `verify`, `rollback` and `tests` separately. `syntax` describes the pre-format edit check; it is not a build. `tests: "zero"` is not test coverage. For the next CAS edit, reuse `revisions[path]` or `revisions_by_index` (zero-based input edit index). Re-read omitted paths if `revisions_omitted` is nonzero. Preview and rolled-back revisions are not committed versions.
+
 | Receipt | Meaning & Required Action |
 | :--- | :--- |
-| `[effects: none]` | Transaction rolled back cleanly; fix the cause and retry. |
+| `[effects: none]` | No retained changes. Inspect `write` and `rollback` to distinguish preview, rejection and clean rollback. |
 | `[effects: applied]` | Edits are on disk (e.g. `Verify [FAIL]`); **never** re-apply edits—fix forward and re-run verification. |
 | `[effects: partial]` | Partial `best_effort: true` commit; inspect per-file results and retry only failed files. |
 | `[effects: unknown]` | Inspect disk / `git diff` / `checkpoint` before retrying. |
-| CAS conflict | Re-read from disk with `read_file` / `read_slices` first. Never patch via `sed`/`perl`/`python`. |
+| CAS conflict | Re-read from disk with `read_slices` first. Never patch via `sed`/`perl`/`python`. |
 
 ## 2. Semantic Rename (`rename_symbol`) & Checkpoints (`checkpoint`)
 

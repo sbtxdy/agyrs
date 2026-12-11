@@ -265,6 +265,7 @@ pub struct QueryBudget {
     pub walk_timeout: Duration,
     pub walk_max_dirs: usize,
     pub with_stats_max_scan_bytes: usize,
+    pub preview_budget: TextCost,
     pub cancel: Option<CancellationToken>,
 }
 
@@ -275,6 +276,7 @@ impl QueryBudget {
             walk_timeout: Duration::from_millis(DEFAULT_WALK_TIMEOUT_MS),
             walk_max_dirs: DEFAULT_WALK_MAX_DIRS,
             with_stats_max_scan_bytes: DEFAULT_WITH_STATS_MAX_SCAN_BYTES,
+            preview_budget: TextCost::default(),
             cancel: None,
         }
     }
@@ -583,7 +585,19 @@ pub struct ExecutedQuerySection {
 }
 
 impl ExecutedQuerySection {
-    pub fn ok(header: String, body: &str) -> Self {
+    pub fn ok(mut header: String, body: &str) -> Self {
+        if !header.ends_with(" [partial]")
+            && body.lines().any(|line| {
+                line.starts_with("... [truncated")
+                    || line.starts_with("[incomplete scan:")
+                    || (line.starts_with("Total: ")
+                        && (line.contains("(truncated)")
+                            || line.contains("incomplete scan")
+                            || line.contains("scan budget reached")))
+            })
+        {
+            header.push_str(" [partial]");
+        }
         Self {
             text: format!("{header}\n{body}"),
             header,

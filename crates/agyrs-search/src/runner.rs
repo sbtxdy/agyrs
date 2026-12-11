@@ -1,7 +1,7 @@
 //! Batch search orchestration across hot indexed repos, fused cold walks, and single queries.
 
 use crate::ast::ast_filter::AstCaches;
-use crate::parse::types::{ExecutedQuerySection, QueryBudget};
+use crate::parse::types::{ExecutedQuerySection, QueryBudget, TextCost};
 use crate::parse::{
     EXAMPLE_BATCH_SEARCH, GlobKind, SearchQuery, SearchQueryType, format_query_header,
     parse_batch_queries, parse_single_query,
@@ -262,6 +262,7 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                     ast_stats,
                     ast_analyzer.as_ref(),
                     &ast_caches,
+                    budget.preview_budget,
                 ))
             })
             .await
@@ -476,6 +477,7 @@ fn execute_indexed_batch(
                             ast_stats,
                             ast_analyzer,
                             ast_caches,
+                            budget.preview_budget,
                         ),
                         Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
                     })
@@ -537,8 +539,12 @@ async fn run_prepared_queries(
         Err(err) => return ToolOutput::err(err),
     };
     let inline_max_bytes = config.inline_max_bytes.max(1);
-    let budget = QueryBudget::from_timeout_secs(config.call_timeout_secs)
+    let mut budget = QueryBudget::from_timeout_secs(config.call_timeout_secs)
         .with_cancel(Some(work_token.clone()));
+    budget.preview_budget = TextCost {
+        chars: max_chars,
+        bytes: inline_max_bytes,
+    };
     let workspace_engine = config.workspace_engine;
     let ast_caches = AstCaches::with_workspace_engine(workspace_engine);
     let walk_cache = BatchWalkCache::new();
@@ -557,7 +563,13 @@ async fn run_prepared_queries(
             PreparedQuery::Failed { header, error } => {
                 executed[idx] = Some(ExecutedQuerySection::err(header, &error));
             }
-            PreparedQuery::Ready { header, query } => {
+            PreparedQuery::Ready { mut header, query } => {
+                if !matches!(
+                    query.query_type,
+                    SearchQueryType::Text | SearchQueryType::Regex
+                ) {
+                    header.push_str(" [lexical]");
+                }
                 let search_root = match query.path.as_deref() {
                     Some(p) => match resolve_search_path(p, &validated_cwd) {
                         Ok(path) => path,

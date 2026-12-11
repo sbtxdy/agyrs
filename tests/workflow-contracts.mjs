@@ -98,7 +98,7 @@ for (const [encoding, budget] of [[undefined, defaultBudget], ['utf-16le', 1500]
         assert.doesNotMatch(body, /\[resume (slice|request):/)
         break
       }
-      const spill = body.match(/\[full output spilled \([^)]+\): (.+) — read ranges with read_file\]$/u)?.[1]
+      const spill = body.match(/\[full output spilled \([^)]+\): (.+) — read_slices by line range\]$/u)?.[1]
       assert.ok(spill, body.slice(-450))
       assert.equal(dirname(dirname(realpathSync.native(spill))), realpathSync.native(join(env.AGYRS_PLUGIN_DATA, 'results')))
       assert.deepEqual(readFileSync(spill, 'utf8').match(/^\d+:.*$/gm), expected.slice(offset))

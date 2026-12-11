@@ -379,28 +379,28 @@ fn canonical_rotate_cycle(mut cycle: Vec<usize>) -> Vec<usize> {
     cycle
 }
 
-pub(super) fn bfs_collect(
+fn bfs_visit(
     seeds: &[String],
     adj: &BTreeMap<String, BTreeSet<String>>,
     max_depth: usize,
-    out: &mut HashSet<String>,
+    mut visit: impl FnMut(&str, usize),
 ) {
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut frontier: Vec<String> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut frontier = Vec::new();
     for seed in seeds {
-        out.insert(seed.clone());
-        if visited.insert(seed.clone()) {
-            frontier.push(seed.clone());
+        if visited.insert(seed) {
+            visit(seed, 0);
+            frontier.push(seed);
         }
     }
-    for _ in 0..max_depth {
+    for depth in 1..=max_depth {
         let mut next_frontier = Vec::new();
-        for cur in &frontier {
+        for cur in frontier {
             if let Some(neighbors) = adj.get(cur) {
                 for nb in neighbors {
-                    out.insert(nb.clone());
-                    if visited.insert(nb.clone()) {
-                        next_frontier.push(nb.clone());
+                    if visited.insert(nb) {
+                        visit(nb, depth);
+                        next_frontier.push(nb);
                     }
                 }
             }
@@ -412,17 +412,32 @@ pub(super) fn bfs_collect(
     }
 }
 
+pub(super) fn reverse_distances(
+    seeds: &[String],
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    depth: usize,
+) -> HashMap<String, usize> {
+    let mut distances = HashMap::new();
+    bfs_visit(seeds, edges, depth, |path, hops| {
+        distances.insert(path.to_owned(), hops);
+    });
+    distances
+}
+
 pub(super) fn collect_relevant_nodes(
     focus_files: &[String],
     direction: DepDirection,
     graph: DepGraphView<'_>,
 ) -> HashSet<String> {
-    let mut relevant: HashSet<String> = focus_files.iter().cloned().collect();
+    let mut relevant = HashSet::new();
+    let mut collect = |path: &str, _| {
+        relevant.insert(path.to_owned());
+    };
     if direction.include_deps() {
-        bfs_collect(focus_files, graph.forward_edges, usize::MAX, &mut relevant);
+        bfs_visit(focus_files, graph.forward_edges, usize::MAX, &mut collect);
     }
     if direction.include_rdeps() {
-        bfs_collect(focus_files, graph.reverse_edges, usize::MAX, &mut relevant);
+        bfs_visit(focus_files, graph.reverse_edges, usize::MAX, collect);
     }
     relevant
 }
@@ -435,7 +450,9 @@ pub(super) fn collect_deps_within_depth(
 ) -> HashSet<String> {
     let mut out = HashSet::new();
     if direction.include_deps() {
-        bfs_collect(focus_files, graph.forward_edges, depth, &mut out);
+        bfs_visit(focus_files, graph.forward_edges, depth, |path, _| {
+            out.insert(path.to_owned());
+        });
     }
     out
 }

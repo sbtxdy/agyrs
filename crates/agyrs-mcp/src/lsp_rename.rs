@@ -18,7 +18,7 @@ use agyrs_core::paths::{
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::{
     ApplyEditsRequest, FileEditInput, SyntaxCheckMode, VerifyShell, VerifySpec,
-    check_execution_permission,
+    check_execution_permission, without_edits,
 };
 use agyrs_lsp::{LspManager, LspWorkspaceFileOp};
 use serde::Deserialize;
@@ -334,8 +334,11 @@ pub async fn run_rename_symbol_tool(
     edits: EditServices,
     call: ToolCallOverrides,
 ) -> ToolOutput {
+    let requested_verify = args.get("verify").is_some_and(|value| !value.is_null())
+        || args.get("verify_cwd").is_some_and(|value| !value.is_null());
     match run_rename_symbol_inner(args, cwd, cfg, analyzer, edits, call).await {
-        Ok(out) | Err(out) => out,
+        Ok(out) => out,
+        Err(out) => without_edits(out, requested_verify),
     }
 }
 
@@ -394,10 +397,13 @@ async fn run_rename_symbol_inner(
     })?;
 
     if plan.ops.is_empty() {
-        return Ok(ToolOutput::ok(format!(
-            "[effects: none] LSP ({}) returned 0 workspace edits for rename to '{}'.",
-            plan.server_name, parsed.new_name
-        )));
+        return Ok(without_edits(
+            ToolOutput::ok(format!(
+                "[effects: none] LSP ({}) returned 0 workspace edits for rename to '{}'.",
+                plan.server_name, parsed.new_name
+            )),
+            parsed.verify_present,
+        ));
     }
 
     let changed_paths = collect_plan_changed_paths(&plan.ops);
@@ -555,12 +561,37 @@ mod tests {
             )
             .await;
         assert!(!out.is_error, "merged rename+edit failed: {}", out.text);
+        let state = out.structured_content.expect("rename receipt");
+        assert_eq!(state["write"], "applied");
+        assert_eq!(
+            state["revisions"]["new_mod.rs"],
+            content_rev("pub fn new_name() {}\n")
+        );
+        assert!(state["revisions"].get("old_mod.rs").is_none());
         assert!(!old_p.exists());
         assert_eq!(
             std::fs::read_to_string(&new_p).expect("read new"),
             "pub fn new_name() {}\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_rename_has_no_write_receipt_without_starting_lsp() {
+        let out = run_rename_symbol_tool(
+            json!({"verify":"echo skip"}),
+            &std::env::temp_dir(),
+            ToolRuntimeConfig::default(),
+            Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+            EditServices::default(),
+            ToolCallOverrides::default(),
+        )
+        .await;
+        assert!(out.is_error);
+        let state = out.structured_content.expect("rename error receipt");
+        assert_eq!(state["write"], "none");
+        assert_eq!(state["verify"], "skipped");
+        assert!(state.get("revisions").is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Compact-screen fitting (1024..=9800 B, plugin default 9216 B) for `exec_batch`: deferred log
+//! Compact-screen fitting for `exec_batch`: deferred log
 //! retention, single-item head/tail refit, passing-item compaction, and failure-priority tail shrinking.
 
 mod passing;
@@ -25,8 +25,7 @@ const INLINE_STREAM_KEYS: [&str; 6] = [
     "digest",
 ];
 
-/// Fit a completed `exec_batch` outcome within `budget` (compact screen 1024..=9800 B,
-/// plugin default 9216 B) while retaining `log_id` handles, preserving
+/// Fit a completed `exec_batch` outcome within `budget` while retaining `log_id` handles, preserving
 /// `failure_summary`/`success_log_summary`, and keeping failing `stderr` tails readable.
 pub(super) fn fit_batch_to_compact_screen(
     outcome: &mut BatchOutcome,

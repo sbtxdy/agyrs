@@ -26,7 +26,7 @@
 
 | 热态全文搜索（p50） | 36 文件变更影响面瘦身 | 跨文件故障注入容错 | 常驻 MCP 冷启与开销 |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：10 个 MCP 工具（5 常驻 + 5 懒加载）· 默认内联预算 `9.8 KB`</sub> |
+| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：10 个 MCP 工具，常驻集合与内联预算按宿主选择</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-zh.gif" alt="原生工具 vs agy-fast v0.3.4 vs agyrs v2.0.0 实测对比：响应速度、上下文压缩、故障注入容错与双引擎能力" width="100%" />
@@ -207,7 +207,11 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 <details>
 <summary><b>默认 10 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
-默认启用 **5 个常驻工具**（`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`）与 **5 个懒加载工具**（`analyze`、`checkpoint`、`rename_symbol`、`exec_batch`、`log_read`）；`job_*` 需通过 `-ShellTools` 选装，`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map`、`pack`、`diagnostics` 与 `semantic-refs` 也保留 CLI 子命令并自动复用常驻 `--ipc` 热缓存。2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）精简了 Turn-0 元数据开销。`scripts/prefix-budget.mjs` 强制约束：规则模板不超过 `3,000 B`、技能 frontmatter 合计不超过 `1,000 B`、稳定快照不超过 `4,000 B`、常驻工具 Schema 合计不超过 `14,000 B`、Turn-0 静态前缀总计不超过 `22,000 B`（默认全量 Schema 不超过 `28,000 B`）。代码工具内联输出默认 `9,800 B`（`AGYRS_MAX_INLINE_BYTES`）、Shell 紧凑首屏默认 `9,216 B`（`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`），超限结果转存为 `PLUGIN_DATA/results` 下的只读文件。
+`scripts/prefix-budget.mjs` 限制规则模板 `3,000 B`、技能 frontmatter 合计 `1,000 B`、稳定快照 `4,000 B`、常驻工具 Schema 合计 `14,000 B`、Turn-0 静态前缀总计 `22,000 B`。工具总数和懒加载体积只统计，不设硬上限。
+
+MCP 按连接识别客户端，`AGYRS_HOST_PROFILE=codex|antigravity|generic` 可覆盖自动识别，也适用于 `agyrs schema`。Codex 默认 `16,384 B`，建议常驻 `batch_search`、`read_slices`、`exec`；Generic（`9,800 B`）和 Antigravity（`10,200 B`）另建议常驻 `apply_edits`、`quick_outline`。宿主决定是否采纳常驻提示。`--eager-tools` 和 `AGYRS_MAX_INLINE_BYTES` 显式设置优先，客户端身份不会授予执行权限或改变 `--profile`、`--tools`。
+
+Shell 紧凑纯文本首屏取内联预算和 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` 的较小值（后者默认 `16,384 B`，Antigravity 模板设为 `10,200 B`）。使用自动预算前先移除固定值。超限转存到 `PLUGIN_DATA/results` 的只读文件可用 `read_slices` 传绝对路径和行范围续读。
 
 </details>
 

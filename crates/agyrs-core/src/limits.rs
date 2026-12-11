@@ -1,10 +1,74 @@
 //! Hard budget ceilings and runtime limits (SSOT).
 
-/// Inline UTF-8 byte ceiling for MCP tool responses.
-/// Keeps responses safely below Antigravity's ~10 KB inline truncation cutoff.
+/// Inline UTF-8 byte ceiling for unidentified MCP clients.
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 9_800;
+pub const ANTIGRAVITY_INLINE_MAX_BYTES: usize = 10_200;
+pub const CODEX_INLINE_MAX_BYTES: usize = 16 * 1024;
 pub const MIN_INLINE_MAX_BYTES: usize = 1_024;
 pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKind {
+    Generic,
+    Antigravity,
+    Codex,
+}
+
+impl HostKind {
+    pub const fn inline_default(self) -> usize {
+        match self {
+            Self::Codex => CODEX_INLINE_MAX_BYTES,
+            Self::Antigravity => ANTIGRAVITY_INLINE_MAX_BYTES,
+            Self::Generic => DEFAULT_INLINE_MAX_BYTES,
+        }
+    }
+
+    fn identify(client: &str) -> Self {
+        for word in client.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+            if word.eq_ignore_ascii_case("codex") {
+                return Self::Codex;
+            }
+            if word.eq_ignore_ascii_case("antigravity") || word.eq_ignore_ascii_case("agy") {
+                return Self::Antigravity;
+            }
+        }
+        Self::Generic
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HostProfile {
+    pub kind: HostKind,
+    pub inline_max_bytes: usize,
+}
+
+impl HostProfile {
+    pub fn resolve(client_name: &str) -> Self {
+        Self::from_settings(
+            client_name,
+            std::env::var("AGYRS_HOST_PROFILE").ok().as_deref(),
+            read_env_inline_max_bytes(),
+        )
+    }
+
+    fn from_settings(client: &str, profile: Option<&str>, limit: Option<usize>) -> Self {
+        let kind = match profile
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "codex" => HostKind::Codex,
+            "antigravity" => HostKind::Antigravity,
+            "generic" => HostKind::Generic,
+            _ => HostKind::identify(client),
+        };
+        Self {
+            kind,
+            inline_max_bytes: clamp_inline_max_bytes(limit.unwrap_or(kind.inline_default())),
+        }
+    }
+}
 
 /// Hard UTF-8 byte budget for SessionStart workspace snapshots.
 pub const MAX_SNAPSHOT_BYTES: usize = 3_600;
@@ -34,20 +98,16 @@ fn clamp_inline_max_bytes(raw: usize) -> usize {
 }
 
 fn read_env_inline_max_bytes() -> Option<usize> {
-    let raw = std::env::vars()
-        .find(|(k, _)| k.eq_ignore_ascii_case("AGYRS_MAX_INLINE_BYTES"))
-        .map(|(_, v)| v)?;
+    let raw = std::env::var("AGYRS_MAX_INLINE_BYTES").ok()?;
     let parsed = raw.trim().parse::<usize>().ok()?;
     Some(clamp_inline_max_bytes(parsed))
 }
 
 pub fn resolve_inline_max_bytes(override_default: Option<usize>) -> usize {
-    if let Some(env_val) = read_env_inline_max_bytes() {
-        return env_val;
+    match override_default {
+        Some(bytes) => read_env_inline_max_bytes().unwrap_or_else(|| clamp_inline_max_bytes(bytes)),
+        None => HostProfile::resolve("").inline_max_bytes,
     }
-    override_default
-        .map(clamp_inline_max_bytes)
-        .unwrap_or(DEFAULT_INLINE_MAX_BYTES)
 }
 
 pub fn compute_max_verify_chars_upper(inline_max_bytes: usize) -> usize {
@@ -66,6 +126,27 @@ pub fn compute_default_max_chars(inline_max_bytes: usize, min_floor: usize) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_defaults_and_explicit_overrides() {
+        let codex = HostProfile::from_settings("codex-mcp-client", None, None);
+        assert_eq!(codex.kind, HostKind::Codex);
+        assert_eq!(codex.inline_max_bytes, 16_384);
+        let agy = HostProfile::from_settings("Antigravity CLI", None, None);
+        assert_eq!(agy.kind, HostKind::Antigravity);
+        assert_eq!(agy.inline_max_bytes, ANTIGRAVITY_INLINE_MAX_BYTES);
+        assert_eq!(
+            HostProfile::from_settings("notcodex", None, None).kind,
+            HostKind::Generic
+        );
+        let forced = HostProfile::from_settings("Codex", Some("generic"), Some(200_000));
+        assert_eq!(forced.kind, HostKind::Generic);
+        assert_eq!(forced.inline_max_bytes, MAX_INLINE_MAX_BYTES);
+        assert_eq!(
+            HostProfile::from_settings("agy", Some("Codex"), Some(4096)).inline_max_bytes,
+            4096
+        );
+    }
 
     #[test]
     fn clamps_inline_limits() {

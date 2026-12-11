@@ -26,7 +26,7 @@
 
 | Warm Full-Text Search (p50) | 36-File Diff Impact Shrink | Fault-Injection Safety Net | MCP Cold Start & Footprint |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>v2.0.0 measured · current default: 10 MCP tools (5 eager + 5 lazy) · `9.8 KB` inline budget</sub> |
+| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>v2.0.0 measured · current default: 10 MCP tools with host-specific eager and inline budgets</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-en.gif" alt="Native Tools vs agy-fast v0.3.4 vs agyrs v2.0.0 Benchmark: Latency, Context Compression, Fault Safety Net & Dual-Engine Extras" width="100%" />
@@ -207,7 +207,11 @@ Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhea
 <details>
 <summary><b>Do 10 default MCP tools bloat the model's context window?</b></summary>
 
-The plugin loads **5 eager tools** (`batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`) and **5 lazy tools** (`analyze`, `checkpoint`, `rename_symbol`, `exec_batch`, `log_read`), while `job_*` remain opt-in via `-ShellTools` and `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`, `diagnostics`, and `semantic-refs` also run via CLI with warm `--ipc` cache reuse. Two consolidated skills (`agyrs-code-intel`, `agyrs-edit-shell`) keep Turn-0 frontmatter overhead compact. `scripts/prefix-budget.mjs` enforces: rule templates `<= 3,000 B`, skill frontmatters `<= 1,000 B`, stable snapshot `<= 4,000 B`, eager schemas `<= 14,000 B`, and combined Turn-0 static prefix `<= 22,000 B` (all default schemas `<= 28,000 B`). Inline output defaults to `9,800 B` (`AGYRS_MAX_INLINE_BYTES`) and shell compact previews default to `9,216 B` (`AGYRS_SHELL_DEFAULT_PREVIEW_BYTES`), with oversized results spilling to read-only files in `PLUGIN_DATA/results`.
+`scripts/prefix-budget.mjs` enforces rule templates `<= 3,000 B`, skill frontmatters `<= 1,000 B`, stable snapshot `<= 4,000 B`, eager schemas `<= 14,000 B`, and combined Turn-0 static prefix `<= 22,000 B`. Total tool count and lazy schema size are reported, not capped.
+
+MCP detects the client on each connection. Override detection with `AGYRS_HOST_PROFILE=codex|antigravity|generic` (also applies to `agyrs schema`). Codex defaults to `16,384 B` and requests eager loading for `batch_search`, `read_slices` and `exec`. Generic (`9,800 B`) and Antigravity (`10,200 B`) also mark `apply_edits` and `quick_outline` eager. The host decides whether to honor those hints. `--eager-tools` and `AGYRS_MAX_INLINE_BYTES` take precedence; host identity never grants execution or changes `--profile` or `--tools`.
+
+Compact text-only shell output uses the smaller of the inline budget and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` (default `16,384 B`, Antigravity template `10,200 B`). Remove pinned limits to use auto-detection. For read-only spills in `PLUGIN_DATA/results`, give `read_slices` the absolute path and a line range.
 
 </details>
 

@@ -1252,13 +1252,16 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     let win_env = win_srv["env"]
         .as_object()
         .expect("mcp_config.template.json env object");
-    let expected_max_inline = DEFAULT_INLINE_MAX_BYTES.to_string();
+    let expected_max_inline = agyrs_core::limits::ANTIGRAVITY_INLINE_MAX_BYTES.to_string();
     for (key, expected) in [
         ("AGYRS_MAX_INLINE_BYTES", expected_max_inline.as_str()),
         ("AGYRS_SHELL_COMPACT_DEFAULT", "1"),
         ("AGYRS_SHELL_STRUCTURED_CONTENT", "0"),
         ("AGYRS_SHELL_REQUIRE_CWD", "0"),
-        ("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", "9216"),
+        (
+            "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES",
+            expected_max_inline.as_str(),
+        ),
         ("AGYRS_SHELL_SCRUB_ENV", "0"),
         ("AGYRS_SHELL_REDACT_OUTPUT", "1"),
     ] {
@@ -1318,7 +1321,10 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         .expect("AGYRS_MAX_INLINE_BYTES env string")
         .parse::<usize>()
         .expect("AGYRS_MAX_INLINE_BYTES numeric");
-    assert_eq!(max_inline_env, DEFAULT_INLINE_MAX_BYTES);
+    assert_eq!(
+        max_inline_env,
+        agyrs_core::limits::ANTIGRAVITY_INLINE_MAX_BYTES
+    );
 
     // 3. plugin/hooks.template.json stays valid and targets all 4 lifecycle hooks.
     let (hooks_tpl_raw, _) = read_utf8_no_bom("plugin/hooks.template.json");

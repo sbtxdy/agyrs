@@ -2,9 +2,11 @@
 
 use super::AstCaches;
 use crate::parse::types::{
-    EnclosingTag, SearchLine, SearchQuery, SearchQueryType, TextSearchResult,
+    EnclosingTag, SearchLine, SearchQuery, SearchQueryType, TextCost, TextSearchResult,
+    measure_cost,
 };
 use crate::pattern::SpanRegex;
+use crate::render::format::{format_annotated_line, line_prefix};
 use agyrs_core::{AstAnalyzer, OutlineSymbol};
 use rayon::prelude::*;
 use std::path::Path;
@@ -311,10 +313,12 @@ pub(crate) fn attach_definition_previews(
     query: &SearchQuery,
     result: &mut TextSearchResult,
     caches: &AstCaches,
+    header: &str,
+    budget: TextCost,
 ) {
-    const MAX_LINES: usize = 12;
-    const MAX_BYTES: usize = 1_200;
+    let mut used = measure_cost(header);
     for file in &mut result.files {
+        used += TextCost::line(&file.file);
         let mut defs: Vec<_> = file
             .lines
             .iter_mut()
@@ -339,7 +343,7 @@ pub(crate) fn attach_definition_previews(
             .source
             .get()
             .and_then(Option::as_deref)
-            .filter(|s| !s.contains('\u{fffd}'))
+            .filter(|s| used.fits(budget.chars, budget.bytes) && !s.contains('\u{fffd}'))
             .map(agyrs_core::encoding::normalize_crlf_cow);
         let rev = source.as_deref().map(agyrs_core::rev::content_rev);
         let mut lines = source.as_deref().unwrap_or_default().split('\n');
@@ -365,13 +369,16 @@ pub(crate) fn attach_definition_previews(
             );
             let mut body = None;
             if let Some(rev) = &rev
-                && end.saturating_sub(start) < MAX_LINES
+                && end >= start
+                && end - start < budget.bytes.saturating_sub(used.bytes)
+                && end - start < budget.chars.saturating_sub(used.chars)
             {
                 if start > position {
                     let _ = lines.nth(start - position - 1);
                     position = start;
                 }
-                let mut chunk = String::new();
+                let mut chunk = format!("[rev:{rev}]");
+                let mut cost = used + TextCost::line(&line_prefix(line)) + measure_cost(&chunk);
                 let mut rows = lines.clone();
                 let mut complete = true;
                 for _ in start..=end {
@@ -379,7 +386,12 @@ pub(crate) fn attach_definition_previews(
                         complete = false;
                         break;
                     };
-                    if chunk.len() + row.len() + 1 > MAX_BYTES {
+                    if cost.bytes + row.len() + 1 > budget.bytes {
+                        complete = false;
+                        break;
+                    }
+                    cost += TextCost::line(row);
+                    if cost.chars > budget.chars {
                         complete = false;
                         break;
                     }
@@ -387,13 +399,18 @@ pub(crate) fn attach_definition_previews(
                     chunk.push_str(row);
                 }
                 if complete {
-                    body = Some(format!("[rev:{rev}]{chunk}"));
+                    used = cost;
+                    body = Some(chunk);
                 }
             }
+            let fallback = body.is_none();
             line.definition = Some(Box::new(crate::parse::types::DefinitionPreview {
                 locator,
                 body,
             }));
+            if fallback {
+                used += TextCost::line(&format_annotated_line(line, query.max_line_chars));
+            }
         }
     }
 }

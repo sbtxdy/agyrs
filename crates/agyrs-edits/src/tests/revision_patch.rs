@@ -35,6 +35,10 @@ async fn stale_edits_require_exact_unique_anchors_and_return_latest_context() {
         .split(']')
         .next()
         .expect("end");
+    let state = out.structured_content.expect("state");
+    assert_eq!(state["write"], "applied");
+    assert_eq!(state["revisions"]["a.txt"], current_rev);
+    assert_eq!(current_rev, content_rev("header\nnew\n"));
     let miss = apply(
         &dir,
         json!({"path":"a.txt","target":"gone","replacement":"else","expected_rev":"111111111111"}),
@@ -286,6 +290,9 @@ async fn partial_receipt_identifies_committed_and_failed_requests() {
     let data = result.structured_content.unwrap();
     assert_eq!(data["effects"], "partial");
     assert_eq!(data["verify_status"], "skipped");
+    assert_eq!(data["write"], "partial");
+    assert_eq!(data["verify"], "skipped");
+    assert_eq!(data["revisions"], json!({"good":content_rev("new")}));
     assert_eq!(data["applied_paths"], json!(["good"]));
     assert_eq!(data["failed_paths"], json!(["bad"]));
     assert_eq!(data["failed_edit_indices"], json!([0]));
@@ -306,7 +313,59 @@ async fn partial_receipt_identifies_committed_and_failed_requests() {
     assert_eq!(data["failed_paths"], json!(["shared"]));
     assert_eq!(data["failed_edit_indices"], json!([1]));
     assert_eq!(data["applied_edit_indices"], json!([0]));
+    assert!(data.get("revisions").is_none());
     assert!(!shared.exists());
+}
+
+#[tokio::test]
+async fn receipt_revisions_survive_wire_clipping_and_feed_strict_rev() {
+    let dir = TestDir::new("receipt-clipping");
+    let edits: Vec<_> = (0..12)
+        .map(|index| json!({"path":format!("{index:02}-{}.txt", "a".repeat(56)), "create":"original"}))
+        .collect();
+    let config = agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(1024);
+    let out = run_apply_edits(json!({"edits":edits}), dir.path(), config).await;
+    assert!(!out.is_error, "{}", out.text);
+    let wire = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, 1024);
+    let state = wire.structured_content.expect("wire status");
+    assert_eq!(state["write"], "applied");
+    assert_eq!(state["rollback"], "not_run");
+    assert_eq!(state["verify"], "not_run");
+    assert_eq!(state["tests"], "not_run");
+    assert_eq!(state["syntax"], "not_run");
+    assert!(state.get("revisions_by_index").is_some());
+    let mut next = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let path = edit["path"].as_str().expect("path");
+        let rev = state["revisions"]
+            .get(path)
+            .unwrap_or(&state["revisions_by_index"][index.to_string()]);
+        assert_eq!(rev, &content_rev("original"));
+        next.push(json!({"path":path,"expected_rev":rev,"target":"original","replacement":"next"}));
+    }
+    let out = run_apply_edits(
+        json!({"edits":next, "strict_rev":true}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    next[0]["target"] = "missing".into();
+    for entry in next.iter_mut().skip(1) {
+        entry["target"] = "next".into();
+        entry["replacement"] = "final".into();
+    }
+    let partial = run_apply_edits(
+        json!({"edits":next, "best_effort":true}),
+        dir.path(),
+        config,
+    )
+    .await;
+    let wire = agyrs_core::budget::clamp_tool_output_to_wire_bytes(partial, 1024);
+    let state = wire.structured_content.expect("partial wire status");
+    assert_eq!(state["write"], "partial");
+    assert_eq!(state["failed_edit_indices"], json!([0]));
+    assert_eq!(state["applied_edit_indices"].as_array().unwrap().len(), 11);
 }
 
 #[tokio::test]

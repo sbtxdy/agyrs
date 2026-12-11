@@ -21,7 +21,7 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 15] = [
     ),
     (
         "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES",
-        "Default output preview per stream, 16384 bytes (1024-65536; 1024-9800 enables compact screen fit)",
+        "Default output preview per stream, 16384 bytes (1024-65536; compact text also respects the host limit)",
     ),
     (
         "AGYRS_SHELL_OUTPUT_ENCODING",

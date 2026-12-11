@@ -191,6 +191,7 @@ fn run_single_fallback(
             ast_stats,
             ast_analyzer,
             ast_caches,
+            budget.preview_budget,
         ),
         Err(msg) => ExecutedQuerySection::err(item.header.clone(), &msg),
     }
@@ -743,6 +744,7 @@ pub(crate) fn run_fused_text_group(
                 ast_stats,
                 ast_analyzer,
                 ast_caches,
+                budget.preview_budget,
             ),
         ));
     }

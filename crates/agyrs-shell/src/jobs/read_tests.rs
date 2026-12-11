@@ -1722,7 +1722,7 @@ async fn paging_log_read_without_tail_bytes_defaults_within_screen_budget_for_si
     let out_line = "2026-12-05 INFO paging-stdout-row 0123456789abcdef\n";
     let err_line = "2026-12-05 WARN paging-stderr-row 0123456789abcdef\n";
 
-    // 1. Single active stream (20 KiB stdout, empty stderr): first page fits <= 9216 B with no read_hint.
+    // 1. Single active stream (20 KiB stdout, empty stderr): first page fits with no read_hint.
     let single_out = OutputChannel::new(StreamEncoding::Auto, true);
     single_out.push(out_line.repeat(400).as_bytes());
     single_out.finish();
@@ -1757,7 +1757,7 @@ async fn paging_log_read_without_tail_bytes_defaults_within_screen_budget_for_si
     );
     assert!(p_single["next_offset"].as_u64().unwrap() > 4_096);
 
-    // 2. Dual active streams (20 KiB stdout + 20 KiB stderr): split safely within <= 9216 B.
+    // 2. Dual active streams (20 KiB stdout + 20 KiB stderr): split within the plugin budget.
     let dual_out = OutputChannel::new(StreamEncoding::Auto, true);
     dual_out.push(out_line.repeat(400).as_bytes());
     dual_out.finish();

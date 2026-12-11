@@ -7,7 +7,8 @@ use crate::line_budget::{
 };
 use crate::log_rules::{
     FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line, is_test_runner_summary_line,
-    mark_warning_section_lines, normalize_and_fold_failure_lines, normalize_terminal_output,
+    mark_warning_section_lines, node_summary_reports_run, normalize_and_fold_failure_lines,
+    normalize_terminal_output,
 };
 use crate::passing::{
     PASS_SUMMARY_MAX_CHARS, PASS_VERBATIM_MAX_CHARS, PASS_VERBATIM_MAX_LINES,
@@ -47,6 +48,7 @@ pub struct PreparedCommandOutput {
     pub body_text: String,
     pub folded_lines: Vec<String>,
     pub source_context: Option<String>,
+    pub(crate) tests_ran: Option<bool>,
     passing_banner_bytes: usize,
     cwd: Option<PathBuf>,
 }
@@ -58,6 +60,7 @@ impl PreparedCommandOutput {
             body_text: body_text.into(),
             folded_lines: Vec::new(),
             source_context: None,
+            tests_ran: None,
             passing_banner_bytes: 0,
             cwd: None,
         }
@@ -844,11 +847,14 @@ pub fn prepare_compact_command_output(
             return PreparedCommandOutput::plain(PreparedKind::FailEmpty, body);
         }
         let body_text = folded_lines.join("\n");
+        let tests_ran =
+            node_summary_reports_run(folded_lines.iter().map(|line| line.trim())).then_some(true);
         return PreparedCommandOutput {
             kind: PreparedKind::FailLines,
             body_text,
             folded_lines,
             source_context: None,
+            tests_ran,
             passing_banner_bytes: 0,
             cwd: None,
         };
@@ -899,6 +905,7 @@ pub fn prepare_compact_command_output(
     };
     let mut prepared = PreparedCommandOutput::plain(kind, passing.body_text);
     prepared.passing_banner_bytes = passing.banner_bytes;
+    prepared.tests_ran = passing.tests_ran;
     prepared
 }
 

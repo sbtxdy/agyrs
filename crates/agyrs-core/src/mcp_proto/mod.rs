@@ -160,6 +160,7 @@ pub struct RequestContext {
 
 /// Application-level MCP session handler invoked by [`PeerDriver`].
 pub trait McpHandler: Send + Sync + 'static {
+    fn on_client_info(&self, _name: &str) {}
     fn on_initialize(&self, client_supports_roots: bool, client_roots_list_changed: bool);
     fn on_initialized(&self) {}
     fn on_roots_list_changed(&self);

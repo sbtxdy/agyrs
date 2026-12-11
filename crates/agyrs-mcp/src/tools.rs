@@ -66,6 +66,10 @@ impl ToolSpec {
                 "openWorldHint".to_string(),
                 Value::Bool(command_execution_allowed),
             );
+            if !command_execution_allowed && self.name == "apply_edits" {
+                def["inputSchema"]["properties"]["format"]["description"] =
+                    json!("Unavailable without command execution permission.");
+            }
         }
         def
     }
@@ -555,7 +559,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "encoding": s_str("Decoder: auto, utf-8, utf-16le, utf-16be, gb18030, or gbk."),
         "word_boundary": s_bool("Match whole ASCII identifier words."),
         "enclosing": s_bool("Annotate enclosing AST symbol."),
-        "definition_body": s_bool("Include short definitions with edit rev."),
+        "definition_body": s_bool("Include definitions + rev if they fit; else use read_slices."),
         "exclude_tests": s_bool("Skip conventional test files."),
         "enclosing_role": s_enum(&["all", "def", "ref"], "Filter AST matches to all, def, or ref."),
         "exclude_comments": s_bool("Skip matches in comments."),
@@ -751,6 +755,22 @@ impl ToolRegisterEnv {
     }
 }
 
+pub fn rejected_before_dispatch(
+    name: &str,
+    args: &Map<String, Value>,
+    message: String,
+) -> ToolOutput {
+    let output = ToolOutput::err(message);
+    if matches!(name, "apply_edits" | "rename_symbol") {
+        let verify = ["verify", "verify_cwd"]
+            .iter()
+            .any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
+        agyrs_edits::without_edits(output, verify)
+    } else {
+        output
+    }
+}
+
 fn build_registered_tool(
     name: &'static str,
     definition: Value,
@@ -795,7 +815,7 @@ fn build_registered_tool(
                         extract_absolute_targets,
                     ) {
                         Ok(p) => p,
-                        Err(e) => return ToolOutput::err(e),
+                        Err(message) => return rejected_before_dispatch(name, &args, message),
                     };
                     let context = DispatchContext {
                         analyzer,

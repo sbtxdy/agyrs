@@ -1794,37 +1794,16 @@ function assertExactStringSet(rule, location, actualIterable, expectedIterable, 
 
 function loadRustSsot() {
   const coreLimitsRel = "crates/agyrs-core/src/limits.rs";
-  const shellLimitsRel = "crates/agyrs-shell/src/shared/limits.rs";
   const codeToolsRel = "crates/agyrs-mcp/src/tools.rs";
   const shellToolsRel = "crates/agyrs-shell/src/shared/tools.rs";
   const appRegistryRel = "crates/agyrs-app/src/registry.rs";
 
   const coreLimitsSrc = getRsFile(path.join(ROOT, ...coreLimitsRel.split("/"))).raw;
-  const shellLimitsSrc = getRsFile(path.join(ROOT, ...shellLimitsRel.split("/"))).raw;
   const codeToolsSrc = getRsFile(path.join(ROOT, ...codeToolsRel.split("/"))).raw;
   const shellToolsSrc = getRsFile(path.join(ROOT, ...shellToolsRel.split("/"))).raw;
   const appRegistrySrc = getRsFile(path.join(ROOT, ...appRegistryRel.split("/"))).raw;
 
-  const defaultInlineMaxBytes = parseRustConstInt(coreLimitsSrc, "DEFAULT_INLINE_MAX_BYTES", coreLimitsRel);
-
-  const defaultPluginPreviewBytes = parseRustConstInt(
-    shellLimitsSrc,
-    "DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES",
-    shellLimitsRel
-  );
-  const maxCompactScreenBytes = parseRustConstInt(shellLimitsSrc, "MAX_COMPACT_SCREEN_BYTES", shellLimitsRel);
-
-  if (
-    defaultInlineMaxBytes !== null &&
-    maxCompactScreenBytes !== null &&
-    defaultInlineMaxBytes !== maxCompactScreenBytes
-  ) {
-    addError(
-      "SSOT_LIMIT_MISMATCH",
-      `${coreLimitsRel} DEFAULT_INLINE_MAX_BYTES (${defaultInlineMaxBytes}) != ${shellLimitsRel} MAX_COMPACT_SCREEN_BYTES (${maxCompactScreenBytes})`,
-      "Keep code and shell inline screen caps synchronized."
-    );
-  }
+  const pluginInlineBytes = parseRustConstInt(coreLimitsSrc, "ANTIGRAVITY_INLINE_MAX_BYTES", coreLimitsRel);
 
   const codeSpecsMatch = codeToolsSrc.match(/pub\s+const\s+TOOL_SPECS:\s*&\[ToolSpec\]\s*=\s*&\[([\s\S]*?)\];/);
   const codeTools = codeSpecsMatch
@@ -1942,8 +1921,7 @@ function loadRustSsot() {
   }
 
   return {
-    defaultInlineMaxBytes,
-    defaultPluginPreviewBytes,
+    pluginInlineBytes,
     codeTools,
     codeWriteTools,
     ipcOnlyCodeTools,
@@ -2766,8 +2744,8 @@ function checkReachableExitsAndProvenance(ssot) {
     const agyrsSrv = tpl?.mcpServers?.agyrs ?? {};
     const env = agyrsSrv.env ?? {};
     for (const [rule, key, expectedVal, label] of [
-      ["TEMPLATE_LIMIT_DRIFT", "AGYRS_MAX_INLINE_BYTES", ssot.defaultInlineMaxBytes !== null ? String(ssot.defaultInlineMaxBytes) : null, "SSOT"],
-      ["TEMPLATE_LIMIT_DRIFT", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", ssot.defaultPluginPreviewBytes !== null ? String(ssot.defaultPluginPreviewBytes) : null, "SSOT"],
+      ["TEMPLATE_LIMIT_DRIFT", "AGYRS_MAX_INLINE_BYTES", ssot.pluginInlineBytes !== null ? String(ssot.pluginInlineBytes) : null, "SSOT"],
+      ["TEMPLATE_LIMIT_DRIFT", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", ssot.pluginInlineBytes !== null ? String(ssot.pluginInlineBytes) : null, "SSOT"],
       ["TEMPLATE_SCRUB_ENV_DRIFT", "AGYRS_SHELL_SCRUB_ENV", "0", "expected"],
       ["TEMPLATE_REDACT_OUTPUT_DRIFT", "AGYRS_SHELL_REDACT_OUTPUT", "1", "expected"],
       ["TEMPLATE_REQUIRE_CWD_DRIFT", "AGYRS_SHELL_REQUIRE_CWD", "0", "expected"],
@@ -2871,8 +2849,8 @@ function checkReachableExitsAndProvenance(ssot) {
       );
     }
 
-    if (ssot.defaultPluginPreviewBytes !== null) {
-      const expectedPreview = String(ssot.defaultPluginPreviewBytes);
+    if (ssot.pluginInlineBytes !== null) {
+      const expectedPreview = String(ssot.pluginInlineBytes);
       const previewAssign = syncRaw.match(/\$envMap\["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"\]\s*=\s*"(\d+)"/);
       if (!previewAssign || previewAssign[1] !== expectedPreview) {
         addError(
@@ -2884,7 +2862,7 @@ function checkReachableExitsAndProvenance(ssot) {
       for (const [label, re, expectedVal] of [
         ["missing-preview hint", /missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=(\d+)/, expectedPreview],
         ["legacy-preview hint", /legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=[^\n]*\(default is now (\d+)\)/, expectedPreview],
-        ["legacy-inline hint", /legacy AGYRS_MAX_INLINE_BYTES=[^\n]*\(default is now (\d+)\)/, String(ssot.defaultInlineMaxBytes)],
+        ["legacy-inline hint", /legacy AGYRS_MAX_INLINE_BYTES=[^\n]*\(default is now (\d+)\)/, expectedPreview],
       ]) {
         const hm = syncRaw.match(re);
         if (!hm || hm[1] !== expectedVal) {

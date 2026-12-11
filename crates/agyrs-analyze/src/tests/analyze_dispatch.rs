@@ -33,7 +33,7 @@ fn extract_spill_path(text: &str) -> Option<PathBuf> {
     let start = text.find(prefix)?;
     let rest = &text[start + prefix.len()..];
     let after_meta = rest.split_once("): ")?.1;
-    let raw_path = after_meta.split_once(" — read ranges with read_file]")?.0;
+    let raw_path = after_meta.split_once(" — read_slices by line range]")?.0;
     Some(PathBuf::from(raw_path.trim()))
 }
 
@@ -156,6 +156,7 @@ async fn run_analyze_dispatches_all_six_actions() {
     )
     .await;
     assert!(!refs_out.is_error, "{}", refs_out.text);
+    assert!(refs_out.text.starts_with("[static] "));
     assert!(refs_out.text.contains("src/math.rs"), "{}", refs_out.text);
 
     let map_out = run_analyze(

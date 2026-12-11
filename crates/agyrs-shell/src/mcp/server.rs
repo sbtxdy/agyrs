@@ -22,13 +22,14 @@ use crate::shared::limits::{
 };
 use crate::shared::settings::use_compact;
 use crate::shared::tools::{ReachableExits, ToolFilter};
+use agyrs_core::limits::HostProfile;
 use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
@@ -70,6 +71,7 @@ impl Default for McpSessionConfig {
 /// tool exposure filtering, and execution orchestration.
 pub struct McpSession {
     peer: PeerHandle,
+    host: OnceLock<HostProfile>,
     tool_filter: ToolFilter,
     modern_2026: AtomicBool,
     workspace: McpWorkspaceResolver,
@@ -117,12 +119,21 @@ impl McpSession {
 
         Arc::new(Self {
             peer,
+            host: OnceLock::new(),
             tool_filter: cfg.tool_filter,
             modern_2026: AtomicBool::new(false),
             workspace,
             execution,
             close_once: OnceCell::new(),
         })
+    }
+
+    pub fn host_profile(&self) -> HostProfile {
+        *self.host.get_or_init(|| HostProfile::resolve(""))
+    }
+
+    fn screen_budget(&self) -> Option<usize> {
+        compact_text_budget(self.host_profile().inline_max_bytes)
     }
 
     pub fn workspace(&self) -> &McpWorkspaceResolver {
@@ -184,7 +195,7 @@ impl McpSession {
             }
             "job_list" => {
                 let req = parse_job_list_args(arguments)?;
-                let payload = self.execution.list_jobs(&req, compact_text_budget(None));
+                let payload = self.execution.list_jobs(&req, self.screen_budget());
                 Ok(tool_ok_json(payload, None, false))
             }
             "job_kill" => {
@@ -209,7 +220,7 @@ impl McpSession {
     }
 
     async fn run_exec(&self, call: ExecCall, ctx: RequestContext) -> Result<Value, String> {
-        let screen_budget = compact_text_budget(None);
+        let screen_budget = self.screen_budget();
         let allow_roots = !ctx.modern_2026;
         let hb = self.make_heartbeat(&ctx);
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
@@ -240,7 +251,7 @@ impl McpSession {
         use_heartbeat: bool,
     ) -> Result<Value, String> {
         let prepared = self.execution.prepare_read(&req)?;
-        let screen_budget = compact_text_budget(None);
+        let screen_budget = self.screen_budget();
         let hb = use_heartbeat.then(|| self.make_heartbeat(&ctx)).flatten();
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let result = self
@@ -258,6 +269,10 @@ impl McpSession {
 }
 
 impl McpHandler for McpSession {
+    fn on_client_info(&self, name: &str) {
+        self.host.get_or_init(|| HostProfile::resolve(name));
+    }
+
     fn on_initialize(&self, client_supports_roots: bool, client_roots_list_changed: bool) {
         self.workspace
             .set_roots_capabilities(client_supports_roots, client_roots_list_changed);

@@ -21,8 +21,9 @@ Pack `1–20` independent queries into one `batch_search` call instead of sequen
 - **Query types**: `"text"`, `"regex"`, `"glob"`, `"git"` (hardened read-only allowlist such as `log`, `diff`, `show`, `status`, `blame`, `ls-files`, `grep`, `rev-parse`; `branch`/`tag` listing forms only), and `"fuzzy"` (typo-tolerant filename/symbol path ranking).
 - **Widen then narrow**: Run wide scans with `output_mode: "summary"` or `"count"` (combine with `enclosing: true` for per-file symbol hit counts) before `"content"`.
 - **Noise filters**: Use `glob` (`"*.rs,!tests/"`), `file_type`, `max_depth`, `exclude_tests: true`, `exclude_comments: true`, `exclude_strings: true`, `word_boundary: true`, and `multiline: true`.
-- **AST-aware hits**: Set `enclosing: true` and `enclosing_role: "def" | "ref"` to group matches by enclosing symbol. Set `definition_body: true` on short definitions to receive the body plus a 12-hex CAS `rev` (or a `read_slices` locator when larger).
-- **Spilled outputs**: When large output spills to disk (`[full output spilled (...): <path> — read ranges with read_file]`), read line ranges of the read-only spill file with built-in `read_file` (`StartLine`/`EndLine`) instead of re-running the search.
+- **AST-aware hits**: Set `enclosing: true` and `enclosing_role: "def" | "ref"` to group matches by enclosing symbol. `definition_body: true` returns the body plus a 12-hex CAS `rev` when it fits the request budget, otherwise a `read_slices` locator.
+- **Spilled outputs**: Pass the absolute spill path to `read_slices` with `start_line` and `end_line`. If disabled, use the host's range reader. Don't repeat the original search.
+- **Evidence**: `[lexical]` reports matches, `[static]` uses syntax or graph evidence, `[semantic]` uses LSP. `[partial]` indicates incomplete coverage or display; review the accompanying limits before assuming there are no more hits.
 
 ```json
 {
@@ -36,14 +37,14 @@ Pack `1–20` independent queries into one `batch_search` call instead of sequen
 
 ## 3. Large-File AST Navigation (`quick_outline` → `read_slices`)
 
-Use built-in `read_file` in parallel for known files `<= 800` lines. For unfamiliar directories or `> 800`-line files:
+Use the host's range reader or `read_slices` for known files `<= 800` lines. For unfamiliar directories or `> 800`-line files:
 
-1. **`quick_outline`**: Discover structure first (`view: "auto" | "names" | "standard"`, `kinds`, `exported_only: true`, `signatures: true`, `filter`, or exact `symbols[]`). Note: `method` is filtered separately from `fn` in `kinds`.
+1. **`quick_outline`**: Discover structure first (`view: "auto" | "names" | "standard"`, `kinds`, `exported_only: true`, `signatures: true`, `filter`, or exact `symbols[]`). Use `kinds: "fn,method"` to include methods; `fn` alone reports omitted methods. For imports, use `analyze` with `action: "dep_graph"`.
 2. **`read_slices`**: Fetch exact line ranges (`start_line`/`end_line`, `line` + `radius`), AST `symbol` / `symbols[]`, `kind`, `context_lines`, and `encoding`.
    - Every slice returns a `[rev:<12hex>, <N>L]` header (e.g. `== path [rev:<12hex>, 42L] ==`) usable as `expected_rev` in `apply_edits`.
    - **Multi-symbol balancing**: Passing multiple targets shares `max_chars` fairly; resume clipped items with the emitted `[resume slice: ...]` or `[resume request: ...]` hint.
    - **`skeleton_fallback`**: When a requested symbol or slice would exceed budget or misses exact span rules, `read_slices` supports `skeleton_fallback` to emit a compact AST skeleton summary so you can target inner spans without wasting context.
-   - **Spill handling**: Large `read_slices` / `quick_outline` results that spill to a temp file report a `read_file` path + range instruction.
+   - **Spill handling**: Read ranges from the reported read-only spill path. Use the connection's advertised byte limit, not a fixed character count.
 
 ## 4. Deep Intelligence (`analyze`)
 
@@ -53,7 +54,7 @@ Use built-in `read_file` in parallel for known files `<= 800` lines. For unfamil
 | :--- | :--- |
 | `diff_impact` | AST diff summary, `[SIG CHANGED]` alerts, caller lookup (`with_callers`), merge-base `base` (`main...WORKTREE`), `staged`, `with_tests` |
 | `dep_graph` | Static import/reverse-dep graph (`direction: "both" \| "deps" \| "rdeps"`, `depth`, `detect_cycles`), resolves TS/JS config `extends`/`references` |
-| `affected_tests` | Maps target/changed files to impacted test files & runnable commands (reports compile-only gaps when 0 test cases exist) |
+| `affected_tests` | Prioritizes owning packages and direct tests (T1), then modules (T2) and downstream checks (T3). Zero tests means compilation only. |
 | `symbol_refs` | AST definitions + import-ranked callers (`def_file`, `exclude_tests`) |
 | `repo_map` | Personalized PageRank over imports + AST skeletons (`focus`, `diff`, `mode: "auto" \| "signatures" \| "names"`, `max_files`) |
 | `pack_context` | Dependency-expanded / skeleton-compressed context bundle (`from_deps`, `compress: "none" \| "deps" \| "skeleton"`, `diff`, `include`/`exclude`) |

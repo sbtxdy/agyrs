@@ -6,7 +6,8 @@ use crate::types::{EditEffects, PlanOp, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
 use agyrs_core::budget::{
-    TruncateMode, clamp_output_to_bytes, fit_sections_to_byte_budget, truncate_with_byte_notice,
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, TruncateMode, clamp_output_to_bytes,
+    fit_sections_to_byte_budget, json_string_encoded_len, truncate_with_byte_notice,
 };
 
 pub(crate) fn corrupted_edits_error(items: &[CorruptedItem], max_bytes: usize) -> ToolOutput {
@@ -310,6 +311,43 @@ pub(crate) fn add_partial_paths(
     }
 }
 
+pub(crate) fn fit_edit_receipt(mut output: ToolOutput, max_bytes: usize) -> ToolOutput {
+    let Some(data) = output.structured_content.as_mut() else {
+        return output;
+    };
+    if data.get("failed_edit_indices").is_none()
+        && data.get("file_locks").is_none()
+        && data.get("log_id").is_none()
+    {
+        return output;
+    }
+    let budget = max_bytes.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 24 + 128);
+    for key in [
+        "file_locks",
+        "applied_paths",
+        "failed_paths",
+        "revisions",
+        "revisions_by_index",
+    ] {
+        if data.get(key).is_none() {
+            continue;
+        }
+        if data.to_string().len() <= budget {
+            break;
+        }
+        let Some(value) = data.as_object_mut().and_then(|obj| obj.remove(key)) else {
+            continue;
+        };
+        let (omitted, count) = match value {
+            serde_json::Value::Object(map) => ("revisions_omitted".to_owned(), map.len()),
+            serde_json::Value::Array(items) => (format!("{key}_omitted"), items.len()),
+            _ => continue,
+        };
+        data[&omitted] = (data[&omitted].as_u64().unwrap_or_default() + count as u64).into();
+    }
+    output
+}
+
 fn committed_revision(plan: &PlannedWrite) -> Option<String> {
     if plan.is_delete() || (plan.is_rename() && plan.source.bytes().is_none()) {
         return None;
@@ -340,15 +378,10 @@ fn revision_from_bytes(bytes: &[u8], path: &str) -> Option<String> {
     ))
 }
 
-fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
-    let rev = if dry_run {
-        p.source
-            .bytes()
-            .and_then(|bytes| revision_from_bytes(bytes, &p.rel_path))
-    } else {
-        committed_revision(p)
-    };
-    let revision_suffix = rev.map(|s| format!(" [rev:{s}]")).unwrap_or_default();
+fn format_plan_summary(p: &PlannedWrite, rev: Option<&str>) -> String {
+    let revision_suffix = rev
+        .map(|value| format!(" [rev:{value}]"))
+        .unwrap_or_default();
     let notes_suffix: String = p
         .match_notes
         .iter()
@@ -394,11 +427,69 @@ fn format_plan_summary(p: &PlannedWrite, dry_run: bool) -> String {
     }
 }
 
-pub(crate) fn format_plan_summary_lines(plans: &[PlannedWrite], dry_run: bool) -> Vec<String> {
-    plans
+#[derive(Default)]
+pub(crate) struct CommittedRevisions {
+    paths: serde_json::Map<String, serde_json::Value>,
+    indices: serde_json::Map<String, serde_json::Value>,
+    omitted: usize,
+}
+
+impl CommittedRevisions {
+    pub(crate) fn attach(self, data: &mut serde_json::Value) {
+        if !self.paths.is_empty() {
+            data["revisions"] = self.paths.into();
+        }
+        if !self.indices.is_empty() {
+            data["revisions_by_index"] = self.indices.into();
+        }
+        if self.omitted > 0 {
+            data["revisions_omitted"] = self.omitted.into();
+        }
+    }
+}
+
+pub(crate) fn format_plan_summary_lines(
+    plans: &[PlannedWrite],
+    dry_run: bool,
+    max_bytes: usize,
+    revisions: &mut CommittedRevisions,
+) -> Vec<String> {
+    let mut budget = max_bytes / 3;
+    let mut pending = plans
         .iter()
-        .map(|p| format_plan_summary(p, dry_run))
-        .collect()
+        .filter(|plan| !plan.is_no_op && !plan.is_delete())
+        .count();
+    let mut lines = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let rev = if dry_run {
+            plan.source
+                .bytes()
+                .and_then(|bytes| revision_from_bytes(bytes, &plan.rel_path))
+        } else {
+            committed_revision(plan)
+        };
+        lines.push(format_plan_summary(plan, rev.as_deref()));
+        if dry_run || plan.is_no_op || plan.is_delete() {
+            continue;
+        }
+        pending -= 1;
+        let Some(rev) = rev else { continue };
+        let path = plan.effective_rel_path();
+        let path_cost = json_string_encoded_len(path) + rev.len() + 4;
+        let index_cost = rev.len() + 8;
+        if path_cost + index_cost * pending <= budget {
+            revisions.paths.insert(path.to_owned(), rev.into());
+            budget -= path_cost;
+        } else if let Some(index) = plan.request_indices.first()
+            && index_cost <= budget
+        {
+            revisions.indices.insert(index.to_string(), rev.into());
+            budget -= index_cost;
+        } else {
+            revisions.omitted += 1;
+        }
+    }
+    lines
 }
 
 pub(crate) fn format_abort_result(

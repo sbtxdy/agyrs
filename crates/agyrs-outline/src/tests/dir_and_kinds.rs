@@ -911,6 +911,35 @@ fn kinds_filter_keeps_method_independent_and_lists_available_kinds_on_zero_match
         "explicit exported_only=true with 0 exported symbols must not list unexported kinds:\n{}",
         strict_exp_zero.text
     );
+    assert!(!strict_exp_zero.text.contains("omitted; add 'method'"));
+
+    for (view, signatures) in [("names", false), ("standard", false), ("auto", true)] {
+        let functions = block_on(run_quick_outline(
+            json!({"paths":["mixed"], "view":view, "signatures":signatures, "kinds":"func"}),
+            &ws.dir,
+            cfg,
+        ));
+        assert!(functions.text.contains("TopLevel"), "{}", functions.text);
+        assert!(!functions.text.contains("Execute"), "{}", functions.text);
+        assert!(
+            functions
+                .text
+                .contains("3 methods omitted; add 'method' to 'kinds'"),
+            "{}",
+            functions.text
+        );
+    }
+
+    let filtered = block_on(run_quick_outline(
+        json!({"paths":["mixed"], "filter":"/Execute|handle/", "kinds":"fn"}),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(
+        filtered.text.contains("2 methods omitted"),
+        "{}",
+        filtered.text
+    );
 
     // 3. `kinds: "fn,method"` returns both top-level functions and methods across Go/Python/TS.
     let both_out = block_on(run_quick_outline(
@@ -919,6 +948,7 @@ fn kinds_filter_keeps_method_independent_and_lists_available_kinds_on_zero_match
         cfg,
     ));
     assert!(!both_out.is_error, "{}", both_out.text);
+    assert!(!both_out.text.contains("omitted; add 'method'"));
     for expected in [
         "TopLevel",
         "Execute",

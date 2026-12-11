@@ -7,6 +7,147 @@ use agyrs_outline::TreeSitterAstAnalyzer;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn owner_and_direct_tests_precede_module_candidates_and_transitive_dependents() {
+    let ws = TempDirGuard::new("affected-tiers");
+    ws.write("Cargo.toml", "[package]\nname = 'z-owner'\n");
+    ws.write("src/lib.rs", "pub fn demo() {}\n");
+    ws.write("package.json", r#"{"devDependencies":{"vitest":"1"}}"#);
+    ws.write("src/model.ts", "export const model = 1;\n");
+    ws.write("src/bridge.ts", "export {model} from './model';\n");
+    ws.write("tests/a.test.ts", "import {model} from '../src/bridge';\n");
+    ws.write("tests/model.test.ts", "export const unrelated = 0;\n");
+    ws.write(
+        "tests/z.test.ts",
+        "import {model} from '../src/model';\nimport './a.test';\n",
+    );
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    for workspace_engine in [None, Some(engine), Some(engine)] {
+        let out = run_affected_tests(
+            vec!["src/model.ts".into(), "src/lib.rs".into()],
+            None,
+            ws.path(),
+            ToolRuntimeConfig {
+                workspace_engine,
+                ..Default::default()
+            },
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        let checks: Vec<_> = out
+            .text
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+        assert_eq!(checks.len(), 4, "{}", out.text);
+        for (line, expected) in checks.iter().zip([
+            "cargo test -p z-owner --lib — T1:",
+            "z.test.ts — T1:",
+            "model.test.ts — T2:",
+            "a.test.ts — T3:",
+        ]) {
+            assert!(line.contains(expected), "{}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cargo_dedup_respects_package_target_and_explicit_test_opt_out() {
+    let ws = TempDirGuard::new("affected-cargo-dedup");
+    ws.write("Cargo.toml", "[workspace]\nmembers = ['crates/*']\n");
+    for name in ["app", "app-extra"] {
+        ws.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = '{name}'\n"),
+        );
+        ws.write(&format!("crates/{name}/src/lib.rs"), "pub fn demo() {}\n");
+    }
+    ws.write("crates/app/src/main.rs", "fn main() {}\n");
+    ws.write("crates/app/tests/flow.rs", "#[test] fn flow() {}\n");
+    let mut paths = vec![
+        "crates/app/src/lib.rs".to_owned(),
+        "crates/app/tests/flow.rs".to_owned(),
+        "crates/app-extra/src/lib.rs".to_owned(),
+    ];
+    for (broad, disabled) in [(false, false), (true, false), (true, true)] {
+        if broad && !disabled {
+            paths.push("crates/app/src/main.rs".to_owned());
+        }
+        if disabled {
+            ws.write(
+                "crates/app/Cargo.toml",
+                "[package]\nname = 'app'\n[[test]]\nname = 'flow'\ntest = false\n",
+            );
+        }
+        let out = run_affected_tests(
+            paths.clone(),
+            None,
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert_eq!(out.text.matches("compilation only").count(), 1);
+        assert!(
+            out.text.contains("cargo test -p app-extra --lib"),
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            out.text.contains("cargo test -p app —"),
+            broad,
+            "{}",
+            out.text
+        );
+        assert_eq!(
+            out.text.contains("--test flow"),
+            !broad || disabled,
+            "{}",
+            out.text
+        );
+        if !disabled {
+            assert_eq!(
+                out.text.contains("cargo test -p app --lib"),
+                !broad,
+                "{}",
+                out.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn go_recursive_checks_only_subsume_packages_in_the_same_module() {
+    let ws = TempDirGuard::new("affected-go-dedup");
+    ws.write("go.mod", "module example.com/app\n");
+    ws.write("api/nested/go.mod", "module example.com/nested\n");
+    let paths = [
+        "api/core.go",
+        "api/sub/sub.go",
+        "api/nested/entry.go",
+        "api-v2/core.go",
+    ];
+    for path in paths {
+        ws.write(path, "package demo\n");
+    }
+    let out = run_affected_tests(
+        paths.into_iter().map(str::to_owned).collect(),
+        None,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(out.text.contains("go test ./api/..."), "{}", out.text);
+    assert!(out.text.contains("go test ./api-v2/..."), "{}", out.text);
+    assert!(
+        out.text.contains("cd ./api/nested && go test ./..."),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("./api/sub/..."), "{}", out.text);
+}
+
+#[tokio::test]
 async fn follows_three_reverse_edges_and_separates_package_and_name_evidence() {
     let ws = TempDirGuard::new("affected");
     ws.write(
@@ -1467,7 +1608,7 @@ fn affected_tests_tight_budget_preserves_top_command_instead_of_reporting_none()
         "expected full executable top command without why:\n{compact_fit}"
     );
     assert!(
-        !compact_fit.contains(" — reverse dependency"),
+        !compact_fit.contains(" — T1:"),
         "expected why suffix to be omitted under tight budget:\n{compact_fit}"
     );
     assert!(

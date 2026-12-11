@@ -77,6 +77,24 @@ async fn injected_runner_obeys_rollback_and_exposes_only_reachable_clipped_logs(
         ).await;
         assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
         assert_eq!(out.is_error, rollback);
+        let receipt = out.structured_content.as_ref().expect("receipt");
+        assert_eq!(
+            receipt["verify"],
+            if timed_out { "timed_out" } else { "failed" }
+        );
+        assert_eq!(receipt["tests"], "unknown");
+        if rollback {
+            assert_eq!(receipt["write"], "none");
+            assert_eq!(receipt["rollback"], "completed");
+            assert!(receipt.get("revisions").is_none());
+        } else {
+            assert_eq!(receipt["write"], "applied");
+            assert_eq!(receipt["rollback"], "not_run");
+            assert_eq!(
+                receipt["revisions"]["edited.txt"],
+                agyrs_core::rev::content_rev("after")
+            );
+        }
         assert!(out.text.len() <= limit);
         assert!(out.text.contains(if rollback {
             "[effects: none]"
@@ -144,12 +162,19 @@ async fn disabled_execution_rejects_string_object_and_cwd_before_writing() {
                 && denied.text.contains("[effects: none]")
                 && denied.text.contains("Command execution is disabled")
         );
+        let state = denied.structured_content.expect("denied receipt");
+        assert_eq!(state["write"], "none");
+        assert_eq!(state["verify"], "skipped");
         if key == "verify" {
             args["dry_run"] = json!(true);
             let dry =
                 run_apply_edits_with_services(args, dir.path(), default_cfg(), None, services)
                     .await;
             assert!(!dry.is_error, "{}", dry.text);
+            let state = dry.structured_content.expect("dry receipt");
+            assert_eq!(state["write"], "preview");
+            assert_eq!(state["verify"], "skipped");
+            assert!(state.get("revisions").is_none());
         }
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "before");
     }
@@ -305,6 +330,38 @@ async fn pending_log_is_retained_only_when_exposed_to_caller() {
         assert!(dropped.load(Ordering::SeqCst));
         assert_eq!(out.text.contains("log_id: lazy-log-1"), expect_retained);
     }
+
+    let retained = Arc::new(AtomicBool::new(false));
+    let runner = LazyRunner {
+        output: format!("{} verify-tail", "a".repeat(150)),
+        exit_code: 0,
+        retained: Arc::clone(&retained),
+        dropped: Arc::new(AtomicBool::new(false)),
+    };
+    let edits: Vec<_> = (0..9)
+        .map(|index| json!({"path": format!("fixture-{index}.txt"), "create":"one"}))
+        .collect();
+    let out = run_apply_edits_with_services(
+        json!({"edits":edits,"verify":"dummy", "max_verify_chars":200}),
+        dir.path(),
+        agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(1024),
+        None,
+        EditServices {
+            verify_runner: Some(&runner),
+            log_read_enabled: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let wire = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, 1024);
+    assert!(!wire.text.contains("verify-tail"), "{}", wire.text);
+    assert!(retained.load(Ordering::SeqCst), "{}", wire.text);
+    assert!(wire.text.contains("log_id: lazy-log-1"), "{}", wire.text);
+    let state = wire.structured_content.expect("wire receipt");
+    assert_eq!(state["log_id"], "lazy-log-1");
+    assert_eq!(state["verify"], "passed");
+    assert_eq!(state["revisions"].as_object().expect("revisions").len(), 9);
 }
 
 #[tokio::test]
@@ -524,6 +581,9 @@ async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() 
         .structured_content
         .expect("merged structured content");
     assert_eq!(rb_data["log_id"], "rb-log");
+    assert_eq!(rb_data["write"], "unknown");
+    assert_eq!(rb_data["rollback"], "incomplete");
+    assert!(rb_data.get("revisions").is_none());
     assert!(
         rb_data["file_locks"]
             .as_array()

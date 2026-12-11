@@ -1,4 +1,4 @@
-//! Compact-screen head/tail, handoff, and non-head preview fitting (1024..=9800 B, plugin default 9216 B).
+//! Compact-screen head/tail, handoff, and non-head preview fitting.
 
 use super::deferred_log::{
     build_fit_read_hint, build_retained_log_reg, captured_streams, effective_head_end_offset,

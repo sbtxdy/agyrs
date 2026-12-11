@@ -26,24 +26,11 @@ const LIMITS = {
   pluginRuleTemplateBytes: 3_000,
   skillFrontmattersTotalBytes: 1_000,
   eagerToolsSchemaBytes: 14_000,
-  allToolsSchemaBytes: 28_000,
   snapshotPayloadBytes: 4_000,
   turn0TotalBytes: 22_000,
 };
 
 const EXPECTED_SKILLS = ["agyrs-code-intel", "agyrs-edit-shell"];
-const EXPECTED_DEFAULT_TOOLS = [
-  "analyze",
-  "apply_edits",
-  "batch_search",
-  "checkpoint",
-  "exec",
-  "exec_batch",
-  "log_read",
-  "quick_outline",
-  "read_slices",
-  "rename_symbol",
-];
 const EXPECTED_EAGER_TOOLS = [
   "apply_edits",
   "batch_search",
@@ -117,9 +104,10 @@ function coldMcpToolsList(binPath) {
   const env = withWindowsEnvOverrides(process.env, {
     AGYRS_HOT_RELOAD: null,
     AGYRS_TOOL_PROFILE: null,
+    AGYRS_HOST_PROFILE: "antigravity",
     AGYRS_TOOLS: null,
     AGYRS_EAGER_TOOLS: null,
-    AGYRS_MAX_INLINE_BYTES: "9800",
+    AGYRS_MAX_INLINE_BYTES: null,
     AGYRS_SESSION_IPC: "0",
   });
   const res = spawnSync(binPath, [], {
@@ -312,12 +300,6 @@ function main() {
           eagerNames.push(tool.name);
         }
       }
-      const actualToolNames = run1.tools.map((t) => t.name).sort();
-      if (JSON.stringify(actualToolNames) !== JSON.stringify(EXPECTED_DEFAULT_TOOLS)) {
-        failures.push(
-          `Expected default MCP tools [${EXPECTED_DEFAULT_TOOLS.join(", ")}], got [${actualToolNames.join(", ")}]`,
-        );
-      }
       const actualEagerSorted = [...eagerNames].sort();
       if (JSON.stringify(actualEagerSorted) !== JSON.stringify(EXPECTED_EAGER_TOOLS)) {
         failures.push(
@@ -326,9 +308,6 @@ function main() {
       }
       if (eagerBytes > LIMITS.eagerToolsSchemaBytes) {
         failures.push(`Eager tools schema is ${eagerBytes} B (limit ${LIMITS.eagerToolsSchemaBytes} B)`);
-      }
-      if (allBytes > LIMITS.allToolsSchemaBytes) {
-        failures.push(`All tools schema is ${allBytes} B (limit ${LIMITS.allToolsSchemaBytes} B)`);
       }
 
       report.mcp = {

@@ -70,6 +70,8 @@ pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
          Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
          Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
          Equivalent to invoking `agyrs` with no subcommand.\n\
+         AGYRS_HOST_PROFILE=codex|antigravity|generic overrides client detection for output and eager defaults, not permissions.\n\
+         AGYRS_MAX_INLINE_BYTES overrides the host budget (Codex 16384, Antigravity 10200, generic 9800).\n\
          \n\
          Options:\n\
            --profile <MODE>         Tool surface profile: all (default) | code | shell\n\

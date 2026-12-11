@@ -1,11 +1,10 @@
 //! MCP tool response formatting, `structuredContent` envelope wrapping, and error responses.
 //!
 //! All payload compacting, healthy `doctor` projection, `previewOverlap` deduplication,
-//! canonical key ordering, and compact screen checks (1024..=9800 B, plugin default 9216 B) live in [`crate::shared::present`].
+//! canonical key ordering, and compact screen checks live in [`crate::shared::present`].
 
 use crate::jobs::StreamSelection;
 use crate::shared::error_code::ErrorCode;
-use crate::shared::limits::MAX_COMPACT_SCREEN_BYTES;
 use crate::shared::present::{PresentOptions, present_value};
 use crate::shared::settings::{
     configured_preview_bytes, is_structured_content_enabled, use_compact,
@@ -16,23 +15,17 @@ pub(crate) fn resolve_compact_text_budget(
     compact_enabled: bool,
     structured_enabled: bool,
     preview_bytes: usize,
+    inline_max_bytes: usize,
 ) -> Option<usize> {
-    if compact_enabled && !structured_enabled && preview_bytes <= MAX_COMPACT_SCREEN_BYTES {
-        Some(preview_bytes)
-    } else {
-        None
-    }
+    (compact_enabled && !structured_enabled).then_some(preview_bytes.min(inline_max_bytes))
 }
 
-/// Returns `Some(budget)` when compact text-only screen fitting is active: compact enabled,
-/// `structuredContent` disabled, and `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` configured within
-/// `MIN_PREVIEW_BYTES..=MAX_COMPACT_SCREEN_BYTES` (1,024..=9,800 B). Leaving it unset stays at
-/// `DEFAULT_PREVIEW_BYTES` (16 KiB) and returns `None`.
-pub fn compact_text_budget(compact: Option<bool>) -> Option<usize> {
+pub fn compact_text_budget(inline_max_bytes: usize) -> Option<usize> {
     resolve_compact_text_budget(
-        use_compact(compact),
+        use_compact(None),
         is_structured_content_enabled(),
         configured_preview_bytes(),
+        inline_max_bytes,
     )
 }
 
@@ -269,40 +262,14 @@ mod tests {
     }
 
     #[test]
-    fn resolves_dynamic_compact_text_budget_up_to_cap_and_disables_default_16k() {
-        use crate::shared::limits::{
-            COMPACT_SCREEN_BYTES, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES, DEFAULT_PREVIEW_BYTES,
-            MAX_COMPACT_SCREEN_BYTES,
-        };
-
-        assert_eq!(
-            resolve_compact_text_budget(true, false, COMPACT_SCREEN_BYTES),
-            Some(4_096)
-        );
-        assert_eq!(
-            resolve_compact_text_budget(true, false, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
-            Some(9_216)
-        );
-        assert_eq!(
-            resolve_compact_text_budget(true, false, MAX_COMPACT_SCREEN_BYTES),
-            Some(9_800)
-        );
-        assert_eq!(
-            resolve_compact_text_budget(true, false, DEFAULT_PREVIEW_BYTES),
-            None
-        );
-        assert_eq!(
-            resolve_compact_text_budget(true, false, MAX_COMPACT_SCREEN_BYTES + 1),
-            None
-        );
-        assert_eq!(
-            resolve_compact_text_budget(false, false, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
-            None
-        );
-        assert_eq!(
-            resolve_compact_text_budget(true, true, DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES),
-            None
-        );
+    fn compact_text_respects_both_host_and_preview_limits() {
+        let budget = resolve_compact_text_budget;
+        assert_eq!(budget(true, false, 16_384, 9_800), Some(9_800));
+        assert_eq!(budget(true, false, 16_384, 16_384), Some(16_384));
+        assert_eq!(budget(true, false, 9_216, 16_384), Some(9_216));
+        assert_eq!(budget(true, false, 9_216, 1_024), Some(1_024));
+        assert_eq!(budget(false, false, 9_216, 9_800), None);
+        assert_eq!(budget(true, true, 9_216, 9_800), None);
     }
 
     #[test]

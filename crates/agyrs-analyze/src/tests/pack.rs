@@ -544,8 +544,11 @@ fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
         DualBudget::new(900, 900),
     );
     assert!(
-        !omitted_skel.contains("--compress deps|skeleton"),
-        "skeleton omission footer must not suggest --compress deps|skeleton:\n{omitted_skel}"
+        omitted_skel.contains("raise max_chars")
+            && !omitted_skel.contains("set compress")
+            && !omitted_skel.contains("--max-bytes")
+            && !omitted_skel.contains("--out"),
+        "unexpected skeleton omission hint:\n{omitted_skel}"
     );
 
     // Regression: when middle huge file is skipped and final file fills right up to budget,

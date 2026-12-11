@@ -26,8 +26,8 @@ use crate::render::budget_pack::{
     assemble_budgeted_sections_with_status, format_symbol_line,
 };
 use crate::render::filter::{
-    FlatSymbol, KindFilter, SymbolFilter, collect_available_kinds_into, count_symbols,
-    filter_and_flatten_symbols,
+    FlatSymbol, KindFilter, SymbolFilter, collect_available_kinds_into, count_methods,
+    count_symbols, filter_and_flatten_symbols,
 };
 use crate::render::names::{
     assemble_names_sections, assemble_names_sections_with_status, collect_names_by_kind,
@@ -590,10 +590,40 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
 
     let mut parsed_indices: Vec<usize> = Vec::new();
     let mut parsed_rels: Vec<&str> = Vec::new();
+    let excludes_methods = opts
+        .kind_filter
+        .as_ref()
+        .is_some_and(|kinds| kinds.matches("fn") && !kinds.matches("method"));
+    let mut omitted_methods = 0;
     for (idx, item) in loaded.iter().enumerate() {
         if let LoadedTarget::Parsed(p) = item {
             parsed_indices.push(idx);
             parsed_rels.push(p.rel_display.as_str());
+            if excludes_methods {
+                omitted_methods += count_methods(
+                    &p.symbols,
+                    effective_exported_only,
+                    opts.filter_matcher.as_ref(),
+                );
+            }
+        }
+    }
+    if omitted_methods > 0 {
+        let noun = if omitted_methods == 1 {
+            "method"
+        } else {
+            "methods"
+        };
+        let hint = format!("[note: {omitted_methods} {noun} omitted; add 'method' to 'kinds']\n");
+        full_prefix.push_str(&hint);
+        if !push_prefix_line(
+            &mut prefix,
+            &mut rem_chars,
+            &mut rem_bytes,
+            opts.mcp_response,
+            &hint,
+        ) {
+            prefix_dropped = true;
         }
     }
     let short_display: Option<Vec<Option<String>>> = if parsed_rels.len() >= 2 {

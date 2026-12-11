@@ -731,7 +731,7 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "0"
-        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "9216"
+        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "10200"
         $envMap["AGYRS_SHELL_SCRUB_ENV"] = "0"
         $envMap["AGYRS_SHELL_REDACT_OUTPUT"] = "1"
     }
@@ -940,15 +940,15 @@ function Get-PreservedMcpUpgradeHints {
     }
     $maxInlineBytes = Get-ConfigField $existingEnv AGYRS_MAX_INLINE_BYTES
     if ($null -ne $maxInlineBytes -and ([string]$maxInlineBytes).Trim() -eq "16384") {
-        $hints += "legacy AGYRS_MAX_INLINE_BYTES=16384 (default is now 9800)"
+        $hints += "legacy AGYRS_MAX_INLINE_BYTES=16384 (default is now 10200)"
     }
     if ($ShellEnabled) {
         $previewBytes = Get-ConfigField $existingEnv AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
         if ($null -eq $previewBytes -or [string]::IsNullOrWhiteSpace([string]$previewBytes)) {
-            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=9216"
+            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=10200"
         } elseif (([string]$previewBytes).Trim() -in @("4096", "16384")) {
             $trimmedPreview = ([string]$previewBytes).Trim()
-            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=$trimmedPreview (default is now 9216)"
+            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=$trimmedPreview (default is now 10200)"
         }
         $scrubRaw = Get-ConfigField $existingEnv AGYRS_SHELL_SCRUB_ENV
         if ($null -eq $scrubRaw -or [string]::IsNullOrWhiteSpace([string]$scrubRaw)) {

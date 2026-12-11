@@ -139,6 +139,63 @@ pub struct ExecutedVerify {
     pub prepared: PreparedCommandOutput,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyStatus {
+    NotRun,
+    Skipped,
+    Running,
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+impl VerifyStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRun => "not_run",
+            Self::Skipped => "skipped",
+            Self::Running => "running",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    pub fn with_receipt(self, mut output: ToolOutput, write: &str) -> ToolOutput {
+        let data = output.structured_content.get_or_insert_default();
+        data["write"] = write.into();
+        data["syntax"] = "not_run".into();
+        data["verify"] = self.as_str().into();
+        data["rollback"] = "not_run".into();
+        data["tests"] = match self {
+            Self::NotRun | Self::Skipped => "not_run",
+            _ => "unknown",
+        }
+        .into();
+        output
+    }
+}
+
+impl ExecutedVerify {
+    pub fn verify_status(&self) -> VerifyStatus {
+        if self.output.timed_out {
+            VerifyStatus::TimedOut
+        } else if self.passed {
+            VerifyStatus::Passed
+        } else {
+            VerifyStatus::Failed
+        }
+    }
+
+    pub fn tests_status(&self, capture_truncated: bool) -> &'static str {
+        match self.prepared.tests_ran {
+            Some(true) => "ran",
+            Some(false) if !capture_truncated => "zero",
+            _ => "unknown",
+        }
+    }
+}
+
 /// Runs a shell verify command, formats its status badge and display command, compacts raw
 /// stdout/stderr into a `PreparedCommandOutput`, and appends watch-mode hints on timeout.
 pub async fn execute_and_prepare_verify(
@@ -241,12 +298,15 @@ pub async fn run_standalone_verify_with(
 ) -> ToolOutput {
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return ToolOutput::err("Error: verify command must be a non-empty string.");
+        return VerifyStatus::Skipped.with_receipt(
+            ToolOutput::err("Error: verify command must be a non-empty string."),
+            "none",
+        );
     }
 
     let validated_cwd = match agyrs_core::paths::validate_existing_dir(cwd, "cwd") {
         Ok(dir) => dir,
-        Err(err) => return ToolOutput::err(err),
+        Err(err) => return VerifyStatus::Skipped.with_receipt(ToolOutput::err(err), "none"),
     };
 
     let max_bytes = config.max_bytes.max(256);
@@ -255,9 +315,14 @@ pub async fn run_standalone_verify_with(
     let timeout_ms = config.timeout_sec.clamp(1, 3_600).saturating_mul(1_000);
 
     let executed = execute(trimmed, &validated_cwd, timeout_ms, max_bytes).await;
+    let verify = executed.verify_status();
+    let tests = executed.tests_status(false);
     let header = format!(
-        "Verify [{} in {}ms] `{}`:\n",
-        executed.status, executed.duration_ms, executed.display_cmd
+        "Verify [{} in {}ms] `{}` [write:none syntax:not_run verify:{} rollback:not_run tests:{tests}]:\n",
+        executed.status,
+        executed.duration_ms,
+        executed.display_cmd,
+        verify.as_str()
     );
 
     let avail_body_bytes = max_bytes.saturating_sub(header.len()).max(128);
@@ -268,6 +333,8 @@ pub async fn run_standalone_verify_with(
     } else {
         ToolOutput::err(combined)
     };
+    let mut out = verify.with_receipt(out, "none");
+    out.structured_content.get_or_insert_default()["tests"] = tests.into();
     clamp_output_to_bytes(out, max_bytes)
 }
 
@@ -316,6 +383,9 @@ mod tests {
         .await;
         assert!(!pass.is_error, "expected pass: {}", pass.text);
         assert!(pass.text.contains("Verify [PASS in "), "{}", pass.text);
+        let receipt = pass.structured_content.expect("receipt");
+        assert_eq!(receipt["verify"], "passed");
+        assert_eq!(receipt["tests"], "unknown");
 
         let fail = run_standalone_verify(
             "echo standalone-boom >&2; exit 1",
@@ -326,6 +396,84 @@ mod tests {
         assert!(fail.is_error, "expected fail: {}", fail.text);
         assert!(fail.text.contains("Verify [FAIL"), "{}", fail.text);
         assert!(fail.text.contains("standalone-boom"), "{}", fail.text);
+        assert_eq!(
+            fail.structured_content.expect("receipt")["verify"],
+            "failed"
+        );
+    }
+
+    #[test]
+    fn receipt_node_discovery_and_skips_are_not_executed_tests() {
+        for prefix in ["ℹ", "#"] {
+            let skipped =
+                format!("{prefix} tests 1\n{prefix} pass 0\n{prefix} fail 0\n{prefix} skipped 1");
+            let zero = format!("{prefix} tests 0\n{prefix} pass 0\n{prefix} fail 0");
+            let passed =
+                format!("{prefix} tests 2\n{prefix} pass 1\n{prefix} fail 0\n{prefix} skipped 1");
+            let failed = format!("{prefix} tests 1\n{prefix} pass 0\n{prefix} fail 1");
+            for (stdout, code, expected) in [
+                (format!("{prefix} tests 1"), 0, "unknown"),
+                (format!("{prefix} pass 1"), 0, "unknown"),
+                (skipped.clone(), 0, "unknown"),
+                (zero.clone(), 0, "zero"),
+                (format!("{zero}\n{skipped}"), 0, "unknown"),
+                (format!("{skipped}\n{passed}\n{zero}"), 0, "ran"),
+                (
+                    format!("{skipped}\ntest result: ok. 1 passed; 0 failed"),
+                    0,
+                    "ran",
+                ),
+                (failed, 1, "ran"),
+            ] {
+                let executed = prepare_executed_verify(
+                    "check",
+                    ExecOutput {
+                        stdout: stdout.clone(),
+                        stderr: String::new(),
+                        exit_code: Some(code),
+                        error: None,
+                        timed_out: false,
+                    },
+                    0,
+                    1024,
+                );
+                assert_eq!(executed.tests_status(false), expected, "{stdout}");
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_distinguishes_zero_tests_and_unconfirmed_builds() {
+        for (stdout, tests, truncated) in [
+            ("# tests 0", "zero", "unknown"),
+            (
+                "test result: ok. 0 passed; 0 failed; 3 ignored",
+                "zero",
+                "unknown",
+            ),
+            (
+                "test result: ok. 4 passed; 0 failed\n# tests 0",
+                "ran",
+                "ran",
+            ),
+            ("collected 3 items", "unknown", "unknown"),
+            ("compiled successfully", "unknown", "unknown"),
+        ] {
+            let executed = prepare_executed_verify(
+                "check",
+                ExecOutput {
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    error: None,
+                    timed_out: false,
+                },
+                0,
+                1024,
+            );
+            assert_eq!(executed.tests_status(false), tests, "{stdout}");
+            assert_eq!(executed.tests_status(true), truncated, "{stdout}");
+        }
     }
 
     #[tokio::test]

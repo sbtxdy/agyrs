@@ -1995,11 +1995,11 @@ async fn exec_filter_regex_keeps_earliest_matches_when_exceeding_preview_budget(
     std::fs::create_dir_all(&dir).unwrap();
     let svc = test_service(dir.clone());
 
-    // >20 KiB of matching output, exceeding both plugin (9,216 B) and standalone (16,384 B)
+    // >20 KiB of matching output, exceeding both plugin and standalone
     // preview budgets so `select_log_lines` itself must keep the earliest matches.
     let cmd = r#"awk 'BEGIN { for (i=1; i<=400; i++) printf "MATCH_%d: payload_0123456789_payload_0123456789_payload\n", i }'"#;
 
-    // (a1) Plugin compact screen budget (9,216 B) with filter_regex and no tail_lines/tail_bytes.
+    // (a1) Plugin compact screen budget with filter_regex and no tail_lines/tail_bytes.
     let plugin_res = svc
         .execute(
             ExecuteRequest {

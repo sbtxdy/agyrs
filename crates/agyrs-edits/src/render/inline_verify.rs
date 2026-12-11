@@ -17,7 +17,10 @@ use crate::render::{render_cleanup_warnings_budgeted, render_syntax_warnings_bud
 use crate::types::{EditEffects, PlannedWrite, VerifySpec, VerifyStatus, with_edit_state};
 use crate::{VerifyRequest, VerifyResult, VerifyRunner};
 use agyrs_core::ToolOutput;
-use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
+use agyrs_core::budget::{
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, clamp_output_to_bytes,
+    clamp_tool_output_to_wire_bytes, json_string_encoded_len, truncate_with_byte_notice,
+};
 use agyrs_core::process::ExecOutput;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_verify::{ExecutedVerify, prepare_executed_verify, render_prepared_to_bytes};
@@ -32,6 +35,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) deadline: Instant,
     pub(crate) runner: &'a dyn VerifyRunner,
     pub(crate) log_read_enabled: bool,
+    pub(crate) verify_log: &'a mut Option<(VerifyResult, bool)>,
     pub(crate) max_verify_chars: usize,
     pub(crate) show_diff: bool,
     pub(crate) rollback_on_verify_fail: bool,
@@ -200,13 +204,8 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
     }
     let passed = result.executed.passed;
     let failed = !passed;
-    let verify_status = if result.executed.output.timed_out {
-        VerifyStatus::TimedOut
-    } else if passed {
-        VerifyStatus::Passed
-    } else {
-        VerifyStatus::Failed
-    };
+    let verify_status = result.executed.verify_status();
+    let tests = result.executed.tests_status(result.capture_truncated);
     let changed_files = ctx.plans.len().saturating_sub(ctx.no_op_count);
     let verify_prefix = if failed && !ctx.rollback_on_verify_fail && changed_files == 0 {
         format!(
@@ -295,27 +294,20 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
                 (ctx.max_bytes / 2).max(128),
             )
         };
-        let output = with_log_reference(
-            &mut result,
-            ctx.log_read_enabled,
-            ctx.max_bytes,
-            |executed, budget| {
-                let body_budget = budget
-                    .saturating_sub(rollback_header.len() + verify_prefix.len())
-                    .max(128);
-                let body =
-                    render_prepared_to_bytes(&executed.prepared, ctx.max_verify_chars, body_budget);
-                let combined = format!("{rollback_header}{verify_prefix}{body}");
-                let clipped =
-                    !executed.prepared.is_unclipped_render(&body) || combined.len() > budget;
-                (
-                    clamp_output_to_bytes(ToolOutput::err(combined), budget),
-                    clipped,
-                )
-            },
-        );
-        return with_edit_state(
-            output,
+        let body_budget = ctx
+            .max_bytes
+            .saturating_sub(rollback_header.len() + verify_prefix.len())
+            .max(128);
+        let body =
+            render_prepared_to_bytes(&result.executed.prepared, ctx.max_verify_chars, body_budget);
+        let combined = format!("{rollback_header}{verify_prefix}{body}");
+        if ctx.log_read_enabled {
+            let clipped = !result.executed.prepared.is_unclipped_render(&body)
+                || combined.len() > ctx.max_bytes;
+            *ctx.verify_log = Some((result, clipped));
+        }
+        let mut output = with_edit_state(
+            clamp_output_to_bytes(ToolOutput::err(combined), ctx.max_bytes),
             if rollback_failures.is_empty() {
                 EditEffects::None
             } else {
@@ -323,15 +315,23 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
             },
             verify_status,
         );
+        let data = output.structured_content.get_or_insert_default();
+        data["tests"] = tests.into();
+        data["rollback"] = if rollback_failures.is_empty() {
+            "completed"
+        } else {
+            "incomplete"
+        }
+        .into();
+        return output;
     }
 
-    let output = with_log_reference(
-        &mut result,
-        ctx.log_read_enabled,
-        ctx.max_bytes,
-        |executed, budget| render_forward_result(&ctx, executed, &verify_prefix, budget),
-    );
-    with_edit_state(
+    let (output, clipped) =
+        render_forward_result(&ctx, &result.executed, &verify_prefix, ctx.max_bytes);
+    if ctx.log_read_enabled {
+        *ctx.verify_log = Some((result, clipped));
+    }
+    let mut output = with_edit_state(
         output,
         if changed_files == 0 {
             EditEffects::None
@@ -339,41 +339,47 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
             EditEffects::Applied
         },
         verify_status,
-    )
+    );
+    output.structured_content.get_or_insert_default()["tests"] = tests.into();
+    output
 }
 
-fn with_log_reference(
-    result: &mut VerifyResult,
-    log_read_enabled: bool,
+pub(crate) fn with_log_reference(
+    mut output: ToolOutput,
+    mut result: VerifyResult,
+    clipped: bool,
     max_bytes: usize,
-    render: impl Fn(&ExecutedVerify, usize) -> (ToolOutput, bool),
 ) -> ToolOutput {
-    let (mut output, clipped) = render(&result.executed, max_bytes);
     let timed_out = result.executed.output.timed_out;
-    if !log_read_enabled || !(clipped || result.capture_truncated || timed_out) {
+    let data = output.structured_content.get_or_insert_default();
+    if !clipped
+        && !result.capture_truncated
+        && !timed_out
+        && json_string_encoded_len(&output.text)
+            + data.to_string().len()
+            + MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES
+            + 24
+            <= max_bytes
+    {
         return output;
     }
     let Some(log_id) = result.take_log_id() else {
         if timed_out {
-            output.structured_content = Some(
-                serde_json::json!({"timed_out": true, "exit_code": result.executed.output.exit_code}),
-            );
+            data["timed_out"] = true.into();
+            data["exit_code"] = result.executed.output.exit_code.into();
         }
         return output;
     };
     let notice = format!("\nlog_id: {log_id}");
-    if notice.len() <= max_bytes {
-        let remaining = max_bytes - notice.len();
-        if output.text.len() > remaining {
-            output = render(&result.executed, remaining).0;
-        }
+    data["log_id"] = log_id.into();
+    data["timed_out"] = timed_out.into();
+    data["exit_code"] = result.executed.output.exit_code.into();
+    let remaining = max_bytes.saturating_sub(json_string_encoded_len(&notice) - 2);
+    output = crate::render::format::fit_edit_receipt(output, remaining);
+    output = clamp_tool_output_to_wire_bytes(output, remaining);
+    if output.text.len() + notice.len() <= max_bytes {
         output.text.push_str(&notice);
     }
-    output.structured_content = Some(serde_json::json!({
-        "log_id": log_id,
-        "timed_out": timed_out,
-        "exit_code": result.executed.output.exit_code,
-    }));
     output
 }
 

@@ -107,6 +107,30 @@ pub(crate) fn count_symbols(symbols: &[OutlineSymbol]) -> usize {
     symbols.iter().map(|s| 1 + count_symbols(&s.children)).sum()
 }
 
+pub(crate) fn count_methods(
+    symbols: &[OutlineSymbol],
+    exported_only: bool,
+    filter: Option<&SymbolFilter>,
+) -> usize {
+    if filter.is_some() {
+        let methods = KindFilter {
+            allowed: HashSet::from(["method".to_string()]),
+        };
+        return filter_and_flatten_symbols(symbols, exported_only, filter, Some(&methods))
+            .iter()
+            .filter(|sym| sym.is_match)
+            .count();
+    }
+    symbols
+        .iter()
+        .map(|sym| {
+            let matches =
+                (!exported_only || sym.exported) && sym.kind.eq_ignore_ascii_case("method");
+            usize::from(matches) + count_methods(&sym.children, exported_only, None)
+        })
+        .sum()
+}
+
 const MAX_AVAILABLE_KINDS_HINT: usize = 12;
 
 /// Collects distinct symbol kinds present before applying `KindFilter`, honoring active

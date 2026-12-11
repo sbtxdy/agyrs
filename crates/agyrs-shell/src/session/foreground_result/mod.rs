@@ -1,5 +1,5 @@
 //! Foreground completion and handoff result assembly: preview rendering, line selection,
-//! failure diagnostics, compact-screen log retention (1024..=9800 B, plugin default 9216 B),
+//! failure diagnostics, compact-screen log retention,
 //! and silence/prompt reporting.
 
 mod deferred_log;

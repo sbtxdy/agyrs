@@ -17,7 +17,7 @@ use crate::ast::ast_filter::{
 use crate::decode::{DecodeSkip, decode_bytes_for_search};
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, OutputMode, QueryBudget,
-    SINGLE_FILE_SEARCH_MAX_BYTES, SearchQuery, SkipTracker, TextSearchResult,
+    SINGLE_FILE_SEARCH_MAX_BYTES, SearchQuery, SkipTracker, TextCost, TextSearchResult,
 };
 use crate::render::format::format_text_or_regex_section;
 use agyrs_core::AstAnalyzer;
@@ -170,19 +170,47 @@ pub(crate) fn finalize_text_or_regex_section(
     mut ast_stats: AstPostprocessStats,
     ast_analyzer: &dyn AstAnalyzer,
     ast_caches: &AstCaches,
+    preview_budget: TextCost,
 ) -> ExecutedQuerySection {
     if !query.has_ast_filters() {
         ast_stats = annotate_enclosing_postpass(query, &mut res, ast_analyzer, ast_caches);
     }
-    if query.definition_body {
-        crate::ast::enclosing::attach_definition_previews(query, &mut res, ast_caches);
-    }
     let suffix = ast_stats.format_header_suffix();
-    let section_header = if suffix.is_empty() {
-        header
+    let evidence = if ast_stats.has_enclosing || query.has_ast_filters() {
+        let supported = res
+            .files
+            .iter()
+            .filter(|file| ast_analyzer.is_supported_path(&file.abs_path))
+            .count();
+        if supported == 0 {
+            "[lexical]"
+        } else if supported < res.files.len() {
+            "[static] [lexical]"
+        } else {
+            "[static]"
+        }
     } else {
-        format!("{header}{suffix}")
+        "[lexical]"
     };
+    let mut section_header = format!("{header}{suffix} {evidence}");
+    if res.truncated
+        || res.budget_exceeded
+        || res.discovery_truncated
+        || res.skip_notes.unreachable_dirs > 0
+        || res.skip_notes.skipped_errors > 0
+        || evidence == "[static] [lexical]"
+    {
+        section_header.push_str(" [partial]");
+    }
+    if query.definition_body {
+        crate::ast::enclosing::attach_definition_previews(
+            query,
+            &mut res,
+            ast_caches,
+            &section_header,
+            preview_budget,
+        );
+    }
     format_text_or_regex_section(query, section_header, res)
 }
 

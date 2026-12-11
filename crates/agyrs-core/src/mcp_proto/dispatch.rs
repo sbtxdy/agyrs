@@ -214,6 +214,16 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         Err(err) => return Some(response(id, Err(err))),
     };
 
+    if era == ProtocolEra::Modern2026
+        && let Some(name) = params
+            .as_ref()
+            .and_then(|params| params.get("_meta"))
+            .and_then(|meta| meta.get("io.modelcontextprotocol/clientInfo"))
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str)
+    {
+        handler.on_client_info(name);
+    }
     let ctx = |progress_token| RequestContext {
         cancel: cancel.clone(),
         peer: peer.clone(),
@@ -410,6 +420,13 @@ fn handle_initialize<H: McpHandler>(handler: &H, params: Option<Value>) -> Resul
     let negotiated =
         negotiate_protocol_version(requested_version, handler.supports_2026_on_initialize());
     let modern = negotiated == PROTOCOL_VERSION_2026;
+    if let Some(name) = obj
+        .and_then(|params| params.get("clientInfo"))
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+    {
+        handler.on_client_info(name);
+    }
     handler.on_protocol_era(modern);
     handler.on_initialize(supports_roots && !modern, roots_list_changed && !modern);
 

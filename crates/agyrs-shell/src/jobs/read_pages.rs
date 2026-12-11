@@ -1,5 +1,4 @@
-//! Selected page rendering and compact default-snapshot screen fitting (1024..=9800 B,
-//! plugin default 9216 B) for `log_read` / `job_wait`.
+//! Selected page rendering and compact default-snapshot screen fitting for `log_read` / `job_wait`.
 
 use crate::jobs::read::{PreparedRead, ReadBody, ReadJobRequest};
 use crate::jobs::service::{
@@ -566,7 +565,7 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
 
 /// Re-read and shrink a default-snapshot (`offset_bytes == None && stderr_offset_bytes == None`)
 /// `log_read` / `job_wait` response in place so the rendered payload (including `read_hint`)
-/// fits within `ctx.screen_budget` (1024..=9800 B, plugin default 9216 B).
+/// fits within `ctx.screen_budget`.
 fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
     let max_readable = ctx
         .streams

@@ -11,7 +11,7 @@ use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use commands::Packages;
+use commands::{Check, Packages};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -34,27 +34,69 @@ impl Evidence {
     }
 }
 
-#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+enum Priority {
+    Owner,
+    Direct,
+    Module,
+    Downstream,
+}
+
+impl Priority {
+    fn tier(self) -> u8 {
+        match self {
+            Self::Owner | Self::Direct => 1,
+            Self::Module => 2,
+            Self::Downstream => 3,
+        }
+    }
+}
+
 struct Reason {
-    broad: bool,
+    priority: Priority,
     evidence: Evidence,
     why: String,
 }
 
-fn add(checks: &mut BTreeMap<String, Reason>, cmd: Option<String>, why: Reason) {
-    if let Some(cmd) = cmd {
-        match checks.entry(cmd) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(why);
+type Checks = BTreeMap<String, (Reason, Vec<String>)>;
+
+fn add(checks: &mut Checks, check: Option<Check>, reason: Reason) {
+    let Some(check) = check else { return };
+    match checks.entry(check.text) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert((reason, check.covered_by));
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let old = &mut entry.get_mut().0;
+            let priority = old.priority.min(reason.priority);
+            if (reason.priority.tier(), reason.evidence) < (old.priority.tier(), old.evidence) {
+                *old = reason;
             }
-            std::collections::btree_map::Entry::Occupied(mut entry)
-                if why.evidence < entry.get().evidence =>
-            {
-                entry.insert(why);
-            }
-            _ => {}
+            old.priority = priority;
         }
     }
+}
+
+fn rank(mut checks: Checks) -> Vec<(String, Reason)> {
+    let covered: Vec<_> = checks
+        .iter()
+        .filter_map(|(cmd, (reason, parents))| {
+            let parent = parents.iter().rev().find(|key| checks.contains_key(*key))?;
+            Some((cmd.clone(), parent.clone(), reason.priority))
+        })
+        .collect();
+    for (cmd, parent, priority) in covered {
+        if let Some((reason, _)) = checks.get_mut(&parent) {
+            reason.priority = reason.priority.min(priority);
+            checks.remove(&cmd);
+        }
+    }
+    let mut ranked: Vec<_> = checks
+        .into_iter()
+        .map(|(cmd, (reason, _))| (cmd, reason))
+        .collect();
+    ranked.sort_by_key(|(_, reason)| (reason.priority, reason.evidence));
+    ranked
 }
 
 fn family(path: &Path) -> &str {
@@ -365,13 +407,14 @@ pub(crate) fn suggest(
                     &mut checks,
                     Some(cmd),
                     Reason {
-                        broad: !narrow,
+                        priority: Priority::Owner,
                         evidence: Evidence::Package,
                         why: if narrow {
                             "owning Cargo integration target"
                         } else {
-                            "owning Cargo tests (if every target runs 0 tests, this checks compilation only)"
-                        }.into(),
+                            "owning Cargo tests"
+                        }
+                        .into(),
                     },
                 );
             }
@@ -382,7 +425,7 @@ pub(crate) fn suggest(
                 &mut checks,
                 packages.go(rel),
                 Reason {
-                    broad: true,
+                    priority: Priority::Owner,
                     evidence: Evidence::Package,
                     why: "owning Go package".into(),
                 },
@@ -410,7 +453,7 @@ pub(crate) fn suggest(
         .files
         .iter()
         .map(|f| f.rel_path.as_str())
-        .chain(reached.iter().map(String::as_str))
+        .chain(reached.keys().map(String::as_str))
         .collect();
     for rel in possible {
         if Instant::now() >= deadline {
@@ -418,20 +461,22 @@ pub(crate) fn suggest(
         }
         let path = Path::new(rel);
         let named = test_base(path);
-        let graph = reached.contains(rel);
+        let hops = reached.get(rel);
         let contract = path.extension().is_some_and(|ext| ext == "rs")
             && path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.starts_with("contract_"));
-        if named.is_none() && !(graph && rel.ends_with(".rs") && rust_has_tests(root, rel)) {
+        if named.is_none() && !(hops.is_some() && rel.ends_with(".rs") && rust_has_tests(root, rel))
+        {
             continue;
         }
-        let (evidence, why) = if graph {
-            if changed.binary_search_by(|s| s.as_str().cmp(rel)).is_ok() {
-                (Evidence::Graph, "tests in the changed module")
-            } else {
-                (Evidence::Graph, "reverse dependency within three hops")
+        let (priority, evidence, why) = if let Some(hops) = hops {
+            match hops {
+                0 => (Priority::Direct, Evidence::Graph, "changed module"),
+                1 => (Priority::Direct, Evidence::Graph, "direct dependent"),
+                2 => (Priority::Downstream, Evidence::Graph, "two hops"),
+                _ => (Priority::Downstream, Evidence::Graph, "three hops"),
             }
         } else if contract
             && !assets.is_empty()
@@ -439,6 +484,7 @@ pub(crate) fn suggest(
                 .is_some_and(|test| test.split('"').any(|literal| assets.contains(literal)))
         {
             (
+                Priority::Direct,
                 Evidence::Candidate,
                 "contract test references a changed path",
             )
@@ -448,6 +494,7 @@ pub(crate) fn suggest(
                 .is_some_and(|m| schema_packages.contains(&m))
         {
             (
+                Priority::Module,
                 Evidence::Candidate,
                 "contract test in the changed schema's package",
             )
@@ -456,7 +503,7 @@ pub(crate) fn suggest(
                 commands::nearest_manifest(root, &root.join(path), "package.json")
             && rel_posix_under(root, &manifest).is_some_and(|p| changed.binary_search(&p).is_ok())
         {
-            (Evidence::Package, "owning package manifest changed")
+            (Priority::Owner, Evidence::Package, "manifest changed")
         } else if family(path) == "py"
             && let Some(dir) = commands::nearest_python_project_dir(root, &root.join(path))
             && commands::PYTEST_MARKERS.iter().any(|marker| {
@@ -464,21 +511,21 @@ pub(crate) fn suggest(
                     .is_some_and(|p| changed.binary_search(&p).is_ok())
             })
         {
-            (Evidence::Package, "owning package manifest changed")
+            (Priority::Owner, Evidence::Package, "manifest changed")
         } else if named.is_some_and(|n| names.contains(&(family(path), n))) {
-            (Evidence::Candidate, "matching source and test names")
+            (Priority::Module, Evidence::Candidate, "matching test name")
         } else if path
             .parent()
             .is_some_and(|p| parents.contains(&(family(path), p)))
         {
-            (Evidence::Candidate, "test in the changed file's directory")
+            (Priority::Module, Evidence::Candidate, "same directory")
         } else {
             continue;
         };
         let mut why = why.to_owned();
-        let (cmd, broad) = match path.extension().and_then(|s| s.to_str()) {
+        let cmd = match path.extension().and_then(|s| s.to_str()) {
             Some("rs") => {
-                let Some((cmd, narrow)) = packages.rust(rel) else {
+                let Some((mut cmd, narrow)) = packages.rust(rel) else {
                     continue;
                 };
                 // Helpers under tests/ are not standalone Cargo targets.
@@ -486,19 +533,20 @@ pub(crate) fn suggest(
                     continue;
                 }
                 if contract
-                    && cmd.ends_with(" --lib")
+                    && cmd.text.ends_with(" --lib")
                     && let Some(module) = path.file_stem().and_then(|stem| stem.to_str())
                     && module
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
-                    (Some(format!("{cmd} {module}")), false)
-                } else {
-                    (Some(cmd), !narrow)
+                    cmd.covered_by.insert(0, cmd.text.clone());
+                    cmd.text.push(' ');
+                    cmd.text.push_str(module);
                 }
+                Some(cmd)
             }
-            Some("py") => (packages.pytest(rel), false),
-            Some("go") => (packages.go(rel), true),
+            Some("py") => packages.pytest(rel).map(Check::new),
+            Some("go") => packages.go(rel),
             _ => {
                 let explicitly_named = path
                     .file_stem()
@@ -517,33 +565,45 @@ pub(crate) fn suggest(
                 if let Some(name) = name {
                     why.push_str(&format!(" (package {name})"));
                 }
-                (Some(cmd), false)
+                Some(Check::new(cmd))
             }
         };
         add(
             &mut checks,
             cmd,
             Reason {
-                broad,
+                priority,
                 evidence,
                 why,
             },
         );
     }
-    let mut ranked: Vec<_> = checks.into_iter().collect();
-    ranked.sort_by(|(cmd_a, a), (cmd_b, b)| a.cmp(b).then_with(|| cmd_a.cmp(cmd_b)));
+    let ranked = rank(checks);
     let header = "Suggested Checks (run each command from the workspace root)";
     let mut out = String::from(header);
     if ranked.is_empty() {
         out.push_str("\nNo matching test command found within the scan and output limits.");
         return agyrs_core::budget::enforce_char_and_byte_budget(&out, budget.chars, budget.bytes);
     }
-    let top: Vec<_> = ranked.into_iter().take(6).collect();
     let mut shown = 0usize;
-    for (idx, (cmd, reason)) in top.iter().enumerate() {
-        let full = format!("\n- [{}] {} — {}", reason.evidence.label(), cmd, reason.why);
+    let mut warned = false;
+    for (idx, (cmd, reason)) in ranked.iter().take(6).enumerate() {
+        let warning = if !warned && cmd.contains("cargo test -p ") {
+            " (0 tests total = compilation only)"
+        } else {
+            ""
+        };
+        let full = format!(
+            "\n- [{}] {} — T{}: {}{}",
+            reason.evidence.label(),
+            cmd,
+            reason.priority.tier(),
+            reason.why,
+            warning
+        );
         if budget.fits_joined(&out, "", &full) {
             out.push_str(&full);
+            warned |= !warning.is_empty();
             shown += 1;
             continue;
         }
@@ -558,7 +618,7 @@ pub(crate) fn suggest(
         }
         break;
     }
-    let omitted = top.len().saturating_sub(shown);
+    let omitted = ranked.len().saturating_sub(shown);
     if omitted > 0 {
         let noun = if omitted == 1 { "check" } else { "checks" };
         let footer = format!("\n... (+{omitted} more {noun} omitted)");

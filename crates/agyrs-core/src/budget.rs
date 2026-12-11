@@ -729,7 +729,11 @@ pub fn clamp_tool_output_to_wire_bytes(mut out: ToolOutput, max_wire_bytes: usiz
     // stays readable and the serialized JSON-RPC response still fits within `max_wire_bytes`.
     if out.structured_content.is_some()
         && (fixed_overhead.saturating_add(128) > max_wire_bytes
-            || out.text.contains("[full output spilled ("))
+            || (out.text.contains("[full output spilled (")
+                && out
+                    .structured_content
+                    .as_ref()
+                    .is_none_or(|data| data.get("effects").is_none())))
     {
         out.structured_content = None;
         fixed_overhead = MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;

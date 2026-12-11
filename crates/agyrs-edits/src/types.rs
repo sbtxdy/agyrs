@@ -31,42 +31,32 @@ impl EditEffects {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerifyStatus {
-    NotRun,
-    Skipped,
-    Running,
-    Passed,
-    Failed,
-    TimedOut,
-}
-
-impl VerifyStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::NotRun => "not_run",
-            Self::Skipped => "skipped",
-            Self::Running => "running",
-            Self::Passed => "passed",
-            Self::Failed => "failed",
-            Self::TimedOut => "timed_out",
-        }
-    }
-}
+pub(crate) use agyrs_verify::runner::VerifyStatus;
 
 /// Add stable machine-readable edit state alongside the human-readable receipt.
 /// Preserve other fields such as a retained verification log or lock-owner details.
 pub(crate) fn with_edit_state(
-    mut output: ToolOutput,
+    output: ToolOutput,
     effects: EditEffects,
     verify_status: VerifyStatus,
 ) -> ToolOutput {
-    let data = output
-        .structured_content
-        .get_or_insert_with(|| serde_json::json!({}));
+    let mut output = verify_status.with_receipt(output, effects.as_str());
+    let data = output.structured_content.get_or_insert_default();
     data["effects"] = effects.as_str().into();
     data["verify_status"] = verify_status.as_str().into();
+    if effects == EditEffects::Unknown {
+        data["rollback"] = "unknown".into();
+    }
     output
+}
+
+pub fn without_edits(output: ToolOutput, requested_verify: bool) -> ToolOutput {
+    let status = if requested_verify {
+        VerifyStatus::Skipped
+    } else {
+        VerifyStatus::NotRun
+    };
+    with_edit_state(output, EditEffects::None, status)
 }
 
 pub const MAX_EDITS_PER_CALL: usize = 100;

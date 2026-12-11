@@ -31,10 +31,11 @@ use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_s
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
-    PartialResultParams, format_abort_result, format_best_effort_partial_result,
-    format_error_bullets_within_bytes, format_plan_summary_lines, format_write_failure_text,
+    CommittedRevisions, PartialResultParams, format_abort_result,
+    format_best_effort_partial_result, format_error_bullets_within_bytes,
+    format_plan_summary_lines, format_write_failure_text,
 };
-use crate::render::inline_verify::{InlineVerifyContext, run_inline_verify};
+use crate::render::inline_verify::{InlineVerifyContext, run_inline_verify, with_log_reference};
 use crate::render::{
     SuccessFormatParams, format_success_without_verify, render_cleanup_warnings_budgeted,
     render_syntax_warnings_budgeted,
@@ -61,7 +62,7 @@ pub use crate::services::{
 };
 pub use crate::types::{
     ApplyEditsRequest, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL, SyntaxCheckMode,
-    VerifyShell, VerifySpec,
+    VerifyShell, VerifySpec, without_edits,
 };
 
 pub async fn run_apply_edits(
@@ -112,10 +113,9 @@ pub async fn run_apply_edits_with_services(
     let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
         Ok(req) => req,
         Err(err_output) => {
-            return with_edit_state(
+            return without_edits(
                 clamp_output_to_bytes(err_output, config.inline_max_bytes),
-                EditEffects::None,
-                VerifyStatus::NotRun,
+                verify_present,
             );
         }
     };
@@ -206,6 +206,14 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
     .await
 }
 
+#[derive(Default)]
+struct TransactionProgress {
+    conflicts: lock_diagnostics::LockConflicts,
+    syntax: Option<&'static str>,
+    revisions: CommittedRevisions,
+    verify_log: Option<(VerifyResult, bool)>,
+}
+
 async fn run_apply_edits_request_inner(
     request: ApplyEditsRequest,
     base_cwd: &Path,
@@ -255,7 +263,8 @@ async fn run_apply_edits_request_inner(
             VerifyStatus::Skipped,
         );
     }
-    let conflicts = lock_diagnostics::LockConflicts::default();
+    let dry_run = request.dry_run;
+    let mut progress = TransactionProgress::default();
     let out = run_transaction(
         request,
         base_cwd,
@@ -263,30 +272,38 @@ async fn run_apply_edits_request_inner(
         ast_analyzer,
         allow_outside_cwd,
         services,
-        &conflicts,
+        &mut progress,
     )
     .await;
-    let out = if out
+    let mut out = if out
         .structured_content
         .as_ref()
         .and_then(|v| v.get("effects"))
         .is_none()
     {
-        with_edit_state(
-            out,
-            EditEffects::None,
-            if requested_verify {
-                VerifyStatus::Skipped
-            } else {
-                VerifyStatus::NotRun
-            },
-        )
+        without_edits(out, requested_verify)
     } else {
         out
     };
-    conflicts
+    let data = out.structured_content.get_or_insert_default();
+    if let Some(syntax) = progress.syntax {
+        data["syntax"] = syntax.into();
+    }
+    if dry_run && (!out.is_error || data.get("failed_edit_indices").is_some()) {
+        data["write"] = "preview".into();
+    } else if matches!(data["effects"].as_str(), Some("applied" | "partial")) {
+        progress.revisions.attach(data);
+    }
+    let out = progress
+        .conflicts
         .annotate(out, services.lock_diagnostics, config.inline_max_bytes)
-        .await
+        .await;
+    let out = render::format::fit_edit_receipt(out, config.inline_max_bytes);
+    if let Some((result, clipped)) = progress.verify_log {
+        with_log_reference(out, result, clipped, config.inline_max_bytes)
+    } else {
+        out
+    }
 }
 
 fn apply_lock_check(
@@ -345,7 +362,7 @@ pub(crate) fn handle_commit_write_error(
         ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
         max_bytes,
     );
-    with_edit_state(
+    let mut output = with_edit_state(
         output,
         if commit_err.rollback_failures.is_empty() {
             EditEffects::None
@@ -353,7 +370,15 @@ pub(crate) fn handle_commit_write_error(
             EditEffects::Unknown
         },
         verify_status,
-    )
+    );
+    output.structured_content.get_or_insert_default()["rollback"] =
+        if commit_err.rollback_failures.is_empty() {
+            "completed"
+        } else {
+            "incomplete"
+        }
+        .into();
+    output
 }
 
 async fn run_transaction(
@@ -363,8 +388,9 @@ async fn run_transaction(
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     allow_outside_cwd: bool,
     services: EditServices<'_>,
-    conflicts: &lock_diagnostics::LockConflicts,
+    progress: &mut TransactionProgress,
 ) -> ToolOutput {
+    let conflicts = &progress.conflicts;
     let call_started = services.entered_at.unwrap_or_else(std::time::Instant::now);
     let max_bytes = config.inline_max_bytes;
     let workspace_engine = config.workspace_engine;
@@ -419,6 +445,7 @@ async fn run_transaction(
             analyzer.as_ref(),
             batch.best_effort,
         );
+        progress.syntax = Some(res.status);
         (res.valid_plans, res.warnings, res.errors)
     } else {
         (plans, Vec::new(), Vec::new())
@@ -650,7 +677,12 @@ async fn run_transaction(
         engine.notify_paths_mutated(&mutated_paths);
     }
 
-    let summary_lines = format_plan_summary_lines(&active_plans, batch.dry_run);
+    let summary_lines = format_plan_summary_lines(
+        &active_plans,
+        batch.dry_run,
+        max_bytes,
+        &mut progress.revisions,
+    );
     let no_op_count = active_plans.iter().filter(|p| p.is_no_op).count();
     let written_count = active_plans.len().saturating_sub(no_op_count);
 
@@ -797,6 +829,7 @@ async fn run_transaction(
                 .verify_runner
                 .unwrap_or(&services::LocalVerifyRunner),
             log_read_enabled: services.log_read_enabled,
+            verify_log: &mut progress.verify_log,
             max_verify_chars: batch.max_verify_chars,
             show_diff: batch.show_diff,
             rollback_on_verify_fail: batch.rollback_on_verify_fail,

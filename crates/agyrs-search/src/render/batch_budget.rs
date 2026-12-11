@@ -145,6 +145,19 @@ fn apply_section_budgets(
             if trimmed.len() > byte_budget {
                 trimmed = truncate_with_byte_notice(&trimmed, byte_budget);
             }
+            if let Some(banner) = ex
+                .text
+                .strip_prefix(&ex.header)
+                .and_then(|body| body.strip_prefix('\n'))
+                .and_then(|body| body.lines().next())
+                .filter(|line| line.starts_with("[incomplete scan:"))
+                && !trimmed.contains(banner)
+            {
+                let compact = format!("## Query {} [partial]\n{banner}", idx + 1);
+                if compact.len() <= byte_budget && compact.chars().count() <= char_budget {
+                    return compact;
+                }
+            }
             trimmed
         })
         .collect()
@@ -168,24 +181,27 @@ pub fn format_batch_search_output_with_status(
 ) -> (String, bool, bool) {
     let failed_count = executed.iter().filter(|e| e.is_error).count();
     let all_failed = !executed.is_empty() && failed_count == executed.len();
+    let separator = "\n\n";
+    let raw_joined = executed
+        .iter()
+        .map(|section| section.text.as_str())
+        .collect::<Vec<_>>()
+        .join(separator);
     let partial_note = if failed_count > 0 && !all_failed {
         format!(
-            "\n[partial: {failed_count}/{} queries failed]",
+            "\n[partial] {failed_count}/{} queries failed",
             executed.len()
         )
+    } else if !all_failed
+        && (raw_joined.len() > inline_max_bytes || raw_joined.chars().count() > max_chars)
+    {
+        "\n[partial]".to_string()
     } else {
         String::new()
     };
 
     let body_max_chars = max_chars.saturating_sub(partial_note.chars().count());
     let body_max_bytes = inline_max_bytes.saturating_sub(partial_note.len());
-    let separator = "\n\n";
-
-    let raw_joined = executed
-        .iter()
-        .map(|e| e.text.as_str())
-        .collect::<Vec<_>>()
-        .join(separator);
     let over_budget =
         raw_joined.chars().count() > body_max_chars || raw_joined.len() > body_max_bytes;
     let tip = measure_cost(BROAD_SCAN_TIP);

@@ -40,8 +40,8 @@ pub const DEFAULT_PREVIEW_BYTES: usize = 16 * 1024;
 pub const MIN_PREVIEW_BYTES: usize = 1_024;
 pub const FAILURE_TAIL_BYTES: usize = 8 * 1024;
 pub const COMPACT_SCREEN_BYTES: usize = 4_096;
-pub const DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES: usize = 9_216;
-pub const MAX_COMPACT_SCREEN_BYTES: usize = 9_800;
+pub const DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES: usize =
+    agyrs_core::limits::ANTIGRAVITY_INLINE_MAX_BYTES;
 
 pub const CWD_PROBE_TIMEOUT_MS: u64 = 2_500;
 pub const ROOTS_TIMEOUT_MS: u64 = 2_500;

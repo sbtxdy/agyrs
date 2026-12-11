@@ -24,11 +24,11 @@ const FULL_TOOLS_ARG = [
   'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
 ]
 
-async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}) {
+async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}, clientName = 'unified-cross-engine') {
   const dir = mkdtempSync(join(workspaceParent, 'agyrs-unified-test-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-unified-state-'))
   writeFileSync(join(dir, 'subject.txt'), original)
-  const client = new NativeStdioMcpClient({ name: 'unified-cross-engine', version: '1' })
+  const client = new NativeStdioMcpClient({ name: clientName, version: '1' })
   testContext.after(async () => {
     try { await client.close() } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
@@ -41,6 +41,7 @@ async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), 
     cwd: dir,
     env: buildIsolatedEnv(state, {
       AGYRS_MAX_INLINE_BYTES: '9800',
+      AGYRS_HOST_PROFILE: null,
       AGYRS_SHELL_STRUCTURED_CONTENT: '1',
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
       ...envOverrides,
@@ -65,6 +66,87 @@ function text(result) {
   return result.content.map(entry => entry.text || '').join('\n')
 }
 
+test('host profile aligns advertised and actual code and compact shell budgets', options, async t => {
+  for (const [name, limit, eager] of [['codex-mcp-client', 16384, 3], ['Antigravity', 10200, 5], ['other', 9800, 5]]) {
+    const { client, dir } = await connect(t, [], tmpdir(), {
+      AGYRS_MAX_INLINE_BYTES: null, AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
+      AGYRS_SHELL_STRUCTURED_CONTENT: '0', AGYRS_SHELL_COMPACT_DEFAULT: '1',
+    }, name)
+    const { tools } = await client.listTools()
+    assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, limit)
+    assert.equal(tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).length, eager)
+    const lines = 'abcdefghijklmnopqrstuvwxy\n'.repeat(405)
+    writeFileSync(join(dir, 'budget.txt'), lines)
+    const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path: 'budget.txt' }] })
+    assert.equal(read.isError, false, text(read))
+    assert.equal(text(read).includes('405:abc'), limit > 12000, name)
+    assert.ok(Buffer.byteLength(JSON.stringify(read)) <= limit)
+    const result = await call(client, 'exec', { cwd: dir, command: "printf '%012000d' 0" })
+    const payload = JSON.parse(text(result))
+    assert.equal(payload.exit_code, 0, name)
+    assert.equal(payload.stdout.length === 12000, limit > 12000, name)
+    assert.ok(Buffer.byteLength(text(result)) <= limit)
+    if (limit < 12000) assert.ok(payload.read_hint && payload.log_id, name)
+  }
+})
+
+test('explicit host, budget, eager and code permissions take precedence over client identity', options, async t => {
+  const { client, dir } = await connect(t, ['--profile', 'code', '--eager-tools', 'analyze'], tmpdir(), {
+    AGYRS_HOST_PROFILE: 'generic', AGYRS_MAX_INLINE_BYTES: '4096',
+  }, 'codex')
+  const { tools } = await client.listTools()
+  assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, 4096)
+  assert.deepEqual(tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).map(tool => tool.name), ['analyze'])
+  assert.equal(tools.some(tool => tool.name === 'exec'), false)
+  const result = await call(client, 'apply_edits', editRequest(dir, { format: true }))
+  assert.equal(result.isError, true)
+  assert.equal(result.structuredContent.write, 'none')
+  for (const name of ['apply_edits', 'rename_symbol']) {
+    const denied = await call(client, name, { cwd: 'C:relative', verify: 'echo not-run' })
+    assert.equal(denied.isError, true)
+    assert.equal(denied.structuredContent.write, 'none')
+    assert.equal(denied.structuredContent.verify, 'skipped')
+  }
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+})
+
+test('search and analysis distinguish lexical, static and partial results', options, async t => {
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
+  writeFileSync(join(dir, 'input.rs'), 'pub fn original() {}\noriginal();\n')
+  const search = await call(client, 'batch_search', { cwd: dir, queries: [
+    { type: 'text', pattern: 'original', path: 'subject.txt', enclosing: true },
+    { type: 'text', pattern: 'original', path: 'input.rs', enclosing_role: 'def', definition_body: true },
+    { type: 'text', pattern: 'original', path: 'input.rs', max_results: 1 },
+  ] })
+  const sections = text(search).split(/^## Query /m).slice(1)
+  assert.match(sections[0], /\[lexical\]/)
+  assert.doesNotMatch(sections[0], /\[static\]/)
+  assert.match(sections[1], /\[static\]/)
+  assert.match(sections[2], /\[partial\]/)
+  const refs = await call(client, 'analyze', { cwd: dir, action: 'semantic_refs', symbol: 'original', paths: ['.'] })
+  assert.match(text(refs), /^\[static\] \[fallback:/)
+  assert.doesNotMatch(text(refs), /\[semantic\]/)
+})
+
+test('stateless MCP 2026 negotiates host from the first tools/list and keeps it stable', options, () => {
+  const frames = ['codex', 'other'].map((name, index) => JSON.stringify({
+    jsonrpc: '2.0', id: index + 1, method: 'tools/list', params: { _meta: {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientInfo': { name, version: '1' },
+    } },
+  }))
+  const env = { ...process.env, AGYRS_SESSION_IPC: '0', AGYRS_HOT_RELOAD: '0' }
+  delete env.AGYRS_MAX_INLINE_BYTES
+  delete env.AGYRS_HOST_PROFILE
+  const child = spawnSync(executable, ['mcp', '--tools', 'read_slices'], {
+    cwd: root, windowsHide: true, env, input: frames.join('\n') + '\n', encoding: 'utf8', timeout: 15000,
+  })
+  assert.equal(child.status, 0, child.stderr)
+  const replies = child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
+  assert.equal(replies.length, 2)
+  for (const { result } of replies) assert.equal(result.tools[0].inputSchema.properties.max_chars.maximum, 16384)
+})
+
 test('escaped MCP results preserve complete spill paths and continuation notes', options, async t => {
   const { client, dir } = await connect(t)
   const source = Array.from({ length: 400 }, (_, index) =>
@@ -83,7 +165,7 @@ test('escaped MCP results preserve complete spill paths and continuation notes',
     assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 1, result })) <= 9800, name)
     assert.ok([...body].length <= (args.max_chars ?? 9800), name)
     assert.match(body, note)
-    const path = body.match(/\[full output spilled \([^)]+\): (.+) — read ranges with read_file\]$/u)?.[1]
+    const path = body.match(/\[full output spilled \([^)]+\): (.+) — read_slices by line range\]$/u)?.[1]
     assert.ok(path && existsSync(path), `${name}: ${body.slice(-350)}`)
     if (name === 'read_slices') {
       const last = Number(body.match(/truncated at L(\d+)\//)?.[1])
@@ -1172,7 +1254,7 @@ test('oversized batch_search output spills to a read-only file under sandbox AGY
   })
   assert.equal(Boolean(out.isError), false, text(out))
   assert.ok(Buffer.byteLength(text(out), 'utf8') <= 9800, text(out))
-  const match = text(out).match(/\[full output spilled \([^)]+\): ([^\n]+?) — read ranges with read_file\]/)
+  const match = text(out).match(/\[full output spilled \([^)]+\): ([^\n]+?) — read_slices by line range\]/)
   assert.ok(match, `expected spill footer in:\n${text(out)}`)
   const spillPath = match[1].trim()
   t.after(() => {
@@ -1186,6 +1268,10 @@ test('oversized batch_search output spills to a read-only file under sandbox AGY
   const fullSpill = readFileSync(spillPath, 'utf8')
   assert.match(fullSpill, /SPILL_ROW_000/)
   assert.match(fullSpill, /SPILL_ROW_179/)
+  const page = await call(client, 'read_slices', {
+    cwd: dir, slices: [{ path: spillPath, start_line: 1, end_line: 10 }],
+  })
+  assert.match(text(page), /SPILL_ROW_000/)
 })
 
 test('apply_edits supports replace_symbol and insert_symbol before/after while preserving CRLF', options, async t => {

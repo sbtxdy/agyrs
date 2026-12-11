@@ -97,7 +97,7 @@ test('a paraphrase cannot mask a missing call, changed query, or partial reply',
 })
 
 test('ignores only a trailing host spill footer when comparing outputs', () => {
-  const footer = '\n[full output spilled (10548 B, 209 lines): C:\\data\\read_slices-0001.txt \u2014 read ranges with read_file]'
+  const footer = '\n[full output spilled (10548 B, 209 lines): C:\\data\\read_slices-0001.txt \u2014 read_slices by line range]'
   const events = successfulEvents()
   const info = events[2].step_update.tool_info
   info.output = expected.read_slices.output + footer
@@ -106,4 +106,22 @@ test('ignores only a trailing host spill footer when comparing outputs', () => {
   assert.throws(() => verifyHostEvents(events, workspace, expected), /output differs/)
   info.output = 'changed' + footer
   assert.throws(() => verifyHostEvents(events, workspace, expected), /output differs/)
+})
+
+test('budgeted host reads re-render with the exact spill footer cost, without accepting a partial body', () => {
+  const events = successfulEvents()
+  const info = events[2].step_update.tool_info
+  const footer = '\n[full output spilled (10548 B, 209 lines): C:\\data\\🧪.txt — read_slices by line range]'
+  info.parameters = { ...info.parameters, max_chars: 2400 }
+  info.output = 'budgeted read' + footer
+  const read_slices = {
+    ...expected.read_slices, inputs: { ...expected.read_slices.inputs, max_chars: 2400 },
+    outputWithBudget(limit) {
+      assert.equal(limit, 2400 - [...footer].length)
+      return 'budgeted read'
+    },
+  }
+  verifyHostEvents(events, workspace, { ...expected, read_slices })
+  info.output = 'budgeted' + footer
+  assert.throws(() => verifyHostEvents(events, workspace, { ...expected, read_slices }), /output differs/)
 })

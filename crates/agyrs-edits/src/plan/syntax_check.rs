@@ -27,6 +27,7 @@ pub(crate) struct SyntaxPreflightResult {
     pub(crate) valid_plans: Vec<PlannedWrite>,
     pub(crate) errors: Vec<String>,
     pub(crate) warnings: Vec<SyntaxWarningEntry>,
+    pub(crate) status: &'static str,
 }
 
 fn plan_target_key(plan: &PlannedWrite) -> String {
@@ -224,35 +225,40 @@ pub(crate) fn format_issue_line(
     }
 }
 
-fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) -> Vec<SyntaxIssue> {
+fn check_plan_net_new_issues(
+    plan: &PlannedWrite,
+    analyzer: &dyn AstAnalyzer,
+) -> Option<Vec<SyntaxIssue>> {
     if plan.is_delete()
         || plan.is_no_op
         || (plan.is_rename() && plan.source.symlink_target().is_some())
     {
-        return Vec::new();
+        return None;
     }
 
     let target_path = plan.effective_path();
     if !analyzer.is_supported_path(target_path) {
-        return Vec::new();
+        return None;
     }
     let display_path = plan.effective_rel_path();
     let new_text: Cow<'_, str> = if let Some(ref pre) = plan.diff_new_text {
         Cow::Borrowed(pre.as_str())
     } else {
-        let Ok(new_decoded) = decode_text_buffer_with_gb_fallback(
+        let new_decoded = decode_text_buffer_with_gb_fallback(
             &plan.new_bytes,
             display_path,
             RequestedEncoding::Auto,
             true,
-        ) else {
-            return Vec::new();
-        };
+        )
+        .ok()?;
         Cow::Owned(new_decoded.raw_content)
     };
     let new_report = analyzer.check_syntax(target_path, &new_text);
-    if !new_report.supported || new_report.issues.is_empty() {
-        return Vec::new();
+    if !new_report.supported {
+        return None;
+    }
+    if new_report.issues.is_empty() {
+        return Some(Vec::new());
     }
 
     let old_text: Option<Cow<'_, str>> = if plan.source.existed() {
@@ -290,9 +296,15 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
         && !net_new.is_empty()
         && let Some(ref old_src) = old_text
     {
-        suppress_horizon_exposed_issues(old_src, &new_text, &old_issues, net_new, unmatched_old)
+        Some(suppress_horizon_exposed_issues(
+            old_src,
+            &new_text,
+            &old_issues,
+            net_new,
+            unmatched_old,
+        ))
     } else {
-        net_new
+        Some(net_new)
     }
 }
 
@@ -307,9 +319,10 @@ pub(crate) fn run_syntax_preflight(
             valid_plans: plans,
             errors: Vec::new(),
             warnings: Vec::new(),
+            status: "not_run",
         };
     }
-    let issues_per_plan: Vec<Vec<SyntaxIssue>> = if plans.len() >= 2 {
+    let issues_per_plan: Vec<_> = if plans.len() >= 2 {
         plans
             .par_iter()
             .map(|plan| check_plan_net_new_issues(plan, analyzer))
@@ -321,6 +334,20 @@ pub(crate) fn run_syntax_preflight(
             .collect()
     };
 
+    let checked = issues_per_plan.iter().flatten().count();
+    let status = if checked == 0 {
+        "not_run"
+    } else if checked
+        < plans
+            .iter()
+            .filter(|plan| !plan.is_delete() && !plan.is_no_op)
+            .count()
+    {
+        "partial"
+    } else {
+        "passed"
+    };
+    let issues_per_plan = issues_per_plan.into_iter().map(Option::unwrap_or_default);
     match mode {
         SyntaxCheckMode::Off => unreachable!(),
         SyntaxCheckMode::Warn => {
@@ -342,6 +369,11 @@ pub(crate) fn run_syntax_preflight(
             SyntaxPreflightResult {
                 valid_plans: plans,
                 errors: Vec::new(),
+                status: if warnings.is_empty() {
+                    status
+                } else {
+                    "warning"
+                },
                 warnings,
             }
         }
@@ -408,6 +440,7 @@ pub(crate) fn run_syntax_preflight(
 
             SyntaxPreflightResult {
                 valid_plans,
+                status: if errors.is_empty() { status } else { "failed" },
                 errors,
                 warnings: Vec::new(),
             }

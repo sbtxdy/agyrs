@@ -32,7 +32,7 @@ use std::time::Instant;
 
 pub(super) enum CachedGraphSink<'a> {
     Render,
-    Reverse(&'a mut HashSet<String>),
+    Reverse(&'a mut HashMap<String, usize>),
     FullSnapshot(&'a mut Option<FullDepGraphSnapshot>),
 }
 
@@ -834,7 +834,8 @@ pub(super) fn execute_cached(
 
     match sink {
         CachedGraphSink::Reverse(reached) => {
-            super::graph::bfs_collect(&focus_files, &cache.reverse_edges, opts.depth, reached);
+            *reached =
+                super::graph::reverse_distances(&focus_files, &cache.reverse_edges, opts.depth);
             return Some(ToolOutput::ok(""));
         }
         CachedGraphSink::FullSnapshot(slot) => {

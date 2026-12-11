@@ -378,7 +378,7 @@ async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_r
     let ws = TempWorkspace::new("definition-body");
     let source = format!(
         "fn short() {{\r\n    // 中文\r\n}}\r\nfn long() {{\r\n{}\r\n}}\r\n",
-        "// ignored as body\r\n".repeat(16)
+        "// 中文 body included\r\n".repeat(80)
     );
     ws.write_file("src/module.rs", &source);
     ws.write_file("tests/integration.rs", "fn short() {\n}\n");
@@ -415,15 +415,62 @@ async fn definition_body_uses_matching_revision_and_excludes_test_files_on_all_r
     );
     assert!(!sections[0].contains("integration.rs"));
     assert!(
-        sections[1].contains("fn long() {")
-            && sections[1].contains("read_slices {")
-            && sections[1].contains("\"path\":\"src/module.rs\""),
+        sections[1].contains(&format!("[rev:{rev}]\nfn long() {{"))
+            && sections[1].matches("// 中文 body included").count() == 80,
         "{}",
         sections[1]
     );
-    assert!(!sections[1].contains("ignored as body"));
+    assert!(!sections[1].contains("read_slices {"));
     assert!(sections[2].contains("integration.rs") && !sections[2].contains("[rev:"));
     assert!(!sections[3].contains("integration.rs") && sections[3].contains("module.rs"));
+}
+
+#[tokio::test]
+async fn definition_body_honors_remaining_bytes_and_chars_without_partial_bodies() {
+    let workspace = TempWorkspace::new("definition-preview-budget");
+    let source = format!(
+        "fn first() {{\n    // {}\n}}\nfn second() {{\n    // {}\n}}\nfn last() {{\n    // tiny\n}}\n",
+        "甲".repeat(400),
+        "乙".repeat(400)
+    );
+    workspace.write_file("lib.rs", &source);
+    for (inline_max_bytes, max_chars, expanded) in [
+        (1_950, 1_950, false),
+        (4_096, 850, false),
+        (4_096, 1_400, true),
+    ] {
+        let output = run_batch_search(
+            json!({"max_chars":max_chars, "queries":[{
+                "type":"regex", "pattern":"first|second|last", "definition_body":true
+            }]}),
+            &workspace.root,
+            ToolRuntimeConfig {
+                inline_max_bytes,
+                ..ToolRuntimeConfig::default()
+            },
+            Arc::new(MockAstAnalyzer::new()),
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.text);
+        assert!(output.text.len() <= inline_max_bytes, "{}", output.text);
+        assert!(output.text.chars().count() <= max_chars, "{}", output.text);
+        assert_eq!(output.text.matches('甲').count(), 400, "{}", output.text);
+        assert_eq!(
+            output.text.matches('乙').count(),
+            if expanded { 400 } else { 0 }
+        );
+        assert_eq!(
+            output.text.contains("read_slices {"),
+            !expanded,
+            "{}",
+            output.text
+        );
+        assert!(output.text.contains("// tiny"), "{}", output.text);
+        if !expanded {
+            assert!(output.text.contains("\"start_line\":4"), "{}", output.text);
+            assert!(output.text.contains("\"end_line\":6"), "{}", output.text);
+        }
+    }
 }
 
 #[tokio::test]
@@ -732,7 +779,8 @@ async fn definition_body_dedups_same_definition_and_preserves_large_match_snippe
     use crate::ast::AstCaches;
     use crate::ast::enclosing::attach_definition_previews;
     use crate::parse::types::{
-        EnclosingTag, FileMatches, SearchLine, SearchQuery, SearchQueryType, TextSearchResult,
+        EnclosingTag, FileMatches, SearchLine, SearchQuery, SearchQueryType, TextCost,
+        TextSearchResult,
     };
     use crate::render::format::format_annotated_line;
     use agyrs_core::encoding::RequestedEncoding;
@@ -748,7 +796,7 @@ async fn definition_body_dedups_same_definition_and_preserves_large_match_snippe
     let large_sig = "fn large_fn_with_long_signature(param_0123456789_abcdefghijklmnopqrstuvwxyz_padding: usize) {";
     let large_body = format!(
         "{large_sig}\n{}    let hit = large_fn_with_long_signature;\n}}\n",
-        "    // pad line\n".repeat(14)
+        format!("    // pad line{}\n", "x".repeat(1_000)).repeat(14)
     );
     let full_src = format!("{short_src}{large_body}");
     ws.write_file("src/dedup.rs", &full_src);
@@ -849,7 +897,16 @@ async fn definition_body_dedups_same_definition_and_preserves_large_match_snippe
     };
     let mut query = SearchQuery::new(SearchQueryType::Text, "fn");
     query.definition_body = true;
-    attach_definition_previews(&query, &mut res, &caches);
+    attach_definition_previews(
+        &query,
+        &mut res,
+        &caches,
+        "",
+        TextCost {
+            chars: 1_024,
+            bytes: 1_024,
+        },
+    );
 
     let file = &res.files[0];
     let def_lines: Vec<usize> = file

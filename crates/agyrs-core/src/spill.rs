@@ -216,10 +216,26 @@ pub fn spill_large_output(
     spill_large_output_in_base(&results_dir, tool_name, workspace_root, full_text)
 }
 
-/// Formats the standard read-file spill footer line.
+const SPILL_READER: &str = "read_slices by line range]";
+
+pub fn use_host_range_hint(text: &mut String, host: crate::limits::HostKind) {
+    if text.ends_with(SPILL_READER)
+        && text
+            .lines()
+            .next_back()
+            .is_some_and(|line| line.starts_with("[full output spilled ("))
+    {
+        text.truncate(text.len() - SPILL_READER.len());
+        text.push_str(match host {
+            crate::limits::HostKind::Antigravity => "read_file by line range]",
+            _ => "read by line range]",
+        });
+    }
+}
+
 pub fn format_spill_footer(res: &SpillResult) -> String {
     format!(
-        "\n[full output spilled ({} B, {} lines): {} — read ranges with read_file]",
+        "\n[full output spilled ({} B, {} lines): {} — {SPILL_READER}",
         res.bytes,
         res.lines,
         res.path.display()
@@ -485,7 +501,7 @@ mod tests {
         let attached = attach_spill_footer_within_budget("short inline\n", 512, &spilled);
         assert!(attached.len() <= 512);
         assert!(attached.contains("[full output spilled ("));
-        assert!(attached.contains("read ranges with read_file]"));
+        assert!(attached.contains("read_slices by line range]"));
 
         // Even when `inline_text` already nears `max_bytes`, the footer must still fit cleanly.
         let near_cap = "line\n".repeat(98);

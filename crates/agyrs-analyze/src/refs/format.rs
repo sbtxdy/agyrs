@@ -133,7 +133,7 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
 
         let rem = total_shown_candidates.saturating_sub(rendered_hits + 1);
         let reserve = if rem > 0 {
-            format!("\n... (+{rem} more hits omitted; narrow --path or raise --max-chars)")
+            format!("\n... (+{rem} more hits omitted; narrow paths or raise max_chars)")
         } else {
             String::new()
         };
@@ -149,7 +149,7 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
     let omitted = total_shown_candidates.saturating_sub(rendered_hits);
     if omitted > 0 {
         let footer =
-            format!("\n... (+{omitted} more hits omitted; narrow --path or raise --max-chars)");
+            format!("\n... (+{omitted} more hits omitted; narrow paths or raise max_chars)");
         if budget.sub(&out).fits(&footer) {
             out.push_str(&footer);
         }

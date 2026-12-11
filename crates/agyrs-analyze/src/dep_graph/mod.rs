@@ -569,7 +569,7 @@ pub(crate) fn reverse_dependents(
     analyzer: &dyn AstAnalyzer,
     engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
     deadline: Instant,
-) -> HashSet<String> {
+) -> HashMap<String, usize> {
     let sources: Vec<_> = paths
         .iter()
         .filter(|p| {
@@ -579,7 +579,7 @@ pub(crate) fn reverse_dependents(
         .take(MAX_SCAN_FILES)
         .cloned()
         .collect();
-    let mut reached = HashSet::new();
+    let mut reached = HashMap::new();
     if sources.is_empty() {
         return reached;
     }
@@ -751,7 +751,7 @@ pub(crate) fn expand_dep_closure(
 fn execute_disk_graph(
     opts: DepGraphOpts,
     ast_analyzer: &dyn AstAnalyzer,
-    reverse: Option<&mut HashSet<String>>,
+    reverse: Option<&mut HashMap<String, usize>>,
 ) -> ToolOutput {
     // Step 1: Collect repository file index (filenames only — fast metadata pass).
     let walked = walk_repo_files(
@@ -847,7 +847,7 @@ fn execute_disk_graph(
     scan_truncated |= built.scan_truncated;
 
     if let Some(reached) = reverse {
-        graph::bfs_collect(&focus_files, &built.reverse_edges, opts.depth, reached);
+        *reached = graph::reverse_distances(&focus_files, &built.reverse_edges, opts.depth);
         return ToolOutput::ok("");
     }
     ToolOutput::ok(render_dep_graph(

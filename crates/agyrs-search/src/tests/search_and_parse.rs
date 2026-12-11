@@ -37,6 +37,7 @@ async fn text_regex_modes_context_and_file_type() {
 
     assert!(!out.is_error, "unexpected error: {}", out.text);
     assert!(out.text.contains("## Query 1 [text] Target"));
+    assert!(out.text.contains("[lexical]"));
     assert!(out.text.contains("src/app.ts"));
     assert!(out.text.contains("  1- line1"));
     assert!(out.text.contains("  2: const Target = 1;"));
@@ -396,7 +397,7 @@ async fn typed_batch_search_request_validates_limits_and_errors() {
             .text
             .contains("Query 'pattern' must be a non-empty string")
     );
-    assert!(partial.text.contains("[partial: 1/3 queries failed]"));
+    assert!(partial.text.contains("[partial] 1/3 queries failed"));
 }
 
 #[tokio::test]
