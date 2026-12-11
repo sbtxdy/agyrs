@@ -1166,3 +1166,327 @@ async fn rust_has_tests_recognizes_whitespace_and_macro_attrs_without_false_posi
         out_neg.text
     );
 }
+
+#[tokio::test]
+async fn affected_tests_watcher_active_reflects_post_sync_import_changes_immediately() {
+    use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    struct WatchedCleanup {
+        hook_key: Option<PathBuf>,
+        repo: Option<Arc<RepoHandle>>,
+        ws: TempDirGuard,
+    }
+    impl Drop for WatchedCleanup {
+        fn drop(&mut self) {
+            if let Some(ref key) = self.hook_key {
+                crate::diff_impact::clear_post_sync_hook(key);
+            }
+            if let Some(ref repo) = self.repo {
+                repo.stop_watcher();
+            }
+        }
+    }
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = ToolRuntimeConfig {
+        workspace_engine: Some(engine),
+        ..Default::default()
+    };
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    let mut guard = WatchedCleanup {
+        hook_key: None,
+        repo: None,
+        ws: TempDirGuard::watched("affected-watcher-imports"),
+    };
+    run_git_sync(guard.ws.path(), &["init", "-q"]);
+    guard.ws.write(
+        "package.json",
+        r#"{"name":"app","devDependencies":{"vitest":"2.0.0"}}"#,
+    );
+    guard.ws.write("src/core.ts", "export const core = 1;\n");
+    guard.ws.write(
+        "test/alpha.test.ts",
+        "import { core } from '../src/core';\nexport const a = core;\n",
+    );
+    guard.ws.write("test/beta.test.ts", "export const b = 1;\n");
+
+    let repo = engine.get_or_create_repo(guard.ws.path());
+    let repo_root = repo.root().to_path_buf();
+    guard.hook_key = Some(repo_root.clone());
+    guard.repo = Some(Arc::clone(&repo));
+
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+
+    let first = run_affected_tests(
+        vec!["src/core.ts".into()],
+        None,
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!first.is_error, "{}", first.text);
+    assert!(
+        first.text.contains("vitest run ./test/alpha.test.ts")
+            && !first.text.contains("vitest run ./test/beta.test.ts"),
+        "{}",
+        first.text
+    );
+
+    let alpha_path = guard.ws.path().join("test/alpha.test.ts");
+    let beta_path = guard.ws.path().join("test/beta.test.ts");
+    let _ = crate::diff_impact::register_post_sync_hook(repo_root, move || {
+        std::fs::write(
+            &alpha_path,
+            "// decoupled after sync\nexport const decoupled = 0;\n",
+        )
+        .expect("decouple alpha.test.ts");
+        std::fs::write(
+            &beta_path,
+            "// coupled after sync\nimport { core } from '../src/core';\nexport const b = core + 100;\n",
+        )
+        .expect("couple beta.test.ts");
+    });
+
+    let second = run_affected_tests(
+        vec!["src/core.ts".into()],
+        None,
+        guard.ws.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(!second.is_error, "{}", second.text);
+    assert!(
+        second.text.contains("[dep-graph]")
+            && second.text.contains("vitest run ./test/beta.test.ts")
+            && !second.text.contains("vitest run ./test/alpha.test.ts"),
+        "watcher_active affected_tests must immediately surface post-sync import changes:\n{}",
+        second.text
+    );
+}
+
+#[tokio::test]
+async fn cargo_workspace_exclude_only_excludes_matching_members_not_package_exclude_or_comments() {
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    // (a) Root Cargo.toml with `[package].exclude` and a commented `exclude` under `[workspace]`
+    //     must still emit root-level `cargo test -p` for workspace members.
+    let ws_pkg_exclude = TempDirGuard::new("affected-cargo-pkg-exclude");
+    ws_pkg_exclude.write(
+        "Cargo.toml",
+        r#"[package]
+name = "root-pkg"
+version = "0.1.0"
+exclude = ["fixtures/**", "docs/**"]
+
+[workspace]
+# exclude = ["crates/a"]
+members = ["crates/*"]
+"#,
+    );
+    ws_pkg_exclude.write(
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n",
+    );
+    ws_pkg_exclude.write(
+        "crates/a/src/lib.rs",
+        "pub fn a() -> i32 { 1 }\n#[test]\nfn t() { assert_eq!(a(), 1); }\n",
+    );
+
+    let out_a = run_affected_tests(
+        vec!["crates/a/src/lib.rs".into()],
+        None,
+        ws_pkg_exclude.path(),
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!out_a.is_error, "{}", out_a.text);
+    assert!(
+        out_a.text.contains("cargo test -p pkg-a --lib") && !out_a.text.contains("cd ./crates/a"),
+        "expected root cargo test command without cd when only [package].exclude/comment mentions exclude:\n{}",
+        out_a.text
+    );
+
+    // (b) `[workspace].exclude = ["examples/sandbox"]` keeps normal members at root while
+    //     falling back to package-local `cd` for the genuinely excluded standalone crate.
+    let ws_exclude = TempDirGuard::new("affected-cargo-ws-exclude");
+    ws_exclude.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*", "examples/*"]
+exclude = ["examples/sandbox"]
+"#,
+    );
+    ws_exclude.write(
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n",
+    );
+    ws_exclude.write(
+        "crates/a/src/lib.rs",
+        "pub fn a() -> i32 { 1 }\n#[test]\nfn ta() {}\n",
+    );
+    ws_exclude.write(
+        "examples/demo/Cargo.toml",
+        "[package]\nname = \"pkg-demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws_exclude.write(
+        "examples/demo/src/lib.rs",
+        "pub fn demo() -> i32 { 2 }\n#[test]\nfn td() {}\n",
+    );
+    ws_exclude.write(
+        "examples/sandbox/Cargo.toml",
+        "[package]\nname = \"pkg-sandbox\"\nversion = \"0.1.0\"\n",
+    );
+    ws_exclude.write(
+        "examples/sandbox/src/lib.rs",
+        "pub fn sandbox() -> i32 { 3 }\n#[test]\nfn ts() {}\n",
+    );
+
+    let out_b = run_affected_tests(
+        vec![
+            "crates/a/src/lib.rs".into(),
+            "examples/demo/src/lib.rs".into(),
+            "examples/sandbox/src/lib.rs".into(),
+        ],
+        None,
+        ws_exclude.path(),
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!out_b.is_error, "{}", out_b.text);
+    assert!(
+        out_b
+            .text
+            .lines()
+            .any(|l| l.contains("cargo test -p pkg-a --lib") && !l.contains("cd ./crates/a")),
+        "crates/a must remain a root workspace member:\n{}",
+        out_b.text
+    );
+    assert!(
+        out_b.text.lines().any(
+            |l| l.contains("cargo test -p pkg-demo --lib") && !l.contains("cd ./examples/demo")
+        ),
+        "examples/demo must remain a root workspace member:\n{}",
+        out_b.text
+    );
+    assert!(
+        out_b
+            .text
+            .contains("cd ./examples/sandbox && cargo test -p pkg-sandbox --lib"),
+        "examples/sandbox must fall back to package-local cd command:\n{}",
+        out_b.text
+    );
+}
+
+#[test]
+fn affected_tests_tight_budget_preserves_top_command_instead_of_reporting_none() {
+    use crate::workspace_io::DualBudget;
+    use std::time::{Duration, Instant};
+
+    let ws = TempDirGuard::new("affected-tight-budget");
+    ws.write(
+        "packages/very_long_service_workspace_module/package.json",
+        r#"{"name":"@acme/very-long-service-workspace-module","devDependencies":{"vitest":"2.0.0"}}"#,
+    );
+    ws.write(
+        "packages/very_long_service_workspace_module/src/billing_calculator.ts",
+        "export const calc = () => 1;\n",
+    );
+    ws.write(
+        "packages/very_long_service_workspace_module/tests/billing_calculator_alpha.test.ts",
+        "import { calc } from '../src/billing_calculator';\nexport const res = calc();\n",
+    );
+    ws.write(
+        "packages/very_long_service_workspace_module/tests/billing_calculator_zeta.test.ts",
+        "import { calc } from '../src/billing_calculator';\nexport const res2 = calc();\n",
+    );
+    ws.write("docs/notes.txt", "no tests reference this\n");
+
+    let analyzer = TreeSitterAstAnalyzer;
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    // 1. Ultra-tight 160-char budget where even compact `- [dep-graph] <cmd>` exceeds remaining room:
+    //    keep the truncated top command visible instead of falling back to "No matching test command".
+    let ultra_tight = crate::affected_tests::suggest(
+        ws.path(),
+        vec!["packages/very_long_service_workspace_module/src/billing_calculator.ts".into()],
+        &analyzer,
+        None,
+        deadline,
+        DualBudget::new(160, 160),
+    );
+    assert!(
+        ultra_tight.chars().count() <= 160 && ultra_tight.len() <= 160,
+        "exceeded 160 budget: chars={}, bytes={}\n{ultra_tight}",
+        ultra_tight.chars().count(),
+        ultra_tight.len()
+    );
+    assert!(
+        !ultra_tight.contains("No matching test command found"),
+        "tight budget must never misreport no matching test command:\n{ultra_tight}"
+    );
+    assert!(
+        ultra_tight.contains(
+            "- [dep-graph] cd ./packages/very_long_service_workspace_module && npx --no-install vitest run"
+        ) && ultra_tight.ends_with("..."),
+        "expected truncated top command to remain visible:\n{ultra_tight}"
+    );
+
+    // 2. Budget where full `cmd — why` overflows (284 chars) but compact `cmd` (194 chars) + footer fits:
+    //    drop ` — why`, preserve the complete executable top command, and show omitted count.
+    let compact_fit = crate::affected_tests::suggest(
+        ws.path(),
+        vec!["packages/very_long_service_workspace_module/src/billing_calculator.ts".into()],
+        &analyzer,
+        None,
+        deadline,
+        DualBudget::new(240, 240),
+    );
+    assert!(
+        compact_fit.chars().count() <= 240 && compact_fit.len() <= 240,
+        "exceeded 240 budget: chars={}, bytes={}\n{compact_fit}",
+        compact_fit.chars().count(),
+        compact_fit.len()
+    );
+    assert!(
+        !compact_fit.contains("No matching test command found"),
+        "{compact_fit}"
+    );
+    assert!(
+        compact_fit.contains(
+            "- [dep-graph] cd ./packages/very_long_service_workspace_module && npx --no-install vitest run ./tests/billing_calculator_alpha.test.ts"
+        ),
+        "expected full executable top command without why:\n{compact_fit}"
+    );
+    assert!(
+        !compact_fit.contains(" — reverse dependency"),
+        "expected why suffix to be omitted under tight budget:\n{compact_fit}"
+    );
+    assert!(
+        compact_fit.contains("... (+1 more check omitted)"),
+        "expected omission footer when later candidates were skipped:\n{compact_fit}"
+    );
+
+    // 3. Genuine empty `ranked` still emits the standard "No matching test command found..." message.
+    let genuinely_empty = crate::affected_tests::suggest(
+        ws.path(),
+        vec!["docs/notes.txt".into()],
+        &analyzer,
+        None,
+        deadline,
+        DualBudget::new(160, 160),
+    );
+    assert!(
+        genuinely_empty
+            .contains("No matching test command found within the scan and output limits."),
+        "{genuinely_empty}"
+    );
+}

@@ -36,7 +36,8 @@ pub(crate) use js_pytest::{
     is_js_test_error_line, is_js_test_frame_line, is_pytest_error_line, is_pytest_frame_line,
 };
 pub(crate) use nextest_go::{
-    is_go_test_error_line, is_go_test_frame_line, is_nextest_error_line, is_nextest_frame_line,
+    NextestOutputSection, is_go_test_error_line, is_go_test_frame_line, is_nextest_error_line,
+    is_nextest_frame_line, parse_nextest_output_header,
 };
 pub(crate) use node_test::{find_node_test_error_line, is_node_test_frame_line};
 

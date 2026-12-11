@@ -414,6 +414,126 @@ fn node_test_spec_and_tap_blocks_parse_and_keep_distinct_assertions_separate() {
 }
 
 #[test]
+fn node_test_pure_plus_minus_diffs_preserve_distinct_failures_and_dedup_identical() {
+    // 1. Spec reporter: two distinct pure +/- diff assertions (no actual:/expected:/operator:).
+    let distinct_spec = concat!(
+        "✖ formats currency (1.2ms)\n",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+        "  + actual - expected\n",
+        "\n",
+        "  + '$10.00'\n",
+        "  - '$10.0'\n",
+        "      at TestContext.<anonymous> (file:///D:/repo/test/fmt.test.mjs:12:10)\n",
+        "✖ formats percent (1.4ms)\n",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+        "  + actual - expected\n",
+        "\n",
+        "  + '50%'\n",
+        "  - '50.0%'\n",
+        "      at TestContext.<anonymous> (file:///D:/repo/test/fmt.test.mjs:24:10)\n",
+    );
+    let spec_out =
+        group_failure_lines(distinct_spec.lines().map(ToString::to_string).collect()).join("\n");
+    assert!(
+        spec_out.contains("formats currency") && spec_out.contains("formats percent"),
+        "distinct +/- diff node tests must not collapse:\n{spec_out}"
+    );
+    assert!(
+        !spec_out.contains("cascaded/similar"),
+        "distinct +/- diffs must not emit dedup note:\n{spec_out}"
+    );
+
+    // 2. TAP reporter: distinct pure +/- deep-equal diffs without YAML actual:/expected:.
+    let distinct_tap = concat!(
+        "not ok 1 - rejects expired role\n",
+        "  ---\n",
+        "  error: |-\n",
+        "    Expected values to be strictly deep-equal:\n",
+        "    + actual - expected\n",
+        "\n",
+        "      {\n",
+        "    +   role: 'guest'\n",
+        "    -   role: 'admin'\n",
+        "      }\n",
+        "  ...\n",
+        "not ok 2 - rejects revoked scope\n",
+        "  ---\n",
+        "  error: |-\n",
+        "    Expected values to be strictly deep-equal:\n",
+        "    + actual - expected\n",
+        "\n",
+        "      {\n",
+        "    +   scope: 'read'\n",
+        "    -   scope: 'write'\n",
+        "      }\n",
+        "  ...\n",
+    );
+    let tap_out =
+        group_failure_lines(distinct_tap.lines().map(ToString::to_string).collect()).join("\n");
+    assert!(
+        tap_out.contains("rejects expired role") && tap_out.contains("rejects revoked scope"),
+        "distinct TAP +/- diffs must keep both test names:\n{tap_out}"
+    );
+    assert!(!tap_out.contains("cascaded/similar"), "{tap_out}");
+
+    // 3. Generic assertion header with neither YAML attributes nor +/- diff must not blindly collapse.
+    let detail_less = concat!(
+        "✖ first bare assertion (1.0ms)\n",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+        "      at TestContext.<anonymous> (file:///D:/repo/test/a.test.mjs:10:5)\n",
+        "✖ second bare assertion (1.1ms)\n",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+        "      at TestContext.<anonymous> (file:///D:/repo/test/b.test.mjs:20:5)\n",
+    );
+    let detail_less_out =
+        group_failure_lines(detail_less.lines().map(ToString::to_string).collect()).join("\n");
+    assert!(
+        detail_less_out.contains("first bare assertion")
+            && detail_less_out.contains("second bare assertion"),
+        "detail-less generic node assertions must stay separate:\n{detail_less_out}"
+    );
+    assert!(
+        !detail_less_out.contains("cascaded/similar"),
+        "{detail_less_out}"
+    );
+
+    // 4. Truly identical pure +/- diff assertions still deduplicate cleanly.
+    let identical = concat!(
+        "✖ route a returns ok (1.1ms)\n",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+        "  + actual - expected\n",
+        "\n",
+        "  + 503\n",
+        "  - 200\n",
+        "      at TestContext.<anonymous> (file:///D:/repo/test/api.test.mjs:10:10)\n",
+        "✖ route b returns ok (1.3ms)\n",
+        "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n",
+        "  + actual - expected\n",
+        "\n",
+        "  + 503\n",
+        "  - 200\n",
+        "      at TestContext.<anonymous> (file:///D:/repo/test/api.test.mjs:25:10)\n",
+    );
+    let identical_out =
+        group_failure_lines(identical.lines().map(ToString::to_string).collect()).join("\n");
+    assert_eq!(
+        identical_out
+            .matches("(+1 cascaded/similar errors omitted)")
+            .count(),
+        1,
+        "identical +/- diff assertions should still deduplicate:\n{identical_out}"
+    );
+    assert!(
+        identical_out.contains("route a returns ok"),
+        "{identical_out}"
+    );
+    assert!(
+        !identical_out.contains("route b returns ok"),
+        "{identical_out}"
+    );
+}
+
+#[test]
 fn cascading_e0308_e0061_and_clippy_deduplicate_same_cause_and_preserve_distinct_types() {
     let mut log = String::new();
     for i in 1..=10 {

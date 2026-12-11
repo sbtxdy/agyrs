@@ -27,10 +27,17 @@ struct FormatterCommand {
     program: OsString,
     args: Vec<OsString>,
     fallbacks: Vec<(OsString, Vec<OsString>, &'static str)>,
+    fallback_on_nonzero_exit: bool,
 }
 
 enum RunFormatterResult {
     Formatted(Vec<u8>),
+    Skipped(String),
+}
+
+enum SingleCommandOutcome {
+    Formatted(Vec<u8>),
+    NonZeroExit(String),
     Skipped(String),
 }
 
@@ -129,9 +136,7 @@ fn parse_cargo_toml_editions(path: &Path) -> Option<ParsedCargoToml> {
             section = CargoSection::Other;
             continue;
         }
-        if let Some(inner) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-            && !inner.contains(['"', '\'', '[', ']'])
-        {
+        if let Some(inner) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             let header = inner.trim();
             if header == "package" {
                 section = CargoSection::Package;
@@ -152,21 +157,23 @@ fn parse_cargo_toml_editions(path: &Path) -> Option<ParsedCargoToml> {
         let lhs = raw_lhs.trim();
         match section {
             CargoSection::Package => {
-                if lhs == "edition" {
-                    parsed.package_edition = Some(parse_cargo_edition_spec(raw_rhs));
-                } else if let Some((a, b)) = lhs.split_once('.')
-                    && a.trim() == "edition"
-                    && b.trim() == "workspace"
-                {
-                    parsed.package_edition = Some(if raw_rhs.trim() == "true" {
-                        CargoEditionSpec::WorkspaceInherit
-                    } else {
-                        CargoEditionSpec::Invalid
-                    });
+                if parsed.package_edition.is_none() {
+                    if lhs == "edition" {
+                        parsed.package_edition = Some(parse_cargo_edition_spec(raw_rhs));
+                    } else if let Some((a, b)) = lhs.split_once('.')
+                        && a.trim() == "edition"
+                        && b.trim() == "workspace"
+                    {
+                        parsed.package_edition = Some(if raw_rhs.trim() == "true" {
+                            CargoEditionSpec::WorkspaceInherit
+                        } else {
+                            CargoEditionSpec::Invalid
+                        });
+                    }
                 }
             }
             CargoSection::WorkspacePackage => {
-                if lhs == "edition" {
+                if parsed.workspace_edition.is_none() && lhs == "edition" {
                     parsed.workspace_edition = Some(parse_cargo_edition_spec(raw_rhs));
                 }
             }
@@ -191,10 +198,7 @@ fn collect_ancestor_dirs(target_path: &Path, workspace_root: &Path) -> Vec<PathB
         return Vec::new();
     }
     let mut dirs = Vec::new();
-    let mut cur = Some(start_dir.as_path());
-    while let Some(dir) = cur
-        && dirs.len() < MAX_EDITION_ANCESTOR_DEPTH
-    {
+    for dir in start_dir.ancestors().take(MAX_EDITION_ANCESTOR_DEPTH) {
         let Some(rel) = rel_posix_under(&boundary, dir) else {
             break;
         };
@@ -202,20 +206,35 @@ fn collect_ancestor_dirs(target_path: &Path, workspace_root: &Path) -> Vec<PathB
         if rel.is_empty() {
             break;
         }
-        cur = dir.parent();
     }
     dirs
 }
 
-fn detect_rust_edition(target_path: &Path, workspace_root: &Path) -> Option<String> {
-    let canon_ws = canonicalize_best_effort(workspace_root);
-    for cfg_name in ["rustfmt.toml", ".rustfmt.toml"] {
-        let cfg_path = canon_ws.join(cfg_name);
-        if cfg_path.is_file() && rustfmt_config_sets_edition(&cfg_path) {
-            return None;
+fn find_nearest_rustfmt_config_in(ancestors: &[PathBuf]) -> Option<PathBuf> {
+    for dir in ancestors {
+        for cfg_name in ["rustfmt.toml", ".rustfmt.toml"] {
+            let cfg_path = dir.join(cfg_name);
+            if cfg_path.is_file() {
+                return Some(clean_cli_path(&cfg_path));
+            }
         }
     }
+    None
+}
+
+fn find_nearest_rustfmt_config(target_path: &Path, workspace_root: &Path) -> Option<PathBuf> {
     let ancestors = collect_ancestor_dirs(target_path, workspace_root);
+    find_nearest_rustfmt_config_in(&ancestors)
+}
+
+fn detect_rust_edition(target_path: &Path, workspace_root: &Path) -> Option<String> {
+    let ancestors = collect_ancestor_dirs(target_path, workspace_root);
+    if find_nearest_rustfmt_config_in(&ancestors)
+        .as_deref()
+        .is_some_and(rustfmt_config_sets_edition)
+    {
+        return None;
+    }
 
     for (idx, dir) in ancestors.iter().enumerate() {
         let cargo_path = dir.join("Cargo.toml");
@@ -267,6 +286,10 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
     match ext.as_str() {
         "rs" => {
             let mut args = Vec::new();
+            if let Some(cfg_path) = find_nearest_rustfmt_config(target_path, workspace_root) {
+                args.push(OsString::from("--config-path"));
+                args.push(cfg_path.into_os_string());
+            }
             if let Some(edition) = detect_rust_edition(target_path, workspace_root) {
                 args.push(OsString::from("--edition"));
                 args.push(OsString::from(edition));
@@ -278,9 +301,11 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
                 program: OsString::from("rustfmt"),
                 args,
                 fallbacks: Vec::new(),
+                fallback_on_nonzero_exit: false,
             })
         }
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "css" | "md" => {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "css" | "md" | "mdx" => {
+            let is_markdown = matches!(ext.as_str(), "md" | "mdx");
             let local_bin = workspace_root.join("node_modules").join(".bin");
             let biome_args = vec![
                 OsString::from("format"),
@@ -292,18 +317,41 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
                 abs_clean.as_os_str().to_os_string(),
             ];
             let local_candidates = [
-                ("biome.exe", "biome", &biome_args),
-                ("biome.cmd", "biome", &biome_args),
-                ("prettier.cmd", "prettier", &prettier_args),
+                ("biome.exe", "biome"),
+                ("biome.cmd", "biome"),
+                ("prettier.cmd", "prettier"),
             ];
-            for (bin, label, args) in local_candidates {
+            for (bin, label) in local_candidates {
                 let candidate = clean_cli_path(&local_bin.join(bin));
                 if candidate.is_file() {
+                    let fallback_on_nonzero_exit = is_markdown && label == "biome";
+                    let mut fallbacks = Vec::new();
+                    let args = if label == "biome" {
+                        if fallback_on_nonzero_exit {
+                            let local_prettier = clean_cli_path(&local_bin.join("prettier.cmd"));
+                            if local_prettier.is_file() {
+                                fallbacks.push((
+                                    local_prettier.into_os_string(),
+                                    prettier_args.clone(),
+                                    "prettier",
+                                ));
+                            }
+                            fallbacks.push((
+                                OsString::from("prettier.cmd"),
+                                prettier_args,
+                                "prettier",
+                            ));
+                        }
+                        biome_args
+                    } else {
+                        prettier_args
+                    };
                     return Some(FormatterCommand {
                         label,
                         program: candidate.into_os_string(),
-                        args: args.clone(),
-                        fallbacks: Vec::new(),
+                        args,
+                        fallbacks,
+                        fallback_on_nonzero_exit,
                     });
                 }
             }
@@ -315,6 +363,7 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
                     (OsString::from("biome.cmd"), biome_args, "biome"),
                     (OsString::from("prettier.cmd"), prettier_args, "prettier"),
                 ],
+                fallback_on_nonzero_exit: is_markdown,
             })
         }
         "py" => Some(FormatterCommand {
@@ -327,12 +376,14 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
                 OsString::from("-"),
             ],
             fallbacks: Vec::new(),
+            fallback_on_nonzero_exit: false,
         }),
         "go" => Some(FormatterCommand {
             label: "gofmt",
             program: OsString::from("gofmt"),
             args: Vec::new(),
             fallbacks: Vec::new(),
+            fallback_on_nonzero_exit: false,
         }),
         _ => None,
     }
@@ -354,6 +405,7 @@ enum ChildWaitOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy)]
 struct RunCommandOptions<'a> {
     timeout: Duration,
     drain_timeout: Duration,
@@ -410,28 +462,6 @@ fn wait_child_with_timeout(
     }
 }
 
-fn run_single_command(
-    program: &OsString,
-    args: &[OsString],
-    label: &str,
-    workspace_root: &Path,
-    utf8_input: &str,
-    cancel: Option<&CancellationToken>,
-) -> Result<RunFormatterResult, io::Error> {
-    run_single_command_with_options(
-        program,
-        args,
-        label,
-        workspace_root,
-        utf8_input,
-        RunCommandOptions {
-            timeout: FORMATTER_TIMEOUT,
-            drain_timeout: FORMATTER_IO_DRAIN_TIMEOUT,
-            cancel,
-        },
-    )
-}
-
 fn run_single_command_with_options(
     program: &OsString,
     args: &[OsString],
@@ -439,9 +469,9 @@ fn run_single_command_with_options(
     workspace_root: &Path,
     utf8_input: &str,
     options: RunCommandOptions<'_>,
-) -> Result<RunFormatterResult, io::Error> {
+) -> Result<SingleCommandOutcome, io::Error> {
     if options.cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Ok(RunFormatterResult::Skipped(format!("{label} cancelled")));
+        return Ok(SingleCommandOutcome::Skipped(format!("{label} cancelled")));
     }
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -491,13 +521,13 @@ fn run_single_command_with_options(
 
     match wait_res {
         Ok(ChildWaitOutcome::Cancelled) => {
-            Ok(RunFormatterResult::Skipped(format!("{label} cancelled")))
+            Ok(SingleCommandOutcome::Skipped(format!("{label} cancelled")))
         }
         Ok(ChildWaitOutcome::TimedOut) => {
             let _ = recv_bounded(stdout_rx, drain_deadline);
             let _ = recv_bounded(stderr_rx, drain_deadline);
             let _ = recv_bounded(stdin_rx, drain_deadline);
-            Ok(RunFormatterResult::Skipped(format!(
+            Ok(SingleCommandOutcome::Skipped(format!(
                 "{label} timed out after {}",
                 format_timeout_label(options.timeout)
             )))
@@ -507,20 +537,20 @@ fn run_single_command_with_options(
             let _ = recv_bounded(stderr_rx, drain_deadline);
             let _ = recv_bounded(stdin_rx, drain_deadline);
             let Some(stdout) = stdout else {
-                return Ok(RunFormatterResult::Skipped(format!(
+                return Ok(SingleCommandOutcome::Skipped(format!(
                     "{label} stdout drain timed out"
                 )));
             };
             if stdout.is_empty() {
-                Ok(RunFormatterResult::Skipped(format!(
+                Ok(SingleCommandOutcome::Skipped(format!(
                     "{label} returned empty stdout"
                 )))
             } else if stdout.len() as u64 > MAX_EDIT_FILE_BYTES {
-                Ok(RunFormatterResult::Skipped(format!(
+                Ok(SingleCommandOutcome::Skipped(format!(
                     "{label} output exceeds size limit"
                 )))
             } else {
-                Ok(RunFormatterResult::Formatted(stdout))
+                Ok(SingleCommandOutcome::Formatted(stdout))
             }
         }
         Ok(ChildWaitOutcome::Exited(status)) => {
@@ -533,9 +563,9 @@ fn run_single_command_with_options(
             let detail = String::from_utf8_lossy(&stderr);
             let first_line = detail.lines().next().map(str::trim).unwrap_or("");
             if first_line.is_empty() {
-                Ok(RunFormatterResult::Skipped(format!("{label} {code}")))
+                Ok(SingleCommandOutcome::NonZeroExit(format!("{label} {code}")))
             } else {
-                Ok(RunFormatterResult::Skipped(format!(
+                Ok(SingleCommandOutcome::NonZeroExit(format!(
                     "{label} {code}: {first_line}"
                 )))
             }
@@ -544,10 +574,85 @@ fn run_single_command_with_options(
             let _ = recv_bounded(stdout_rx, drain_deadline);
             let _ = recv_bounded(stderr_rx, drain_deadline);
             let _ = recv_bounded(stdin_rx, drain_deadline);
-            Ok(RunFormatterResult::Skipped(format!(
+            Ok(SingleCommandOutcome::Skipped(format!(
                 "{label} wait failed: {err}"
             )))
         }
+    }
+}
+
+fn execute_formatter_with_options(
+    spec: &FormatterCommand,
+    workspace_root: &Path,
+    utf8_input: &str,
+    options: RunCommandOptions<'_>,
+) -> (RunFormatterResult, &'static str) {
+    if options.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return (
+            RunFormatterResult::Skipped(format!("{} cancelled", spec.label)),
+            spec.label,
+        );
+    }
+    let clean_ws = clean_cli_path(workspace_root);
+    let mut missing_labels: Vec<&'static str> = Vec::new();
+    let mut last_nonzero: Option<(String, &'static str)> = None;
+    let mut skip_label_after_nonzero: Option<&'static str> = None;
+
+    let candidates = std::iter::once((&spec.program, spec.args.as_slice(), spec.label)).chain(
+        spec.fallbacks
+            .iter()
+            .map(|(prog, args, label)| (prog, args.as_slice(), *label)),
+    );
+
+    for (idx, (program, args, label)) in candidates.enumerate() {
+        if options.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return (
+                RunFormatterResult::Skipped(format!("{label} cancelled")),
+                label,
+            );
+        }
+        if skip_label_after_nonzero == Some(label) {
+            continue;
+        }
+        match run_single_command_with_options(program, args, label, &clean_ws, utf8_input, options)
+        {
+            Ok(SingleCommandOutcome::Formatted(bytes)) => {
+                return (RunFormatterResult::Formatted(bytes), label);
+            }
+            Ok(SingleCommandOutcome::Skipped(reason)) => {
+                return (RunFormatterResult::Skipped(reason), label);
+            }
+            Ok(SingleCommandOutcome::NonZeroExit(reason)) => {
+                if spec.fallback_on_nonzero_exit && label == spec.label {
+                    last_nonzero = Some((reason, label));
+                    skip_label_after_nonzero = Some(label);
+                    continue;
+                }
+                return (RunFormatterResult::Skipped(reason), label);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !missing_labels.contains(&label) {
+                    missing_labels.push(label);
+                }
+            }
+            Err(err) => {
+                let msg = if idx == 0 {
+                    format!("{label} spawn failed: {err}")
+                } else {
+                    format!("{label} failed: {err}")
+                };
+                return (RunFormatterResult::Skipped(msg), label);
+            }
+        }
+    }
+
+    if let Some((reason, label)) = last_nonzero {
+        (RunFormatterResult::Skipped(reason), label)
+    } else {
+        (
+            RunFormatterResult::Skipped(format!("{} not found", missing_labels.join(" / "))),
+            spec.label,
+        )
     }
 }
 
@@ -557,57 +662,16 @@ fn execute_formatter(
     utf8_input: &str,
     cancel: Option<&CancellationToken>,
 ) -> (RunFormatterResult, &'static str) {
-    if cancel.is_some_and(CancellationToken::is_cancelled) {
-        return (
-            RunFormatterResult::Skipped(format!("{} cancelled", spec.label)),
-            spec.label,
-        );
-    }
-    let clean_ws = clean_cli_path(workspace_root);
-    match run_single_command(
-        &spec.program,
-        &spec.args,
-        spec.label,
-        &clean_ws,
+    execute_formatter_with_options(
+        spec,
+        workspace_root,
         utf8_input,
-        cancel,
-    ) {
-        Ok(res) => (res, spec.label),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let mut missing_labels = vec![spec.label];
-            for (fb_prog, fb_args, fb_label) in &spec.fallbacks {
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
-                    return (
-                        RunFormatterResult::Skipped(format!("{fb_label} cancelled")),
-                        *fb_label,
-                    );
-                }
-                match run_single_command(fb_prog, fb_args, fb_label, &clean_ws, utf8_input, cancel)
-                {
-                    Ok(res) => return (res, *fb_label),
-                    Err(fb_err) if fb_err.kind() == io::ErrorKind::NotFound => {
-                        if !missing_labels.contains(fb_label) {
-                            missing_labels.push(*fb_label);
-                        }
-                    }
-                    Err(fb_err) => {
-                        return (
-                            RunFormatterResult::Skipped(format!("{fb_label} failed: {fb_err}")),
-                            *fb_label,
-                        );
-                    }
-                }
-            }
-            (
-                RunFormatterResult::Skipped(format!("{} not found", missing_labels.join(" / "))),
-                spec.label,
-            )
-        }
-        Err(err) => (
-            RunFormatterResult::Skipped(format!("{} spawn failed: {err}", spec.label)),
-            spec.label,
-        ),
-    }
+        RunCommandOptions {
+            timeout: FORMATTER_TIMEOUT,
+            drain_timeout: FORMATTER_IO_DRAIN_TIMEOUT,
+            cancel,
+        },
+    )
 }
 
 fn detect_dominant_eol(text: &str) -> &'static str {
@@ -950,14 +1014,20 @@ mod tests {
         assert_eq!(detect_rust_edition(&target, &root), None);
         let _ = std::fs::remove_file(&rf_path);
 
-        // Subcrate rustfmt.toml setting edition is ignored because stdin rustfmt runs with cwd = workspace_root.
+        // Subcrate rustfmt.toml setting edition takes priority and suppresses Cargo.toml detection.
         let sub_rf_path = sub.join("rustfmt.toml");
         std::fs::write(&sub_rf_path, "edition = \"2021\"\n").expect("write sub rustfmt.toml");
-        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+        assert_eq!(detect_rust_edition(&target, &root), None);
 
-        // Hidden .rustfmt.toml in workspace_root suppresses detection.
+        // Subcrate rustfmt.toml without edition shadows root .rustfmt.toml edition.
+        std::fs::write(&sub_rf_path, "max_width = 80\n")
+            .expect("write sub rustfmt.toml without edition");
         let dot_rf_path = root.join(".rustfmt.toml");
         std::fs::write(&dot_rf_path, "edition = \"2021\"\n").expect("write .rustfmt.toml");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // Hidden .rustfmt.toml in workspace_root suppresses detection when subcrate has no config.
+        let _ = std::fs::remove_file(&sub_rf_path);
         assert_eq!(detect_rust_edition(&target, &root), None);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1043,6 +1113,7 @@ mod tests {
                     "prettier",
                 ),
             ],
+            fallback_on_nonzero_exit: false,
         };
         let (res, _) = execute_formatter(&all_missing, &root, "export const x = 1;\n", None);
         match res {
@@ -1069,6 +1140,7 @@ mod tests {
                     "biome",
                 ),
             ],
+            fallback_on_nonzero_exit: false,
         };
         std::fs::write(&biome_cmd, "@echo off\r\necho formatted_ok\r\n").expect("write mock cmd");
         let (res2, label2) = execute_formatter(&hit_last, &root, "input\n", None);
@@ -1170,10 +1242,12 @@ mod tests {
             slow_start.elapsed()
         );
         match slow_res {
-            RunFormatterResult::Skipped(msg) => {
+            SingleCommandOutcome::Skipped(msg) => {
                 assert!(msg.contains("timed out"), "unexpected message: {msg}");
             }
-            RunFormatterResult::Formatted(_) => panic!("expected timeout skip"),
+            SingleCommandOutcome::Formatted(_) | SingleCommandOutcome::NonZeroExit(_) => {
+                panic!("expected timeout skip");
+            }
         }
 
         // 3. Detached grandchild inheriting stdout pipe does not block past drain_timeout.
@@ -1203,19 +1277,359 @@ mod tests {
             "escaped grandchild pipe stalled formatter drain: {esc_elapsed:?}"
         );
         match esc_res {
-            RunFormatterResult::Skipped(msg) => {
+            SingleCommandOutcome::Skipped(msg) => {
                 assert!(
                     msg.contains("stdout drain timed out"),
                     "expected stdout drain timeout skip, got: {msg}"
                 );
             }
-            RunFormatterResult::Formatted(_) => {
+            SingleCommandOutcome::Formatted(_) | SingleCommandOutcome::NonZeroExit(_) => {
                 panic!("expected stdout drain timeout skip for escaped grandchild");
             }
         }
 
         // Wait for the short-lived `ping -n 3` grandchild (~2s) to exit so nextest sees no leaked pipe handle.
         std::thread::sleep(Duration::from_millis(2_500).saturating_sub(esc_start.elapsed()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_rust_edition_handles_quoted_headers_table_arrays_and_first_write_guard() {
+        let root = temp_ws("quoted-headers");
+        let sub = root.join("crates").join("pkg");
+        std::fs::create_dir_all(sub.join("src")).expect("mkdir src");
+        let target = sub.join("src/lib.rs");
+        std::fs::write(&target, "pub fn f() {}\n").expect("write lib.rs");
+
+        // Quoted table headers & table arrays after [package] must switch to Other and never overwrite edition.
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            concat!(
+                "[package]\n",
+                "name = \"pkg\"\n",
+                "edition = \"2024\"\n\n",
+                "[package.metadata.\"docs.rs\"]\n",
+                "edition = \"2018\"\n\n",
+                "[target.'cfg(windows)'.dependencies]\n",
+                "edition = \"2018\"\n\n",
+                "[[bin]]\n",
+                "name = \"tool\"\n",
+                "edition = \"2018\"\n",
+            ),
+        )
+        .expect("write Cargo.toml with quoted headers");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // When [package] omits edition, quoted sub-headers must still switch out of [package].
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            concat!(
+                "[package]\n",
+                "name = \"pkg\"\n\n",
+                "[package.metadata.\"docs.rs\"]\n",
+                "edition = \"2018\"\n\n",
+                "[target.'cfg(windows)'.dependencies]\n",
+                "edition = \"2021\"\n",
+            ),
+        )
+        .expect("write Cargo.toml without package edition");
+        assert_eq!(detect_rust_edition(&target, &root), None);
+
+        // First-write guard keeps initial [package] edition even if a duplicate key appears later.
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nedition = \"2024\"\nedition = \"2018\"\n",
+        )
+        .expect("write duplicate edition");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        // Quoted headers after [workspace.package] also switch to Other and keep workspace edition intact.
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/pkg\"]\n\n",
+                "[workspace.package]\n",
+                "edition = \"2024\"\n\n",
+                "[workspace.metadata.\"docs.rs\"]\n",
+                "edition = \"2018\"\n\n",
+                "[target.'cfg(windows)'.dependencies]\n",
+                "edition = \"2018\"\n",
+            ),
+        )
+        .expect("write root workspace Cargo.toml");
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nedition.workspace = true\n",
+        )
+        .expect("write member Cargo.toml");
+        assert_eq!(detect_rust_edition(&target, &root).as_deref(), Some("2024"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn select_formatter_prefers_nearest_subcrate_rustfmt_config() {
+        let root = temp_ws("subcrate-rustfmt");
+        let sub = root.join("crates").join("sub");
+        std::fs::create_dir_all(sub.join("src")).expect("mkdir crates/sub/src");
+        let target = sub.join("src/lib.rs");
+        std::fs::write(&target, "pub fn f() {}\n").expect("write lib.rs");
+        std::fs::write(
+            sub.join("Cargo.toml"),
+            "[package]\nname = \"sub\"\nedition = \"2024\"\n",
+        )
+        .expect("write sub Cargo.toml");
+
+        let root_rf = root.join("rustfmt.toml");
+        std::fs::write(&root_rf, "max_width = 100\nedition = \"2018\"\n")
+            .expect("write root rustfmt.toml");
+        let sub_rf = sub.join("rustfmt.toml");
+        std::fs::write(&sub_rf, "max_width = 60\n").expect("write sub rustfmt.toml");
+
+        let expected_sub_rf = clean_cli_path(&canonicalize_best_effort(&sub_rf)).into_os_string();
+        let expected_root_rf = clean_cli_path(&canonicalize_best_effort(&root_rf)).into_os_string();
+
+        // 1. Both subcrate and root rustfmt.toml exist -> subcrate wins, and Cargo.toml edition is passed because subcrate config omits edition.
+        let spec = select_formatter(&target, &root).expect("rs formatter");
+        assert_eq!(spec.program, OsString::from("rustfmt"));
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w[0] == "--config-path" && w[1] == expected_sub_rf),
+            "expected subcrate rustfmt.toml in args: {:?}",
+            spec.args
+        );
+        assert!(
+            !spec.args.contains(&expected_root_rf),
+            "root rustfmt.toml must not be passed when subcrate config exists: {:?}",
+            spec.args
+        );
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w[0] == "--edition" && w[1] == "2024"),
+            "expected --edition 2024 when subcrate rustfmt.toml omits edition: {:?}",
+            spec.args
+        );
+
+        // 2. Subcrate .rustfmt.toml also beats root rustfmt.toml.
+        let _ = std::fs::remove_file(&sub_rf);
+        let sub_dot_rf = sub.join(".rustfmt.toml");
+        std::fs::write(&sub_dot_rf, "edition = \"2021\"\n").expect("write sub .rustfmt.toml");
+        let expected_sub_dot_rf =
+            clean_cli_path(&canonicalize_best_effort(&sub_dot_rf)).into_os_string();
+        let spec_dot = select_formatter(&target, &root).expect("rs formatter (.rustfmt.toml)");
+        assert!(
+            spec_dot
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--config-path" && w[1] == expected_sub_dot_rf),
+            "expected subcrate .rustfmt.toml in args: {:?}",
+            spec_dot.args
+        );
+        assert!(
+            !spec_dot.args.contains(&OsString::from("--edition")),
+            "expected --edition suppressed when subcrate .rustfmt.toml sets edition: {:?}",
+            spec_dot.args
+        );
+
+        // 3. Removing subcrate config falls back to root rustfmt.toml.
+        let _ = std::fs::remove_file(&sub_dot_rf);
+        let spec_root = select_formatter(&target, &root).expect("rs formatter (root fallback)");
+        assert!(
+            spec_root
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--config-path" && w[1] == expected_root_rf),
+            "expected root rustfmt.toml fallback in args: {:?}",
+            spec_root.args
+        );
+        assert!(
+            !spec_root.args.contains(&OsString::from("--edition")),
+            "expected --edition suppressed by root rustfmt.toml: {:?}",
+            spec_root.args
+        );
+
+        // 4. Must not leak above workspace_root boundary.
+        let spec_bounded = select_formatter(&target, &sub).expect("rs formatter (sub as root)");
+        assert!(
+            !spec_bounded.args.contains(&OsString::from("--config-path")),
+            "must not read rustfmt.toml above workspace_root: {:?}",
+            spec_bounded.args
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn markdown_biome_nonzero_exit_falls_back_to_prettier_but_not_on_timeout_or_cancel() {
+        let root = temp_ws("md-biome-fallback");
+        let bin = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).expect("mkdir .bin");
+
+        let biome_cmd = bin.join("biome.cmd");
+        let prettier_cmd = bin.join("prettier.cmd");
+        let prettier_flag = bin.join("prettier.ran");
+
+        std::fs::write(
+            &biome_cmd,
+            "@echo off\r\necho unsupported markdown 1>&2\r\nexit /b 1\r\n",
+        )
+        .expect("write failing biome.cmd");
+        std::fs::write(
+            &prettier_cmd,
+            "@echo off\r\necho ran > \"%~dp0prettier.ran\"\r\necho # Formatted by prettier\r\n",
+        )
+        .expect("write mock prettier.cmd");
+
+        let md_file = root.join("README.md");
+        let mdx_file = root.join("guide.mdx");
+        let ts_file = root.join("app.ts");
+        std::fs::write(&md_file, "# raw\n").expect("write README.md");
+        std::fs::write(&mdx_file, "# raw mdx\n").expect("write guide.mdx");
+        std::fs::write(&ts_file, "export const x = 1;\n").expect("write app.ts");
+
+        // 1. select_formatter enables nonzero-exit fallback + prettier fallbacks for .md/.mdx, not .ts.
+        let md_spec = select_formatter(&md_file, &root).expect("md formatter");
+        assert_eq!(md_spec.label, "biome");
+        assert!(md_spec.fallback_on_nonzero_exit);
+        assert_eq!(md_spec.fallbacks.len(), 2);
+        assert_eq!(
+            md_spec.fallbacks[0].0,
+            clean_cli_path(&prettier_cmd).into_os_string()
+        );
+        assert_eq!(md_spec.fallbacks[1].0, OsString::from("prettier.cmd"));
+
+        let mdx_spec = select_formatter(&mdx_file, &root).expect("mdx formatter");
+        assert_eq!(mdx_spec.label, "biome");
+        assert!(mdx_spec.fallback_on_nonzero_exit);
+
+        let ts_spec = select_formatter(&ts_file, &root).expect("ts formatter");
+        assert_eq!(ts_spec.label, "biome");
+        assert!(!ts_spec.fallback_on_nonzero_exit);
+        assert!(ts_spec.fallbacks.is_empty());
+
+        // 2. Non-zero biome exit on .md falls back to prettier and formats successfully.
+        let mut plan = PlannedWrite::new_write(md_file, "README.md".to_string(), false);
+        plan.source = crate::types::DiskSnapshot::regular(b"# raw\n".to_vec(), None);
+        plan.new_bytes = b"# raw\n".to_vec();
+        plan.diff_old_text = Some("# raw\n".to_string());
+        format_planned_writes(std::slice::from_mut(&mut plan), &root, &[], None);
+        assert!(
+            plan.match_notes.iter().any(|n| n == "formatted: prettier"),
+            "expected prettier fallback formatting note, got: {:?}",
+            plan.match_notes
+        );
+        assert!(
+            plan.diff_new_text
+                .as_deref()
+                .is_some_and(|text| text.contains("# Formatted by prettier")),
+            "unexpected formatted text: {:?}",
+            plan.diff_new_text
+        );
+        assert!(prettier_flag.exists(), "mock prettier should have run");
+
+        // 3. Global-style chain: missing biome.exe -> non-zero biome.cmd -> succeeding prettier.cmd.
+        let _ = std::fs::remove_file(&prettier_flag);
+        let global_like = FormatterCommand {
+            label: "biome",
+            program: OsString::from("agyrs-missing-biome-for-md.exe"),
+            args: Vec::new(),
+            fallbacks: vec![
+                (
+                    clean_cli_path(&biome_cmd).into_os_string(),
+                    Vec::new(),
+                    "biome",
+                ),
+                (
+                    clean_cli_path(&prettier_cmd).into_os_string(),
+                    Vec::new(),
+                    "prettier",
+                ),
+            ],
+            fallback_on_nonzero_exit: true,
+        };
+        let (global_res, global_label) = execute_formatter(&global_like, &root, "# raw\n", None);
+        assert_eq!(global_label, "prettier");
+        match global_res {
+            RunFormatterResult::Formatted(bytes) => {
+                assert!(String::from_utf8_lossy(&bytes).contains("# Formatted by prettier"));
+            }
+            RunFormatterResult::Skipped(msg) => panic!("expected prettier fallback, got: {msg}"),
+        }
+
+        // 4. Timeout in primary biome must NOT fall back to prettier.
+        std::fs::write(&biome_cmd, "@echo off\r\nping -n 20 127.0.0.1 >nul\r\n")
+            .expect("write slow biome.cmd");
+        let _ = std::fs::remove_file(&prettier_flag);
+        let (timeout_res, timeout_label) = execute_formatter_with_options(
+            &md_spec,
+            &root,
+            "# slow\n",
+            RunCommandOptions {
+                timeout: Duration::from_millis(150),
+                drain_timeout: Duration::from_millis(150),
+                cancel: None,
+            },
+        );
+        assert_eq!(timeout_label, "biome");
+        match timeout_res {
+            RunFormatterResult::Skipped(msg) => {
+                assert!(msg.contains("timed out"), "unexpected timeout msg: {msg}");
+            }
+            RunFormatterResult::Formatted(_) => panic!("expected timeout skip without fallback"),
+        }
+        assert!(
+            !prettier_flag.exists(),
+            "prettier fallback must not run after biome timeout"
+        );
+
+        // 5. Cancellation (pre-cancelled and in-flight) must NOT fall back to prettier.
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let (pre_res, pre_label) = execute_formatter(&md_spec, &root, "# raw\n", Some(&pre_cancel));
+        assert_eq!(pre_label, "biome");
+        match pre_res {
+            RunFormatterResult::Skipped(msg) => {
+                assert!(msg.contains("cancelled"), "unexpected cancel msg: {msg}");
+            }
+            RunFormatterResult::Formatted(_) => panic!("expected cancel skip without fallback"),
+        }
+        assert!(
+            !prettier_flag.exists(),
+            "prettier fallback must not run when pre-cancelled"
+        );
+
+        let live_cancel = CancellationToken::new();
+        let trigger_cancel = live_cancel.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger_cancel.cancel();
+        });
+        let (live_res, live_label) = execute_formatter_with_options(
+            &md_spec,
+            &root,
+            "# raw\n",
+            RunCommandOptions {
+                timeout: Duration::from_secs(5),
+                drain_timeout: Duration::from_millis(150),
+                cancel: Some(&live_cancel),
+            },
+        );
+        cancel_thread.join().expect("join cancel thread");
+        assert_eq!(live_label, "biome");
+        match live_res {
+            RunFormatterResult::Skipped(msg) => {
+                assert!(msg.contains("cancelled"), "unexpected cancel msg: {msg}");
+            }
+            RunFormatterResult::Formatted(_) => panic!("expected live cancel skip"),
+        }
+        assert!(
+            !prettier_flag.exists(),
+            "prettier fallback must not run after in-flight cancellation"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

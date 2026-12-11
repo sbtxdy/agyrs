@@ -122,7 +122,6 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
             if moved_to_hop
                 && plan.hunk_count == 0
                 && plan.restore_link.is_none()
-                && plan.restore_permissions.is_none()
                 && rename_with_retry(&hop, src).is_ok()
             {
                 return Ok(());

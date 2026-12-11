@@ -4,6 +4,7 @@ use crate::log_rules::{
     CargoTestResult, is_summary_line, is_unambiguous_test_pass_line, other_runner_test_count,
     parse_cargo_test_result_line, strip_benign_zero_counts,
 };
+use crate::root_cause::{NextestOutputSection, parse_nextest_output_header};
 use agyrs_core::budget::{enforce_char_and_byte_budget, slice_safe_chars, slice_utf8_bytes};
 use std::fmt::Write;
 
@@ -63,20 +64,6 @@ fn is_truncation_gap_line(trimmed: &str) -> bool {
         .is_some_and(|count| count.parse::<u64>().is_ok_and(|n| n > 0))
 }
 
-fn is_nextest_output_header(trimmed: &str) -> bool {
-    matches!(
-        trimmed,
-        "stdout ───"
-            | "stderr ───"
-            | "combined ───"
-            | "combined output ───"
-            | "stdout ---"
-            | "stderr ---"
-            | "combined ---"
-            | "combined output ---"
-    )
-}
-
 fn is_nextest_starting_line(trimmed: &str) -> bool {
     let Some(rest) = trimmed.strip_prefix("Starting ") else {
         return false;
@@ -116,8 +103,14 @@ pub(crate) fn prepare_passing_output(
     let mut fallback_lines: Vec<&str> = Vec::new();
     let mut has_gap = false;
 
+    enum NextestOutputMode {
+        None,
+        Indented,
+        Labeled,
+    }
+
     for &stream in streams {
-        let mut in_nextest_output = false;
+        let mut nextest_output = NextestOutputMode::None;
         for raw_line in stream.split('\n') {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
@@ -125,17 +118,30 @@ pub(crate) fn prepare_passing_output(
             }
             has_gap |= is_truncation_gap_line(trimmed);
             fallback_lines.push(trimmed);
-            if is_nextest_output_header(trimmed) {
-                in_nextest_output = true;
+            if let Some(section) = parse_nextest_output_header(trimmed) {
+                nextest_output = match section {
+                    NextestOutputSection::Anonymous => NextestOutputMode::Indented,
+                    NextestOutputSection::Labeled(_) => NextestOutputMode::Labeled,
+                };
                 continue;
             }
-            if in_nextest_output {
-                if is_nextest_runner_line(trimmed)
-                    || (!raw_line.starts_with("    ") && !raw_line.starts_with('\t'))
-                {
-                    in_nextest_output = false;
-                } else {
-                    continue;
+            match nextest_output {
+                NextestOutputMode::None => {}
+                NextestOutputMode::Indented => {
+                    if is_nextest_runner_line(trimmed)
+                        || (!raw_line.starts_with("    ") && !raw_line.starts_with('\t'))
+                    {
+                        nextest_output = NextestOutputMode::None;
+                    } else {
+                        continue;
+                    }
+                }
+                NextestOutputMode::Labeled => {
+                    if is_nextest_runner_line(trimmed) {
+                        nextest_output = NextestOutputMode::None;
+                    } else {
+                        continue;
+                    }
                 }
             }
             lines.push(trimmed);

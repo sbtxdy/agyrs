@@ -3,6 +3,7 @@
 //! Shared by standalone `agyrs verify` and `agyrs-edits` inline post-commit verification.
 
 mod compactor;
+mod line_budget;
 mod log_rules;
 mod passing;
 mod root_cause;

@@ -117,12 +117,15 @@ fn is_nextest_status_boundary(trimmed: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
-enum NextestOutputSection {
+pub(crate) enum NextestOutputSection {
     Anonymous,
     Labeled(String),
 }
 
-fn parse_nextest_output_header(trimmed: &str) -> Option<NextestOutputSection> {
+pub(crate) fn parse_nextest_output_header(trimmed: &str) -> Option<NextestOutputSection> {
+    if !trimmed.ends_with("──") && !trimmed.ends_with("--") {
+        return None;
+    }
     let stripped = trimmed
         .trim_start_matches(['─', '-'])
         .trim_end_matches(['─', '-'])
@@ -136,6 +139,9 @@ fn parse_nextest_output_header(trimmed: &str) -> Option<NextestOutputSection> {
         "stdout" | "stderr" | "combined" | "combined output"
     ) {
         return Some(NextestOutputSection::Anonymous);
+    }
+    if !trimmed.starts_with("──") && !trimmed.starts_with("--") {
+        return None;
     }
     for prefix in ["stdout:", "stderr:", "combined:", "combined output:"] {
         if lower.starts_with(prefix) {

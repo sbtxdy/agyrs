@@ -1022,7 +1022,7 @@ mod post_sync_test_hook {
         hooks().lock().remove(repo_root);
     }
 
-    pub(super) fn run(repo_root: &Path) -> Option<Key> {
+    pub(crate) fn run(repo_root: &Path) -> Option<Key> {
         let (hook, key) = hooks().lock().remove(repo_root)?;
         hook();
         Some(key)
@@ -1032,6 +1032,7 @@ mod post_sync_test_hook {
 #[cfg(test)]
 pub(crate) use post_sync_test_hook::{
     clear as clear_post_sync_hook, register as register_post_sync_hook,
+    run as run_post_sync_test_hook,
 };
 
 #[cfg(test)]

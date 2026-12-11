@@ -1,5 +1,13 @@
 use super::*;
 
+fn fold_lines_via_stream_folder(lines: &[String]) -> Vec<String> {
+    let mut folder = StreamGreenFolder::new();
+    for line in lines {
+        folder.push_line(line);
+    }
+    folder.finish()
+}
+
 fn reference_fail_lines(stdout: &str, stderr: &str) -> Vec<String> {
     let out = normalize_terminal_output(stdout);
     let err = normalize_terminal_output(stderr);
@@ -17,7 +25,7 @@ fn reference_fail_lines(stdout: &str, stderr: &str) -> Vec<String> {
         .filter(|l| !is_failure_noise_line(l))
         .cloned()
         .collect();
-    fold_green_build_phase_lines(if filtered.is_empty() {
+    fold_lines_via_stream_folder(if filtered.is_empty() {
         &split_lines
     } else {
         &filtered
@@ -73,6 +81,36 @@ fn streaming_failure_normalizer_matches_reference_across_edge_cases() {
         let got = normalize_and_fold_failure_lines(stdout, stderr);
         let expected = reference_fail_lines(stdout, stderr);
         assert_eq!(got, expected, "mismatch on case {idx}");
+        match idx {
+            4 => {
+                assert!(
+                    got.iter()
+                        .any(|l| l.contains("collapsed 12 build/pass lines")),
+                    "expected 12 leading ANSI compiling lines collapsed: {got:?}"
+                );
+                assert!(got.iter().any(|l| l == "error[E0308]: mismatched types"));
+            }
+            5 => {
+                assert!(
+                    got.iter().any(|l| l == "ok\ta")
+                        && !got.iter().any(|l| l.contains("collapsed")),
+                    "short green run must stay unfolded by anti-bloat guard: {got:?}"
+                );
+            }
+            6 => {
+                assert!(
+                    got.iter()
+                        .any(|l| l.contains("collapsed 4 build/pass lines")),
+                    "expected 4 long compiling lines collapsed: {got:?}"
+                );
+                assert_eq!(
+                    got.iter().filter(|l| l.trim().is_empty()).count(),
+                    2,
+                    "trailing blank lines after collapsed green run must remain: {got:?}"
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -229,7 +267,7 @@ fn is_failure_noise_line_filters_info_json_but_keeps_5xx_or_errors() {
 }
 
 #[test]
-fn fold_green_build_phase_lines_folds_long_green_runs_and_protects_tail() {
+fn stream_green_folder_folds_long_green_runs_and_protects_tail() {
     let mut lines: Vec<String> = (0..10)
         .map(|i| format!("   Compiling crate-{i} v0.1.0 (very long padding padding)"))
         .collect();
@@ -238,7 +276,7 @@ fn fold_green_build_phase_lines_folds_long_green_runs_and_protects_tail() {
         lines.push(format!("   Compiling tail-{i} v0.1.0"));
     }
 
-    let folded = fold_green_build_phase_lines(&lines);
+    let folded = fold_lines_via_stream_folder(&lines);
     assert!(
         folded
             .iter()
@@ -247,6 +285,23 @@ fn fold_green_build_phase_lines_folds_long_green_runs_and_protects_tail() {
     );
     assert!(folded.iter().any(|l| l.contains("mismatched types")));
     assert!(folded.iter().any(|l| l.contains("tail-14")));
+}
+
+#[test]
+fn is_test_runner_summary_line_matches_go_package_fail_lines() {
+    assert!(is_test_runner_summary_line(
+        "FAIL\tgithub.com/org/repo/pkg\t0.123s"
+    ));
+    assert!(is_test_runner_summary_line(
+        "FAIL\tgithub.com/org/repo/pkg [build failed]"
+    ));
+    assert!(is_test_runner_summary_line("FAIL\t./pkg\t(cached)"));
+    assert!(!is_test_runner_summary_line("FAIL"));
+    assert!(!is_test_runner_summary_line("FAIL\t"));
+    assert!(!is_test_runner_summary_line("FAIL src/app.test.ts"));
+    assert!(!is_test_runner_summary_line(
+        "        FAIL [   0.012s] my-crate suite::case"
+    ));
 }
 
 #[test]
@@ -396,7 +451,7 @@ fn folds_pytest_dot_and_nested_verbose_passes_while_preserving_failures() {
     lines.push("FAILED tests/test_bad.py::test_bad - AssertionError: expected 1 == 2".to_string());
     lines.push("1 failed, 52 passed in 0.84s".to_string());
 
-    let folded = fold_green_build_phase_lines(&lines);
+    let folded = fold_lines_via_stream_folder(&lines);
     assert!(
         folded
             .iter()

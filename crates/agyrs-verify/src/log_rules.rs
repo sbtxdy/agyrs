@@ -758,6 +758,9 @@ pub(crate) fn is_test_runner_summary_line(line: &str) -> bool {
         || trimmed.starts_with("ℹ tests ")
         || trimmed.starts_with("# fail ")
         || trimmed.starts_with("# tests ")
+        || trimmed
+            .strip_prefix("FAIL\t")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(char::is_whitespace))
         || (trimmed.starts_with("===") && trimmed.ends_with("===") && trimmed.contains(" failed"))
         || static_re!(r"^\d+\s+failed\b").is_match(trimmed)
 }
@@ -971,55 +974,6 @@ pub(crate) fn normalize_and_fold_failure_lines(stdout: &str, stderr: &str) -> Ve
         return fallback.finish();
     }
     folder.finish()
-}
-
-#[cfg(test)]
-pub fn fold_green_build_phase_lines(lines: &[String]) -> Vec<String> {
-    let foldable_end = lines.len().saturating_sub(PROTECTED_TAIL_LINES);
-    if foldable_end < MIN_FOLD_RUN_LINES {
-        return lines.to_vec();
-    }
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    while i < foldable_end {
-        if !is_green_build_or_pass_line(&lines[i]) {
-            out.push(lines[i].clone());
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut last_green = i;
-        let mut green_count = 1usize;
-        i += 1;
-        while i < foldable_end {
-            if is_green_build_or_pass_line(&lines[i]) {
-                last_green = i;
-                green_count += 1;
-            } else if !lines[i].trim().is_empty() {
-                break;
-            }
-            i += 1;
-        }
-        let run = &lines[start..=last_green];
-        if green_count >= MIN_FOLD_RUN_LINES {
-            let placeholder = format!(
-                "... (collapsed {} build/pass lines; last: {})",
-                run.len(),
-                format_last_collapsed_preview(&lines[last_green])
-            );
-            let orig_chars: usize =
-                run.iter().map(|l| l.chars().count()).sum::<usize>() + (run.len() - 1);
-            if placeholder.chars().count() < orig_chars {
-                out.push(placeholder);
-                i = last_green + 1;
-                continue;
-            }
-        }
-        out.extend_from_slice(run);
-        i = last_green + 1;
-    }
-    out.extend_from_slice(&lines[foldable_end..]);
-    out
 }
 
 #[cfg(test)]

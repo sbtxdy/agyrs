@@ -1,5 +1,10 @@
 //! Failure-line candidate compaction and budget-convergent command output rendering.
 
+use crate::line_budget::{
+    clamp_head, clip_tail, collect_narrow_tail, decimal_digits, fits, fold_oversized_line, gap_sep,
+    omitted_marker_len, pack_tail, render_indices, render_indices_with, rendered_indices_bytes,
+    rendered_indices_bytes_with,
+};
 use crate::log_rules::{
     FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line, is_test_runner_summary_line,
     mark_warning_section_lines, normalize_and_fold_failure_lines, normalize_terminal_output,
@@ -18,8 +23,7 @@ use crate::root_cause::{
 use crate::source_context::{extract_top_error_contexts, is_dependency_frame_line};
 use crate::template_fold::fold_repetitive_log_templates;
 use agyrs_core::budget::{
-    enforce_char_and_byte_budget, slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes,
-    slice_utf8_bytes_tail, truncate_head_tail_with_byte_notice,
+    enforce_char_and_byte_budget, truncate_head_tail_with_byte_notice,
     truncate_head_tail_with_char_notice,
 };
 use std::collections::BTreeSet;
@@ -94,221 +98,6 @@ impl PreparedCommandOutput {
                     })
             })
     }
-}
-
-fn fits(text: &str, max_chars: usize, max_bytes: usize) -> bool {
-    text.len() <= max_bytes && text.chars().count() <= max_chars
-}
-
-fn clip_head(text: &str, max_chars: usize, max_bytes: usize) -> &str {
-    slice_utf8_bytes(slice_safe_chars(text, max_chars), max_bytes)
-}
-
-fn clip_tail(text: &str, max_chars: usize, max_bytes: usize) -> &str {
-    slice_utf8_bytes_tail(slice_safe_chars_tail(text, max_chars), max_bytes)
-}
-
-fn clamp_head(text: String, max_chars: usize, max_bytes: usize) -> String {
-    if fits(&text, max_chars, max_bytes) {
-        text
-    } else {
-        clip_head(&text, max_chars, max_bytes).to_string()
-    }
-}
-
-fn decimal_digits(mut n: usize) -> usize {
-    let mut digits = 1usize;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
-}
-
-const OMITTED_PREFIX: &str = "... [truncated: ";
-const OMITTED_SUFFIX: &str = " lines omitted] ...";
-
-fn omitted_marker_len(omitted: usize) -> usize {
-    OMITTED_PREFIX.len() + decimal_digits(omitted) + OMITTED_SUFFIX.len()
-}
-
-fn gap_sep_len_with(prev: usize, next: usize, compact_gaps: bool) -> usize {
-    match next.saturating_sub(prev + 1) {
-        0 => 1,
-        omitted if !compact_gaps => omitted_marker_len(omitted) + 2,
-        _ => 5,
-    }
-}
-
-fn gap_sep_len(prev: usize, next: usize) -> usize {
-    gap_sep_len_with(prev, next, false)
-}
-
-fn omitted_marker(omitted: usize) -> String {
-    format!("{OMITTED_PREFIX}{omitted}{OMITTED_SUFFIX}")
-}
-
-fn gap_sep(prev: usize, next: usize) -> String {
-    match next.saturating_sub(prev + 1) {
-        0 => "\n".to_string(),
-        omitted => format!("\n{}\n", omitted_marker(omitted)),
-    }
-}
-
-fn rendered_indices_bytes_with(
-    lines: &[String],
-    indices: &[usize],
-    leading_omission: bool,
-    compact_gaps: bool,
-) -> usize {
-    let Some(&first) = indices.first() else {
-        return 0;
-    };
-    let mut total = if leading_omission && first > 0 {
-        omitted_marker_len(first) + 1
-    } else {
-        0
-    };
-    for (pos, &idx) in indices.iter().enumerate() {
-        if pos > 0 {
-            total += gap_sep_len_with(indices[pos - 1], idx, compact_gaps);
-        }
-        total += lines[idx].len();
-    }
-    total
-}
-
-fn rendered_indices_bytes(lines: &[String], indices: &[usize], leading_omission: bool) -> usize {
-    rendered_indices_bytes_with(lines, indices, leading_omission, false)
-}
-
-fn render_indices_with(
-    lines: &[String],
-    indices: &[usize],
-    leading_omission: bool,
-    compact_gaps: bool,
-) -> String {
-    let Some(&first) = indices.first() else {
-        return String::new();
-    };
-    let mut out = String::with_capacity(rendered_indices_bytes_with(
-        lines,
-        indices,
-        leading_omission,
-        compact_gaps,
-    ));
-    if leading_omission && first > 0 {
-        let _ = writeln!(out, "{OMITTED_PREFIX}{first}{OMITTED_SUFFIX}");
-    }
-    for (pos, &idx) in indices.iter().enumerate() {
-        if pos > 0 {
-            match idx.saturating_sub(indices[pos - 1] + 1) {
-                0 => out.push('\n'),
-                omitted if !compact_gaps => {
-                    let _ = writeln!(out, "\n{OMITTED_PREFIX}{omitted}{OMITTED_SUFFIX}");
-                }
-                _ => out.push_str("\n...\n"),
-            }
-        }
-        out.push_str(&lines[idx]);
-    }
-    out
-}
-
-fn render_indices(lines: &[String], indices: &[usize], leading_omission: bool) -> String {
-    render_indices_with(lines, indices, leading_omission, false)
-}
-
-fn pack_tail(
-    lines: &[String],
-    candidates: &[usize],
-    max_chars: usize,
-    max_bytes: usize,
-    leading_omission: bool,
-) -> Vec<usize> {
-    if max_chars == 0 || max_bytes == 0 {
-        return Vec::new();
-    }
-    let (mut chosen, mut used_c, mut used_b) = (Vec::new(), 0usize, 0usize);
-    for &idx in candidates.iter().rev() {
-        let sep = chosen.last().map_or(0, |&next| gap_sep_len(idx, next));
-        let hdr = if leading_omission && idx > 0 {
-            omitted_marker_len(idx) + 1
-        } else {
-            0
-        };
-        let add_c = lines[idx].chars().count() + sep;
-        let add_b = lines[idx].len() + sep;
-        if used_c + add_c + hdr > max_chars || used_b + add_b + hdr > max_bytes {
-            break;
-        }
-        chosen.push(idx);
-        used_c += add_c;
-        used_b += add_b;
-    }
-    chosen.reverse();
-    chosen
-}
-
-fn fold_oversized_line(line: &str, line_idx: usize, max_chars: usize, max_bytes: usize) -> String {
-    let prefix = (line_idx > 0)
-        .then(|| format!("{}\n", omitted_marker(line_idx)))
-        .filter(|p| max_chars.min(max_bytes) >= p.len() + 40)
-        .unwrap_or_default();
-    let (avail_c, avail_b) = (
-        max_chars.saturating_sub(prefix.len()),
-        max_bytes.saturating_sub(prefix.len()),
-    );
-    if fits(line, avail_c, avail_b) {
-        return format!("{prefix}{line}");
-    }
-    let min_avail = avail_c.min(avail_b);
-    if min_avail <= 7 {
-        return format!("{prefix}{}", clip_tail(line, avail_c, avail_b));
-    }
-    let line_chars = line.chars().count();
-    let full_len = format!(" ... [truncated: folded {line_chars} chars] ... ").len();
-    let (use_full, reserve, floor) = if min_avail >= full_len + 24 {
-        (true, full_len, 8)
-    } else {
-        (false, 5, 1)
-    };
-    let (cap_c, cap_b) = (avail_c - reserve, avail_b - reserve);
-    let head = clip_head(
-        line,
-        (cap_c.saturating_mul(28) / 100).max(floor),
-        (cap_b.saturating_mul(28) / 100).max(floor),
-    );
-    let tail = clip_tail(
-        line,
-        cap_c.saturating_sub(head.chars().count()),
-        cap_b.saturating_sub(head.len()),
-    );
-    if use_full {
-        let omitted = line_chars
-            .saturating_sub(head.chars().count() + tail.chars().count())
-            .max(1);
-        format!("{prefix}{head} ... [truncated: folded {omitted} chars] ... {tail}")
-    } else {
-        format!("{prefix}{head} ... {tail}")
-    }
-}
-
-fn collect_narrow_tail(lines: &[String], max_bytes: usize) -> String {
-    let mut rev_chunks: Vec<&str> = Vec::new();
-    let mut acc = 0usize;
-    for line in lines.iter().rev() {
-        if !rev_chunks.is_empty() {
-            acc += 1;
-        }
-        rev_chunks.push(line.as_str());
-        acc += line.len();
-        if acc >= max_bytes {
-            break;
-        }
-    }
-    rev_chunks.reverse();
-    rev_chunks.join("\n")
 }
 
 fn select_preferred_frame(
@@ -497,6 +286,201 @@ fn try_pack_with_extras(
     Some(best)
 }
 
+const TIGHT_OMIT_PREFIX: &str = "... (+";
+const TIGHT_OMIT_SUFFIX: &str = " more diagnostics omitted)";
+
+fn tight_omit_len(omitted: usize) -> usize {
+    TIGHT_OMIT_PREFIX.len() + decimal_digits(omitted) + TIGHT_OMIT_SUFFIX.len()
+}
+
+fn line_metrics(line: &str) -> (usize, usize) {
+    (line.chars().count(), line.len())
+}
+
+fn render_tight_headers(
+    lines: &[String],
+    headers: &[usize],
+    head_count: usize,
+    tail_count: usize,
+    head_anchors: &[usize],
+    tail_anchors: &[usize],
+) -> String {
+    let mut out = String::new();
+    let push_line = |buf: &mut String, s: &str| {
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(s);
+    };
+    for &idx in head_anchors {
+        push_line(&mut out, &lines[idx]);
+    }
+    for &idx in &headers[..head_count] {
+        push_line(&mut out, &lines[idx]);
+    }
+    let omitted = headers.len().saturating_sub(head_count + tail_count);
+    if omitted > 0 {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = write!(out, "{TIGHT_OMIT_PREFIX}{omitted}{TIGHT_OMIT_SUFFIX}");
+    }
+    for &idx in &headers[headers.len() - tail_count..] {
+        push_line(&mut out, &lines[idx]);
+    }
+    for &idx in tail_anchors {
+        push_line(&mut out, &lines[idx]);
+    }
+    out
+}
+
+fn try_pack_tight_headers(
+    lines: &[String],
+    headers: &[usize],
+    head_anchors: &[usize],
+    tail_anchors: &[usize],
+    max_chars: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let n = headers.len();
+    if n < 2 {
+        return None;
+    }
+    let mut anchor_count = 0usize;
+    let mut anchor_c = 0usize;
+    let mut anchor_b = 0usize;
+    for &idx in head_anchors.iter().chain(tail_anchors.iter()) {
+        let (c, b) = line_metrics(&lines[idx]);
+        anchor_count += 1;
+        anchor_c += c;
+        anchor_b += b;
+    }
+
+    let total_fits = |hc: usize, tc: usize, hdr_c: usize, hdr_b: usize| -> bool {
+        let omitted = n - hc - tc;
+        let has_omit = usize::from(omitted > 0);
+        let omit_len = if omitted > 0 {
+            tight_omit_len(omitted)
+        } else {
+            0
+        };
+        let line_count = anchor_count + hc + tc + has_omit;
+        let seps = line_count.saturating_sub(1);
+        anchor_c + hdr_c + omit_len + seps <= max_chars
+            && anchor_b + hdr_b + omit_len + seps <= max_bytes
+    };
+
+    let (first_c, first_b) = line_metrics(&lines[headers[0]]);
+    let (last_c, last_b) = line_metrics(&lines[headers[n - 1]]);
+
+    let (mut head, mut tail, mut hdr_c, mut hdr_b) =
+        if total_fits(1, 1, first_c + last_c, first_b + last_b) {
+            (1usize, 1usize, first_c + last_c, first_b + last_b)
+        } else if total_fits(1, 0, first_c, first_b) {
+            (1usize, 0usize, first_c, first_b)
+        } else if total_fits(0, 1, last_c, last_b) {
+            (0usize, 1usize, last_c, last_b)
+        } else {
+            return None;
+        };
+
+    while head + tail < n {
+        let sides = if head <= tail {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        let mut added = false;
+        for take_head in sides {
+            let idx = if take_head {
+                headers[head]
+            } else {
+                headers[n - 1 - tail]
+            };
+            let (c, b) = line_metrics(&lines[idx]);
+            let (next_h, next_t) = if take_head {
+                (head + 1, tail)
+            } else {
+                (head, tail + 1)
+            };
+            if total_fits(next_h, next_t, hdr_c + c, hdr_b + b) {
+                head = next_h;
+                tail = next_t;
+                hdr_c += c;
+                hdr_b += b;
+                added = true;
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    if head + tail < 2 {
+        return None;
+    }
+
+    let rendered = render_tight_headers(lines, headers, head, tail, head_anchors, tail_anchors);
+    fits(&rendered, max_chars, max_bytes).then_some(rendered)
+}
+
+fn pack_tight_diagnostic_headers(
+    lines: &[String],
+    slots: &[BlockSlots],
+    last_block_end: usize,
+    essential_anchors: &BTreeSet<usize>,
+    trailing_root: &BTreeSet<usize>,
+    budget: (usize, usize),
+) -> Option<String> {
+    if slots.len() < 2 {
+        return None;
+    }
+    let (max_chars, max_bytes) = budget;
+    let headers: Vec<usize> = slots.iter().map(|s| s.header).collect();
+    let header_set: BTreeSet<usize> = headers.iter().copied().collect();
+    let first_block_start = headers[0];
+
+    let head_anchors: Vec<usize> = essential_anchors
+        .iter()
+        .copied()
+        .filter(|&idx| idx < first_block_start && !header_set.contains(&idx))
+        .collect();
+    let tail_essential: Vec<usize> = essential_anchors
+        .iter()
+        .copied()
+        .filter(|&idx| idx >= last_block_end && !header_set.contains(&idx))
+        .collect();
+    let tail_full: Vec<usize> = essential_anchors
+        .iter()
+        .chain(trailing_root.iter())
+        .copied()
+        .filter(|&idx| idx >= last_block_end && !header_set.contains(&idx))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let final_tail = &tail_essential[tail_essential.len().saturating_sub(1)..];
+    let empty: &[usize] = &[];
+
+    let tiers: [(&[usize], &[usize]); 4] = [
+        (head_anchors.as_slice(), tail_full.as_slice()),
+        (head_anchors.as_slice(), tail_essential.as_slice()),
+        (empty, final_tail),
+        (empty, empty),
+    ];
+    for (i, &(ha, ta)) in tiers.iter().enumerate() {
+        if i > 0 && tiers[..i].contains(&(ha, ta)) {
+            continue;
+        }
+        if let Some(rendered) =
+            try_pack_tight_headers(lines, &headers, ha, ta, max_chars, max_bytes)
+        {
+            return Some(rendered);
+        }
+    }
+    None
+}
+
 fn pack_diagnostic_headers(
     lines: &[String],
     blocks: &[crate::root_cause::Diagnostic],
@@ -611,7 +595,16 @@ fn pack_diagnostic_headers(
             return Some(rendered);
         }
     }
-    None
+    // Stage 5 (tight-budget fallback): preserve outer summary anchors and pack as many
+    // head/tail independent diagnostic headers as fit with an explicit omission marker.
+    pack_tight_diagnostic_headers(
+        lines,
+        &slots,
+        end,
+        &essential_anchors,
+        &trailing_root,
+        (max_chars, max_bytes),
+    )
 }
 
 #[cfg(test)]
@@ -685,13 +678,16 @@ fn compact_failure_lines_with_cwd(
         }
     }
 
-    // When the rich compiler windows cannot all fit, keep each independent diagnostic
-    // with its primary location and suggested repairs before spending space on excerpts.
+    // When the rich diagnostic windows cannot all fit, keep each independent diagnostic
+    // (including multi-error single-line compiler logs) with its primary location and
+    // suggested repairs before spending space on excerpts or falling back to 2-zone truncation.
     let blocks = diagnostics(lines);
-    if blocks.iter().any(|b| {
-        b.kind == DiagnosticKind::Traceback || is_hint(&lines[b.start]) || b.end > b.start + 1
-    }) && let Some(compact) =
-        pack_diagnostic_headers(lines, &blocks, &in_warning, max_chars, max_bytes, cwd)
+    if (blocks.len() > 1
+        || blocks.iter().any(|b| {
+            b.kind == DiagnosticKind::Traceback || is_hint(&lines[b.start]) || b.end > b.start + 1
+        }))
+        && let Some(compact) =
+            pack_diagnostic_headers(lines, &blocks, &in_warning, max_chars, max_bytes, cwd)
     {
         return compact;
     }
@@ -990,6 +986,7 @@ pub fn render_prepared_to_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line_budget::{gap_sep_len, omitted_marker};
 
     #[test]
     fn fatal_exit_code_descriptions_cover_unix_and_windows_crashes() {
@@ -2230,5 +2227,221 @@ mod tests {
             3,
             "trailing recap list must not inflate failure headers:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn pack_diagnostic_headers_trims_many_blocks_head_tail_under_tight_budget() {
+        let mut lines = Vec::new();
+        for i in 1..=20 {
+            lines.push(format!(
+                "error[E0425]: cannot find value `missing_ident_{i:02}` in this scope"
+            ));
+            lines.push(format!("  --> src/mod_{i:02}.rs:{}:9", i * 10));
+            lines.push("   |".to_string());
+            lines.push(format!("{:>3} |     let v = missing_ident_{i:02};", i * 10));
+            lines.push("   |             ^^^^^^^^^^^^^^^^ not found in this scope".to_string());
+        }
+        lines.push("error: could not compile `demo` due to 20 previous errors".to_string());
+
+        let out = compact_failure_lines(&lines, 900, 900);
+        assert!(out.len() <= 900, "bytes={}\n{out}", out.len());
+        assert!(
+            out.chars().count() <= 900,
+            "chars={}\n{out}",
+            out.chars().count()
+        );
+        assert!(
+            !out.contains("... [truncated:"),
+            "must not fall back to 2-zone truncation:\n{out}"
+        );
+        assert!(
+            out.contains("more diagnostics omitted"),
+            "missing tight-budget omission marker:\n{out}"
+        );
+        for needle in [
+            "missing_ident_01",
+            "missing_ident_02",
+            "missing_ident_03",
+            "missing_ident_18",
+            "missing_ident_19",
+            "missing_ident_20",
+            "error: could not compile `demo` due to 20 previous errors",
+        ] {
+            assert!(out.contains(needle), "missing {needle}:\n{out}");
+        }
+
+        // Extreme tiny budget where not even 2 headers fit still strictly obeys budget.
+        let tiny = compact_failure_lines(&lines, 120, 120);
+        assert!(tiny.len() <= 120, "bytes={}\n{tiny}", tiny.len());
+        assert!(
+            tiny.chars().count() <= 120,
+            "chars={}\n{tiny}",
+            tiny.chars().count()
+        );
+    }
+
+    #[test]
+    fn pack_diagnostic_headers_handles_many_single_line_tsc_errors_under_tight_budget() {
+        let mut ts_log = String::new();
+        for i in 1..=20 {
+            let _ = writeln!(
+                ts_log,
+                "src/module_{i:02}.ts({i},5): error TS2322: Type 'string' is not assignable to type 'Target{i:02}'."
+            );
+        }
+        let prepared = prepare_compact_command_output("", &ts_log, Some(2), false, None);
+        assert_eq!(prepared.kind, PreparedKind::FailLines);
+
+        let rendered = render_prepared_to_bytes(&prepared, 900, 900);
+        assert!(
+            rendered.len() <= 900,
+            "bytes={}\n{rendered}",
+            rendered.len()
+        );
+        assert!(
+            rendered.chars().count() <= 900,
+            "chars={}\n{rendered}",
+            rendered.chars().count()
+        );
+        assert!(
+            !rendered.contains("... [truncated:"),
+            "single-line tsc errors should use header packing instead of 2-zone truncation:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("more diagnostics omitted"),
+            "missing diagnostic omission marker:\n{rendered}"
+        );
+        for needle in [
+            "src/module_01.ts(1,5)",
+            "src/module_02.ts(2,5)",
+            "src/module_03.ts(3,5)",
+            "src/module_04.ts(4,5)",
+            "src/module_18.ts(18,5)",
+            "src/module_19.ts(19,5)",
+            "src/module_20.ts(20,5)",
+        ] {
+            assert!(rendered.contains(needle), "missing {needle}:\n{rendered}");
+        }
+        assert_eq!(
+            rendered.matches("src/module_20.ts(20,5)").count(),
+            1,
+            "final single-line error must not be duplicated:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn nextest_passing_summary_skips_labeled_stdout_and_stderr_warnings() {
+        let mut log = String::new();
+        for i in 0..22 {
+            let _ = writeln!(log, "   Compiling dep_{i} v0.1.0");
+        }
+        log.push_str(concat!(
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.85s\n",
+            "────────────\n",
+            " Nextest run ID 12345678-1234-1234-1234-1234567890ab with nextest profile: default\n",
+            "    Starting 3 tests across 1 binary\n",
+            "        PASS [   0.010s] (1/3) pkg::test_ok\n",
+            "─── STDOUT: pkg::test_ok ───\n",
+            "warning: mock log\n",
+            "    warning: indented mock stdout\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "─── STDERR: pkg::test_ok ───\n",
+            "warning: mock stderr log\n",
+            "        PASS [   0.008s] (2/3) pkg::test_ascii\n",
+            "--- STDOUT: pkg::test_ascii ---\n",
+            "warning: ascii labeled mock log\n",
+            "        PASS [   0.006s] (3/3) pkg::test_combined\n",
+            "─── COMBINED OUTPUT: pkg::test_combined ───\n",
+            "warning: combined mock log\n",
+            "────────────\n",
+            "     Summary [   0.042s] 3 tests run: 3 passed, 0 skipped\n",
+        ));
+
+        let prepared = prepare_compact_command_output(&log, "", Some(0), false, None);
+        assert_eq!(prepared.kind, PreparedKind::PassSummary);
+        let rendered = render_prepared_to_bytes(&prepared, 4_000, 9_600);
+        assert!(
+            rendered.contains("Summary [   0.042s] 3 tests run: 3 passed, 0 skipped"),
+            "missing nextest summary:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("mock log") && !rendered.contains("mock stderr"),
+            "captured labeled nextest output leaked into passing summary:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Warning (1):") && !rendered.contains("Warnings ("),
+            "captured warning under labeled nextest header polluted warning banner:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("targets:"),
+            "captured test result under labeled nextest header leaked into cargo targets:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn go_test_multi_package_fail_lines_survive_stage2_tight_budget() {
+        let mut log = String::new();
+        let verbs = ["boot", "dial", "auth", "read", "parse", "write", "flush"];
+        for (pkg, test_name, line_no, code) in [
+            ("alpha", "TestAlpha", 18, 500),
+            ("beta", "TestBeta", 29, 403),
+            ("gamma", "TestGamma", 44, 404),
+        ] {
+            let _ = writeln!(log, "=== RUN   {test_name}");
+            let _ = writeln!(log, "--- FAIL: {test_name} (0.01s)");
+            for i in 0..16 {
+                let _ = writeln!(
+                    log,
+                    "    {} {pkg} trace #{i:02} {}",
+                    verbs[i % verbs.len()],
+                    "p".repeat(42)
+                );
+            }
+            let _ = writeln!(
+                log,
+                "    {pkg}_test.go:{line_no}: unexpected {pkg} status {code} want 200"
+            );
+            let _ = writeln!(
+                log,
+                "    Error Trace: /repo/pkg/{pkg}/{pkg}_test.go:{line_no}"
+            );
+            let _ = writeln!(log, "FAIL");
+            let _ = writeln!(log, "FAIL\tgithub.com/org/repo/pkg/{pkg}\t0.012s");
+        }
+
+        let prepared = prepare_compact_command_output(&log, "", Some(1), false, None);
+        assert_eq!(prepared.kind, PreparedKind::FailLines);
+        // Tight budget forces Stage 2 (`(2, true)`) packing while keeping all package FAIL lines.
+        let rendered = render_prepared_to_bytes(&prepared, 470, 470);
+        assert!(
+            rendered.len() <= 470,
+            "bytes={}\n{rendered}",
+            rendered.len()
+        );
+        assert!(
+            rendered.chars().count() <= 470,
+            "chars={}\n{rendered}",
+            rendered.chars().count()
+        );
+        assert!(
+            !rendered.contains("Error Trace:") && !rendered.contains("more diagnostics omitted"),
+            "expected Stage 2 packing rather than Stage 1 or Stage 5:\n{rendered}"
+        );
+        for needle in [
+            "--- FAIL: TestAlpha (0.01s)",
+            "alpha_test.go:18",
+            "--- FAIL: TestBeta (0.01s)",
+            "beta_test.go:29",
+            "--- FAIL: TestGamma (0.01s)",
+            "gamma_test.go:44",
+            "FAIL\tgithub.com/org/repo/pkg/alpha\t0.012s",
+            "FAIL\tgithub.com/org/repo/pkg/beta\t0.012s",
+            "FAIL\tgithub.com/org/repo/pkg/gamma\t0.012s",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "Stage 2 tight budget dropped {needle}:\n{rendered}"
+            );
+        }
     }
 }

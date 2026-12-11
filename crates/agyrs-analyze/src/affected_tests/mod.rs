@@ -3,8 +3,8 @@ mod commands;
 
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start, reverse_dependents};
 use crate::workspace_io::{
-    DualBudget, compute_analyze_budget, read_bounded_text, resolve_canonical_paths,
-    validate_checked_cwd, validate_request_paths, walk_repo_files,
+    DualBudget, append_omitted_footer, compute_analyze_budget, read_bounded_text,
+    resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::lang::{named_js_test, test_base};
 use agyrs_core::paths::rel_posix_under;
@@ -229,6 +229,24 @@ pub(crate) fn rust_source_has_tests(source: &str) -> bool {
 fn rust_has_tests(root: &Path, rel: &str) -> bool {
     read_bounded_text(&root.join(rel), 2 * 1024 * 1024)
         .is_some_and(|text| rust_source_has_tests(&text))
+}
+
+fn push_truncated_first_line(out: &mut String, line: &str, budget: DualBudget) -> bool {
+    const SUFFIX: &str = "...";
+    let rem = budget.sub(out);
+    if rem.chars <= SUFFIX.len() + 1 || rem.bytes <= SUFFIX.len() + 1 {
+        return false;
+    }
+    let max_chars = rem.chars - SUFFIX.len();
+    let max_bytes = rem.bytes - SUFFIX.len();
+    let by_chars = agyrs_core::budget::slice_safe_chars(line, max_chars);
+    let prefix = agyrs_core::budget::slice_utf8_bytes(by_chars, max_bytes);
+    if prefix.len() <= 1 {
+        return false;
+    }
+    out.push_str(prefix);
+    out.push_str(SUFFIX);
+    true
 }
 
 pub(crate) fn suggest(
@@ -516,14 +534,36 @@ pub(crate) fn suggest(
     ranked.sort_by(|(cmd_a, a), (cmd_b, b)| a.cmp(b).then_with(|| cmd_a.cmp(cmd_b)));
     let header = "Suggested Checks (run each command from the workspace root)";
     let mut out = String::from(header);
-    for (cmd, reason) in ranked.into_iter().take(6) {
-        let line = format!("\n- [{}] {} — {}", reason.evidence.label(), cmd, reason.why);
-        if budget.fits_joined(&out, "", &line) {
-            out.push_str(&line);
-        }
-    }
-    if out == header {
+    if ranked.is_empty() {
         out.push_str("\nNo matching test command found within the scan and output limits.");
+        return agyrs_core::budget::enforce_char_and_byte_budget(&out, budget.chars, budget.bytes);
+    }
+    let top: Vec<_> = ranked.into_iter().take(6).collect();
+    let mut shown = 0usize;
+    for (idx, (cmd, reason)) in top.iter().enumerate() {
+        let full = format!("\n- [{}] {} — {}", reason.evidence.label(), cmd, reason.why);
+        if budget.fits_joined(&out, "", &full) {
+            out.push_str(&full);
+            shown += 1;
+            continue;
+        }
+        let compact = format!("\n- [{}] {}", reason.evidence.label(), cmd);
+        if budget.fits_joined(&out, "", &compact) {
+            out.push_str(&compact);
+            shown += 1;
+            continue;
+        }
+        if idx == 0 && push_truncated_first_line(&mut out, &compact, budget) {
+            shown += 1;
+        }
+        break;
+    }
+    let omitted = top.len().saturating_sub(shown);
+    if omitted > 0 {
+        let noun = if omitted == 1 { "check" } else { "checks" };
+        let footer = format!("\n... (+{omitted} more {noun} omitted)");
+        let short_footer = format!("\n... (+{omitted} more)");
+        append_omitted_footer(&mut out, budget, &footer, &short_footer);
     }
     agyrs_core::budget::enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
 }

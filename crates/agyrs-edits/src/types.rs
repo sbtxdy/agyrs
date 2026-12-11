@@ -1,5 +1,4 @@
 use agyrs_core::ToolOutput;
-use std::fs::Permissions;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -377,7 +376,6 @@ pub(crate) struct PlannedWrite {
     pub(crate) new_bytes: Vec<u8>,
     /// File entry to restore if a checkpoint captured a symbolic link.
     pub(crate) restore_link: Option<PathBuf>,
-    pub(crate) restore_permissions: Option<Permissions>,
     pub(crate) hunk_count: usize,
     pub(crate) line_delta: isize,
     pub(crate) replace_symlink_entry: bool,
@@ -405,7 +403,6 @@ impl PlannedWrite {
             source: DiskSnapshot::Absent,
             new_bytes: Vec::new(),
             restore_link: None,
-            restore_permissions: None,
             hunk_count: 0,
             line_delta: 0,
             replace_symlink_entry: false,

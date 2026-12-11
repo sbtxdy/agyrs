@@ -1,6 +1,7 @@
 //! `dep_graph`: Zero-LSP static import/reverse-dependency graph and cycle detection.
 
 pub(crate) mod cache;
+mod cache_state;
 mod format;
 pub(crate) mod graph;
 mod query;
@@ -198,6 +199,41 @@ pub(crate) fn cargo_workspace_lists_member(
     })
 }
 
+pub(crate) fn cargo_workspace_excludes_member(
+    workspace_dir: &Path,
+    member_dir: &Path,
+    excludes: &[String],
+) -> bool {
+    let Some(rel) = rel_posix_under(workspace_dir, member_dir) else {
+        return false;
+    };
+    if rel.is_empty() {
+        return false;
+    }
+    excludes.iter().any(|raw| {
+        let normalized = raw.trim().replace('\\', "/");
+        let mut pat = normalized.as_str();
+        while let Some(stripped) = pat.strip_prefix("./") {
+            pat = stripped;
+        }
+        let pat = pat.trim_matches('/');
+        if pat.is_empty() {
+            return false;
+        }
+        if is_posix_path_in_dir(&rel, pat) {
+            return true;
+        }
+        let nested_pat = format!("{pat}/**");
+        [pat, nested_pat.as_str()].into_iter().any(|p| {
+            globset::GlobBuilder::new(p)
+                .literal_separator(true)
+                .build()
+                .ok()
+                .is_some_and(|g| g.compile_matcher().is_match(&rel))
+        })
+    })
+}
+
 fn find_enclosing_cargo_workspace(
     canon_member: &Path,
     is_allowed_dir: &impl Fn(&Path) -> bool,
@@ -218,6 +254,7 @@ fn find_enclosing_cargo_workspace(
             if info.is_workspace
                 && all_targets_under(dir)
                 && cargo_workspace_lists_member(dir, canon_member, &info.workspace_members)
+                && !cargo_workspace_excludes_member(dir, canon_member, &info.workspace_exclude)
             {
                 return Some(dir.to_path_buf());
             }

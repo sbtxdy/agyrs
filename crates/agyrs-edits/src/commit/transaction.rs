@@ -694,7 +694,7 @@ where
                     plan_idx: idx,
                     backup_path: Some(hop),
                 });
-            } else if plan.hunk_count > 0 || plan.restore_permissions.is_some() {
+            } else if plan.hunk_count > 0 {
                 let dst = AtomicSwapTarget {
                     target: dest,
                     restore_target: dest,
@@ -718,9 +718,6 @@ where
                     plan_idx: idx,
                     backup_path: Some(hop),
                 });
-                if let Some(ref perms) = plan.restore_permissions {
-                    fs::set_permissions(to_windows_io_path(dest).as_ref(), perms.clone())?;
-                }
             } else {
                 if let Err(err) = rename_with_retry(&hop, dest) {
                     undo_rename_or_record(
@@ -811,18 +808,11 @@ where
                 plan_idx: idx,
                 backup_path: dest_bak,
             });
-            if dest_symlink.is_none()
-                && let Some(ref perms) = plan.restore_permissions
-            {
-                fs::set_permissions(to_windows_io_path(dest).as_ref(), perms.clone())?;
-            }
         }
 
         if parallel_writes
             && writes.len() >= 2
-            && writes.iter().all(|i| {
-                plans[*i].restore_link.is_none() && plans[*i].restore_permissions.is_none()
-            })
+            && writes.iter().all(|i| plans[*i].restore_link.is_none())
         {
             commit_parallel_writes(
                 plans,
@@ -874,14 +864,6 @@ where
                     plan_idx: idx,
                     backup_path: outcome.backup_path,
                 });
-                if plan.restore_link.is_none()
-                    && let Some(ref perms) = plan.restore_permissions
-                {
-                    fs::set_permissions(
-                        to_windows_io_path(&plan.write_target_path).as_ref(),
-                        perms.clone(),
-                    )?;
-                }
             }
         }
 

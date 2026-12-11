@@ -1221,3 +1221,400 @@ async fn dep_graph_cache_falls_back_to_disk_for_explicit_gitignored_or_hidden_su
         cached_keys.files
     );
 }
+
+#[tokio::test]
+async fn dep_graph_watcher_active_verifies_disk_fingerprints_across_deps_rdeps_and_both() {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
+    use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    struct WatchedCleanup {
+        hook_key: Option<PathBuf>,
+        repo: Option<Arc<RepoHandle>>,
+        ws: TempDirGuard,
+    }
+    impl Drop for WatchedCleanup {
+        fn drop(&mut self) {
+            if let Some(ref key) = self.hook_key {
+                crate::diff_impact::clear_post_sync_hook(key);
+            }
+            if let Some(ref repo) = self.repo {
+                repo.stop_watcher();
+            }
+        }
+    }
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    let mut guard = WatchedCleanup {
+        hook_key: None,
+        repo: None,
+        ws: TempDirGuard::watched("dep-graph-watcher-freshness"),
+    };
+    run_git_sync(guard.ws.path(), &["init", "-q"]);
+    guard.ws.write(
+        "src/a.ts",
+        "import { b } from './b';\nexport const a = b;\n",
+    );
+    guard.ws.write("src/b.ts", "export const b = 1;\n");
+    guard.ws.write("src/c.ts", "export const c = 2;\n");
+    guard.ws.write("src/d.ts", "export const d = 3;\n");
+    guard.ws.write("src/e.ts", "export const e = 4;\n");
+
+    let repo = engine.get_or_create_repo(guard.ws.path());
+    let repo_root = repo.root().to_path_buf();
+    guard.hook_key = Some(repo_root.clone());
+    guard.repo = Some(Arc::clone(&repo));
+
+    repo.sync_if_needed(true);
+    {
+        let st = repo.read_state();
+        assert!(
+            st.watcher_active,
+            "real OS watcher must be active outside std::env::temp_dir()"
+        );
+        let &idx = st.path_to_idx.get("src/a.ts").expect("src/a.ts indexed");
+        assert!(
+            st.files[idx].text.is_some(),
+            "RAM text must be populated to verify stale RAM is bypassed"
+        );
+    }
+
+    let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+    let a_path = guard.ws.path().join("src/a.ts");
+    let d_path = guard.ws.path().join("src/d.ts");
+
+    // 1. `Deps`: warm cache + `rendered_cache`, then overwrite `src/a.ts` after `sync_if_needed`.
+    let deps_warm = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "deps" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !deps_warm.is_error
+            && deps_warm.text.contains("src/b.ts")
+            && !deps_warm.text.contains("src/c.ts"),
+        "{}",
+        deps_warm.text
+    );
+    assert!(
+        cache_ext.debug_edge_keys().rendered_cache_len >= 1,
+        "warm Deps query must populate rendered_cache"
+    );
+
+    let a_for_deps = a_path.clone();
+    let _ = crate::diff_impact::register_post_sync_hook(repo_root.clone(), move || {
+        std::fs::write(
+            &a_for_deps,
+            "// post-sync deps update\nimport { c } from './c';\nexport const a = c;\n",
+        )
+        .expect("write src/a.ts for Deps");
+    });
+    let deps_fresh = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "deps" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !deps_fresh.is_error
+            && deps_fresh.text.contains("src/c.ts")
+            && !deps_fresh.text.contains("src/b.ts"),
+        "watcher_active Deps must ignore stale rendered_cache and RAM text:\n{}",
+        deps_fresh.text
+    );
+
+    // 2. `Rdeps`: sync cleanly, warm full graph + `rendered_cache`, then edit `src/a.ts` post-sync.
+    engine.invalidate_paths(std::slice::from_ref(&a_path));
+    repo.sync_if_needed(true);
+    let rdeps_c_warm = run_dep_graph(
+        json!({ "paths": ["src/c.ts"], "direction": "rdeps" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !rdeps_c_warm.is_error && rdeps_c_warm.text.contains("src/a.ts"),
+        "{}",
+        rdeps_c_warm.text
+    );
+    let rdeps_d_warm = run_dep_graph(
+        json!({ "paths": ["src/d.ts"], "direction": "rdeps" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !rdeps_d_warm.is_error && !rdeps_d_warm.text.contains("src/a.ts"),
+        "{}",
+        rdeps_d_warm.text
+    );
+    assert!(
+        cache_ext.debug_edge_keys().rendered_cache_len >= 1,
+        "warm Rdeps queries must populate rendered_cache"
+    );
+
+    let a_for_rdeps = a_path.clone();
+    let _ = crate::diff_impact::register_post_sync_hook(repo_root.clone(), move || {
+        std::fs::write(
+            &a_for_rdeps,
+            "// post-sync rdeps update with more bytes\nimport { d } from './d';\nexport const a = d;\n",
+        )
+        .expect("write src/a.ts for Rdeps");
+    });
+    let rdeps_d_fresh = run_dep_graph(
+        json!({ "paths": ["src/d.ts"], "direction": "rdeps" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !rdeps_d_fresh.is_error && rdeps_d_fresh.text.contains("src/a.ts"),
+        "watcher_active Rdeps must immediately surface new reverse edge:\n{}",
+        rdeps_d_fresh.text
+    );
+    let rdeps_c_fresh = run_dep_graph(
+        json!({ "paths": ["src/c.ts"], "direction": "rdeps" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !rdeps_c_fresh.is_error && !rdeps_c_fresh.text.contains("src/a.ts"),
+        "watcher_active Rdeps must immediately drop removed reverse edge:\n{}",
+        rdeps_c_fresh.text
+    );
+
+    // 3. `Both`: sync cleanly, warm `Both` + `rendered_cache`, then edit `src/a.ts` and delete `src/d.ts`.
+    engine.invalidate_paths(std::slice::from_ref(&a_path));
+    repo.sync_if_needed(true);
+    let both_warm = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "both" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !both_warm.is_error
+            && both_warm.text.contains("src/d.ts")
+            && !both_warm.text.contains("src/e.ts"),
+        "{}",
+        both_warm.text
+    );
+
+    let _ = crate::diff_impact::register_post_sync_hook(repo_root, move || {
+        std::fs::remove_file(&d_path).expect("delete src/d.ts");
+        std::fs::write(
+            &a_path,
+            "// post-sync both update with extra padding bytes\nimport { e } from './e';\nexport const a = e;\n",
+        )
+        .expect("write src/a.ts for Both");
+    });
+    let both_fresh = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "both" }),
+        guard.ws.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(
+        !both_fresh.is_error
+            && both_fresh.text.contains("src/e.ts")
+            && !both_fresh.text.contains("src/d.ts"),
+        "watcher_active Both must immediately reflect post-sync edit and deletion:\n{}",
+        both_fresh.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_watcher_active_detects_post_sync_manifest_edit() {
+    use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    struct WatchedCleanup {
+        hook_key: Option<PathBuf>,
+        repo: Option<Arc<RepoHandle>>,
+        ws: TempDirGuard,
+    }
+    impl Drop for WatchedCleanup {
+        fn drop(&mut self) {
+            if let Some(ref key) = self.hook_key {
+                crate::diff_impact::clear_post_sync_hook(key);
+            }
+            if let Some(ref repo) = self.repo {
+                repo.stop_watcher();
+            }
+        }
+    }
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    let mut guard = WatchedCleanup {
+        hook_key: None,
+        repo: None,
+        ws: TempDirGuard::watched("dep-graph-watcher-manifest"),
+    };
+    run_git_sync(guard.ws.path(), &["init", "-q"]);
+    guard.ws.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/app\", \"crates/lib_v1\"]\n",
+    );
+    guard.ws.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    guard.ws.write(
+        "crates/app/src/lib.rs",
+        "use shared_api::value;\npub fn run() -> i32 { value() }\n",
+    );
+    guard.ws.write(
+        "crates/lib_v1/Cargo.toml",
+        "[package]\nname = \"lib-v1\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"shared_api\"\npath = \"src/v1.rs\"\n",
+    );
+    guard
+        .ws
+        .write("crates/lib_v1/src/v1.rs", "pub fn value() -> i32 { 1 }\n");
+    guard
+        .ws
+        .write("crates/lib_v1/src/v2.rs", "pub fn value() -> i32 { 2 }\n");
+
+    let repo = engine.get_or_create_repo(guard.ws.path());
+    let repo_root = repo.root().to_path_buf();
+    guard.hook_key = Some(repo_root.clone());
+    guard.repo = Some(Arc::clone(&repo));
+
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+
+    let warm = run_dep_graph(
+        json!({ "paths": ["crates/app/src/lib.rs"], "direction": "both" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !warm.is_error
+            && warm.text.contains("crates/lib_v1/src/v1.rs")
+            && !warm.text.contains("crates/lib_v1/src/v2.rs"),
+        "{}",
+        warm.text
+    );
+
+    let manifest_path = guard.ws.path().join("crates/lib_v1/Cargo.toml");
+    let _ = crate::diff_impact::register_post_sync_hook(repo_root, move || {
+        std::fs::write(
+            &manifest_path,
+            "# updated manifest path\n[package]\nname = \"lib-v1\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"shared_api\"\npath = \"src/v2.rs\"\n",
+        )
+        .expect("update Cargo.toml");
+    });
+    let fresh = run_dep_graph(
+        json!({ "paths": ["crates/app/src/lib.rs"], "direction": "both" }),
+        guard.ws.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(
+        !fresh.is_error
+            && fresh.text.contains("crates/lib_v1/src/v2.rs")
+            && !fresh.text.contains("crates/lib_v1/src/v1.rs"),
+        "watcher_active Cargo.toml edit must invalidate resolver and rendered_cache:\n{}",
+        fresh.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_watcher_active_depth1_deps_prunes_deleted_target_file() {
+    use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    struct WatchedCleanup {
+        hook_key: Option<PathBuf>,
+        repo: Option<Arc<RepoHandle>>,
+        ws: TempDirGuard,
+    }
+    impl Drop for WatchedCleanup {
+        fn drop(&mut self) {
+            if let Some(ref key) = self.hook_key {
+                crate::diff_impact::clear_post_sync_hook(key);
+            }
+            if let Some(ref repo) = self.repo {
+                repo.stop_watcher();
+            }
+        }
+    }
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    let mut guard = WatchedCleanup {
+        hook_key: None,
+        repo: None,
+        ws: TempDirGuard::watched("dep-graph-watcher-depth1-del"),
+    };
+    run_git_sync(guard.ws.path(), &["init", "-q"]);
+    guard.ws.write("src/b.ts", "export const b = 1;\n");
+    guard.ws.write(
+        "src/a.ts",
+        "import { b } from './b';\nexport const a = b;\n",
+    );
+
+    let repo = engine.get_or_create_repo(guard.ws.path());
+    let repo_root = repo.root().to_path_buf();
+    guard.hook_key = Some(repo_root.clone());
+    guard.repo = Some(Arc::clone(&repo));
+
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+
+    let warm = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "deps", "depth": 1 }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        !warm.is_error && warm.text.contains("src/b.ts"),
+        "{}",
+        warm.text
+    );
+
+    let deleted_target = guard.ws.path().join("src/b.ts");
+    let _ = crate::diff_impact::register_post_sync_hook(repo_root, move || {
+        std::fs::remove_file(&deleted_target).expect("remove src/b.ts");
+    });
+    let after_del = run_dep_graph(
+        json!({ "paths": ["src/a.ts"], "direction": "deps", "depth": 1 }),
+        guard.ws.path(),
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(
+        !after_del.is_error && !after_del.text.contains("src/b.ts"),
+        "depth=1 deps under watcher_active must prune deleted leaf target:\n{}",
+        after_del.text
+    );
+}

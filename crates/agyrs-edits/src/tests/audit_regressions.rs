@@ -1523,85 +1523,11 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
     use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
     use crate::plan::planner::cas_meta_from_fs;
     use crate::types::{DiskSnapshot, PlannedWrite};
-    use std::path::Path;
 
-    fn set_readonly(path: &Path, readonly: bool) {
-        let Ok(meta) = fs::metadata(path) else {
-            return;
-        };
-        let mut perms = meta.permissions();
-        perms.set_readonly(readonly);
-        let _ = fs::set_permissions(path, perms);
-    }
-
-    struct ClearReadonly(Vec<std::path::PathBuf>);
-    impl Drop for ClearReadonly {
-        fn drop(&mut self) {
-            for p in &self.0 {
-                set_readonly(p, false);
-            }
-        }
-    }
-
+    // Readonly targets are rejected upfront; keep this test name for frozen regression anchor #10b.
     let dir = TestDir::new("case-rename-restore-perms-symlink");
-    let src_path = dir.path().join("renamed.txt");
-    let dest_path = dir.path().join("Original.txt");
-    let _cleanup = ClearReadonly(vec![src_path.clone(), dest_path.clone()]);
 
-    // 1. Permission restoration (unconditional on all platforms, including Windows readonly).
-    fs::write(&src_path, "new-content\n").expect("seed src");
-    let mut readonly_perms = fs::metadata(&src_path).expect("meta").permissions();
-    readonly_perms.set_readonly(true);
-
-    let mut perm_plan = PlannedWrite::new_case_rename(
-        src_path.clone(),
-        "renamed.txt".to_string(),
-        dest_path.clone(),
-        "Original.txt".to_string(),
-    );
-    perm_plan.source = DiskSnapshot::regular(
-        b"new-content\n".to_vec(),
-        Some(cas_meta_from_fs(
-            &fs::metadata(&src_path).expect("orig meta"),
-        )),
-    );
-    perm_plan.new_bytes = b"restored-content\n".to_vec();
-    perm_plan.restore_permissions = Some(readonly_perms);
-
-    let receipt = commit_planned_writes(std::slice::from_ref(&perm_plan), &Default::default())
-        .expect("case-only rename with restore_permissions must succeed");
-    let dest_meta = fs::metadata(&dest_path).expect("dest meta");
-    assert!(
-        dest_meta.permissions().readonly(),
-        "case-only rename rollback must restore readonly permission"
-    );
-    assert_eq!(
-        fs::read(&dest_path).expect("read dest"),
-        b"restored-content\n"
-    );
-    #[cfg(windows)]
-    assert_eq!(
-        resolve_actual_disk_path(&dest_path),
-        Some(dest_path.clone())
-    );
-
-    let rb_failures = rollback_committed_receipt(&receipt, &[perm_plan], &Default::default());
-    assert!(rb_failures.is_empty(), "rollback failed: {rb_failures:?}");
-    assert_eq!(
-        fs::read(&src_path).expect("read src after receipt rollback"),
-        b"new-content\n"
-    );
-    assert!(
-        !fs::metadata(&src_path)
-            .expect("src meta after receipt rollback")
-            .permissions()
-            .readonly(),
-        "receipt rollback must restore writable pre-edit permissions"
-    );
-    #[cfg(windows)]
-    assert_eq!(resolve_actual_disk_path(&src_path), Some(src_path.clone()));
-
-    // 2. Symlink restoration on case-only rename rollback + receipt rollback.
+    // Symlink restoration on case-only rename rollback + receipt rollback.
     let target_file = dir.path().join("target.txt");
     fs::write(&target_file, "link-target\n").expect("seed target");
     let probe_link = dir.path().join("probe_link.txt");

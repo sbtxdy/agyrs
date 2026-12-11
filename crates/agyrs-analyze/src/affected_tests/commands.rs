@@ -175,20 +175,28 @@ fn parse_js_package(manifest: &Path) -> Option<JsPackage> {
 pub(super) struct Packages<'a> {
     root: &'a Path,
     workspace_members: Vec<String>,
+    workspace_exclude: Vec<String>,
     cargo: HashMap<PathBuf, CargoManifestInfo>,
     js: HashMap<PathBuf, Option<JsPackage>>,
 }
 
 impl<'a> Packages<'a> {
     pub(super) fn new(root: &'a Path) -> Self {
-        // Keep the package-local command when workspace membership is uncertain.
-        let workspace_members = read_bounded_text(&root.join("Cargo.toml"), MAX_MANIFEST)
-            .filter(|raw| !raw.contains("exclude"))
-            .map(|raw| parse_cargo_toml_str(&raw).workspace_members)
-            .unwrap_or_default();
+        let (workspace_members, workspace_exclude) =
+            read_bounded_text(&root.join("Cargo.toml"), MAX_MANIFEST)
+                .map(|raw| {
+                    let info = parse_cargo_toml_str(&raw);
+                    if info.is_workspace {
+                        (info.workspace_members, info.workspace_exclude)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                })
+                .unwrap_or_default();
         Self {
             root,
             workspace_members,
+            workspace_exclude,
             cargo: HashMap::new(),
             js: HashMap::new(),
         }
@@ -223,6 +231,10 @@ impl<'a> Packages<'a> {
             self.root,
             dir,
             &self.workspace_members,
+        ) && !crate::dep_graph::cargo_workspace_excludes_member(
+            self.root,
+            dir,
+            &self.workspace_exclude,
         ) {
             command
         } else {
