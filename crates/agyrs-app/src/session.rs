@@ -865,6 +865,15 @@ mod tests {
 
         // 3. Profile::Shell exposes only agyrs-edit-shell-guide + skill://agyrs-edit-shell/SKILL.md.
         let (shell, shell_ctx) = test_session(Profile::Shell);
+        let shell_instr = shell.instructions().expect("shell instructions");
+        assert!(
+            shell_instr.contains("Omit cwd when a single workspace is active"),
+            "{shell_instr}"
+        );
+        assert!(
+            !shell_instr.contains("Pass cwd for project commands."),
+            "{shell_instr}"
+        );
         assert_eq!(
             prompt_names(&shell.list_prompts()),
             vec!["agyrs-edit-shell-guide"]

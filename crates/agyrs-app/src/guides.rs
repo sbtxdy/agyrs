@@ -37,7 +37,7 @@ const GUIDES: [GuideSpec; 2] = [
         scope: GuideScope::CodeIntel,
         prompt_name: "agyrs-code-intel-guide",
         prompt_title: "Code Intelligence & Static Analysis (agyrs)",
-        prompt_description: "Token-budgeted recon, AST navigation, and static analysis for SessionStart snapshot, batch_search, quick_outline, read_slices, analyze, and CLI fallbacks.",
+        prompt_description: "Token-budgeted recon, AST navigation, and static/LSP analysis for SessionStart snapshot, batch_search, quick_outline, read_slices, analyze, and CLI fallbacks.",
         uri: "skill://agyrs-code-intel/SKILL.md",
         resource_name: "agyrs-code-intel SKILL.md",
         resource_description: "Codebase recon, AST outlines/slices, and repository analysis playbook.",
@@ -47,7 +47,7 @@ const GUIDES: [GuideSpec; 2] = [
         scope: GuideScope::EditShell,
         prompt_name: "agyrs-edit-shell-guide",
         prompt_title: "Atomic Edits & Windows Shell Playbook (agyrs)",
-        prompt_description: "Safe multi-file CAS editing, checkpoint rollback, and Windows native shell (exec, exec_batch, log_read, jobs, CLI diagnostics).",
+        prompt_description: "Safe multi-file CAS editing, rename_symbol, checkpoint rollback, and Windows native shell (exec, exec_batch, log_read, jobs, CLI diagnostics).",
         uri: "skill://agyrs-edit-shell/SKILL.md",
         resource_name: "agyrs-edit-shell SKILL.md",
         resource_description: "Atomic editing, checkpoints, and Windows shell execution usage rules.",
@@ -179,7 +179,7 @@ pub fn list_resources(registry: &Registry) -> Value {
 
 const FULL_SHELL_INSTRUCTIONS: &str = concat!(
     "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.\n",
-    "Pass cwd for project commands.\n",
+    "Omit cwd when a single workspace is active; pass absolute cwd for multi-root or external targets.\n",
     "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
     "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
 );
@@ -215,7 +215,7 @@ pub fn shell_instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     let mut lines = if can_exec {
         vec![
             "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
-            "Pass cwd for project commands.".to_string(),
+            "Omit cwd when a single workspace is active; pass absolute cwd for multi-root or external targets.".to_string(),
         ]
     } else if filter.is_enabled("job_kill") {
         vec!["Windows native shell (job management mode).".to_string()]

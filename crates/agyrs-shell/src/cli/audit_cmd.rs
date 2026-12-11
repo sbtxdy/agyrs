@@ -1,4 +1,4 @@
-//! `agyrs-shell audit` query and `agyrs-shell audit clean` spill housekeeping commands.
+//! `agyrs audit` query and `agyrs audit clean` spill housekeeping commands.
 
 use crate::audit::{AuditFilter, AuditRecord, audit_file_path, parse_iso_bound, query_audit};
 use crate::output::{clean_spill_dir, clean_spill_dir_at};
@@ -11,7 +11,7 @@ const DEFAULT_AUDIT_LIMIT: usize = 20;
 const MAX_AUDIT_LIMIT: usize = 1_000_000;
 const SUMMARY_CMD_MAX_CHARS: usize = 120;
 
-/// CLI arguments for `agyrs-shell audit` query mode.
+/// CLI arguments for `agyrs audit` query mode.
 #[derive(Debug, Clone, Default, Args)]
 pub struct AuditQueryArgs {
     /// Show all retained events for one exact audit ID (mutually exclusive with filters)
@@ -343,12 +343,12 @@ fn emit_audit_output(out: AuditCliOutput) -> i32 {
     out.exit_code
 }
 
-/// CLI entrypoint for `agyrs-shell audit clean`.
+/// CLI entrypoint for `agyrs audit clean`.
 pub fn run_audit_clean(force: bool, as_json: bool) -> i32 {
     emit_audit_output(run_audit_clean_at(None, force, as_json))
 }
 
-/// CLI entrypoint for `agyrs-shell audit` query mode.
+/// CLI entrypoint for `agyrs audit` query mode.
 pub fn run_audit_query(args: AuditQueryArgs) -> Result<i32, String> {
     let path = audit_file_path();
     Ok(emit_audit_output(run_audit_query_at(&path, &args)?))

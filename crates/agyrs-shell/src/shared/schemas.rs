@@ -1,5 +1,5 @@
 //! Strict inline MCP tool JSON schemas (zero `$ref`/`$defs`/`outputSchema`) shared by
-//! Tier 6 MCP (`tools/list`) and CLI (`agyrs-shell schema`) without cross-module coupling.
+//! Tier 6 MCP (`tools/list`) and CLI (`agyrs schema`) without cross-module coupling.
 //! Keep schemas hand-authored inline; generators like `schemars` emit `$defs`/`$ref`/`anyOf`
 //! that break MCP client compatibility.
 

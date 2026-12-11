@@ -1,4 +1,4 @@
-//! One-shot foreground CLI execution (`agyrs-shell exec`).
+//! One-shot foreground CLI execution (`agyrs exec`).
 
 use super::exec_args::{
     ExecArgs, JsonOrigin, ResolvedExecInput, parse_request_bytes, resolve_exec_input,
@@ -389,7 +389,7 @@ async fn wait_for_interrupt_signal() -> &'static str {
     "SIGINT"
 }
 
-/// CLI entrypoint for `agyrs-shell exec` (alias `run`).
+/// CLI entrypoint for `agyrs exec` (alias `run`).
 pub async fn run_exec(
     args: ExecArgs,
     output_compactor: Option<Arc<dyn BuildOutputCompactor>>,

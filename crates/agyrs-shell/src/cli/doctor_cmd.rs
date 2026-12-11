@@ -1,4 +1,4 @@
-//! `agyrs-shell doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
+//! `agyrs doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
 
 use crate::diag::{
     DoctorQuery, DoctorReport, WhichShell, check_file_lock_path, check_program_name,
@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-/// CLI flags for `agyrs-shell doctor`.
+/// CLI flags for `agyrs doctor`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct DoctorArgs {
     /// Working directory for local Bash/PowerShell diagnostics
@@ -28,7 +28,7 @@ pub struct DoctorArgs {
     pub json: bool,
 }
 
-/// CLI flags for `agyrs-shell port-listeners`.
+/// CLI flags for `agyrs port-listeners`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct PortListenersArgs {
     /// Local TCP port number (1-65535)
@@ -42,7 +42,7 @@ pub struct PortListenersArgs {
     pub json: bool,
 }
 
-/// CLI flags for `agyrs-shell file-locks`.
+/// CLI flags for `agyrs file-locks`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct FileLocksArgs {
     /// Absolute Windows file path (drive letter or UNC)
@@ -105,7 +105,7 @@ pub(crate) async fn run_file_locks_core(
     Ok(format_diag_output(&diag, diag.ok, &diag.report, json))
 }
 
-/// CLI entrypoint for `agyrs-shell port-listeners` (alias: `port_listeners`).
+/// CLI entrypoint for `agyrs port-listeners` (alias: `port_listeners`).
 pub async fn run_port_listeners(args: PortListenersArgs) -> Result<i32, String> {
     Ok(emit_diag_output(
         run_port_listeners_core(
@@ -119,7 +119,7 @@ pub async fn run_port_listeners(args: PortListenersArgs) -> Result<i32, String> 
     ))
 }
 
-/// CLI entrypoint for `agyrs-shell file-locks` (alias: `file_locks`).
+/// CLI entrypoint for `agyrs file-locks` (alias: `file_locks`).
 pub async fn run_file_locks(args: FileLocksArgs) -> Result<i32, String> {
     Ok(emit_diag_output(
         run_file_locks_core(
@@ -132,7 +132,7 @@ pub async fn run_file_locks(args: FileLocksArgs) -> Result<i32, String> {
     ))
 }
 
-/// CLI entrypoint for `agyrs-shell doctor`.
+/// CLI entrypoint for `agyrs doctor`.
 pub async fn run_doctor(args: DoctorArgs) -> Result<i32, String> {
     Ok(emit_diag_output(
         run_doctor_core(args, CancellationToken::new()).await?,

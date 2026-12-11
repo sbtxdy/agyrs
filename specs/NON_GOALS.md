@@ -7,8 +7,8 @@
 - **进程与缓存**：一次性 CLI 不暗起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 短连，工具转发按 `debug`/`release` 构建配置隔离、`InvalidatePaths` 缓存失效跨配置互通；`--no-ipc` 一次性命令退出前必回收自启 LSP 子进程）；热切换仅在显式 `--hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作薄 stdio 代理且不持 `<plugin_dir>` 目录监听句柄；持久化缓存、增量索引（`AGYRS_INDEX_DISK_CACHE`）、会话撤回检查点、大结果落盘与 Hook 状态仅存于工作区外 `PLUGIN_DATA` 私有目录（`AGYRS_PLUGIN_DATA` / `PLUGIN_DATA` / `%LOCALAPPDATA%\agyrs\data`），绝不写工作区或生成 `.agyrs`。
 - **`batch_search`**：Git 查询严格只读（`branch`/`tag` 仅放行精确只读白名单并强制 `core.editor=false`）；冷扫描读取文本与句柄 `FileFingerprint` 原子绑定防缓存投毒；Windows 暖索引对大小写不一致子路径先对齐索引拼写，与新会话返回相同磁盘路径拼写。
 - **`quick_outline` & `read_slices`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `analyze` / `dep-graph`）；不做整文件倾倒（仅大输出溢出时落盘只读文件并返回区间读提示）；不把 `method` 并入 `fn|func|function|def` 同义词。超深数千层嵌套 Rust `use` 等极端病态 AST 不改写手写状态机。
-- **`apply_edits`**：会话撤回检查点按 `workspace + session` 隔离并存于工作区外私有存储（仅临时测试使用一次性 temp 目录），绝不写工作区；不支持 `sequential` 链式 hunk 或纯行号盲替换；`expected_rev` 过期时自动套用要求旧上下文唯一；新建保留显式 UTF-8 BOM，覆写沿用磁盘编码；`format: true` 受执行权限门控并在持文件锁前以原编码/BOM/行尾规范管道格式化。独占落盘硬链接回退失败不删既有目标；部分回滚失败及非 `--no-ipc` CLI 本地写盘须通知常驻 IPC 失效缓存；检查点不在持全局会话锁期间等待文件锁；`verify` 失败且 `rollback_on_verify_fail == false` 仍返回 `is_error == false`。并发外进程独占锁下 `verify` 内联回滚的细粒度锁归因属系统边界。
-- **`analyze` 与跨文件 LSP 能力**（`diff-impact` / `dep-graph` / `affected-tests` / `refs` / `repo-map` / `pack` / `diagnostics` / `semantic-refs`、`rename_symbol` 与 `verify`）：8 项只读分析引擎通过 Lazy MCP 工具 `analyze(action: ...)`（`readOnlyHint: true`）暴露，保留原 CLI 子命令及 `--ipc` 缓存复用；`verify` 仍仅 CLI / 内联触发；`diagnostics` / `semantic_refs` / `rename_symbol` 仅在显式调用时按需懒启本机已有 LSP（`rust-analyzer` / `typescript-language-server` / `basedpyright-langserver` / `pyright-langserver` / `gopls`，支持 `AGYRS_LSP_DISABLE` 关闭），不可用时前两项自动降级至 Tree-sitter 并在输出首行显式标注，而 `rename_symbol`（LSP `WorkspaceEdit` 转 CAS `apply_edits` 原子落盘）拒绝无 LSP 盲改。调用方与差异右端来自同一版本；`diff-impact` 未跟踪列表用 `-z` 并透传截断或失败状态；`dep-graph` 跟踪含非 `tsconfig*` 命名 `extends`/`references` 配置指纹；`affected-tests` 合计零用例仅验证编译；`refs` 沿用零 LSP 的 AST 定义发现与导入优先排序；`repo-map` 与 `pack` 基于全仓静态导入图与既有 AST 骨架渲染，不引入在线分词器模型。
+- **`apply_edits`**：会话撤回检查点按 `workspace + session` 隔离（仅测试用临时目录）；不支持 `sequential` 链式 hunk 或纯行号盲替换；`expected_rev` 过期时自动套用要求旧上下文唯一；新建保留显式 UTF-8 BOM，覆写沿用磁盘编码；`format: true` 受执行权限门控并在持文件锁前以原编码/BOM/行尾规范管道格式化。独占落盘硬链接回退失败不删既有目标；部分回滚失败及非 `--no-ipc` CLI 本地写盘须通知常驻 IPC 失效缓存；检查点不在持全局会话锁期间等待文件锁；`verify` 失败且 `rollback_on_verify_fail == false` 仍返回 `is_error == false`。并发外进程独占锁下 `verify` 内联回滚的细粒度锁归因属系统边界。
+- **`analyze` 与跨文件 LSP 能力**：`verify` 仅 CLI / 内联触发，不单独暴露为 MCP 工具；`diagnostics` / `semantic_refs` / `rename_symbol` 仅在显式调用时按需懒启本机 LSP（支持 `AGYRS_LSP_DISABLE` 关闭），无 LSP 时前两项降级至 Tree-sitter 并在首行显式标注，`rename_symbol` 拒绝无 LSP 盲改。调用方与差异右端须来自同一版本；`diff-impact` 未跟踪列表用 `-z` 并透传截断或失败状态；`dep-graph` 跟踪含非 `tsconfig*` 命名 `extends`/`references` 配置指纹；`affected-tests` 合计零用例仅验证编译；`refs` 沿用零 LSP 的 AST 定义发现与导入优先排序；`repo-map` 与 `pack` 基于静态导入图与既有 AST 骨架渲染，不引入在线分词器模型。
 
 ## 2. Windows 终端与诊断引擎（`agyrs-shell` / `agyrs-win32`）
 
@@ -20,7 +20,7 @@
 ## 3. 插件同步与生命周期 Hooks（`plugin` / `scripts`）
 
 - **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换；`--hot-reload` 继承并预置客户端 `roots/list`、`active_roots` 与 `session_default_root`（新 worker 就绪即可跨兄弟根操作），关闭宽限期覆盖 IPC 取消回滚（6s）与串联排空链路（40s），存在未完成前沿调用或运行中作业时延迟切换；不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
-- **生命周期 Hooks 与热重启检查点**：支持 `SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 四个宿主 Hook 覆盖内置 `edit_file|write_file`（只读拦截、外部快照进统一 `PLUGIN_DATA` 检查点与首轮漂移提醒）；持久化检查点跨 `--hot-reload` 保留，仅临时内存/temp 测试检查点触发重置告警；Supervisor 独立写通道重构与冷建库异步取消暂缓。
+- **热重启检查点与暂缓项**：持久化 `PLUGIN_DATA` 检查点跨 `--hot-reload` 保留，仅临时内存/temp 测试检查点触发重置告警；Supervisor 独立写通道重构与冷建库异步取消暂缓。
 - **故意不兜底的窄竞态与 OS 边界**：
   - 多工作区并发下全局检查点预算底线的跨工作区标签淘汰，以及 >7 天过期检查点清扫释放 `tx.lock` 到 `remove_dir_all` 的微秒重开并发窗口。
   - 冷启动 `job_start` 与内嵌 `ExecutionService::close` 的并发关闭竞态。

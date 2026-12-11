@@ -18,7 +18,7 @@ pub struct JobStartReady {
     pub wait_ms: Option<u64>,
 }
 
-/// Strict one-shot CLI stdin JSON input (`agyrs-shell exec --stdin-json`).
+/// Strict one-shot CLI stdin JSON input (`agyrs exec --stdin-json`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OneShotExecInput {

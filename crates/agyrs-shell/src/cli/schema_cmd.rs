@@ -1,11 +1,11 @@
-//! `agyrs-shell schema [TOOL] [--pretty]` CLI introspection backed directly by Tier 0 `shared::schemas`.
+//! `agyrs schema [TOOL] [--pretty]` CLI introspection backed directly by Tier 0 `shared::schemas`.
 
 use crate::shared::schemas::{tool_definition_by_name, tool_definitions};
 use crate::shared::tools::TOOL_NAMES;
 use clap::Args;
 use serde_json::{Value, json};
 
-/// CLI flags for `agyrs-shell schema`.
+/// CLI flags for `agyrs schema`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct SchemaArgs {
     /// Optional MCP tool name or hyphenated CLI alias
@@ -58,7 +58,7 @@ pub(crate) fn render_schema_json(tool: Option<&str>, pretty: bool) -> Result<Str
     .map_err(|err| format!("Failed to serialize tool schema: {err}"))
 }
 
-/// CLI entrypoint for `agyrs-shell schema [TOOL] [--pretty]`.
+/// CLI entrypoint for `agyrs schema [TOOL] [--pretty]`.
 pub fn run_schema(args: SchemaArgs) -> Result<i32, String> {
     let output = render_schema_json(args.tool.as_deref(), args.pretty)?;
     println!("{output}");

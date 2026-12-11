@@ -1,6 +1,6 @@
 # AGENTS.md — agyrs 工程导航
 
-> 改动公共行为、跨 crate 契约、FFI、并发锁/缓存或新增功能前，先核对 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)；禁止编写违背 Non-Goals 的实现。
+> 改动公共行为、跨 crate 契约、FFI/IOCP、并发锁/缓存、`PLUGIN_DATA`、Hook、`direct_spawn`/`.cmd`、`HOST_APPROVAL_REQUIRED`、懒启 LSP 或新增功能前，先核对 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)；禁止编写违背 Non-Goals 的实现。
 
 ## 协作与熔断
 

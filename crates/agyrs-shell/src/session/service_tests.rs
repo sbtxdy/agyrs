@@ -1421,7 +1421,7 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
         }
     }
 
-    // 2. Without an injected compactor, standalone agyrs-shell falls back cleanly with a warning.
+    // 2. Without an injected compactor, ExecutionService falls back cleanly with a warning.
     let plain = test_service(dir.clone());
     let fallback = plain
         .execute(

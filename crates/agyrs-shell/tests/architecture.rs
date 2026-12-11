@@ -1,5 +1,5 @@
 //! Architecture guards enforcing:
-//! 1. Strict acyclic 7-tier module DAG across `src/*` (including `src/main.rs` & braced imports).
+//! 1. Strict acyclic 7-tier module DAG across `src/*` (including braced imports).
 //! 2. `unsafe` strictly quarantined to `agyrs-win32/src/win32/`, and console switching (`FreeConsole`/`AttachConsole`) quarantined to `console_break.rs`.
 //! 3. Zero `#[allow(clippy::...)]` bypasses in production modules.
 //! 4. Strict Tier 1–6 module facades (no `pub`/`pub(...) mod` submodules and no cross-module deep imports).

@@ -32,7 +32,7 @@ const VERSION_STR: &str = PACKAGE_VERSION;
     propagate_version = false,
 )]
 struct Cli {
-    /// Print version information (`agyrs-shell <version>`)
+    /// Print version information (`agyrs <version>`)
     #[arg(short = 'v', short_alias = 'V', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
 

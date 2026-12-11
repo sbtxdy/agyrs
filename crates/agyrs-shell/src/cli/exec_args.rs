@@ -1,4 +1,4 @@
-//! Argument parsing, mutual-exclusion validation, and `ExecuteRequest` assembly for `agyrs-shell exec`.
+//! Argument parsing, mutual-exclusion validation, and `ExecuteRequest` assembly for `agyrs exec`.
 
 use crate::exec::{ExecOptions, Runtime};
 use crate::output::StreamEncoding;
@@ -7,7 +7,7 @@ use crate::shared::limits::{MAX_CLI_REQUEST_BYTES, OUTPUT_CAP_BYTES, RUNTIME_NAM
 use clap::Args;
 use serde_json::Value;
 
-/// CLI flags and positional input for `agyrs-shell exec` (alias: `run`).
+/// CLI flags and positional input for `agyrs exec` (alias: `run`).
 #[derive(Debug, Clone, Default, Args)]
 pub struct ExecArgs {
     /// Positional JSON request object, or `-` to read one UTF-8 JSON request from stdin
@@ -118,7 +118,7 @@ impl JsonOrigin {
     }
 }
 
-/// Validated input source for `agyrs-shell exec`.
+/// Validated input source for `agyrs exec`.
 #[derive(Debug)]
 pub(crate) enum ResolvedExecInput {
     /// Caller must read bounded UTF-8 JSON from stdin (`--stdin-json` or positional `-`).
