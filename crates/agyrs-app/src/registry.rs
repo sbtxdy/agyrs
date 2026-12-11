@@ -41,6 +41,104 @@ const EDIT_TOOLS: &[&str] = &["apply_edits", "checkpoint", "rename_symbol"];
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
+pub(crate) fn moved_tool_hint(name: &str, help: bool) -> Option<String> {
+    enum MovedHint {
+        Analyze {
+            action: &'static str,
+            cli: &'static str,
+            args: &'static str,
+        },
+        CliOnly {
+            cli: &'static str,
+            args: &'static str,
+        },
+    }
+    let moved = match name {
+        "doctor" => MovedHint::CliOnly {
+            cli: "doctor",
+            args: " --json",
+        },
+        "port_listeners" => MovedHint::CliOnly {
+            cli: "port-listeners",
+            args: " <PORT> --json",
+        },
+        "file_locks" => MovedHint::CliOnly {
+            cli: "file-locks",
+            args: " <PATH> --json",
+        },
+        "lsp" | "lsp_status" => MovedHint::CliOnly {
+            cli: "lsp",
+            args: " status",
+        },
+        "diff_impact" => MovedHint::Analyze {
+            action: "diff_impact",
+            cli: "diff-impact",
+            args: " --base HEAD",
+        },
+        "dep_graph" => MovedHint::Analyze {
+            action: "dep_graph",
+            cli: "dep-graph",
+            args: " <PATHS...> --direction both",
+        },
+        "affected_tests" => MovedHint::Analyze {
+            action: "affected_tests",
+            cli: "affected-tests",
+            args: " --base HEAD",
+        },
+        "symbol_refs" | "refs" => MovedHint::Analyze {
+            action: "symbol_refs",
+            cli: "refs",
+            args: " <SYMBOL>",
+        },
+        "repo_map" => MovedHint::Analyze {
+            action: "repo_map",
+            cli: "repo-map",
+            args: "",
+        },
+        "pack_context" | "pack" => MovedHint::Analyze {
+            action: "pack_context",
+            cli: "pack",
+            args: " <PATHS...>",
+        },
+        "diagnostics" => MovedHint::Analyze {
+            action: "diagnostics",
+            cli: "diagnostics",
+            args: " <PATHS...>",
+        },
+        "semantic_refs" => MovedHint::Analyze {
+            action: "semantic_refs",
+            cli: "semantic-refs",
+            args: " <PATH> [SYMBOL]",
+        },
+        _ => return None,
+    };
+    let (canonical, cli, example) = match moved {
+        MovedHint::Analyze { action, cli, args } => (action, cli, args),
+        MovedHint::CliOnly { cli, args } => {
+            (if name == "lsp" { "lsp_status" } else { name }, cli, args)
+        }
+    };
+    let mut msg = if help {
+        format!("Tool '{name}' moved to CLI: run 'agyrs {cli} --help'")
+    } else {
+        format!(
+            "MCP error -32602: Tool '{canonical}' not found; moved to CLI: run 'agyrs {cli}{example}'"
+        )
+    };
+    if !help {
+        match canonical {
+            "diff_impact" => msg.push_str(" (or '--base main...WORKTREE')"),
+            "affected_tests" => msg.push_str(" (or '<PATHS...>')"),
+            _ => {}
+        }
+    }
+    if let MovedHint::Analyze { action, .. } = moved {
+        msg.push_str(&format!(" (or MCP `analyze` with action '{action}')"));
+    }
+    msg.push('.');
+    Some(msg)
+}
+
 pub(crate) fn strip_tool_prefix(raw: &str) -> &str {
     raw.strip_prefix(MCP_TOOL_PREFIX).unwrap_or(raw)
 }
@@ -290,66 +388,10 @@ impl Registry {
             return Ok(build(&entry));
         }
         let enabled_list = self.tool_names().join(", ");
-        enum MovedHint {
-            Analyze {
-                cli: &'static str,
-                action: &'static str,
-            },
-            CliOnly {
-                cli: &'static str,
-            },
-        }
-        let moved = match normalized.as_str() {
-            "diff_impact" => Some(MovedHint::Analyze {
-                cli: "diff-impact",
-                action: "diff_impact",
-            }),
-            "dep_graph" => Some(MovedHint::Analyze {
-                cli: "dep-graph",
-                action: "dep_graph",
-            }),
-            "affected_tests" => Some(MovedHint::Analyze {
-                cli: "affected-tests",
-                action: "affected_tests",
-            }),
-            "symbol_refs" | "refs" => Some(MovedHint::Analyze {
-                cli: "refs",
-                action: "symbol_refs",
-            }),
-            "repo_map" => Some(MovedHint::Analyze {
-                cli: "repo-map",
-                action: "repo_map",
-            }),
-            "pack_context" | "pack" => Some(MovedHint::Analyze {
-                cli: "pack",
-                action: "pack_context",
-            }),
-            "doctor" => Some(MovedHint::CliOnly { cli: "doctor" }),
-            "port_listeners" => Some(MovedHint::CliOnly {
-                cli: "port-listeners",
-            }),
-            "file_locks" => Some(MovedHint::CliOnly { cli: "file-locks" }),
-            "diagnostics" => Some(MovedHint::Analyze {
-                cli: "diagnostics",
-                action: "diagnostics",
-            }),
-            "semantic_refs" => Some(MovedHint::Analyze {
-                cli: "semantic-refs",
-                action: "semantic_refs",
-            }),
-            "lsp" | "lsp_status" => Some(MovedHint::CliOnly { cli: "lsp" }),
-            _ => None,
-        };
-        if let Some(hint) = moved {
-            let msg = match hint {
-                MovedHint::Analyze { cli, action } => format!(
-                    "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help' (or MCP `analyze` with action '{action}'). Enabled tools: {enabled_list}"
-                ),
-                MovedHint::CliOnly { cli } => format!(
-                    "Tool '{normalized}' moved to CLI: run 'agyrs {cli} --help'. Enabled tools: {enabled_list}"
-                ),
-            };
-            return Err(CliOutcome::usage_err(msg));
+        if let Some(hint) = moved_tool_hint(&normalized, true) {
+            return Err(CliOutcome::usage_err(format!(
+                "{hint} Enabled tools: {enabled_list}"
+            )));
         }
         if let Some(disabled) = catalog().find(matches_target) {
             return Err(CliOutcome::usage_err(format!(

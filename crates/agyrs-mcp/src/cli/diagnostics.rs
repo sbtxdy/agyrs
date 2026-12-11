@@ -90,6 +90,7 @@ async fn prepare_diagnostics_cli(
     insert_opt(&mut payload, "max_results", cli.max_results.max_results);
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
+    super::options::validate_lsp_budget(&payload)?;
 
     if payload.get("path").is_none()
         && payload.get("file").is_none()

@@ -593,6 +593,8 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
     { rel: "plugin/rules/AGENTS.windows-code.md", text: realCodeRule },
   ];
   const goodRegistry = [
+    'moved_tool_hint(&normalized, true);',
+    'format!("MCP `analyze` with action \'{action}\'");',
     "let moved = match normalized.as_str() {",
     ...actions.map(
       (a) =>
@@ -604,14 +606,7 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
   ].join("\n");
   const goodSessionHelpers = [
     "pub(crate) fn format_unknown_tool_error(name: &str) -> String {",
-    "  match normalized.as_str() {",
-    ...actions.map((a, idx) =>
-      idx % 2 === 0
-        ? `    "${a}" => "MCP error -32602: Tool '${a}' not found; use MCP \`analyze\` with action '${a}'.".to_string(),`
-        : `    "${a}" => "MCP error -32602: Tool '${a}' not found; use MCP analyze with action '${a}'.".to_string(),`
-    ),
-    '    _ => format!("MCP error -32602: Tool {name} not found"),',
-    "  }",
+    "  crate::registry::moved_tool_hint(&normalized, false).unwrap_or_default()",
     "}",
   ].join("\n");
 
@@ -684,11 +679,7 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
     JSON.stringify(cliOnlyIssues)
   );
 
-  // session_helpers.rs missing MCP analyze hint for an action.
-  const missingSessionHint = goodSessionHelpers.replace(
-    "use MCP analyze with action 'semantic_refs'.",
-    "moved to CLI: run 'agyrs semantic-refs'."
-  );
+  const missingSessionHint = goodSessionHelpers.replace("moved_tool_hint", "other_hint");
   const sessionIssues = checkAnalyzeActionLockstep(
     actions,
     goodRules,
@@ -700,7 +691,7 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
       (i) =>
         i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
         i.location.includes("session_helpers.rs") &&
-        i.location.includes("semantic_refs")
+        i.location.includes("format_unknown_tool_error")
     ),
     JSON.stringify(sessionIssues)
   );

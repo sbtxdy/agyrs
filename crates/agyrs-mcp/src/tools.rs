@@ -474,7 +474,7 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         (
             "max_chars",
             s_int(
-                64usize.min(inline_max_bytes),
+                crate::lsp_tools::MIN_LSP_CHARS.min(inline_max_bytes),
                 Some(inline_max_bytes),
                 "Output char budget.",
             ),

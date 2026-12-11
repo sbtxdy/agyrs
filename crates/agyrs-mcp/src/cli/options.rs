@@ -15,6 +15,18 @@ use tokio::io::AsyncReadExt;
 pub(crate) const CLI_JSON_STDIN_CAP: usize = 16 * 1024 * 1024;
 pub(crate) const CLI_MAX_BYTES_CEILING: usize = 1_024 * 1_024;
 
+pub(super) fn validate_lsp_budget(payload: &Map<String, Value>) -> Result<(), CliOutcome> {
+    use crate::lsp_tools::{MAX_LSP_CHARS, MIN_LSP_CHARS, check_range};
+    check_range(
+        payload.get("max_chars").and_then(Value::as_u64),
+        "max_chars",
+        MIN_LSP_CHARS as u64,
+        MAX_LSP_CHARS as u64,
+    )
+    .map_err(CliOutcome::usage_err)?;
+    Ok(())
+}
+
 /// Exit codes: `0` = success, `1` = tool/business failure, `2` = CLI usage/input error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOutcome {

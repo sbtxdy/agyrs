@@ -27,9 +27,10 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_READ_BYTES_FOR_LSP: u64 = 4 * 1024 * 1024;
 const MAX_DIAG_PATHS: usize = 20;
-const DEFAULT_DIAG_RESULTS: usize = 60;
-const DEFAULT_REFS_RESULTS: usize = 60;
-const MAX_RESULTS_CEILING: usize = 200;
+pub(crate) const DEFAULT_LSP_RESULTS: usize = 60;
+pub(crate) const MAX_RESULTS_CEILING: usize = 200;
+pub(crate) const MIN_LSP_CHARS: usize = 64;
+pub(crate) const MAX_LSP_CHARS: usize = 200_000;
 const MAX_DIAG_INLINE_MSG_CHARS: usize = 240;
 const MAX_RELATED_INLINE_MSG_CHARS: usize = 160;
 
@@ -324,9 +325,9 @@ fn parse_diagnostics_args(args: Value) -> Result<ParsedDiagnosticsArgs, ToolOutp
     let min_sev = parse_severity_filter(raw.severity.as_deref()).map_err(ToolOutput::err)?;
     let max_results = check_range(raw.max_results, "max_results", 1, MAX_RESULTS_CEILING)
         .map_err(ToolOutput::err)?
-        .unwrap_or(DEFAULT_DIAG_RESULTS);
-    let max_chars =
-        check_range(raw.max_chars, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
+        .unwrap_or(DEFAULT_LSP_RESULTS);
+    let max_chars = check_range(raw.max_chars, "max_chars", MIN_LSP_CHARS, MAX_LSP_CHARS)
+        .map_err(ToolOutput::err)?;
     Ok(ParsedDiagnosticsArgs {
         paths,
         min_sev,
@@ -642,7 +643,8 @@ fn parse_semantic_refs_args(args: Value) -> Result<SemanticRefsArgs, ToolOutput>
     let raw: SemanticRefsArgs = deserialize_lsp_args(args, "semantic_refs")?;
     check_range(raw.line, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
     check_range(raw.max_results, "max_results", 1, MAX_RESULTS_CEILING).map_err(ToolOutput::err)?;
-    check_range(raw.max_chars, "max_chars", 64, 200_000).map_err(ToolOutput::err)?;
+    check_range(raw.max_chars, "max_chars", MIN_LSP_CHARS, MAX_LSP_CHARS)
+        .map_err(ToolOutput::err)?;
     Ok(raw)
 }
 
@@ -655,7 +657,7 @@ async fn run_semantic_refs_inner(
     client_workspace_roots: &[PathBuf],
 ) -> Result<ToolOutput, ToolOutput> {
     let parsed = parse_semantic_refs_args(args)?;
-    let max_results = parsed.max_results.unwrap_or(DEFAULT_REFS_RESULTS);
+    let max_results = parsed.max_results.unwrap_or(DEFAULT_LSP_RESULTS);
     let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
     let single_paths_target: Option<String> = parsed
         .path
@@ -675,7 +677,12 @@ async fn run_semantic_refs_inner(
                 })
         })
         .flatten();
-    let effective_path = parsed.path.as_deref().or(single_paths_target.as_deref());
+    let effective_path = parsed.path.as_deref().or_else(|| {
+        single_paths_target.as_deref().filter(|path| {
+            resolve_path_in_allowed_roots(path, cwd, &allowed_roots)
+                .is_ok_and(|(abs, _)| abs.is_file())
+        })
+    });
 
     let mut fallback_reason = "provide 'path' for LSP semantic references".to_string();
     let mut resolved_symbol = parsed.symbol;
@@ -783,9 +790,12 @@ async fn run_semantic_refs_inner(
     fallback_args.insert("max_results".to_string(), json!(max_results));
 
     let mut out = run_symbol_refs(Value::Object(fallback_args), cwd, cfg, analyzer).await;
-    out.text = format!(
-        "[fallback: tree-sitter symbol_refs; {fallback_reason}]\n{}",
-        out.text
+    out.text = clamp_max_chars(
+        format!(
+            "[fallback: tree-sitter symbol_refs; {fallback_reason}]\n{}",
+            out.text
+        ),
+        parsed.max_chars,
     );
     Ok(out)
 }
@@ -1325,7 +1335,7 @@ process.stdin.on("data", (chunk) => {
         }))
         .expect("diagnostics null defaults + toolSummary");
         assert_eq!(diag.paths, vec!["src/lib.rs"]);
-        assert_eq!(diag.max_results, DEFAULT_DIAG_RESULTS);
+        assert_eq!(diag.max_results, DEFAULT_LSP_RESULTS);
         assert!(diag.min_sev.is_none());
         assert!(diag.max_chars.is_none());
 

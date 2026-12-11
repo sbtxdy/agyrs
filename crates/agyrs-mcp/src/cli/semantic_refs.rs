@@ -80,11 +80,11 @@ fn resolve_positional_file_target(
     if pos.trim().is_empty() {
         return None;
     }
-    if cwd.join(pos).exists() {
+    if cwd.join(pos).is_file() {
         return Some((pos.to_string(), None, None));
     }
     if let Some((base, line, col)) = parse_file_line_col(pos)
-        && cwd.join(base).exists()
+        && cwd.join(base).is_file()
     {
         return Some((base.to_string(), Some(line), col));
     }
@@ -145,7 +145,9 @@ async fn prepare_semantic_refs_cli(
 
     if !used_json {
         for (idx, pos) in cli.positionals.into_iter().enumerate() {
-            if idx == 0
+            if idx == 0 && path.is_none() && cwd.join(&pos).is_dir() {
+                paths.push(pos);
+            } else if idx == 0
                 && path.is_none()
                 && let Some((resolved_path, parsed_line, parsed_col)) =
                     resolve_positional_file_target(&pos, &cwd)
@@ -180,6 +182,7 @@ async fn prepare_semantic_refs_cli(
     );
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
+    super::options::validate_lsp_budget(&payload)?;
 
     if payload.get("path").is_none() && payload.get("symbol").is_none() {
         return Err(CliOutcome::usage_err(
@@ -249,6 +252,45 @@ mod tests {
         )
         .expect("write widget.ts");
         let cwd = dir.to_string_lossy().into_owned();
+        std::fs::write(
+            dir.join("src/scoped.ts"),
+            "export function scopedName() {}\n".repeat(100),
+        )
+        .unwrap();
+        for scope in [vec!["--scope", "src"], vec!["./src"]] {
+            let mut args = vec_s(&[
+                "--cwd",
+                &cwd,
+                "--no-ipc",
+                "--symbol",
+                "scopedName",
+                "--max-chars",
+                "500",
+            ]);
+            args.extend(vec_s(&scope));
+            let result = run_semantic_refs_cli(&args, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+            assert!(
+                result.stdout.contains("src/scoped.ts") && result.stdout.chars().count() <= 500,
+                "{}",
+                result.stdout
+            );
+        }
+        let bad = run_semantic_refs_cli(
+            &vec_s(&["--max-chars", "63", "--symbol", "foo", "--no-ipc"]),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad.exit_code, 2);
+        let PrepareSemanticRefsOutcome::Ready(named_like_dir) =
+            prepare_semantic_refs_cli(&vec_s(&["--cwd", &cwd, "widget.ts", "src"]), None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(named_like_dir.payload["symbol"], "src");
 
         // 1. Dotted identifier not existing on disk in --cwd is treated as symbol, not file path.
         let PrepareSemanticRefsOutcome::Ready(dotted) = prepare_semantic_refs_cli(

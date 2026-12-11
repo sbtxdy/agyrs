@@ -1771,6 +1771,35 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
         (MIN_DEP_GRAPH_DEPTH as u64, MAX_DEP_GRAPH_DEPTH as u64)
     );
     let analyze_results = find_help_line(analyze, "analyze", "--max-results <N>");
+    use crate::lsp_tools::{
+        DEFAULT_LSP_RESULTS, MAX_LSP_CHARS, MAX_RESULTS_CEILING, MIN_LSP_CHARS,
+    };
+    assert!(analyze_results.contains(&format!(
+        "symbol_refs: {DEFAULT_REFS_RESULTS}, semantic_refs/diagnostics: {DEFAULT_LSP_RESULTS}"
+    )));
+    for command in ["diagnostics", "semantic-refs"] {
+        let help = subcommand_help_text(command).unwrap();
+        let results = find_help_line(help, command, "--max-results <N>");
+        assert_eq!(
+            parse_range_bounds_on_line(results, command),
+            (1, MAX_RESULTS_CEILING as u64)
+        );
+        assert_eq!(
+            parse_default_uint_on_line(results, command),
+            DEFAULT_LSP_RESULTS as u64
+        );
+        let chars = find_help_line(help, command, "--max-chars <N>");
+        assert_eq!(
+            parse_range_bounds_on_line(chars, command),
+            (MIN_LSP_CHARS as u64, MAX_LSP_CHARS as u64)
+        );
+    }
+    let rename = subcommand_help_text("rename-symbol").unwrap();
+    assert_max_bytes_bounds(rename, "rename-symbol");
+    assert_timeout_bounds(rename, "rename-symbol");
+    assert!(find_help_line(rename, "rename-symbol", "--syntax-check").contains("warn (default)"));
+    let lsp = subcommand_help_text("lsp").unwrap();
+    assert!(find_help_line(lsp, "lsp", "--action").contains("status (default)"));
     assert_eq!(
         parse_range_bounds_on_line(analyze_results, "analyze --max-results"),
         (MIN_REFS_RESULTS as u64, MAX_REFS_RESULTS as u64)

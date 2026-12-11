@@ -187,6 +187,12 @@ pub(super) async fn run_analyze_cli(
 
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
+    if matches!(
+        payload.get("action").and_then(Value::as_str),
+        Some("semantic_refs" | "diagnostics")
+    ) {
+        super::options::validate_lsp_budget(&payload)?;
+    }
 
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();

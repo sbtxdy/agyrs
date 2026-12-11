@@ -164,57 +164,8 @@ pub(crate) fn observe_host_exit(
 pub(crate) fn format_unknown_tool_error(name: &str) -> String {
     let bare = crate::registry::strip_tool_prefix(name);
     let normalized = bare.replace('-', "_");
-    match normalized.as_str() {
-        "doctor" => {
-            "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'."
-                .to_string()
-        }
-        "port_listeners" => {
-            "MCP error -32602: Tool 'port_listeners' not found; moved to CLI: run 'agyrs port-listeners <PORT> --json'."
-                .to_string()
-        }
-        "file_locks" => {
-            "MCP error -32602: Tool 'file_locks' not found; moved to CLI: run 'agyrs file-locks <PATH> --json'."
-                .to_string()
-        }
-        "diff_impact" => {
-            "MCP error -32602: Tool 'diff_impact' not found; moved to CLI: run 'agyrs diff-impact --base HEAD' (or '--base main...WORKTREE') (or MCP `analyze` with action 'diff_impact')."
-                .to_string()
-        }
-        "dep_graph" => {
-            "MCP error -32602: Tool 'dep_graph' not found; moved to CLI: run 'agyrs dep-graph <PATHS...> --direction both' (or MCP `analyze` with action 'dep_graph')."
-                .to_string()
-        }
-        "affected_tests" => {
-            "MCP error -32602: Tool 'affected_tests' not found; moved to CLI: run 'agyrs affected-tests --base HEAD' (or '<PATHS...>') (or MCP `analyze` with action 'affected_tests')."
-                .to_string()
-        }
-        "symbol_refs" | "refs" => {
-            "MCP error -32602: Tool 'symbol_refs' not found; moved to CLI: run 'agyrs refs <SYMBOL>' (or MCP `analyze` with action 'symbol_refs')."
-                .to_string()
-        }
-        "repo_map" => {
-            "MCP error -32602: Tool 'repo_map' not found; moved to CLI: run 'agyrs repo-map' (or MCP `analyze` with action 'repo_map')."
-                .to_string()
-        }
-        "pack_context" | "pack" => {
-            "MCP error -32602: Tool 'pack_context' not found; moved to CLI: run 'agyrs pack <PATHS...>' (or MCP `analyze` with action 'pack_context')."
-                .to_string()
-        }
-        "diagnostics" => {
-            "MCP error -32602: Tool 'diagnostics' not found; moved to CLI: run 'agyrs diagnostics <PATHS...>' (or MCP `analyze` with action 'diagnostics')."
-                .to_string()
-        }
-        "semantic_refs" => {
-            "MCP error -32602: Tool 'semantic_refs' not found; moved to CLI: run 'agyrs semantic-refs <PATH> [SYMBOL]' (or MCP `analyze` with action 'semantic_refs')."
-                .to_string()
-        }
-        "lsp" | "lsp_status" => {
-            "MCP error -32602: Tool 'lsp_status' not found; moved to CLI: run 'agyrs lsp status'."
-                .to_string()
-        }
-        _ => format!("MCP error -32602: Tool {name} not found"),
-    }
+    crate::registry::moved_tool_hint(&normalized, false)
+        .unwrap_or_else(|| format!("MCP error -32602: Tool {name} not found"))
 }
 
 pub(crate) fn resolve_ambiguous_roots_guard(

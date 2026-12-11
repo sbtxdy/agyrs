@@ -157,7 +157,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --def-file <FILE>        Defining file for symbol priority (symbol_refs)\n\
                --imports[=bool]         Include import lines (symbol_refs)\n\
                --no-imports             Hide import-only lines\n\
-               --max-results <N>        Max hits to return (1..=200, default: 40)\n\
+               --max-results <N>        Max hits (1..=200; symbol_refs: 40, semantic_refs/diagnostics: 60)\n\
                --focus <PATH>           PageRank seed file or directory (repeatable; repo_map)\n\
                --diff[=bool]            Seed from git diff (repo_map/pack_context)\n\
                -m, --mode <MODE>        auto | signatures | names (repo_map)\n\
@@ -556,7 +556,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                -p, --path <FILE>        Target file (repeatable; or positional)\n\
                --severity <LEVEL>       error | warning | info | hint\n\
-               --max-results <N>        Max diagnostics to return (1..=200)\n\
+               --max-results <N>        Max diagnostics to return (1..=200, default: 60)\n\
                --max-chars <N>          Output char budget (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\
@@ -568,6 +568,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         ),
         "semantic-refs" => Some(
             "Usage: agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]\n\
+                    agyrs semantic-refs --symbol <NAME> [--scope <PATH>] [OPTIONS]\n\
                     agyrs semantic-refs --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Queries LSP semantic references at a symbol position (falling back to AST symbol_refs).\n\
@@ -578,7 +579,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --character <N>          0-based UTF-16 column\n\
                --symbol <NAME>          Symbol name (required if position or LSP unavailable)\n\
                --include-declaration[=bool] Include declaration (default: true)\n\
-               --max-results <N>        Max references (1..=200)\n\
+               --max-results <N>        Max references (1..=200, default: 60)\n\
                --scope <PATH>           Restrict fallback search scope (repeatable)\n\
                --def-file <FILE>        Defining file for fallback priority\n\
                --exclude-tests          Skip test files in fallback\n\

@@ -75,5 +75,5 @@ When working inside subagent shells or outside MCP, invoke the `CLI:` binary fro
 - `agyrs outline <FILE_OR_DIR>` — print AST outline.
 - `agyrs read <FILE>:N-M` (or `<FILE>::<SYMBOL>`) — emit sliced code + `rev`.
 - `agyrs analyze <ACTION>` (or `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`) — run static impact & graph queries from shell.
-- `agyrs diagnostics <PATH...>` — lazy-start an installed LSP server (`rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright`, `gopls`) for live type diagnostics (`--severity`).
-- `agyrs semantic-refs <FILE> --line <N> --character <C>` — query exact LSP cross-file references (`--character` is a 0-based UTF-16 column; `agyrs lsp status|warmup|restart|stop` inspects/manages warm servers; disable via `AGYRS_LSP_DISABLE=1`).
+- `agyrs diagnostics <PATH...> [--severity <LEVEL>] [--max-chars <N>]` — lazy-start an installed LSP server (`rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright`, `gopls`) for live type diagnostics.
+- `agyrs semantic-refs <FILE> --line <N> --character <C>` or `agyrs semantic-refs --symbol <NAME> [--scope <PATH>]` — query LSP references or scoped AST fallback. `--character` is a 0-based UTF-16 column. Both commands accept `--max-chars` (64–200000) and default to 60 results. Manage servers via `agyrs lsp status|warmup|restart|stop`; disable via `AGYRS_LSP_DISABLE=1`.

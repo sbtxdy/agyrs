@@ -22,6 +22,17 @@ enum LexState {
     JsRegex { in_class: bool },
 }
 
+fn is_closing_tag(rest: &[u8]) -> bool {
+    let Some(end) = rest.iter().position(|byte| *byte == b'>') else {
+        return false;
+    };
+    rest[1..end].trim_ascii_end().iter().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-' | b':' | b'.' | b'$')
+            || !byte.is_ascii()
+    })
+}
+
 fn is_js_regex_prefix_keyword(word: &[u8]) -> bool {
     matches!(
         word,
@@ -289,7 +300,11 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
                     is_template: backtick_tpl,
                 };
             } else if js_regex && bytes[i] == b'/' {
-                if can_start_regex {
+                let closing_tag = lang != Some(L::TypeScript)
+                    && i > 0
+                    && bytes[i - 1] == b'<'
+                    && is_closing_tag(rest);
+                if can_start_regex && !closing_tag {
                     out.push(b' ');
                     i += 1;
                     state = LexState::JsRegex { in_class: false };
@@ -733,6 +748,30 @@ mod tests {
     use super::super::resolve_pos0;
     use super::*;
     use agyrs_outline::TreeSitterAstAnalyzer;
+
+    #[test]
+    fn closing_tags_do_not_mask_sibling_expressions_or_declarations() {
+        for file in [
+            "view.tsx",
+            "view.jsx",
+            "view.vue",
+            "view.svelte",
+            "view.astro",
+        ] {
+            let line = "const view = <><span>ok</span><b>{targetFunc()}</b></>; export function targetFunc() {}";
+            let comparison = "const cmp = x</hidden/.test(y); targetFunc()";
+            let masked = mask_non_code_lines(Path::new(file), &[line, comparison], 2);
+            assert_eq!(
+                masked[0].matches("targetFunc").count(),
+                2,
+                "{file}: {masked:?}"
+            );
+            assert!(
+                !masked[1].contains("hidden") && masked[1].contains("targetFunc"),
+                "{file}: {masked:?}"
+            );
+        }
+    }
 
     #[test]
     fn js_ts_regex_literals_mask_quotes_backticks_and_comment_tokens_without_breaking_division() {

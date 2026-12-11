@@ -2277,7 +2277,7 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
     issues.push({
       rule: "ANALYZE_ACTION_LOCKSTEP",
       location: "crates/agyrs-app/src/registry.rs missing MovedHint match block",
-      fix: "Keep `let moved = match normalized.as_str() { ... }` in crates/agyrs-app/src/registry.rs.",
+      fix: "Keep `let moved = match name { ... }` in moved_tool_hint in crates/agyrs-app/src/registry.rs.",
     });
   } else {
     const analyzeKeyToAction = new Map();
@@ -2336,26 +2336,20 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
   const fnBody = fnMatch
     ? extractBalancedBraceBlock(sessionProd, fnMatch.index + fnMatch[0].length - 1)
     : null;
-  if (!fnBody) {
+  if (!fnBody || !/\bmoved_tool_hint\(\s*&normalized,\s*false\s*\)/.test(fnBody)) {
     issues.push({
       rule: "ANALYZE_ACTION_LOCKSTEP",
-      location: "crates/agyrs-app/src/session_helpers.rs missing fn format_unknown_tool_error",
-      fix: "Keep fn format_unknown_tool_error in crates/agyrs-app/src/session_helpers.rs with MCP `analyze` hints.",
+      location: "crates/agyrs-app/src/session_helpers.rs missing shared analyze hints in format_unknown_tool_error",
+      fix: "Use moved_tool_hint(&normalized, false) for MCP errors.",
     });
-  } else {
-    for (const action of analyzeActions) {
-      const escaped = escapeRegExp(action);
-      const hintRe = new RegExp(
-        `MCP\\s+\`?analyze\`?\\s+with\\s+action\\s+(?:'${escaped}'|\`${escaped}\`)`
-      );
-      if (!hintRe.test(fnBody)) {
-        issues.push({
-          rule: "ANALYZE_ACTION_LOCKSTEP",
-          location: `crates/agyrs-app/src/session_helpers.rs format_unknown_tool_error is missing MCP analyze hint for '${action}'`,
-          fix: `Include "MCP \`analyze\` with action '${action}'" in format_unknown_tool_error in crates/agyrs-app/src/session_helpers.rs.`,
-        });
-      }
-    }
+  }
+  if (!/\bmoved_tool_hint\(\s*&normalized,\s*true\s*\)/.test(registryProd) ||
+      !registryProd.includes("MCP `analyze` with action '{action}'")) {
+    issues.push({
+      rule: "ANALYZE_ACTION_LOCKSTEP",
+      location: "crates/agyrs-app/src/registry.rs missing shared analyze schema hint",
+      fix: "Use moved_tool_hint(&normalized, true) and emit the shared MCP analyze action hint.",
+    });
   }
 
   return issues;

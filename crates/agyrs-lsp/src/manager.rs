@@ -41,20 +41,31 @@ struct ManagedSlot {
     in_use: AtomicUsize,
 }
 
-struct SlotUseGuard {
+struct SlotUseGuard<'a> {
+    manager: &'a LspManager,
     slot: Arc<ManagedSlot>,
 }
 
-impl SlotUseGuard {
-    fn acquire(slot: Arc<ManagedSlot>) -> Self {
+impl<'a> SlotUseGuard<'a> {
+    fn acquire(manager: &'a LspManager, slot: Arc<ManagedSlot>) -> Self {
         slot.in_use.fetch_add(1, Ordering::AcqRel);
-        Self { slot }
+        Self { manager, slot }
     }
 }
 
-impl Drop for SlotUseGuard {
+impl Drop for SlotUseGuard<'_> {
     fn drop(&mut self) {
-        self.slot.in_use.fetch_sub(1, Ordering::AcqRel);
+        if self.slot.in_use.fetch_sub(1, Ordering::AcqRel) == 1 {
+            for client in self.manager.take_lru_victims() {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        client.shutdown().await;
+                    });
+                } else {
+                    client.force_kill_now();
+                }
+            }
+        }
     }
 }
 
@@ -150,6 +161,7 @@ impl ManagedSlot {
 /// Manages lazily started per-project/language LSP servers with LRU eviction and idle shutdown.
 pub struct LspManager {
     slots: Mutex<HashMap<(PathBuf, LspLanguage), Arc<ManagedSlot>>>,
+    retiring: Mutex<Vec<std::sync::Weak<LspClient>>>,
     tick: AtomicU64,
     shutdown_epoch: AtomicU64,
     max_servers: usize,
@@ -188,6 +200,7 @@ impl LspManager {
     pub fn with_limits(max_servers: usize, idle_timeout: Duration) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            retiring: Mutex::default(),
             tick: AtomicU64::new(1),
             shutdown_epoch: AtomicU64::new(0),
             max_servers: max_servers.max(1),
@@ -205,6 +218,7 @@ impl LspManager {
     ) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            retiring: Mutex::default(),
             tick: AtomicU64::new(1),
             shutdown_epoch: AtomicU64::new(0),
             max_servers: max_servers.max(1),
@@ -238,7 +252,7 @@ impl LspManager {
         project_root: &Path,
         lang: LspLanguage,
         start_timeout: Duration,
-    ) -> Result<(Arc<LspClient>, SlotUseGuard), LspError> {
+    ) -> Result<(Arc<LspClient>, SlotUseGuard<'_>), LspError> {
         if self.is_disabled() {
             return Err(LspError::Disabled);
         }
@@ -248,18 +262,15 @@ impl LspManager {
         let key = (canon_root.clone(), lang);
         let tick = self.next_tick();
 
-        let slot = {
+        let lease = {
             let mut map = self.slots.lock();
-            if let Some(existing) = map.get(&key) {
-                existing.touch(tick);
-                Arc::clone(existing)
-            } else {
-                let created = Arc::new(ManagedSlot::new(lang.as_str().to_string(), tick));
-                map.insert(key.clone(), Arc::clone(&created));
-                created
-            }
+            let slot = map
+                .entry(key)
+                .or_insert_with(|| Arc::new(ManagedSlot::new(lang.as_str().to_string(), tick)));
+            slot.touch(tick);
+            SlotUseGuard::acquire(self, Arc::clone(slot))
         };
-        let lease = SlotUseGuard::acquire(Arc::clone(&slot));
+        let slot = Arc::clone(&lease.slot);
 
         let fast_client = slot.client.lock().as_ref().cloned();
         if let Some(existing_client) = fast_client
@@ -310,7 +321,9 @@ impl LspManager {
                 *slot.client.lock() = Some(Arc::clone(&client));
                 *slot.state.lock() = LspServerState::Ready;
                 slot.touch(self.next_tick());
-                self.enforce_lru_limit(&key).await;
+                for victim in self.take_lru_victims() {
+                    victim.shutdown().await;
+                }
                 Ok((client, lease))
             }
             Err(err) => {
@@ -350,49 +363,42 @@ impl LspManager {
         }
     }
 
-    async fn enforce_lru_limit(&self, keep_key: &(PathBuf, LspLanguage)) {
-        let victims: Vec<Arc<LspClient>> = {
-            let map = self.slots.lock();
-            let mut active: Vec<_> = map
-                .iter()
-                .filter_map(|(k, slot)| {
-                    if slot.client.lock().as_ref().is_some_and(|c| !c.is_dead()) {
-                        Some((
-                            k,
-                            slot.in_use.load(Ordering::Acquire) > 0,
-                            slot.last_used_tick.load(Ordering::Relaxed),
-                            slot,
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if active.len() <= self.max_servers {
-                Vec::new()
-            } else {
-                active.sort_by_key(|(_, in_use, tick, _)| (*in_use, *tick));
-                let mut excess = active.len() - self.max_servers;
-                let mut evicted = Vec::new();
-                for (k, _, _, slot) in active {
-                    if excess == 0 {
-                        break;
-                    }
-                    if k == keep_key {
-                        continue;
-                    }
-                    if let Some(client) = slot.client.lock().take() {
-                        *slot.state.lock() = LspServerState::Stopped;
-                        evicted.push(client);
-                        excess -= 1;
-                    }
-                }
-                evicted
-            }
-        };
-        for client in victims {
-            client.shutdown().await;
+    fn take_lru_victims(&self) -> Vec<Arc<LspClient>> {
+        let map = self.slots.lock();
+        if map.len() <= self.max_servers {
+            return Vec::new();
         }
+        let mut active = 0usize;
+        let mut idle = Vec::new();
+        for slot in map.values() {
+            if slot
+                .client
+                .lock()
+                .as_ref()
+                .is_some_and(|client| !client.is_dead())
+            {
+                active += 1;
+                if slot.in_use.load(Ordering::Acquire) == 0 {
+                    idle.push(slot);
+                }
+            }
+        }
+        idle.sort_by_key(|slot| slot.last_used_tick.load(Ordering::Relaxed));
+        let victims: Vec<_> = idle
+            .into_iter()
+            .take(active.saturating_sub(self.max_servers))
+            .filter_map(|slot| {
+                let client = slot.client.lock().take()?;
+                *slot.state.lock() = LspServerState::Stopped;
+                Some(client)
+            })
+            .collect();
+        if !victims.is_empty() {
+            let mut retiring = self.retiring.lock();
+            retiring.retain(|client| client.strong_count() > 0);
+            retiring.extend(victims.iter().map(Arc::downgrade));
+        }
+        victims
     }
 
     /// Queries diagnostics for a single file, returning `(server_name, diagnostics)`.
@@ -776,7 +782,13 @@ impl LspManager {
             }
             (clients, starting)
         };
-        let tracked: Vec<Arc<LspClient>> = clients.iter().map(|(_, c)| Arc::clone(c)).collect();
+        let mut tracked: Vec<Arc<LspClient>> = clients.iter().map(|(_, c)| Arc::clone(c)).collect();
+        tracked.extend(
+            self.retiring
+                .lock()
+                .drain(..)
+                .filter_map(|client| client.upgrade()),
+        );
         let mut set = tokio::task::JoinSet::new();
         for (slot, client) in clients {
             set.spawn(async move {
@@ -1016,8 +1028,32 @@ process.stdin.on("data", (chunk) => {
         let pid = client.pid().expect("child pid");
         assert!(!client.is_reaped());
 
+        let (_, first_lease) = mgr
+            .get_or_start_client(&dir, LspLanguage::TypeScript, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let (second, second_lease) = mgr
+            .get_or_start_client(&other, LspLanguage::TypeScript, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!client.is_dead() && !second.is_dead());
+        drop(second_lease);
+        assert!(!client.is_dead());
+        assert_eq!(
+            mgr.slots
+                .lock()
+                .values()
+                .filter(|slot| slot.client.lock().is_some())
+                .count(),
+            1
+        );
+        drop(first_lease);
+
         mgr.shutdown_all_with_timeout(Duration::from_millis(150))
             .await;
+        assert!(second.is_reaped());
         assert!(
             client.is_reaped(),
             "client must be marked reaped after timeout force-kill"
