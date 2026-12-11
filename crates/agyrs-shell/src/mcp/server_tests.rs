@@ -178,12 +178,6 @@ async fn handshake_tools_list_prompts_and_protocol_errors() {
                 init["result"]["capabilities"]["resources"]["listChanged"],
                 json!(false)
             );
-            assert!(
-                init["result"]["instructions"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Windows native shell")
-            );
 
             // Unsupported version falls back to 2025-03-26; string request ID is echoed verbatim.
             client
@@ -234,26 +228,6 @@ async fn handshake_tools_list_prompts_and_protocol_errors() {
                 assert_eq!(
                     tool["inputSchema"]["additionalProperties"],
                     Value::Bool(false)
-                );
-            }
-
-            // prompts/list & prompts/get.
-            let plist = client.request("prompts/list", json!({})).await;
-            assert_eq!(
-                plist["result"]["prompts"][0]["name"],
-                json!("agyrs-edit-shell-guide")
-            );
-            let pget = client
-                .request("prompts/get", json!({ "name": "agyrs-edit-shell-guide" }))
-                .await;
-            let guide = pget["result"]["messages"][0]["content"]["text"]
-                .as_str()
-                .unwrap();
-            assert!(guide.starts_with("# agyrs-edit-shell"));
-            for tool_name in ["exec", "exec_batch", "log_read"] {
-                assert!(
-                    guide.contains(&format!("`{tool_name}`")),
-                    "guide missing {tool_name}"
                 );
             }
 
@@ -963,125 +937,6 @@ async fn roots_list_changed_capability_controls_workspace_cache_ttl() {
 }
 
 #[tokio::test]
-async fn resources_expose_embedded_skill_only_with_empty_templates_and_strict_error_codes() {
-    use crate::shared::tools::EMBEDDED_SKILL_MD;
-    use sha2::{Digest, Sha256};
-
-    run_in_memory_session(
-        McpSessionConfig::default(),
-        |mut client, _session| async move {
-            let init = client
-                .request(
-                    "initialize",
-                    json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
-                )
-                .await;
-            assert_eq!(
-                init["result"]["capabilities"]["resources"],
-                json!({ "subscribe": false, "listChanged": false })
-            );
-
-            // 1. resources/templates/list is empty (session logs are read via `log_read`).
-            let tmpl = client.request("resources/templates/list", json!({})).await;
-            let templates = tmpl["result"]["resourceTemplates"].as_array().unwrap();
-            assert!(
-                templates.is_empty(),
-                "expected empty resourceTemplates, got {templates:?}"
-            );
-
-            // 2. resources/list includes embedded SKILL.md with exact byte size and SHA-256.
-            let expected_sha: String = Sha256::digest(EMBEDDED_SKILL_MD.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            let list0 = client.request("resources/list", json!({})).await;
-            let res0 = list0["result"]["resources"].as_array().unwrap();
-            assert_eq!(res0.len(), 1);
-            let skill_entry = res0
-                .iter()
-                .find(|r| r["uri"] == json!("skill://agyrs-edit-shell/SKILL.md"))
-                .expect("static skill resource must be listed");
-            assert_eq!(skill_entry["mimeType"], json!("text/markdown"));
-            assert_eq!(skill_entry["size"], json!(EMBEDDED_SKILL_MD.len()));
-            assert_eq!(skill_entry["_meta"]["sha256"], json!(expected_sha));
-
-            // 3. resources/read reads exact SKILL.md text.
-            let skill_read = client
-                .request(
-                    "resources/read",
-                    json!({ "uri": "skill://agyrs-edit-shell/SKILL.md" }),
-                )
-                .await;
-            assert_eq!(
-                skill_read["result"]["contents"][0]["uri"],
-                json!("skill://agyrs-edit-shell/SKILL.md")
-            );
-            assert_eq!(
-                skill_read["result"]["contents"][0]["mimeType"],
-                json!("text/markdown")
-            );
-            assert_eq!(
-                skill_read["result"]["contents"][0]["text"],
-                json!(EMBEDDED_SKILL_MD)
-            );
-
-            // 4. Even after running a session job, resources/list stays SKILL.md-only and
-            //    legacy `agyrs-shell://logs/{id}` URIs return -32002 Resource not found.
-            let started = client
-                .call_tool_json("job_start", json!({ "command": "printf 'ALPHA\\n'" }))
-                .await;
-            let job_id = started["job_id"].as_str().unwrap().to_string();
-            let waited = client
-                .call_tool_json("job_wait", json!({ "job_id": job_id, "wait_ms": 10_000 }))
-                .await;
-            assert_eq!(waited["exit_code"], json!(0));
-
-            let list1 = client.request("resources/list", json!({})).await;
-            let res1 = list1["result"]["resources"].as_array().unwrap();
-            assert_eq!(res1.len(), 1);
-            assert_eq!(res1[0]["uri"], json!("skill://agyrs-edit-shell/SKILL.md"));
-
-            let live_job_uri = format!("agyrs-shell://logs/{job_id}");
-            let live_job_query_uri =
-                format!("agyrs-shell://logs/{job_id}?stream=stdout&offset=0&limit=64");
-            let _ = client
-                .call_tool_json("job_kill", json!({ "job_id": job_id, "discard": true }))
-                .await;
-
-            // 5. Missing uri -> -32602 Invalid params.
-            let missing_uri = client.request("resources/read", json!({})).await;
-            assert_eq!(missing_uri["error"]["code"], json!(-32602));
-
-            // 6. Legacy log URIs, traversal, and arbitrary disk URIs -> -32002 Resource not found.
-            for forbidden_uri in [
-                live_job_uri.as_str(),
-                live_job_query_uri.as_str(),
-                "file:///C:/Windows/win.ini",
-                "agyrs-shell://logs/no-such-id",
-                "agyrs-shell://logs/../secret",
-                "agyrs-shell://logs/sub/path",
-                r"agyrs-shell://logs/sub\path",
-                "agyrs-shell://logs/",
-                "skill://other/SKILL.md",
-                "unknown://anything",
-            ] {
-                let resp = client
-                    .request("resources/read", json!({ "uri": forbidden_uri }))
-                    .await;
-                assert_eq!(
-                    resp["error"]["code"],
-                    json!(-32002),
-                    "expected -32002 for {forbidden_uri}, got {resp}"
-                );
-            }
-
-            drop(client);
-        },
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
     use agyrs_core::mcp_proto::{
         DEFAULT_CACHE_TTL_MS, JSONRPC_UNSUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION_2026,
@@ -1134,15 +989,6 @@ async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
         assert_eq!(res_list["result"]["cacheScope"], "private");
         assert_eq!(res_list["result"]["ttlMs"], json!(0));
 
-        let skill_read = client
-            .request(
-                "resources/read",
-                json!({ "uri": "skill://agyrs-edit-shell/SKILL.md" }),
-            )
-            .await;
-        assert_eq!(skill_read["result"]["resultType"], "complete");
-        assert_eq!(skill_read["result"]["cacheScope"], "public");
-
         // 3. Unsupported version in _meta returns -32022 with supported & requested data.
         let unsup = client
             .request(
@@ -1194,7 +1040,7 @@ async fn mcp_2026_07_28_discover_stateless_caching_and_workspace_no_roots() {
 }
 
 #[tokio::test]
-async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
+async fn filtered_tool_profile_routes_exec_hints_to_cli() {
     let filter = ToolFilter::parse(
         Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"),
         Some("exec"),
@@ -1207,7 +1053,7 @@ async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
     };
 
     run_in_memory_session(cfg, |mut client, _session| async move {
-        let init = client
+        let _init = client
             .request(
                 "initialize",
                 json!({
@@ -1217,11 +1063,6 @@ async fn filtered_tool_profile_routes_instructions_and_exec_hints_to_cli() {
                 }),
             )
             .await;
-        let instructions = init["result"]["instructions"].as_str().unwrap_or("");
-        assert!(
-            instructions.contains("agyrs doctor|port-listeners|file-locks --json"),
-            "filtered handshake instructions must point to reachable CLI diagnostics: {instructions}"
-        );
 
         let call_resp = client
             .request(

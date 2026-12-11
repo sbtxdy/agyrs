@@ -56,7 +56,12 @@ agyrs-edits = { version = "4.1.0", path = "crates/agyrs-edits" }
 agyrs-snapshot = { version = "4.1.0", path = "crates/agyrs-snapshot" }
 agyrs-analyze = { version = "4.1.0", path = "crates/agyrs-analyze" }
 agyrs-lsp = { version = "4.1.0", path = "crates/agyrs-lsp" }
+agyrs-mcp = { version = "4.1.0", path = "crates/agyrs-mcp" }
+agyrs-shell = { version = "4.1.0", path = "crates/agyrs-shell" }
+agyrs-win32 = { version = "4.1.0", path = "crates/agyrs-win32" }
 
+aho-corasick = "1"
+base64 = "0.22"
 tokio = { version = "1.54", features = ["rt-multi-thread", "io-std", "io-util", "process", "time", "sync", "macros", "fs"] }
 rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }
@@ -79,6 +84,7 @@ parking_lot = "0.13"
 regex-syntax = "0.8"
 clap = { version = "4", features = ["derive"] }
 tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 tree-sitter = "0.25"

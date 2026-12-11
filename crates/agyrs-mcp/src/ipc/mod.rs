@@ -108,7 +108,6 @@ pub fn now_unix_ms() -> u64 {
 pub fn generate_session_token() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha256);
 
     // `RandomState::new()` seeds thread-local SipHash keys from OS CSPRNG (`ProcessPrng` on
     // Windows) and advances state per call without spawning an OS thread.
@@ -131,22 +130,17 @@ pub fn generate_session_token() -> String {
     std::hash::Hash::hash(&std::thread::current().id(), &mut h3);
     let entropy_c = h3.finish();
 
-    hasher.update(&entropy_a.to_le_bytes());
-    hasher.update(&entropy_b.to_le_bytes());
-    hasher.update(&entropy_c.to_le_bytes());
-    hasher.update(&std::process::id().to_le_bytes());
-    hasher.update(&seq.to_le_bytes());
-    hasher.update(&now_nanos.to_le_bytes());
     let local_addr = (&seq as *const u64) as usize;
-    hasher.update(&local_addr.to_le_bytes());
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(&entropy_a.to_le_bytes());
+    seed.extend_from_slice(&entropy_b.to_le_bytes());
+    seed.extend_from_slice(&entropy_c.to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(&seq.to_le_bytes());
+    seed.extend_from_slice(&now_nanos.to_le_bytes());
+    seed.extend_from_slice(&local_addr.to_le_bytes());
 
-    match hasher.try_finalize() {
-        Ok(oid) => {
-            let hex = oid.to_hex().to_string();
-            hex.chars().take(32).collect()
-        }
-        Err(_) => format!("{entropy_a:016x}{entropy_b:016x}"),
-    }
+    agyrs_core::rev::sha256_hex(&seed)[..32].to_string()
 }
 
 /// Constant-time string comparison to avoid timing side-channels on session token checks.

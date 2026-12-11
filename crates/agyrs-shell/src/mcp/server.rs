@@ -1,10 +1,9 @@
-//! MCP session composition, seven-tool dispatch (filtered by [`ToolFilter`]), `agyrs-edit-shell-guide`
-//! prompt, diagnostic workspace resolution, and coordinated shutdown.
+//! MCP session composition, seven-tool dispatch (filtered by [`ToolFilter`]),
+//! diagnostic workspace resolution, and coordinated shutdown.
 
 use crate::exec::Heartbeat;
 use crate::jobs::{JobRegistry, ReadJobRequest, RegistryLimits};
 use crate::mcp::progress::McpHeartbeat;
-use crate::mcp::resources::{list_resource_templates, list_resources, read_resource};
 use crate::mcp::responses::{
     compact_text_budget, is_tool_level_error_payload, tool_error_json, tool_invalid_params,
     tool_not_found, tool_ok_json, tool_read_ok_json,
@@ -12,7 +11,7 @@ use crate::mcp::responses::{
 use crate::mcp::schemas::{
     ParsedJobKill, parse_exec_args, parse_exec_batch_args, parse_job_kill_args,
     parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_log_read_args,
-    tool_definitions_for, tool_definitions_result_json_for,
+    tool_definitions_for,
 };
 use crate::mcp::workspace::{McpWorkspaceResolver, RootsFetcher};
 use crate::session::{
@@ -22,13 +21,9 @@ use crate::shared::limits::{
     ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
 };
 use crate::shared::settings::use_compact;
-use crate::shared::tools::{
-    ReachableExits, ToolFilter, inspection_guide_body, inspection_guide_description,
-    instructions_for, shell_guide_body,
-};
-use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext, RpcError};
+use crate::shared::tools::{ReachableExits, ToolFilter};
+use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext};
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -37,9 +32,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
-const PROMPT_NAME: &str = "agyrs-edit-shell-guide";
-const PROMPT_TITLE: &str = "How to drive the Windows shell through agyrs-shell";
-const PROMPT_DESCRIPTION: &str = "Call this prompt once to load the exact calling rules for exec, batches, background jobs, and paging.";
 enum ExecCall {
     Single(ExecuteRequest),
     Batch(BatchRequest),
@@ -79,8 +71,6 @@ impl Default for McpSessionConfig {
 pub struct McpSession {
     peer: PeerHandle,
     tool_filter: ToolFilter,
-    instructions: Cow<'static, str>,
-    tools_list_json: String,
     modern_2026: AtomicBool,
     workspace: McpWorkspaceResolver,
     execution: Arc<ExecutionService>,
@@ -88,11 +78,6 @@ pub struct McpSession {
 }
 
 impl McpSession {
-    /// Construct a production MCP session bound to `peer`.
-    pub fn new(peer: PeerHandle) -> Arc<Self> {
-        Self::with_config(peer, McpSessionConfig::default())
-    }
-
     /// Construct an MCP session with explicit overrides (e.g. custom [`ToolFilter`] or TTL).
     pub fn with_config(peer: PeerHandle, cfg: McpSessionConfig) -> Arc<Self> {
         let fetcher = cfg
@@ -129,14 +114,10 @@ impl McpSession {
         }
         exec_cfg.workspace = Arc::new(workspace.clone());
         let execution = ExecutionService::with_config(exec_cfg);
-        let instructions = instructions_for(&cfg.tool_filter);
-        let tools_list_json = tool_definitions_result_json_for(&cfg.tool_filter);
 
         Arc::new(Self {
             peer,
             tool_filter: cfg.tool_filter,
-            instructions,
-            tools_list_json,
             modern_2026: AtomicBool::new(false),
             workspace,
             execution,
@@ -301,58 +282,8 @@ impl McpHandler for McpSession {
         tool_definitions_for(&self.tool_filter)
     }
 
-    fn list_tools_raw_json(&self) -> Option<&str> {
-        Some(&self.tools_list_json)
-    }
-
     fn server_name(&self) -> &'static str {
         crate::shared::PACKAGE_NAME
-    }
-
-    fn instructions(&self) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(&self.instructions))
-    }
-
-    fn list_prompts(&self) -> Value {
-        let description = if self.tool_filter.can_execute() {
-            Cow::Borrowed(PROMPT_DESCRIPTION)
-        } else {
-            inspection_guide_description(&self.tool_filter)
-        };
-        json!({
-            "prompts": [{
-                "name": PROMPT_NAME,
-                "title": PROMPT_TITLE,
-                "description": description,
-            }],
-        })
-    }
-
-    fn get_prompt(&self, name: &str) -> Result<Value, RpcError> {
-        if name != PROMPT_NAME {
-            return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
-        }
-        let (description, body) = if self.tool_filter.can_execute() {
-            (
-                Cow::Borrowed(PROMPT_DESCRIPTION),
-                Cow::Borrowed(shell_guide_body()),
-            )
-        } else {
-            (
-                inspection_guide_description(&self.tool_filter),
-                inspection_guide_body(&self.tool_filter),
-            )
-        };
-        Ok(json!({
-            "description": description,
-            "messages": [{
-                "role": "user",
-                "content": {
-                    "type": "text",
-                    "text": body,
-                },
-            }],
-        }))
     }
 
     fn call_tool(
@@ -362,18 +293,6 @@ impl McpHandler for McpSession {
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
         Box::pin(async move { self.dispatch_tool(&name, arguments, ctx).await })
-    }
-
-    fn list_resources(&self) -> Value {
-        list_resources(&self.tool_filter)
-    }
-
-    fn list_resource_templates(&self) -> Value {
-        list_resource_templates()
-    }
-
-    fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
-        read_resource(uri, &self.tool_filter)
     }
 }
 

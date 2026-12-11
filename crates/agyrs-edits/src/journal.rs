@@ -83,11 +83,7 @@ pub(super) fn now_ms() -> u128 {
 }
 
 pub(super) fn digest(bytes: &[u8]) -> io::Result<String> {
-    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha256);
-    hash.update(bytes);
-    hash.try_finalize()
-        .map(|v| v.to_hex().to_string())
-        .map_err(io::Error::other)
+    Ok(agyrs_core::rev::sha256_hex(bytes))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

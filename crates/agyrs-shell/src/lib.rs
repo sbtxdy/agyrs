@@ -10,4 +10,4 @@ pub mod mcp;
 pub mod output;
 pub mod session;
 pub mod shared;
-pub use agyrs_win32::win32;
+pub(crate) use agyrs_win32::win32;

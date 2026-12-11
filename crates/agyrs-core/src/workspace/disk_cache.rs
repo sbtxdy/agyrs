@@ -158,11 +158,7 @@ impl<'a> Cursor<'a> {
 }
 
 fn sha256_bytes(data: &[u8]) -> Option<[u8; SHA256_LEN]> {
-    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha256);
-    hash.update(data);
-    let digest = hash.try_finalize().ok()?;
-    let bytes: [u8; SHA256_LEN] = digest.as_bytes().try_into().ok()?;
-    Some(bytes)
+    Some(crate::rev::sha256_bytes(data))
 }
 
 pub(super) fn deserialize_repo_cache(raw: &[u8]) -> Option<HashMap<String, DiskCacheEntry>> {

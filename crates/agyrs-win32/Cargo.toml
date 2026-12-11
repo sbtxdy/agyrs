@@ -59,4 +59,4 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-uuid = { version = "1", features = ["v4"] }
+uuid.workspace = true

@@ -1,5 +1,5 @@
 //! Tier 6 CLI adapter (`exec`/`run`, `schema`, `doctor`, `port-listeners`,
-//! `file-locks`, `audit`) plus top-level MCP server startup flags (`--tools`, `--eager-tools`).
+//! `file-locks`, `audit`).
 
 mod audit_cmd;
 mod doctor_cmd;
@@ -8,7 +8,6 @@ mod exec_cmd;
 mod schema_cmd;
 
 use crate::session::BuildOutputCompactor;
-use crate::shared::tools::ToolFilter;
 use crate::shared::{PACKAGE_NAME, PACKAGE_VERSION, build_info_json};
 use audit_cmd::{AuditQueryArgs, run_audit_clean, run_audit_query};
 use clap::{ArgAction, Args, Parser, Subcommand, error::ErrorKind};
@@ -24,24 +23,11 @@ use std::sync::Arc;
 
 const VERSION_STR: &str = PACKAGE_VERSION;
 
-/// Outcome of CLI argument parsing/execution returned to `main.rs` so Tier 6 `cli` and `mcp`
-/// stay strictly decoupled.
-#[derive(Debug)]
-pub enum CliAction {
-    /// Start the MCP stdio server with the parsed tool filter and optional static `--workspace`.
-    ServeMcp {
-        filter: ToolFilter,
-        workspace: Option<PathBuf>,
-    },
-    /// Exit the process with the given exit code.
-    Exit(i32),
-}
-
 #[derive(Debug, Parser)]
 #[command(
     name = PACKAGE_NAME,
     version = VERSION_STR,
-    about = "Native Rust Git Bash (MSYS2), PowerShell & Python MCP server and CLI for Windows",
+    about = "Native Rust Git Bash (MSYS2), PowerShell & Python CLI for Windows",
     disable_version_flag = true,
     propagate_version = false,
 )]
@@ -53,22 +39,6 @@ struct Cli {
     /// Print compile-time build provenance JSON
     #[arg(long = "build-info")]
     build_info: bool,
-
-    /// Comma-separated subset of MCP tools to expose when running as an MCP stdio server
-    #[arg(long = "tools", value_name = "LIST")]
-    tools: Option<String>,
-
-    /// Comma-separated subset of MCP tools to mark `anthropic/alwaysLoad: true`, or `none`
-    #[arg(long = "eager-tools", value_name = "LIST|none")]
-    eager_tools: Option<String>,
-
-    /// Expose only read-only MCP tools (`annotations.readOnlyHint == true`) when running as an MCP stdio server
-    #[arg(long = "read-only")]
-    read_only: bool,
-
-    /// Default workspace directory when running as an MCP stdio server (avoids `roots/list`)
-    #[arg(long = "workspace", value_name = "DIR")]
-    workspace: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -163,53 +133,13 @@ fn emit_cli_error(args: &[String], message: &str) -> i32 {
     code
 }
 
-fn canonicalize_workspace_dir(ws: &Path) -> Result<PathBuf, String> {
-    if !ws.is_dir() {
-        return Err(format!(
-            "--workspace path is not an existing directory: {}",
-            ws.display()
-        ));
-    }
-    let abs = std::fs::canonicalize(ws).or_else(|_| {
-        if ws.is_absolute() {
-            Ok(ws.to_path_buf())
-        } else {
-            std::env::current_dir().map(|cwd| cwd.join(ws))
-        }
-    });
-    let Ok(resolved) = abs else {
-        return Err(format!(
-            "--workspace path could not be resolved to an absolute directory: {}",
-            ws.display()
-        ));
-    };
-    let s = resolved.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        Ok(PathBuf::from(format!(r"\\{unc}")))
-    } else if let Some(local) = s.strip_prefix(r"\\?\") {
-        Ok(PathBuf::from(local))
-    } else {
-        Ok(resolved)
-    }
-}
-
-/// Primary CLI entrypoint invoked by `main.rs` whenever command-line arguments are non-empty.
-pub async fn run_cli(args: Vec<String>) -> CliAction {
-    run_cli_as(PACKAGE_NAME, args).await
-}
-
-/// Run shell subcommands with the invoking executable's public name in generated help.
-pub async fn run_cli_as(program: &'static str, args: Vec<String>) -> CliAction {
-    run_cli_as_with_compactor(program, args, None).await
-}
-
 /// Run shell subcommands with the invoking executable's public name and an optional
 /// host-injected [`BuildOutputCompactor`] for `exec --verify-compact`.
 pub async fn run_cli_as_with_compactor(
     bin_name: &str,
     args: Vec<String>,
     output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
-) -> CliAction {
+) -> i32 {
     let argv = std::iter::once(bin_name.to_string()).chain(args.iter().cloned());
     let parsed = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
@@ -219,59 +149,27 @@ pub async fn run_cli_as_with_compactor(
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
                 print!("{err}");
-                return CliAction::Exit(0);
+                return 0;
             }
             let message = err.to_string();
-            return CliAction::Exit(emit_cli_error(&args, message.trim_end()));
+            return emit_cli_error(&args, message.trim_end());
         }
     };
 
-    let has_mcp_flags = parsed.tools.is_some()
-        || parsed.eager_tools.is_some()
-        || parsed.read_only
-        || parsed.workspace.is_some();
-
     if parsed.build_info {
-        if has_mcp_flags || parsed.command.is_some() {
-            return CliAction::Exit(emit_cli_error(
-                &args,
-                "--build-info cannot be combined with subcommands or MCP server flags.",
-            ));
+        if parsed.command.is_some() {
+            return emit_cli_error(&args, "--build-info cannot be combined with subcommands.");
         }
         println!("{}", build_info_json());
-        return CliAction::Exit(0);
+        return 0;
     }
 
     let Some(command) = parsed.command else {
-        if has_mcp_flags {
-            let workspace = match parsed.workspace.as_deref() {
-                Some(ws) => match canonicalize_workspace_dir(ws) {
-                    Ok(canon) => Some(canon),
-                    Err(msg) => return CliAction::Exit(emit_cli_error(&args, &msg)),
-                },
-                None => None,
-            };
-            return match ToolFilter::parse_with_read_only(
-                parsed.tools.as_deref(),
-                parsed.eager_tools.as_deref(),
-                parsed.read_only,
-            ) {
-                Ok(filter) => CliAction::ServeMcp { filter, workspace },
-                Err(msg) => CliAction::Exit(emit_cli_error(&args, &msg)),
-            };
-        }
         let mut help_cmd = <Cli as clap::CommandFactory>::command();
         let _ = help_cmd.print_help();
         println!();
-        return CliAction::Exit(0);
+        return 0;
     };
-
-    if has_mcp_flags {
-        return CliAction::Exit(emit_cli_error(
-            &args,
-            "--tools, --eager-tools, --read-only and --workspace apply only when starting the MCP stdio server (without a subcommand).",
-        ));
-    }
 
     let outcome: Result<i32, String> = match command {
         CliCommand::Exec(exec_args) => run_exec(exec_args, output_compactor).await,
@@ -286,8 +184,8 @@ pub async fn run_cli_as_with_compactor(
     };
 
     match outcome {
-        Ok(code) => CliAction::Exit(code),
-        Err(msg) => CliAction::Exit(emit_cli_error(&args, &msg)),
+        Ok(code) => code,
+        Err(msg) => emit_cli_error(&args, &msg),
     }
 }
 
@@ -298,6 +196,10 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         let full = std::iter::once(PACKAGE_NAME).chain(args.iter().copied());
         Cli::try_parse_from(full)
+    }
+
+    async fn run_cli(args: Vec<String>) -> i32 {
+        run_cli_as_with_compactor(PACKAGE_NAME, args, None).await
     }
 
     #[test]
@@ -321,12 +223,6 @@ mod tests {
         assert!(bi_json["git_sha"].is_string());
         assert!(bi_json["profile"].is_string());
         assert!(bi_json["target"].is_string());
-
-        // Top-level MCP --tools / --eager-tools flags
-        let mcp_flags = parse(&["--tools", "exec,log_read", "--eager-tools", "none"]).unwrap();
-        assert!(mcp_flags.command.is_none());
-        assert_eq!(mcp_flags.tools.as_deref(), Some("exec,log_read"));
-        assert_eq!(mcp_flags.eager_tools.as_deref(), Some("none"));
 
         // Removed subcommands init / uninstall / remove / update are rejected.
         for removed in ["init", "uninstall", "remove", "update"] {
@@ -513,95 +409,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_cli_routes_mcp_tool_filter_and_rejects_invalid_combinations() {
-        let action = run_cli(vec![
-            "--tools".to_string(),
-            "exec,log_read".to_string(),
-            "--eager-tools".to_string(),
-            "none".to_string(),
-        ])
-        .await;
-        match action {
-            CliAction::ServeMcp { filter, workspace } => {
-                assert!(filter.is_enabled("exec"));
-                assert!(filter.is_enabled("log_read"));
-                assert!(!filter.is_enabled("doctor"));
-                assert!(!filter.is_eager("exec"));
-                assert!(workspace.is_none());
-            }
-            CliAction::Exit(code) => panic!("expected ServeMcp, got Exit({code})"),
-        }
-
-        // --read-only and --workspace route to ServeMcp cleanly.
-        let temp_ws = std::env::temp_dir();
-        let expected_ws = canonicalize_workspace_dir(&temp_ws)
-            .expect("temp_dir must canonicalize as an existing directory");
-        let ro_ws_action = run_cli(vec![
-            "--read-only".to_string(),
-            "--workspace".to_string(),
-            temp_ws.to_string_lossy().into_owned(),
-        ])
-        .await;
-        match ro_ws_action {
-            CliAction::ServeMcp { filter, workspace } => {
-                assert!(!filter.is_enabled("exec"));
-                assert!(filter.is_enabled("job_wait"));
-                assert_eq!(workspace.as_deref(), Some(expected_ws.as_path()));
-            }
-            CliAction::Exit(code) => panic!("expected ServeMcp, got Exit({code})"),
-        }
-
-        // Invalid tool name exits 1.
-        let bad_tool = run_cli(vec!["--tools".to_string(), "request_status".to_string()]).await;
-        assert!(matches!(bad_tool, CliAction::Exit(1)));
-
-        // Combining --tools with a CLI subcommand exits 1.
-        let combined = run_cli(vec![
-            "--tools".to_string(),
-            "exec".to_string(),
-            "doctor".to_string(),
-        ])
-        .await;
-        assert!(matches!(combined, CliAction::Exit(1)));
-
+    async fn run_cli_routes_subcommands_and_rejects_invalid_inputs() {
         // schema subcommand exits 0 for valid tool / alias and 1 for unknown tool.
-        assert!(matches!(
-            run_cli(vec!["schema".to_string()]).await,
-            CliAction::Exit(0)
-        ));
-        assert!(matches!(
+        assert_eq!(run_cli(vec!["schema".to_string()]).await, 0);
+        assert_eq!(
             run_cli(vec![
                 "schema".to_string(),
                 "job-wait".to_string(),
                 "--pretty".to_string(),
             ])
             .await,
-            CliAction::Exit(0)
-        ));
-        assert!(matches!(
+            0
+        );
+        assert_eq!(
             run_cli(vec!["schema".to_string(), "does_not_exist".to_string()]).await,
-            CliAction::Exit(1)
-        ));
-
-        // Relative --workspace . canonicalizes to a non-empty absolute directory.
-        let dot_ws = run_cli(vec!["--workspace".to_string(), ".".to_string()]).await;
-        match dot_ws {
-            CliAction::ServeMcp {
-                workspace: Some(ws),
-                ..
-            } => {
-                assert!(ws.is_absolute(), "--workspace . must canonicalize: {ws:?}");
-                assert!(ws.is_dir(), "--workspace . must exist as dir: {ws:?}");
-            }
-            other => panic!("expected ServeMcp with canonicalized workspace, got {other:?}"),
-        }
+            1
+        );
 
         // exec with no args or conflicting modes exits 1 without blocking on stdin.
-        assert!(matches!(
-            run_cli(vec!["exec".to_string()]).await,
-            CliAction::Exit(1)
-        ));
-        assert!(matches!(
+        assert_eq!(run_cli(vec!["exec".to_string()]).await, 1);
+        assert_eq!(
             run_cli(vec![
                 "exec".to_string(),
                 "--stdin-json".to_string(),
@@ -609,8 +436,8 @@ mod tests {
                 "echo hi".to_string(),
             ])
             .await,
-            CliAction::Exit(1)
-        ));
+            1
+        );
     }
 
     #[test]

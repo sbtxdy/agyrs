@@ -5,7 +5,7 @@
 use agyrs_shell::env::system_tool;
 use agyrs_shell::exec::{ExecOptions, KillReason, LaunchRequest, Runtime, launch};
 use agyrs_shell::shared::tools::ReachableExits;
-use agyrs_shell::win32::{IocpReactorStats, iocp_reactor_stats};
+use agyrs_win32::win32::{IocpReactorStats, iocp_reactor_stats};
 use std::time::{Duration, Instant};
 
 static REACTOR_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

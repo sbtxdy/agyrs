@@ -3,7 +3,7 @@
 
 use crate::registry::Registry;
 use agyrs_core::mcp_proto::RpcError;
-use agyrs_shell::mcp::sha256_hex;
+use agyrs_core::rev::sha256_hex;
 use agyrs_shell::shared::tools::{
     EMBEDDED_SKILL_MD as SHELL_SKILL_MD, inspection_guide_body, inspection_guide_description,
     strip_frontmatter,

@@ -971,7 +971,7 @@ function checkEnforcedNonGoals() {
 
   // 5. Binary entrypoints must intercept CONSOLE_BREAK_HELPER_ARG before initializing Tokio,
   //    and CLI exit paths must flush stdio and call std::process::exit.
-  for (const rel of ["crates/agyrs-shell/src/main.rs", "crates/agyrs-app/src/windows.rs"]) {
+  for (const rel of ["crates/agyrs-app/src/windows.rs"]) {
     const abs = path.join(ROOT, ...rel.split("/"));
     const prodCode = extractProdEntries(readUtf8(abs))
       .map((e) => e.codeLine)

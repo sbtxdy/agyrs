@@ -26,7 +26,7 @@ pub fn build_git_dirty_bool() -> Option<bool> {
 }
 
 /// Structured compile-time build provenance JSON exposed by `agyrs-shell --build-info`.
-pub fn build_info_json() -> serde_json::Value {
+pub(crate) fn build_info_json() -> serde_json::Value {
     serde_json::json!({
         "name": PACKAGE_NAME,
         "version": PACKAGE_VERSION,

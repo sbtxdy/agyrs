@@ -10,7 +10,7 @@ use agyrs_mcp::cli::{
     run_verify_with_services, try_run_cli_subcommand_sync,
 };
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
-use agyrs_shell::cli::{CliAction, run_cli_as_with_compactor};
+use agyrs_shell::cli::run_cli_as_with_compactor;
 use agyrs_win32::win32;
 use std::io::Write;
 
@@ -287,17 +287,14 @@ fn build_worker_args(options: &Options) -> Vec<String> {
 fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     args.insert(0, sub);
     let runtime = build_cli_runtime();
-    let outcome = runtime.block_on(run_cli_as_with_compactor(
+    let exit_code = runtime.block_on(run_cli_as_with_compactor(
         "agyrs",
         args,
         Some(windows_output_compactor()),
     ));
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    match outcome {
-        CliAction::Exit(code) => std::process::exit(code),
-        CliAction::ServeMcp { .. } => usage("Use agyrs mcp to start the tool server."),
-    }
+    std::process::exit(exit_code);
 }
 
 /// Best-effort cleanup of unlocked `agyrs.exe.old.*` hot-swap leftovers alongside `current_exe`.

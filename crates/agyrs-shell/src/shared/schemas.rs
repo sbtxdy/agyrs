@@ -549,12 +549,6 @@ pub fn tool_definitions() -> Vec<Value> {
     DEFAULT_TOOL_DEFINITIONS.clone()
 }
 
-/// Pre-serialize the `{"tools":[...]}` JSON object string for a session's [`ToolFilter`].
-pub fn tool_definitions_result_json_for(filter: &ToolFilter) -> String {
-    serde_json::to_string(&json!({ "tools": tool_definitions_for(filter) }))
-        .expect("MCP tool definitions serialize to JSON")
-}
-
 /// Look up a single MCP tool definition by its canonical name (using the default eager set).
 pub fn tool_definition_by_name(name: &str) -> Option<Value> {
     DEFAULT_TOOL_DEFINITIONS

@@ -19,13 +19,12 @@ workspace = true
 agyrs-core.workspace = true
 agyrs-edits.workspace = true
 agyrs-lsp.workspace = true
-agyrs-mcp = { path = "../agyrs-mcp" }
-agyrs-shell = { path = "../agyrs-shell" }
+agyrs-mcp.workspace = true
+agyrs-shell.workspace = true
 agyrs-verify.workspace = true
-agyrs-win32 = { path = "../agyrs-win32" }
-gix-hash.workspace = true
+agyrs-win32.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
-tokio-util = "0.7"
+tokio-util.workspace = true

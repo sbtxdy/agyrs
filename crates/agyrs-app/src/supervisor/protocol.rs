@@ -247,17 +247,7 @@ pub struct HostDispatchPlan {
 pub fn compute_tools_digest(tools: Option<&Value>) -> Option<[u8; 32]> {
     let arr = tools?.as_array()?;
     let canonical = serde_json::to_vec(arr).ok()?;
-    let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha256);
-    hasher.update(&canonical);
-    let oid = hasher.try_finalize().ok()?;
-    let mut out = [0u8; 32];
-    let slice = oid.as_bytes();
-    if slice.len() == 32 {
-        out.copy_from_slice(slice);
-        Some(out)
-    } else {
-        None
-    }
+    Some(agyrs_core::rev::sha256_bytes(&canonical))
 }
 
 pub fn jsonrpc_error_frame(id: &Value, code: i64, message: &str) -> String {

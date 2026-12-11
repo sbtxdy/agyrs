@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 agyrs-core.workspace = true
 agyrs-verify.workspace = true
-gix-hash.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 rayon.workspace = true

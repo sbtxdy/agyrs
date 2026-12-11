@@ -890,13 +890,7 @@ pub fn is_safe_private_storage_dir(storage_dir: &Path, workspace_root: &Path) ->
 
 /// Returns a deterministic 16-hex SHA-256 prefix for `raw`.
 pub fn short_str_hash(raw: &str) -> String {
-    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha256);
-    hash.update(raw.as_bytes());
-    let hex = hash
-        .try_finalize()
-        .map(|v| v.to_hex().to_string())
-        .unwrap_or_else(|_| "0000000000000000".to_string());
-    hex.chars().take(16).collect()
+    crate::rev::sha256_hex(raw.as_bytes())[..16].to_string()
 }
 
 /// Returns a deterministic 16-hex SHA-256 key for a canonicalized path (case-folded on Windows).

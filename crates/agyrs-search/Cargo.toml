@@ -12,7 +12,7 @@ readme.workspace = true
 workspace = true
 
 [dependencies]
-aho-corasick = "1"
+aho-corasick.workspace = true
 agyrs-core.workspace = true
 globset.workspace = true
 grep-matcher.workspace = true

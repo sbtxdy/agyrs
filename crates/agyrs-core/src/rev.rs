@@ -1,9 +1,47 @@
-//! Short revision of decoded, BOM-stripped text with CRLF normalized to LF.
-pub struct ContentRevHasher(gix_hash::Hasher);
+//! Short revision of decoded, BOM-stripped text with CRLF normalized to LF, plus shared SHA-256 helpers.
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    encode_hex_lower(&sha256_bytes(data))
+}
+
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(encode_hex_lower(&digest))
+}
+
+pub struct ContentRevHasher(Sha256);
 
 impl Default for ContentRevHasher {
     fn default() -> Self {
-        Self(gix_hash::hasher(gix_hash::Kind::Sha256))
+        Self(Sha256::new())
     }
 }
 
@@ -13,11 +51,8 @@ impl ContentRevHasher {
     }
 
     pub fn finish(self) -> String {
-        self.0
-            .try_finalize()
-            .expect("SHA-256 finalization is infallible")
-            .to_hex_with_len(12)
-            .to_string()
+        let digest: [u8; 32] = self.0.finalize().into();
+        encode_hex_lower(&digest[..6])
     }
 }
 

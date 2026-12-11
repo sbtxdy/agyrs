@@ -4,7 +4,6 @@ use super::policy_targets::{
     check_protected_target, check_write_delete_targets, collect_protected_roots,
 };
 use crate::exec::Runtime;
-use crate::shared::settings::is_host_approval_gate_enabled;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -64,7 +63,7 @@ pub(super) fn check_command_policy(
     cwd: &Path,
     read_only_dirs: &[PathBuf],
 ) -> Result<(), String> {
-    if !is_host_approval_gate_enabled() || runtime == Runtime::Python {
+    if runtime == Runtime::Python {
         return Ok(());
     }
     let protected = collect_protected_roots(cwd, read_only_dirs);

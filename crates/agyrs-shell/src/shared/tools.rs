@@ -17,13 +17,6 @@ pub const EAGER_TOOLS: [&str; 3] = ["exec", "exec_batch", "log_read"];
 
 pub const READ_ONLY_TOOLS: [&str; 3] = ["log_read", "job_wait", "job_list"];
 
-pub const INSTRUCTIONS: &str = concat!(
-    "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.\n",
-    "Pass cwd for project commands.\n",
-    "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
-    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
-);
-
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-edit-shell/SKILL.md");
 
 pub const SHELL_READ_ONLY_GUIDE_DESCRIPTION: &str =
@@ -126,74 +119,6 @@ impl Default for ReachableExits {
     fn default() -> Self {
         Self::all_mcp()
     }
-}
-
-/// Produce handshake `instructions` aligned with the tools actually exposed by `filter`.
-pub fn instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
-    if filter.enabled_tools() == TOOL_NAMES {
-        return Cow::Borrowed(INSTRUCTIONS);
-    }
-    let can_exec = filter.can_execute();
-    let mut workflow_clauses: Vec<String> = Vec::new();
-    if filter.is_enabled("exec") {
-        workflow_clauses.push("Chain dependent commands in exec".to_string());
-    }
-    if filter.is_enabled("exec_batch") {
-        workflow_clauses.push("exec_batch for 2-16 independent commands".to_string());
-    }
-    let bg_tools: Vec<&str> = ["job_start", "job_wait", "job_list", "job_kill"]
-        .into_iter()
-        .filter(|name| filter.is_enabled(name))
-        .collect();
-    if !bg_tools.is_empty() {
-        workflow_clauses.push(format!("{} for background tasks", bg_tools.join("/")));
-    }
-    if filter.is_enabled("log_read") {
-        workflow_clauses.push("log_read for snapshots or paging".to_string());
-    }
-
-    let follow_clause = if filter.is_enabled("log_read") {
-        "Follow hint and read_hint;"
-    } else {
-        "Follow hint;"
-    };
-
-    let mut lines = if can_exec {
-        vec![
-            "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.".to_string(),
-            "Pass cwd for project commands.".to_string(),
-        ]
-    } else if filter.is_enabled("job_kill") {
-        vec!["Windows native shell (job management mode).".to_string()]
-    } else {
-        vec!["Windows native shell (read-only inspection mode).".to_string()]
-    };
-    if !workflow_clauses.is_empty() {
-        let line = if filter.is_enabled("exec") {
-            if workflow_clauses.len() == 1 {
-                format!("{}.", workflow_clauses[0])
-            } else {
-                format!(
-                    "{}; use {}.",
-                    workflow_clauses[0],
-                    workflow_clauses[1..].join(", ")
-                )
-            }
-        } else {
-            format!("Use {}.", workflow_clauses.join(", "))
-        };
-        lines.push(line);
-    }
-    if can_exec {
-        lines.push(format!(
-            "MSYS path conversion is off by default (use cygpath -m for native programs). {follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
-        ));
-    } else {
-        lines.push(format!(
-            "{follow_clause} run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` for rules."
-        ));
-    }
-    Cow::Owned(lines.join("\n"))
 }
 
 /// Runtime filter controlling which MCP tools are exposed and which are marked eager (`alwaysLoad`).
@@ -418,18 +343,13 @@ pub fn strip_frontmatter(raw: &str) -> &str {
     trimmed.trim()
 }
 
-/// Strip YAML frontmatter from the embedded SKILL.md for `prompts/get` (`agyrs-edit-shell-guide`).
-pub fn shell_guide_body() -> &'static str {
-    strip_frontmatter(EMBEDDED_SKILL_MD)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn strips_frontmatter_for_shell_guide() {
-        let body = shell_guide_body();
+        let body = strip_frontmatter(EMBEDDED_SKILL_MD);
         assert!(body.starts_with("# agyrs-edit-shell"));
         assert!(!body.contains("\nname: agyrs-edit-shell"));
 
@@ -494,15 +414,13 @@ mod tests {
     }
 
     #[test]
-    fn reachable_exits_and_instructions_track_tool_filter_subsets() {
+    fn reachable_exits_track_tool_filter_subsets() {
         let default = ToolFilter::default();
         assert_eq!(
             ReachableExits::from_tool_filter(&default),
             ReachableExits::all_mcp()
         );
-        assert_eq!(instructions_for(&default).as_ref(), INSTRUCTIONS);
 
-        // Plugin default profile omits all 3 diagnostic MCP tools -> routes to CLI subcommands.
         let plugin_default = ToolFilter::parse(
             Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"),
             Some("exec"),
@@ -511,31 +429,11 @@ mod tests {
         let exits = ReachableExits::from_tool_filter(&plugin_default);
         assert!(exits.job_start);
         assert!(exits.job_wait);
-        let text = instructions_for(&plugin_default);
-        assert!(text.contains("agyrs doctor|port-listeners|file-locks --json"));
-        assert!(!text.contains("use doctor, port_listeners"));
 
-        let partial = ToolFilter::parse(Some("exec"), Some("exec")).unwrap();
-        let partial_text = instructions_for(&partial);
-        assert!(partial_text.contains("agyrs doctor|port-listeners|file-locks --json"));
-        assert!(!partial_text.contains("exec_batch"));
-        assert!(!partial_text.contains("job_start"));
-        assert!(!partial_text.contains("log_read"));
-
-        // --read-only keeps read-only job/log tools and must not advertise hidden mutating tools.
         let ro = ToolFilter::parse_with_read_only(None, None, true).unwrap();
         let ro_exits = ReachableExits::from_tool_filter(&ro);
         assert!(ro_exits.log_read && ro_exits.job_wait);
         assert!(!ro_exits.job_start && !ro_exits.job_kill);
-        let ro_text = instructions_for(&ro);
-        assert!(ro_text.contains("agyrs doctor|port-listeners|file-locks --json"));
-        assert!(ro_text.contains("job_wait/job_list"));
-        assert!(!ro_text.contains("in exec"));
-        assert!(!ro_text.contains("exec_batch"));
-        assert!(!ro_text.contains("job_start"));
-        assert!(!ro_text.contains("job_kill"));
-        assert!(!ro_text.contains("bash, pwsh"));
-        assert!(ro_text.contains("read-only inspection mode"));
         assert!(!READ_ONLY_SHELL_GUIDE.contains("exec"));
         assert!(!READ_ONLY_SHELL_GUIDE.contains("job_start"));
         assert!(!READ_ONLY_SHELL_GUIDE.contains("job_kill"));

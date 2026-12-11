@@ -2,9 +2,9 @@
 
 use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, read_frame};
 use agyrs_win32::win32::CREATE_NO_WINDOW;
-use std::fs::{self, File};
+use std::fs;
 use std::future::Future;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -211,20 +211,7 @@ pub fn read_file_stamp(path: &Path) -> Option<(u64, u128)> {
 }
 
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = gix_hash::hasher(gix_hash::Kind::Sha256);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    hasher
-        .try_finalize()
-        .map(|oid| oid.to_hex().to_string())
-        .map_err(io::Error::other)
+    agyrs_core::rev::sha256_file(path)
 }
 
 pub(crate) fn cleanup_stale_old_binaries_in_dir(bin_dir: &Path) {

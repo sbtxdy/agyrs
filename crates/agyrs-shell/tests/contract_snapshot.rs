@@ -6,7 +6,7 @@
 
 use agyrs_shell::mcp::{tool_definitions, tool_definitions_for};
 use agyrs_shell::shared::tools::{
-    EAGER_TOOLS, INSTRUCTIONS, READ_ONLY_TOOLS, TOOL_NAMES, ToolFilter, shell_guide_body,
+    EAGER_TOOLS, EMBEDDED_SKILL_MD, READ_ONLY_TOOLS, TOOL_NAMES, ToolFilter, strip_frontmatter,
 };
 use serde_json::Value;
 
@@ -136,10 +136,8 @@ fn locks_public_7_tool_mcp_contract() {
         violations.join("\n")
     );
 
-    // Check neutral guidance (no global default-shell hijacking) and embedded prompt invariants.
-    assert!(INSTRUCTIONS.contains("Windows native shell"));
-    assert!(!INSTRUCTIONS.to_ascii_lowercase().contains("default shell"));
-    let guide = shell_guide_body();
+    // Check embedded skill guide invariants (unified handshake instructions live in agyrs-app).
+    let guide = strip_frontmatter(EMBEDDED_SKILL_MD);
     assert!(guide.starts_with("# agyrs-edit-shell"));
     assert!(guide.contains("exec_batch"));
     assert!(guide.contains("log_read"));
