@@ -555,7 +555,7 @@ pub fn is_same_dir(a: &Path, b: &Path) -> bool {
     sa.eq_ignore_ascii_case(sb)
 }
 
-pub use crate::paths_uri::{file_uri_to_path, path_to_file_uri};
+pub use crate::paths_uri::{file_uri_to_path, path_to_file_uri, percent_decode_uri_path};
 
 pub fn is_installed_plugin_path(dir: &Path) -> bool {
     let lower = to_posix_path(&dir.to_string_lossy()).to_ascii_lowercase();

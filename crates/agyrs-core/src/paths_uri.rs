@@ -121,6 +121,11 @@ fn percent_encode_uri_component(input: &str) -> String {
     out
 }
 
+/// Decodes UTF-8 `%XX` escapes in a `file://` URI path, rejecting NUL bytes and encoded separators.
+pub fn percent_decode_uri_path(input: &str) -> Option<String> {
+    percent_decode(input)
+}
+
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

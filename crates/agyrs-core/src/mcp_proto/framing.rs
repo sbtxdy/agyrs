@@ -171,6 +171,11 @@ pub async fn read_content_length_frame<R: AsyncBufRead + Unpin>(
         if let Some((key, val)) = trimmed.split_once(':')
             && key.trim().eq_ignore_ascii_case("Content-Length")
         {
+            if content_length.is_some() {
+                return Ok(ContentLengthFrame::InvalidHeader(
+                    "Duplicate Content-Length header".to_string(),
+                ));
+            }
             let Ok(len) = val.trim().parse::<usize>() else {
                 return Ok(ContentLengthFrame::InvalidHeader(format!(
                     "Invalid Content-Length header: {val}"

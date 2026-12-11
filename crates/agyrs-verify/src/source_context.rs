@@ -113,11 +113,21 @@ fn normalize_raw_path(raw: &str) -> Option<String> {
         if let Some(win_path) = agyrs_core::paths::file_uri_to_path(trimmed) {
             return Some(win_path.to_string_lossy().into_owned());
         }
-        let rest = &trimmed[8..];
-        if rest.is_empty() || rest.contains('\0') {
+        let without_frag = trimmed[8..].split('#').next().unwrap_or("");
+        let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+        let decoded = agyrs_core::paths::percent_decode_uri_path(without_query)?;
+        if decoded.is_empty() || decoded.contains('\0') {
             return None;
         }
-        return Some(format!("/{rest}"));
+        let is_win_drive = decoded.as_bytes().get(1) == Some(&b':')
+            && decoded
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic);
+        if is_win_drive {
+            return Some(decoded);
+        }
+        return Some(format!("/{decoded}"));
     }
     Some(trimmed.to_string())
 }
