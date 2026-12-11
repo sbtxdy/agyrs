@@ -158,6 +158,118 @@ async fn fuzzy_cold_and_indexed_engine_match_identically_with_filters() {
     );
 }
 
+#[tokio::test]
+async fn fuzzy_cold_and_indexed_ranking_parity_for_stem_segments_and_tests() {
+    let ws = TempWorkspace::new("fuzzy-ranking-parity");
+    ws.write_file("a_crate/tests/worker.rs", "fn t() {}\n");
+    ws.write_file("a_crate/tests/worker_test.rs", "fn wt() {}\n");
+    ws.write_file("src/worker.rs", "pub fn work() {}\n");
+    ws.write_file("src/worker_helper.rs", "pub fn help() {}\n");
+    ws.write_file("crates/agyrs-edits/src/plan/matcher.rs", "pub fn m() {}\n");
+    ws.write_file("crates/agyrs-edits/src/matcher/mod.rs", "pub fn m() {}\n");
+    ws.write_file("crates/dead_items/src/matcher.rs", "pub fn d() {}\n");
+    ws.write_file("crates/agyrs-lsp/src/client.rs", "pub fn c() {}\n");
+    ws.write_file("crates/agyrs-lsp/src/client/mod.rs", "pub fn c() {}\n");
+
+    let queries = json!({
+        "queries": [
+            { "type": "fuzzy", "pattern": "worker", "file_type": "rust" },
+            { "type": "fuzzy", "pattern": "edits/matcher", "file_type": "rust" },
+            { "type": "fuzzy", "pattern": "lsp/client", "file_type": "rust" },
+            { "type": "fuzzy", "pattern": "worker_test", "file_type": "rust" },
+            { "type": "fuzzy", "pattern": "worker", "file_type": "rust", "max_results": 2 }
+        ]
+    });
+
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(NoopAstAnalyzer);
+    let cold_out = run_batch_search(
+        queries.clone(),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!cold_out.is_error, "cold fuzzy failed: {}", cold_out.text);
+
+    let hot_cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(hot_engine()));
+    let _warmup = run_batch_search(queries.clone(), &ws.root, hot_cfg, Arc::clone(&analyzer)).await;
+    let warm_out = run_batch_search(queries, &ws.root, hot_cfg, analyzer).await;
+    assert!(!warm_out.is_error, "warm fuzzy failed: {}", warm_out.text);
+    assert_eq!(
+        cold_out.text, warm_out.text,
+        "cold and warm fuzzy rankings must match identically"
+    );
+
+    let starts: Vec<usize> = (1..=5)
+        .map(|i| {
+            warm_out
+                .text
+                .find(&format!("## Query {i} "))
+                .unwrap_or_else(|| panic!("missing ## Query {i} in:\n{}", warm_out.text))
+        })
+        .collect();
+    let sec = |idx: usize| -> &str {
+        let end = starts.get(idx + 1).copied().unwrap_or(warm_out.text.len());
+        &warm_out.text[starts[idx]..end]
+    };
+
+    let q1 = sec(0);
+    let pos_prod = q1.find("src/worker.rs").expect("src/worker.rs");
+    let pos_test_same = q1
+        .find("a_crate/tests/worker.rs")
+        .expect("a_crate/tests/worker.rs");
+    let pos_helper = q1
+        .find("src/worker_helper.rs")
+        .expect("src/worker_helper.rs");
+    let pos_test_prefix = q1
+        .find("a_crate/tests/worker_test.rs")
+        .expect("a_crate/tests/worker_test.rs");
+    assert!(
+        pos_prod < pos_test_same && pos_test_same < pos_helper && pos_helper < pos_test_prefix,
+        "expected exact-stem prod > exact-stem test > prefix prod > prefix test:\n{q1}"
+    );
+
+    let q2 = sec(1);
+    let pos_plan = q2
+        .find("crates/agyrs-edits/src/plan/matcher.rs")
+        .expect("plan/matcher.rs");
+    let pos_mod = q2
+        .find("crates/agyrs-edits/src/matcher/mod.rs")
+        .expect("matcher/mod.rs");
+    let pos_dead = q2
+        .find("crates/dead_items/src/matcher.rs")
+        .expect("dead_items/src/matcher.rs");
+    assert!(
+        pos_plan < pos_mod && pos_mod < pos_dead,
+        "expected segment basename > segment dir > weak full-path subseq:\n{q2}"
+    );
+
+    let q3 = sec(2);
+    let pos_lsp_client = q3
+        .find("crates/agyrs-lsp/src/client.rs")
+        .expect("lsp/client.rs");
+    let pos_lsp_mod = q3
+        .find("crates/agyrs-lsp/src/client/mod.rs")
+        .expect("lsp/client/mod.rs");
+    assert!(
+        pos_lsp_client < pos_lsp_mod,
+        "expected basename tail before dir tail:\n{q3}"
+    );
+
+    let q4 = sec(3);
+    let first_q4_line = q4.lines().nth(1).unwrap_or("");
+    assert_eq!(first_q4_line, "a_crate/tests/worker_test.rs", "q4:\n{q4}");
+
+    let q5 = sec(4);
+    assert!(
+        q5.contains("src/worker.rs")
+            && q5.contains("a_crate/tests/worker.rs")
+            && !q5.contains("worker_helper.rs")
+            && !q5.contains("worker_test.rs"),
+        "max_results=2 pruning should retain top-2 exact stem hits:\n{q5}"
+    );
+}
+
 #[test]
 fn fuzzy_file_search_run_filtered_preserves_cli_and_supports_filters() {
     let ws = TempWorkspace::new("fuzzy-cli-filtered");

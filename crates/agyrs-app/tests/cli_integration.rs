@@ -596,7 +596,7 @@ fn search_fuzzy_ranks_paths_and_respects_scope_and_ignores() {
     assert_eq!(top.lines().count(), 5);
     assert_eq!(
         top.lines().take(3).collect::<Vec<_>>(),
-        ["src/a/UP.rs", "src/upper.rs", "src/z/UP.rs"]
+        ["src/a/UP.rs", "src/z/UP.rs", "src/upper.rs"]
     );
     assert!(top.lines().any(|p| p == "src/UserProfile.rs"));
     assert_eq!(top, search(&query));

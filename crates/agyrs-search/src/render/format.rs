@@ -554,6 +554,7 @@ pub fn format_text_or_regex_section(
     let content_result = (!res.files.is_empty()).then_some(ContentSectionData {
         result: res,
         max_line_chars: query.max_line_chars,
+        sort_by: query.sort_by,
     });
 
     ExecutedQuerySection {

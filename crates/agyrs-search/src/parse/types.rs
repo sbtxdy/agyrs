@@ -570,6 +570,7 @@ pub struct TextSearchResult {
 pub struct ContentSectionData {
     pub result: TextSearchResult,
     pub max_line_chars: usize,
+    pub sort_by: SortBy,
 }
 
 #[derive(Debug, Clone)]
@@ -679,6 +680,77 @@ pub fn display_path_for_file_target(base_cwd: &Path, abs_file: &Path) -> String 
         .unwrap_or_else(|| abs_posix_display(abs_file))
 }
 
+fn has_camel_non_prod_suffix(stem: &str) -> bool {
+    for suffix in ["Test", "Tests", "Mock", "Mocks", "Fixture", "Fixtures"] {
+        if let Some(prefix) = stem.strip_suffix(suffix)
+            && prefix
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` is clearly a test, mock, fixture, example, or benchmark path.
+/// Used only as a tie-break / overflow-prioritization signal, never as a hard filter.
+pub(crate) fn is_non_prod_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    if agyrs_core::lang::test_base(Path::new(path)).is_some() {
+        return true;
+    }
+
+    let mut segments = path.split(['/', '\\']).filter(|s| !s.is_empty());
+    let Some(file_name) = segments.next_back() else {
+        return false;
+    };
+
+    for dir in segments {
+        if matches!(
+            dir.to_ascii_lowercase().as_str(),
+            "test"
+                | "tests"
+                | "__tests__"
+                | "__mocks__"
+                | "mocks"
+                | "fixture"
+                | "fixtures"
+                | "testdata"
+                | "examples"
+                | "benches"
+        ) {
+            return true;
+        }
+    }
+
+    let stem = match file_name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < file_name.len() => &file_name[..dot],
+        _ => file_name,
+    };
+    if has_camel_non_prod_suffix(stem) {
+        return true;
+    }
+    let stem_lower = stem.to_ascii_lowercase();
+    matches!(
+        stem_lower.as_str(),
+        "test" | "tests" | "mock" | "mocks" | "fixture" | "fixtures"
+    ) || stem_lower.starts_with("test_")
+        || stem_lower.starts_with("mock_")
+        || stem_lower.ends_with("_test")
+        || stem_lower.ends_with("_tests")
+        || stem_lower.ends_with(".test")
+        || stem_lower.ends_with(".spec")
+        || stem_lower.ends_with("_spec")
+        || stem_lower.ends_with("_mock")
+        || stem_lower.ends_with(".mock")
+        || stem_lower.ends_with("_fixture")
+        || stem_lower.ends_with(".fixture")
+}
+
 pub fn sort_by_mtime_desc<T, FPath, FKey>(
     items: &mut [T],
     get_abs: FPath,
@@ -768,5 +840,46 @@ mod types_tests {
         assert_eq!(" DIRECTORY ".parse::<GlobKind>(), Ok(GlobKind::Directory));
         assert_eq!("\tALL ".parse::<GlobKind>(), Ok(GlobKind::All));
         assert!("symlink".parse::<GlobKind>().is_err());
+    }
+
+    #[test]
+    fn is_non_prod_path_classifies_tests_fixtures_mocks_and_prod_cleanly() {
+        for non_prod in [
+            "tests/worker.rs",
+            "a_crate/tests/worker_test.rs",
+            "src/worker_test.rs",
+            "src/worker_tests.rs",
+            "src/worker.test.ts",
+            "src/worker.spec.tsx",
+            "src/__tests__/worker.js",
+            "src/__mocks__/client.ts",
+            "crates/foo/fixtures/sample.rs",
+            "pkg/testdata/input.json",
+            "examples/demo.rs",
+            "benches/bench_search.rs",
+            "src/test_runner.py",
+            "src/WorkerTest.java",
+            "src/ClientMock.kt",
+            "src/mock_client.rs",
+            "src/client_fixture.rs",
+            "src/tests.rs",
+        ] {
+            assert!(is_non_prod_path(non_prod), "expected non-prod: {non_prod}");
+        }
+
+        for prod in [
+            "",
+            "/",
+            "src/worker.rs",
+            "src/latest.rs",
+            "src/contest.rs",
+            "src/attestation.rs",
+            "crates/agyrs-snapshot/src/lib.rs",
+            "src/a/UP.rs",
+            "src/UserProfile.rs",
+            "src/中文模块.rs",
+        ] {
+            assert!(!is_non_prod_path(prod), "expected prod: {prod}");
+        }
     }
 }
