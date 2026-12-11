@@ -18,6 +18,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_RING_LIMIT: usize = 64;
 const WRITE_QUEUE_CAPACITY: usize = 128;
+const NOTIFY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Default)]
 pub struct PublishedUriDiagnostics {
@@ -28,11 +29,22 @@ pub struct PublishedUriDiagnostics {
 
 struct WriteCommand {
     frame: Vec<u8>,
+    deadline: tokio::time::Instant,
     ack: Option<oneshot::Sender<Result<(), LspError>>>,
 }
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>>;
 
+struct PendingRequest<'a> {
+    requests: &'a PendingRequests,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.requests.lock().remove(&self.id);
+    }
+}
 pub struct LspTransport {
     server_name: String,
     pid: Option<u32>,
@@ -214,7 +226,13 @@ impl LspTransport {
             "method": method,
             "params": params,
         });
-        self.write_json(&payload).await
+        self.write_before(
+            &payload,
+            method,
+            tokio::time::Instant::now() + NOTIFY_WRITE_TIMEOUT,
+            NOTIFY_WRITE_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn request(
@@ -223,6 +241,7 @@ impl LspTransport {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, LspError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -235,6 +254,10 @@ impl LspTransport {
             }
             pending.insert(id, tx);
         }
+        let _pending = PendingRequest {
+            requests: &self.pending,
+            id,
+        };
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -242,12 +265,10 @@ impl LspTransport {
             "method": method,
             "params": params,
         });
-        if let Err(err) = self.write_json(&payload).await {
-            self.pending.lock().remove(&id);
-            return Err(err);
-        }
+        self.write_before(&payload, method, deadline, timeout)
+            .await?;
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(LspError::Protocol {
                 method: method.to_string(),
@@ -257,13 +278,10 @@ impl LspTransport {
                     self.recent_stderr()
                 ),
             }),
-            Err(_) => {
-                self.pending.lock().remove(&id);
-                Err(LspError::Timeout {
-                    method: method.to_string(),
-                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                })
-            }
+            Err(_) => Err(LspError::Timeout {
+                method: method.to_string(),
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            }),
         }
     }
 
@@ -320,12 +338,42 @@ impl LspTransport {
         }
     }
 
-    async fn write_json(&self, msg: &Value) -> Result<(), LspError> {
+    async fn write_before(
+        &self,
+        msg: &Value,
+        method: &str,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<(), LspError> {
+        let timed_out = || LspError::Timeout {
+            method: method.to_owned(),
+            timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        };
+        match tokio::time::timeout_at(deadline, self.write_json(msg, deadline)).await {
+            Ok(Err(LspError::Io(e))) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(timed_out())
+            }
+            Ok(result) => result,
+            Err(_) => {
+                // The writer may have sent a partial frame. Retire this transport before reuse.
+                self.mark_dead();
+                self.abort_writer();
+                Err(timed_out())
+            }
+        }
+    }
+
+    async fn write_json(
+        &self,
+        msg: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), LspError> {
         let frame = encode_lsp_frame(msg)?;
         let (ack_tx, ack_rx) = oneshot::channel();
         self.write_tx
             .send(WriteCommand {
                 frame,
+                deadline,
                 ack: Some(ack_tx),
             })
             .await
@@ -339,20 +387,22 @@ impl LspTransport {
         })?
     }
 
-    fn enqueue_server_reply(&self, msg: &Value) {
+    async fn enqueue_server_reply(&self, msg: &Value) {
         let Ok(frame) = encode_lsp_frame(msg) else {
             return;
         };
-        let cmd = WriteCommand { frame, ack: None };
-        match self.write_tx.try_send(cmd) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(cmd)) => {
-                let tx = self.write_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(cmd).await;
-                });
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        let deadline = tokio::time::Instant::now() + NOTIFY_WRITE_TIMEOUT;
+        let cmd = WriteCommand {
+            frame,
+            deadline,
+            ack: None,
+        };
+        if tokio::time::timeout_at(deadline, self.write_tx.send(cmd))
+            .await
+            .is_err()
+        {
+            self.mark_dead();
+            self.abort_writer();
         }
     }
 
@@ -370,7 +420,7 @@ impl LspTransport {
         self.progress_notify.notify_waiters();
     }
 
-    fn handle_message(&self, msg: Value) {
+    async fn handle_message(&self, msg: Value) {
         let has_id = msg.get("id").is_some() && !msg["id"].is_null();
         let method = msg.get("method").and_then(|v| v.as_str());
 
@@ -405,7 +455,7 @@ impl LspTransport {
                     &params,
                     &self.workspace_folders,
                 );
-                self.enqueue_server_reply(&reply);
+                self.enqueue_server_reply(&reply).await;
             }
             (false, Some(notif_method)) => {
                 let params = msg.get("params").unwrap_or(&Value::Null);
@@ -554,10 +604,16 @@ fn spawn_stdin_writer(
     tokio::spawn(async move {
         let mut writer = BufWriter::new(stdin);
         while let Some(cmd) = rx.recv().await {
-            let write_res = match writer.write_all(&cmd.frame).await {
-                Ok(()) => writer.flush().await,
-                Err(err) => Err(err),
-            };
+            // Keep this deadline with the frame even when its requester drops the ACK.
+            let write_res = tokio::time::timeout_at(cmd.deadline, async {
+                if tokio::time::Instant::now() >= cmd.deadline {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                writer.write_all(&cmd.frame).await?;
+                writer.flush().await
+            })
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
             match write_res {
                 Ok(()) => {
                     if let Some(ack) = cmd.ack {
@@ -596,7 +652,7 @@ fn spawn_stdout_reader(
         loop {
             match read_lsp_frame(&mut reader).await {
                 Ok(Some(msg)) => {
-                    transport.handle_message(msg);
+                    transport.handle_message(msg).await;
                 }
                 Ok(None) | Err(_) => {
                     transport.mark_dead();
@@ -678,4 +734,93 @@ async fn read_lsp_frame<R: AsyncRead + Unpin>(
         message: format!("Invalid JSON in LSP frame: {err}"),
     })?;
     Ok(Some(val))
+}
+
+#[cfg(all(test, windows))]
+mod write_timeout_tests {
+    use super::LspTransport;
+    use crate::types::{LspDetectedServer, LspError, LspLanguage};
+    use serde_json::{Value, json};
+    use std::{sync::Arc, time::Duration};
+    fn spawn_blocked_peer() -> Arc<LspTransport> {
+        let server = LspDetectedServer {
+            language: LspLanguage::Rust,
+            server_name: "blocked-stdin".into(),
+            program: "ping.exe".into(),
+            args: vec!["-n".into(), "10".into(), "127.0.0.1".into()],
+            project_root: std::env::temp_dir(),
+            unwrapped_shim: None,
+            tsserver_path: None,
+        };
+        LspTransport::spawn(&server).expect("spawn peer that never reads stdin")
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_releases_pending_id_and_stalled_frame_still_expires() {
+        let transport = spawn_blocked_peer();
+        {
+            let request = transport.request(
+                "test/cancelled",
+                Value::String("x".repeat(1024 * 1024)),
+                Duration::from_millis(350),
+            );
+            tokio::pin!(request);
+            // Poll through enqueue to the ACK wait, then drop the request.
+            tokio::select! {
+                biased;
+                reply = &mut request => panic!("expected blocked stdin: {reply:?}"),
+                () = std::future::ready(()) => {}
+            }
+            assert_eq!(transport.pending.lock().len(), 1);
+        }
+        let pending_after_drop = transport.pending.lock().len();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(3), transport.write_tx.closed()).await;
+        let dead = transport.is_dead();
+        transport.force_kill_now();
+        assert_eq!(pending_after_drop, 0);
+        assert!(
+            closed.is_ok() && dead,
+            "writer must retire after caller cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_server_reply_retires_writer_without_ack_waiter() {
+        let transport = spawn_blocked_peer();
+        transport
+            .enqueue_server_reply(&json!({"result": "x".repeat(1024 * 1024)}))
+            .await;
+        let closed =
+            tokio::time::timeout(Duration::from_secs(4), transport.write_tx.closed()).await;
+        let dead = transport.is_dead();
+        transport.force_kill_now();
+        assert!(
+            closed.is_ok() && dead,
+            "server-initiated replies must obey a deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_deadline_includes_blocked_stdin_and_retires_writer() {
+        let transport = spawn_blocked_peer();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            transport.request(
+                "test",
+                Value::String("x".repeat(1024 * 1024)),
+                Duration::from_millis(150),
+            ),
+        )
+        .await;
+        let dead = transport.is_dead();
+        let pending = transport.pending.lock().len();
+        transport.shutdown().await;
+        assert!(
+            matches!(result, Ok(Err(LspError::Timeout { .. }))),
+            "{result:?}"
+        );
+        assert!(dead);
+        assert_eq!(pending, 0);
+    }
 }

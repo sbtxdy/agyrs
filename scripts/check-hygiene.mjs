@@ -318,7 +318,7 @@ const OWNED_SPAWN_LOOPS = new Map([
   ["agyrs-lsp/src/transport.rs:spawn_stdin_writer", "one framed JSON-RPC writer per LSP child stdin"],
   ["agyrs-lsp/src/transport.rs:spawn_stdout_reader", "one framed JSON-RPC reader per LSP child stdout"],
   ["agyrs-lsp/src/transport.rs:spawn_stderr_reader", "one bounded ring stderr reader per LSP child"],
-  ["agyrs-mcp/src/ipc/client.rs:notify_external_writes_in_dir", "finite invalidation chunks"],
+  ["agyrs-mcp/src/ipc/client.rs:notify_with_ack", "finite invalidation chunks"],
   ["agyrs-shell/src/session/foreground.rs:finish_in_flight", "one descendant observer per handle"],
   ["agyrs-snapshot/src/tree.rs:prefetch_subdirs_parallel", "scoped workers process a finite tree"],
   ["agyrs-win32/src/win32/iocp_reactor.rs:enqueue", "overlapped I/O belongs to its reactor"],

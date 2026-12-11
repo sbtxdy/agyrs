@@ -24,8 +24,24 @@ struct PendingEditState {
     is_created: bool,
     overwrite: bool,
     renamed_from: Option<PathBuf>,
-    rename_overwrite: bool,
-    is_deleted: bool,
+}
+
+impl PendingEditState {
+    fn from_disk(
+        path: &Path,
+        revisions: &HashMap<PathBuf, DocumentRevision>,
+    ) -> Result<Self, LspError> {
+        let (disk_lf, rev, raw) = read_disk_state(path, revisions)?;
+        Ok(Self {
+            original_disk_lf: Some(disk_lf),
+            expected_rev: Some(rev),
+            current_text: raw,
+            edit_count: 0,
+            is_created: false,
+            overwrite: false,
+            renamed_from: None,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -48,6 +64,7 @@ enum DocChangeOp {
     },
     DeleteFile {
         path: PathBuf,
+        ignore_if_not_exists: bool,
     },
 }
 
@@ -67,6 +84,9 @@ impl WorkspaceEdit {
         for op in &self.0 {
             match op {
                 DocChangeOp::CreateFile { path, .. } => {
+                    if !introduced.contains(path.as_path()) && path.is_file() {
+                        inputs.push(path);
+                    }
                     introduced.insert(path.as_path());
                 }
                 DocChangeOp::RenameFile {
@@ -75,9 +95,16 @@ impl WorkspaceEdit {
                     if !introduced.contains(old_path.as_path()) && old_path.is_file() {
                         inputs.push(old_path);
                     }
+                    if !is_windows_case_only_rename(old_path, new_path)
+                        && !introduced.contains(new_path.as_path())
+                        && new_path.is_file()
+                    {
+                        inputs.push(new_path);
+                    }
+                    introduced.insert(old_path.as_path());
                     introduced.insert(new_path.as_path());
                 }
-                DocChangeOp::TextEdits { path, .. } | DocChangeOp::DeleteFile { path } => {
+                DocChangeOp::TextEdits { path, .. } | DocChangeOp::DeleteFile { path, .. } => {
                     if !introduced.contains(path.as_path()) && path.is_file() {
                         inputs.push(path);
                     }
@@ -115,6 +142,9 @@ pub(crate) fn workspace_edit_to_plan(
     let mut file_states: HashMap<PathBuf, PendingEditState> = HashMap::new();
     let mut final_ops_order: Vec<PathBuf> = Vec::new();
     let mut total_edits = 0usize;
+    // Resource operations are ordered. A vacated source may still exist on disk until commit.
+    let mut vacated = HashSet::new();
+    let mut deletes = BTreeMap::new();
 
     for op in raw_ops {
         match op {
@@ -123,12 +153,28 @@ pub(crate) fn workspace_edit_to_plan(
                 overwrite,
                 ignore_if_exists,
             } => {
-                if path.exists() && !overwrite && ignore_if_exists {
-                    continue;
+                let exists =
+                    file_states.contains_key(&path) || (!vacated.contains(&path) && path.exists());
+                if exists && !overwrite {
+                    if ignore_if_exists {
+                        continue;
+                    }
+                    return Err(LspError::CannotRename(format!(
+                        "Create target already exists: {}",
+                        path.display()
+                    )));
                 }
-                if !file_states.contains_key(&path) {
-                    final_ops_order.push(path.clone());
+                if exists {
+                    let prior = match file_states.remove(&path) {
+                        Some(state) => state,
+                        None => PendingEditState::from_disk(&path, revisions)?,
+                    };
+                    if let Some(rev) = prior.expected_rev {
+                        deletes.insert(prior.renamed_from.unwrap_or_else(|| path.clone()), rev);
+                    }
                 }
+                vacated.remove(&path);
+                final_ops_order.push(path.clone());
                 file_states.insert(
                     path,
                     PendingEditState {
@@ -139,8 +185,6 @@ pub(crate) fn workspace_edit_to_plan(
                         is_created: true,
                         overwrite,
                         renamed_from: None,
-                        rename_overwrite: false,
-                        is_deleted: false,
                     },
                 );
             }
@@ -151,26 +195,16 @@ pub(crate) fn workspace_edit_to_plan(
             } => {
                 total_edits = total_edits.saturating_add(edits.len());
                 let entry = match file_states.get_mut(&path) {
-                    Some(existing) if !existing.is_deleted => existing,
-                    _ => {
-                        let (disk_lf, rev, raw) = read_disk_state(&path, revisions)?;
+                    Some(existing) => existing,
+                    None => {
+                        if vacated.contains(&path) {
+                            return Err(changed_document(&path));
+                        }
+                        let state = PendingEditState::from_disk(&path, revisions)?;
                         if !file_states.contains_key(&path) {
                             final_ops_order.push(path.clone());
                         }
-                        file_states.insert(
-                            path.clone(),
-                            PendingEditState {
-                                original_disk_lf: Some(disk_lf),
-                                expected_rev: Some(rev),
-                                current_text: raw,
-                                edit_count: 0,
-                                is_created: false,
-                                overwrite: false,
-                                renamed_from: None,
-                                rename_overwrite: false,
-                                is_deleted: false,
-                            },
-                        );
+                        file_states.insert(path.clone(), state);
                         file_states
                             .get_mut(&path)
                             .ok_or_else(|| LspError::Protocol {
@@ -198,57 +232,68 @@ pub(crate) fn workspace_edit_to_plan(
                 ignore_if_exists,
             } => {
                 let case_only_rename = is_windows_case_only_rename(&old_path, &new_path);
-                if !case_only_rename && new_path.exists() && !overwrite && ignore_if_exists {
-                    continue;
-                }
                 if old_path == new_path {
                     continue;
                 }
-                let mut state = if let Some(prev) = file_states.remove(&old_path) {
-                    prev
-                } else {
-                    let (disk_lf, rev, raw) = read_disk_state(&old_path, revisions)?;
-                    PendingEditState {
-                        original_disk_lf: Some(disk_lf),
-                        expected_rev: Some(rev),
-                        current_text: raw,
-                        edit_count: 0,
-                        is_created: false,
-                        overwrite: false,
-                        renamed_from: None,
-                        rename_overwrite: false,
-                        is_deleted: false,
+                if vacated.contains(&old_path) {
+                    return Err(changed_document(&old_path));
+                }
+                let dest_exists = !case_only_rename
+                    && (file_states.contains_key(&new_path)
+                        || (!vacated.contains(&new_path) && new_path.exists()));
+                if dest_exists {
+                    if !overwrite {
+                        if ignore_if_exists {
+                            continue;
+                        }
+                        return Err(LspError::CannotRename(format!(
+                            "Rename target already exists: {}",
+                            new_path.display()
+                        )));
                     }
+                    let dest = match file_states.remove(&new_path) {
+                        Some(state) => state,
+                        None => PendingEditState::from_disk(&new_path, revisions)?,
+                    };
+                    if let Some(rev) = dest.expected_rev {
+                        deletes.insert(dest.renamed_from.unwrap_or_else(|| new_path.clone()), rev);
+                    }
+                }
+                let mut state = match file_states.remove(&old_path) {
+                    Some(prev) => prev,
+                    None => PendingEditState::from_disk(&old_path, revisions)?,
                 };
+                vacated.insert(old_path.clone());
+                vacated.remove(&new_path);
                 if state.renamed_from.is_none() {
                     state.renamed_from = Some(old_path);
                 }
-                state.rename_overwrite |= overwrite;
+                state.overwrite = overwrite;
                 if !file_states.contains_key(&new_path) {
                     final_ops_order.push(new_path.clone());
                 }
                 file_states.insert(new_path, state);
             }
-            DocChangeOp::DeleteFile { path } => {
-                if let Some(prev) = file_states.get_mut(&path) {
-                    prev.is_deleted = true;
-                } else {
-                    let (_, rev, _) = read_disk_state(&path, revisions)?;
-                    final_ops_order.push(path.clone());
-                    file_states.insert(
-                        path,
-                        PendingEditState {
-                            original_disk_lf: None,
-                            expected_rev: Some(rev),
-                            current_text: String::new(),
-                            edit_count: 0,
-                            is_created: false,
-                            overwrite: false,
-                            renamed_from: None,
-                            rename_overwrite: false,
-                            is_deleted: true,
-                        },
-                    );
+            DocChangeOp::DeleteFile {
+                path,
+                ignore_if_not_exists,
+            } => {
+                if ignore_if_not_exists
+                    && (vacated.contains(&path)
+                        || (!file_states.contains_key(&path)
+                            && path.try_exists().is_ok_and(|exists| !exists)))
+                {
+                    continue;
+                }
+                if !vacated.insert(path.clone()) {
+                    return Err(changed_document(&path));
+                }
+                let prev = match file_states.remove(&path) {
+                    Some(state) => state,
+                    None => PendingEditState::from_disk(&path, revisions)?,
+                };
+                if let Some(rev) = prev.expected_rev {
+                    deletes.insert(prev.renamed_from.unwrap_or(path), rev);
                 }
             }
         }
@@ -259,31 +304,23 @@ pub(crate) fn workspace_edit_to_plan(
         let Some(state) = file_states.remove(&path) else {
             continue;
         };
-        if state.is_deleted {
-            if !state.is_created {
-                ops.push(LspWorkspaceFileOp::Delete {
-                    path: state.renamed_from.unwrap_or(path),
-                    expected_rev: state.expected_rev,
-                });
-            }
+        let new_lf = normalize_crlf_cow(&state.current_text).into_owned();
+        if state.is_created {
+            let expected_rev = deletes.remove(&path);
+            ops.push(LspWorkspaceFileOp::Create {
+                path,
+                content: new_lf,
+                overwrite: expected_rev.is_some() || state.overwrite,
+                expected_rev,
+            });
             continue;
         }
-        let new_lf = normalize_crlf_cow(&state.current_text).into_owned();
-        if let Some(orig_path) = state.renamed_from {
-            if state.is_created {
-                ops.push(LspWorkspaceFileOp::Create {
-                    path,
-                    content: new_lf,
-                    overwrite: state.overwrite || state.rename_overwrite,
-                    expected_rev: None,
-                });
-                continue;
-            }
+        if let Some(orig_path) = state.renamed_from.filter(|p| p != &path) {
             let Some(old_lf) = state.original_disk_lf else {
                 ops.push(LspWorkspaceFileOp::Rename {
                     path: orig_path,
                     rename_to: path,
-                    overwrite: state.rename_overwrite,
+                    overwrite: state.overwrite,
                     expected_rev: state.expected_rev,
                     patch: None,
                 });
@@ -293,7 +330,7 @@ pub(crate) fn workspace_edit_to_plan(
                 ops.push(LspWorkspaceFileOp::Rename {
                     path: orig_path,
                     rename_to: path,
-                    overwrite: state.rename_overwrite,
+                    overwrite: state.overwrite,
                     expected_rev: state.expected_rev,
                     patch: None,
                 });
@@ -305,7 +342,7 @@ pub(crate) fn workspace_edit_to_plan(
                 ops.push(LspWorkspaceFileOp::Create {
                     path,
                     content: new_lf,
-                    overwrite: state.rename_overwrite,
+                    overwrite: state.overwrite,
                     expected_rev: None,
                 });
             } else {
@@ -322,20 +359,11 @@ pub(crate) fn workspace_edit_to_plan(
                 ops.push(LspWorkspaceFileOp::Rename {
                     path: orig_path,
                     rename_to: path,
-                    overwrite: state.rename_overwrite,
+                    overwrite: state.overwrite,
                     expected_rev: Some(expected_rev),
                     patch: Some(patch),
                 });
             }
-            continue;
-        }
-        if state.is_created {
-            ops.push(LspWorkspaceFileOp::Create {
-                path,
-                content: new_lf,
-                overwrite: state.overwrite,
-                expected_rev: None,
-            });
             continue;
         }
         let Some(old_lf) = state.original_disk_lf else {
@@ -371,6 +399,15 @@ pub(crate) fn workspace_edit_to_plan(
         });
     }
 
+    ops.splice(
+        0..0,
+        deletes
+            .into_iter()
+            .map(|(path, rev)| LspWorkspaceFileOp::Delete {
+                path,
+                expected_rev: Some(rev),
+            }),
+    );
     let file_count = ops.len();
     Ok(LspRenamePlan {
         server_name: server_name.to_string(),
@@ -387,13 +424,13 @@ fn extract_workspace_edit_ops(
 ) -> Result<Vec<DocChangeOp>, LspError> {
     if let Some(doc_changes) = edit.get("documentChanges").and_then(|v| v.as_array()) {
         let mut ops = Vec::with_capacity(doc_changes.len());
-        let mut case_renamed: HashMap<String, PathBuf> = HashMap::new();
+        let mut tracked_paths: HashMap<String, PathBuf> = HashMap::new();
         for item in doc_changes {
             if let Some(kind) = item.get("kind").and_then(|k| k.as_str()) {
                 match kind {
                     "create" => {
                         let uri = req_str(item, "uri", "create.uri")?;
-                        let path = resolve_allowed_uri(uri, allowed_roots)?;
+                        let path = resolve_tracked_uri(uri, allowed_roots, &tracked_paths)?;
                         let opts = item.get("options");
                         let overwrite = opts
                             .and_then(|o| o.get("overwrite"))
@@ -403,6 +440,7 @@ fn extract_workspace_edit_ops(
                             .and_then(|o| o.get("ignoreIfExists"))
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        tracked_paths.insert(path_case_key(&path), path.clone());
                         ops.push(DocChangeOp::CreateFile {
                             path,
                             overwrite,
@@ -412,14 +450,21 @@ fn extract_workspace_edit_ops(
                     "rename" => {
                         let old_uri = req_str(item, "oldUri", "rename.oldUri")?;
                         let new_uri = req_str(item, "newUri", "rename.newUri")?;
-                        let old_path = resolve_tracked_uri(old_uri, allowed_roots, &case_renamed)?;
+                        let old_path = resolve_tracked_uri(old_uri, allowed_roots, &tracked_paths)?;
                         let new_path =
                             resolve_allowed_rename_target_uri(&old_path, new_uri, allowed_roots)?;
-                        if is_windows_case_only_rename(&old_path, &new_path) {
-                            case_renamed.insert(path_case_key(&new_path), new_path.clone());
+                        let new_path = if cfg!(windows)
+                            && !is_windows_case_only_rename(&old_path, &new_path)
+                        {
+                            tracked_paths
+                                .get(&path_case_key(&new_path))
+                                .cloned()
+                                .unwrap_or(new_path)
                         } else {
-                            case_renamed.remove(&path_case_key(&old_path));
-                        }
+                            new_path
+                        };
+                        tracked_paths.insert(path_case_key(&old_path), old_path.clone());
+                        tracked_paths.insert(path_case_key(&new_path), new_path.clone());
                         let opts = item.get("options");
                         let overwrite = opts
                             .and_then(|o| o.get("overwrite"))
@@ -438,9 +483,16 @@ fn extract_workspace_edit_ops(
                     }
                     "delete" => {
                         let uri = req_str(item, "uri", "delete.uri")?;
-                        let path = resolve_tracked_uri(uri, allowed_roots, &case_renamed)?;
-                        case_renamed.remove(&path_case_key(&path));
-                        ops.push(DocChangeOp::DeleteFile { path });
+                        let path = resolve_tracked_uri(uri, allowed_roots, &tracked_paths)?;
+                        tracked_paths.insert(path_case_key(&path), path.clone());
+                        let ignore_if_not_exists = item
+                            .pointer("/options/ignoreIfNotExists")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        ops.push(DocChangeOp::DeleteFile {
+                            path,
+                            ignore_if_not_exists,
+                        });
                     }
                     other => {
                         return Err(LspError::Protocol {
@@ -459,7 +511,7 @@ fn extract_workspace_edit_ops(
                     method: "workspace_edit".into(),
                     message: "TextDocumentEdit missing textDocument.uri".into(),
                 })?;
-            let path = resolve_tracked_uri(uri, allowed_roots, &case_renamed)?;
+            let path = resolve_tracked_uri(uri, allowed_roots, &tracked_paths)?;
             let raw_edits = item
                 .get("edits")
                 .and_then(|e| e.as_array())
@@ -606,16 +658,13 @@ fn resolve_allowed_uri(uri: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, 
 fn resolve_tracked_uri(
     uri: &str,
     allowed_roots: &[PathBuf],
-    case_renamed: &HashMap<String, PathBuf>,
+    tracked_paths: &HashMap<String, PathBuf>,
 ) -> Result<PathBuf, LspError> {
-    let (raw_path, canon) = resolve_allowed_uri_raw(uri, allowed_roots)?;
+    let (_, canon) = resolve_allowed_uri_raw(uri, allowed_roots)?;
     if cfg!(windows) {
         let key = path_case_key(&canon);
-        if let Some(renamed_path) = case_renamed.get(&key) {
-            let preserved = preserve_windows_case_path(&raw_path);
-            if preserved.as_os_str() == renamed_path.as_os_str() {
-                return Ok(renamed_path.clone());
-            }
+        if let Some(renamed_path) = tracked_paths.get(&key) {
+            return Ok(renamed_path.clone());
         }
     }
     Ok(canon)
@@ -790,6 +839,84 @@ mod tests {
             other => panic!("expected merged Rename op, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwrite_permission_stays_with_its_destination() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-rename-destination-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("workspace");
+        let roots = std::slice::from_ref(&dir);
+        let path = canonicalize_best_effort(&dir).join("A.rs");
+        std::fs::write(&path, "existing").expect("seed");
+        let a = path_to_file_uri(&path).unwrap();
+        let b = path_to_file_uri(&dir.join("B.rs")).unwrap();
+        let c = path_to_file_uri(&dir.join("C.rs")).unwrap();
+        let revisions = HashMap::from([(
+            path,
+            DocumentRevision {
+                version: 1,
+                raw_rev: content_rev("existing"),
+            },
+        )]);
+        for create in [true, false] {
+            let first = if create {
+                json!({"kind":"create","uri":b,"options":{"overwrite":true}})
+            } else {
+                json!({"kind":"rename","oldUri":a,"newUri":b,"options":{"overwrite":true}})
+            };
+            let last = json!({"kind":"rename","oldUri":b,"newUri":c,"options":{"overwrite":false}});
+            let edit = json!({"documentChanges":[first,last]});
+            let plan = workspace_edit_to_plan(
+                WorkspaceEdit::parse(&edit, roots).unwrap(),
+                PositionEncoding::Utf16,
+                roots,
+                &revisions,
+                "test",
+                LspLanguage::Rust,
+            )
+            .unwrap();
+            assert!(matches!(
+                &plan.ops[..],
+                [LspWorkspaceFileOp::Rename {
+                    overwrite: false,
+                    ..
+                } | LspWorkspaceFileOp::Create {
+                    overwrite: false,
+                    ..
+                }]
+            ));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_paths_retain_created_spelling_for_case_insensitive_edits() {
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-lsp-virtual-case-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = std::slice::from_ref(&dir);
+        let uri = path_to_file_uri(&dir.join("Fresh.rs")).unwrap();
+        let lower = path_to_file_uri(&dir.join("fresh.rs")).unwrap();
+        let edit = json!({"documentChanges":[
+            {"kind":"delete","uri":uri,"options":{"ignoreIfNotExists":true}},
+            {"kind":"create","uri":uri},
+            {"textDocument":{"uri":lower,"version":null},"edits":[{
+             "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}, "newText":"new"}]}]});
+        let plan = workspace_edit_to_plan(
+            WorkspaceEdit::parse(&edit, roots).unwrap(),
+            PositionEncoding::Utf16,
+            roots,
+            &HashMap::new(),
+            "test",
+            LspLanguage::Rust,
+        )
+        .unwrap();
+        assert!(
+            matches!(&plan.ops[..], [LspWorkspaceFileOp::Create { path, content, .. }] if path.ends_with("Fresh.rs") && content == "new")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1064,6 +1191,41 @@ mod tests {
 
     proptest! {
         #![proptest_config(lite_cfg())]
+
+        #[test]
+        fn prop_recreate_vacated_file_uses_batch_state(rename in any::<bool>(), new_text in arb_line_piece()) {
+            let dir = std::env::temp_dir().join(format!("agyrs-recreate-{}-{}", std::process::id(), PROP_DIR_SEQ.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).expect("workspace");
+            let source = canonicalize_best_effort(&dir).join("old.rs");
+            std::fs::write(&source, "original").expect("source");
+            let uri = path_to_file_uri(&source).expect("source uri");
+            let moved = source.with_file_name("moved.rs");
+            let vacate = if rename {
+                json!({"kind":"rename","oldUri":uri,"newUri":path_to_file_uri(&moved)})
+            } else {
+                json!({"kind":"delete","uri":uri})
+            };
+            let edit = json!({"documentChanges":[vacate,
+                {"kind":"create","uri":uri,"options":{"ignoreIfExists":true}},
+                {"textDocument":{"uri":uri,"version":null},"edits":[{
+                    "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},
+                    "newText":new_text
+                }]}]});
+            let roots = std::slice::from_ref(&dir);
+            let parsed = WorkspaceEdit::parse(&edit, roots).expect("parse");
+            let revision = content_rev("original");
+            let revisions = HashMap::from([(source.clone(), DocumentRevision { version: 1, raw_rev: revision.clone() })]);
+            let plan = workspace_edit_to_plan(parsed, PositionEncoding::Utf16, roots, &revisions, "test", LspLanguage::Rust).expect("plan");
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+            let recreated = plan.ops.iter().any(|op| matches!(op, LspWorkspaceFileOp::Create { path, content, expected_rev, .. }
+                if path == &source && content == &new_text && expected_rev.as_ref() == (!rename).then_some(&revision)));
+            prop_assert!(recreated);
+            if rename {
+                let moved_original = plan.ops.iter().any(|op| matches!(op, LspWorkspaceFileOp::Rename {path, rename_to, expected_rev, ..}
+                    if path == &source && rename_to == &moved && expected_rev.as_ref() == Some(&revision)));
+                prop_assert!(moved_original);
+            }
+        }
 
         #[test]
         fn prop_workspace_edit_plan_tracks_cas_rev_and_noop_detection(

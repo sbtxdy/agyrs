@@ -2373,9 +2373,18 @@ mod tests {
             crate::hooks::run_hook_pre_invocation_with(&payload, Some(&ipc_dir), Some(&state_dir))
         };
 
+        fs::create_dir_all(ws.join(".git/refs/heads")).unwrap();
+        fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(ws.join(".git/refs/heads/main"), "11111111111111111111\n").unwrap();
         // 1. No server yet (resumed conversation before the MCP server is up): nothing to mark.
         assert_eq!(pre_invocation().await, "{}");
         assert!(!marker.exists(), "no acknowledgement must leave no marker");
+        fs::write(ws.join(".git/refs/heads/main"), "22222222222222222222\n").unwrap();
+        assert!(
+            pre_invocation()
+                .await
+                .contains("External git/workspace state changed")
+        );
 
         let start = |hits: Arc<Mutex<Vec<Vec<PathBuf>>>>| {
             let ipc_dir = ipc_dir.clone();
@@ -2400,7 +2409,16 @@ mod tests {
         // 2. A server that started after SessionStart is claimed on the next invocation.
         let hits_a = Arc::new(Mutex::new(Vec::new()));
         let h_a = start(Arc::clone(&hits_a)).await;
-        assert_eq!(pre_invocation().await, "{}");
+        assert!(
+            pre_invocation()
+                .await
+                .contains("External git/workspace state changed")
+        );
+        assert_eq!(
+            pre_invocation().await,
+            "{}",
+            "successful directory ACK advances drift baseline"
+        );
         assert_eq!(
             hits_a.lock().len(),
             1,

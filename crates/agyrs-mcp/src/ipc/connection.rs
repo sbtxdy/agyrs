@@ -182,7 +182,7 @@ async fn dispatch_call_frame(
     }
 }
 
-async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
+async fn invalidate_paths_frame(frame: &Map<String, Value>, shutdown: &CancellationToken) -> Value {
     let Some(cwd) = frame
         .get("cwd")
         .and_then(Value::as_str)
@@ -198,23 +198,53 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>) -> Value {
     else {
         return protocol_error("Expected non-empty paths array");
     };
-    let paths = match super::extract_validated_invalidate_paths(cwd, raw) {
-        Ok(paths) => paths,
-        Err(err) => return protocol_error(err),
-    };
-    let paths_for_lsp = paths.clone();
-    match tokio::task::spawn_blocking(move || {
-        agyrs_core::workspace::WorkspaceEngine::global().invalidate_paths(&paths);
+    let cwd = cwd.to_owned();
+    let raw = raw.clone();
+    run_invalidation(shutdown, Duration::from_secs(3), move || {
+        let paths = super::extract_validated_invalidate_paths(&cwd, &raw)?;
+        let engine = agyrs_core::workspace::WorkspaceEngine::global();
+        if paths.iter().all(|path| path.is_dir()) {
+            // Mark directory invalidation before ACK. The next indexed read owns the rescan.
+            engine.notify_paths_mutated(&paths);
+        } else {
+            engine.invalidate_paths(&paths);
+        }
+        Ok(paths)
     })
     .await
-    {
-        Ok(()) => {
-            agyrs_lsp::LspManager::global()
-                .notify_paths_changed(&paths_for_lsp)
-                .await;
-            json!({"v":IPC_PROTOCOL_VERSION,"ok":true})
+}
+
+async fn run_invalidation(
+    shutdown: &CancellationToken,
+    budget: Duration,
+    refresh: impl FnOnce() -> Result<Vec<PathBuf>, &'static str> + Send + 'static,
+) -> Value {
+    if shutdown.is_cancelled() {
+        return protocol_error("Server shutting down");
+    }
+    let mut worker = tokio::task::spawn_blocking(refresh);
+    let invalidation = async {
+        let paths = (&mut worker).await.map_err(|_| "Cache refresh failed")??;
+        agyrs_lsp::LspManager::global()
+            .notify_paths_changed(&paths)
+            .await;
+        Ok::<_, &'static str>(())
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {
+            worker.abort();
+            protocol_error("Server shutting down")
         }
-        Err(_) => protocol_error("Cache refresh failed"),
+        result = timeout(budget, invalidation) => match result {
+            Ok(Ok(())) => json!({"v":IPC_PROTOCOL_VERSION,"ok":true}),
+            Ok(Err(error)) => protocol_error(error),
+            Err(_) => {
+                // A blocking syscall already in progress may finish after this IPC call.
+                worker.abort();
+                protocol_error("Cache or LSP invalidation timed out")
+            }
+        },
     }
 }
 
@@ -389,7 +419,7 @@ pub(crate) async fn handle_ipc_connection_with_session_hook<S>(
     if op == Some(super::INVALIDATE_PATHS_OP) {
         let response = match validate_version_and_token(first_obj, &token) {
             Err(err) => err,
-            Ok(()) => invalidate_paths_frame(first_obj).await,
+            Ok(()) => invalidate_paths_frame(first_obj, &shutdown).await,
         };
         let _ = write_ndjson_value(&mut write_half, &response).await;
         return;
@@ -495,6 +525,43 @@ mod tests {
     use crate::protocol::RegisteredTool;
     use agyrs_core::ToolOutput;
 
+    #[tokio::test]
+    async fn invalidation_releases_handler_while_refresh_is_blocked() {
+        for cancel in [true, false] {
+            let shutdown = CancellationToken::new();
+            let worker_shutdown = shutdown.clone();
+            let (started, worker_started) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let budget = if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(200)
+            };
+            let call = tokio::spawn(async move {
+                run_invalidation(&worker_shutdown, budget, move || {
+                    let _ = started.send(());
+                    let _ = gate.recv_timeout(Duration::from_secs(3));
+                    Ok(Vec::new())
+                })
+                .await
+            });
+            worker_started.await.expect("refresh started");
+            if cancel {
+                shutdown.cancel();
+            }
+            let reply = timeout(Duration::from_secs(2), call).await;
+            let _ = release.send(());
+            let reply = reply
+                .expect("blocked refresh must release the IPC handler")
+                .expect("handler joined");
+            let expected = if cancel {
+                "Server shutting down"
+            } else {
+                "Cache or LSP invalidation timed out"
+            };
+            assert_eq!(reply, protocol_error(expected));
+        }
+    }
     #[tokio::test]
     async fn oversized_open_frame_returns_protocol_error_without_fallback() {
         use tokio::io::{AsyncReadExt, BufReader};

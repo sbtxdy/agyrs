@@ -38,7 +38,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 
 const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const MAX_PENDING_SCAN_FILES: usize = 256;
@@ -374,6 +374,56 @@ fn consume_matching_pending(
     serde_json::from_str::<PendingHookState>(&raw).ok()
 }
 
+// IDs can appear after a large tool argument cut off by the stdin cap. Consume a
+// path match only if the bounded scan establishes a single live candidate.
+fn consume_truncated_pending(
+    dir: &Path,
+    ctx: &payload::ResolvedHookContext,
+) -> Option<PendingHookState> {
+    let conv = ctx.conversation_id.as_deref();
+    let call = ctx.tool_call_id.as_deref();
+    if conv.is_some() && call.is_some() {
+        return consume_matching_pending(dir, conv, call, &ctx.ws_root, &ctx.target_path);
+    }
+    let target = normalized_target_key(&ctx.ws_root.join(&ctx.target_path));
+    let mut candidate = None;
+    for (i, entry) in fs::read_dir(dir).ok()?.enumerate() {
+        if i == MAX_PENDING_SCAN_FILES {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if !name.starts_with("pending-") || !name.ends_with(".json") {
+            continue;
+        }
+        let raw = fs::read_to_string(entry.path()).ok()?;
+        let pending: PendingHookState = serde_json::from_str(&raw).ok()?;
+        if now_unix_ms().saturating_sub(pending.created_at_ms) > PENDING_TTL.as_millis() as u64
+            || conv.is_some_and(|id| pending.conversation_id.as_deref() != Some(id))
+            || !is_same_dir(&pending.ws_root, &ctx.ws_root)
+            || normalized_target_key(&pending.target_path) != target
+        {
+            continue;
+        }
+        if call.is_some() {
+            let (key, _) = pending_keys_for(
+                pending.conversation_id.as_deref(),
+                call,
+                &ctx.ws_root,
+                &ctx.target_path,
+            );
+            if key.is_none_or(|key| name != format!("pending-{key}.json")) {
+                continue;
+            }
+        }
+        if candidate.replace(entry.path()).is_some() {
+            return None;
+        }
+    }
+    serde_json::from_str(&consume_file_atomic(&candidate?)?).ok()
+}
+
 fn finalize_pending_post_edit(dir: &Path, conv_override: Option<&str>, pending: PendingHookState) {
     let eff_conv = conv_override.or(pending.conversation_id.as_deref());
     let conv_hash = notice_conv_hash(eff_conv, Some(&pending.ws_root));
@@ -440,18 +490,17 @@ pub(crate) async fn run_hook_post_tool_with(
         return "{}".to_string();
     }
 
-    if let Some((ws_root, target_path)) = payload::resolve_hook_post_tool_target(trimmed) {
+    if let Some(ctx) = payload::resolve_truncated_post_tool(trimmed) {
         crate::ipc::client::notify_external_writes_in_dir(
-            &ws_root,
-            std::slice::from_ref(&target_path),
+            &ctx.ws_root,
+            std::slice::from_ref(&ctx.target_path),
             ipc_dir_override,
         )
         .await;
-        if let Some(dir) = resolve_safe_hook_state_dir(Some(&ws_root), state_dir_override)
-            && let Some(pending) =
-                consume_matching_pending(&dir, None, None, &ws_root, &target_path)
+        if let Some(dir) = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override)
+            && let Some(pending) = consume_truncated_pending(&dir, &ctx)
         {
-            finalize_pending_post_edit(&dir, None, pending);
+            finalize_pending_post_edit(&dir, ctx.conversation_id.as_deref(), pending);
         }
     }
     "{}".to_string()
@@ -587,16 +636,16 @@ pub(crate) async fn run_hook_pre_invocation_with(
             .and_then(|raw| serde_json::from_str::<GitDriftFingerprint>(&raw).ok());
         match prev_fp {
             Some(prev) if prev != current_fp => {
-                let _ = write_json_atomic(&drift_path, &current_fp);
-                let _ = timeout(
-                    Duration::from_millis(40),
-                    crate::ipc::client::notify_external_writes_in_dir(
-                        &repo_root,
-                        std::slice::from_ref(&repo_root),
-                        ipc_dir_override,
-                    ),
+                if crate::ipc::client::notify_with_ack(
+                    &repo_root,
+                    std::slice::from_ref(&repo_root),
+                    ipc_dir_override,
+                    Duration::from_secs(4),
                 )
-                .await;
+                .await
+                {
+                    let _ = write_json_atomic(&drift_path, &current_fp);
+                }
                 notices.push(
                     "[agyrs] External git/workspace state changed since the previous turn; re-check affected files before relying on prior reads."
                         .to_string(),
@@ -744,6 +793,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn truncated_post_consumes_only_the_matching_pending_call() {
+        let sb = HookSandbox::new("truncated-id");
+        let ws = sb.0.join("repo");
+        let state = sb.0.join("state");
+        fs::create_dir_all(&ws).unwrap();
+        let target = ws.join("x.rs");
+        fs::write(&target, "fn test() {}").unwrap();
+        for (conv, id) in [("a", "one"), ("b", "two")] {
+            let payload = json!({"cwd":ws,"conversationId":conv,"toolCall":{"name":"edit_file","id":id,"args":{"path":target}}});
+            assert_eq!(
+                run_hook_pre_tool_sync(&payload.to_string(), Some(&state)),
+                ALLOW_JSON
+            );
+        }
+        let prefix = format!(
+            r#"{{"cwd":{},"toolCall":{{"args":{{"path":{},"body":"cut"#,
+            json!(ws),
+            json!(target)
+        );
+        let ctx = payload::resolve_truncated_post_tool(&prefix).unwrap();
+        assert!(
+            consume_truncated_pending(&state, &ctx).is_none(),
+            "ambiguous path across conversations"
+        );
+        let prefix = format!(
+            r#"{{"cwd":{},"conversationId":"b","toolCall":{{"id":"two","args":{{"path":{}}}}},"result":{{"id":"unrelated","body":"cut"#,
+            json!(ws),
+            json!(target)
+        );
+        let ctx = payload::resolve_truncated_post_tool(&prefix).unwrap();
+        assert_eq!(ctx.tool_call_id.as_deref(), Some("two"));
+        let pending = consume_truncated_pending(&state, &ctx).unwrap();
+        assert_eq!(pending.conversation_id.as_deref(), Some("b"));
+        assert!(consume_matching_pending(&state, Some("a"), Some("one"), &ws, &target).is_some());
+    }
+
     #[tokio::test]
     async fn pre_post_and_pre_invocation_surface_syntax_sig_and_git_drift_notices() {
         let sb = HookSandbox::new("flow");
@@ -825,16 +911,11 @@ mod tests {
             "pub fn greet(name: &str, ex: bool) -> usize {\n    (\n}\n",
         )
         .expect("write broken lib.rs");
-        let post_tool = json!({
-            "conversationId": "conv-flow",
-            "workspacePaths": [ws],
-            "toolCall": {
-                "id": "call-1",
-                "name": "replace_file_content",
-                "args": { "AbsolutePath": lib_rs }
-            }
-        })
-        .to_string();
+        let post_tool = format!(
+            r#"{{"conversationId":"conv-flow","workspacePaths":[{}],"toolCall":{{"args":{{"AbsolutePath":{},"content":"truncated"#,
+            json!(ws),
+            json!(lib_rs)
+        );
         assert_eq!(
             run_hook_post_tool_with(&post_tool, None, Some(&state)).await,
             "{}"
@@ -859,7 +940,7 @@ mod tests {
         assert!(msg_1.contains("greet [sig changed]"), "msg_1={msg_1}");
         assert!(!msg_1.contains("External git"), "msg_1={msg_1}");
 
-        // 5. Subsequent invocationNum=0 detects git ref drift and resets baseline.
+        // No resident peer acknowledges the invalidation, so the next turn retries.
         let out_2: Value = serde_json::from_str(
             &run_hook_pre_invocation_with(&pre_inv_0, None, Some(&state)).await,
         )
@@ -871,9 +952,12 @@ mod tests {
             msg_2.contains("External git/workspace state changed"),
             "msg_2={msg_2}"
         );
-        assert_eq!(
-            run_hook_pre_invocation_with(&pre_inv_0, None, Some(&state)).await,
-            "{}"
+        let retry =
+            run_hook_pre_invocation_with(&pre_inv_0, Some(&sb.0.join("empty-ipc")), Some(&state))
+                .await;
+        assert!(
+            retry.contains("External git/workspace state changed"),
+            "{retry}"
         );
     }
 

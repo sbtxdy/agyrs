@@ -23,7 +23,6 @@ use agyrs_edits::{
 use agyrs_lsp::{LspManager, LspWorkspaceFileOp};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -246,7 +245,7 @@ fn output_mutated_disk(out: &ToolOutput) -> bool {
         .as_ref()
         .and_then(|v| v.get("effects"))
         .and_then(Value::as_str)
-        .is_some_and(|e| e == "applied" || e == "partial")
+        .is_some_and(|e| matches!(e, "applied" | "partial" | "unknown"))
 }
 
 fn resolve_changed_value_path(val: Option<&Value>, cwd: &Path) -> Option<PathBuf> {
@@ -462,64 +461,28 @@ pub(crate) async fn notify_lsp_after_apply(cwd: &Path, args: &Value, out: &ToolO
     }
 }
 
-fn extract_rollback_paths_from_text(text: &str, cwd: &Path) -> Vec<PathBuf> {
-    let mut lines = text.lines();
-    let Some(header) = lines.next() else {
-        return Vec::new();
-    };
-    let Some(rest) = header.strip_prefix("Restored ") else {
-        return Vec::new();
-    };
-    let count = rest
-        .split_whitespace()
-        .next()
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut paths = Vec::new();
-    for line in lines.take(count) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Warning:") {
-            continue;
-        }
-        let p = PathBuf::from(trimmed);
-        if p.is_absolute() {
-            paths.push(p);
-        } else {
-            paths.push(cwd.join(p));
-        }
-    }
-    paths
-}
-
-pub(crate) async fn notify_lsp_after_checkpoint(cwd: &Path, args: &Value, out: &ToolOutput) {
-    if out.is_error || args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+pub(crate) async fn notify_lsp_after_checkpoint(out: &mut ToolOutput) {
+    let Some(data) = out
+        .structured_content
+        .as_mut()
+        .and_then(Value::as_object_mut)
+    else {
         return;
-    }
-    if args.get("action").and_then(Value::as_str) != Some("rollback") {
+    };
+    // Keep the full internal path list available through text truncation, then remove it
+    // from the wire response. Lock diagnostics remain available to the caller.
+    let Some(Value::Array(paths)) = data.remove("changed_paths") else {
         return;
+    };
+    if data.is_empty() {
+        out.structured_content = None;
     }
-    let mut seen = BTreeSet::new();
-    let mut changed = Vec::new();
-    for p in extract_rollback_paths_from_text(&out.text, cwd) {
-        let canon = canonicalize_best_effort(&p);
-        if seen.insert(canon.clone()) {
-            changed.push(canon);
-        }
-    }
-    if let Ok(items) = parse_maybe_json_array(args.get("paths")) {
-        for val in items {
-            if let Some(p) = resolve_changed_value_path(Some(&val), cwd) {
-                let canon = canonicalize_best_effort(&p);
-                if seen.insert(canon.clone()) {
-                    changed.push(canon);
-                }
-            }
-        }
-    }
-    if changed.is_empty() {
-        changed.push(cwd.to_path_buf());
-    }
-    LspManager::global().notify_paths_changed(&changed).await;
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(Value::as_str)
+        .map(PathBuf::from)
+        .collect();
+    LspManager::global().notify_paths_changed(&paths).await;
 }
 
 #[cfg(test)]

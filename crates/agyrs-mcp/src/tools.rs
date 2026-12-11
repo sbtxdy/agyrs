@@ -150,11 +150,8 @@ async fn dispatch_tool(
             .await
         }
         "checkpoint" => {
-            let out = ctx
-                .edits
-                .checkpoint(args.clone(), &cwd, cfg, ctx.call)
-                .await;
-            crate::lsp_rename::notify_lsp_after_checkpoint(&cwd, &args, &out).await;
+            let mut out = ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await;
+            crate::lsp_rename::notify_lsp_after_checkpoint(&mut out).await;
             out
         }
         "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,

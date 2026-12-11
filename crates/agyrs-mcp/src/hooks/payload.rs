@@ -156,6 +156,8 @@ fn find_json_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
 }
 
 struct TruncatedHookFields {
+    conversation_id: Option<String>,
+    tool_call_id: Option<String>,
     cwd: Option<String>,
     workspace_paths: Vec<String>,
     target_path: String,
@@ -178,6 +180,9 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
     let mut depth = 0usize;
     let mut cwd: Option<String> = None;
     let mut workspace_paths: Vec<String> = Vec::new();
+    let mut in_tool_call = false;
+    let mut conversation_id = None;
+    let mut tool_call_id = None;
     let mut found_keys: [Option<String>; 6] = [None, None, None, None, None, None];
 
     while pos < bytes.len() {
@@ -191,6 +196,9 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
                 pos += 1;
             }
             b'}' | b']' => {
+                if depth == 2 {
+                    in_tool_call = false;
+                }
                 depth = depth.saturating_sub(1);
                 pos += 1;
             }
@@ -238,16 +246,33 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
                         } else {
                             return None;
                         }
-                    } else if depth == 1 && key == "cwd" && bytes.get(pos) == Some(&b'"') {
+                    } else if depth == 1 && key == "toolCall" && bytes.get(pos) == Some(&b'{') {
+                        in_tool_call = true;
+                    } else if bytes.get(pos) == Some(&b'"')
+                        && ((depth == 1
+                            && matches!(
+                                key.as_str(),
+                                "conversationId" | "conversation_id" | "cwd"
+                            ))
+                            || (in_tool_call && depth == 2 && key == "id"))
+                    {
                         let Some(vend) = find_json_string_end(bytes, pos) else {
                             break;
                         };
-                        if cwd.is_none()
-                            && let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
+                        if let Ok(s) = std::str::from_utf8(&bytes[pos..=vend])
                             && let Ok(decoded) = serde_json::from_str::<String>(s)
                             && !decoded.trim().is_empty()
                         {
-                            cwd = Some(decoded);
+                            match key.as_str() {
+                                "id" => tool_call_id = Some(decoded.trim().to_owned()),
+                                "cwd" => {
+                                    cwd.get_or_insert(decoded);
+                                }
+                                _ if !decoded.trim().chars().any(char::is_control) => {
+                                    conversation_id = Some(decoded.trim().to_owned())
+                                }
+                                _ => {}
+                            }
                         }
                         pos = vend + 1;
                     } else if depth == 1 && key == "workspacePaths" && bytes.get(pos) == Some(&b'[')
@@ -303,6 +328,8 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
 
     let target_path = found_keys.into_iter().flatten().next()?;
     Some(TruncatedHookFields {
+        conversation_id,
+        tool_call_id,
         cwd,
         workspace_paths,
         target_path,
@@ -416,6 +443,7 @@ pub(crate) fn resolve_hook_context_from_value(payload: &Value) -> Option<Resolve
     })
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, PathBuf)> {
     let trimmed = input.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -428,12 +456,22 @@ pub(crate) fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, Pat
         let ctx = resolve_hook_context_from_value(&payload)?;
         return Some((ctx.ws_root, ctx.target_path));
     }
+    resolve_truncated_post_tool(trimmed).map(|ctx| (ctx.ws_root, ctx.target_path))
+}
+
+pub(crate) fn resolve_truncated_post_tool(trimmed: &str) -> Option<ResolvedHookContext> {
     let scanned = scan_truncated_hook_payload(trimmed)?;
     let norm_path = normalize_msys_path(&scanned.target_path);
     let path = PathBuf::from(norm_path.as_ref());
     let ws_refs: Vec<&str> = scanned.workspace_paths.iter().map(String::as_str).collect();
     let ws = hook_workspace_from_fields(scanned.cwd.as_deref(), &ws_refs, &path)?;
-    Some((refine_hook_workspace(ws, &path), path))
+    Some(ResolvedHookContext {
+        ws_root: refine_hook_workspace(ws, &path),
+        target_path: path,
+        extra_roots: Vec::new(),
+        conversation_id: scanned.conversation_id,
+        tool_call_id: scanned.tool_call_id,
+    })
 }
 
 pub(crate) fn collect_safe_session_roots(payload: &Value) -> Vec<PathBuf> {

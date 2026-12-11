@@ -242,15 +242,24 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
     paths: &[P],
     runtime_dir_override: Option<&Path>,
 ) {
+    notify_with_ack(cwd, paths, runtime_dir_override, Duration::from_millis(250)).await;
+}
+
+pub(crate) async fn notify_with_ack<P: AsRef<Path>>(
+    cwd: &Path,
+    paths: &[P],
+    runtime_dir_override: Option<&Path>,
+    budget: Duration,
+) -> bool {
     if paths.is_empty() || ipc_disabled_by_env() {
-        return;
+        return false;
     }
     let path_strings: Vec<String> = paths
         .iter()
         .map(|p| p.as_ref().to_string_lossy().into_owned())
         .collect();
     let discover_deadline = Instant::now() + Duration::from_millis(150);
-    let ack_deadline = Instant::now() + Duration::from_millis(250);
+    let ack_deadline = Instant::now() + budget;
     let root = cwd.to_path_buf();
     let paths_for_narrow = path_strings;
     let dir_override = runtime_dir_override.map(Path::to_path_buf);
@@ -281,10 +290,10 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
         targets
     });
     let Ok(Ok(targets)) = tokio::time::timeout_at(discover_deadline, discovery).await else {
-        return;
+        return false;
     };
     if targets.is_empty() {
-        return;
+        return false;
     }
     let connect_deadline = (Instant::now()
         + Duration::from_millis(IPC_CONNECT_HANDSHAKE_TIMEOUT_MS))
@@ -322,27 +331,40 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
                         })
                     });
                 if !needs_legacy_chunking {
-                    return;
+                    return invalidate_ack(reply.as_deref());
                 }
             }
-            let chunk_deadline = Instant::now() + Duration::from_millis(250);
             for chunk in path_strings_owned.chunks(FALLBACK_CHUNK_SIZE) {
-                let _ = send_invalidate_chunk(
+                let reply = send_invalidate_chunk(
                     &candidate.endpoint,
                     &candidate.token,
                     &cwd_owned,
                     chunk,
                     connect_deadline.max(Instant::now() + Duration::from_millis(10)),
-                    chunk_deadline,
+                    ack_deadline,
                 )
                 .await;
+                if !invalidate_ack(reply.as_deref()) {
+                    return false;
+                }
             }
+            true
         });
     }
-    let _ = tokio::time::timeout_at(ack_deadline + Duration::from_millis(50), async {
-        while pending.join_next().await.is_some() {}
+    tokio::time::timeout_at(ack_deadline + Duration::from_millis(50), async {
+        let mut acknowledged = true;
+        while let Some(result) = pending.join_next().await {
+            acknowledged &= result.unwrap_or(false);
+        }
+        acknowledged
     })
-    .await;
+    .await
+    .unwrap_or(false)
+}
+
+fn invalidate_ack(line: Option<&str>) -> bool {
+    line.and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .is_some_and(|v| v.get("ok") == Some(&Value::Bool(true)))
 }
 
 fn maybe_reclaim_stale_discovery(candidate: &IpcCandidate) {

@@ -156,23 +156,41 @@ mod tests {
 
     #[test]
     fn reads_real_windowsapps_alias_if_present() {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let alias = PathBuf::from(local)
-                .join("Microsoft")
-                .join("WindowsApps")
-                .join("python.exe");
-            if alias.exists() {
-                let target = read_link_or_app_exec_target(&alias)
-                    .expect("existing WindowsApps python.exe alias should resolve");
-                assert!(
-                    target
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .ends_with(".exe"),
-                    "unexpected alias target: {}",
-                    target.display()
-                );
-            }
-        }
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Microsoft").join("WindowsApps"));
+        let alias = dir.as_ref().and_then(|dir| {
+            ["python.exe", "python3.exe", "winget.exe", "wt.exe"]
+                .into_iter()
+                .map(|name| dir.join(name))
+                .find(|p| p.symlink_metadata().is_ok())
+        });
+        let Some(alias) = alias else {
+            let required = ["CI", "AGYRS_REQUIRE_ENV_TESTS"].iter().any(|name| {
+                std::env::var(name).is_ok_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    )
+                })
+            });
+            assert!(
+                !required,
+                "WindowsApps execution alias required to test reparse IO in {dir:?}"
+            );
+            eprintln!("[SKIP] no WindowsApps execution alias in {dir:?}");
+            return;
+        };
+        let target =
+            read_link_or_app_exec_target(&alias).expect("WindowsApps alias should resolve");
+        assert!(
+            target
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".exe"),
+            "unexpected target for {}: {}",
+            alias.display(),
+            target.display()
+        );
     }
 }
