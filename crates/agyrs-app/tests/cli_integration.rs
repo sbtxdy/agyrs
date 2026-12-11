@@ -4112,3 +4112,44 @@ fn analyze_cli_json_stdin_and_profile_gating_end_to_end() {
         stdout_str(&explicit_ok)
     );
 }
+
+#[test]
+fn hook_pre_tool_stays_fail_open_and_logs_stderr_when_hook_state_dir_is_blocked() {
+    let ws = TempDirGuard::new("hook-stderr-ws");
+    let target = ws.path().join("demo.txt");
+    std::fs::write(&target, "before\n").expect("write demo.txt");
+
+    let blocked_plugin_data = TempDirGuard::new("hook-stderr-data");
+    std::fs::write(blocked_plugin_data.path().join("hook-state"), "not a dir")
+        .expect("block hook-state directory with regular file");
+
+    let payload = json!({
+        "conversationId": "conv-hook-stderr",
+        "workspacePaths": [ws.path().to_string_lossy()],
+        "toolCall": {
+            "id": "call-hook-stderr",
+            "name": "edit_file",
+            "args": { "Path": target.to_string_lossy() }
+        }
+    })
+    .to_string();
+    let data_str = blocked_plugin_data.path().to_string_lossy().into_owned();
+    let out = run_bin_with_env(
+        &["hook-pre-tool"],
+        Some(ws.path()),
+        Some(payload.as_bytes()),
+        &[("AGYRS_PLUGIN_DATA", &data_str), ("PLUGIN_DATA", &data_str)],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
+    assert_eq!(
+        stdout_str(&out).trim(),
+        r#"{"decision":"allow"}"#,
+        "hook must remain fail-open with clean JSON stdout"
+    );
+    let stderr = stderr_str(&out);
+    assert!(
+        stderr.contains("[agyrs-hook] write pending hook state"),
+        "expected structured hook stderr diagnostic, got: {stderr}"
+    );
+}

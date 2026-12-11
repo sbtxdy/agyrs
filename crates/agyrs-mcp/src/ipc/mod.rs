@@ -2630,4 +2630,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn proptest_bounded_ndjson_line_limits_crlf_and_invalid_utf8() {
+        use proptest::prelude::*;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+        let mut runner = proptest::test_runner::TestRunner::default();
+
+        runner
+            .run(
+                &(
+                    "[a-zA-Z0-9_ :,{}\\[\\]\"./-]{0,96}",
+                    any::<bool>(),
+                    1usize..=96usize,
+                ),
+                |(line, crlf, limit)| {
+                    let suffix = if crlf { "\r\n" } else { "\n" };
+                    let wire = format!("{line}{suffix}");
+                    let raw_len_before_lf = if crlf { line.len() + 1 } else { line.len() };
+                    rt.block_on(async {
+                        let mut reader = BufReader::new(wire.as_bytes());
+                        let res = read_bounded_ndjson_line_buf(&mut reader, limit).await;
+                        if raw_len_before_lf <= limit {
+                            prop_assert_eq!(res, Ok(Some(line)));
+                        } else {
+                            prop_assert_eq!(res, Err(FrameReadError::TooLarge));
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .expect("bounded ndjson proptest");
+
+        runner
+            .run(
+                &(
+                    proptest::collection::vec(0x80u8..=0xffu8, 1..=16),
+                    any::<bool>(),
+                ),
+                |(bad_bytes, with_nl)| {
+                    // Skip accidental valid UTF-8 multi-byte sequences.
+                    if std::str::from_utf8(&bad_bytes).is_ok() {
+                        return Ok(());
+                    }
+                    let mut wire = bad_bytes;
+                    if with_nl {
+                        wire.push(b'\n');
+                    }
+                    rt.block_on(async {
+                        let mut reader = BufReader::new(wire.as_slice());
+                        let res = read_bounded_ndjson_line_buf(&mut reader, 64).await;
+                        prop_assert_eq!(res, Err(FrameReadError::InvalidUtf8));
+                        Ok(())
+                    })
+                },
+            )
+            .expect("invalid utf8 ndjson proptest");
+    }
 }

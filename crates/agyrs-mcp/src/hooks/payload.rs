@@ -531,3 +531,52 @@ pub(crate) fn parse_session_start_ipc_context(raw_stdin: &str) -> (Vec<PathBuf>,
     let conv_id = extract_hook_conversation_id(&payload);
     (roots, conv_id)
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn truncated_hook_scanner_never_panics_and_matches_full_parse(
+            ws_leaf in "[a-zA-Z0-9_-]{1,12}",
+            file_leaf in "[a-zA-Z0-9_-]{1,12}",
+            conv_id in "[a-zA-Z0-9_-]{1,16}",
+            call_id in "[a-zA-Z0-9_-]{1,16}",
+            body_tail in ".{0,80}",
+            cut_ratio in 0usize..=100usize,
+        ) {
+            let ws = format!("C:/ws/{ws_leaf}");
+            let target = format!("{ws}/src/{file_leaf}.rs");
+            // Preserve realistic key ordering where `"Path"` precedes a large trailing `"Content"` body.
+            let full_json = format!(
+                "{{\"conversationId\":{},\"workspacePaths\":[{}],\"toolCall\":{{\"id\":{},\"name\":\"write_file\",\"args\":{{\"Path\":{},\"Content\":{}}}}}}}",
+                serde_json::to_string(&conv_id).expect("json conv_id"),
+                serde_json::to_string(&ws).expect("json ws"),
+                serde_json::to_string(&call_id).expect("json call_id"),
+                serde_json::to_string(&target).expect("json target"),
+                serde_json::to_string(&body_tail).expect("json body_tail"),
+            );
+
+            // Any UTF-8 prefix truncation must never panic.
+            let target_byte = (full_json.len() * cut_ratio) / 100;
+            let mut cut = target_byte.min(full_json.len());
+            while cut > 0 && !full_json.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let _ = scan_truncated_hook_payload(&full_json[..cut]);
+
+            // Truncating right inside the trailing `"Content"` field must still recover
+            // the exact target path, conversationId, and toolCallId that full JSON parsing extracts.
+            let content_idx = full_json.find("\"Content\"").expect("Content key exists");
+            let truncated = &full_json[..content_idx + 10];
+            let scanned = scan_truncated_hook_payload(truncated)
+                .expect("truncated payload after Path must recover hook metadata");
+            let parsed: Value = serde_json::from_str(&full_json).expect("valid full json");
+            prop_assert_eq!(Some(scanned.target_path.as_str()), extract_hook_target_path(&parsed));
+            prop_assert_eq!(scanned.conversation_id, extract_hook_conversation_id(&parsed));
+            prop_assert_eq!(scanned.tool_call_id.as_deref(), extract_hook_tool_call_id(&parsed));
+        }
+    }
+}

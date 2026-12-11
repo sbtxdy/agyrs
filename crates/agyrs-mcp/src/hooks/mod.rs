@@ -96,6 +96,10 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+fn log_hook_failure(op: &str, path: &Path, err: &dyn std::fmt::Display) {
+    eprintln!("[agyrs-hook] {op} ({}): {err}", path.display());
+}
+
 fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let meta = fs::symlink_metadata(dir)?;
@@ -244,8 +248,12 @@ fn lock_notice_queue(state_dir: &Path) -> std::io::Result<fs::File> {
 }
 
 fn append_notice_line(state_dir: &Path, conv_hash: &str, line: String) {
-    let Ok(_guard) = lock_notice_queue(state_dir) else {
-        return;
+    let _guard = match lock_notice_queue(state_dir) {
+        Ok(guard) => guard,
+        Err(err) => {
+            log_hook_failure("lock notice queue", state_dir, &err);
+            return;
+        }
     };
     let path = state_dir.join(format!("notice-{conv_hash}.json"));
     let mut queue = fs::read_to_string(&path)
@@ -259,15 +267,21 @@ fn append_notice_line(state_dir: &Path, conv_hash: &str, line: String) {
         }
         queue.lines.push(clamped);
     }
-    let _ = write_json_atomic(&path, &queue);
+    if let Err(err) = write_json_atomic(&path, &queue) {
+        log_hook_failure("write notice queue", &path, &err);
+    }
 }
 
 fn drain_notices(state_dir: &Path, conv_hash: &str) -> Vec<String> {
     if !state_dir.is_dir() {
         return Vec::new();
     }
-    let Ok(_guard) = lock_notice_queue(state_dir) else {
-        return Vec::new();
+    let _guard = match lock_notice_queue(state_dir) {
+        Ok(guard) => guard,
+        Err(err) => {
+            log_hook_failure("lock notice queue", state_dir, &err);
+            return Vec::new();
+        }
     };
     consume_file_atomic(&state_dir.join(format!("notice-{conv_hash}.json")))
         .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
@@ -346,7 +360,10 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
         before_syntax_issues: baseline.issues,
         before_exported_sigs: baseline.exported_sigs,
     };
-    let _ = write_json_atomic(&state_dir.join(format!("pending-{key}.json")), &pending);
+    let pending_path = state_dir.join(format!("pending-{key}.json"));
+    if let Err(err) = write_json_atomic(&pending_path, &pending) {
+        log_hook_failure("write pending hook state", &pending_path, &err);
+    }
     ALLOW_JSON.to_string()
 }
 
@@ -435,12 +452,14 @@ fn finalize_pending_post_edit(dir: &Path, conv_override: Option<&str>, pending: 
     ) {
         append_notice_line(dir, &conv_hash, notice);
     }
-    let _ = commit_external_after_snapshot(
+    if let Err(err) = commit_external_after_snapshot(
         &pending.ws_root,
         eff_conv,
         &pending.target_path,
         pending.before_snapshot,
-    );
+    ) {
+        log_hook_failure("commit external checkpoint", &pending.target_path, &err);
+    }
 }
 
 pub(crate) async fn run_hook_post_tool_with(
@@ -573,15 +592,17 @@ async fn ensure_session_announced(
         return;
     }
     let acks = announce_session_in_dir(ws_roots, conv_id, ipc_dir_override).await;
-    if !acks.is_empty() {
-        let _ = write_json_atomic(
+    if !acks.is_empty()
+        && let Err(err) = write_json_atomic(
             &marker_path,
             &SessionAnnounceMarker {
                 ws_root: ws_roots.first().cloned(),
                 ws_roots: ws_roots.to_vec(),
                 servers: acks,
             },
-        );
+        )
+    {
+        log_hook_failure("write session announce marker", &marker_path, &err);
     }
 }
 
@@ -643,8 +664,9 @@ pub(crate) async fn run_hook_pre_invocation_with(
                     Duration::from_secs(4),
                 )
                 .await
+                    && let Err(err) = write_json_atomic(&drift_path, &current_fp)
                 {
-                    let _ = write_json_atomic(&drift_path, &current_fp);
+                    log_hook_failure("write git drift fingerprint", &drift_path, &err);
                 }
                 notices.push(
                     "[agyrs] External git/workspace state changed since the previous turn; re-check affected files before relying on prior reads."
@@ -653,7 +675,9 @@ pub(crate) async fn run_hook_pre_invocation_with(
             }
             Some(_) => {}
             None => {
-                let _ = write_json_atomic(&drift_path, &current_fp);
+                if let Err(err) = write_json_atomic(&drift_path, &current_fp) {
+                    log_hook_failure("write git drift fingerprint", &drift_path, &err);
+                }
             }
         }
     }

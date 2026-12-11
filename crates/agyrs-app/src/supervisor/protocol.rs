@@ -671,4 +671,101 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert!(queue[0].reply_on_cancel_keys.is_empty());
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_batch_inspect_tracks_mutating_tools_and_prunes_cleanly(
+            tools in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "apply_edits",
+                    "rename_symbol",
+                    "batch_search",
+                    "quick_outline",
+                    "read_slices",
+                    "analyze",
+                ]),
+                1..=8
+            ),
+            cancel_idx in 0usize..8usize,
+        ) {
+            let mut bootstrap = BootstrapState::default();
+            let mut outbound = HashMap::new();
+            let items: Vec<Value> = tools
+                .iter()
+                .enumerate()
+                .map(|(idx, tool)| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": format!("req-{idx}"),
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": {} }
+                    })
+                })
+                .collect();
+            let batch_raw = Value::Array(items).to_string();
+            let plan = inspect_host_frame(
+                batch_raw.as_bytes(),
+                false,
+                &mut bootstrap,
+                &mut outbound,
+                1,
+            )
+            .expect("batch plan");
+            let queued = plan.forward_or_queue.expect("queued frame");
+
+            let expected_mutating: Vec<RequestIdKey> = tools
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| matches!(**t, "apply_edits" | "rename_symbol"))
+                .map(|(idx, _)| RequestIdKey::String(format!("req-{idx}")))
+                .collect();
+            proptest::prop_assert_eq!(&queued.reply_on_cancel_keys, &expected_mutating);
+            proptest::prop_assert_eq!(queued.req_keys.len(), tools.len());
+
+            let target_idx = cancel_idx % tools.len();
+            let target_key = RequestIdKey::String(format!("req-{target_idx}"));
+            let mut queue = VecDeque::from([queued]);
+            proptest::prop_assert!(prune_queued_request(&mut queue, &target_key));
+            if tools.len() == 1 {
+                proptest::prop_assert!(queue.is_empty());
+            } else {
+                proptest::prop_assert_eq!(queue.len(), 1);
+                let rem = &queue[0];
+                proptest::prop_assert!(!rem.req_keys.contains(&target_key));
+                proptest::prop_assert!(!rem.reply_on_cancel_keys.contains(&target_key));
+                let parsed: Value = serde_json::from_str(&rem.raw_json).expect("valid remaining batch");
+                let arr = parsed.as_array().expect("remaining array");
+                proptest::prop_assert_eq!(arr.len(), tools.len() - 1);
+                let target_absent = arr.iter().all(|v| {
+                    v.get("id").and_then(RequestIdKey::from_value).as_ref() != Some(&target_key)
+                });
+                proptest::prop_assert!(target_absent);
+            }
+        }
+
+        #[test]
+        fn prop_restore_roots_payload_serde_roundtrip_and_is_empty(
+            ws in proptest::collection::vec("[a-z0-9/:-]{1,16}", 0..=3),
+            active in proptest::collection::vec("[a-z0-9/:-]{1,16}", 0..=3),
+            default_root in proptest::option::of("[a-z0-9/:-]{1,16}"),
+            ambiguous in proptest::collection::vec("[a-z0-9/:-]{1,16}", 0..=3),
+        ) {
+            let payload = RestoreRootsPayload {
+                workspace_roots: ws,
+                active_roots: active,
+                session_default_root: default_root,
+                ambiguous_session_roots: ambiguous,
+            };
+            let expected_empty = payload.workspace_roots.is_empty()
+                && payload.active_roots.is_empty()
+                && payload.session_default_root.is_none()
+                && payload.ambiguous_session_roots.is_empty();
+            proptest::prop_assert_eq!(payload.is_empty(), expected_empty);
+
+            let wire = serde_json::to_string(&payload).expect("serialize RestoreRootsPayload");
+            let decoded: RestoreRootsPayload =
+                serde_json::from_str(&wire).expect("deserialize RestoreRootsPayload");
+            proptest::prop_assert_eq!(decoded, payload);
+        }
+    }
 }

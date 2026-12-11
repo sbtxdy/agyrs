@@ -237,3 +237,137 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         }
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, BufReader, ReadBuf};
+
+    struct ChunkedCursor<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl AsyncRead for ChunkedCursor<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let rem = self.data.len().saturating_sub(self.pos);
+            let n = rem.min(self.chunk_size.max(1)).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn framing_proptests_roundtrip_duplicate_and_oversized() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+        let mut runner = proptest::test_runner::TestRunner::default();
+
+        // 1. Both NDJSON and Content-Length frames round-trip under arbitrary chunk splits.
+        runner
+            .run(
+                &(
+                    "[a-zA-Z0-9_ :,{}\\[\\]\"./-]{1,128}",
+                    1usize..=24usize,
+                    any::<bool>(),
+                ),
+                |(payload, chunk_size, use_cl)| {
+                    let format = if use_cl {
+                        WireFormat::ContentLength
+                    } else {
+                        WireFormat::Ndjson
+                    };
+                    let encoded = format.encode(payload.clone());
+                    rt.block_on(async {
+                        let mut reader = BufReader::new(ChunkedCursor {
+                            data: encoded.as_bytes(),
+                            pos: 0,
+                            chunk_size,
+                        });
+                        let mut buf = Vec::new();
+                        let got = read_frame(&mut reader, &mut buf, 1024).await.unwrap();
+                        match got {
+                            ReadFrame::Message(got_fmt) => {
+                                prop_assert_eq!(got_fmt, format);
+                                let actual = std::str::from_utf8(&buf).unwrap();
+                                prop_assert_eq!(
+                                    actual.trim_end_matches(['\r', '\n']),
+                                    payload.as_str()
+                                );
+                            }
+                            _ => prop_assert!(false, "expected valid frame"),
+                        }
+                        if use_cl {
+                            let mut cl_reader = BufReader::new(ChunkedCursor {
+                                data: encoded.as_bytes(),
+                                pos: 0,
+                                chunk_size,
+                            });
+                            let cl = read_content_length_frame(&mut cl_reader, 1024, 4096)
+                                .await
+                                .unwrap();
+                            match cl {
+                                ContentLengthFrame::Message(body) => {
+                                    prop_assert_eq!(body, payload.as_bytes());
+                                }
+                                _ => prop_assert!(false, "expected valid Content-Length frame"),
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .expect("roundtrip framing proptest");
+
+        // 2. Duplicate Content-Length headers are always rejected by both readers.
+        runner
+            .run(&(1usize..=64usize, 1usize..=64usize), |(len1, len2)| {
+                let body = "x".repeat(len2);
+                let wire =
+                    format!("Content-Length: {len1}\r\nContent-Length: {len2}\r\n\r\n{body}");
+                rt.block_on(async {
+                    let mut r1 = BufReader::new(wire.as_bytes());
+                    let mut buf = Vec::new();
+                    let f1 = read_frame(&mut r1, &mut buf, 1024).await.unwrap();
+                    prop_assert!(matches!(
+                        f1,
+                        ReadFrame::Invalid(WireFormat::ContentLength, _)
+                    ));
+
+                    let mut r2 = BufReader::new(wire.as_bytes());
+                    let f2 = read_content_length_frame(&mut r2, 1024, 4096)
+                        .await
+                        .unwrap();
+                    prop_assert!(matches!(f2, ContentLengthFrame::InvalidHeader(_)));
+                    Ok(())
+                })
+            })
+            .expect("duplicate Content-Length proptest");
+
+        // 3. Oversized declared Content-Length is always rejected without OOM allocation.
+        runner
+            .run(&(1025usize..=10_000_000usize), |declared| {
+                let wire = format!("Content-Length: {declared}\r\n\r\n");
+                rt.block_on(async {
+                    let mut r = BufReader::new(wire.as_bytes());
+                    let got = read_content_length_frame(&mut r, 1024, 4096).await.unwrap();
+                    match got {
+                        ContentLengthFrame::TooLarge(n) => prop_assert_eq!(n, declared),
+                        _ => prop_assert!(false, "expected TooLarge({declared})"),
+                    }
+                    Ok(())
+                })
+            })
+            .expect("oversized Content-Length proptest");
+    }
+}
