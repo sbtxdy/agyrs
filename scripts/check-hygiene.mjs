@@ -1142,6 +1142,9 @@ function checkMarkdownLinksAndSpecs(managedDocFiles) {
 // ---------------------------------------------------------------------------
 // 3. Crate dependency boundaries & Rust production code hygiene
 // ---------------------------------------------------------------------------
+export function findProdUnwraps(prodEntries) {
+  return prodEntries.filter(({ codeLine }) => /\.\s*unwrap\s*\(\s*\)/.test(codeLine));
+}
 function checkCratesAndRustHygiene(members, rootCargoText) {
   addIssues(checkCrateDependencyBoundaries(members, loadCargoMetadataDeps(ROOT)));
   const win32CargoPath = path.join(ROOT, "crates", "agyrs-win32", "Cargo.toml");
@@ -1220,8 +1223,12 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
         }
       }
 
-      // Production #[allow(...)] / #[expect(...)] checks on stripped production code
-      // (clippy::unwrap_used = "deny" is enforced across all crates + WIN32_LINTS_LOCKSTEP).
+      for (const { lineNo, rawLine } of findProdUnwraps(prodEntries)) {
+        addError("PROD_UNWRAP", `${rel}:${lineNo}: ${rawLine.trim()}`,
+          "Handle None/Err explicitly or document the invariant with expect().");
+      }
+
+      // Production #[allow(...)] / #[expect(...)] checks on stripped production code.
       for (const violation of findProdAllowViolations(rel, prodEntries)) {
         addError("PROD_ALLOW", `${rel}:${violation.lineNo}: ${violation.rawLine}`, violation.fix);
       }

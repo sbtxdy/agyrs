@@ -17,6 +17,7 @@ import {
   extractProdEntries,
   findProdAllowViolations,
   findProdExpectViolations,
+  findProdUnwraps,
   findUnreviewedSpawnLoops,
   loadCargoMetadataDeps,
 } from "../scripts/check-hygiene.mjs";
@@ -218,6 +219,16 @@ test("cargo metadata prod dependency guard catches plain, aliased, subtable, and
   });
 });
 
+test("PROD_UNWRAP includes inactive target branches and skips tests, comments and strings", () => {
+  const raw = [
+    "#[cfg(not(windows))]",
+    "fn production() { value.unwrap(); }",
+    'fn text() { log(".unwrap()"); } // value.unwrap()',
+    "#[cfg(test)]",
+    "fn fixture() { value.unwrap(); }",
+  ].join("\n");
+  assert.deepEqual(findProdUnwraps(extractProdEntries(raw)).map(e => e.lineNo), [2]);
+});
 test("PROD_ALLOW allows only win32 unsafe_code with optional reason and blocks extras", () => {
   const win32Mod = "crates/agyrs-win32/src/win32/mod.rs";
   const withReason = '#![allow(unsafe_code, reason = "Tier 1 Windows FFI quarantine module")]\n';

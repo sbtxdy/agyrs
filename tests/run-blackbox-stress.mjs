@@ -868,6 +868,34 @@ async function s10CrossToolAndMsysCli(client) {
     assert.ok(dg.stdout.includes("src/caller.rs"), `missing qualified-path rdep:\n${dg.stdout}`);
     assert.ok(!dg.stdout.includes("cyc_a.rs"), `unrelated cycle leaked into rdeps:\n${dg.stdout}`);
 
+    // TypeScript generic signature changes and tsconfig aliases from a subproject cwd.
+    const mono = path.join(dir, "poly-mono");
+    const gitMono = initGitRepo(mono);
+    writeFile(
+      mono,
+      "frontend/tsconfig.json",
+      JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@/*": ["src/*"] } } }),
+    );
+    writeFile(mono, "frontend/src/util.ts", "export function load<T extends { id: string }>(item: T): string { return item.id; }\n");
+    writeFile(mono, "frontend/src/main.ts", "import { load } from '@/util';\nexport const out = load({ id: '1' });\n");
+    gitMono(["add", "."]);
+    gitMono(["commit", "-m", "init"]);
+
+    writeFile(
+      mono,
+      "frontend/src/util.ts",
+      "export function load<T extends { id: string }>(item: T, strict: boolean): string { return strict ? item.id : ''; }\n",
+    );
+    const diGen = runBin(["diff-impact"], { cwd: mono });
+    assert.equal(diGen.status, 0, diGen.stderr);
+    assert.ok(diGen.stdout.includes("SIG CHANGED") && diGen.stdout.includes("frontend/src/main.ts"), diGen.stdout);
+
+    const dgSub = runBin(
+      ["dep-graph", "src/main.ts", "--direction", "deps"],
+      { cwd: path.join(mono, "frontend") },
+    );
+    assert.equal(dgSub.status, 0, dgSub.stderr);
+    assert.ok(dgSub.stdout.includes("src/util.ts") && !dgSub.stdout.includes("External: @/util"), dgSub.stdout);
     // 3. Real-binary verify short output retention & Windows MSYS `/d/...` CLI paths + snapshot split
     const vShort = runBin(["verify", "node", "-e", "console.log('line1\\nline2\\nline3\\nline4')"], { cwd: dir });
     assert.equal(vShort.status, 0, vShort.stderr);
