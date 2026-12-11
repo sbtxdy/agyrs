@@ -30,7 +30,11 @@ pub(super) struct ForcedRehash {
 
 impl ForcedRehash {
     pub(super) fn matches_path(&self, abs_path: &Path) -> bool {
-        self.all || (!self.keys.is_empty() && self.keys.contains(&abs_lookup_key(abs_path)))
+        self.all
+            || (!self.keys.is_empty()
+                && abs_lookup_key(abs_path)
+                    .ancestors()
+                    .any(|p| self.keys.contains(p)))
     }
 }
 
@@ -110,6 +114,8 @@ impl RepoHandle {
     pub(super) fn mark_full_rescan(&self) {
         let mut d = self.dirty.lock();
         d.full_rescan = true;
+        d.force_rehash_all = true;
+        d.forced_rehash_paths.clear();
         d.worktree_event_dirty = true;
         d.git_meta_dirty = true;
         d.dirty_paths.clear();
@@ -156,6 +162,8 @@ impl RepoHandle {
         d.worktree_event_dirty = true;
         for norm in normalized {
             if path_is_under_dir(&self.root, &norm) {
+                d.force_rehash_all = true;
+                d.forced_rehash_paths.clear();
                 d.full_rescan = true;
                 d.git_meta_dirty = true;
                 d.dirty_paths.clear();

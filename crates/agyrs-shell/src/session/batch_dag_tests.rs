@@ -116,6 +116,73 @@ fn validates_dag_ids_references_disjointness_and_cycles() {
     assert_eq!(val.has_dependents, vec![true, true, true, false]);
 }
 
+proptest! {
+    #[test]
+    fn dag_scheduler_matches_settlement_model(
+        nodes in prop::collection::vec(
+            (prop::collection::vec(0..3u8, 12), 0..4u8, any::<usize>()), 1..=12
+        )
+    ) {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let items: Arc<[_]> = nodes.iter().enumerate().map(|(idx, (edges, _, _))| {
+            let mut after = Vec::new();
+            let mut after_any = Vec::new();
+            for (parent, edge) in edges.iter().take(idx).enumerate() {
+                match edge {
+                    1 => after.push(parent),
+                    2 => after_any.push(parent),
+                    _ => {}
+                }
+            }
+            prep_item(None, after, after_any)
+        }).collect();
+        let scheduler = DagScheduler::from_prepared(Arc::clone(&items));
+        let poll_ready = || {
+            std::pin::pin!(scheduler.pop_ready())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+        };
+        let mut settled = vec![None; nodes.len()];
+        let mut started = vec![false; nodes.len()];
+        let mut running = Vec::new();
+        for (_, _, next) in &nodes {
+            let mut expected: std::collections::BTreeSet<_> = (0..nodes.len()).filter(|&idx| {
+                !started[idx] && items[idx].after.iter().chain(&items[idx].after_any)
+                    .all(|&p| settled[p].is_some())
+            }).collect();
+            while !expected.is_empty() {
+                let Poll::Ready(Some((idx, skip))) = poll_ready() else {
+                    return Err(proptest::test_runner::TestCaseError::fail("ready node not scheduled"));
+                };
+                prop_assert!(expected.remove(&idx));
+                let blocked = items[idx].after.iter().any(|&p| settled[p] != Some(DagOutcome::Succeeded))
+                    || items[idx].after_any.iter().any(|&p| settled[p] == Some(DagOutcome::HandedOff));
+                prop_assert_eq!(skip.map(|(code, _)| code), blocked.then_some(ErrorCode::BatchDepFailed));
+                started[idx] = true;
+                running.push((idx, blocked));
+            }
+            prop_assert!(poll_ready().is_pending());
+            prop_assert!(!running.is_empty());
+            let (idx, blocked) = running.swap_remove(*next % running.len());
+            let outcome = if blocked {
+                DagOutcome::NotStarted
+            } else {
+                match nodes[idx].1 {
+                    0 => DagOutcome::Succeeded,
+                    1 => DagOutcome::Failed,
+                    2 => DagOutcome::HandedOff,
+                    _ => DagOutcome::NotStarted,
+                }
+            };
+            settled[idx] = Some(outcome);
+            scheduler.finish_node(idx, outcome, None);
+        }
+        prop_assert_eq!(poll_ready(), Poll::Ready(None));
+    }
+}
+
 fn text_outputs(
     items: &[PreparedBatchItem],
     texts: &[String],

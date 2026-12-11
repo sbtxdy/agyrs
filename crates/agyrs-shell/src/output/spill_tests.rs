@@ -322,6 +322,8 @@ fn clean_spill_dir_refuses_symlink_or_junction_root() {
             "spill GC must never follow a symlinked or junction root directory"
         );
         let _ = fs::remove_dir(&link);
+    } else {
+        crate::shared::require_env_test("mklink /J failed to create a junction for spill cleanup");
     }
 
     let _ = fs::remove_dir_all(&base);

@@ -1,5 +1,76 @@
 use super::*;
 
+fn read_forward(channel: &OutputChannel, cursor: u64) -> LineSelectResult {
+    select_log_lines(
+        channel,
+        &LineSelectParams {
+            offset: Some(cursor),
+            strip_ansi: false,
+            ..LineSelectParams::default()
+        },
+    )
+}
+
+#[test]
+fn concurrent_finish_keeps_utf16_lines_and_cursors_intact() {
+    let body = "head\n中文🚀\nend文";
+    let bytes: Vec<_> = body.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for split in 1..bytes.len() {
+        for _ in 0..8 {
+            let channel = OutputChannel::new(StreamEncoding::Utf16Le, false);
+            channel.push(&bytes[..split]);
+            let barrier = std::sync::Barrier::new(2);
+            let first = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    channel.push(&bytes[split..]);
+                    channel.finish();
+                });
+                barrier.wait();
+                read_forward(&channel, 0)
+            });
+            let last = read_forward(&channel, first.next_offset);
+            assert!(!first.selection_truncated && !last.selection_truncated);
+            assert_eq!(last.next_offset, bytes.len() as u64);
+            assert_eq!(first.text + &last.text, body, "split at {split}");
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+    #[test]
+    fn line_paging_preserves_chunked_unicode_and_terminal_partial_lines(
+        chars in proptest::collection::vec(proptest::sample::select(vec!['a', '文', '🚀', '\n']), 0..48),
+        chunk_size in 1..=15usize,
+        wide in proptest::bool::ANY,
+    ) {
+        let body: String = chars.into_iter().collect();
+        let (encoding, bytes) = if wide {
+            (StreamEncoding::Utf16Le, body.encode_utf16().flat_map(u16::to_le_bytes).collect())
+        } else {
+            (StreamEncoding::Auto, body.as_bytes().to_vec())
+        };
+        let channel = OutputChannel::new(encoding, false);
+        let mut cursor = 0;
+        let mut rendered = String::new();
+        for chunk in bytes.chunks(chunk_size) {
+            channel.push(chunk);
+            let page = read_forward(&channel, cursor);
+            proptest::prop_assert!(page.text.is_empty() || page.text.ends_with('\n'));
+            proptest::prop_assert!(page.next_offset >= cursor && !page.selection_truncated);
+            cursor = page.next_offset;
+            rendered.push_str(&page.text);
+        }
+        channel.finish();
+        let final_page = read_forward(&channel, cursor);
+        rendered.push_str(&final_page.text);
+        proptest::prop_assert!(!final_page.selection_truncated);
+        proptest::prop_assert_eq!(final_page.next_offset, bytes.len() as u64);
+        proptest::prop_assert_eq!(rendered, body);
+    }
+}
+
 #[test]
 fn filters_regex_with_deduplicated_context_and_ansi_stripping() {
     let ch = OutputChannel::new(StreamEncoding::Auto, true);

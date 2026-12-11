@@ -476,6 +476,36 @@ async fn real_git_bash_sees_canonical_uppercase_lang_lc_all_and_ci() {
     );
 }
 
+proptest::proptest! {
+    #[test]
+    fn child_env_scrubbing_and_output_masks_agree_on_retained_credentials(
+        generated in "[a-z0-9]{8,30}",
+        scrub in proptest::bool::ANY,
+        preserve in proptest::bool::ANY,
+        lower_key in proptest::bool::ANY,
+    ) {
+        let key = if lower_key { "build_token" } else { "BUILD_TOKEN" };
+        let url = format!("https://user:{generated}@example.org/repo");
+        let host = [
+            pair("AGYRS_SHELL_SCRUB_ENV", if scrub { "true" } else { "false" }),
+            pair("AGYRS_SHELL_PRESERVE_ENV", if preserve { "BuIlD_ToKeN" } else { "" }),
+            pair(key, &generated),
+            pair("REPOSITORY_URL", &url),
+            pair("TOKEN_TYPE", "Bearer"),
+        ];
+        let built = build_child_env_from(&host, None, None, false);
+        proptest::prop_assert_eq!(built.get("BUILD_TOKEN"), (!scrub || preserve).then_some(generated.as_str()));
+        proptest::prop_assert_eq!(built.get("REPOSITORY_URL"), (!scrub).then_some(url.as_str()));
+        proptest::prop_assert_eq!(built.get("TOKEN_TYPE"), Some("Bearer"));
+        proptest::prop_assert_eq!(built.runtime_secret_values.contains(&generated), !scrub || preserve);
+        proptest::prop_assert_eq!(built.runtime_secret_values.contains(&url), !scrub);
+        if !scrub || preserve {
+            let masked = crate::audit::redact_output_text(&generated, &built.runtime_secret_values);
+            proptest::prop_assert_eq!(masked, "[REDACTED]");
+        }
+    }
+}
+
 #[test]
 fn collects_runtime_secret_values_deduped_capped_and_min_len_8() {
     let mut host = vec![

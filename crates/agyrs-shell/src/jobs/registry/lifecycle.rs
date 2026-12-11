@@ -68,42 +68,18 @@ impl RegistryState {
             .count()
     }
 
-    pub(super) fn prune_settled_evicted_controls(&mut self) {
-        self.evicted_controls.retain(|_, job| {
-            if job.handle.command_job().is_some() && probe_windows_descendants(job) == Some(false) {
-                job.evicted_control.store(false, Ordering::Release);
-                job.clear_retained_descendants();
-                return false;
-            }
-            true
-        });
-    }
-
-    pub(super) fn active_job_count(&mut self, include_completed_descendants: bool) -> usize {
-        self.prune_settled_evicted_controls();
+    pub(super) fn active_job_count(&self, include_completed_descendants: bool) -> usize {
         let running = self.jobs.values().filter(|job| job.is_running()).count();
-        let evicted = self.evicted_controls.len();
         let completed_descendants = if include_completed_descendants {
             self.completed
                 .iter()
                 .filter_map(|id| self.jobs.get(id))
-                .filter(|job| {
-                    if !job.has_retained_descendants() {
-                        return false;
-                    }
-                    if job.handle.command_job().is_some()
-                        && probe_windows_descendants(job) == Some(false)
-                    {
-                        job.clear_retained_descendants();
-                        return false;
-                    }
-                    true
-                })
+                .filter(|job| job.has_retained_descendants())
                 .count()
         } else {
             0
         };
-        running + evicted + completed_descendants
+        running + self.evicted_controls.len() + completed_descendants
     }
 
     pub(super) fn evict_log(&mut self, id: &str, actions: &mut Vec<EvictionPostAction>) {
@@ -140,6 +116,45 @@ impl RegistryState {
 pub(super) struct RegistryInner {
     pub(super) limits: RegistryLimits,
     pub(super) state: Mutex<RegistryState>,
+}
+
+impl RegistryInner {
+    /// Snapshot controls under the registry lock, then inspect Windows process metadata outside it.
+    pub(super) fn refresh_descendants(&self, include_completed: bool) {
+        let candidates = {
+            let st = self.state.lock();
+            let mut candidates: Vec<_> = st.evicted_controls.values().cloned().collect();
+            if include_completed {
+                candidates.extend(
+                    st.completed
+                        .iter()
+                        .filter_map(|id| st.jobs.get(id))
+                        .filter(|job| job.has_retained_descendants())
+                        .cloned(),
+                );
+            }
+            candidates
+        };
+        for job in candidates {
+            self.remove_settled_descendants(&job);
+        }
+    }
+
+    pub(super) fn remove_settled_descendants(&self, job: &Arc<JobRecord>) {
+        if probe_windows_descendants(job) != Some(false) {
+            return;
+        }
+        let mut st = self.state.lock();
+        job.clear_retained_descendants();
+        if st
+            .evicted_controls
+            .get(&job.job_id)
+            .is_some_and(|found| Arc::ptr_eq(found, job))
+        {
+            st.evicted_controls.remove(&job.job_id);
+            job.evicted_control.store(false, Ordering::Release);
+        }
+    }
 }
 
 pub(super) enum EvictionPostAction {
@@ -191,10 +206,6 @@ fn probe_windows_descendants(job: &JobRecord) -> Option<bool> {
     }
 }
 
-fn has_managed_tree_control(job: &JobRecord) -> bool {
-    job.handle.command_job().is_some() && !matches!(probe_windows_descendants(job), Some(false))
-}
-
 fn evict_history_job(st: &mut RegistryState, id: &str, actions: &mut Vec<EvictionPostAction>) {
     let Some(job) = st.jobs.remove(id) else {
         st.remove_completed(id);
@@ -205,7 +216,8 @@ fn evict_history_job(st: &mut RegistryState, id: &str, actions: &mut Vec<Evictio
     st.remove_spill_entry(SpillKind::Job, id);
     actions.push(EvictionPostAction::ReleaseJobSpill(Arc::clone(&job)));
 
-    if has_managed_tree_control(&job) {
+    // Keep control during eviction until the lock-free probe in execute_eviction_actions settles it.
+    if job.handle.command_job().is_some() {
         job.evicted_control.store(true, Ordering::Release);
         st.evicted_controls.insert(job.job_id.clone(), job);
     } else {
@@ -247,11 +259,12 @@ pub(super) fn enforce_spill_budget(
     }
 }
 
-pub(super) fn execute_eviction_actions(actions: Vec<EvictionPostAction>) {
+pub(super) fn execute_eviction_actions(inner: &RegistryInner, actions: Vec<EvictionPostAction>) {
     for action in actions {
         match action {
             EvictionPostAction::ReleaseJobSpill(job) => {
                 remove_job_spill_files(&job);
+                inner.remove_settled_descendants(&job);
             }
             EvictionPostAction::ReleaseLogSpill(log) => {
                 log.stdout.remove_spill_file();
@@ -356,13 +369,14 @@ pub(super) fn finalize_job_record(
         job.retained_descendants.store(true, Ordering::Release);
     }
 
+    inner.refresh_descendants(false);
     let spill_bytes = spill_size(&job.handle);
     let actions = {
         let mut st = inner.state.lock();
         if !job.apply_finish(&snapshot, status, error_code, hint.clone()) {
             return;
         }
-        st.prune_settled_evicted_controls();
+
         let mut actions = Vec::new();
         if st.jobs.contains_key(&job.job_id) {
             st.completed.push_back(job.job_id.clone());
@@ -385,7 +399,7 @@ pub(super) fn finalize_job_record(
 
     job.clear_runtime_guards();
     job.notify_finished();
-    execute_eviction_actions(actions);
+    execute_eviction_actions(inner, actions);
 
     emit_finish_audit(
         &inner.limits.audit_target,

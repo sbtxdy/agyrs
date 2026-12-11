@@ -728,8 +728,7 @@ impl RepoHandle {
         let mut estimated_budget_bytes =
             previous_bytes.saturating_add(previous_index_bytes.unwrap_or(0));
         let mut partial = false;
-        let mut loaded_updates: Vec<(usize, u32, IndexedDecodeKind, Option<Arc<str>>)> =
-            Vec::with_capacity(target_count);
+        let mut loaded_updates = Vec::with_capacity(target_count);
         let mut tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(target_count);
         let mut resolved_paths: Vec<PathBuf> = Vec::new();
         let mut still_unreadable: Vec<PathBuf> = Vec::new();
@@ -741,23 +740,23 @@ impl RepoHandle {
             self.content_read_count
                 .fetch_add(batch.len() as u64, Ordering::Relaxed);
             let loaded = load_targets_on_sync_pool(batch);
-            for (idx, item) in loaded {
+            for (idx, mut item) in loaded {
                 let id = ids_by_idx[idx];
                 if item.decode_kind == IndexedDecodeKind::Unreadable {
-                    loaded_updates.push((idx, id, IndexedDecodeKind::Unreadable, None));
+                    item.fingerprint = Some(FileFingerprint::INVALID);
+                    loaded_updates.push((idx, id, item));
                     still_unreadable.push(paths_by_idx[idx].clone());
                     continue;
                 }
                 resolved_paths.push(paths_by_idx[idx].clone());
-                if let Some(text) = item.text {
+                if let Some(ref text) = item.text {
                     let file_budget =
                         estimate_file_index_bytes(text.len(), item.trigrams.as_ref().map(Vec::len));
                     if estimated_budget_bytes.saturating_add(file_budget) <= self.max_content_bytes
                     {
                         estimated_budget_bytes += file_budget;
                         total_bytes += text.len();
-                        loaded_updates.push((idx, id, item.decode_kind, Some(text)));
-                        tri_entries.push((id, item.trigrams));
+                        tri_entries.push((id, item.trigrams.take()));
                     } else {
                         partial = true;
                         loaded_updates.clear();
@@ -765,9 +764,8 @@ impl RepoHandle {
                         total_bytes = 0;
                         break;
                     }
-                } else {
-                    loaded_updates.push((idx, id, item.decode_kind, None));
                 }
+                loaded_updates.push((idx, id, item));
             }
         }
 
@@ -804,21 +802,21 @@ impl RepoHandle {
                 return;
             }
             let mut applied_bytes = previous_bytes;
-            for (idx, id, decode_kind, text) in loaded_updates {
+            for (idx, id, item) in loaded_updates {
                 let Some(file) = state.files.get_mut(idx) else {
                     continue;
                 };
                 if file.id != id {
                     continue;
                 }
-                if decode_kind == IndexedDecodeKind::Unreadable {
-                    file.fingerprint = FileFingerprint::INVALID;
+                if let Some(fp) = item.fingerprint {
+                    file.fingerprint = fp;
                 }
-                file.decode_kind = decode_kind;
-                if let Some(ref t) = text {
+                file.decode_kind = item.decode_kind;
+                if let Some(ref t) = item.text {
                     applied_bytes += t.len();
                 }
-                file.text = text;
+                file.text = item.text;
             }
             state.refresh_decode_skip_indices();
             state.content_bytes = applied_bytes;

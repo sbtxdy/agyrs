@@ -114,6 +114,7 @@ where
             reason = "cancelled";
             break;
         }
+        let was_running = is_running();
         let watch_stdout = scanners.iter().any(|s| s.stream == "stdout" && !s.capped);
         let watch_stderr = scanners.iter().any(|s| s.stream == "stderr" && !s.capped);
         let mut before_scan = OutputSnapshot::capture_watched(
@@ -167,7 +168,7 @@ where
         }
 
         let mut wake_at = deadline;
-        let exited = !backlog && !is_running();
+        let exited = !backlog && !was_running;
         if abort_hit.is_none()
             && ready_hit.is_none()
             && (exited || plan.query.ready_line_end.is_none())
@@ -217,9 +218,13 @@ where
             reason = "matched";
             break;
         }
-        if !backlog && !is_running() {
+        if exited {
             reason = "exited";
             break;
+        }
+        // The job can publish its final bytes and exit after scan_page took its snapshot.
+        if !backlog && !is_running() {
+            continue;
         }
         let stop_due_to_truncation = !backlog
             && if plan.ready_stream.is_some() {

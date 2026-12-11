@@ -112,6 +112,54 @@ fn make_channels() -> (OutputChannel, OutputChannel) {
     )
 }
 
+proptest::proptest! {
+    #[test]
+    fn terminating_job_observes_last_write_on_terminal_scan(
+        prefix in "[a-z]{0,16}", newline in proptest::bool::ANY,
+        wide in proptest::bool::ANY,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let encoding = if wide { StreamEncoding::Utf16Le } else { StreamEncoding::Auto };
+        let out = OutputChannel::new(encoding, true);
+        let err = OutputChannel::new(encoding, true);
+        let patterns = ["READY".to_owned()];
+        let matcher = TextMatcher::Literal(LiteralFinder::new(&patterns, false));
+        let plan = WaitPlan {
+            ready_stream: Some(StreamSelection::Stdout),
+            abort_stream: None,
+            query: ScanQuery {
+                ready: Some(&matcher), ready_line_end: Some(true),
+                abort: AbortQuery { literals: None, error_regex: None },
+                strip_ansi: false, fallback: legacy_fallback_encoding(),
+            },
+        };
+        let line = format!("{prefix} READY");
+        let output = format!("{line}{}", if newline { "\n" } else { "" });
+        let bytes = if wide {
+            output.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            output.into_bytes()
+        };
+        let mut polls = 0;
+        let res = rt.block_on(run_wait_loop_with(
+            WaitStreams { stdout: &out, stderr: &err, merge_stderr: false },
+            &plan, &WaitOptions::default(), CancellationToken::new(),
+            || {
+                polls += 1;
+                if polls == 2 {
+                    out.push(&bytes);
+                    out.finish();
+                    err.finish();
+                }
+                polls < 2
+            },
+            |_, _, _| std::future::ready(()),
+        ));
+        proptest::prop_assert_eq!(res.wait_reason, "matched");
+        proptest::prop_assert_eq!(res.matched.unwrap().line, line);
+    }
+}
+
 #[tokio::test]
 async fn literal_line_end_modes_and_case_insensitive_preserve_spelling() {
     let (out, err) = make_channels();

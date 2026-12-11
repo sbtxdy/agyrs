@@ -428,10 +428,10 @@ fn select_log_lines_inner(
     let wide = encoding == StreamEncoding::Utf16Le;
     let unit = if wide { 2usize } else { 1usize };
 
+    let (finished, total_bytes) = channel.finish_and_total_bytes();
     let mut reader = RawReader::new(channel);
-    let end = reader.readable();
-    let total_bytes = channel.total_bytes();
-    let is_eof = channel.is_finished() && end == total_bytes;
+    let end = reader.readable().min(total_bytes);
+    let is_eof = finished && end == total_bytes;
 
     let start = match params.tail_lines {
         Some(n) => find_tail_lines_start(&mut reader, end, n, wide),
@@ -439,7 +439,7 @@ fn select_log_lines_inner(
     };
     if params.strip_ansi && total_bytes > 0 && start < end {
         let probe_bytes = if start == 0 {
-            channel.memory_head_range(0, BINARY_PROBE_BYTES)
+            channel.memory_head_range(0, end.min(BINARY_PROBE_BYTES as u64) as usize)
         } else {
             let probe_pos = if wide {
                 start - (start % 2)
@@ -447,7 +447,8 @@ fn select_log_lines_inner(
                 rewind_to_line_start(&mut reader, start, false).0
             };
             let mut buf = Vec::new();
-            reader.read_into(probe_pos, BINARY_PROBE_BYTES, &mut buf);
+            let probe_len = (end - probe_pos).min(BINARY_PROBE_BYTES as u64) as usize;
+            reader.read_into(probe_pos, probe_len, &mut buf);
             buf
         };
         if let Some(report) = detect_binary_stream(&probe_bytes, encoding) {
@@ -550,7 +551,7 @@ fn select_log_lines_inner(
             break;
         }
         let mut len = got.min(effective_end.saturating_sub(cursor) as usize);
-        if wide && !(is_eof && cursor + len as u64 == effective_end) {
+        if wide && !(is_eof && cursor + len as u64 == total_bytes) {
             len -= len % 2;
         }
         if len == 0 {
@@ -612,7 +613,7 @@ fn select_log_lines_inner(
         }
     }
 
-    if !stop_early && is_eof && cursor == reader.readable() && line_raw_len > 0 {
+    if !stop_early && is_eof && cursor == total_bytes && line_raw_len > 0 {
         let (l_start, l_end, was_skipping) = (line_start, cursor, skipping);
         line_start = l_end;
         let _ = ctx.emit_line(&line_buf, l_start, l_end, was_skipping);
@@ -629,7 +630,7 @@ fn select_log_lines_inner(
         sel.limited_match_start
             .map_or(line_start, |lim| sel.last_end.unwrap_or(0).max(lim))
     });
-    let missing_bytes = channel.is_finished() && reader.readable() < channel.total_bytes();
+    let missing_bytes = finished && reader.readable() < total_bytes;
     let clipped_line_start = sel
         .retained
         .front()
@@ -648,7 +649,7 @@ fn select_log_lines_inner(
     if params.strip_ansi
         && let Some(report) = detect_binary_decoded_text(&text)
     {
-        text = format_binary_placeholder(channel.total_bytes(), report);
+        text = format_binary_placeholder(total_bytes, report);
         selection_truncated = true;
     }
 

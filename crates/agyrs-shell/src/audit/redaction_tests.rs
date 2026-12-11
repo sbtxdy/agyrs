@@ -543,6 +543,24 @@ proptest! {
     }
 }
 
+proptest! {
+    #[test]
+    fn output_redaction_consumes_full_overlapping_runtime_values(
+        stem in "[a-z]{8,26}",
+        suffix in "[0-9]{2,8}",
+        reverse in any::<bool>(),
+    ) {
+        let longer = format!("{stem}_{suffix}");
+        let mut values = vec![stem.clone(), longer.clone()];
+        if reverse {
+            values.reverse();
+        }
+        let raw = format!("before [{longer}] [{stem}] [{longer}] after");
+        let masked = super::redact_output_text(&raw, &values);
+        prop_assert_eq!(masked, "before [[REDACTED]] [[REDACTED]] [[REDACTED]] after");
+    }
+}
+
 #[test]
 fn redact_output_text_masks_tokens_urls_env_assigns_and_extra_secrets_longest_first() {
     let extra = vec![

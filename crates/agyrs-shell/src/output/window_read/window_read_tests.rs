@@ -55,6 +55,12 @@ fn restores_cross_page_csi_and_long_osc_ansi_states() {
     // Start 300 bytes into the OSC sequence (beyond 256-byte CSI lookback)
     let p2 = read_window(&ch, Some(osc_start + 300), 128, false, true);
     assert_eq!(p2.text, "CLICK");
+
+    let start = osc_start + 300;
+    let tail = read_window(&ch, None, (ch.total_bytes() - start) as usize, true, true);
+    assert_eq!(tail.text, "CLICK");
+    assert_eq!(tail.offset, start);
+    assert_eq!(tail.next_offset, ch.total_bytes());
 }
 
 #[test]

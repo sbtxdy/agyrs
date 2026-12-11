@@ -1591,6 +1591,8 @@ mod tests {
             (idx_utf8, idx_gb, idx_huge, idx_grew, idx_unreadable)
         };
 
+        let updated_text = "pub fn changed_between_catalog_and_load() {}\n";
+        fs::write(&utf8_path, updated_text).unwrap();
         fs::write(&grew_path, vec![b'y'; oversized_len]).unwrap();
         fs::remove_file(&unreadable_path).unwrap();
 
@@ -1599,6 +1601,11 @@ mod tests {
             let st = repo.read_state();
             assert!(st.content_loaded);
             assert!(!st.content_partial);
+            assert_eq!(st.files[idx_utf8].text.as_deref(), Some(updated_text));
+            assert_eq!(
+                Some(st.files[idx_utf8].fingerprint),
+                FileFingerprint::from_path(&utf8_path)
+            );
             assert_eq!(st.files[idx_utf8].decode_kind, IndexedDecodeKind::Utf8);
             assert_eq!(st.files[idx_gb].decode_kind, IndexedDecodeKind::NonUtf8Auto);
             assert_eq!(st.files[idx_huge].decode_kind, IndexedDecodeKind::TooLarge);
@@ -2189,9 +2196,16 @@ mod tests {
                 .is_some()
         );
 
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let original_mtime = file_a.metadata().unwrap().modified().unwrap();
         let file_c = canon_root.join("src").join("c.rs");
         fs::write(&file_a, "pub fn after_drift_alpha() -> u32 { 99 }\n").expect("update a");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_a)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        assert_eq!(FileFingerprint::from_path(&file_a), Some(fp_a));
         fs::remove_file(&file_b).expect("remove b");
         fs::write(&file_c, "pub fn added_by_drift_gamma() -> u32 { 7 }\n").expect("write c");
 
@@ -2249,6 +2263,27 @@ mod tests {
                 tri.query_literal("added_by_drift_gamma", true),
                 TrigramQueryResult::Candidates(ref v) if v.len() == 1
             ));
+        }
+
+        // Directory-scoped invalidation must refresh its children under the same fingerprint.
+        fs::write(&file_a, "pub fn other_drift_alpha() -> u32 { 99 }\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_a)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        assert_eq!(FileFingerprint::from_path(&file_a), Some(fp_a));
+        engine.invalidate_paths(&[canon_root.join("src")]);
+        {
+            let st = repo.read_state();
+            assert!(
+                st.files[st.path_to_idx["src/a.rs"]]
+                    .text
+                    .as_deref()
+                    .unwrap()
+                    .contains("other_drift_alpha")
+            );
         }
 
         // Passing an enclosing ancestor directory must also invalidate and rescan child repos.

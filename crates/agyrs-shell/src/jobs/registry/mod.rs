@@ -165,10 +165,13 @@ impl JobRegistry {
         reg: JobRegistration,
         extra_foreground_active: usize,
     ) -> Result<Arc<JobRecord>, ErrorCode> {
+        if reg.mode == JobMode::Background {
+            self.inner.refresh_descendants(false);
+        }
         let record = {
             let mut st = self.inner.state.lock();
             if reg.mode == JobMode::Background {
-                check_background_admission(&mut st, &self.inner.limits, extra_foreground_active)?;
+                check_background_admission(&st, &self.inner.limits, extra_foreground_active)?;
             }
             st.sequence += 1;
             let seq = st.sequence;
@@ -245,7 +248,7 @@ impl JobRegistry {
             (rec, actions)
         };
 
-        execute_eviction_actions(actions);
+        execute_eviction_actions(&self.inner, actions);
         record
     }
 
@@ -254,12 +257,15 @@ impl JobRegistry {
         if id.is_empty() {
             return None;
         }
-        let mut st = self.inner.state.lock();
-        st.prune_settled_evicted_controls();
-        st.jobs
-            .get(id)
-            .or_else(|| st.evicted_controls.get(id))
-            .cloned()
+        let evicted = {
+            let st = self.inner.state.lock();
+            if let Some(job) = st.jobs.get(id) {
+                return Some(Arc::clone(job));
+            }
+            st.evicted_controls.get(id).cloned()?
+        };
+        self.inner.remove_settled_descendants(&evicted);
+        self.inner.state.lock().evicted_controls.get(id).cloned()
     }
 
     /// Resolve a live PID using Job Object membership, including descendants of an exited shell.
@@ -298,9 +304,9 @@ impl JobRegistry {
     /// Capture jobs, optional logs, and active counters under a single lock so `job_list`
     /// never mixes counts and entries from different instants.
     pub(crate) fn list_snapshot(&self, include_logs: bool) -> JobListSnapshot {
+        self.inner.refresh_descendants(true);
         let mut snap = {
-            let mut st = self.inner.state.lock();
-            st.prune_settled_evicted_controls();
+            let st = self.inner.state.lock();
             let mut jobs = Vec::with_capacity(st.jobs.len() + st.evicted_controls.len());
             jobs.extend(st.jobs.values().cloned());
             jobs.extend(st.evicted_controls.values().cloned());
@@ -344,15 +350,18 @@ impl JobRegistry {
     }
 
     pub fn active_job_count(&self, include_completed_descendants: bool) -> usize {
-        let mut st = self.inner.state.lock();
-        st.active_job_count(include_completed_descendants)
+        self.inner
+            .refresh_descendants(include_completed_descendants);
+        self.inner
+            .state
+            .lock()
+            .active_job_count(include_completed_descendants)
     }
 
     /// Number of evicted job handles currently held solely for live/unverified descendants.
     pub fn evicted_control_count(&self) -> usize {
-        let mut st = self.inner.state.lock();
-        st.prune_settled_evicted_controls();
-        st.evicted_controls.len()
+        self.inner.refresh_descendants(false);
+        self.inner.state.lock().evicted_controls.len()
     }
 
     fn discard_job_inner(&self, id: &str, evicted_only: bool) -> bool {
@@ -403,9 +412,9 @@ impl JobRegistry {
     /// Stop all running jobs, finished history jobs with live managed descendants, and all
     /// evicted control trees in parallel during session shutdown.
     pub async fn kill_all_jobs(&self) {
+        self.inner.refresh_descendants(false);
         let all_jobs = {
-            let mut st = self.inner.state.lock();
-            st.prune_settled_evicted_controls();
+            let st = self.inner.state.lock();
             let mut jobs = Vec::with_capacity(st.jobs.len() + st.evicted_controls.len());
             jobs.extend(st.jobs.values().cloned());
             jobs.extend(st.evicted_controls.values().cloned());
@@ -596,7 +605,7 @@ pub async fn wait_for_job_event_since(
 }
 
 fn check_background_admission(
-    st: &mut RegistryState,
+    st: &RegistryState,
     limits: &RegistryLimits,
     extra_foreground_active: usize,
 ) -> Result<(), ErrorCode> {
