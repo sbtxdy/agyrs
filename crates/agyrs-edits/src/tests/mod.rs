@@ -28,10 +28,18 @@ pub(super) struct TestDir {
 
 impl TestDir {
     pub(super) fn new(label: &str) -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let salt = RandomState::new().hash_one((std::process::id(), id, nanos, label));
         let path = std::env::temp_dir().join(format!(
-            "agyrs-edits-test-{label}-{}-{id}",
+            "agyrs-edits-test-{label}-{}-{id}-{salt:016x}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -46,6 +54,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
+        crate::journal::cleanup_test_workspace_checkpoints(&self.path);
         let _ = fs::remove_dir_all(&self.path);
     }
 }

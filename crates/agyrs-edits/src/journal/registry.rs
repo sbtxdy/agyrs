@@ -237,6 +237,26 @@ pub(super) fn evict_scope_from_registry(canon_root: &Path, explicit_session_id: 
 }
 
 #[cfg(test)]
+pub(crate) fn cleanup_test_workspace_checkpoints(workspace_root: &Path) {
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(workspace_root);
+    let ws_key = short_path_hash(&canon_ws);
+    let removed: Vec<_> = {
+        let mut guard = SESSIONS.lock();
+        let keys: Vec<_> = guard
+            .keys()
+            .filter(|scope| scope.workspace_key == ws_key)
+            .cloned()
+            .collect();
+        keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+    };
+    WORKSPACE_SESSIONS.lock().remove(&ws_key);
+    drop(removed);
+    if let Some(plugin_data) = agyrs_core::paths::resolve_plugin_data_dir() {
+        let _ = std::fs::remove_dir_all(plugin_data.join("checkpoints").join(&ws_key));
+    }
+}
+
+#[cfg(test)]
 pub(super) fn with_session_in<T>(
     store: &Mutex<Option<Session>>,
     root: Option<&Path>,
